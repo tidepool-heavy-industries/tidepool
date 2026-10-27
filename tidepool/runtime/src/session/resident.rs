@@ -21,7 +21,10 @@ use tidepool_repr::execution_schema::{
     JsonLayout, PreparedProgram, RuntimeRep, SymbolIdentity, TypeIdentity,
 };
 
-use super::admission::{CheckedCaptureTicket, CheckedTurnCompletion, RunningCheckedTicket};
+pub use super::admission::ChildBorrowKind;
+use super::admission::{
+    CheckedCaptureTicket, CheckedItemBorrow, CheckedTurnCompletion, RunningCheckedTicket,
+};
 use super::prepared::{ParkPolicy, PreparedRuntimeError, PreparedSettlement, HOME_UNIT};
 use super::turn::{TurnCode, TurnPurpose};
 use tidepool_codegen::suspension::{ContinuationId, RealmId, ValueHandle};
@@ -1649,6 +1652,7 @@ pub struct RootCustody {
     handle: Option<ValueHandle>,
     cleanup: CustodyLease,
     provenance: Arc<ProgramProvenance>,
+    child_borrow: Option<ChildCallbackCustody>,
 }
 
 // Custody must remain exclusive.
@@ -2356,6 +2360,7 @@ impl RootCustody {
             handle: Some(handle),
             cleanup: CustodyLease::new(cleanup),
             provenance,
+            child_borrow: None,
         }
     }
 
@@ -2373,6 +2378,9 @@ impl RootCustody {
     }
 
     fn checked_handle(&self, cleanup: &Arc<CustodyCleanup>) -> Result<ValueHandle, ResidentError> {
+        if self.child_borrow.is_some() {
+            return Err(ResidentError::UnauthenticatedChildCallback);
+        }
         if !Arc::ptr_eq(&self.cleanup.0, cleanup) {
             return Err(ResidentError::ForeignCustody);
         }
@@ -2755,7 +2763,46 @@ impl ResidentHole {
 struct HoleSeed {
     lexical_scope: ScopeId,
     obligation: HoleObligation,
-    checked: Option<Arc<CheckedTurnCompletion>>,
+    checked: HoleCheckedAuthority,
+}
+
+#[derive(Clone, Default)]
+enum HoleCheckedAuthority {
+    #[default]
+    None,
+    Root(Arc<CheckedTurnCompletion>),
+    BorrowedChild(ChildCallbackCustody),
+}
+
+impl HoleCheckedAuthority {
+    fn root(&self) -> Option<&Arc<CheckedTurnCompletion>> {
+        match self {
+            Self::Root(root) => Some(root),
+            Self::None | Self::BorrowedChild(_) => None,
+        }
+    }
+
+    fn child_borrow(&self, kind: ChildBorrowKind) -> Option<CheckedItemBorrow> {
+        match self {
+            Self::Root(root) => Some(root.child_borrow(kind)),
+            Self::BorrowedChild(child) => {
+                child.checked.as_ref().map(|borrow| borrow.descendant(kind))
+            }
+            Self::None => None,
+        }
+    }
+}
+
+/// Exact callback origin is independent of the checked root item's ancestry.
+/// A synchronous scope still requires its immediate parent frame when its
+/// effective checked ancestry is green.
+#[derive(Clone, Debug)]
+struct ChildCallbackCustody {
+    parent: ContinuationId,
+    lexical_scope: ScopeId,
+    parent_realm: RealmId,
+    relationship: ChildBorrowKind,
+    checked: Option<CheckedItemBorrow>,
 }
 
 enum ResumeObservation {
@@ -2840,6 +2887,13 @@ pub enum ResidentContinuationEvent {
 /// Why a resident-session operation was refused or failed.
 #[derive(thiserror::Error, Debug)]
 pub enum ResidentError {
+    #[error("child callback requires its authenticated child invocation")]
+    UnauthenticatedChildCallback,
+    #[error("child callback was refused ({rejection}); native cleanup also failed ({cleanup})")]
+    ChildCallbackCleanup {
+        rejection: Box<ResidentError>,
+        cleanup: Box<ResidentError>,
+    },
     #[error("prepared provenance belongs to another immutable code owner")]
     ProvenanceCodeOwnerMismatch,
 
@@ -3519,7 +3573,7 @@ pub(crate) enum PreparedRun {
 fn hole_seed_of(
     mode: &PreparedTurnMode<'_>,
     lexical_scope: ScopeId,
-    checked: Option<Arc<CheckedTurnCompletion>>,
+    checked: HoleCheckedAuthority,
 ) -> HoleSeed {
     let obligation = match mode {
         PreparedTurnMode::Value(observation) => HoleObligation::Plain(*observation),
@@ -5874,6 +5928,61 @@ where
             Arc::clone(&self.custody_cleanup),
             provenance,
         )))
+    }
+
+    /// Capture only a ScopeRun/AsyncSpawn callback from its exact parked
+    /// parent. Validation precedes taking the live payload from the engine.
+    pub fn capture_child_callback(
+        &mut self,
+        hole: &ResidentHole,
+        realm: RealmId,
+        relationship: ChildBorrowKind,
+    ) -> Result<Option<RootCustody>, ResidentError> {
+        let Some(parent) = self
+            .parked
+            .iter()
+            .find(|entry| entry.name == hole.cont_id())
+        else {
+            return Ok(None);
+        };
+        if self.parked_realm(hole) != Some(realm) {
+            return Err(SessionError::from(super::SessionTransitionReason::ScopeRevoked).into());
+        }
+        if let HoleCheckedAuthority::BorrowedChild(issuer) = &parent.seed.checked {
+            self.validate_child_callback(issuer)?;
+        }
+        let child = ChildCallbackCustody {
+            parent: parent.id,
+            lexical_scope: parent.seed.lexical_scope,
+            parent_realm: realm,
+            relationship,
+            checked: parent.seed.checked.child_borrow(relationship),
+        };
+        self.validate_child_callback(&child)?;
+        let mut custody = self.live_payload_handle_owned_by(hole.cont_id(), realm)?;
+        if let Some(custody) = &mut custody {
+            custody.child_borrow = Some(child);
+        }
+        Ok(custody)
+    }
+
+    fn validate_child_callback(&self, child: &ChildCallbackCustody) -> Result<(), ResidentError> {
+        if !self.state.scope_tree().is_live(child.lexical_scope) {
+            return Err(SessionError::from(super::SessionTransitionReason::ScopeRevoked).into());
+        }
+        if child.relationship == ChildBorrowKind::SynchronousScope
+            && !self.parked.iter().any(|parent| {
+                parent.id == child.parent
+                    && parent.seed.lexical_scope == child.lexical_scope
+                    && self.parked_realm_named(&parent.name) == Some(child.parent_realm)
+            })
+        {
+            return Err(SessionError::from(super::SessionTransitionReason::WrongPhase).into());
+        }
+        if let Some(checked) = &child.checked {
+            checked.validate(&self.state)?;
+        }
+        Ok(())
     }
 
     /// Authenticate registration and capture its live receiver in one checkout.
@@ -8724,7 +8833,8 @@ where
             None,
             checked
                 .as_ref()
-                .map(|ticket| Arc::clone(ticket.completion())),
+                .map(|ticket| HoleCheckedAuthority::Root(Arc::clone(ticket.completion())))
+                .unwrap_or_default(),
             settlement,
         );
         if completed.is_ok() {
@@ -9053,7 +9163,7 @@ where
             scope,
             provenance,
             None,
-            None,
+            HoleCheckedAuthority::None,
             settlement,
         )
     }
@@ -9070,10 +9180,22 @@ where
         lexical_scope: ScopeId,
         provenance: Arc<ProgramProvenance>,
         resumed: Option<&str>,
-        checked: Option<Arc<CheckedTurnCompletion>>,
+        checked: HoleCheckedAuthority,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         let seed = hole_seed_of(&mode, lexical_scope, checked.clone());
+        if let HoleCheckedAuthority::BorrowedChild(child) = &checked {
+            if let Err(rejection) = self.validate_child_callback(child) {
+                let cleanup = self.dispose_rejected_child_run(run, resumed, seed, provenance);
+                return Err(match cleanup {
+                    Ok(()) => rejection,
+                    Err(cleanup) => ResidentError::ChildCallbackCleanup {
+                        rejection: Box::new(rejection),
+                        cleanup: Box::new(cleanup),
+                    },
+                });
+            }
+        }
         let mut captured = None;
         let outcome = match run {
             PreparedRun::Done { handle, value } => {
@@ -9081,7 +9203,7 @@ where
                 match mode {
                     PreparedTurnMode::Value(_) => {
                         engine.release(handle);
-                        if let Some(checked) = &checked {
+                        if let Some(checked) = checked.root() {
                             let ticket = checked.capture_ticket()?;
                             ticket
                                 .execution()
@@ -9110,7 +9232,7 @@ where
                             lexical_scope,
                             generation,
                             &[(binder, handle)],
-                            PreparedBindingInstall::Turn(checked.as_deref()),
+                            PreparedBindingInstall::Turn(checked.root().map(Arc::as_ref)),
                             &provenance,
                             observation.as_deref().unwrap_or(&[]),
                             settlement,
@@ -9129,7 +9251,7 @@ where
                         // (`SettlePlan::Project`); a whole value here is a
                         // settlement mismatch.
                         engine.release(handle);
-                        if let Some(checked) = &checked {
+                        if let Some(checked) = checked.root() {
                             checked.fail();
                         }
                         return Err(PreparedRuntimeError::UnsettledEntry {
@@ -9150,7 +9272,7 @@ where
                     if let Some(engine) = self.state.prepared_mut() {
                         engine.release_all(fields);
                     }
-                    if let Some(checked) = &checked {
+                    if let Some(checked) = checked.root() {
                         checked.fail();
                     }
                     return Err(PreparedRuntimeError::UnsettledEntry {
@@ -9164,7 +9286,7 @@ where
                     if let Some(engine) = self.state.prepared_mut() {
                         engine.release_all(fields);
                     }
-                    if let Some(checked) = &checked {
+                    if let Some(checked) = checked.root() {
                         checked.fail();
                     }
                     return Err(PreparedRuntimeError::ProjectionShape {
@@ -9180,7 +9302,7 @@ where
                     lexical_scope,
                     generation,
                     &bound,
-                    PreparedBindingInstall::Turn(checked.as_deref()),
+                    PreparedBindingInstall::Turn(checked.root().map(Arc::as_ref)),
                     &provenance,
                     &[],
                     settlement,
@@ -9190,7 +9312,7 @@ where
             PreparedRun::Suspended { id, request } => {
                 // The frame is parked in the machine's ledger; the hole
                 // carries the turn's completion obligation forward.
-                if let Some(checked) = &checked {
+                if let Some(checked) = checked.root() {
                     checked.park(lexical_scope)?;
                 }
                 self.classify_parked(
@@ -9201,7 +9323,7 @@ where
                 )
             }
             PreparedRun::Deferred { id, request, work } => {
-                if let Some(checked) = &checked {
+                if let Some(checked) = checked.root() {
                     checked.park(lexical_scope)?;
                 }
                 self.classify_parked(
@@ -9664,6 +9786,40 @@ where
         Ok(outcome)
     }
 
+    /// Invoke one captured child callback. Refusal runs no callback body and
+    /// leaves the parent frame untouched; its invocation drops callback custody.
+    pub fn run_scoped_child_entry(
+        &mut self,
+        entry: RootCustody,
+        argument: i64,
+        realm: RealmId,
+        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
+    ) -> Result<ResidentOutcome, ResidentError> {
+        self.settle_dropped_custody();
+        if !Arc::ptr_eq(&entry.cleanup.0, &self.custody_cleanup) {
+            return Err(ResidentError::ForeignCustody);
+        }
+        let handle = entry.handle.expect("live custody contains its handle");
+        let child = entry
+            .child_borrow
+            .as_ref()
+            .ok_or(ResidentError::UnauthenticatedChildCallback)?;
+        self.validate_child_callback(child)?;
+        let outcome = self.run_rooted_entry_prepared(
+            handle,
+            argument,
+            realm,
+            None,
+            Arc::clone(&entry.provenance),
+            ResultObservation::Presentation,
+            HoleCheckedAuthority::BorrowedChild(child.clone()),
+            child.lexical_scope,
+            settlement,
+        )?;
+        entry.into_transfer().commit();
+        Ok(outcome)
+    }
+
     /// Consume an authenticated receiver in its captured resource scope.
     pub fn run_request_receiver_entry(
         &mut self,
@@ -9731,6 +9887,9 @@ where
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.settle_dropped_custody();
+        if entry.child_borrow.is_some() {
+            return Err(ResidentError::UnauthenticatedChildCallback);
+        }
         if !Arc::ptr_eq(&entry.cleanup.0, &self.custody_cleanup) {
             return Err(ResidentError::ForeignCustody);
         }
@@ -9746,6 +9905,8 @@ where
             run_table,
             provenance,
             observation,
+            HoleCheckedAuthority::None,
+            self.run_context.lexical_scope,
             settlement,
         )
     }
@@ -9770,18 +9931,8 @@ where
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         self.settle_dropped_custody();
-        if !Arc::ptr_eq(&function.cleanup.0, &self.custody_cleanup)
-            || !Arc::ptr_eq(&argument.cleanup.0, &self.custody_cleanup)
-        {
-            return Err(ResidentError::ForeignCustody);
-        }
-
-        let Some(function_handle) = function.handle else {
-            unreachable!("live custody always contains its handle");
-        };
-        let Some(argument_handle) = argument.handle else {
-            unreachable!("live custody always contains its handle");
-        };
+        let function_handle = function.checked_handle(&self.custody_cleanup)?;
+        let argument_handle = argument.checked_handle(&self.custody_cleanup)?;
 
         let mut provenance = (*function.provenance).clone();
         provenance.merge(&argument.provenance)?;
@@ -9842,6 +9993,8 @@ where
         run_table: Option<&DataConTable>,
         provenance: Arc<ProgramProvenance>,
         observation: ResultObservation,
+        checked: HoleCheckedAuthority,
+        lexical_scope: ScopeId,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
         let table = run_table
@@ -9866,7 +10019,16 @@ where
             ))
         })?;
         let (program, run) = ran?;
-        self.finish_rooted_prepared(run, program, provenance, observation, settlement)
+        self.complete_prepared(
+            run,
+            PreparedTurnMode::Value(observation),
+            program,
+            lexical_scope,
+            provenance,
+            None,
+            checked,
+            settlement,
+        )
     }
 
     /// [`Self::run_rooted_entry_prepared`], but applying one rooted value to
@@ -9929,7 +10091,7 @@ where
             lexical_scope,
             provenance,
             None,
-            None,
+            HoleCheckedAuthority::None,
             settlement,
         )
     }
@@ -10119,25 +10281,29 @@ where
         // below). Completion handles likewise belong to the frame's retained
         // realm, which must be captured before resume consumes that frame.
         let checked = seed.checked.clone();
-        if let Some(checked) = &checked {
+        if let HoleCheckedAuthority::BorrowedChild(child) = &checked {
+            self.validate_child_callback(child)
+                .map_err(ResidentResumeError::Rejected)?;
+        }
+        if let Some(checked) = checked.root() {
             checked
                 .begin_reentry(&self.state, seed.lexical_scope)
                 .map_err(ResidentError::from)
                 .map_err(ResidentResumeError::Rejected)?;
         }
         let running = checked
-            .as_ref()
+            .root()
             .map(|completion| RunningCheckedTicket::new(Arc::clone(completion)));
         let resumed = self
             .reenter_prepared(cont_id, frame_id, input, seed, provenance, settlement)
             .map_err(|error| {
                 if self.state.parked_ids().contains(&frame_id) {
-                    if let Some(checked) = &checked {
+                    if let Some(checked) = checked.root() {
                         checked.rejected_reentry();
                     }
                     ResidentResumeError::Rejected(error)
                 } else {
-                    if let Some(checked) = &checked {
+                    if let Some(checked) = checked.root() {
                         checked.fail();
                     }
                     ResidentResumeError::Consumed(error)
@@ -10332,6 +10498,55 @@ where
             + self.custody_cleanup.private_host_bindings.lock().len()
     }
 
+    /// A child can lose admission while its native advance runs. Dispose that
+    /// advance's actual custody before reporting refusal; an unconfirmed frame
+    /// stays in the existing resident registry for its invocation's cleanup.
+    fn dispose_rejected_child_run(
+        &mut self,
+        run: PreparedRun,
+        resumed: Option<&str>,
+        seed: HoleSeed,
+        provenance: Arc<ProgramProvenance>,
+    ) -> Result<(), ResidentError> {
+        let engine = self.state.require_prepared()?;
+        let cleanup = match &run {
+            PreparedRun::Done { handle, .. } => {
+                engine.release(*handle);
+                Ok(())
+            }
+            PreparedRun::Projected { fields } => {
+                engine.release_all(fields.iter().copied());
+                Ok(())
+            }
+            PreparedRun::Suspended { id, .. } | PreparedRun::Deferred { id, .. } => {
+                engine.abort_parked(*id)
+            }
+        };
+        if let Err(error) = cleanup {
+            match run {
+                PreparedRun::Suspended { id, request }
+                | PreparedRun::Deferred { id, request, .. } => {
+                    if self.state.parked_ids().contains(&id) {
+                        self.classify_parked(
+                            ParkedRun::Suspended { id, request },
+                            resumed,
+                            seed,
+                            provenance,
+                        );
+                    } else {
+                        self.retire_resumed(resumed);
+                    }
+                }
+                PreparedRun::Done { .. } | PreparedRun::Projected { .. } => {
+                    unreachable!("value release is infallible")
+                }
+            }
+            return Err(error.into());
+        }
+        self.retire_resumed(resumed);
+        Ok(())
+    }
+
     /// Classify a projected parked outcome into a [`ResidentOutcome`]:
     /// completion retires `resumed` (the hole this outcome answered — `None`
     /// for a fresh run, which retires nothing), suspension mints a hole of
@@ -10434,7 +10649,7 @@ where
                 .parked
                 .iter()
                 .find(|entry| entry.name == cont_id)
-                .and_then(|entry| entry.seed.checked.as_ref())
+                .and_then(|entry| entry.seed.checked.root())
             {
                 checked.fail();
             }
@@ -10760,7 +10975,7 @@ mod custody_release_tests {
                     ScopeId::ROOT,
                     Arc::default(),
                     None,
-                    None,
+                    HoleCheckedAuthority::None,
                     settlement,
                 )
             });

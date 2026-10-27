@@ -14719,14 +14719,7 @@ where
             .with_compiler_machine(context, move |session, _, _, settlement| {
                 work.with_admission(|| {
                     session
-                        .run_rooted_entry(
-                            "scope_callback",
-                            callback,
-                            token,
-                            realm,
-                            None,
-                            settlement,
-                        )
+                        .run_scoped_child_entry(callback, token, realm, settlement)
                         .map_err(ResidentActorWorkbenchError::Resident)
                 })
                 .map_err(ResidentActorWorkbenchError::ActorProtocol)?
@@ -16840,7 +16833,11 @@ where
         ));
     }
     let callback = session
-        .live_payload_handle_owned_by(hole.cont_id(), actor_realm)?
+        .capture_child_callback(
+            &hole,
+            actor_realm,
+            tidepool_runtime::session::resident::ChildBorrowKind::SynchronousScope,
+        )?
         .ok_or_else(|| {
             ResidentActorWorkbenchError::ActorProtocol(
                 "scope callback has no retained payload".into(),

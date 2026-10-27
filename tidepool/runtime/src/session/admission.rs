@@ -3198,6 +3198,125 @@ pub(crate) struct CheckedTurnCompletion {
     running: Arc<RunningCheckedItem>,
 }
 
+/// Effective ancestry relative to the checked root item. A green descendant
+/// remains green when it enters a synchronous resource scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildBorrowKind {
+    SynchronousScope,
+    GreenThread,
+}
+
+/// Retains exact item identity without acquiring its completion obligation.
+/// Only a captured child callback and its invocation retain this borrow.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckedItemBorrow {
+    prefix: std::sync::Weak<RuntimeCheckedPrefix>,
+    running: Arc<RunningCheckedItem>,
+    item_index: usize,
+    kind: ChildBorrowKind,
+}
+
+impl CheckedItemBorrow {
+    pub(crate) fn descendant(&self, requested: ChildBorrowKind) -> Self {
+        let mut child = self.clone();
+        if requested == ChildBorrowKind::GreenThread {
+            child.kind = ChildBorrowKind::GreenThread;
+        }
+        child
+    }
+
+    pub(crate) fn validate(&self, session: &PersistentSession) -> Result<(), SessionError> {
+        let prefix = self
+            .prefix
+            .upgrade()
+            .ok_or(super::SessionTransitionReason::OwnerChanged)?;
+        let state = prefix.state.lock();
+        let private = prefix.admission.private_execution();
+        let private_state = private.map(|private| private.state.lock());
+        prefix.settled.checkpoint()?;
+        if !prefix.admission.belongs_to(session) {
+            return Err(super::SessionTransitionReason::OwnerChanged.into());
+        }
+        let scope = prefix.admission.scope;
+        session.validate_lexical_scope_lease(scope, &prefix.admission._retained_scope)?;
+        if private_state
+            .as_ref()
+            .is_some_and(|state| state.phase != PrivateExecutionPhase::Open)
+        {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        if private_state.as_ref().is_some_and(|private| match &private.authored {
+            PrivateAuthoredProgram::Active { prefix: active, admission_digest, .. } => {
+                !std::sync::Weak::ptr_eq(active, &self.prefix)
+                    || *admission_digest != prefix.admission.digest()
+            }
+            PrivateAuthoredProgram::Ready(frontier) => {
+                !matches!(&state.phase, CellPhase::Complete(snapshot) if frontier.matches_world(snapshot.world()))
+            }
+            _ => true,
+        }) {
+            return Err(super::SessionTransitionReason::OwnerChanged.into());
+        }
+        if self.running.execution.item().index() != self.item_index {
+            return Err(super::SessionTransitionReason::OwnerChanged.into());
+        }
+        if !state.snapshot().is_current_predecessor_locked(
+            &prefix.admission,
+            session,
+            scope,
+            private_state.as_deref(),
+        ) {
+            return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
+        }
+        state
+            .snapshot()
+            .scoped_inputs
+            .validate_item(session, self.running.execution.item())?;
+        let exact_parked = matches!(&state.phase, CellPhase::Parked(current) if Arc::ptr_eq(current, &self.running));
+        let proof = self.running.retirement.get();
+        if let Some(proof) = proof {
+            if !exact_parked
+                || proof.checked_return().is_none_or(|selected| {
+                    !std::sync::Weak::ptr_eq(&selected.prefix, &self.prefix)
+                        || !std::sync::Weak::ptr_eq(
+                            &selected.running,
+                            &Arc::downgrade(&self.running),
+                        )
+                        || selected.admission_digest != prefix.admission.digest()
+                })
+            {
+                return Err(super::SessionTransitionReason::OwnerChanged.into());
+            }
+        } else {
+            let allowed = exact_parked
+                || self.kind == ChildBorrowKind::GreenThread
+                    && match &state.phase {
+                        CellPhase::Running(current) => Arc::ptr_eq(current, &self.running),
+                        CellPhase::Ready(snapshot) | CellPhase::Complete(snapshot) => {
+                            snapshot.compiler_prefix.next_item() == self.item_index + 1
+                        }
+                        _ => false,
+                    };
+            if !allowed {
+                return Err(super::SessionTransitionReason::WrongPhase.into());
+            }
+        }
+        let original = prefix.admission.original_source()?;
+        RuntimeOriginalSource::with_sources_and_targets(
+            [original.clone()],
+            [prefix.admission._retained_scope.clone()],
+            |sources, _| match proof {
+                Some(proof) => proof.with_current(original.source_admission(), || ()),
+                None => super::RuntimeSourceAdmission::with_open_admissions(
+                    sources.iter().map(|source| source.source_admission()),
+                    || (),
+                ),
+            },
+        )?;
+        Ok(())
+    }
+}
+
 /// The active invocation owns failure settlement until it transfers the
 /// obligation to a captured result or the actual parked continuation.
 pub(crate) struct RunningCheckedTicket {
@@ -3281,6 +3400,15 @@ impl Drop for CheckedCaptureTicket {
 }
 
 impl CheckedTurnCompletion {
+    pub(crate) fn child_borrow(&self, kind: ChildBorrowKind) -> CheckedItemBorrow {
+        CheckedItemBorrow {
+            prefix: Arc::downgrade(&self.prefix),
+            running: Arc::clone(&self.running),
+            item_index: self.running.execution.item().index(),
+            kind,
+        }
+    }
+
     pub(crate) fn capture_ticket(&self) -> Result<CheckedCaptureTicket, SessionError> {
         let mut state = self.prefix.state.lock();
         if !matches!(&state.phase, CellPhase::Running(running) if Arc::ptr_eq(running, &self.running))
