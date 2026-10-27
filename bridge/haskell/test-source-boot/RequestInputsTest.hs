@@ -2602,7 +2602,7 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
       (fail "missing declared literal Bash library source") pure
     effectsRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
       (fail "missing declared effect source") pure
-    (scopePath,parcel,originalEnvironment) <- if literalBash then do
+    (scopePath,parcel,originalCapture) <- if literalBash then do
       let target = rootA </> "PublishedBashConsumer.hs"
       writeFile target $ unlines
         ["module PublishedBashConsumer (__prepared) where"
@@ -2619,7 +2619,7 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
         Nothing (rootA </> "CanonicalPartialFacadeAgain.hs") [rootA] Nothing
       fixture <- capturePreparedFixture rootA original
       (scope,context) <- writeGenuineExecutionScopeWithContext names names rootA fixture
-      pure (scope,context,Just (prHscEnv (pprPipelineResult original)))
+      pure (scope,context,Just (prHscEnv (pprPipelineResult original),fixture))
     scope <- readExactScope scopePath >>= either fail pure
     producer <- rawWorldHex (scopeProducerSha256 scope)
     profile <- rawWorldHex rootedProfileIdentity
@@ -2639,7 +2639,7 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
           | name <- "CanonicalPartialConsumer" : facadeNames]
     unless (all (/= Nothing) selectedReferences && Set.size (Set.fromList selectedReferences) == 3)
       (fail "reexport fixture omitted distinct defining/facade Original associations")
-    forM_ originalEnvironment (sourceBasisConcurrency facts)
+    forM_ originalCapture $ \(environment,_) -> sourceBasisConcurrency facts environment
     when literalBash $ forM_ ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"] $ \name ->
       unless (isJust (worldOriginalReferenceFor facts (mkModule (stringToUnit "main") (mkModuleName name))))
         (fail ("genuine Published Bash route omitted its selected Original: " ++ name))
@@ -2650,6 +2650,7 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
         (worldSourceRoots (worldInputsSources facts)))
       (fail "literal Bash retained-source control accidentally captured audited provider source")
     operandSelection <- if literalBash then pure Nothing else do
+      environment <- maybe (fail "ordinary operand control lacks its compiler capture") (pure . fst) originalCapture
       operandPacket <- newPacketDirectory work "carried-operand-fixture"
       BS.writeFile (operandPacket </> "request.cbor")
         (encode (TList [TString "TPSOURCEBOOTHISTORICALVALUETYPE1"]))
@@ -2664,7 +2665,7 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
             body = encode sealed
             digest = SHA.hash body
         BS.writeFile operandPath body
-        admitted <- readWorldCellOperandWithOwner owner (prHscEnv (pprPipelineResult original)) facts operandPath digest
+        admitted <- readWorldCellOperandWithOwner owner environment facts operandPath digest
         let artifact = worldCellOperandInterface admitted
             leaf = (exactUnit artifact,exactModule artifact)
             types = worldCellOperandTypes admitted
@@ -2829,7 +2830,8 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
                 bytes = encode exposed
                 selectedOperand = WorldCellOperandRequest descriptor (SHA.hash bytes)
             BS.writeFile descriptor bytes
-            selected <- readWorldCellOperandWithOwner owner (prHscEnv (pprPipelineResult original)) facts descriptor (SHA.hash bytes)
+            environment <- maybe (fail "ordinary operand control lacks its compiler capture") (pure . fst) originalCapture
+            selected <- readWorldCellOperandWithOwner owner environment facts descriptor (SHA.hash bytes)
             let aliasTemplate = unlines [if line == "{{CELL_DECLS}}"
                   then "class TidepoolCellExpression value where { __tidepoolCellExpression :: value -> Eff '[] () }\n"
                     ++ "instance TidepoolCellExpression Int where { __tidepoolCellExpression value = value `seq` pure () }\n"
@@ -2902,45 +2904,46 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
                   mapM_ (commitPreparedWorldDependencies request) completed
           -- Canonical TYPE dependencies remain authenticated inputs while a
           -- fresh source module crosses prologue, declaration and execution.
-          let memoRoot = rootB </> "source-memo"
-              freshSource = BS8.unlines
-                ["module CarriedFreshSource where", "import CanonicalPartialFacadeAgain ()"
-                ,"freshCall :: Int -> Int", "freshCall value = value + 1"]
-          createDirectory memoRoot
-          (_,typeParcel) <- writeGenuineMetadataScopeWithContext
-            [last facadeNames] [last facadeNames] rootA fixture
-          memoParcel <- lexical [carriedLine] typeParcel
-          (memoPath,_) <- writeWorldCellAdmissionPacketWithSources handles memoRoot producer profile memoParcel
-            [("CarriedFreshSource.hs",freshSource)]
-          memoOwner <- newExactInputOwner
-          memoFacts <- readWorldInputsWithOwner memoOwner memoPath
-          runScope (pure ()) $ \compiler -> do
-            memoReference <- scopedEnsureWorld compiler
-              (ExactInputsRequest (worldInputsIdentity memoFacts) (CompleteExactInputs memoPath)) >>= requireReady
-            let source = unlines ["import CarriedFreshSource", "retainedMemo value = freshCall value"
-                  ,"let memoAnswer = retainedMemo 7"]
-                recipe = WorldCellRecipe source template []
-                directory = memoRoot </> "stages"
-            createDirectory directory
-            planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity memoFacts)
-              memoReference recipe Nothing (directory </> "plan.cbor"))]
-            plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
-              >=> finishCompletion) runBoundWorldCellPlan
-            let question = WorldCellPrepareRequest (worldInputsIdentity memoFacts) memoReference recipe Nothing plan
-                  (BS.replicate 32 24) 141 [(0,PlannedPrologue 141),(1,PlannedDeclaration 142),(2,PlannedBind 143)]
-                  directory (directory </> "prepared.cbor")
-            args <- decodeWorldArgs [WorldCellPrepare question]
-            (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
-              (completed,counters,diagnostics) <- captureDiagnosticsWithCounters
-                [("world.cell.source_frontends.main:CarriedFreshSource",32)
-                ,("world.cell.prior_source_preparations",128)] (prepareWorldCell request)
-              completions <- either (fail . (("carried source memo refused: " ++) . show)) pure completed
-                `onException` hPutStrLn stderr diagnostics
-              unless (length completions == 3
-                  && fmap sum (capturedDiagnosticCounterValues counters "world.cell.source_frontends.main:CarriedFreshSource") == Just 1
-                  && maybe False ((> 0) . sum) (capturedDiagnosticCounterValues counters "world.cell.prior_source_preparations"))
-                (fail ("carried source did not retain and reuse its completed source version: " ++ diagnostics))
-              mapM_ (commitPreparedWorldDependencies request) completions
+          forM_ originalCapture $ \(_,fixture) -> do
+            let memoRoot = rootB </> "source-memo"
+                freshSource = BS8.unlines
+                  ["module CarriedFreshSource where", "import CanonicalPartialFacadeAgain ()"
+                  ,"freshCall :: Int -> Int", "freshCall value = value + 1"]
+            createDirectory memoRoot
+            (_,typeParcel) <- writeGenuineMetadataScopeWithContext
+              [last facadeNames] [last facadeNames] rootA fixture
+            memoParcel <- lexical [carriedLine] typeParcel
+            (memoPath,_) <- writeWorldCellAdmissionPacketWithSources handles memoRoot producer profile memoParcel
+              [("CarriedFreshSource.hs",freshSource)]
+            memoOwner <- newExactInputOwner
+            memoFacts <- readWorldInputsWithOwner memoOwner memoPath
+            runScope (pure ()) $ \compiler -> do
+              memoReference <- scopedEnsureWorld compiler
+                (ExactInputsRequest (worldInputsIdentity memoFacts) (CompleteExactInputs memoPath)) >>= requireReady
+              let source = unlines ["import CarriedFreshSource", "retainedMemo value = freshCall value"
+                    ,"let memoAnswer = retainedMemo 7"]
+                  recipe = WorldCellRecipe source template []
+                  directory = memoRoot </> "stages"
+              createDirectory directory
+              planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity memoFacts)
+                memoReference recipe Nothing (directory </> "plan.cbor"))]
+              plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
+                >=> finishCompletion) runBoundWorldCellPlan
+              let question = WorldCellPrepareRequest (worldInputsIdentity memoFacts) memoReference recipe Nothing plan
+                    (BS.replicate 32 24) 141 [(0,PlannedPrologue 141),(1,PlannedDeclaration 142),(2,PlannedBind 143)]
+                    directory (directory </> "prepared.cbor")
+              args <- decodeWorldArgs [WorldCellPrepare question]
+              (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
+                (completed,counters,diagnostics) <- captureDiagnosticsWithCounters
+                  [("world.cell.source_frontends.main:CarriedFreshSource",32)
+                  ,("world.cell.prior_source_preparations",128)] (prepareWorldCell request)
+                completions <- either (fail . (("carried source memo refused: " ++) . show)) pure completed
+                  `onException` hPutStrLn stderr diagnostics
+                unless (length completions == 3
+                    && fmap sum (capturedDiagnosticCounterValues counters "world.cell.source_frontends.main:CarriedFreshSource") == Just 1
+                    && maybe False ((> 0) . sum) (capturedDiagnosticCounterValues counters "world.cell.prior_source_preparations"))
+                  (fail ("carried source did not retain and reuse its completed source version: " ++ diagnostics))
+                mapM_ (commitPreparedWorldDependencies request) completions
           -- The same text is newly authored in this second World. It must not
           -- borrow the carried import's source-less privilege.
           authored <- lexical [] parcel
