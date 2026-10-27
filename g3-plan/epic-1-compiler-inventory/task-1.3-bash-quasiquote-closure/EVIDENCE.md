@@ -273,8 +273,11 @@ construction and Effects.Core saved PostTc HPT, with matching interface hash.
 Rendering the selected-HPT Text.lines unfolding returns127 characters, then the
 original interface error still occurs. The diagnostic's evaluation-order change
 is explicit; stable-name hashes are observation labels, not authority or pointer
-identity proof. Rendering-depth interpretation remains under source review;
-current HPT presence alone does not identify the earlier lazy action's owner.
+identity proof. Pinned GHC.Core.Ppr review confirms this render may omit a nonstable or
+suppressed unfolding template entirely. The 127-character result establishes
+metadata/conditional-template rendering only; it does not establish a healthy
+Text.lines body or a different failing Id. Current HPT presence and stable-name
+hash labels likewise do not identify the earlier lazy action's owner.
 See argon-w1-13-diagnostic-result.txt. No corrective installer or eager-forcing
 workaround was retained.
 
@@ -302,3 +305,84 @@ later lazy interface lifetime obligation, while completed receipt and adjacent
 source-less composition oracles remain pending; (4) Original/source and
 NameCache identity checks remain intact, nominal ModuleOwnerKey and joined native
 compiler interfaces remain dependencies, and cumulative Task1.3 is unaccepted.
+
+## Single-map import-basis replacement checkpoint
+
+Production changes are committed as c812c5e7bb8041f3d26a20985ddd20dd21d4b6ba
+(first interface) and 3551b392797f2b9bb5141f65b2ec42a1ba230d44 (typed refusal
+correction), based on c112 source / 760 evidence. Only GhcPipeline changes:
+186 insertions and 127 deletions. No HMI restoration, native inventory, fixture
+migration or new test case is included. The reviewed first diff is retained as
+argon-w1-13-single-map-first-diff.patch (SHA256
+474aa444d2ff618c1324878713520a3183c066fad7343e36961e88c79116fc38).
+Independent source review is compiler-oracle/argon-w1-13-review/C812-REVIEW.md.
+
+One private parameterized WorldImportCandidate map owns provenance, backing,
+outgoing canonical HOME edges and seed eligibility. The nominal stage uses
+PendingWorldPhysicalSource backing; the final basis requires
+ValidatedSourceModule backing. Pending physical state cannot inhabit the final
+basis. Validator proof inputs are derived from that map; successful validation
+promotes its physical payloads and requires the same selected owner set and
+canonical adjacency. The full basis retains ValidatedOriginalSources and its
+hydrated environment; the reached WorldQualifiedSourceImports projection remains
+environment-free.
+
+One projectWorldImportBasis walk serves early qualification with header roots
+and all three later graph-relative consumers. Physical candidates remain
+demandable independently of lexical/recipe-root ancestry. Source-less candidates
+are discovered only from admitted lexical/recipe closure or as canonical children
+of physical candidates; physical-parent-only candidates cannot seed themselves
+from an unrelated fresh graph import. Exact package qualifiers, active home
+ownership, regular-source observations and artifact/owner checks remain explicit.
+Native authority still comes from its existing selected Original owner.
+
+Deleted mechanisms: positional PendingWorldImportBasis, worldImportBaseLexical,
+worldImportQualifiedSources, WorldQualifiedSourceAdmission, lexicalClosure, and
+standalone projectWorldQualifiedSources. No replacement fallback route or cache
+was added. A genuinely admitted declaration facade remains a terminal child:
+the former physical projection allowed already-admitted facade rows, and this
+replacement preserves that permission without traversing its TYPE requirements.
+No source/output paths were deleted.
+
+The earlier first diff incorrectly classified canonical SOURCE adjacency as
+corrupt. The correction throws ExecutionSourceUnsupported with the exact owner
+and runs discovery under existing withHeldWorldSourceRefusal, preserving
+WorldCellUnsupported and the existing structured acquisition diagnostic owner.
+The refusal occurs earlier than physical canonical validation. For source-less
+adjacency this is an explicit newly enforced unsupported boundary: old
+lexicalClosure flattened the boot flag without validating it. Neither unchanged
+diagnostics nor behavioral SOURCE coverage is claimed.
+
+| Source | Exact command | Result and log |
+| --- | --- | --- |
+| c812c5e7bb | swarm-build just build //bridge/haskell:source_boot_product_reuse_test_bin | Exit 0; 8 local action commands; compile/link only. argon-w1-13-single-map-compile.log/.exit |
+| 3551b39279 | Same build command | Exit 0; 5 local action commands; production and affected test consumer compiled/linked. argon-w1-13-single-map-refusal-compile.log/.exit |
+| 3551b39279 | swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'World carried literal Bash keeps its original quoter without source' | Exit 0; 1/1 Tasty case passed, 63.42 seconds. argon-w1-13-single-map-carried-positive.log/.exit |
+| 3551b39279 | swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'exact bash metadata' | Exit 0; 1/1 Tasty case passed, 16.10 seconds. argon-w1-13-single-map-exact-metadata.log/.exit |
+
+The first runtime command separately built its declared runtime resources
+(855 local action commands). Those are build counts, not executed tests. The
+static test executable hash is retained in single-map-refusal-artifact.sha256
+(with the argon-w1-13 prefix) and rechecked after both controls.
+
+The expanded mixed history, completed SOURCE/import-resolution receipt oracle,
+new recipe-only source-less route, physical-parent/source-less-child composition,
+SOURCE behavior controls, and guard-removal mutation remain unexecuted at this
+candidate. The HMI lifetime repair remains held: pinned GHC rendering does not
+prove that Text.lines' template was forced, and replacing all retained HMIs would
+break the existing SOURCE backedge retie history. No inference that Prelude is
+the proven failing lazy owner is used to change this candidate.
+
+Scratch remained 111 GiB free (stop 105, reserve 100). All sessions settled.
+Owned idle Buck daemon 2395912 was stopped with swarm-build bash
+scripts/buck2-run.sh kill, exit 0 (argon-w1-13-single-map-idle-stop.log); source,
+Git history and outputs are retained.
+
+Four-question handoff: (1) one source/recipe admission map and one reachability
+owner now carry provenance through early and graph-relative selection; (2) the
+positional/parallel projection paths and separate closure classifier are deleted;
+(3) the genuine carried Published consumer and exact metadata controls still
+pass, while the new mixed composition and completed receipt oracles remain held;
+(4) canonical source/Original and typed refusal checks remain, HMI/SOURCE lifetime
+and joined ModuleOwnerKey/native interfaces remain unresolved dependencies, and
+cumulative Task 1.3 remains unaccepted.
