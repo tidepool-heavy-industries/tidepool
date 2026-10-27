@@ -1408,7 +1408,8 @@ mergeWorldLexicalOwners = foldM insert Map.empty . concatMap Map.toAscList
 
 -- TYPE custody and lexical adjacency are separate: requirement-only rows
 -- hydrate GHC details but never become lexical imports or native grants.
--- This request-local value retains neither a compiler environment nor Core.
+-- Discovery retains source/proof candidates; the completed basis also retains
+-- canonical source validation and its hydrated interface environment.
 data SourcelessDemandScope
   = DirectLexicalImportRoot
   | RecipeOrLexicalClosureCandidate
@@ -1523,14 +1524,15 @@ readWorldImportBasis owner environment facts declaration intents parsed = do
           let artifact = worldTypeEntryArtifact entry
               iface = worldTypeEntryInterface entry
           unless ((exactUnit artifact,exactModule artifact) == key
-              && (unitString (moduleUnit (mi_module iface)),moduleNameString (moduleName (mi_module iface))) == key
-              && mi_hsc_src iface == HsSrcFile) $
-            throwIO (WorldInputsFailure WorldInputsCorrupt "World import candidate has a conflicting regular owner")
+              && (unitString (moduleUnit (mi_module iface)),moduleNameString (moduleName (mi_module iface))) == key) $
+            throwIO (WorldInputsFailure WorldInputsCorrupt "World import candidate has a conflicting owner")
+          unless (mi_hsc_src iface == HsSrcFile) $
+            throwIO (ExecutionSourceUnsupported key)
           case worldTypeEntryEvidence entry of
             evidence@(ModuleInterfaceEvidence proof) | isSourceOriginal (canonicalOrigin proof) -> do
               imports <- maybe (unsupported "candidate imports" key evidence) pure (canonicalSourceImports proof)
               unless (all (\(_,_,boot,_) -> not boot) imports) $
-                throwIO (WorldInputsFailure WorldInputsCorrupt "World import candidate has a SOURCE edge")
+                throwIO (ExecutionSourceUnsupported key)
               let edges = Set.toAscList (Set.fromList [(unit,name) | (_,name,_,Just unit) <- imports])
               unless (all (`Map.member` entries) edges) $
                 throwIO (WorldInputsFailure WorldInputsCorrupt "World import candidate lacks its exact TYPE association")
@@ -3194,8 +3196,9 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
           WorldInputsCorrupt -> WorldCellCorrupt)
   capturedRequests <- either (liftIO . fail) pure
     (capturedImportIntents (moduleDemandCapturedImports parsedDemand))
-  pendingImports <- liftIO (readWorldImportBasis (universeOriginalInputs universe) current facts verifiedDeclaration
-    capturedRequests parsedDemand `catch` importFailure)
+  pendingImports <- withHeldWorldSourceRefusal $ liftIO
+    (readWorldImportBasis (universeOriginalInputs universe) current facts verifiedDeclaration
+      capturedRequests parsedDemand `catch` importFailure)
   traceStage "import-basis-issued" []
   prefixImports <- liftIO $ case operation of
     WorldCellSource _ _ prefix _ _ _ -> worldCellPrefixLexicalOwners current prefix
