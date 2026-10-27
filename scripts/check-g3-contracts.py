@@ -20,11 +20,16 @@ class Rule:
     purpose: str
     paths: tuple[str, ...]
     patterns: tuple[str, ...]
+    allowed_paths: tuple[str, ...] = ()
 
 
-HASKELL = ("bridge/haskell/src/Tidepool/*.hs",
-           "bridge/haskell/execution-schema/Tidepool/*.hs")
-RUNTIME = ("tidepool/runtime/src/session/*.rs", "exomonad/actor/src/**/*.rs")
+HASKELL = ("bridge/haskell/src/Tidepool/**/*.hs",
+           "bridge/haskell/execution-schema/Tidepool/**/*.hs")
+RUNTIME = ("tidepool/runtime/src/session/**/*.rs", "exomonad/actor/src/**/*.rs")
+INTERNAL_MODULE = "bridge/haskell/src/Tidepool/StageNativeInventory/Internal.hs"
+# The accepted constructor fence names these four upper issuers exactly.
+INTERNAL_ISSUERS = tuple("bridge/haskell/src/Tidepool/" + name + ".hs" for name in (
+    "StageNativeInventory", "GhcPipeline", "CompilerProducts", "CertifiedProducts"))
 RULES = (
     Rule("G3-C01", "1.1,1.2", "delete legacy standing/projection APIs and witness definitions", HASKELL, (
         r"\b(?:CurrentOriginalInventory|currentOriginalBindingsExcept|keepPreparedTop|skippedFromRecovery|pprOriginalReferences|ownedPprOriginalReferences|pprOriginalBindings|ownedPprOriginalBindings|actualOriginalNamesRef|actualOriginalReferencesRef|completionExternalOriginals|completionExternalOriginalBindings|targetOriginalReferences)\b",
@@ -38,7 +43,12 @@ RULES = (
     )),
     Rule("G3-C02", "1.1", "keep native inventory below projection and recovery", (
         "bridge/haskell/src/Tidepool/StageNativeInventory.hs",
-    ), (r"\bimport\s+(?:qualified\s+)?Tidepool\.(?:ExecutionProjection|PreparedRecovery|GhcPipeline|CertifiedProducts|CompilerProducts)\b",)),
+        INTERNAL_MODULE,
+    ), (r"\bimport\s+(?:qualified\s+)?Tidepool\.(?:OriginalProductRoots|ExecutionProjection|PreparedRecovery|GhcPipeline|CertifiedProducts|CompilerProducts)\b",)),
+    Rule("G3-C02", "1.1", "limit inventory constructors to the four reviewed issuers", (
+        "bridge/haskell/**/*.hs",
+    ), (r"\bimport\s+(?:qualified\s+)?Tidepool\.StageNativeInventory\.Internal\b",),
+         allowed_paths=INTERNAL_ISSUERS),
     Rule("G3-C02", "1.1", "keep execution schema below exact scope", (
         "bridge/haskell/execution-schema/Tidepool/ExecutionSchema.hs",
     ), (r"\bimport\s+(?:qualified\s+)?Tidepool\.ExactScope\b",)),
@@ -48,8 +58,14 @@ RULES = (
     ), (
         r"\b(?:prior_nominal_member|prior_nominal_product)\b",
         r"\b(?:prior_program_product|receipt_source_member)\s*\(",
-        r"\bOption\s*<\s*(?:(?:::)?[A-Za-z_][A-Za-z_0-9]*\s*::\s*)*PriorNativeProductReference\b",
+        r"\bOption\s*<\s*(?:&\s*(?:'[A-Za-z_][A-Za-z_0-9]*\s+)?(?:mut\s+)?)?(?:(?:::)?[A-Za-z_][A-Za-z_0-9]*\s*::\s*)*PriorNativeProductReference\b",
     )),
+    # The transport row accessor has the same method name and owner argument,
+    # but returns borrowed Option<&Arc<_>>. Only this removed owned-result API
+    # in certified_products.rs is prohibited; this is not an impl-body parser.
+    Rule("G3-C03", "1.4", "delete the owned target_original selector", (
+        "tidepool/toolchain/src/certified_products.rs",
+    ), (r"\bfn\s+target_original\s*\(\s*&self\s*,\s*owner\s*:\s*&\s*(?:[A-Za-z_][A-Za-z_0-9]*\s*::\s*)*CachedHomeOwner\s*,?\s*\)\s*->\s*CertResult\s*<\s*Option\s*<\s*Arc\s*<\s*(?:[A-Za-z_][A-Za-z_0-9]*\s*::\s*)*ArtifactEntry\s*>\s*>\s*>",)),
     Rule("G3-C04", "2.1,2.2,2.3", "delete alternate return and cell lifecycle authority", RUNTIME, (
         r"\b(?:resume_superseded_classified|resume_superseded_value|accept_retired_return|restore_lexical_scope|publication_empty)\b",
         r"\bOwnerStamp\s*::\s*capture\b",
@@ -70,6 +86,7 @@ REQUIRED = (
     "tidepool/runtime/src/session/admission.rs",
     "tidepool/runtime/src/session/resident.rs",
     "tidepool/runtime/src/session/source_admission.rs",
+    INTERNAL_MODULE,
     "exomonad/actor/src/resident_actor/owned_workbench.rs",
 )
 
@@ -147,6 +164,8 @@ def check(root):
         source = (root / relative).read_text(encoding="utf-8")
         code = mask_noncode(source, relative.endswith(".hs"))
         for rule in rules:
+            if relative in rule.allowed_paths:
+                continue
             for pattern in rule.patterns:
                 for match in re.finditer(pattern, code):
                     # For the bounded struct pattern, report the forbidden field.

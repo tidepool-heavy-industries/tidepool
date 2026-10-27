@@ -4,7 +4,7 @@ load("@prelude//:rules.bzl", "filegroup", "export_file", "genrule", "sh_test")
 native_source_snapshot(
     name = "g3_contract_inputs",
     trees = [
-        ("//bridge/haskell:qualification_compiler_inputs", ""),
+        ("//bridge/haskell:g3_contract_haskell_sources", ""),
         ("//tidepool/toolchain:native_qualification_inputs", ""),
         ("//tidepool/runtime:native_qualification_inputs", ""),
         ("//exomonad/actor:native_qualification_inputs", ""),
@@ -82,6 +82,7 @@ native_source_snapshot(
         ("//:operator_test_sources", ""),
         ("//bridge/haskell:main_acceptance_script_tree", ""),
         ("//bridge/haskell:qualification_compiler_inputs", ""),
+        (":g3_contract_inputs", ""),
         ("//exomonad/examples/workspace:qualification_inputs", ""),
         ("//build/rust:qualification_inputs", ""),
         ("//build/package:qualification_inputs", ""),

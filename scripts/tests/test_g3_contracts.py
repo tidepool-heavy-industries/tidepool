@@ -3,7 +3,9 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -73,12 +75,97 @@ class G3ContractsTests(unittest.TestCase):
                                         "cpiDiagnostic = 1\nobsBindingsCount = 2\ncurrentOriginalProductBytes = mempty"), [])
 
     def test_lower_to_upper_imports_fail_in_owning_files(self):
-        for module in ("ExecutionProjection", "PreparedRecovery", "GhcPipeline", "CertifiedProducts", "CompilerProducts"):
+        for module in ("OriginalProductRoots", "ExecutionProjection", "PreparedRecovery", "GhcPipeline", "CertifiedProducts", "CompilerProducts"):
             with self.subTest(module=module):
                 hits = self.violations(checker.REQUIRED[0], f"import\n qualified\n Tidepool.{module} as Upper\n")
                 self.assertEqual([hit["rule"] for hit in hits], ["G3-C02"])
         self.write(checker.REQUIRED[0], "")
         self.assertEqual(self.violations(checker.REQUIRED[1], "import Tidepool.ExactScope (ExactScope)")[0]["rule"], "G3-C02")
+
+    def test_internal_leaf_cannot_import_upper_owners(self):
+        for module in ("OriginalProductRoots", "ExecutionProjection", "PreparedRecovery", "GhcPipeline", "CertifiedProducts", "CompilerProducts"):
+            with self.subTest(module=module):
+                hits = self.violations(checker.INTERNAL_MODULE, f"import {{-# SOURCE #-}} qualified\n Tidepool.{module}\n")
+                self.assertEqual([hit["rule"] for hit in hits], ["G3-C02"])
+
+    def test_only_the_four_accepted_issuers_can_import_internal(self):
+        imported = "import qualified Tidepool.StageNativeInventory.Internal as Inventory\n"
+        for relative in checker.INTERNAL_ISSUERS:
+            with self.subTest(issuer=relative):
+                self.assertEqual(self.violations(relative, imported), [])
+        for relative in ("bridge/haskell/src/Tidepool/OriginalProductRoots.hs",
+                         "bridge/haskell/src/Tidepool/TypedSegment/Source.hs",
+                         "bridge/haskell/test-source-boot/fixtures/OptionalSupport.hs",
+                         "bridge/haskell/lib/Tidepool/Double.hs",
+                         "bridge/haskell/examples/model-turns/Coordination.hs"):
+            with self.subTest(importer=relative):
+                hits = self.violations(relative, imported)
+                self.assertEqual([(hit["file"], hit["rule"]) for hit in hits], [(relative, "G3-C02")])
+                self.write(relative, "")
+
+    def test_nested_legacy_implementations_and_runtime_test_helpers_are_checked(self):
+        for relative, source, rule in (
+                ("bridge/haskell/src/Tidepool/HomeProducts/Internal.hs", "keepPreparedTop value = value", "G3-C01"),
+                ("bridge/haskell/execution-schema/Tidepool/Nested/Schema.hs", "type PriorHomeGroup = (Int, Int)", "G3-C01"),
+                ("tidepool/runtime/src/session/prepared/closed.rs", "fn resume_superseded_value() {}", "G3-C04"),
+                ("tidepool/runtime/src/session/recovery_store/tests/owner.rs", "publication_empty: bool", "G3-C04")):
+            with self.subTest(relative=relative):
+                hits = self.violations(relative, source)
+                self.assertEqual([(hit["file"], hit["rule"]) for hit in hits], [(relative, rule)])
+                self.write(relative, "")
+
+    def snapshot_root(self):
+        # Native execution must inspect its declared resource, never the checkout
+        # outside that tree. Direct Python execution uses the same source layout.
+        return Path(os.environ.get("TIDEPOOL_SCRIPT_TEST_ROOT", SCRIPTS.parent))
+
+    def test_script_test_root_declares_and_checks_nested_test_and_example_sources(self):
+        snapshot = self.snapshot_root()
+        representatives = (
+            "bridge/haskell/src/Tidepool/TypedSegment/Source.hs",
+            "bridge/haskell/test-source-boot/SourceBootCases.hs",
+            "bridge/haskell/test-source-boot/fixtures/OptionalSupport.hs",
+            "bridge/haskell/examples/model-turns/ContextWorkflow.hs",
+            "bridge/haskell/examples/model-turns/Coordination.hs",
+            "tidepool/runtime/src/session/prepared/closed.rs",
+            "tidepool/runtime/src/session/recovery_store/owner.rs",
+            "exomonad/actor/src/resident_actor/owned_workbench/model_tests.rs",
+        )
+        for relative in representatives:
+            with self.subTest(relative=relative):
+                self.assertTrue((snapshot / relative).is_file(), f"missing declared snapshot input: {relative}")
+        try:
+            _, checked = checker.check(snapshot)
+        except checker.MissingInputs as error:
+            # This checkpoint's production migrations are incomplete. The input
+            # gate still refuses them; its report must include all present paths.
+            checked = error.report["checked_inputs"]
+        expected = {p.relative_to(snapshot).as_posix()
+                    for directory, suffix in (("bridge/haskell", "*.hs"),
+                                              ("tidepool/runtime/src/session", "*.rs"),
+                                              ("exomonad/actor/src", "*.rs"))
+                    for p in (snapshot / directory).rglob(suffix) if p.is_file()}
+        expected.update(("tidepool/toolchain/src/certified_products.rs",
+                         "tidepool/toolchain/src/declaration_context.rs"))
+        self.assertEqual(set(checked), expected)
+        self.assertTrue(set(representatives) <= set(checked))
+
+    def test_declared_snapshot_importer_mutants_fail_at_the_inserted_import(self):
+        snapshot = self.snapshot_root()
+        for relative in ("bridge/haskell/src/Tidepool/CompilerRequest.hs",
+                         "bridge/haskell/src/Tidepool/TypedSegment/Source.hs",
+                         "bridge/haskell/test-source-boot/fixtures/OptionalSupport.hs"):
+            with self.subTest(relative=relative):
+                source = (snapshot / relative).read_text()
+                first_import = re.search(r"^import\b", source, re.MULTILINE)
+                self.assertIsNotNone(first_import)
+                offset = first_import.start()
+                mutation = source[:offset] + "import Tidepool.StageNativeInventory.Internal\n" + source[offset:]
+                hits = self.violations(relative, mutation)
+                fence = [hit for hit in hits if hit["purpose"] == "limit inventory constructors to the four reviewed issuers"]
+                self.assertEqual([(hit["file"], hit["line"], hit["rule"]) for hit in fence],
+                                 [(relative, source.count("\n", 0, offset) + 1, "G3-C02")])
+                self.write(relative, "")
 
     def test_import_rule_is_scoped_to_owner(self):
         self.assertEqual(self.violations("bridge/haskell/src/Tidepool/Other.hs", "import Tidepool.ExactScope\nimport Tidepool.GhcPipeline"), [])
@@ -87,7 +174,10 @@ class G3ContractsTests(unittest.TestCase):
         for source in ("fn prior_nominal_member() {}", "fn prior_nominal_product() {}",
                        "self.prior_program_product\n (ordinal)", "receipt_source_member(query)",
                        "fn lookup() -> Option<PriorNativeProductReference> {}",
-                       "fn lookup() -> Option<crate::certified_products::PriorNativeProductReference> {}"):
+                       "fn lookup() -> Option<crate::certified_products::PriorNativeProductReference> {}",
+                       "fn lookup() -> Option<&PriorNativeProductReference<'_>> {}",
+                       "fn lookup<'a>() -> Option<&'a crate::PriorNativeProductReference<'a>> {}",
+                       "fn lookup() -> Option<&'static mut crate::PriorNativeProductReference<'static>> {}"):
             with self.subTest(source=source):
                 self.assertEqual(self.violations(checker.REQUIRED[2], source)[0]["rule"], "G3-C03")
 
@@ -100,6 +190,19 @@ class G3ContractsTests(unittest.TestCase):
                 if let Some(child) = import.current_source_child(entries) { use_child(child); }
             }
         """), [])
+
+    def test_removed_owned_selector_fails_but_borrowed_transport_accessor_passes(self):
+        owned = """pub(crate) fn target_original(
+            &self, owner: &CachedHomeOwner,
+        ) -> CertResult<Option<Arc<crate::artifact_inventory::ArtifactEntry>>> { todo!() }
+        """
+        self.assertEqual(self.violations(checker.REQUIRED[2], owned)[0]["rule"], "G3-C03")
+        borrowed = """pub(crate) fn target_original(
+            &self, owner: &tidepool_repr::execution_schema::CachedHomeOwner,
+        ) -> Option<&Arc<ArtifactEntry>> { self.target_original.get(owner) }
+        """
+        self.assertEqual(self.violations(checker.REQUIRED[2], borrowed), [])
+        self.assertEqual(self.violations(checker.REQUIRED[3], borrowed), [])
 
     def test_deleted_lifecycle_routes_fail(self):
         for source in ("self.resume_superseded_classified(input)", "fn resume_superseded_value() {}",
@@ -153,6 +256,11 @@ class G3ContractsTests(unittest.TestCase):
         (self.root / checker.REQUIRED[0]).unlink()
         self.write("bridge/haskell/src/Tidepool/Other.hs", "")
         with self.assertRaisesRegex(ValueError, "missing required input.*StageNativeInventory"):
+            checker.check(self.root)
+
+    def test_internal_module_is_required_even_if_public_leaf_exists(self):
+        (self.root / checker.INTERNAL_MODULE).unlink()
+        with self.assertRaisesRegex(checker.MissingInputs, "missing required input.*StageNativeInventory/Internal.hs"):
             checker.check(self.root)
 
     def test_empty_selector_refuses_instead_of_checking_zero_files(self):
