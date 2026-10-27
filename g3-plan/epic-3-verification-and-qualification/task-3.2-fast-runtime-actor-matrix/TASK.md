@@ -1,0 +1,132 @@
+# Task 3.2 — Return, settlement and task-loss oracle
+
+Status: Draft. Parent: [Epic 3](../EPIC.md).
+Dependencies: design alongside 2.1–2.3; their integrated candidate for acceptance.
+Parcel: [3.2.1 generated lifecycle histories](subtask-3.2.1-generated-lifecycle-histories/SUBTASK.md)
+owns the independent obligation model and deterministic handoff schedules used by
+these same production-entry tests.
+
+## Owned paths and read-only contracts
+
+tidepool/runtime/src/session/activation_input_tests/superseded_execution.rs:
+634–940; exomonad/actor/src/resident_actor/owned_workbench/model_tests.rs;
+resident_tools.rs tests (1929 onward); adjacent real Haskell fixtures and
+generated build declarations. Read admission.rs:3171–3217, 3410–3452, 5178–5330,
+owned workbench dispatch, actual generation publication and replay owner.
+Read exomonad/actor/lifecycle-tests.md: a component publication decision does
+not establish hosted Reload.
+
+## Required production-entry test interfaces
+
+Add these exact unit selectors under owned_workbench::model_tests:
+
+- g3_supersession_publication_and_tail_matrix
+- g3_retired_execution_rejects_new_admission_and_after_tool
+- g3_execution_drop_cleanup_without_observer_checkout
+- g3_execution_cleanup_failure_retains_uncertainty
+
+Each drives actual dispatch_owned_workbench/its production entry rather than a
+standalone state enum. A small scenario table may share immutable prepared
+fixtures; fresh machines and real source/admission issuers own each run.
+Reference expectations come from the scenario's writes/effects/unrun items, not
+from the implementation's flags. Keep explicit coverage counts for every row.
+
+## Matrix and observations
+
+1. Direct, ScopeRun and Green reload; root completion remains affine and children
+   carry only CheckedItemBorrow (no root completion clone). Pure suffix, throwing suffix, cancellation and another
+   already-prepared suffix suspension each consume only the authorized return.
+2. Complete bindingless return -> Committed/GenerationReset. Prior authored
+   declaration/value/accepted host write -> rejected publication with real names.
+   reload; trailing unit -> Rejected/NotRun and zero invented discarded writes.
+   Earlier expression observations must not create authored-write receipts.
+3. Fake Right ReloadOutcome, foreign execution, stale source and refused
+   retirement do not grant return. Refusal occurs before consuming the hole.
+   No fresh compilation/mount/after_tool or automatic rebinding to B.
+4. Nonempty checkpoint capture before reload/failure; late cancellation during
+   commit; repeated finalization. One continuation drain, exact owned checkpoint
+   retirement, no DeadScope and no duplicate after_tool frame.
+5. Actual task destruction with N parked holes, zero holes after last resume,
+   an unaccepted `PrivateHostBindingLease` (`HostInputRetirement` before Step 4,
+   `ARGON-R3-02`), a nonempty checkpoint boundary before `begin_workbench_finalization`
+   (`ARGON-R3-04`), and completion mailbox loss. Confirm cleanup autonomously
+   before any observer checkout can trigger reaping. Assert scopes, roots,
+   staged interfaces and checkpoint/source leases settled (`ARGON-R3-03`).
+6. Queue/checkout failure, missing session, interrupted cleanup and retry retain
+   Unconfirmed plus remaining obligations. Earlier sleep expiry/continuing
+   publication cannot mask later uncertainty. Normal completion schedules no
+   extra drop cleanup.
+7. Same execution retry returns its terminal result and committed reload receipt;
+   no second reload effect or successor generation is produced.
+8. Cleanup rejects a stale stored owner epoch and another execution's scope/hole
+   even in the same live session. Test ordinary pre-reload abandonment separately
+   from proof-validated supersession. Panic during cleanup must run the specified
+   unwind teardown or retain observable Unconfirmed; it cannot silently skip reap.
+   Exercise the lock protocol's contested empty-program/retirement boundaries,
+   without claiming a source lock-order inversion alone proves reachable deadlock.
+
+A5-03/04 cases are mandatory within this matrix: Scope-under-Green and
+Green-under-Scope; ordinary child entry after parent completion in the same drive;
+reload refusal from that completed parent; checkpoint validation failure and panic
+with the disposal token still owned for retry; exact execution cleanup isolation
+when another execution shares the source and retains a pending host write.
+
+The [R6 type migrations](../../reviews/astra/round-6-type-contract-review.md)
+must preserve their existing transition/refusal controls: private host acceptance
+calls the fallible lease accept before disarming cleanup; a refused acceptance
+retains the obligation. Checkpoint tokens retain canonical issued spelling and
+foreign-namespace/unavailable/wrong-session/phase distinctions. Exercise both
+Open and Freezing publication windows, and an independently delivered checkpoint
+followed by boundary failure (already-published custody stays published). The
+captured-scope record must identify its actual detached capsule, not its parent.
+Extend the owning focused controls where these cases fit; do not duplicate the
+full dispatch matrix solely for renamed fields.
+
+Preserve the suffix's real failure and operation receipt when cleanup fails.
+Observe resource release through owner completion plus independent state, not
+Arc counts. Do not wait for a subsequent unrelated cell to hide delayed cleanup.
+
+## Executable gates
+
+In addition to the fixed regression rows, 3.2.1 generates short histories and
+checks each issued obligation after intermediate transfers/refusals. An accepted
+mount or published checkpoint is a legitimate transfer, not a leak; failed
+cleanup retains explicit responsibility. Compare against independent registry,
+hole, pending-write and receipt observations, not just the new lifecycle flags.
+Keep sequential transition claims separate from the controlled race schedules.
+The parent's existing four selectors host this coverage; no separate general
+state-machine framework or production obligation registry is introduced.
+
+New selectors (to be implemented; not passing evidence):
+
+```sh
+swarm-build just test-lib exomonad-actor --exact resident_actor::owned_workbench::model_tests::g3_supersession_publication_and_tail_matrix --expected-count 1
+swarm-build just test-lib exomonad-actor --exact resident_actor::owned_workbench::model_tests::g3_retired_execution_rejects_new_admission_and_after_tool --expected-count 1
+swarm-build just test-lib exomonad-actor --exact resident_actor::owned_workbench::model_tests::g3_execution_drop_cleanup_without_observer_checkout --expected-count 1
+swarm-build just test-lib exomonad-actor --exact resident_actor::owned_workbench::model_tests::g3_execution_cleanup_failure_retains_uncertainty --expected-count 1
+```
+
+Also run 2.1's four runtime controls and compile the joined consumers:
+
+```sh
+swarm-build just build //exomonad/actor:exomonad_actor_unit_tests //exomonad/host:exomonad_host //exomonad/host:exomonad_host_unit_tests
+swarm-build just test-native //exomonad/actor:actor_notebook_contract_tests
+```
+
+The named notebook cohort supplies required Rooted resources and owns its five
+selectors: do not append filters. Runtime unit commands compile its cfg(test)
+target separately; host compilation does not cover it. These are component/cluster
+gates, not frozen hosted qualification. Record actual duration and resources.
+
+## Deletion, sensitivity and independent review
+
+Remove old hole-specific/empty-checkpoint workaround tests after moving their
+meaningful obligations to the new owner. No fixture writes private state to
+simulate committed retirement. No new test-only privilege issuer.
+
+Reviewer removes/disables the zero-hole cleanup trigger or selected-item seal
+in an isolated mutant and requires the intended test to fail. Test genuine task
+destruction, not only setting a cancellation flag. Cover task-to-mailbox transfer
+and cloned stale contexts. Replay guarantees after process crash remain task 3.3;
+the in-process matrix must not claim them.
+

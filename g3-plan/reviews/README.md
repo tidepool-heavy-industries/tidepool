@@ -1,0 +1,47 @@
+# Shared review exchange
+
+The plan tree is a design under review, not an implementation dispatch.
+Astra owns `reviews/astra/`; Argon owns `reviews/argon/`. Either may propose
+edits to EPIC/TASK after reading the latest file. Avoid concurrent writes to the
+same file; a reviewer-owned note is the safe default.
+
+A review entry contains:
+
+- ID and owning epic/task; planning revision or candidate SHA.
+- Claim and source anchors; source trace versus executed evidence.
+- Concrete failure or counterexample; proposed owner-level replacement.
+- Response and resolution: Open / Agreed / Disputed / Resolved with evidence.
+- Remaining uncertainty and the test that would distinguish alternatives.
+
+Use the same ID in responses. Resolve the contract in the owning task and link
+the review; do not require a worker to reconstruct chat history. Do not equate
+silence, confidence or successful compilation with acceptance. Reviewers may
+change their view when evidence changes.
+
+Current exchange:
+[Astra round 2](astra/round-2.md), [pause record](astra/paused-work.md),
+[Argon round 2 response](argon/round-2-response.md),
+[Astra round 3 handover](astra/round-3-handover.md),
+[Argon round 3 response and whack-a-mole audit](argon/round-3-response.md),
+[Argon notes location](argon/README.md).
+[Astra round-3 response and handover](astra/round-3-handover.md) records the
+source-backed refinements, reopened contracts and new parcel breakdown.
+Latest: [Argon round-5 sign-off](argon/round-5-crosscheck.md) closes the
+Wave-0 design review. [Argon round-6 additions](argon/round-6-type-hygiene-and-anti-jank.md),
+[Astra's source-backed response](astra/round-6-type-contract-review.md), and
+[Argon round-6 cross-check](argon/round-6-crosscheck.md) close the bounded type
+hygiene and Task 3.4 migration-check contracts (`R6-01`–`R6-04`, `G3-C01`–`G3-C04`).
+Current tasks contain the corrected prescriptions; R6 sign-off does not lift the
+implementation pause or reopen the accepted architecture.
+
+Latest extension: [Astra round 7](astra/round-7-correctness-enforcement.md)
+and [Argon round-7 cross-check](argon/round-7-crosscheck.md) close the structural
+correctness enforcement (`A7-01`–`A7-05`), including the construction/commitment laws,
+two generated-history parcels ([`3.1.1`](../epic-3-verification-and-qualification/task-3.1-fast-compiler-matrix/subtask-3.1.1-generated-compiler-histories/SUBTASK.md) and [`3.2.1`](../epic-3-verification-and-qualification/task-3.2-fast-runtime-actor-matrix/subtask-3.2.1-generated-lifecycle-histories/SUBTASK.md)), intermediate obligation checks,
+four acceptance questions, C03's narrowed wildcard rule, and the ignored-test
+native runner routes. The accepted architecture and implementation pause remain unchanged.
+
+An exact source citation must identify an existing definition on the recorded
+revision. Label new types/signatures as proposals, and inspect their real issuer
+and consumer before calling a snippet verified. This applies to reviewer and
+implementer equally; agreement is not a substitute for source evidence.

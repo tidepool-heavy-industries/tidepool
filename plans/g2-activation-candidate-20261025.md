@@ -1,6 +1,6 @@
 # G2 fixture closure and Persona admission
 
-Active implementation follows [G2 structural consolidation](g2-structural-consolidation-20261026.md).
+Implementation is paused for the shared [structural design review](../g3-plan/README.md).
 Its owner refactors and compositional gates precede the remaining qualification
 work below; earlier component passes do not qualify this consolidation.
 

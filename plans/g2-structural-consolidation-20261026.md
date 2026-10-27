@@ -1,8 +1,12 @@
 # G2 structural consolidation
 
+**Superseded first draft; implementation is paused.** The shared design and
+review now live in [g3-plan](../g3-plan/README.md). This document preserves the
+first draft for comparison; its dispatch instructions are not active.
+
 Accepted implementation base: `c07fc9f4674ff8592bd118bbf4ced0691d1e22ec`.
 Evidence: `/srv/swarm/evidence/inanna/g2-final-qualification-20261026/consolidation/`.
-This is the active implementation plan. G2 remains unqualified.
+G2 remains unqualified.
 
 ## Acceptance contract
 
