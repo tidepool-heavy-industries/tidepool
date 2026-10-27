@@ -117,6 +117,9 @@ import Tidepool.TypedSegment.Source
   ( rewriteParsedSegmentRoot, moduleDemandHasBashQuotes, moduleInputOccurrencesWithBash, lowerModuleBashQuotes, moduleImportRequests, prepareSegmentDemand, prepareModuleDemand
   , ParsedModuleDemand, moduleDemandCapturedImports, segmentModuleDemand, moduleDemandMatchesSource, annotateModuleDemand, projectRefinedDemandImports, ObservationOperand(..), validateObservationContribution
   , SegmentDemandScope, newSegmentDemandScope, updateSegmentDemandScope, associateSegmentDemandName )
+import Tidepool.BashQuote
+  ( BashQuoteProducerObservation, observeFreshBashQuoteInterface, observeAdmittedBashQuoteInterface
+  , bashQuoteProducerDependencies, bashQuoteRequiredOwners )
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), SourceRejection(..), InputRejection(..), DependencyLoadFailure(..), dependencyDiagnostic, renderDiag, spanOf)
 import GHC.Data.FastString (unpackFS, mkFastString)
 import GHC.Fingerprint.Type (Fingerprint)
@@ -5099,6 +5102,27 @@ observationSummary (LoadedObservation loaded) = loadedSummary loaded
 observationSummary (CanonicalObservation summary _) = summary
 observationSummary (HydratedObservation summary _ _) = summary
 
+observationInterface :: ModuleObservation -> ModIface
+observationInterface (LoadedObservation loaded) = hm_iface (finalizedHomeModInfo (loadedFinalized loaded))
+observationInterface (CachedObservation _ entry) = hm_iface (finalizedHomeModInfo (payloadFinalized (gmePayload entry)))
+observationInterface (CanonicalObservation _ input) = hm_iface (canonicalOriginalHome input)
+observationInterface (HydratedObservation _ home _) = hm_iface home
+
+observationBashQuoteInterface :: HscEnv -> ModuleObservation -> IO (Maybe BashQuoteProducerObservation)
+observationBashQuoteInterface environment observation = case observation of
+  LoadedObservation loaded -> acquired (loadedAcquisition loaded)
+  CachedObservation _ entry -> acquired $ case gmePayload entry of
+    ValidationOnly _ _ acquisition -> acquisition
+    ExecutableProduct product' -> productAcquisition product'
+  CanonicalObservation _ input -> admitted (canonicalOriginalProof input)
+  HydratedObservation _ _ candidate -> admitted (admittedCandidateProof candidate)
+  where
+    interface = observationInterface observation
+    admitted proof = observeAdmittedBashQuoteInterface environment (ModuleInterfaceAdmission proof) interface
+    acquired (FreshCompletion (FreshSourceAdmission owner kind source _) _) =
+      pure (observeFreshBashQuoteInterface owner kind source interface)
+    acquired (ReusedCanonical original) = admitted (admittedOriginalProof original)
+
 observationFacts :: ModuleObservation -> IO ModuleFacts
 observationFacts (CachedObservation _ entry) = pure (payloadFacts (gmePayload entry))
 observationFacts (LoadedObservation loaded) = pure (loadedFacts loaded)
@@ -7231,13 +7255,19 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               -- Sibling identities precede lowering even for native cycles.
               (siteEnvironment,preparedNormallyReusable,preparedReusable,observations') <- acquirePreparationEnvironment finalizedObservations
               facts <- liftIO (mapM observationFacts observations')
+              quoteObservations <- liftIO (mapM (observationBashQuoteInterface certifiedEnv) observations')
               -- Fresh Core and admitted native outlines retain defining owners,
               -- including dictionaries and reexports. All source owners have
               -- been checked; this closure selects only fresh STG work.
               forceValidationOnly <- liftIO (lookupEnv "TIDEPOOL_TEST_FORCE_VALIDATION_ONLY")
-              let referencesByMod = Map.fromList
+              let quoteDependencies = bashQuoteProducerDependencies targetOwner (catMaybes quoteObservations)
+                  referencesByMod = Map.fromList
                     [ (ms_mod_name (observationSummary observation), Set.fromList
-                        [moduleName owner | owner <- Set.toList (moduleFactReferences fact)
+                        [moduleName owner | owner <- Set.toList (Set.unions
+                          [ moduleFactReferences fact
+                          , Set.fromList [owner | name <- concatMap availNames (mi_exports (observationInterface observation))
+                              , Just owner <- [nameModule_maybe name]]
+                          , Map.findWithDefault Set.empty (ms_mod (observationSummary observation)) quoteDependencies ])
                           , isHomeUnit (hsc_home_unit certifiedEnv) (moduleUnit owner)])
                     | (observation, fact) <- zip observations' facts ]
                   -- Source validity still covers all imports. Prepared reuse
