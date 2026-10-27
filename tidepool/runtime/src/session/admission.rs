@@ -3037,6 +3037,9 @@ impl RuntimeCheckedReturnOwner {
         private_state: &PrivateExecutionState,
     ) -> bool {
         execution.owner_epoch == execution.owner.epoch()
+            && Arc::ptr_eq(&prefix.admission.owner, &execution.owner)
+            && prefix.admission.owner_epoch == execution.owner_epoch
+            && prefix.admission.session == execution.session
             && execution.final_intent.get().is_none()
             && private_state.phase == PrivateExecutionPhase::Open
             && prefix.admission.digest() == self.admission_digest
@@ -3085,6 +3088,7 @@ impl PrivateExecutionAdmission {
         .ok_or(super::SessionTransitionReason::WrongPhase)?;
         let state = prefix.state.lock();
         let private_state = self.state.lock();
+        prefix.settled.checkpoint()?;
         let CellPhase::Parked(running) = &state.phase else {
             return Err(super::SessionTransitionReason::WrongPhase.into());
         };
@@ -3102,6 +3106,18 @@ impl PrivateExecutionAdmission {
             return Err(super::SessionTransitionReason::OwnerChanged.into());
         }
         session.validate_lexical_scope_lease(self.private_scope(), &self.scope_lease)?;
+        if !state.snapshot().is_current_predecessor_locked(
+            &prefix.admission,
+            session,
+            self.private_scope(),
+            Some(&private_state),
+        ) {
+            return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
+        }
+        state
+            .snapshot()
+            .scoped_inputs
+            .validate_item(session, running.execution.item())?;
         prefix.admission.with_open_sources(|| ())?;
         Ok(selected)
     }

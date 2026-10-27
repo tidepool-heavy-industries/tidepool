@@ -805,12 +805,21 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
             .unwrap(),
         ResidentOutcome::SupersededReturn { .. }
     ));
+    assert!(matches!(
+        resident.resume_classified(sibling_hole.clone(), (), &mut |_| {}),
+        Err(ResidentResumeError::Rejected(_))
+    ));
+    assert_eq!(resident.parked_holes(), vec![sibling_hole.cont_id()]);
     assert!(
         resident
-            .resume_classified(sibling_hole, (), &mut |_| {})
+            .settle_superseded_private_execution(&sibling, &proof)
             .is_err(),
-        "ordinary sibling capture still needs open source"
+        "a rejected return still owns its affine completion"
     );
+    assert!(resident
+        .abort(sibling_hole.cont_id(), "retired sibling".into())
+        .is_err());
+    assert!(resident.parked_holes().is_empty());
     resident
         .settle_superseded_private_execution(&first, &proof)
         .unwrap();
@@ -838,7 +847,20 @@ fn source_retirement_without_selected_return_does_not_authorize_capture() {
         Err(ResidentResumeError::Rejected(_))
     ));
     assert_eq!(resident.parked_holes(), vec![hole.cont_id()]);
-    assert!(resident.resume_classified(hole, (), &mut |_| {}).is_err());
+    assert!(matches!(
+        resident.resume_classified(hole.clone(), (), &mut |_| {}),
+        Err(ResidentResumeError::Rejected(_))
+    ));
+    assert!(
+        resident
+            .settle_superseded_private_execution(&execution, &proof)
+            .is_err(),
+        "a rejected return must be aborted before private retirement"
+    );
+    assert!(resident
+        .abort(hole.cont_id(), "no selected return".into())
+        .is_err());
+    assert!(resident.parked_holes().is_empty());
     assert!(matches!(
         resident
             .settle_superseded_private_execution(&execution, &proof)
