@@ -4602,6 +4602,11 @@ selectPhaseInterfaceInputs environment (ModulePhaseInputs finalized _) available
             (homeInterfaceUsageOwners environment (hm_iface home) ++ pending)
       | otherwise = Left (InterfaceInputMissing owner)
 
+data LoadHomeRestorePhase
+  = MakeModuleFrontend !ModSummary
+  | CheckedModuleFrontend !ModSummary
+  | AfterLoadBarrier
+
 -- | The seam values for one run, derived from the downsweep graph.
 data CompilePlan = CompilePlan
   { cpLoadGraph :: ModuleGraph
@@ -6512,9 +6517,73 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     let memoPhaseProducts = Map.fromList
           [(moduleName owner,payloadFinalized (gmePayload entry))
           | (owner,entry) <- Map.toAscList validatedMemo]
-        beforeModule summary = do
+        sourceDependentOwners = Set.fromList
+          [ms_mod summary | node@(ModuleNode _ summary) <- mgModSummaries' modGraphRaw
+            , mkNodeKey node `Set.member` sourceDependents]
+        ordinarySourceSummaries = Map.fromListWith (++)
+          [(ms_mod summary,[summary]) | ModuleNode _ summary <- mgModSummaries' modGraphRaw
+            , ms_hsc_src summary == HsSrcFile]
+        plannedBootNodes = Set.fromList
+          [mkNodeKey node | node@(ModuleNode _ summary) <- mgModSummaries' loadGraph
+            , ms_hsc_src summary == HsBootFile]
+        observedBootNodes = Set.fromList
+          [mkNodeKey node | node@(ModuleNode _ summary) <- mgModSummaries' modGraphRaw
+            , ms_hsc_src summary == HsBootFile]
+        loadNodes = Set.fromList (map mkNodeKey (mgModSummaries' loadGraph))
+        refuseHome owner
+          | pvWorldOnly variant = throwIO WorldCellCorrupt
+          | otherwise = throwIO (CompletedModuleHomeMismatch owner)
+        makeBootOwned phase owner = case phase of
+          MakeModuleFrontend summary ->
+            let current = mkNodeKey (ModuleNode [] summary)
+                boot = NodeKey_Module (ModNodeKeyWithUid
+                  (GWIB (moduleName owner) IsBoot) (toUnitId (moduleUnit owner)))
+            in ms_hsc_src summary == HsSrcFile
+              && current `Set.member` loadNodes
+              && current `Set.member` sourceDependents
+              && owner `Set.member` sourceDependentOwners
+              && boot `Set.member` plannedBootNodes
+              && boot `Set.member` observedBootNodes
+          CheckedModuleFrontend _ -> False
+          AfterLoadBarrier -> False
+        restoreAuthoritativeHome phase environment (name,home) = do
+          let iface = hm_iface home
+              owner = mi_module iface
+              summaries = Map.findWithDefault [] owner ordinarySourceSummaries
+              install selected = pure (hscUpdateHPT
+                (\table -> addToHpt table name selected) environment)
+          unless (name == moduleName owner && mi_hsc_src iface == HsSrcFile
+              && moduleUnit owner == homeUnitAsUnit (hsc_home_unit environment)
+              && (not (pvWorldOnly variant) || length summaries == 1)) (refuseHome owner)
+          case lookupHpt (hsc_HPT environment) name of
+            Nothing -> case phase of
+              AfterLoadBarrier -> install home
+              MakeModuleFrontend _ -> pure environment
+              CheckedModuleFrontend _ -> pure environment
+            Just previous -> do
+              unless (mi_module (hm_iface previous) == owner) (refuseHome owner)
+              case mi_hsc_src (hm_iface previous) of
+                -- Make may expose a boot HMI before the ordinary member of a
+                -- SOURCE cycle. Its interface cannot equal the retained
+                -- ordinary interface; this actual planned phase owns it.
+                HsBootFile | makeBootOwned phase owner -> pure environment
+                HsSrcFile -> do
+                  unless (sameWorldCellHome previous home) (refuseHome owner)
+                  if owner `Set.member` sourceDependentOwners
+                    then pure environment
+                    else install home {hm_linkable=hm_linkable previous}
+                _ -> refuseHome owner
+        restoreAuthoritativeLoadHomes completed phase environment = do
+          let finalizedByName = Map.withoutKeys (Map.map finalizedHomeModInfo completed) acceptedNames
+              memoByName = Map.fromList
+                [(moduleName owner,home) | (owner,home) <- Map.toAscList selectedLoadHomes
+                  , moduleName owner `Map.notMember` acceptedCandidates]
+              authoritative = Map.union finalizedByName memoByName
+          foldM (restoreAuthoritativeHome phase) environment (Map.toAscList authoritative)
+        beforeModule phase summary = do
           completed <- liftIO (readIORef finalizedModulesRef)
-          currentPhase <- getSession
+          currentPhase <- getSession >>= liftIO . restoreAuthoritativeLoadHomes completed (phase summary)
+          setSession currentPhase
           let selected owner = do
                 product' <- Map.lookup (moduleName owner) completed <|> Map.lookup (moduleName owner) memoPhaseProducts
                 home <- lookupHpt (hsc_HPT currentPhase) (moduleName owner)
@@ -6636,7 +6705,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               -- Never mutate or reuse the outer Ghc Session from a load hook.
               session <- Session <$> newIORef env
               reflectGhc (do
-                beforeModule summaryC
+                beforeModule MakeModuleFrontend summaryC
                 current <- getSession
                 parsed <- if ms_mod summaryC == targetOwner then pure (matchedImportDriver matchedImports)
                   else parseModule summaryC
@@ -6846,42 +6915,20 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         Succeeded -> do
           getSession >>= liftIO . validateCandidateHomeInterfaces
           current <- getSession
-          -- Make prunes homes outside its deferred load graph. Restore the
-          -- validated memo and canonical selections, preserving current SOURCE details
-          -- knots and executable capacity that Make installed or retied.
-          let restoreMemoHome home homes =
-                let name = moduleName (mi_module (hm_iface home))
-                in case lookupHpt homes name of
-                  Just _ -> homes
-                  Nothing -> addToHpt homes name home
-          setSession (hscUpdateHPT (\homes -> foldr restoreMemoHome homes
-            (Map.elems selectedLoadHomes)) current
-              {hsc_mod_graph=mapMG restoreFreshSource (hsc_mod_graph current)})
+          -- Restore ordinary authoritative details before another consumer can
+          -- force Make's interface-only knots. SOURCE owners retain Make's
+          -- current reties; only this completed barrier restores missing homes.
+          completed <- liftIO (readIORef finalizedModulesRef)
+          restored <- liftIO (restoreAuthoritativeLoadHomes completed AfterLoadBarrier current)
+          setSession restored {hsc_mod_graph=mapMG restoreFreshSource (hsc_mod_graph restored)}
           cpAfterLoad plan freshIngress
-          -- Make can replace a successful source home with an interface-only
-          -- details knot. World completion retains the actual finalized source
-          -- owner before any declaration or native consumer observes it.
-          when (pvWorldOnly variant) $ do
-            finalized <- liftIO (readIORef finalizedModulesRef)
-            current <- getSession
-            completed <- liftIO $ foldM (\environment (name,source) -> do
-              let home = finalizedHomeModInfo source
-                  iface = hm_iface home
-                  owner = mi_module iface
-                  summaries = [summary | ModuleNode _ summary <- mgModSummaries' modGraphRaw
-                    , ms_mod summary == owner, ms_hsc_src summary == HsSrcFile]
-              unless (name == moduleName owner && mi_hsc_src iface == HsSrcFile
-                  && moduleUnit owner == homeUnitAsUnit (hsc_home_unit environment)
-                  && length summaries == 1) (throwIO WorldCellCorrupt)
-              selected <- case lookupHpt (hsc_HPT environment) name of
-                Nothing -> pure home
-                Just previous -> do
-                  unless (sameWorldCellHome previous home
-                      && mi_hsc_src (hm_iface previous) == HsSrcFile) (throwIO WorldCellCorrupt)
-                  pure home {hm_linkable=hm_linkable previous}
-              pure (hscUpdateHPT (\table -> addToHpt table name selected) environment))
-              current (Map.toList finalized)
-            setSession completed
+          -- Plan-owned hydration can replace same-identity support homes, and
+          -- fresh provider preparation can finish more source homes. Apply the
+          -- same owner after that transition before completion observes them.
+          completedAfterPlan <- liftIO (readIORef finalizedModulesRef)
+          afterPlan <- getSession
+          settled <- liftIO (restoreAuthoritativeLoadHomes completedAfterPlan AfterLoadBarrier afterPlan)
+          setSession settled
           pending <- liftIO (readIORef pendingFinalizationsRef)
           quotes <- liftIO (readIORef frontendQuasiQuotesRef)
           unless (Map.null pending && Map.null quotes) $
@@ -7280,7 +7327,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           (observations, results, preparedModules, mReachable) <- case bodyTier of
             OptimizeEveryModule -> do
               finalizedObservations <- forM (zip summaries interfaceUses) $ \(modSum, interfaceUse) -> do
-                beforeModule modSum
+                beforeModule CheckedModuleFrontend modSum
                 let name = ms_mod_name modSum
                 case Map.lookup name acceptedCandidates of
                   Just candidate -> do
@@ -7359,7 +7406,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               -- importer. Reference facts select STG only after this pass;
               -- unprepared owners retain their same interface/Core pair.
               finalizedObservations <- forM (zip summaries interfaceUses) $ \(modSum, interfaceUse) -> do
-                beforeModule modSum
+                beforeModule CheckedModuleFrontend modSum
                 case Map.lookup (ms_mod_name modSum) acceptedCandidates of
                   Just candidate -> observeCandidate modSum candidate
                   Nothing | Just canonical <- canonicalOriginalFor modSum ->
@@ -7703,7 +7750,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             liftIO (validateEnvironmentFamilies hydrated)
           checkedFactsRef <- liftIO (newIORef [])
           checked <- forM (zip summaries (homeInterfaceConsumers summaries)) $ \(summary, laterConsumers) -> do
-            beforeModule summary
+            beforeModule CheckedModuleFrontend summary
             current <- getSession
             let isTarget = ms_mod_name summary == targetName
                 loaded = lookupHpt (hsc_HPT current) (ms_mod_name summary)
