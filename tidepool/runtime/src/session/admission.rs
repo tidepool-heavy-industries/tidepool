@@ -2544,6 +2544,36 @@ pub struct RuntimeCheckedPrefix {
     state: parking_lot::Mutex<RuntimeCheckedState>,
     #[cfg(test)]
     reentry_admission_gate: parking_lot::Mutex<Option<ReentryAdmissionGate>>,
+    #[cfg(test)]
+    child_completion_gate: parking_lot::Mutex<Option<ChildCompletionGate>>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct ChildCompletionGate {
+    reached: std::sync::mpsc::SyncSender<()>,
+    released: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+pub(in crate::session) struct ChildCompletionTestControl {
+    reached: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::SyncSender<()>,
+}
+
+#[cfg(test)]
+impl ChildCompletionTestControl {
+    pub(in crate::session) fn wait_until_completion(&self) {
+        self.reached
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("child reaches post-native completion admission");
+    }
+
+    pub(in crate::session) fn release(self) {
+        self.release
+            .send(())
+            .expect("child retains completion admission cut");
+    }
 }
 
 #[cfg(test)]
@@ -2828,6 +2858,21 @@ impl RuntimeCheckedPrefixSnapshot {
 }
 
 impl RuntimeCheckedPrefix {
+    #[cfg(test)]
+    pub(in crate::session) fn pause_next_child_completion(&self) -> ChildCompletionTestControl {
+        let (reached, reached_rx) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        assert!(self
+            .child_completion_gate
+            .lock()
+            .replace(ChildCompletionGate { reached, released })
+            .is_none());
+        ChildCompletionTestControl {
+            reached: reached_rx,
+            release,
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::session) fn pause_next_reentry(&self) -> ReentryAdmissionTestControl {
         let (reached, reached_rx) = std::sync::mpsc::sync_channel(1);
@@ -3217,6 +3262,22 @@ pub(crate) struct CheckedItemBorrow {
 }
 
 impl CheckedItemBorrow {
+    #[cfg(test)]
+    pub(crate) fn wait_at_completion_admission(&self) {
+        let Some(prefix) = self.prefix.upgrade() else {
+            return;
+        };
+        let gate = prefix.child_completion_gate.lock().take();
+        if let Some(gate) = gate {
+            gate.reached
+                .send(())
+                .expect("completion admission observer retained");
+            gate.released
+                .recv()
+                .expect("completion admission observer releases child");
+        }
+    }
+
     pub(crate) fn descendant(&self, requested: ChildBorrowKind) -> Self {
         let mut child = self.clone();
         if requested == ChildBorrowKind::GreenThread {
@@ -5421,6 +5482,8 @@ impl PersistentSession {
             }),
             #[cfg(test)]
             reentry_admission_gate: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            child_completion_gate: parking_lot::Mutex::new(None),
         })))
     }
 

@@ -1395,6 +1395,7 @@ RUNTIME_SUPERSEDED_EXECUTION_CASES = ["session::resident::activation_input_tests
     "green_spawn_await_retired_return_keeps_root_parked_through_child_completion",
     "nested_scope_and_green_callbacks_preserve_effective_root_ancestry",
     "stale_child_cannot_resume_or_issue_a_descendant_after_immediate_parent_retirement",
+    "child_post_native_refusal_releases_result_and_unclassified_frame_custody",
 
 )]
 

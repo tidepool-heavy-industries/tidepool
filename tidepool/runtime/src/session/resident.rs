@@ -9185,6 +9185,10 @@ where
     ) -> Result<ResidentOutcome, ResidentError> {
         let seed = hole_seed_of(&mode, lexical_scope, checked.clone());
         if let HoleCheckedAuthority::BorrowedChild(child) = &checked {
+            #[cfg(test)]
+            if let Some(borrow) = &child.checked {
+                borrow.wait_at_completion_admission();
+            }
             if let Err(rejection) = self.validate_child_callback(child) {
                 let cleanup = self.dispose_rejected_child_run(run, resumed, seed, provenance);
                 return Err(match cleanup {
