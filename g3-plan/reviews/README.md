@@ -56,7 +56,9 @@ corrections are incorporated into Tasks 1.1, 1.2 and 3.4.
 (`ARGON-W1-05`–`ARGON-W1-12`) audits `0c7801373a` and the settled Runtime (`fc3927659c`),
 Bash (`37a4eb27d0`), and Compiler (`c40c72f567`) candidates.
 [Astra's bounded repair response](astra/wave-1-repair-response.md) records accepted
-findings, source-backed corrections and the open RetainedCore refusal distinction.
+findings, tested corrections and the open RetainedCore refusal distinction and
+fresh-source/selected-interface lexical handoff. The checkpoint records joined
+Rust/checker repairs, the corrected recovery oracle, and the unmerged lanes.
 
 An exact source citation must identify an existing definition on the recorded
 revision. Label new types/signatures as proposals, and inspect their real issuer

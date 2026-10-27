@@ -82,6 +82,19 @@ additional checks and typed failures around the common primitive. New helper
 names are proposals. Use the actual backing types (including the existing
 `SourceGroupMap`); do not require a new parallel group representation.
 
+Carry `SourceDemandPolicy` through failure construction too: an executable
+missing-owner refusal retains its requested ordinal, while nominal metadata
+lookup does not assert executable demand. Wire-receipt syntax validation and
+normalized lookup may apply different checks, but each must consume one exact
+selected result without walking the candidates again. Preserve syntax-before-
+permission refusal for that selected backing. The different-version RetainedCore
+miss distinction is recorded explicitly in the
+[Wave-1 repair review](../../reviews/astra/wave-1-repair-response.md).
+Delete the unused owned-result `CertifiedSourceSelection::target_original`
+selector and migrate its tests to the coupled target result. This does not delete
+`NativeTransportAvailability::target_original`, which only lends an entry from
+one already-issued row.
+
 The Home query also retains version: `target_prior_produced_group` currently
 passes `Some(&product.owner().module_version)` alongside `Home { ordinal }`
 (`certified_products.rs:6496–6505`). Removing outer positional parameters must
