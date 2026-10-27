@@ -80,6 +80,7 @@ import GHC.Core.Ppr ()
 import GHC.Core (flattenBinds)
 import GHC.Core.FVs (exprSomeFreeVars)
 import GHC.Unit.Module.ModGuts (cg_binds)
+import GHC.Unit.Module.Location (ml_hs_file)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import GHC.Builtin.Types (intTy)
 import GHC.Types.Var (varName, isId)
@@ -2211,6 +2212,7 @@ omitBashTypePrimary work omitted parcel = do
   let retainedRows = [row | row@(TList [TList (TString unit:TString name:_),_]) <- rows
         , (unit,name) /= ("main",T.pack omitted)]
       blockEntries = [TList [TBytes cid,TBytes body] | (cid,body) <- pairs]
+  unless (length retainedRows + 1 == length rows) (fail "Bash TYPE control removed another transport-row count")
   pure (encode (TList [context,TBytes root,TList retainedRows,durable,TList (added ++ blockEntries),lexicalRoot]))
 
 worldFixtureCID :: BS.ByteString -> IO BS.ByteString
@@ -2818,12 +2820,19 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                         (ExactInputsRequest (worldInputsIdentity selected) (CompleteExactInputs inputPath)) >>= requireReady
                       forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
                         let caseLabel = "attempt-" ++ show iteration
-                        (_,counts,diagnostics) <- captureDiagnosticsWithCounters [("world.cell.qualified_source_owners",32)] $
-                          compileDeclaration currentCompiler selected selectedReference directory template Nothing
+                        void $ compileDeclarationWith (\completed -> when disk $ do
+                          finder <- initFinderCache
+                          let environment = (prHscEnv (pprPipelineResult (completedCompilerResult completed))) {hsc_FC=finder}
+                          forM_ ["Tidepool.Command.Types","Tidepool.Data.Text"] $ \name -> do
+                            found <- findImportedModule environment (mkModuleName name) NoPkgQual
+                            case found of
+                              Found location actual | actual == actualOwner name -> do
+                                source <- maybe (fail "disk Bash control lost its source location") pure (ml_hs_file location)
+                                present <- doesFileExist source
+                                unless present (fail "disk Bash control lost its actual source file")
+                              _ -> fail "disk Bash control did not observe its actual HOME source")
+                          currentCompiler selected selectedReference directory template Nothing
                             caseLabel (401 + fromIntegral iteration) expression
-                        when (expected == BashInputAccepted && disk && worldHasSelectedPrimary selected ("main","Tidepool.Data.Text")) $
-                          unless (maybe False ((> 0) . sum) (capturedDiagnosticCounterValues counts "world.cell.qualified_source_owners"))
-                            (fail ("mixed Bash control never qualified its selected disk source: " ++ diagnostics))
                   case (expected,outcome) of
                     (BashInputAccepted,Right ()) -> pure ()
                     (BashInputUnsupported,Left failure)
