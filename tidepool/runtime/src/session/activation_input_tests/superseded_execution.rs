@@ -1003,12 +1003,16 @@ fn source_retirement_contender_wins_before_reentry_without_consuming_hole() {
     );
     assert_eq!(resident.parked_holes(), vec![hole.cont_id()]);
     assert!(Arc::ptr_eq(&before, &checked.prefix.snapshot()));
-    assert!(resident
-        .settle_superseded_private_execution(&execution, &proof)
-        .is_err());
-    assert!(resident
-        .abort(hole.cont_id(), "retirement won reentry admission".into())
-        .is_err());
+    assert!(matches!(
+        resident.settle_superseded_private_execution(&execution, &proof),
+        Err(SessionError::WorldCellPublicationIncomplete)
+    ));
+    assert!(matches!(
+        resident.abort(hole.cont_id(), "retirement won reentry admission".into()),
+        Err(ResidentError::Run(crate::RuntimeError::Jit(
+            EffectError::Handler(_)
+        )))
+    ));
     assert!(resident.parked_holes().is_empty());
     resident
         .settle_superseded_private_execution(&execution, &proof)
