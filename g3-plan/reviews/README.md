@@ -7,6 +7,11 @@ Astra owns `reviews/astra/`; Argon owns `reviews/argon/`. Either may propose
 edits to EPIC/TASK after reading the latest file. Avoid concurrent writes to the
 same file; a reviewer-owned note is the safe default.
 
+Current bounded pause: [compiler input and phase-environment owner review](astra/wave-1-phase-environment-review.md).
+The selected-Text history now succeeds; the next source-qualification handoff
+reclassifies canonical custody as physical claims. Review the whole construction
+flow and deletion boundary before another production repair.
+
 A review entry contains:
 
 - ID and owning epic/task; planning revision or candidate SHA.
