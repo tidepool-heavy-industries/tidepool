@@ -5,7 +5,7 @@
 module Tidepool.BashQuote
   ( BashQuoteAuthority, resolveBashQuoteAuthority, bashQuoteName
   , bashQuoteNames, bashQuoteExpression
-  , bashQuoteRequiredOwners, BashQuoteProducerObservation
+  , bashQuoteQuoterOwner, bashQuoteRequiredOwners, BashQuoteProducerObservation
   , observeFreshBashQuoteInterface, observeAdmittedBashQuoteInterface
   , bashQuoteProducerDependencies
   ) where
@@ -14,6 +14,8 @@ import Control.Exception (evaluate)
 import Control.Monad (forM, unless)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
+import Data.List.NonEmpty (NonEmpty(..))
+import qualified Data.List.NonEmpty as NonEmpty
 import qualified Data.Set as Set
 import GHC.Fingerprint.Type (Fingerprint)
 import GHC.Driver.Env (HscEnv, hsc_HUG, hscEPS, lookupIfaceByModule, lookupType)
@@ -75,15 +77,18 @@ data BashQuoteAuthority = BashQuoteAuthority
   }
 
 -- Both pruning and lowering consume this one audited replacement recipe.
-bashQuoteRecipe :: [(String,String,BS.ByteString)]
+bashQuoteRecipe :: NonEmpty (String,String,BS.ByteString)
 bashQuoteRecipe =
-  [("Tidepool.QQ.Bash", "bash", shippedBashSource)
-  ,("Tidepool.Command.Types", "bashCommand", shippedCommandSource)
+  ("Tidepool.QQ.Bash", "bash", shippedBashSource) :|
+  [("Tidepool.Command.Types", "bashCommand", shippedCommandSource)
   ,("Tidepool.Data.Text", "pack", shippedTextSource)]
 
 -- Demand metadata only; this set cannot issue expansion authority.
+bashQuoteQuoterOwner :: ModuleName
+bashQuoteQuoterOwner = let (owner,_,_) = NonEmpty.head bashQuoteRecipe in mkModuleName owner
+
 bashQuoteRequiredOwners :: Set.Set ModuleName
-bashQuoteRequiredOwners = Set.fromList [mkModuleName owner | (owner,_,_) <- drop 1 bashQuoteRecipe]
+bashQuoteRequiredOwners = Set.fromList [mkModuleName owner | (owner,_,_) <- NonEmpty.tail bashQuoteRecipe]
 
 -- Dependency metadata only. The pipeline supplies fresh source facts from its
 -- actual acquisition; these raw GHC facts alone grant no expansion authority.
@@ -93,7 +98,7 @@ data BashQuoteProducerObservation = BashQuoteProducerObservation
 
 recipeInterface :: ModIface -> Bool
 recipeInterface interface = case
-    [(occurrence,source) | (owner,occurrence,source) <- bashQuoteRecipe
+    [(occurrence,source) | (owner,occurrence,source) <- NonEmpty.toList bashQuoteRecipe
       , owner == moduleNameString (moduleName (mi_module interface))] of
   [(occurrence,source)] -> mi_hsc_src interface == HsSrcFile
     && mi_src_hash interface == fingerprintByteString source
@@ -123,7 +128,7 @@ observeAdmittedBashQuoteInterface environment admissions admission interface
           == (unitString (moduleUnit owner),moduleNameString (moduleName owner)))
         (fail "literal Bash producer interface has another admitted owner")
       unless (admittedInterfaceSourceSha256 admission `elem`
-          [artifactSha256 (captureArtifactBytes source) | (name,_,source) <- bashQuoteRecipe
+          [artifactSha256 (captureArtifactBytes source) | (name,_,source) <- NonEmpty.toList bashQuoteRecipe
             , name == moduleNameString (moduleName owner)])
         (fail "literal Bash producer lacks its shipped source proof")
       -- The capture reader validates a complete dependency closure. Follow
@@ -167,7 +172,7 @@ sameRecipeInterface expected actual = mi_module expected == mi_module actual
 bashQuoteProducerDependencies :: Module -> [BashQuoteProducerObservation]
   -> Map.Map Module (Set.Set Module)
 bashQuoteProducerDependencies home observations = case traverse selected bashQuoteRecipe of
-  Just (quoter:dependencies) -> Map.singleton quoter (Set.fromList dependencies)
+  Just (quoter :| dependencies) -> Map.singleton quoter (Set.fromList dependencies)
   _ -> Map.empty
   where
     selected (owner,_,_) = case [mi_module interface
@@ -221,7 +226,7 @@ resolveBashQuoteAuthority env admitted captured = do
         _ -> fail "literal Bash export lacks its hydrated identifier"
       retained <- evaluate interface
       pure (name,(retained,selected))
-  case selected of
+  case NonEmpty.toList selected of
     [(quoter,q),(command,c),(pack,t)] -> pure (BashQuoteAuthority quoter command pack [q,c,t])
     _ -> fail "literal Bash authority lost a required owner"
 

@@ -119,7 +119,7 @@ import Tidepool.TypedSegment.Source
   , SegmentDemandScope, newSegmentDemandScope, updateSegmentDemandScope, associateSegmentDemandName )
 import Tidepool.BashQuote
   ( BashQuoteProducerObservation, observeFreshBashQuoteInterface, observeAdmittedBashQuoteInterface
-  , bashQuoteProducerDependencies, bashQuoteRequiredOwners )
+  , bashQuoteProducerDependencies, bashQuoteQuoterOwner, bashQuoteRequiredOwners )
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), SourceRejection(..), InputRejection(..), DependencyLoadFailure(..), dependencyDiagnostic, renderDiag, spanOf)
 import GHC.Data.FastString (unpackFS, mkFastString)
 import GHC.Fingerprint.Type (Fingerprint)
@@ -1463,13 +1463,19 @@ readWorldImportBasis owner environment facts declaration intents parsed = do
       _ -> pure Nothing
   -- Audited expansion inputs are implicit compiler dependencies, not lexical
   -- imports. TYPE presence cannot substitute for their selected Original role.
+  let carriedQuoter = worldHasSelectedPrimary facts
+        (unitString (homeUnitId (hsc_home_unit environment)),moduleNameString bashQuoteQuoterOwner)
   quoteRoots <- if not (moduleDemandHasBashQuotes parsed) then pure Set.empty else
     fmap Set.fromList $ fmap catMaybes $ forM (Set.toAscList bashQuoteRequiredOwners) $ \name -> do
       let actual = mkModule (homeUnitAsUnit (hsc_home_unit environment)) name
           key = (unitString (moduleUnit actual),moduleNameString name)
       found <- findImportedModule sourceEnvironment name NoPkgQual
       case found of
-        Found location selected | selected == actual, isJust (ml_hs_file location) -> pure Nothing
+        -- Only a genuinely fresh source recipe can rely on source downsweep.
+        -- Selected implicit inputs stay in the basis even when equal source
+        -- exists; source qualification checks that source separately.
+        Found location selected | not carriedQuoter, not (worldHasSelectedPrimary facts key), selected == actual
+          , isJust (ml_hs_file location) -> pure Nothing
         _ -> do
           unless (isJust (worldOriginalReferenceFor facts actual)) $ do
             -- A syntactic candidate has not authenticated its quoter yet.
