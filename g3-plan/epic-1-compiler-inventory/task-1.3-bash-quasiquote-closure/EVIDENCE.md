@@ -58,8 +58,9 @@ The checkout's `buck-out` measured 2.7 GiB; shared scratch remained at least
 The successful existing case executes cold/warm source-less quote declarations,
 exact recipe Names in the target's `tcg_dus`, an independent Core free-Id scan
 versus native command references, exact selected Original comparisons,
-TYPE-only query controls, carried lexical-edge checks and newly authored
-source-less import refusal. Callback stdout is suppressed by the existing quiet
+TYPE-only query controls and carried lexical-edge checks. The newly authored
+source-less import refusal is inside the operand-only branch of the shared
+fixture and did not execute in the literal-Bash case. Callback stdout is suppressed by the existing quiet
 compiler wrapper; these subclaims are executed assertions, not printed counters.
 
 The bounded diagnostic run showed the actual optimized call to
@@ -100,3 +101,126 @@ do not infer another wave or release acceptance from this checkpoint.
 Cleanup: `swarm-build bash scripts/buck2-run.sh kill` exited 0 after the case
 settled. The owned idle checkout daemon, PID 2169626, exited; outputs and source
 remain retained. See `idle-daemon-stop.log`.
+
+
+## ARGON-W1-11 bounded repair — blocked on ASTRA-W1-14
+
+Repair base: `37a4eb27d0a97670e03d811ddafcd16bd2c0b8e9`.
+Production/test candidate: `1f2a6859d94b7bf993c06164f14cbc2b81e5f180`.
+(The exact candidate is also recorded by `git rev-parse 1f2a6859d9`.)
+The delivery tip adds only this evidence record. This work remains **unmerged
+and unaccepted**; the supported mixed consumer below still fails.
+
+The original disk shortcut is repaired per input: a selected expansion owner,
+_or a carried quoter_, requires the corresponding selected Original and keeps
+its TYPE input even when a source file exists. Unselected inputs under a fresh
+quoter can still compile from source. `bashQuoteQuoterOwner` derives from the one
+NonEmpty audited recipe; no all-or-nothing recipe policy was introduced.
+`ModuleOwnerKey` migration remains a pending joined compiler interface dependency.
+
+The mixed probe exposed a second owning omission: with an empty root lexical
+list, `restoreWorldImportBasis` skipped even admitted TYPE homes. Its empty-list
+branch now uses the existing `restoreHydratedInterfaceEnvironment`, retaining
+actual HMI knots with the same NameCache/module/source-kind/interface-hash
+checks as the nonempty branch. It does not add lexical edges, copy instance
+records, or acquire executable authority.
+
+### Execution evidence
+
+Commands retain the same admitted, local fast-dev workflow and resource-bearing
+`//bridge/haskell:source_boot_product_reuse_test` target. Detailed logs remain in
+the private evidence directory above.
+
+| Source | Exact command or selector | Result | Log |
+| --- | --- | --- | --- |
+| `e2ceea8648` | `swarm-build just build //bridge/haskell:source_boot_product_reuse_test_bin` | Exit 0; compile/link only | `argon-w1-11-compile.log` |
+| `93a910d28b` | `swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'World Bash selected inputs survive mixed disk sources'` | Exit 1; fixture nested an owned scope and raised CompilerTransactionBusy before mixed scenarios | `argon-w1-11-mixed-inputs.log` |
+| `d5638ead47` | Same mixed selector | 1 Tasty leaf failed; carried/disk and fresh-direct cold/warm plus eight proof-refusal variants passed, then selected Text was not loaded | `argon-w1-11-mixed-scope-repair.log` |
+| `1f2a6859d9` | Same mixed selector | 1 Tasty leaf failed; the same ten internal variants passed, then the supported selected-Text composition failed on missing Pack instances | `argon-w1-11-mixed-type-restoration.log` |
+| `1f2a6859d9` | `swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'World carried literal Bash keeps its original quoter without source'` | Exit 0; **1/1 Tasty case passed**, 62.29 seconds | `argon-w1-11-existing-positive.log` |
+| `1f2a6859d9` | `swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'exact bash metadata'` | Exit 0; **1/1 Tasty case passed**, 16.65 seconds | `argon-w1-11-exact-metadata.log` |
+
+The mixed test's ten passing internal variants are **not ten Tasty tests**:
+carried Originals with actual disk files (cold/warm), genuinely fresh direct
+quoter/source (cold/warm), and Command/Text missing-native and malformed
+missing-TYPE controls, each with and without captured library sources. That is
+12 completed declaration attempts: four accepted and eight refused. The next
+variant, fresh QQ/Command with selected Text, admitted its real scope and failed
+on its first cold attempt; its warm attempt did not run.
+
+Missing-native scopes use an independent genuine products capture and the
+unchanged ordinary exact fixture issuer, selecting the captured native roster
+minus one owner. No positive publication rescue, dummy binding or artificial
+Command/Text import was added. TYPE omissions are explicitly **malformed decoder
+DATA**, derived from a valid admitted original parcel through the existing
+structural HAMT codec; they do not claim an issuer-authorized narrower selection.
+Read, premise checks and World acquisition run outside the compile-refusal catch.
+Refusal predicates require the expected cause and owner in the same diagnostic
+event. The independent review's R-BASH-01/R-BASH-02 test corrections are in the
+candidate; later source/quoter cases have not executed.
+
+### Supported-consumer blocker and lawful missing edge
+
+The exact failed operation is `fresh-quoter-command-selected-text`, after its
+explicit `starting` and `admitted` markers. Its Text Original comes from the real
+exact issuer, while QQ and Command are absent from selected primary inputs and
+are freshly compiled from captured source. This remains an expected success.
+
+Before HMI restoration (`d5638ead47`), the first error is fresh
+`Tidepool/Data/Time.hs:30`: selected `main:Tidepool.Data.Text` is not loaded,
+followed by missing Text exports. After restoration (`1f2a6859d9`), Text exports
+resolve, but `Tidepool/Data/Time.hs:83` fails with no `T.Pack [Char]` instance;
+fresh Aeson.Value has the same missing Pack-instance class. Bounded first-error
+extracts are in `argon-w1-11-first-errors.txt`; full diagnostics remain in the logs.
+
+Source trace, independently confirmed by the compiler-oracle reviewer:
+
+- `readWorldImportBasis` selects implicit Text and validates its actual source.
+  Root lexical requests contain direct fresh QQ, so the selected Text has no
+  root-derived lexical row. `projectWorldQualifiedSources` projects only those
+  requested root lexical owners.
+- Downsweep excludes already admitted Text; fresh Time and Aeson.Value genuinely
+  import Text (`ms_textual_imps`, source lines 30 and 56), but the current graph
+  lacks its virtual interface node/edge. Text owns Pack String (source line 65).
+- `projectExactLexicalGraph` is the existing owner that connects actual source
+  textual imports to explicitly admitted virtual lexical rows.
+  `exactHomeInstancesFor` uses `hptSomeThingsBelowUs` over that graph; restoring
+  the HMI alone cannot make its instance evidence reachable.
+- `captureHeldWorldSourceSelection` / `sourceEvidenceGraphFor` already record
+  exact per-source import facts even when the demanded selected-source graph is
+  empty. The missing relationship is carrying those admitted source-module
+  import/resolution facts to the selected interface's lexical instance graph,
+  independently of the target root's empty lexical list.
+
+Root requests Argon resolution under **ASTRA-W1-14**. Promoting the whole TYPE
+basis to lexical authority, injecting md_insts, compiling a missing selected proof
+from source, or changing this positive to a refusal would mask the boundary.
+No such change was made.
+
+Six later internal variants are authored but **unexecuted**: mixed Text TYPE-only
+refusal, mixed selected-Text source drift, local-shadowed quoter, foreign quoter,
+Command source drift, and Text source drift. A guard-removal mutation was not
+executed before the coordinator stopped local work for this source-interface
+question. The pre-/post-HMI failures establish that narrower relationship, not
+sensitivity to removing the original disk guard. Final linker qualification and
+joined nominal compiler interfaces remain pending.
+
+Shared scratch remained at least 111 GiB at the final observation (105 GiB stop
+threshold, 100 GiB reserve); this checkout's buck-out measured 2.7 GiB. No further
+local execution is authorized before the Argon contract resolution, apart from
+retaining evidence and stopping this checkout's owned idle daemon.
+
+Cleanup completed: `swarm-build bash scripts/buck2-run.sh kill` exited 0 and
+owned daemon PID 2295021 exited. Source, WIP commits and outputs are retained;
+there are no active test sessions. See `argon-w1-11-idle-daemon-stop.log` and
+`argon-w1-11-artifact.sha256` for the final test executable identity.
+
+For this repair's four acceptance questions: (1) the disk-source bypass of
+selected expansion authority is now checked, and empty lexical state no longer
+suppresses TYPE-home restoration; (2) disk presence no longer decides whether a
+selected input participates, and lexical emptiness no longer decides HMI
+presence; (3) genuine carried/disk and exact missing-proof variants discriminate
+those facts, while the supported mixed Text consumer exposes the still-missing
+source/instance edge; (4) source/interface/Original admission remains dynamically
+checked, the source-instance join and nominal compiler integration remain open,
+and no completed Task 1.3 or mutation/linker qualification is claimed.
