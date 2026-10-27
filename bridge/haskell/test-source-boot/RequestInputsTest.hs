@@ -76,6 +76,9 @@ import GHC.Core.TyCon (tyConName, tyConDataCons)
 import GHC.Core.DataCon (dataConName, dataConOrigArgTys)
 import GHC.Core.Multiplicity (scaledThing)
 import GHC.Core.TyCo.Compare (eqType)
+import GHC.Core.Ppr ()
+import GHC.Unit.Module.ModGuts (cg_binds)
+import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import GHC.Builtin.Types (intTy)
 import GHC.Types.Var (varName)
 import GHC.Types.Name (nameModule_maybe, nameOccName)
@@ -142,10 +145,11 @@ import Tidepool.GhcPipeline
   , heldWorldCellStagePath, heldWorldCellStageTypedSource, heldWorldCellStageOriginal
   , heldWorldCellQuestion, heldWorldCellPlan, heldWorldCellSlots
   , WorldCellRefusal(..), CompilerTransactionFailure(..), emitWorldAcquisitionRejection
-  , pprReuseContext, pprModules, pprProductInterfaces, preparedSegmentProducts, prTargetTcGblEnv
+  , pprReuseContext, pprModules, pprProductInterfaces, pprFinalizedModules, preparedSegmentProducts, prTargetTcGblEnv
   , preparedExactCompilation, preparedFreshDependencies
   , withResidentCompilerScopes, scopedRunGhc )
 import Tidepool.ExecutionSchema (SymbolIdentity(..))
+import Tidepool.FinalizedModule (finalizedTidyGuts)
 import Tidepool.PlannedDeclaration (plannedModule)
 import Tidepool.ImportSyntax
   ( CapturedImportSyntax, captureImportSyntax, capturedImportOccurrences
@@ -2713,7 +2717,11 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
                     , symbolModule identity == T.pack owner,symbolOccurrence identity == T.pack occurrence] of
                   [(name,identity)] | Map.lookup identity references
                     == (nameModule_maybe name >>= worldOriginalReferenceFor facts) -> pure ()
-                  _ -> fail ("literal Bash final Core lost its exact expansion dependency: " ++ owner ++ "." ++ occurrence))
+                  _ -> fail ("literal Bash final Core lost its exact expansion dependency: " ++ owner ++ "." ++ occurrence
+                    ++ "; actual=" ++ show (take 32 (Map.elems bindings))
+                    ++ "; final-core=" ++ take 8192 (showSDocUnsafe (ppr
+                      (concatMap (cg_binds . finalizedTidyGuts)
+                        (Map.elems (pprFinalizedModules (completedCompilerResult completed))))))))
               compiler facts reference rootB template Nothing label generation
               "retainedLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
             unless (isJust (completedCompilerWorldCompletion quoted))
