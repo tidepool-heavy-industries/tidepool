@@ -2212,6 +2212,8 @@ tidepool_buildscript_run(
                         "resident_workbench::display_callback_tests::retained_display_runs_after_private_admission_settles_and_current_scope_changes",
                         "resident_workbench::display_callback_tests::expansion_fences_immediate_handler_before_callback_input",
                         "resident_workbench::display_callback_tests::filesystem_errors_retain_expandable_display",
+                        "resident_workbench::request_tests::scope_live_closure_survives_body_realm_retirement",
+                        "resident_actor::green_runtime_tests::compiled_green_traversable_preserves_shape_and_order_after_reverse_settlement",
                     ]) + "},"] if package_name == "exomonad-actor" else []),
                 '    visibility = ["PUBLIC"],', ")", ""]))
             if package_name == "tidepool-runtime":

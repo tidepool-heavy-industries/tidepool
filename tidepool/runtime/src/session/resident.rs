@@ -9820,7 +9820,10 @@ where
             child.lexical_scope,
             settlement,
         )?;
-        entry.into_transfer().commit();
+        // Native apply borrows the callback handle. The settled result/frame
+        // now roots its own reachability; release the invocation's input root.
+        drop(entry);
+        self.settle_dropped_custody();
         Ok(outcome)
     }
 
