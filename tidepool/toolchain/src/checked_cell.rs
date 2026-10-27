@@ -5089,16 +5089,15 @@ mod tests {
                         owner, requested_version, original_ordinal: None,
                     } if owner.unit == "fixture" && owner.module == "WrongOwner"
                         && requested_version == &products[1].owner().module_version)),
-                0 | 2 => {
-                    let expected = if mutation == 0 {
-                        "source module version"
-                    } else {
-                        "target Source exact native membership"
-                    };
-                    matches!(&denied, Err(CompileError::CompilerEvidence(error))
-                        if matches!(error.as_ref(), certified_products::CertificationError::Mismatch(actual)
-                            if *actual == expected))
-                }
+                0 => matches!(&denied, Err(CompileError::CompilerEvidence(error))
+                    if matches!(error.as_ref(), certified_products::CertificationError::SourceOutsideCompilerSelection {
+                        owner, requested_version, original_ordinal: None,
+                    } if owner.unit == "fixture" && owner.module == "Wrapper"
+                        && requested_version == &ModuleVersion([9; 32]))),
+                2 => matches!(&denied, Err(CompileError::CompilerEvidence(error))
+                if matches!(error.as_ref(), certified_products::CertificationError::Mismatch(
+                    "target Source exact native membership"
+                ))),
                 _ => unreachable!(),
             };
             assert!(refused, "mutation={mutation}, actual={denied:?}");

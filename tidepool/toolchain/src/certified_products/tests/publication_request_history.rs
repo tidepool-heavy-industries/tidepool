@@ -466,9 +466,17 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
                             .into_keys().collect::<BTreeSet<_>>())
                     } else {
                         prop_assert!(emitted_before && cached_outputs.contains(&ordinal));
-                        let (prior_stage, prior_bindings, _) = output_producers.get(&ordinal)
+                        let (prior_stage, prior_bindings, prior_origin) = output_producers.get(&ordinal)
                             .expect("carried Cached input must retain its actual earlier producer");
-                        let prior = prior_stage.source_selection().target_original(product.owner()).unwrap().unwrap();
+                        let definitions = crate::certified_products::original_native_group_definitions(&product, 0).unwrap();
+                        let export = definitions.export_contracts().next().unwrap().unwrap();
+                        let source = ReceiptImportOwner::Source {
+                            unit: product.owner().unit.clone(), module: product.owner().module.clone(),
+                            module_version: (*prior_origin != ProductOrigin::RetainedCore).then(|| product.owner().module_version.clone()),
+                            original_ordinal: 0, binder: export.identity.clone(),
+                        };
+                        let prior_source = prior_stage.source_selection().target_source_entry(&source).unwrap();
+                        let prior = prior_source.entry();
                         prop_assert_eq!(prior.as_ref(), output.as_ref());
                         let ArtifactPayload::Original(prior_product) = &prior.payload else { unreachable!() };
                         prop_assert_eq!(prior_product.product_bytes(), product.product_bytes());

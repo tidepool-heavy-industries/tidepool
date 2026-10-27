@@ -5792,12 +5792,18 @@ impl<'a> ResolvedSourceOwner<'a> {
     }
 
     fn authenticates(&self, query: SourceReceiptQuery<'_>, sources: &SourceGroupMap) -> bool {
-        match self.entry() {
-            Some(entry) => source_entry_contains(entry, self.owner(), query.ordinal, query.binder),
-            None => sources
-                .get(&(self.owner().clone(), query.ordinal, query.binder.clone()))
-                .is_some(),
+        let exact_entry_member = self
+            .entry()
+            .map(|entry| source_entry_contains(entry, self.owner(), query.ordinal, query.binder));
+        if self.completed_prior().is_some() {
+            // The completed program producer owns this nominal exception; an
+            // ordinary input's payload cannot replace the supplied source closure.
+            return exact_entry_member == Some(true);
         }
+        sources
+            .get(&(self.owner().clone(), query.ordinal, query.binder.clone()))
+            .is_some()
+            && exact_entry_member.unwrap_or(true)
     }
 }
 
@@ -6398,54 +6404,6 @@ impl CertifiedSourceSelection {
                 | ReceiptNativeState::CompletedCurrent { .. }
                 | ReceiptNativeState::CompletedPrior(_) => &[],
             })
-    }
-
-    pub(crate) fn target_original(
-        &self,
-        owner: &CachedHomeOwner,
-    ) -> CertResult<Option<Arc<crate::artifact_inventory::ArtifactEntry>>> {
-        let mut original: Option<Arc<crate::artifact_inventory::ArtifactEntry>> = None;
-        let direct_private = if self
-            .native_selections()
-            .any(|native| &native.owner == owner)
-        {
-            None
-        } else {
-            self.private_advertised
-                .receipt_original(
-                    &self.private_native,
-                    &owner.unit,
-                    &owner.module,
-                    &owner.module_version,
-                )
-                .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
-        };
-        let selected = self
-            .native_selections()
-            .filter_map(|native| native.state.issued_row().map(Arc::as_ref));
-        for row in selected.chain(direct_private) {
-            let Some(entry) = row.target_original(owner) else {
-                continue;
-            };
-            if original
-                .as_ref()
-                .is_some_and(|previous| previous.descriptor.id != entry.descriptor.id)
-            {
-                return Err(CertificationError::Mismatch(
-                    "competing target original issuers",
-                ));
-            }
-            original = Some(match original {
-                Some(previous) => {
-                    crate::artifact_inventory::ArtifactEntry::merge_catalog_input_custody(
-                        &previous, entry,
-                    )
-                    .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
-                }
-                None => Arc::clone(entry),
-            });
-        }
-        Ok(original)
     }
 
     /// Resolve actual Source membership through its issued selection, never by
@@ -7176,9 +7134,9 @@ impl CertifiedSourceSelection {
             })
     }
 
-    /// Current matching selections are authoritative, including permission refusal.
-    /// Only an explicitly different version may select an exact historical issuer.
-    fn resolve_exact_source(
+    /// A matching current backing is authoritative. Policy validation consumes
+    /// this same result; only a different version may select a historical issuer.
+    fn select_exact_source(
         &self,
         query: SourceReceiptQuery<'_>,
         demand: SourceDemandPolicy,
@@ -7193,9 +7151,7 @@ impl CertifiedSourceSelection {
                     .is_none_or(|version| version == &selected.owner.module_version)
             })
         {
-            let resolved = ResolvedSourceOwner::Selected(selected);
-            resolved.require_demand(query, demand)?;
-            return Ok(resolved);
+            return Ok(ResolvedSourceOwner::Selected(selected));
         }
         if let Some(prior) = self.select_prior_product(query.as_prior_reference())? {
             return Ok(ResolvedSourceOwner::Prior(prior));
@@ -7216,7 +7172,15 @@ impl CertifiedSourceSelection {
                 original_ordinal: (demand == SourceDemandPolicy::ExecutableGroupDemand)
                     .then_some(query.ordinal),
             })?;
-        let resolved = ResolvedSourceOwner::Advertised(original);
+        Ok(ResolvedSourceOwner::Advertised(original))
+    }
+
+    fn resolve_exact_source(
+        &self,
+        query: SourceReceiptQuery<'_>,
+        demand: SourceDemandPolicy,
+    ) -> CertResult<ResolvedSourceOwner<'_>> {
+        let resolved = self.select_exact_source(query, demand)?;
         resolved.require_demand(query, demand)?;
         Ok(resolved)
     }
@@ -7239,7 +7203,7 @@ impl CertifiedSourceSelection {
         query: SourceReceiptQuery<'_>,
         demand: SourceDemandPolicy,
     ) -> CertResult<ResolvedSourceOwner<'_>> {
-        let resolved = self.resolve_exact_source(query, SourceDemandPolicy::NominalMetadataOnly)?;
+        let resolved = self.select_exact_source(query, demand)?;
         if let ResolvedSourceOwner::Selected(selected) = &resolved {
             match selected.version() {
                 ReceiptSourceVersion::Original if query.version.is_none() => {
@@ -19522,6 +19486,49 @@ pub(crate) mod tests {
             panic!("versioned historical edge retains prior issuer")
         };
         assert!(std::ptr::eq(prior.receipt, first.as_ref()));
+        let mut retained_current = CertifiedSourceSelection::new_product_ingress();
+        let latest_entry = latest.own_offer().original_acquisition();
+        let ArtifactPayload::Original(latest_original) = &latest_entry.payload else {
+            unreachable!()
+        };
+        retained_current
+            .admit_current(
+                latest_original.owner(),
+                ProductOrigin::RetainedCore,
+                latest_original.module_interface(),
+                &operation,
+            )
+            .unwrap();
+        retained_current.prior_program_products = vec![Arc::clone(&first)].into();
+        let retained_historical = retained_current.target_source_entry(&source).unwrap();
+        let TargetSourceOrigin::PriorProgram(prior) = retained_historical.origin() else {
+            panic!("historical backing is not the current retained Core row")
+        };
+        assert!(std::ptr::eq(prior.receipt, first.as_ref()));
+        let latest_binder = &latest_original
+            .original_native()
+            .group(11)
+            .unwrap()
+            .group()
+            .binders()[0];
+        let retained_query = SourceReceiptQuery {
+            unit: &unit,
+            module: "PriorNative",
+            version: Some(&latest_original.owner().module_version),
+            ordinal: 11,
+            binder: latest_binder,
+        };
+        for demand in [
+            SourceDemandPolicy::NominalMetadataOnly,
+            SourceDemandPolicy::ExecutableGroupDemand,
+        ] {
+            assert!(matches!(
+                retained_current.receipt_source_owner_with_demand(retained_query, demand),
+                Err(CertificationError::Mismatch(
+                    "retained source version must be derived"
+                ))
+            ));
+        }
         let latest_entry = latest.own_offer().original_acquisition();
         let latest_group = historical
             .current_product(
@@ -19841,6 +19848,18 @@ pub(crate) mod tests {
                 "missing cached source version"
             ))
         ));
+        assert!(matches!(
+            source_selection.receipt_source_owner_with_demand(
+                SourceReceiptQuery {
+                    ordinal: 11,
+                    ..query
+                },
+                SourceDemandPolicy::ExecutableGroupDemand
+            ),
+            Err(CertificationError::Mismatch(
+                "missing cached source version"
+            ))
+        ));
         let wrong_version = ModuleVersion([0xff; 32]);
         assert_ne!(wrong_version, product.owner().module_version);
         assert!(matches!(
@@ -19914,6 +19933,16 @@ pub(crate) mod tests {
         let mut mixed_source = source_selection.clone();
         mixed_source.prior_program_products = vec![passive].into();
         assert!(matches!(
+            mixed_source.receipt_source_owner_with_demand(
+                SourceReceiptQuery {
+                    ordinal: 11,
+                    ..query
+                },
+                SourceDemandPolicy::ExecutableGroupDemand
+            ),
+            Err(CertificationError::OriginalAvailability(_))
+        ));
+        assert!(matches!(
             mixed_source.resolve_exact_source(
                 SourceReceiptQuery {
                     ordinal: 11,
@@ -19937,6 +19966,63 @@ pub(crate) mod tests {
                 .origin(),
             TargetSourceOrigin::SelectedInput
         ));
+        let supplied_sources =
+            available_original_source_map(std::slice::from_ref(product), &[], &operation).unwrap();
+        let excluded_binder = product
+            .original_native()
+            .group(11)
+            .unwrap()
+            .group()
+            .binders()[0]
+            .clone();
+        let excluded_key = (product.owner().clone(), 11, excluded_binder);
+        let mut excluding_sources = SourceGroupMap::new();
+        excluding_sources.insert(
+            excluded_key.clone(),
+            supplied_sources.get(&excluded_key).unwrap().clone(),
+        );
+        for sources in [&SourceGroupMap::new(), &excluding_sources] {
+            let resolved = resolve_receipt_owner_with_validation(
+                source_reference.clone(),
+                sources,
+                Some(&source_selection),
+                &BTreeMap::new(),
+                &mut PackageInterfaceValidation::with_inventory(Arc::clone(&operation)),
+            );
+            let metadata = authenticate_source_receipt_metadata(
+                &owner.unit,
+                &owner.module,
+                query.version,
+                7,
+                &binder,
+                sources,
+                &source_selection,
+            );
+            assert!(matches!(resolved, Err(CertificationError::Mismatch("source binder/group closure")))
+                && matches!(metadata, Err(CertificationError::Mismatch("source binder/group closure"))),
+                "supplied source closure excludes this Input: resolved={resolved:?}, metadata={metadata:?}");
+        }
+        assert!(resolve_receipt_owner_with_validation(
+            source_reference.clone(),
+            &supplied_sources,
+            Some(&source_selection),
+            &BTreeMap::new(),
+            &mut PackageInterfaceValidation::with_inventory(Arc::clone(&operation))
+        )
+        .is_ok());
+        assert_eq!(
+            authenticate_source_receipt_metadata(
+                &owner.unit,
+                &owner.module,
+                query.version,
+                7,
+                &binder,
+                &supplied_sources,
+                &source_selection
+            )
+            .unwrap(),
+            product.owner()
+        );
         let acquisition = request.compiler_inputs().shared_compiler_source_support();
         let references = [7, 11].map(|ordinal| ReceiptImportOwner::OriginalBinding {
             unit: owner.unit.clone(),
@@ -24703,12 +24789,27 @@ pub(crate) mod tests {
 
     #[test]
     fn source_receipts_use_request_selection_without_collapsing_original_versions() {
-        let captured = |generation| PendingImportOwner::Retained {
-            identity: testing::identity("Val.G1", "captured"),
-            generation,
+        let original = |version, literal: &[u8]| {
+            recovered_witness_fixtures(&[fixture_finalized_product(
+                original_groups_fixture_in_unit_with_sites(
+                    "fixture",
+                    "Shared",
+                    vec![(3, vec![]), (11, vec![])],
+                    version,
+                    &BTreeMap::new(),
+                    vec![0x42],
+                    &BTreeMap::new(),
+                    literal,
+                ),
+                [1; 32],
+            )])
+            .remove(0)
+            .product
         };
-        let old = full_native_fixture("Shared", vec![(3, vec![captured(1)]), (11, vec![])], 7);
-        let new = full_native_fixture("Shared", vec![(3, vec![captured(2)]), (11, vec![])], 9);
+        let old = original(7, b"old");
+        let new = original(9, b"new");
+        assert_ne!(old.owner().module_version, new.owner().module_version);
+        assert_ne!(old.product_bytes(), new.product_bytes());
         let products = [old.clone(), new.clone()];
         let selected = [
             old.original_native().groups[0]
@@ -24806,7 +24907,10 @@ pub(crate) mod tests {
                 &BTreeMap::new(),
                 &mut validation
             ),
-            Err(CertificationError::Mismatch("source module version"))
+            Err(CertificationError::SourceOutsideCompilerSelection {
+                owner, requested_version, original_ordinal: Some(3),
+            }) if owner.unit == "fixture" && owner.module == "Shared"
+                && requested_version == old.owner().module_version
         ));
         for (ordinal, wrong_binder) in [
             (4, binder.clone()),
@@ -24855,8 +24959,12 @@ pub(crate) mod tests {
         ));
 
         // A version alone cannot choose between contradictory original byte seals.
-        let conflicting =
-            full_native_fixture("Shared", vec![(3, vec![captured(2)]), (11, vec![])], 7);
+        let conflicting = original(7, b"conflicting");
+        assert_eq!(
+            old.owner().module_version,
+            conflicting.owner().module_version
+        );
+        assert_ne!(old.product_bytes(), conflicting.product_bytes());
         assert_ne!(old.owner(), conflicting.owner());
         let conflict_sources =
             available_original_source_map(&[old.clone(), conflicting], &[], &validation.inventory)
@@ -25292,7 +25400,11 @@ pub(crate) mod tests {
                 &sources,
                 &receiving
             ),
-            Err(CertificationError::Mismatch("source module version"))
+            Err(CertificationError::SourceOutsideCompilerSelection {
+                owner, requested_version, original_ordinal: None,
+            }) if owner.unit == old.owner().unit
+                && owner.module == old.owner().module
+                && requested_version == old.owner().module_version
         ));
         let consumer = full_native_fixture(
             "HistoricalMetadataConsumer",
@@ -28018,7 +28130,7 @@ pub(crate) mod tests {
                     .err()
                     .expect("retained output bytes cannot issue the canonical producer");
                 assert!(matches!(missing_producer, crate::CompileError::ExtractFailed(ref detail)
-                    if detail == "artifact inventory: compiler output lacks its actual canonical producer or matching carried row"));
+                    if detail == "artifact inventory: compiler output lacks its admitted producer outcome"), "actual missing producer refusal: {missing_producer:?}");
                 let acquired = output_artifacts.entries();
                 for actual in &produced {
                     assert!(acquired.iter().any(|held| Arc::ptr_eq(held, actual)),
@@ -28477,10 +28589,15 @@ pub(crate) mod tests {
                     &operation,
                 )
                 .unwrap();
-                let original = input_selection
-                    .target_original(dependency.owner())
-                    .unwrap()
-                    .expect("real request retains private Full native output");
+                let observations = source_target_observations(&[(dependency, 9001)]);
+                let resolved = input_selection
+                    .target_source_entry(&observations[0].owner)
+                    .expect("real request resolves the exact private Full source export");
+                let original = resolved.entry();
+                assert!(matches!(
+                    resolved.origin(),
+                    TargetSourceOrigin::SelectedInput
+                ));
                 let key = NativeGroupKey {
                     artifact: original.descriptor.id,
                     original_ordinal: 9001,
@@ -34652,7 +34769,10 @@ None,
             );
         assert!(
             matches!(stale_fresh, Err(crate::CompileError::CompilerEvidence(error))
-            if matches!(error.as_ref(), CertificationError::Mismatch("source module version"))),
+            if matches!(error.as_ref(), CertificationError::SourceOutsideCompilerSelection {
+                owner, requested_version, original_ordinal: None,
+            } if owner.unit == child.owner().unit && owner.module == child.owner().module
+                && requested_version == &child.owner().module_version)),
             "a new Fresh import cannot bypass the current compiler-selected version"
         );
         let canonical_only = ExactDeclarationContext::from_authenticated_interfaces(
