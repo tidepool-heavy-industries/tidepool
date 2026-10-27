@@ -141,6 +141,7 @@ def main(argv=None):
     for name in ("check", "check-plan"):
         commands.add_parser(name).add_argument("packages", nargs="*")
     commands.add_parser("lint")
+    commands.add_parser("g3-contracts")
     commands.add_parser("verify")
     commands.add_parser("fixtures-check").add_argument("cohorts", nargs="*")
     options = parser.parse_args(argv)
@@ -150,6 +151,9 @@ def main(argv=None):
         if arguments[:1] == ["--"]:
             arguments = arguments[1:]
         return execute("run", [options.target], arguments)
+    if options.command == "g3-contracts":
+        # Explicit during migration coexistence; join lint after the deletion gate.
+        return execute("build", ["//scripts:g3_contract_check"])
     packages = roster()
     if options.command in ("check", "check-plan"):
         labels = compile_labels(packages, options.packages)
