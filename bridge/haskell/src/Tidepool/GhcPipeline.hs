@@ -123,7 +123,7 @@ import Tidepool.BashQuote
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), SourceRejection(..), InputRejection(..), DependencyLoadFailure(..), dependencyDiagnostic, renderDiag, spanOf)
 import GHC.Data.FastString (unpackFS, mkFastString)
 import GHC.Fingerprint.Type (Fingerprint)
-import GHC.Utils.Fingerprint (fingerprintByteString)
+import GHC.Utils.Fingerprint (fingerprintByteString, fingerprint0)
 import GHC.Unit.Module.Graph (mgModSummaries', ModuleGraphNode(..), NodeKey(..), ModNodeKeyWithUid(..), mkNodeKey, nodeDependencies)
 import GHC.Unit.Home (homeUnitAsUnit, homeUnitId, isHomeUnit)
 import GHC.Unit.Env (UnitEnv(..))
@@ -6567,7 +6567,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 -- Make may expose a boot HMI before the ordinary member of a
                 -- SOURCE cycle. Its interface cannot equal the retained
                 -- ordinary interface; this actual planned phase owns it.
-                HsBootFile | makeBootOwned phase owner -> pure environment
+                HsBootFile
+                  | makeBootOwned phase owner
+                  , mi_iface_hash (mi_final_exts (hm_iface previous)) /= fingerprint0 -> pure environment
                 HsSrcFile -> do
                   unless (sameWorldCellHome previous home) (refuseHome owner)
                   if owner `Set.member` sourceDependentOwners
