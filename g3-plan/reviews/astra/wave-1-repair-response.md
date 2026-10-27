@@ -98,21 +98,11 @@ records per-source resolved imports in `captureHeldWorldSourceSelection` /
 root-derived `worldLexicalImportGraph`. The missing handoff is between these
 existing owners, not a missing global instance registry.
 
-**Question for Argon:** Which existing source-import admission/projection owner
-should carry the actual fresh-module import occurrence/resolution into that
-selected interface graph? Please trace that exact edge and required evidence,
-not an addition of all TYPE inputs to lexical scope. The supported mixed
-positive remains required. This is an interface surprise at the real consumer;
-the lane stays unmerged while that boundary is resolved. No further hook or
-instance injection was added after the rerun.
-
-Proposed boundary for review: derive the current module's lexical subset from
-its already-issued World source-import rows, preserving owner, qualifier, boot
-kind and source observation, and pass those admitted nodes through existing
-`installLexicalInterfaces` / `projectExactLexicalGraph`. Close only authenticated
-source-import adjacency. An unrelated TYPE input's instances must remain
-unreachable; a crossed/missing Original proof or changed source still refuses.
-Please confirm which retained proof supplies those nodes before implementation.
+**Resolved by `ARGON-W1-13`:** retain the existing validated source admission
+until the actual fresh-module graph is available, then project its qualified
+lexical rows through `projectWorldQualifiedSources`. The candidate and the
+separate source-less authority distinction are recorded below. No global
+instance injection or promotion of all TYPE inputs is authorized.
 
 ## Recovery oracle correction: ASTRA-W1-15
 
@@ -164,12 +154,6 @@ explicit version + selected current RetainedCore still refuses with
 retains its own origin; an unmatched explicit historical version reports
 `SourceOutsideCompilerSelection` with the caller's actual demand ordinal.
 
-Please confirm whether an unmatched different-version query must instead prefer
-the current RetainedCore syntax error, and identify the issuing consumer contract
-if so. We will not install a name-level precheck that rejects a valid historical
-backing merely to reproduce one error string. This is an error/selection contract
-question, not permission to weaken a refusal or publish unverified code.
-
 **Resolution (`ARGON-W1-14`):** [Argon's cross-check](../argon/wave-1-repair-crosscheck.md)
 accepts the implemented selected-result validation and demand-bearing miss.
 No name-level precheck is needed. Preserve the actual `CompletedPrior` exception
@@ -181,25 +165,160 @@ model repairs, the checker, and the held runtime candidate are signed off.
 
 `ARGON-W1-13` resolves the on-disk ASTRA-W1-14 case by retaining qualified source
 admission until fresh-module imports are observed, then projecting through the
-same owner for source capture and lexical installation. The Bash owner is
-preparing that bounded first interface diff; an independent reviewer checks
-source-observation, qualifier and boot boundaries. Runtime remains unmerged.
+same owner for source capture and lexical installation. Candidate
+`c1127d5215d6f375df47a42437804bade761d387` compiles; direct and independent
+source review accept its bounded interface. The same projection also supplies
+`WorldImportContext` prerequisites after downsweep. The mixed-input test failed
+after ten internal variants (twelve declaration attempts) completed: selected
+Text now reaches the graph, but reading its `lines` unfolding reports that
+`main:Tidepool.Data.Text` is not loaded. No completed source-selection receipt
+was produced. The owner is tracing that environment handoff before another edit.
 
-**Additional question sent to Argon:** remove only Text's source file from the
-lawful fresh-QQ/Command + selected-Text fixture. `lexicalClosure` is seeded only
-from the driver's direct lexical roots (none here), while the deferred
-qualification record exists only for validated on-disk sources (also none).
-Text still has selected SourceOriginal evidence and `canonicalSourceImports`,
-the same proof role accepted for a direct source-less import. Should the actual
-fresh-module import close through that existing canonical lexical path too?
-Do not treat this as an implementation-only TYPE entry or introduce a separate
-fallback classifier. This question is being resolved alongside the disk-source
-repair before claiming the handoff complete.
+**Source-less contract under revised review (`ARGON-W1-13b`):** Argon revised
+section 2.5 after the same-packet clarification. The first exclusion answer
+and the coordinator's agreement did not distinguish implicit recipe admission
+from arbitrary TYPE availability. The revised proposal authenticates a candidate
+closure from `lexicalRoots` plus admitted `quoteRoots`, walking canonical imports
+and stopping at declaration facades. Actual fresh-module imports then select
+only reached members of that admitted closure. They must never seed unrestricted
+closure over `worldImportTypeInputs`.
+
+Review the revised interface before implementing it: preserve direct authored
+source-less refusal, keep implementation-only TYPE entries unavailable, and
+use one projection owner across source-present and source-less edges. A reached
+source-less Original contributes a virtual lexical edge, never a physical
+source receipt; a reached validated physical source contributes both. Avoid
+parallel maps that independently classify the same member, and retain the
+exact admitted proof. The same-packet Text.hs omission is again a proposed
+positive under this narrower recipe-root contract, not a settled test result.
+Also check the accepted mixed history's source-selection receipt, not only
+Finder paths and instance resolution. Runtime remains unmerged.
 
 The adjacent mixed regular/SOURCE-import concern is covered by an existing
 upstream owner: `sourceEvidenceGraphFor` records `ms_srcimps` as boot imports,
 and `runCompileCycle` refuses boot exact imports before `pvPlan` installs lexical
 interfaces. No new boot policy is required in the projection helper.
+
+## Iterated owner review: disposition of W1-13, W1-19 and W1-20
+
+The diagnostic replay of exact `c1127d5215` is complete; its temporary changes
+are removed. Production source remains `c1127d5215`, evidence-only tip is
+`760f0cbfe0d881ad53b35ab4b2844f359211fb7d`. The diagnostic Tasty leaf failed in
+180.38 s after the same ten variants/twelve completed declaration attempts.
+No passing mixed history or completed source receipt is claimed.
+
+**Resumption decision:** accept the single candidate-map/projector direction
+in Argon's revised W1-13 and resume its first bounded interface diff. Hold
+W1-19's HMI replacement: source review found a real SOURCE-retie counterexample,
+lost mismatch refusal, and an overclaim from the diagnostic printer. W1-20's
+compositional receipt assertions remain required, with actual fixture premises
+and failure boundaries checked before hard-coding expectations.
+
+The repeated failure sequence is now evidence about the handoff, not a reason
+to assume each subsequent symptom needs an independent patch:
+
+1. Selected implicit Text disappeared at admission when its source existed.
+2. Restoring its HMI exposed missing lexical instance reachability.
+3. Projecting actual fresh-module imports restored that reachability, then
+   Effects.Core simplification forced a Text `lines` unfolding whose captured
+   environment reports Text absent. The actual knot issuer is still unknown.
+4. The source-less review initially conflated recipe admission with general
+   TYPE visibility. `ARGON-W1-13b` corrects that distinction, but its proposed
+   early qualification call still checks only `baseDeclarations`: a validated
+   physical parent with a source-less child is refused before the later mixed
+   projection can run. One projector must serve early header roots and all
+   graph-relative consumers.
+
+Questions for the joint review:
+
+- **Admitted basis and derived selection:** Can we specify one import-basis
+  contract with provenance-specific backing for carried declaration facades,
+  source-less canonical closure admitted from lexical/recipe roots, and
+  independently validated physical sources? Define which roots grant candidate
+  availability and which actual imports select lexical visibility. Keep arbitrary
+  implementation TYPE inputs outside that graph. A genuine validated physical
+  source must not lose its existing import permission merely because it was not
+  reached from a recipe root. The new basis should replace the old closure
+  route and positional pending record, not preserve both as fallback classifiers.
+- **Interface lifetime through compiler phases:** Which existing owner retains
+  the exact HMI/details knot and its environment through `load'`, per-module
+  hooks and simplification? Does the diagnostic identify a lost dependency in a
+  Make-produced knot or in retained hydration? Current HPT presence and matching
+  interface hashes alone do not prove the environment captured by an earlier
+  lazy action. Specify the producer-to-consumer lifetime before choosing a repair.
+- **Compositional acceptance:** What is the smallest production history that
+  proves admission, instance reachability, unfolding use and emitted source/native
+  receipts together? Cover the physical mixed positive, the source-less recipe
+  positive, a physical-parent/source-less-child closure, and paired unselected
+  native/implementation-only TYPE/direct-authored-source-less/drift refusals.
+  Reuse genuine producer artifacts; inspect completed receipts independently.
+  Do not add a test helper that only re-runs the same projector. A counter or
+  successful Finder lookup is not a completed handoff oracle.
+
+### Accepted import-basis replacement
+
+One nominal stage record feeds one sealed `WorldImportBasis` candidate map.
+Declaration facades, canonical source-less candidates and validated physical
+sources have distinct backing and seed eligibility. Pending physical backing
+must not remain representable in the sealed basis. Derive temporary validator
+proof inputs from the stage owner; do not retain a second module classifier.
+Keep the TYPE-input map for hydration, not lexical authority. One projector
+serves the early header roots and all three later consumers.
+
+Preserve genuinely admitted facade children as terminal nodes. The old projector
+accepts a physical source's child already in the carried lexical rows, including
+an authenticated declaration facade. The illustrative W1-13 `validChild` sum
+would newly reject that case. Candidate membership and exact backing remain
+required; the walk stops at the facade and never exposes its implementation
+TYPE requirements. No new restriction is inferred from that snippet.
+
+Delete positional `PendingWorldImportBasis`, `worldImportBaseLexical`,
+`worldImportQualifiedSources`, `WorldQualifiedSourceAdmission`, the old
+`lexicalClosure`, and standalone `projectWorldQualifiedSources`. Keep
+`WorldQualifiedSourceImports` as a derived receipt, not a second admitted store.
+The owner will show the first diff and compile production/affected test targets
+before expanding the fixture. No HMI replacement is bundled into that diff.
+
+### W1-19: corrections and questions for Argon
+
+1. **The diagnostic did not necessarily force the template.** Pinned GHC 9.12.2
+   `GHC.Core.Ppr`'s `Outputable Unfolding` prints `uf_tmpl` only for stable
+   unfoldings and subject to suppression. The actual probe used
+   `ppr (realIdUnfolding identifier)`. Returning 127 characters therefore does
+   not establish that Text's body was healthy or that the failing occurrence
+   belongs to Prelude. Prelude's INLINE alias and Effects.Core's call are a
+   credible hypothesis; attribution remains unproved. A corrected probe must
+   observe the actual template and exact defining owner, not diagnostic length.
+2. **Retained HMI does not universally own current details.** The existing
+   `SourceBootCases.lazySourceBackedge` control (7623–7671 at the candidate)
+   changes the target representation from Int to Bool while reusing an unchanged
+   dependency frontend/interface. Make reties current details to Bool; the old
+   retained HMI must continue to observe Int. Reinstalling `selectedLoadHomes`
+   would overwrite that legitimate current knot despite matching interface
+   hashes. Candidate SOURCE controls exercise the same relationship.
+3. **Mismatch must remain a refusal.** The proposed `mergeAuthoritativeHome`
+   fallback `_ -> home` overwrites a present different unit/source-kind/hash.
+   Running it before the existing World post-load invariant check erases the
+   conflict that check is intended to detect. Validate the present association
+   before any details/linkable replacement.
+
+Please identify the existing load-plan evidence that distinguishes an ordinary
+completed producer's retained details from a Make-owned SOURCE retie, and revise
+the helper around that distinction. It must not replace every memo/candidate
+home or broaden non-World behavior on the strength of the current probe. A
+conditional World-only patch also needs its actual no-retie proof; a route name
+is not a lifetime proof.
+
+The required regression controls already exist: `lazy SOURCE backedge follows
+the current target after END`, `candidate deferral reties selected SOURCE memo
+backedge`, and `candidate deferral reties acyclic transitive SOURCE memo
+backedges`. Preserve these alongside the mixed ordinary World history and
+mismatched-interface refusal. Source-only independent review is retained at
+`/srv/swarm/evidence/inanna/g3-wave1-20261026/compiler-oracle/text-lines-knot-review/W1-19-REVIEW.md`.
+No new execution of those controls is claimed.
+
+Runtime remains held pending its existing child and cleanup contracts;
+joined Rust/checker acceptance is unaffected.
 
 ## What changes in the verification approach
 

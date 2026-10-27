@@ -1,6 +1,6 @@
 # Task 1.3 — Authenticated literal Bash closure on both sides
 
-Status: Draft; `A3-03` and `A4-02` producer/World handoff and provenance-aware support observation specified in
+Status: In progress, Wave 1; unmerged. `A3-03` and `A4-02` producer/World handoff and provenance-aware support observation specified in
 [Argon round 3](../../reviews/argon/round-3-response.md) and [Argon round 4](../../reviews/argon/round-4-response.md)
 (responding to [Astra round 3](../../reviews/astra/round-3-handover.md) and [Astra round 4](../../reviews/astra/round-4-reconciliation.md)).
 `ARGON-R4-05` is retracted (`canonicalViews` and `selectedLoadHomes` already install canonical HPT interfaces upstream).
@@ -99,37 +99,64 @@ Preserve exact Name checks after refinement, shadowing/splice refusals and
    missing selected authority (`InterfaceOnly`) refuses without inferring authority
    from names, HPT, or transitive TYPE presence.
 
-## Fresh-source import handoff (`ARGON-W1-13`)
+## Unified import-basis handoff (`ARGON-W1-13`)
 
 [Argon's repair cross-check](../../reviews/argon/wave-1-repair-crosscheck.md)
-resolves the on-disk mixed-input failure through the existing
-`WorldImportBasis` / `projectWorldQualifiedSources` owner. Qualification occurs
-before fresh-source downsweep, so the basis must retain its admitted source
-evidence instead of discarding it when the cell's direct lexical roots are
-empty. Use a strict named qualification record for roots, validated source
-owner and selected keys; do not add a positional triple or a second independent
-classifier. These coordinate fields migrate with Task 1.1's shared nominal
-types, without requiring an unavailable leaf module in this slice.
+specifies the accepted single-map replacement in section 2.1. Qualification
+precedes fresh-source downsweep; the basis retains admitted candidates until
+actual import demand is known. Replace the positional pending record with
+`WorldImportStageInputs` and seal one `WorldImportBasis` candidate map. Distinct
+backing represents declaration facades, canonical source-less Originals and
+validated physical sources. Pending physical backing cannot inhabit the sealed
+basis. Derive temporary validation inputs from the stage owner; do not retain
+parallel maps deciding a module's provenance. Coordinate fields migrate with
+Task 1.1's nominal types without depending on an unavailable leaf module here.
 
-Project lexical imports relative to the actual observed source graph using one
-helper shared by `worldQualifiedSourceGraph` and `restoreWorldImportBasis`.
-Regular HOME textual imports can reach admitted Original inputs; external package
-qualifiers and boot imports cannot become regular HOME edges. Preserve the
-existing early qualification check, evidence revalidation and later capture of
-`SourceSelectedOriginals`. When the import basis is nonempty, run
-`installLexicalInterfaces` even for an empty lexical projection so observation
-and unadmitted-HOME-edge checks cannot be bypassed. Remove the old `null lexical`
-restoration shortcut. TYPE installation alone never grants instance reachability.
+Candidate availability and seed eligibility are separate from reached lexical
+visibility. Source-less candidates come from admitted lexical/recipe roots or
+canonical children of physical candidates. The latter are reachable only from
+a demanded parent. Declaration facades stop traversal of implementation TYPE
+requirements. Independently validated physical sources remain demandable by
+actual imports, even when not reached from a recipe root. Preserve direct
+authored source-less refusal and exact owner/qualifier/boot distinctions.
 
-First interface review also covers the adjacent source-less case: a fresh source
-module may import a selected SourceOriginal whose canonical import proof exists
-but whose source file does not. The existing direct-root lexical closure admits
-that proof role, whereas a deferred on-disk qualification record alone cannot
-handle the new root. The intended contract is being cross-checked with Argon;
-do not silently call this a TYPE-only refusal or widen all TYPE entries into
-lexical roots. The owning review records the concrete same-fixture variant and
-resolution before acceptance. Test actual import reachability against unrelated
-implementation-only TYPE instance leakage, and keep the SOURCE-import refusal.
+One `projectWorldImportBasis` serves early header roots (`Nothing`) and actual
+graphs (`Just graph`) for `worldQualifiedSourceGraph`, `restoreWorldImportBasis`
+and `WorldImportContext`. A physical parent with a source-less child must pass
+the same walk at both boundaries. Reached physical sources emit source evidence
+and lexical edges; reached source-less candidates emit virtual lexical edges
+only. TYPE installation alone never grants visibility. Preserve source evidence
+revalidation and always run `installLexicalInterfaces` for a nonempty TYPE basis,
+even if the reached lexical graph is empty.
+
+Delete `PendingWorldImportBasis`, `worldImportBaseLexical`,
+`worldImportQualifiedSources`, `WorldQualifiedSourceAdmission`, `lexicalClosure`
+and standalone `projectWorldQualifiedSources`. Keep `WorldQualifiedSourceImports`
+only as derived reached-source output. Show the first interface diff and compile
+the affected production/test target before migrating the full test matrix.
+
+W1-20 requires cold/warm completed-receipt assertions for physical mixed input,
+source-less recipe input and physical-parent/source-less-child closure, with
+native/TYPE/implementation visibility/drift refusals. Use actual issued fixture
+premises and `worldCellSourceSelection`, `worldCellExactImports`,
+`worldCellTypeInterfaces` and exact Original references; Finder paths or counters
+alone are insufficient.
+
+## Interface lifetime repair held (`ARGON-W1-19`)
+
+The blanket HMI replacement in the review is **not accepted**. See the
+[coordinator's counterexample and questions](../../reviews/astra/wave-1-repair-response.md#iterated-owner-review-disposition-of-w1-13-w1-19-and-w1-20).
+Pinned GHC's unfolding printer can omit templates, so the diagnostic's successful
+127-character render does not establish which `lines` body failed. Existing
+SOURCE tests require Make to retie current details while an old retained HMI
+keeps its previous representation. Equal interface hashes cannot authorize
+replacing those current knots. Also refuse present module/source-kind/hash
+mismatches before any replacement; `_ -> home` must not erase conflict evidence.
+
+Revise this contract using the actual load-plan owner of details before editing
+HMI restoration. Preserve SOURCE-retie and candidate controls alongside the
+ordinary World positive. No unconditional all-memo/candidate or non-World
+replacement is authorized by this task's import-basis work.
 
 **Producer admission order and provenance (`A5-02`, [Astra round 5](../../reviews/astra/round-5-handover.md)):**
 1. Do not call consumer `resolveBashQuoteAuthority` (`BashQuote.hs:72–119`, which
@@ -200,6 +227,7 @@ each be tested with the other's workaround absent.
 ```sh
 swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'World carried literal Bash keeps its original quoter without source'
 swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'exact bash metadata'
+swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'World Bash selected inputs survive mixed disk sources'
 swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'G3 compiler history'
 ```
 

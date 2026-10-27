@@ -2,126 +2,303 @@
 
 - **Integration Checkpoint Reviewed**: `9d3770b139` (`9d3770b139fb48b3c8151ff97bfe09745b07e5f4`, integrating `878cd0ff24`, `263e7e6da2`, and `909849fb1d` from dispatch base `331c7ad23745662803a35000eacf1f0753d9cbdd`)
 - **Worker Checkouts Inspected**:
-  - `/srv/swarm/checkouts/tidepool-g3-w1-bash-20261026` (`23ea5c1e3b`)
+  - `/srv/swarm/checkouts/tidepool-g3-w1-bash-20261026` (`23ea5c1e3b`, `c1127d5215`, and diagnostic replay `/srv/swarm/evidence/inanna/g3-wave1-20261026/bash/argon-w1-13-diagnostic-replay.log`)
   - `/srv/swarm/checkouts/tidepool-g3-w1-rust-lookup-20261026` (`74def66013`, joined as `878cd0ff24`)
   - `/srv/swarm/checkouts/tidepool-g3-w1-runtime-20261026` (`c224c6de0a`)
-- **Astra Handover Reviewed**: [`wave-1-repair-response.md`](../astra/wave-1-repair-response.md), [`wave-1-checkpoint.md`](../../wave-1-checkpoint.md)
+
+- **Astra Handover Reviewed**: [`wave-1-repair-response.md`](../astra/wave-1-repair-response.md) (including `## Iterated owner review before another production patch` at `lines 202–268`), [`wave-1-checkpoint.md`](../../wave-1-checkpoint.md)
 
 
 ---
 
 ## 1. Executive Summary
 
-1. **Question 1 (`ASTRA-W1-14` — Fresh source module importing a selected `WorldOriginal` excluded from downsweep by `importBasis`)**:
-   - **Owning admission/projection boundary**: [`projectWorldQualifiedSources`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`GhcPipeline.hs:1583–1642`) producing [`WorldQualifiedSourceImports`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`GhcPipeline.hs:1421–1427`) on [`WorldImportBasis`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`GhcPipeline.hs:1416–1417`), consumed by both [`worldQualifiedSourceGraph`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`GhcPipeline.hs:1644–1664`, `5851`) and [`restoreWorldImportBasis`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`GhcPipeline.hs:1680–1700`, `3273`, `3296`, `3310`).
-   - **Why `fresh-quoter-command-selected-text` failed**:
-     In [`readWorldImportBasis`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`GhcPipeline.hs:1515–1520`), `currentRoots` is computed **before** `depanalSourceModules` (`GhcPipeline.hs:5453`) from `moduleImportRequests parsed` (only the target cell's own direct header imports). In [`qualifyWorldImportSources`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`GhcPipeline.hs:1565–1581`), `validateCanonicalSourceInputs` (`line 1576`) already validates `sources = [("main", "Tidepool.Data.Text")]` against its `CanonicalInterfaceProof` (`isSourceOriginal (canonicalOrigin proof)`), producing `(validated, selectedKeys)` with `("main", "Tidepool.Data.Text") ∈ selectedKeys`. However, line `1579` immediately calls `projectWorldQualifiedSources entries lexical currentRoots validated selectedKeys` with `currentRoots = Set.empty` and discards `(validated, selectedKeys)`.
-     Because `Tidepool.Data.Text` is in `worldImportEntries importBasis`, it is in `pvDownsweepExcludes` (`GhcPipeline.hs:3217`), so `depanalSourceModules` excludes `Tidepool.Data.Text` from `modGraphRaw`. When the downswept fresh source modules in `modGraphRaw` (`Tidepool.QQ.Bash`, `Tidepool.Command.Types`, `Tidepool.Data.Time`, `Tidepool.Aeson.Value`) import `Tidepool.Data.Text` in their `ms_textual_imps`, `WorldQualifiedSourceLexicalImports` is `Nothing`, leaving `Tidepool.Data.Text` out of **both**:
-     1. `worldLexicalImportGraph` in `restoreWorldImportBasis` (`GhcPipeline.hs:1685`), so `installLexicalInterfaces` / `projectExactLexicalGraph` never creates the virtual `ModuleNode` (`ExactHydration.hs:2045`) or attaches the `sourceNodes` edges (`ExactHydration.hs:2024–2043`) needed by `exactHomeInstancesFor` (`CheckedCell.hs:280`, `ExactHydration.hs:1858–1879`), **and**
-     2. `worldQualifiedSourceGraph` (`GhcPipeline.hs:1644`, `5851`), so `captureHeldWorldSourceSelection` (`GhcPipeline.hs:5852`, `10331`) never sees `Tidepool.Data.Text` in `demanded` and omits it from `SourceSelectedOriginals`.
-   - **Smallest owner-level repair**: Section 2 below gives the exact 4-step repair in `GhcPipeline.hs` (`lines 1416–1700`).
+1. **Question 1 (Admitted basis and derived selection — `ARGON-W1-13` unified contract)**:
+   - **Single owner and candidate map**: Replace positional `PendingWorldImportBasis`, `worldImportBaseLexical`, `worldImportQualifiedSources`, `WorldQualifiedSourceAdmission`, `lexicalClosure`, and standalone `projectWorldQualifiedSources` in [`GhcPipeline.hs`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`lines 1410–1743`) with one nominal staging record (`WorldImportStageInputs`), one `WorldImportBasis` carrying `worldImportCandidates :: Map (String, String) WorldImportCandidate` + `worldImportValidatedSources :: Maybe ValidatedOriginalSources`, and one shared projector `projectWorldImportBasis :: Maybe ModuleGraph -> WorldImportBasis -> Either String [WorldLexicalImport]`.
+   - **Provenance-specific backing and eligibility**:
+     - `AdmittedDeclarationFacade !VerifiedWorldDeclarationSurface` (always seeded; never walks `exactRequirements`).
+     - `AdmittedSourcelessOriginal !SourcelessDemandScope !ExactIfaceArtifact !CanonicalInterfaceProof ![(String, String)]` (seeded when `DirectLexicalImportRoot` or when `RecipeOrLexicalClosureCandidate` is in `graphRoots`; `PhysicalParentClosureCandidate` is only reachable transitively from a demanded `AdmittedPhysicalSource`; emits virtual lexical edges without fabricating a physical source receipt).
+     - `AdmittedPhysicalSource !PhysicalSourceDemandScope !ExactIfaceArtifact !CanonicalInterfaceProof !ValidatedSourceModule ![(String, String)]` (every on-disk source validated in `ValidatedOriginalSources` remains eligible when in `DirectHeaderSourceRoot` or `graphRoots`, **even if not reached from a recipe or declaration root**; emits both lexical edges and physical `ModuleNode` + `DependencyEvidence`).
+     - Both early header qualification (`qualifyWorldImportSources`, passing `Nothing`) and all graph-relative consumers (`WorldImportContext`, `worldQualifiedSourceGraph`, `restoreWorldImportBasis`, passing `Just actualGraph`) call `projectWorldImportBasis`.
 
-2. **Question 2 (`RetainedCore` syntax check on the selected result vs an unmatched historical version query)**:
-   - **Confirmed**: Validating `ReceiptSourceVersion::Original if query.version.is_none()` and `ReceiptSourceVersion::RetainedCore if query.version.is_some()` on the **selected result** (`if let ResolvedSourceOwner::Selected(selected) = &resolved` in [`receipt_source_owner_with_demand`](../../../tidepool/toolchain/src/certified_products.rs) at `certified_products.rs:7205–7226`) while threading `demand: SourceDemandPolicy` into [`select_exact_source`](../../../tidepool/toolchain/src/certified_products.rs) (`certified_products.rs:7142–7195`) is the **exact right contract**. Do **not** add an unconditional name-level precheck before version matching; see Section 3.
+2. **Question 2 (Interface lifetime through compiler phases — `ARGON-W1-19`)**:
+   - **Root cause of the `Declaration for lines` failure in `c1127d5215`**:
+     In the diagnostic replay (`/srv/swarm/evidence/inanna/g3-wave1-20261026/bash/argon-w1-13-diagnostic-replay.log:9408–9415`), forcing `realIdUnfolding` of `Tidepool.Data.Text.lines` directly from `lookupHpt (hsc_HPT typedEnv) (mkModuleName "Tidepool.Data.Text")` (`details=234`) **succeeded** (`chars=127`), and immediately afterward `hscSimplify` of `Tidepool.Effects.Core` failed with:
+     ```text
+     typecheckIface
+     Declaration for lines
+     Unfolding of lines:
+       lines ErrorWithoutFlag
+               attempting to use module ‘main:Tidepool.Data.Text’ which is not loaded
+     ```
+     Why? Because `Tidepool.Effects.Core` (`Tidepool/Effects/Core.hs:962`: `let ls = lines src`) calls **`Tidepool.Prelude.lines`** ([`Prelude.hs:428–430`](../../../bridge/haskell/lib/Tidepool/Prelude.hs): `lines = T.lines`, `{-# INLINE lines #-}`), not `Tidepool.Data.Text.lines` directly!
+     `Tidepool.Prelude` was compiled in `load'` right before `Tidepool.Effects.Core` (`line 9400`). When `Tidepool.Prelude` finished `T_HscPostTc` ([`GhcPipeline.hs:6640–6663`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs)), it saved `finalized` (carrying the eager `hscTidy` `ModDetails` in `finalizedHomeModInfo`) into `finalizedModulesRef` (`line 6470`) and returned `HscUpdate skinny` to GHC Make.
+     Inside GHC Make (`hscIncrementalCompile`), `HscUpdate skinny` (and on warm runs, `UpToDate` in `loadCache`) calls `initModDetails phaseEnv skinny` (`initIfaceCheck (text "upsweep") phaseEnv (typecheckIface skinny)`) against **Make's internal upsweep `phaseEnv`** — whose `hsc_HPT` was pruned by Make to `loadGraph` and lacks `pvDownsweepExcludes` modules (`Tidepool.Data.Text`) because `beforeModule` only mutated the local `Session` `IORef` inside `T_Hsc`.
+     When `Tidepool.Effects.Core` ran `beforeModule` (`GhcPipeline.hs:6456–6464`), `cpBeforeModule` restored `Tidepool.Data.Text` into `Tidepool.Effects.Core`'s `HscEnv`, **but `beforeModule` never restored `finalizedHomeModInfo` from `finalizedModulesRef` (or `selectedLoadHomes` on warm runs) into `hsc_HPT`**! Notice that `GhcPipeline.hs:6802–6825` already had a post-`load'` loop commented `-- Make can replace a successful source home with an interface-only details knot`, but only ran it *after* `load'` finished and skipped `selectedLoadHomes` (`restoreMemoHome` at `line 6793` kept `Just _ -> homes`).
+   - **Owner repair**: One helper `restoreAuthoritativeLoadHomes` in `runCompileCycle` (`GhcPipeline.hs:6440–6465`, `6790–6825`) restores authoritative `HomeModInfo`s (`selectedLoadHomes`, `acceptedCandidates`, and `finalizedModulesRef`, preserving only Make's non-empty `hm_linkable`) in **both** `beforeModule` (before `selected` and `cpBeforeModule`) and at the post-`load'` barrier.
 
-3. **Verification of Integrated and Worker Repairs (`9d3770b139`)**:
-   - **Joined Rust Lookup (`263e7e6da2`) & `ASTRA-W1-13`**: Verified clean.
-   - **Joined Rust Recovery-History Custody (`878cd0ff24`, from `74def66013`, `ASTRA-W1-15`)**: Verified clean (257 generated histories, 872 paired stale refusals and recovered compositions).
-   - **Joined Checker (`909849fb1d`)**: Verified clean (`ARGON-W1-05`, `ARGON-W1-06`, and `ARGON-W1-01` fence closed; 27 checker cases / 190 unit assertions).
-   - **Runtime Atomic Reentry (`c224c6de0a`)**: Verified clean (`ARGON-W1-08` closed); stays unmerged until Task 2.1 (`RunningCheckedItem` child-frame authority) and Task 2.3 (`RuntimeScopeDisposal`) join cleanly.
+3. **Question 3 (Compositional acceptance — `ARGON-W1-20`)**:
+   - Upgrade `MixedBashInputsCase` in [`RequestInputsTest.hs`](../../../bridge/haskell/test-source-boot/RequestInputsTest.hs) (`lines 2553–2559`, `3048–3209`) so `check` inspects `completedCompilerWorldCompletion` (`worldCellSourceSelection`, `worldCellExactImports`, `worldCellTypeInterfaces`) and `pprOriginalReferences` on both cold (`0`) and warm (`1`) iterations across all four boundaries:
+     1. Physical mixed positive (`"fresh-quoter-command-selected-text"`),
+     2. Source-less recipe positive (`"fresh-quoter-command-selected-text-sourceless"`, with `omitted = ["Tidepool/Data/Text.hs"]`),
+     3. Physical-parent / source-less-child closure (`"physical-parent-sourceless-child"` and its paired drift refusal), and
+     4. Paired refusals (`"implementation-only-type-entry-refused"`, `"unrooted-sourceless-fresh-import-refused"`, plus existing native/type/drift refusals).
+
+4. **Confirmed Earlier Items (`RetainedCore` & Integrated Repairs `9d3770b139`)**:
+   - `263e7e6da2` (`RetainedCore` selected-result check & `ASTRA-W1-13`), `878cd0ff24` (`ASTRA-W1-15`), `909849fb1d` (`ARGON-W1-05`/`06`/`01`), and `c224c6de0a` (`ARGON-W1-08`) remain verified clean.
 
 
 ---
 
-## 2. Resolution of `ASTRA-W1-14`: Fresh-Module Lexical Adjacency & Qualified Source Projection
+## 2. Joint Owner Review: Admitted Import Basis, Phase-Persistent Interface Lifetime, and Compositional Acceptance
 
-### 2.1 Exact Source Trace
+### 2.1 Question 1: One `WorldImportBasis` Contract and Unified Projector (`ARGON-W1-13`)
 
-In [`GhcPipeline.hs`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs), World imports that enter [`readWorldImportBasis`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`lines 1437–1560`) via `roots = Set.union lexicalRoots quoteRoots` (`line 1488`) are placed in `entries` (`worldImportEntries importBasis`, `line 1562`) and excluded from GHC's fresh source downsweep via `pvDownsweepExcludes` (`line 3217`):
+#### Four Structural Defects Resolved Together
+1. **Validated physical on-disk sources must not lose import permission when unreached from recipe/declaration roots**:
+   In `runHeldWorldSource` ([`GhcPipeline.hs:3258`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs)), every entry in `worldImportEntries importBasis` (`Map.elems worldImportTypeInputs`) is placed into `pvDownsweepExcludes`. If a `SourceOriginal` module `P` entered `entries` via a declaration facade's `exactRequirements` (where `lexicalClosure` stops) and has a valid `.hs` file on disk (`P ∈ selectedKeys` in `ValidatedOriginalSources`), restricting `P` to `closureFromRoots (lexicalRoots ∪ quoteRoots)` would bar `P` from both normal downsweep (`pvDownsweepExcludes`) and qualified source projection! Every validated physical source in `ValidatedOriginalSources` must remain demandable by `DirectHeaderSourceRoot` or `graphRoots`.
+2. **Early qualification (`qualifyWorldImportSources`) must use the same projector as graph-relative consumers**:
+   When a physical parent `P` in `headerSourceRoots` imports a source-less child `C`, calling `projectWorldQualifiedSources` with only declaration facades rejects `P` at `line 1642` (`"qualified source imports an unvalidated home owner"`). Calling `projectWorldImportBasis Nothing basis` in `qualifyWorldImportSources` and `projectWorldImportBasis (Just actual) basis` in `worldImportBasisLexicalFor` uses one shared reachability walk across all three candidate classes.
+3. **Source-less parent importing a validated physical child**:
+   Because `discoverCandidates` places any module with an on-disk `.hs` file (`key ∈ physicalSet`) into `AdmittedPhysicalSource` rather than `AdmittedSourcelessOriginal`, a physical child `B` reached from a source-less parent `A` always receives its physical `ModuleNode` and `SourceSelectedOriginals` receipt.
+4. **No positional `PendingWorldImportBasis` or parallel maps classifying the same module key**:
+   One candidate map `worldImportCandidates :: Map (String, String) WorldImportCandidate` owns provenance, backing, seed eligibility, and outgoing home edges.
+
+#### Exact Haskell Types & Implementation (`GhcPipeline.hs:1410–1743`)
 
 ```haskell
-, pvDownsweepExcludes=maybe [] (pure . mkModuleName . exactModule . worldCellOperandInterface) operand
-    ++ [mkModuleName (exactModule (worldTypeEntryArtifact entry)) | entry <- worldImportEntries importBasis]
+data SourcelessDemandScope
+  = DirectLexicalImportRoot
+  | RecipeOrLexicalClosureCandidate
+  | PhysicalParentClosureCandidate
+  deriving (Eq, Ord, Show)
+
+data PhysicalSourceDemandScope
+  = DirectHeaderSourceRoot
+  | GraphDemandedSourceCandidate
+  deriving (Eq, Ord, Show)
+
+data WorldImportCandidate
+  = AdmittedDeclarationFacade !VerifiedWorldDeclarationSurface
+  | AdmittedSourcelessOriginal
+      !SourcelessDemandScope
+      !ExactIfaceArtifact
+      !CanonicalInterfaceProof
+      ![(String,String)]
+  | AdmittedPhysicalSource
+      !PhysicalSourceDemandScope
+      !ExactIfaceArtifact
+      !CanonicalInterfaceProof
+      !ValidatedSourceModule
+      ![(String,String)]
+
+-- Nominal staging record between IO discovery ('readWorldImportBasis') and Ghc
+-- canonical source validation ('qualifyWorldImportSources'). Replaces the
+-- positional 'PendingWorldImportBasis'.
+data WorldImportStageInputs = WorldImportStageInputs
+  { stageImportTypeInputs :: !(Map.Map (String,String) WorldTypeClosureEntry)
+  , stageImportInitialCandidates :: !(Map.Map (String,String) WorldImportCandidate)
+  , stageImportPhysicalProofs :: !(Map.Map (String,String) CanonicalInterfaceProof)
+  , stageImportHeaderSourceRoots :: !(Set.Set (String,String))
+  }
+
+data WorldImportBasis = WorldImportBasis
+  { worldImportTypeInputs :: !(Map.Map (String,String) WorldTypeClosureEntry)
+  , worldImportCandidates :: !(Map.Map (String,String) WorldImportCandidate)
+  , worldImportValidatedSources :: !(Maybe ValidatedOriginalSources)
+  }
+
+data WorldQualifiedSourceImports = WorldQualifiedSourceImports ModuleGraph DependencyEvidence
+  [(ExactIfaceArtifact,[(String,String)])]
+
+data WorldLexicalImport
+  = WorldSourceLexicalImport ExactIfaceArtifact [(String,String)]
+  | WorldDeclarationLexicalImport VerifiedWorldDeclarationSurface
+  | WorldQualifiedSourceLexicalImports WorldQualifiedSourceImports
+
+worldLexicalImportGraph :: [WorldLexicalImport] -> [(ExactIfaceArtifact,[(String,String)])]
+worldLexicalImportGraph = concatMap $ \case
+  WorldSourceLexicalImport artifact edges -> [(artifact,edges)]
+  WorldDeclarationLexicalImport declaration -> [(verifiedWorldDeclarationInterface declaration,[])]
+  WorldQualifiedSourceLexicalImports (WorldQualifiedSourceImports _ _ rows) -> rows
 ```
 
-When an entry in `entries` is a `SourceOriginal` that also has an on-disk `.hs` file under `sourceEnvironment`:
-1. [`readWorldImportBasis`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`lines 1493–1514`) checks `findImportedModule sourceEnvironment` and `ModuleInterfaceEvidence proof | isSourceOriginal (canonicalOrigin proof)` (`line 1499`) and records the module key in `sources`.
-2. [`qualifyWorldImportSources`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`lines 1565–1581`) validates `sources` against their retained `CanonicalInterfaceProof`s and `PackageImportEvidence` via [`validateCanonicalSourceInputs`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`line 1576`), producing:
-   - `validated :: ValidatedOriginalSources` (containing `validatedOriginalGraph`, `validatedOriginalEvidence`, `validatedOriginalSourceModules`, and `validatedOriginalInputs`), and
-   - `selectedKeys :: Set.Set (String, String)`.
-3. However, because `readWorldImportBasis` and `qualifyWorldImportSources` run at `lines 3098–3106` — **before** `depanalSourceModules (pvDownsweepExcludes variant)` (`line 5453`) has discovered the fresh source modules in `modGraphRaw` — `currentRoots` (`lines 1515–1519`) only inspects `moduleImportRequests parsed` (the target cell's own header imports):
+In `readWorldImportBasis` (`GhcPipeline.hs:1435–1560`), after computing `entries`, `physicalProofs` (the on-disk `isSourceOriginal` subset of `entries`), `physicalSet = Map.keysSet physicalProofs`, and `headerSourceRoots`:
+- **Pass 1 (`fromAdmittedRoot = True`, seeds `Set.toAscList (Set.union lexicalRoots quoteRoots)`)**:
+  - At `verifiedJoin`: insert `AdmittedDeclarationFacade facade` and stop (do not traverse `exactRequirements`).
+  - Otherwise: require `ModuleInterfaceEvidence proof` with `Just imports <- canonicalSourceImports proof`, `isSourceOriginal (canonicalOrigin proof)`, and `all (\`Map.member\` entries) edges`. If `key \`Set.notMember\` physicalSet`, insert `AdmittedSourcelessOriginal scope (worldTypeEntryArtifact entry) proof edges` (with `DirectLexicalImportRoot` if `key ∈ lexicalRoots`, else `RecipeOrLexicalClosureCandidate`), and continue walking `edges`.
+- **Pass 2 (`fromAdmittedRoot = False`, seeds `Set.toAscList physicalSet`)**:
+  - Walks `canonicalSourceImports` from any remaining physical source candidates not already visited in Pass 1; any newly reached source-less module (`key \`Set.notMember\` physicalSet`) is inserted with `PhysicalParentClosureCandidate` (never directly seeded by `graphRoots`, only reachable transitively when its physical parent is demanded).
+
+In `qualifyWorldImportSources` (`GhcPipeline.hs:1577–1597`):
+- Validate `Map.keys proofs` via `validateCanonicalSourceInputs`, promote each `owner ∈ selectedKeys` into `AdmittedPhysicalSource scope artifact proof sourceMod children` inside `candidates`, construct `basis = WorldImportBasis entries candidates (Just validated)`, and validate early header roots with `projectWorldImportBasis Nothing basis` before accumulating hydrated interfaces.
+
+In `projectWorldImportBasis` (`GhcPipeline.hs:1599–1679`):
+```haskell
+worldImportBasisLexicalFor :: ModuleGraph -> WorldImportBasis -> Either String [WorldLexicalImport]
+worldImportBasisLexicalFor actual basis = projectWorldImportBasis (Just actual) basis
+
+projectWorldImportBasis :: Maybe ModuleGraph -> WorldImportBasis -> Either String [WorldLexicalImport]
+projectWorldImportBasis mGraph basis = do
+  let candidates = worldImportCandidates basis
+      graphRoots = case mGraph of
+        Nothing -> Set.empty
+        Just actual -> Set.fromList
+          [ (unitString (moduleUnit (ms_mod summary)),moduleNameString (unLoc name))
+          | ModuleNode _ summary <- mgModSummaries' actual
+          , ms_hsc_src summary == HsSrcFile
+          , isJust (ml_hs_file (ms_location summary))
+          , (qualifier,name) <- ms_textual_imps summary
+          , case qualifier of
+              NoPkgQual -> True
+              ThisPkg unit -> unit == toUnitId (moduleUnit (ms_mod summary))
+              OtherPkg _ -> False ]
+      isInitialSeed key candidate = case candidate of
+        AdmittedDeclarationFacade _ -> True
+        AdmittedSourcelessOriginal DirectLexicalImportRoot _ _ _ -> True
+        AdmittedSourcelessOriginal RecipeOrLexicalClosureCandidate _ _ _ -> key `Set.member` graphRoots
+        AdmittedSourcelessOriginal PhysicalParentClosureCandidate _ _ _ -> False
+        AdmittedPhysicalSource DirectHeaderSourceRoot _ _ _ _ -> True
+        AdmittedPhysicalSource GraphDemandedSourceCandidate _ _ _ _ -> key `Set.member` graphRoots
+      initialSeeds = [key | (key,candidate) <- Map.toAscList candidates, isInitialSeed key candidate]
+      visit seen [] = Right seen
+      visit seen (owner:rest)
+        | owner `Set.member` seen = visit seen rest
+        | otherwise = case Map.lookup owner candidates of
+            Nothing -> Left "qualified source imports an unvalidated home owner"
+            Just (AdmittedDeclarationFacade _) ->
+              visit (Set.insert owner seen) rest
+            Just (AdmittedSourcelessOriginal _ _ _ edges) -> do
+              unless (all (`Map.member` candidates) edges)
+                (Left "qualified source imports an unvalidated home owner")
+              visit (Set.insert owner seen) (edges ++ rest)
+            Just (AdmittedPhysicalSource _ _ _ _ edges) -> do
+              let validChild child = case Map.lookup child candidates of
+                    Just AdmittedPhysicalSource{} -> True
+                    Just AdmittedSourcelessOriginal{} -> True
+                    _ -> False
+              unless (all validChild edges)
+                (Left "qualified source imports an unvalidated home owner")
+              visit (Set.insert owner seen) (edges ++ rest)
+  reached <- visit Set.empty initialSeeds
+  -- Partition `reached` into `declarations`, `sourceless`, and `reachedPhysical`,
+  -- and when `not (Set.null reachedPhysicalKeys)` project `WorldQualifiedSourceImports`
+  -- from `worldImportValidatedSources basis`.
+```
+
+#### Obsolete Types & Helpers to Delete in Question 1
+- Delete positional `PendingWorldImportBasis` (`GhcPipeline.hs:1412–1414`).
+- Delete `WorldQualifiedSourceAdmission` (`GhcPipeline.hs:1426–1430`), `worldImportBaseLexical`, and `worldImportQualifiedSources`.
+- Delete `lexicalClosure` (`GhcPipeline.hs:1535–1555`) and standalone `projectWorldQualifiedSources` (`GhcPipeline.hs:1620–1679`).
+- Keep `restoreWorldImportBasis` (`GhcPipeline.hs:1721–1742`) guarding on `| null (worldImportEntries basis) = pure environment` and always calling `installLexicalInterfaces` in `otherwise`.
+
+---
+
+### 2.2 Question 2: Phase-Persistent `HomeModInfo` / `hm_details` Ownership (`ARGON-W1-19`)
+
+#### Why `Tidepool.Effects.Core` Failed on `Declaration for lines` After `Tidepool.Data.Text.lines` Forced Cleanly
+1. **`Tidepool.Data.Text`'s own `HomeModInfo` (`details=234`) is healthy**:
+   `hydrateOriginalInterfaces` ([`ExactHydration.hs:1819–1853`](../../../bridge/haskell/src/Tidepool/ExactHydration.hs)) ties `knotted` with `withDetails` (which inserts all `pending` modules, including `Tidepool.Data.Text`, into `hsc_HPT knotted`). In the diagnostic replay (`argon-w1-13-diagnostic-replay.log:9408–9410`), `Tidepool.Effects.Core`'s `typedEnv` held `details=234` for `Tidepool.Data.Text`, and forcing `realIdUnfolding` of `Tidepool.Data.Text.lines` succeeded (`chars=127`).
+2. **The failing `Declaration for lines` is `Tidepool.Prelude.lines`, whose `HomeModInfo` in `hsc_HPT` was replaced by GHC Make**:
+   - `Tidepool.Prelude` ([`Prelude.hs:428–430`](../../../bridge/haskell/lib/Tidepool/Prelude.hs)) defines `lines = T.lines` with `{-# INLINE lines #-}`.
+   - `Tidepool.Effects.Core` (`Tidepool/Effects/Core.hs:962`) imports `Tidepool.Prelude` and calls `lines src`.
+   - During `load'` ([`GhcPipeline.hs:6762`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs)), `Tidepool.Prelude` compiles right before `Tidepool.Effects.Core`. In `T_HscPostTc` (`GhcPipeline.hs:6640–6663`), `hscTidy` produces an eager `ModDetails` (`pendingDetails pending`), `retainLoaded` stores `finalized` (with that eager `ModDetails` in `finalizedHomeModInfo`) into `finalizedModulesRef` (`line 6470`), and `T_HscPostTc` returns `HscUpdate skinny` to GHC Make.
+   - Inside GHC Make (`hscIncrementalCompile`), receiving `HscUpdate skinny` (or on a warm run, seeing `UpToDate` in `loadCache` at `line 6739`) triggers `initModDetails phaseEnv skinny` (`initIfaceCheck (text "upsweep") phaseEnv (typecheckIface skinny)`). Make's `phaseEnv` is Make's internal upsweep environment: Make pruned its `hsc_HPT` to `loadGraph` (excluding `pvDownsweepExcludes` such as `Tidepool.Data.Text`), and `beforeModule` in `T_Hsc` (`line 6578`) only mutated a local `Session` `IORef`, never Make's `phaseEnv`.
+   - When `Tidepool.Effects.Core` enters `T_Hsc` (`line 6564`), Make passes `phaseEnv` containing Make's interface-only `HomeModInfo` for `Tidepool.Prelude` (whose `hm_details` is closed over Make's un-restored `phaseEnv` lacking `Tidepool.Data.Text`).
+   - `beforeModule` (`GhcPipeline.hs:6456–6464`) runs `cpBeforeModule` (`restoreWorldImportBasis`), which puts `Tidepool.Data.Text` into `Tidepool.Effects.Core`'s `HscEnv`, **but never replaces Make's interface-only `HomeModInfo` for `Tidepool.Prelude` in `hsc_HPT` with the authoritative `finalizedHomeModInfo` from `finalizedModulesRef` (or `selectedLoadHomes`)!**
+   - Consequently, when `hscSimplify` on `Tidepool.Effects.Core` (`line 6638`) inlines `Tidepool.Prelude.lines`, forcing `Tidepool.Prelude`'s `hm_details` runs Make's `typecheckIface` thunk in Make's un-restored `phaseEnv`, where `main:Tidepool.Data.Text` is not loaded.
+
+#### Why Existing Post-`load'` Restoration (`GhcPipeline.hs:6790–6825`) Missed This
+- Lines `6802–6825` already noted `-- Make can replace a successful source home with an interface-only details knot`, but:
+  1. It only ran **after** `load'` completed (`line 6805`), never inside `beforeModule` (`lines 6456–6464`) between modules in `load'`.
+  2. At `lines 6793–6799`, `restoreMemoHome` did `case lookupHpt homes name of Just _ -> homes`, which **kept Make's poisoned `UpToDate -> initModDetails` knot** for every warm `validatedMemo` / `canonicalHomes` module in `loadGraph` instead of restoring `selectedLoadHomes`!
+  3. Lines `6805–6825` were gated on `when (pvWorldOnly variant)`, even though non-World `ExactScope` / session runs also use `pvDownsweepExcludes`.
+
+#### Exact Owner-Level Repair (`GhcPipeline.hs:6440–6465`, `6790–6825`)
+
+In `runCompileCycle`, GHC Make (`load'`) may contribute `hm_linkable` when a backend phase runs, but must never replace the authoritative `hm_iface` / `hm_details` owned by `selectedLoadHomes` (`validatedMemo` + `canonicalHomes`), `acceptedCandidates` (in `certifiedEnv`), or `finalizedModulesRef`:
+
+1. **Define one authoritative HPT restoration helper in `runCompileCycle` (`around GhcPipeline.hs:6450`)**:
    ```haskell
-   let currentRoots = Set.fromList [(unitString (homeUnitId (hsc_home_unit environment)),moduleNameString name)
-         | (name,raw,NotBoot) <- moduleImportRequests parsed
-         , let qualifier = renameRawPkgQual (hsc_unit_env environment) name raw
-         , qualifier == NoPkgQual || qualifier == ThisPkg (homeUnitId (hsc_home_unit environment))]
-         `Set.intersection` Set.fromList sources
+   let candidateHomes = Map.fromList
+         [ (mi_module (hm_iface hmi), hmi)
+         | name <- Map.keys acceptedCandidates
+         , Just hmi <- [lookupHpt (hsc_HPT certifiedEnv) name] ]
+       mergeAuthoritativeHome home homes =
+         let name = moduleName (mi_module (hm_iface home))
+             selected = case lookupHpt homes name of
+               Just previous
+                 | mi_module (hm_iface previous) == mi_module (hm_iface home)
+                 , mi_hsc_src (hm_iface previous) == mi_hsc_src (hm_iface home)
+                 , mi_iface_hash (mi_final_exts (hm_iface previous))
+                     == mi_iface_hash (mi_final_exts (hm_iface home))
+                 , let linkable = hm_linkable previous
+                 , isJust (homeMod_bytecode linkable) || isJust (homeMod_object linkable) ->
+                     home { hm_linkable = linkable }
+               _ -> home
+         in addToHpt homes name selected
+       restoreAuthoritativeLoadHomes environment = do
+         completed <- readIORef finalizedModulesRef
+         let finalizedHomes = Map.fromList
+               [ (mi_module (hm_iface home), home)
+               | product' <- Map.elems completed
+               , let home = finalizedHomeModInfo product' ]
+             authoritative = Map.unions [finalizedHomes, selectedLoadHomes, candidateHomes]
+         pure (hscUpdateHPT (\homes -> foldr mergeAuthoritativeHome homes (Map.elems authoritative)) environment)
    ```
-4. In `fresh-quoter-command-selected-text`:
-   - The target cell's header only imports `Tidepool.QQ.Bash` (which is fresh on disk, not in `sources`), so `currentRoots = Set.empty`.
-   - `qualifyWorldImportSources` (`line 1579`) calls `projectWorldQualifiedSources entries lexical currentRoots validated selectedKeys` with `requested = Set.empty`, which returns `Right Nothing` and discards `(validated, selectedKeys)`.
-   - Later, in `runCompileCycle`, `depanalSourceModules` (`line 5453`) downsweeps `Tidepool.QQ.Bash` and its fresh source dependencies (`Tidepool.Command.Types`, `Tidepool.Data.Time`, `Tidepool.Aeson.Value`) into `modGraphRaw`. Those fresh modules have `import Tidepool.Data.Text` in their `ms_textual_imps`, and downsweep stops at `Tidepool.Data.Text` because `Tidepool.Data.Text` is in `pvDownsweepExcludes`.
-   - Because `WorldQualifiedSourceLexicalImports` is `Nothing`:
-     - **Consumer 1 (`restoreWorldImportBasis`, `GhcPipeline.hs:1680–1700`, called at `lines 3273, 3296, 3310`)**: `worldLexicalImportGraph lexical` is empty. Even after `1f2a6859d9` restored `hsc_HPT` when `null lexical`, `installLexicalInterfaces` / `projectExactLexicalGraph` (`ExactHydration.hs:1938–2046`) never ran with a `(artifact_Text, [])` row, so `hsc_mod_graph` has neither the virtual `ModuleNode` for `Tidepool.Data.Text` (`ExactHydration.hs:2045`) nor the `sourceNodes` edges (`ExactHydration.hs:2024–2043`) from `Tidepool.Data.Time` and `Tidepool.Aeson.Value` to `Tidepool.Data.Text`. When `typecheckNativeModuleWithDiagnostics` (`CheckedCell.hs:280`) calls `exactHomeInstancesFor` (`ExactHydration.hs:1858–1879`), `hptSomeThingsBelowUs` cannot reach `Tidepool.Data.Text`'s `instance Pack [Char]`.
-     - **Consumer 2 (`worldQualifiedSourceGraph` -> `captureHeldWorldSourceSelection`, `GhcPipeline.hs:1644–1664`, `5851–5852`, `10317–10405`)**: `worldQualifiedSourceGraph imports modGraphRaw` (`line 5851`) does not append `Tidepool.Data.Text`'s `ModuleNode` from `validatedOriginalGraph` to `sourceGraph`. Consequently, `captureHeldWorldSourceSelection` (`line 10331`) sees `demanded = Set.empty` and omits `Tidepool.Data.Text` from `SourceSelectedOriginals` in the completed cell receipt (`WorldCellInputs` at `line 3366`).
+2. **Call `restoreAuthoritativeLoadHomes` at the start of `beforeModule` (`GhcPipeline.hs:6456–6464`)**:
+   ```haskell
+   beforeModule summary = do
+     completed <- liftIO (readIORef finalizedModulesRef)
+     currentPhase <- getSession >>= liftIO . restoreAuthoritativeLoadHomes
+     setSession currentPhase
+     let selected owner = do
+           product' <- Map.lookup (moduleName owner) completed <|> Map.lookup (moduleName owner) memoPhaseProducts
+           home <- lookupHpt (hsc_HPT currentPhase) (moduleName owner)
+           guard (mi_module (hm_iface home) == owner)
+           pure (product',home)
+     cpBeforeModule plan (ModulePhaseInputs selected selectedCanonicalInterfaces) summary
+   ```
+3. **Call `restoreAuthoritativeLoadHomes` at the post-`load'` barrier (`GhcPipeline.hs:6790–6825`)**:
+   - Replace the buggy `restoreMemoHome` (`Just _ -> homes` at `lines 6793–6799`) with `restoreAuthoritativeLoadHomes`, while keeping the `when (pvWorldOnly variant)` invariant check on `finalizedModulesRef` (`lines 6805–6825`).
 
-### 2.2 Why `1f2a6859d9`'s `| null lexical` Shortcut in `restoreWorldImportBasis` Should Also Be Removed
+---
 
-In `1f2a6859d9`, `restoreWorldImportBasis` (`GhcPipeline.hs:1682–1684`) was changed to:
-```haskell
-restoreWorldImportBasis views observation previous checkedValues basis@(WorldImportBasis _ lexical) environment
-  | null lexical = hydratedExactEnvironment <$> restoreHydratedInterfaceEnvironment previous environment
-```
-When `basis` has `entries` (`not (null (worldImportEntries basis))`) and `lexical` is empty, returning `hydratedExactEnvironment <$> restoreHydratedInterfaceEnvironment previous environment` directly **skips `installLexicalInterfaces` (`requireSourceObservation` and `projectExactLexicalGraph`'s `unadmittedHomeEdges` check at `ExactHydration.hs:1994–2019`)**.
-If a fresh source module in `modGraphRaw` textually imported an unadmitted `TYPE`-only HPT entry while `lexical` happened to be empty, skipping `installLexicalInterfaces` would bypass `unadmittedHomeEdges`.
-Instead, `restoreWorldImportBasis` should guard on `| null (worldImportEntries basis) = pure environment` and **always** run `installLexicalInterfaces` in the `otherwise` branch (even when `worldLexicalImportGraph` is `[]`).
+### 2.3 Question 3: Compositional Acceptance in `MixedBashInputsCase` (`ARGON-W1-20`)
 
-### 2.3 Concrete Owner-Level Repair (`ARGON-W1-13`)
+In [`RequestInputsTest.hs`](../../../bridge/haskell/test-source-boot/RequestInputsTest.hs) (`lines 2553–2559`, `3048–3209`), upgrade `MixedBashInputsCase` so one coherent history proves admission, `Pack [Char]` instance reachability, lazy unfolding use (`Tidepool.Prelude.lines` -> `Tidepool.Data.Text.lines` during `Tidepool.Effects.Core` simplification), and completed receipts across all four boundaries:
 
-Every consumer of `WorldImportBasis`'s lexical/qualified-source projection already receives `modGraphRaw`:
-- [`worldQualifiedSourceGraph`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`GhcPipeline.hs:1644`, called at `line 5851`) receives `actual :: ModuleGraph` (`modGraphRaw`).
-- [`restoreWorldImportBasis`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`GhcPipeline.hs:1680`, called at `lines 3273, 3296, 3310`) receives `observation :: SourceGraphObservation` (`SourceGraphObservation modGraphRaw _`).
+1. **Upgrade `check` (`lines 3059–3111`) and `BashInputExpected` (`lines 2553–2559`)**:
+   - Replace `disk :: Bool` with `omitted :: [FilePath]` (`[]` where `disk = True` was, `omittedLibrary` where `disk = False` was) and pass `inspectCompletion :: Int -> WorldInputs -> CompletedCompilerResult PreparedPipelineResult -> IO ()` into `compileDeclarationWith`'s callback on **both** `iteration = 0` (cold) and `iteration = 1` (warm).
+   - Add `BashInputImplementationRefused String` (`WorldCellCorrupt` + `"source graph imports unadmitted home implementation"` + `"main:" ++ name`) and `BashInputMissingModuleRefused String` (`WorldCellUnsupported` + `"Could not find module"` + `name`) to `BashInputExpected`.
+2. **Boundary (a) — Physical mixed positive (`"fresh-quoter-command-selected-text"`, `lines 3144–3148`)**:
+   - Setup: `mixedText`, `omitted = []`, `direct` (`[bash|$VAR \`literal\`|]`).
+   - Receipt assertions (cold `0` and warm `1`):
+     - `selectedSourceOwnerSet cellInputs == Set.singleton ("main", "Tidepool.Data.Text")` (`Text` in `worldCellSourceSelection`; fresh `QQ.Bash` and `Command.Types` absent), with incoming resolutions in `dependencyResolutions`.
+     - `("main", "Tidepool.Data.Text")` in `exactImportEdgesFrom "Tidepool.QQ.Bash" cellInputs` and `exactImportEdgesFrom "Tidepool.Effects.Core" cellInputs` (`worldCellExactImports`).
+     - `("main", "Tidepool.Data.Text") ∈ typeInterfaceOwnerSet cellInputs` (`worldCellTypeInterfaces`).
+     - `pprOriginalReferences` binds `Tidepool.Data.Text` to `worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text")`.
+3. **Boundary (b) — Source-less recipe positive (`"fresh-quoter-command-selected-text-sourceless"`)**:
+   - Setup: `mixedText`, `omitted = ["Tidepool/Data/Text.hs"]`, `direct`.
+   - Pre-check: `Text.hs` absent from `worldSourceRoots (worldInputsSources selected)`; `worldOriginalReferenceFor` present for `Tidepool.Data.Text`.
+   - Receipt assertions (cold `0` and warm `1`):
+     - `isNothing (worldCellSourceSelection cellInputs)` (`Text` **absent** from `worldCellSourceSelection` — no fabricated physical source receipt).
+     - `("main", "Tidepool.Data.Text")` **present** in `exactImportEdgesFrom "Tidepool.QQ.Bash" cellInputs`, `exactImportEdgesFrom "Tidepool.Effects.Core" cellInputs`, `typeInterfaceOwnerSet cellInputs`, and `pprOriginalReferences`.
+4. **Boundary (c) — Physical-parent / source-less-child closure (`"physical-parent-sourceless-child"` & `"physical-parent-sourceless-child-drift"`)**:
+   - Setup (reusing `parcel` and `rootA </> "CanonicalPartialFacade.hs"` without extra producer compiles):
+     - `parentChildParcel <- lexical [carriedLine, "import CanonicalPartialFacade (usePartial)"] parcel`
+     - `omitted = omittedLibrary`, `extra = [("CanonicalPartialFacade.hs", facadeSourceBytes)]`, expression `"boundaryLiteral = (usePartial 1, [CanonicalPartialFacadeAgain.bash|$VAR `literal`|])"`.
+     - Here `CanonicalPartialFacade` is a physical parent in `headerSourceRoots` whose imports (`CanonicalPartialConsumer`, `Tidepool.QQ.Bash`) are source-less children, exercising both `projectWorldImportBasis Nothing` (`qualifyWorldImportSources`) and `projectWorldImportBasis (Just actual)`.
+   - Receipt assertions (cold `0` and warm `1`):
+     - `selectedSourceOwnerSet cellInputs == Set.singleton ("main", "CanonicalPartialFacade")` (physical parent in `worldCellSourceSelection`; source-less parent and children absent).
+     - `exactImportTargetSet cellInputs` and `typeInterfaceOwnerSet cellInputs` contain the carried/source-less closure.
+   - Paired drift control (`"physical-parent-sourceless-child-drift"`): mutating `CanonicalPartialFacade.hs` in `extra` refuses with `BashInputSourceRefused "CanonicalPartialFacade"`.
+5. **Boundary (d) — Paired refusals**:
+   - Retain the 10 existing native/type/source-drift refusals (`missing-native-*`, `missing-type-*`, `fresh-quoter-command-text-interface-only`, `fresh-quoter-command-selected-text-drift`, `shadowed-source-*`).
+   - Add `"implementation-only-type-entry-refused"`: verified `TPCWLEX2` declaration surface for `CanonicalPartialFacadeAgain` + fresh `FreshImplConsumer.hs` importing implementation-only `CanonicalPartial` -> refuses with `BashInputImplementationRefused "CanonicalPartial"`.
+   - Add `"unrooted-sourceless-fresh-import-refused"`: `parcel` with `TPCWLEX2` declaring only `[directImport, "import FreshUnrootedImporter"]`, `omitted = ["Tidepool/Data/Text.hs"]`, and fresh `FreshUnrootedImporter.hs` importing `CanonicalPartialConsumer` (which is a selected `SourceOriginal` in `parcel` but outside the `lexicalRoots ∪ quoteRoots` closure) -> refuses with `BashInputMissingModuleRefused "CanonicalPartialConsumer"`.
 
-The repair stays entirely inside the existing `WorldImportBasis` / `projectWorldQualifiedSources` owner in [`GhcPipeline.hs`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`lines 1416–1700`):
 
-1. **Retain the validated source qualification on `WorldImportBasis` (`GhcPipeline.hs:1416–1428`, `1565–1581`)**:
-   - In `qualifyWorldImportSources`, `validateCanonicalSourceInputs` (`line 1576`) already validates `sources` against their `ModuleInterfaceEvidence proof` (`isSourceOriginal (canonicalOrigin proof)`), producing `(validated :: ValidatedOriginalSources, selectedKeys :: Set.Set (String, String))`.
-   - Keep the early check `projectWorldQualifiedSources entries lexical roots validated selectedKeys` on `roots` (`currentRoots`), and retain `Maybe (Set.Set (String, String), ValidatedOriginalSources, Set.Set (String, String))` (`Just (roots, validated, selectedKeys)`) on `WorldImportBasis`.
-2. **Project qualified sources for a concrete `ModuleGraph` (`worldImportBasisLexicalFor`)**:
-   - Define a single helper on `WorldImportBasis`:
-     ```haskell
-     worldImportBasisLexicalFor :: ModuleGraph -> WorldImportBasis -> Either String [WorldLexicalImport]
-     ```
-     When `WorldImportBasis` holds `Just (roots, validated, selectedKeys)`, compute the local home textual imports of the regular source summaries in `actualGraph`:
-     ```haskell
-     let graphRoots = Set.fromList
-           [ (unitString (moduleUnit (ms_mod summary)), moduleNameString (unLoc name))
-           | ModuleNode _ summary <- mgModSummaries' actualGraph
-           , ms_hsc_src summary == HsSrcFile
-           , isJust (ml_hs_file (ms_location summary))
-           , (qualifier, name) <- ms_textual_imps summary
-           , case qualifier of
-               NoPkgQual -> True
-               ThisPkg unit -> unit == toUnitId (moduleUnit (ms_mod summary))
-               OtherPkg _ -> False
-           ]
-     ```
-     and call `projectWorldQualifiedSources entries baseLexical (roots `Set.union` graphRoots) validated selectedKeys` to append `maybe [] (pure . WorldQualifiedSourceLexicalImports) qualified` to `baseLexical`.
-3. **Consume `worldImportBasisLexicalFor` in `worldQualifiedSourceGraph` (`GhcPipeline.hs:1644–1664`)**:
-   - In `worldQualifiedSourceGraph basis actual`, obtain `lexical <- either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure (worldImportBasisLexicalFor actual basis)`.
-   - Now `worldQualifiedSourceGraph imports modGraphRaw` (`line 5851`) revalidates `evidence` and appends `Tidepool.Data.Text`'s `ModuleNode` to `sourceGraph`, so `captureHeldWorldSourceSelection` (`line 5852`) sees `("main", "Tidepool.Data.Text")` in `demanded`, validates its incoming import resolutions from `modGraphRaw` (`lines 10365–10376`), and records `Tidepool.Data.Text` in `SourceSelectedOriginals`.
-4. **Consume `worldImportBasisLexicalFor` and always run `installLexicalInterfaces` in `restoreWorldImportBasis` (`GhcPipeline.hs:1680–1700`)**:
-   - Guard with `| null (worldImportEntries basis) = pure environment`.
-   - In the `| otherwise` branch, extract `SourceGraphObservation observedGraph _ = observation`, compute `lexical <- either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure (worldImportBasisLexicalFor observedGraph basis)`, and **always** call `installLexicalInterfaces` with `graph = worldLexicalImportGraph lexical` (removing `1f2a6859d9`'s `| null lexical` bypass).
-
-### 2.4 Why This Preserves All Three Required Invariants
-
-- **Fresh source modules (`Time`, `Aeson.Value`, `Command.Types`, `Bash`) see `Tidepool.Data.Text` instances**:
-  Their `ms_textual_imps` place `("main", "Tidepool.Data.Text")` in `graphRoots ∩ selectedKeys`, so `projectWorldQualifiedSources` emits `(artifact_Text, [])` into `worldLexicalImportGraph`, and `installLexicalInterfaces` / `projectExactLexicalGraph` attaches the virtual `ModuleNode` and `sourceNodes` edges before `exactHomeInstancesFor` runs.
-- **Unrelated `TYPE` closure entries never leak instances**:
-  An entry in `entries` (even if in `selectedKeys`) that is not textually imported by any module in `modGraphRaw` (nor reachable in `visit` from an imported root) is not in `(roots ∪ graphRoots) ∩ selectedKeys`, so `projectWorldQualifiedSources` never visits it and `worldLexicalImportGraph` never includes it. If a fresh module attempts to textually import a source-less or non-`SourceOriginal` `TYPE` entry in `hsc_HPT`, `installLexicalInterfaces` -> `projectExactLexicalGraph` -> `unadmittedHomeEdges` (`ExactHydration.hs:1994–2019`) refuses with `"source graph imports unadmitted home implementation"`.
-- **Missing/crossed `Original` proofs or changed sources still fail closed**:
-  `quoteRoots` (`GhcPipeline.hs:1480`) still refuses missing `worldOriginalReferenceFor` with `WorldCellUnsupported`; `projectWorldQualifiedSources` (`lines 1600–1602`) still requires `ModuleInterfaceEvidence proof | isSourceOriginal (canonicalOrigin proof)`; and `validateCanonicalSourceInputs` (`line 1576` and `line 10357`) still refuses drifted on-disk sources with `OriginalSourceBytesChanged` -> `WorldCellUnavailable`.
 
 ---
 

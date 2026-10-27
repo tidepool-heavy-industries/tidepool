@@ -7,9 +7,15 @@ and the retained evidence directory.
 
 [Argon's repair cross-check](reviews/argon/wave-1-repair-crosscheck.md) accepts
 the joined Rust/checker repairs and held runtime atomic reentry, and resolves
-the RetainedCore query distinction. The Bash lane has resumed first-interface
-work on graph-relative qualified-source projection. A source-less mixed-input
-adjacent contract is under review; no later compiler/lifecycle wave is started.
+the RetainedCore query distinction. Bash candidate `c1127d5215` compiles and has
+passed direct and independent source review; its mixed-input test fails later
+while reading Text's `lines` unfolding. The environment handoff is being traced.
+Argon revised the source-less adjacent proposal in section 2.5 (`ARGON-W1-13b`).
+The bounded owner review accepts a single candidate-map/projector replacement;
+that first interface diff is resumed. The separate W1-19 HMI replacement stays
+held on a SOURCE-retie counterexample and diagnostic limitation. The questions
+and resumption criteria are in the [coordinator response](reviews/astra/wave-1-repair-response.md#iterated-owner-review-disposition-of-w1-13-w1-19-and-w1-20).
+No later compiler/lifecycle wave has started.
 
 ## Exact base and joined changes
 
@@ -31,8 +37,8 @@ This adds the following to reviewed checkpoint `0c7801373a`:
 
 [Argon's review](reviews/argon/wave-1-checkpoint-review.md) and the
 [coordinator response](reviews/astra/wave-1-repair-response.md) distinguish
-accepted findings, corrected review premises and the remaining RetainedCore
-refusal-contract question. No later compiler or actor implementation wave was
+accepted findings, corrected review premises and the resolved RetainedCore
+refusal contract. No later compiler or actor implementation wave was
 dispatched during this bounded repair pass.
 
 ## Isolated lane status
@@ -46,15 +52,15 @@ The independent oracle designers also reviewed concrete repair candidates.
 |---|---|---|
 | Compiler 1.1 / 1.2 | `c40c72f567826700ca7292b0493ebc07d3db3db4` | Preparatory ordered-row adapter compiles; zero tests. Full concrete inventory and old-map deletion pending. Unmerged. |
 | Runtime 2.1.1 | `c224c6de0ad3361d8c5d245cab22c23c8dd589d2` | Seven distinct controls pass; actor production and test configurations compile. Unmerged until child transport and actor cleanup join. |
-| Rust 1.4 | repair `bc6c8a7ed6` / `263e7e6da2`; model `74def66013` / `878cd0ff24` | Eleven focused worker controls and three joined controls pass. Corrected native publication/recovery gate passes 2/2 on the worker. RetainedCore miss precedence remains under review. |
-| Bash 1.3 | `1f2a6859d94b7bf993c06164f14cbc2b81e5f180` | Existing source-less positive and exact-metadata controls pass. Mixed history still fails at lawful fresh-source instance visibility; exact owner handoff is recorded for Argon. Unmerged. |
+| Rust 1.4 | repair `bc6c8a7ed6` / `263e7e6da2`; model `74def66013` / `878cd0ff24` | Eleven focused worker controls and three joined controls pass. Corrected native publication/recovery gate passes 2/2 on the worker. Argon accepts the actual selected-result contract. |
+| Bash 1.3 | `c1127d5215d6f375df47a42437804bade761d387` | Graph-relative qualified-source projection compiles; direct and independent source review pass. Mixed leaf fails after ten internal variants pass; Text unfolding environment remains open. Existing source-less and metadata passes are from the preceding candidate, not this one. Unmerged. |
 | Compiler oracle 3.1.1 | design joined `e74fc92207` | Reviewed model design, not generated campaign execution. Read-only review diagnosed the recovery fixture's stale live-handle composition. |
 | Lifecycle oracle 3.2.1 | design joined `d55eaa61e3` | Reviewed model design, not generated campaign execution. Explicitly drains affine parked obligations before private settlement. |
 | Migration checks 3.4 | `e80e861d42d7582844f0fea8f615eaaebadd5397` / `909849fb1d` | Workflow tests pass; constructor implementation and remaining Haskell/lifecycle deletions correctly still fail the final gate. |
 
-The Bash owner-interface question and Rust fixture follow-up below are bounded
-consumer work. Bash remains blocked on its supported mixed history. The Rust
-model correction passed; the remaining refusal-contract question is explicit.
+The Bash work below is bounded consumer work. Its supported mixed history has
+not yet passed. The Rust model correction passed and its refusal contract is
+resolved.
 
 ## What was corrected at the owner
 
@@ -188,8 +194,35 @@ fails after ten internal variants pass (two cold/warm positive conditions and
 eight exact refusals); the mixed selected-Text positive fails, and six later
 variants are unexecuted. These are internal variants, not separately selected
 tests. Guard-removal sensitivity remains unrun. Records are under `bash/`,
-including `argon-w1-11-mixed-type-restoration.log`. The missing producer-to-
-lexical-projection handoff is the explicit ASTRA-W1-14 question in the response.
+including `argon-w1-11-mixed-type-restoration.log`.
+
+Bash follow-up at `c1127d5215`:
+
+```sh
+swarm-build just build //bridge/haskell:source_boot_product_reuse_test_bin
+swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'World Bash selected inputs survive mixed disk sources'
+```
+
+The binary compiles (eight local build commands, zero tests; build
+`50b9cb50-0a05-4f65-bc79-bd7cf4078527`). The selected Tasty leaf fails in
+180.27 s, launcher exit 1. Ten internal variants pass (twelve completed
+declaration attempts); selected-Text cold fails, its warm attempt and six later
+variants do not execute. Fresh Time and Aeson now pass their instance checks,
+but Text's `lines` unfolding fails with `module ... is not loaded` after
+Effects.Core desugaring. The qualified-source counter records one reached owner;
+this is not evidence of a completed source receipt. Logs:
+`bash/argon-w1-13-compile.log`, `bash/argon-w1-13-mixed.log`, and bounded
+`bash/argon-w1-13-first-error.txt`.
+
+One temporary diagnostic replay also fails (180.38 s, same internal counts).
+Its 127-character unfolding render is not proof of template evaluation: the
+pinned GHC printer can omit nonstable templates. Exact failing owner attribution
+remains open. Diagnostics were removed; evidence-only worker tip is
+`760f0cbfe0d881ad53b35ab4b2844f359211fb7d`, source still `c1127d5215`.
+`bash/argon-w1-13-diagnostic-result.txt` retains the separate diagnostic artifact
+and patch. The single-map import-basis implementation has resumed first-interface
+work; no HMI repair or further test run is yet authorized.
+
 The complete compiler/runtime matrices, generated campaigns, corpus gate,
 hosted histories and frozen qualification remain unrun.
 
@@ -204,9 +237,9 @@ query and a real later consumer, deleting corresponding old records.
 See [backing resolution](reviews/argon/wave-1-backing-resolution.md) and
 [concrete corrections](reviews/astra/wave-1-backing-review.md).
 
-Hand over the repair evidence alongside the RetainedCore and Bash source-import
-handoff questions. Resolve the latter against its actual source-edge producer
-before another Bash production edit. Runtime child-borrow transport and
+The RetainedCore contract is resolved. Review the first unified import-basis
+diff and obtain a revised W1-19 lifetime contract preserving SOURCE reties and
+mismatch refusal before an HMI production edit. Runtime child-borrow transport and
 actor cleanup remain prerequisites for joining that branch. Both complete fast
 matrices remain prerequisites for hosted qualification.
 
@@ -216,17 +249,19 @@ matrices remain prerequisites for hosted qualification.
 |---|---|
 | Which failure categories are prevented or detected? | Joined Rust preserves exact selection, demand-bearing failures and consumer-specific admitted closure. Recursive checks cover nested constructor bypasses. Unmerged runtime closes reentry validation/mutation races. Bash and recovery tests expose producer-to-consumer handoff assumptions. |
 | Which competing decision-makers disappeared? | Joined Rust's split prior/target-origin lookups and unused owned target selector are gone (C03 zero). Runtime candidate deletes leaf-hole discovery, delayed return acceptance, separate validation and superseded-resume APIs. Haskell standing maps and actor lifecycle alternatives remain pending, not hidden by wrappers. |
-| Which counterexample or mutant demonstrates it? | Supplied-source-map false success before the Rust correction; exact-reference sensitivity; 27 checker cases and missing-module refusal; seven runtime controls plus old-window mutant; retained mixed-Bash failure; native recovery failure reproduced on both repair and baseline. The corrected native recovery history now passes; the mixed Bash history still fails at the separately identified lexical handoff. |
-| What remains dynamic or unproven? | Exact issuer/binder membership and grant/session/epoch remain dynamic checks. Different-version RetainedCore miss precedence is an open contract question. Child transport, cleanup, full matrix execution and release qualification remain unproven. Syntax scans are bounded detection, not semantic proof. |
+| Which counterexample or mutant demonstrates it? | Supplied-source-map false success before the Rust correction; exact-reference sensitivity; 27 checker cases and missing-module refusal; seven runtime controls plus old-window mutant; retained mixed-Bash failures; native recovery failure reproduced on both repair and baseline. The corrected native recovery history passes. The graph-relative Bash repair advances past instance failure but exposes a later unfolding-environment failure. |
+| What remains dynamic or unproven? | Exact issuer/binder membership and grant/session/epoch remain dynamic checks. Bash source-less closure admission and the later unfolding handoff remain under review. Child transport, cleanup, full matrix execution and release qualification remain unproven. Syntax scans are bounded detection, not semantic proof. |
 
 ## Resource and source custody
 
 Sources/WIP, output bind mounts, pinned Nix roots and evidence are retained.
 At this checkpoint `/srv/build` has approximately 111 GiB free. The installed
 launcher does not support the staged disk-reservation flags; no bypass or broad
-cache deletion was used. All repair tests are settled; the runtime, Bash, Rust
-and checker worker daemons and the integration daemon are stopped. Evidence
-records compiler workers, sockets and source cleanup independently. No new
-implementation wave is running. Strict integration-status still reports
+cache deletion was used. The current Bash test is settled; its checkout daemon
+remains retained during the bounded source trace. The runtime, Rust and checker
+worker daemons and the integration daemon were stopped at the preceding repair
+checkpoint. Evidence records compiler workers, sockets and source cleanup
+independently; no server-wide idle claim is made. No later implementation wave
+is running. Strict integration-status still reports
 `local_main_missing`;
 no branch switch or invented containment claim substitutes for that missing ref.

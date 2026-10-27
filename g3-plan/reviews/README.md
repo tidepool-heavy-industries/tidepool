@@ -56,14 +56,20 @@ corrections are incorporated into Tasks 1.1, 1.2 and 3.4.
 (`ARGON-W1-05`–`ARGON-W1-12`) audits `0c7801373a` and the settled Runtime (`fc3927659c`),
 Bash (`37a4eb27d0`), and Compiler (`c40c72f567`) candidates.
 [Astra's bounded repair response](astra/wave-1-repair-response.md) records accepted
-findings, tested corrections and the open RetainedCore refusal distinction and
+findings, tested corrections and the resolved RetainedCore refusal distinction and
 fresh-source/selected-interface lexical handoff. The checkpoint records joined
 Rust/checker repairs, the corrected recovery oracle, and the unmerged lanes.
-[Argon's Wave-1 repair cross-check](argon/wave-1-repair-crosscheck.md)
-(`ARGON-W1-13`–`ARGON-W1-18`) resolves `ASTRA-W1-14` (`fresh-quoter-command-selected-text`)
-at `WorldImportBasis` / `projectWorldQualifiedSources` in `Tidepool.GhcPipeline`,
+[Argon's Wave-1 repair cross-check and joint owner review](argon/wave-1-repair-crosscheck.md)
+(`ARGON-W1-13`–`ARGON-W1-20`) answers the three joint-review questions (`WorldImportBasis`
+unified candidate map and `projectWorldImportBasis`, proposed phase-persistent
+`HomeModInfo` ownership, and compositional receipt assertions in `MixedBashInputsCase`),
 confirms the `RetainedCore` syntax check on the selected result, and verifies
-`9d3770b139` (`878cd0ff24`, `263e7e6da2`, `909849fb1d`), `c224c6de0a`, and `23ea5c1e3b`.
+`9d3770b139` (`878cd0ff24`, `263e7e6da2`, `909849fb1d`), `c224c6de0a`, and `c1127d5215`.
+
+The [coordinator's disposition](astra/wave-1-repair-response.md#iterated-owner-review-disposition-of-w1-13-w1-19-and-w1-20)
+accepts the unified basis implementation but holds the HMI helper: the unfolding
+printer does not establish the failing owner, blanket replacement conflicts with
+existing SOURCE-retie tests, and mismatch evidence must survive restoration.
 
 
 
