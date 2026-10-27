@@ -26,7 +26,7 @@
      1. `GHC.Core.Ppr.ppr` on `CoreUnfolding` suppresses `uf_tmpl` unless `isStableSource src && not (sdocSuppressUnfoldings ctx)`. Because `Tidepool.Data.Text.lines` (`Tidepool/Data/Text.hs:285–295`) has `uf_src = VanillaSrc` and `defaultSDocContext` sets `sdocSuppressUnfoldings = True`, the 127-character `W113DIAG` output did not force `uf_tmpl`. If a probe wants to force `uf_tmpl`, it must extract `maybeUnfoldingTemplate (realIdUnfolding identifier)` and render that `CoreExpr` with `(defaultSDocContext { sdocSuppressUnfoldings = False })` while logging `nameModule (idName identifier)` for both `Tidepool.Data.Text.lines` and `Tidepool.Prelude.lines`.
      2. Even without another replay, pinned GHC 9.12.2's `.hi` unfolding of `tcIfaceGlobal` (`tcIfaceFamInst4` in `GHC/IfaceToCore.hi`) and `GHC.Driver.Env.$wlookupType` (`GHC/Driver/Env.hi`) proves why `Tidepool.Data.Text`'s own `hm_details` (`details=234`) cannot fail with `attempting to use module ‘main:Tidepool.Data.Text’ which is not loaded`: `tcIfaceGlobal` calls `GHC.Driver.Env.$wlookupType` on `hsc_HPT` of the `HscEnv` passed to `initIfaceCheck`, and only falls through to `GHC.Iface.Load.importDecl1` when `lookupType` returns `Nothing`. In `hydrateOriginalInterfaces` (`ExactHydration.hs:1819–1853`), `hsc_HPT knotted` contains `Tidepool.Data.Text` (`W113DIAG` line 1). Conversely, in `argon-w1-13-first-error.txt:36–47`, the error fires during `T_HscPostTc` (`hscSimplify`) of `Tidepool.Effects.Core`, which imports `Tidepool.Prelude` (`eval_prep.rs:158`) and calls `lines src` in `insertAfter` (`effect_defs.rs:1184`). `Tidepool.Prelude.lines` (`Prelude.hs:428–430`: `lines = T.lines`, `{-# INLINE lines #-}`) is the declaration whose `Unfolding of lines` references `main:Tidepool.Data.Text.lines` inside Make's `initModDetails phaseEnv skinny` thunk (where `phaseEnv` was pruned to `loadGraph` and lacks `Tidepool.Data.Text`).
      3. **Existing load-plan evidence for `SOURCE` reties vs ordinary details (`GhcPipeline.hs:6212–6221`)**: `runCompileCycle` already computes `bootKeys` and `sourceDependents = reverseDependencyClosure loadDependencies bootKeys` (the transitive set of `NodeKey`s in `modGraphRaw` that depend on an `HsBootFile`). In `SourceBootCases.lazySourceBackedge`, `candidateDeferredSourceBackedge`, and `candidateDeferredAcyclicSourceBackedge` (`SourceBootCases.hs:7623–7805`), `LazyBackedgeTarget.hs-boot` is in `bootKeys`, so `LazyBackedgeDependency` and `LazyBackedgeRelay` are in `sourceDependents` (`sourceDependentOwners`) and keep Make's retied `Bool` `hm_details`. Any ordinary module (`ms_hsc_src == HsSrcFile`) whose `ms_mod` is **not** in `sourceDependentOwners` (which is every module when `Set.null bootKeys`, including all `pvWorldOnly` runs) has no `HsBootFile` dependency to retie; its authoritative `HomeModInfo` is in `finalizedModulesRef` (cold) or `selectedLoadHomes` (warm, excluding `acceptedCandidates`).
-     4. **Strict mismatch refusal**: Never use `_ -> home`. Validate `sameWorldCellHome previous home && mi_hsc_src (hm_iface previous) == HsSrcFile` (throwing `WorldCellCorrupt` in `pvWorldOnly` or `CompletedModuleHomeMismatch owner` otherwise) before replacing `previous` with `home { hm_linkable = hm_linkable previous }`. Run `restoreAuthoritativeLoadHomes False` in `beforeModule` (`GhcPipeline.hs:6363–6371`) and `restoreAuthoritativeLoadHomes True` after `load'` (`GhcPipeline.hs:6700–6732`).
+     4. **Strict mismatch refusal and `MakeModuleFrontend` boot-sibling phase refinement (`wave-1-repair-response.md:323–358`, `W1-19-REVISED-BOOT.md`)**: Never use `_ -> home`. Parameterize the helper by explicit phase (`MakeModuleFrontend`, `CheckedModuleFrontend`, `AfterLoadBarrier`). Only in `MakeModuleFrontend` (actual `T_Hsc` ingress inside `load'` at `GhcPipeline.hs:6487`), recognize a legitimate Make-installed transient `HsBootFile` sibling (`mi_module (hm_iface previous) == owner`, `mi_hsc_src (hm_iface previous) == HsBootFile`, `mi_iface_hash (mi_final_exts (hm_iface previous)) /= fingerprint0`, `owner `Set.member` sourceDependentOwners`, and `mkNodeKey (ModuleNode [] summary { ms_mod = owner, ms_hsc_src = HsBootFile }) `Set.member` bootKeys`) **before** running the ordinary `sameWorldCellHome previous home && mi_hsc_src (hm_iface previous) == HsSrcFile` check. In `AfterLoadBarrier` (`GhcPipeline.hs:6700–6732`) and `CheckedModuleFrontend` (all three post-`load'` `beforeModule` callers: `compileExecutable` `OptimizeEveryModule` at `GhcPipeline.hs:7131`, `compileExecutable` `OptimizeCoreReachable` at `GhcPipeline.hs:7210`, and `compileChecked` at `GhcPipeline.hs:7548`), `HsBootFile` entries are never accepted and strict `sameWorldCellHome` + `HsSrcFile` validation applies unconditionally.
 
 3. **Question 3 (Compositional acceptance — `ARGON-W1-20`)**:
    - Upgrade `MixedBashInputsCase` in [`RequestInputsTest.hs`](../../../bridge/haskell/test-source-boot/RequestInputsTest.hs) (`lines 2553–2559`, `3048–3209`) so `check` inspects `completedCompilerWorldCompletion` (`worldCellSourceSelection`, `worldCellExactImports`, `worldCellTypeInterfaces`) and `pprOriginalReferences` on both cold (`0`) and warm (`1`) iterations across all four boundaries:
@@ -249,8 +249,22 @@ when (pvWorldOnly variant) $ do
 ```
 That block already knew Make replaces a source home with an interface-only `details` knot and already enforced strict mismatch refusal (`sameWorldCellHome previous home && mi_hsc_src (hm_iface previous) == HsSrcFile`), but it had two gaps: (a) it only ran **after** `load'` finished, never inside `beforeModule` (`GhcPipeline.hs:6363–6371`) before downstream modules in the same `load'` (like `Tidepool.Effects.Core`), and (b) for warm non-`sourceDependentOwners` modules in `selectedLoadHomes`, `restoreMemoHome` (`GhcPipeline.hs:6700–6704`) kept Make's `Just _` knot when Make rehydrated `UpToDate` entries from `loadCache`.
 
-1. **Define one validated restoration helper in `runCompileCycle` (`around GhcPipeline.hs:6360`)**:
+1. **Define one phase-aware validated restoration helper in `runCompileCycle` (`around GhcPipeline.hs:6360`)**:
+   - **Why the `MakeModuleFrontend` boot-sibling guard must precede the ordinary `sameWorldCellHome` check (`wave-1-repair-response.md:323–358`, `W1-19-REVISED-BOOT.md`)**:
+     In a mutual `{-# SOURCE #-}` cycle between `A` and `B` (`A.hs-boot`, `B.hs-boot`, `A.hs`, `B.hs`) where `A` is the warm request target (excluded from `validatedMemo` at `GhcPipeline.hs:6171` and forced fresh by `forceFreshSource` at `GhcPipeline.hs:6090–6093`) and `B` is in `validatedMemo` (`selectedLoadHomes` holds `B`'s ordinary `HsSrcFile` `HomeModInfo`), Make can schedule `B.hs-boot -> A.hs-boot -> A.hs -> B.hs`. When `A.hs` enters `T_Hsc` (`GhcPipeline.hs:6487`) before `B.hs` is processed, `hsc_HPT phaseEnv` holds `B`'s transient `HsBootFile` `HomeModInfo` (`mi_hsc_src == HsBootFile`, with the `.hs-boot` interface hash), while `selectedLoadHomes` holds `B`'s ordinary `HsSrcFile` `HomeModInfo`. Checking `sameWorldCellHome previous home && mi_hsc_src (hm_iface previous) == HsSrcFile` first would falsely throw `CompletedModuleHomeMismatch B` during `A.hs`'s `T_Hsc`.
+   - **Why the phase distinction has no counterexample across all four `beforeModule` callers (`GhcPipeline.hs:6487, 7131, 7210, 7548`)**:
+     `beforeModule` is called at four sites in `GhcPipeline.hs`:
+     1. `GhcPipeline.hs:6487`: inside `canonicalLoadPhase (T_Hsc phaseEnv summary)` (during Make's `load'` — `MakeModuleFrontend`).
+     2. `GhcPipeline.hs:7131`: inside `compileExecutable` (`OptimizeEveryModule` loop, **after** `load'` and `AfterLoadBarrier` — `CheckedModuleFrontend`).
+     3. `GhcPipeline.hs:7210`: inside `compileExecutable` (`OptimizeCoreReachable` loop, **after** `load'` and `AfterLoadBarrier` — `CheckedModuleFrontend`).
+     4. `GhcPipeline.hs:7548`: inside `compileChecked` (**after** `load'` and `AfterLoadBarrier` — `CheckedModuleFrontend`).
+     Only `MakeModuleFrontend` (`GhcPipeline.hs:6487`) can ever observe a legitimate in-loop `HsBootFile` `HomeModInfo` before Make reaches its paired `HsSrcFile` node. At `AfterLoadBarrier` (`GhcPipeline.hs:6700–6732`) and at all three post-`load'` `CheckedModuleFrontend` sites (`7131`, `7210`, `7548`), `load'` has already completed every `HsSrcFile` node in `loadGraph`, so any `HsBootFile` still in `hsc_HPT` is a genuine incomplete-load / mismatch error and is rightly refused.
    ```haskell
+   data AuthoritativeHomePhase
+     = MakeModuleFrontend !ModSummary
+     | CheckedModuleFrontend !ModSummary
+     | AfterLoadBarrier
+
    let sourceDependentOwners = Set.fromList
          [ ms_mod summary
          | node@(ModuleNode _ summary) <- mgModSummaries' modGraphRaw
@@ -262,7 +276,26 @@ That block already knew Make replaces a source home with an interface-only `deta
        mismatchFailure owner
          | pvWorldOnly variant = toException WorldCellCorrupt
          | otherwise = toException (CompletedModuleHomeMismatch owner)
-       restoreAuthoritativeHome installMissing environment (name, home) = do
+       isPlannedBootNode owner = case Map.lookup owner ordinarySourceSummaries of
+         summary : _ ->
+           mkNodeKey (ModuleNode [] summary { ms_mod = owner, ms_hsc_src = HsBootFile })
+             `Set.member` bootKeys
+         [] -> False
+       isMakeBootSibling phase owner previous = case phase of
+         MakeModuleFrontend _ ->
+           let prevIface = hm_iface previous
+           in mi_module prevIface == owner
+             && mi_hsc_src prevIface == HsBootFile
+             && mi_iface_hash (mi_final_exts prevIface) /= fingerprint0
+             && owner `Set.member` sourceDependentOwners
+             && isPlannedBootNode owner
+         CheckedModuleFrontend _ -> False
+         AfterLoadBarrier -> False
+       installsMissing phase = case phase of
+         AfterLoadBarrier -> True
+         MakeModuleFrontend _ -> False
+         CheckedModuleFrontend _ -> False
+       restoreAuthoritativeHome phase environment (name, home) = do
          let iface = hm_iface home
              owner = mi_module iface
              summaries = Map.findWithDefault [] owner ordinarySourceSummaries
@@ -272,19 +305,22 @@ That block already knew Make replaces a source home with an interface-only `deta
            throwIO (mismatchFailure owner)
          case lookupHpt (hsc_HPT environment) name of
            Nothing
-             | installMissing ->
+             | installsMissing phase ->
                  pure (hscUpdateHPT (\table -> addToHpt table name home) environment)
              | otherwise ->
                  pure environment
-           Just previous -> do
-             unless (sameWorldCellHome previous home
-                 && mi_hsc_src (hm_iface previous) == HsSrcFile) $
-               throwIO (mismatchFailure owner)
-             if owner `Set.member` sourceDependentOwners
-               then pure environment
-               else pure (hscUpdateHPT (\table ->
-                 addToHpt table name home { hm_linkable = hm_linkable previous }) environment)
-       restoreAuthoritativeLoadHomes installMissing environment = do
+           Just previous
+             | isMakeBootSibling phase owner previous ->
+                 pure environment
+             | otherwise -> do
+                 unless (sameWorldCellHome previous home
+                     && mi_hsc_src (hm_iface previous) == HsSrcFile) $
+                   throwIO (mismatchFailure owner)
+                 if owner `Set.member` sourceDependentOwners
+                   then pure environment
+                   else pure (hscUpdateHPT (\table ->
+                     addToHpt table name home { hm_linkable = hm_linkable previous }) environment)
+       restoreAuthoritativeLoadHomes phase environment = do
          completed <- readIORef finalizedModulesRef
          let finalizedByName = Map.map finalizedHomeModInfo completed
              memoByName = Map.fromList
@@ -292,12 +328,15 @@ That block already knew Make replaces a source home with an interface-only `deta
                | (owner, home) <- Map.toAscList selectedLoadHomes
                , moduleName owner `Map.notMember` acceptedCandidates ]
              authoritative = Map.union finalizedByName memoByName
-         foldM (restoreAuthoritativeHome installMissing) environment (Map.toAscList authoritative)
+         foldM (restoreAuthoritativeHome phase) environment (Map.toAscList authoritative)
    ```
-2. **Call `restoreAuthoritativeLoadHomes False` at the start of `beforeModule` (`GhcPipeline.hs:6363–6371`)**:
-   - With `installMissing = False`, `beforeModule` only touches homes already present (`Just previous`) in `hsc_HPT currentPhase`: it validates `sameWorldCellHome previous home && mi_hsc_src (hm_iface previous) == HsSrcFile`, preserves Make's retied `hm_details` when `owner `Set.member` sourceDependentOwners`, and replaces Make's interface-only `initModDetails phaseEnv` knot with the authoritative `finalizedByName` / `memoByName` `HomeModInfo` (preserving `hm_linkable previous`) when `owner `Set.notMember` sourceDependentOwners`. Unrelated `selectedLoadHomes` modules that are `Nothing` in `currentPhase` are not injected mid-`load'`.
-3. **Call `restoreAuthoritativeLoadHomes True` after `load'` (`GhcPipeline.hs:6700–6732`)**:
-   - With `installMissing = True`, this unifies `restoreMemoHome` and the existing `when (pvWorldOnly variant)` `finalizedModulesRef` loop: missing `selectedLoadHomes` (`Nothing`) are restored, `sourceDependentOwners` keep Make's retied `hm_details` after `sameWorldCellHome` validation, and all non-`sourceDependentOwners` in `finalizedByName ∪ memoByName` receive their authoritative `HomeModInfo` with `hm_linkable previous` after `sameWorldCellHome` validation.
+2. **Thread explicit phase through `beforeModule` (`GhcPipeline.hs:6363–6371`) and its four callers (`6487`, `7131`, `7210`, `7548`)**:
+   - In `canonicalLoadPhase (T_Hsc phaseEnv summary)` (`GhcPipeline.hs:6487`), pass `MakeModuleFrontend summaryC`: `isMakeBootSibling` preserves Make's transient `HsBootFile` `HomeModInfo` for planned `sourceDependentOwners` boot nodes while `installsMissing` is `False`.
+   - In `compileExecutable` (`OptimizeEveryModule` at `GhcPipeline.hs:7131` and `OptimizeCoreReachable` at `GhcPipeline.hs:7210`) and `compileChecked` (`GhcPipeline.hs:7548`), pass `CheckedModuleFrontend summary`: `isMakeBootSibling` is `False` and `installsMissing` is `False`.
+3. **Call `restoreAuthoritativeLoadHomes AfterLoadBarrier` after `load'` (`GhcPipeline.hs:6700–6732`)**:
+   - With `AfterLoadBarrier`, `installsMissing` is `True` and `isMakeBootSibling` is `False`: missing `selectedLoadHomes` (`Nothing`) are restored, `sourceDependentOwners` keep Make's retied `HsSrcFile` `hm_details` after strict `sameWorldCellHome` + `HsSrcFile` validation (any leftover `HsBootFile` after `load'` is refused!), and all non-`sourceDependentOwners` in `finalizedByName ∪ memoByName` receive their authoritative `HomeModInfo` with `hm_linkable previous` after `sameWorldCellHome` validation.
+4. **Sign-off on the genuine two-boot warm control (`TWO-BOOT-CONTROL-DESIGN.md`)**:
+   - Seeding cold with `TwoBootEntry.hs` (which imports `TwoBootA` and `TwoBootB` in a mutual `{-# SOURCE #-}` cycle) populates `memoRef` for both `TwoBootA` and `TwoBootB`. Running both warm History A (`target = TwoBootA.hs`, so `TwoBootA` is excluded from `validatedMemo` via `MemoTargetExcluded` at `GhcPipeline.hs:6171` and forced through `T_Hsc` via `forceFreshSource`, while `TwoBootB` is in `selectedLoadHomes`) and warm History B (`target = TwoBootB.hs`, with roles reversed) guarantees that at least one history enters `T_Hsc` for the warm target while the memoized sibling's `HsBootFile` `HomeModInfo` is live in `hsc_HPT phaseEnv`. Verifying sensitivity by flipping the `isMakeBootSibling` / `sameWorldCellHome` guard order and observing `CompletedModuleHomeMismatch` makes the control both deterministic and falsifiable.
 
 ---
 

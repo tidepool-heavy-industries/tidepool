@@ -7,13 +7,13 @@ and the retained evidence directory.
 
 [Argon's repair cross-check](reviews/argon/wave-1-repair-crosscheck.md) accepts
 the joined Rust/checker repairs and held runtime atomic reentry, and resolves
-the RetainedCore query distinction. Bash source candidate `3551b392797f` now
-implements the single candidate-map/projector, compiles, and passes the carried
-source-less and exact-metadata controls (one case each). Its mixed history is
-not yet rerun. The preceding candidate failed during a `lines` unfolding after
-Effects.Core desugaring. The W1-19 repair now proceeds under the revised
-load-plan ownership rule and explicit Make/checked/post-load phases; blanket HMI
-replacement remains rejected. Review and acceptance boundaries are in the
+the RetainedCore query distinction. Bash source candidate `e74d4769df` now
+implements the single candidate-map/projector and phase-owned HMI restoration.
+It compiles and all three maintained SOURCE-retie controls pass. The preceding
+single-map candidate `3551b392797f` passed the carried source-less and
+exact-metadata controls (one case each). The unchanged mixed history is running
+at `e74d4769df`; no passing mixed result is yet claimed. Blanket HMI replacement
+remains rejected. Review and acceptance boundaries are in the
 [coordinator response](reviews/astra/wave-1-repair-response.md#iterated-owner-review-disposition-of-w1-13-w1-19-and-w1-20).
 No later compiler/lifecycle wave has started.
 
@@ -53,7 +53,7 @@ The independent oracle designers also reviewed concrete repair candidates.
 | Compiler 1.1 / 1.2 | `c40c72f567826700ca7292b0493ebc07d3db3db4` | Preparatory ordered-row adapter compiles; zero tests. Full concrete inventory and old-map deletion pending. Unmerged. |
 | Runtime 2.1.1 | `c224c6de0ad3361d8c5d245cab22c23c8dd589d2` | Seven distinct controls pass; actor production and test configurations compile. Unmerged until child transport and actor cleanup join. |
 | Rust 1.4 | repair `bc6c8a7ed6` / `263e7e6da2`; model `74def66013` / `878cd0ff24` | Eleven focused worker controls and three joined controls pass. Corrected native publication/recovery gate passes 2/2 on the worker. Argon accepts the actual selected-result contract. |
-| Bash 1.3 | source `3551b392797f2b9bb5141f65b2ec42a1ba230d44`; evidence tip `10ae30be88edadbc2e3bd604e0f7af1f41945e7d` | Single import-basis owner compiles; two focused controls pass. Six replaced admission paths deleted. HMI helper first diff underway; mixed receipts and SOURCE phase evidence pending. Unmerged. |
+| Bash 1.3 | source `e74d4769df665164cf4d27cea5948558e277047a` | Single import-basis and phase-owned HMI helper compile. Three SOURCE controls pass; unchanged mixed leaf running. Six admission paths and two separate restoration loops deleted. Two-boot fixture `5f3cca4863` reviewed but uncompiled/unjoined; mixed receipts and mutation sensitivity pending. Unmerged. |
 | Compiler oracle 3.1.1 | design joined `e74fc92207` | Reviewed model design, not generated campaign execution. Read-only review diagnosed the recovery fixture's stale live-handle composition. |
 | Lifecycle oracle 3.2.1 | design joined `d55eaa61e3` | Reviewed model design, not generated campaign execution. Explicitly drains affine parked obligations before private settlement. |
 | Migration checks 3.4 | `e80e861d42d7582844f0fea8f615eaaebadd5397` / `909849fb1d` | Workflow tests pass; constructor implementation and remaining Haskell/lifecycle deletions correctly still fail the final gate. |
@@ -248,6 +248,33 @@ and standalone `projectWorldQualifiedSources`. Pending physical backing cannot
 inhabit the sealed basis. The full basis still retains validator custody;
 only derived reached-source output is environment-free.
 
+Phase-owned HMI restoration at `e74d4769df`:
+
+```sh
+swarm-build just build //bridge/haskell:source_boot_product_reuse_test_bin
+swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'lazy SOURCE backedge follows the current target after END'
+swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'candidate deferral reties selected SOURCE memo backedge'
+swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'candidate deferral reties acyclic transitive SOURCE memo backedges'
+```
+
+Build exit 0, five local actions, build ID
+`197ee021-7531-4280-b255-072312ee2c89`; binary SHA-256
+`450163a187bca1e82d15e6a538ec354fb572561e6013e9a34cf994e1006eb785`.
+Each Tasty selection passes **1/1**, respectively 0.31 s, 0.83 s and 0.93 s.
+The first invocation rebuilt 855 declared runtime-resource actions; these are
+not test counts. Logs: `bash/argon-w1-19-completed-boot-compile.log` and
+`bash/argon-w1-19-source-{lazy,candidate,transitive}.log`.
+
+The first helper compile at `6355e41390` failed on the local refusal helper's
+inferred result type. An explicit polymorphic IO signature at `9418f31b11`
+compiled; post-hook settlement at `61bacd38e3` also compiled. Final `e74d4769df`
+adds the reviewed nonzero boot-interface hash requirement. These intermediate
+builds are not additional behavioral evidence. The unchanged mixed leaf is
+running at final source; the new two-boot control is test-only candidate
+`5f3cca48638a737ae2065d9b59ccdf16bac6c909`, uncompiled and not yet joined.
+Its fixture resource roster must be regenerated through the pinned Cabal
+projection before execution; its strict-first mutant must demonstrate sensitivity.
+
 The complete compiler/runtime matrices, generated campaigns, corpus gate,
 hosted histories and frozen qualification remain unrun.
 
@@ -263,8 +290,9 @@ See [backing resolution](reviews/argon/wave-1-backing-resolution.md) and
 [concrete corrections](reviews/astra/wave-1-backing-review.md).
 
 The RetainedCore contract is resolved. The unified import-basis first diff has
-passed source review and two focused controls. Review the phase-owned W1-19
-helper, then compile and execute SOURCE/mixed controls before expansion or join.
+passed source review and two focused controls. The phase-owned W1-19 helper
+has passed direct/independent review and three maintained SOURCE controls.
+Finish the mixed run and genuine two-boot sensitivity before expansion or join.
 Runtime child-borrow transport and
 actor cleanup remain prerequisites for joining that branch. Both complete fast
 matrices remain prerequisites for hosted qualification.

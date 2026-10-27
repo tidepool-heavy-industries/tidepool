@@ -163,12 +163,24 @@ per-module preparation and after load.
 Distinguish actual Make frontend, later checked frontend, and post-load barrier
 with a named phase. Before comparing ordinary fingerprints, preserve a
 same-owner Make boot HMI only during the actual Make frontend, backed by an
-observed/planned boot sibling in the SOURCE-dependent region. Boot and ordinary
+observed/planned boot sibling in the SOURCE-dependent region and a nonzero
+interface hash (`/= fingerprint0`); an unfinished boot placeholder is not a
+completed Make interface. Boot and ordinary
 interfaces intentionally differ. A remaining boot entry after load or during
 checked compilation, or an ordinary owner/source-kind/hash mismatch, refuses.
 Frontend restoration may replace only present entries; post-load restoration
 may install a missing ordinary home. Keep current linkables. Do not infer the
 phase from the shared `beforeModule` function, which has two distinct callers.
+
+Apply the same helper before and after `cpAfterLoad`: plan consumers need the
+missing memo homes, while prefix/operand hydration can subsequently reinstall
+older same-fingerprint support details. Keep one mechanism for both handoffs.
+Use one completed-module snapshot per invocation, shared with the per-module
+selected-product query. Retain the existing World-only unique-summary condition;
+do not infer a broader source-summary rule for exact non-World providers.
+The per-module plan hook performs the same closure installation: seal its
+returned frontend environment after `cpBeforeModule` using the same snapshot
+and phase, so the actual typecheck/simplify consumer sees authoritative details.
 
 Review the first helper diff before tests. Run the three existing SOURCE-retie
 controls alongside the ordinary mixed positive. Existing one-boot cases may

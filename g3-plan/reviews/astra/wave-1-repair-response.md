@@ -345,6 +345,38 @@ coverage misses it, and run the mixed consumer with completed receipt checks.
 The import-basis candidate already deletes all six replaced admission paths.
 HMI restoration deletion and behavioral acceptance remain pending.
 
+The first helper diff also preserves both post-load ordering obligations.
+`cpAfterLoad` needs missing memo homes restored before its consumers run, but
+World prefix and operand restoration can then write complete TYPE-support
+closures, beyond the lexical/root owners excluded from downsweep. Equal
+fingerprints do not prove that these writes preserve a fresh details knot.
+Apply the **same helper** before and after `cpAfterLoad`, replacing the old
+distinct implementations without deleting the post-installer handoff. Each
+invocation takes one completed-module snapshot; `beforeModule` uses that same
+snapshot for restoration and `ModulePhaseInputs` so concurrent Make finalization
+cannot supply two different rosters to a single phase. Preserve the existing
+World-only summary-cardinality check; a new non-World cardinality rule has not
+been established for exact canonical/fresh-provider plans.
+
+Independent review of first helper candidate `6355e41390` found the analogous
+per-module transition: the World `cpBeforeModule` wrapper also installs complete
+prefix/import/operand closures. Seal its returned frontend environment with the
+same helper, phase and completed-module snapshot after that hook, as well as
+before it. This makes the actual frontend consumer observe the selected details
+without adding another classifier. `resolveInputs` inside the hook performs
+its own demand hydration and annotation/renaming; the current change does not
+claim to prove every internal hydration lifetime. The mixed history exercises
+that path. There is no evidence here to extend the repair into a separate
+demand-resolution mechanism.
+
+Argon's concurrent cross-check accepts this phase refinement and the two-boot
+test design. All four `beforeModule` call sites are migrated: only `T_Hsc` uses
+`MakeModuleFrontend`; both executable projection loops and `compileChecked` use
+`CheckedModuleFrontend`. Add its nonzero transient-boot interface hash condition
+(`mi_iface_hash /= fingerprint0`) to refuse unfinished placeholders. The phase
+test's sensitivity still requires execution; design agreement is not a passing
+history or a guarantee that the chosen fixture reaches the intended branch.
+
 The required regression controls already exist: `lazy SOURCE backedge follows
 the current target after END`, `candidate deferral reties selected SOURCE memo
 backedge`, and `candidate deferral reties acyclic transitive SOURCE memo

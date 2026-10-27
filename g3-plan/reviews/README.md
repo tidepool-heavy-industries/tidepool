@@ -71,8 +71,10 @@ accepts the unified basis implementation and holds the initial HMI helper on the
 unfolding printer's `uf_tmpl` suppression, the `SourceBootCases.lazySourceBackedge`
 `SOURCE`-retie control, and mismatch refusal; [Argon's revised `ARGON-W1-19`](argon/wave-1-repair-crosscheck.md#22-question-2-phase-persistent-homemodinfo--hm_details-ownership-argon-w1-19-revised)
 resolves all three using `GhcPipeline.hs`'s existing `bootKeys` / `sourceDependents`
-partition (`lines 6218–6221`), `sameWorldCellHome` mismatch refusal, and the
-pinned GHC 9.12.2 `tcIfaceGlobal` unfolding trace.
+partition (`lines 6218–6221`), `sameWorldCellHome` mismatch refusal, the
+`MakeModuleFrontend` / `CheckedModuleFrontend` / `AfterLoadBarrier` phase
+refinement across all four `beforeModule` callers (`GhcPipeline.hs:6487, 7131, 7210, 7548`),
+and the pinned GHC 9.12.2 `tcIfaceGlobal` unfolding trace.
 
 
 
