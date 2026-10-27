@@ -14103,7 +14103,7 @@ where
                             AsyncSpawnWith(_, _) => {
                                 let realm = session.parked_realm(&hole).ok_or_else(|| ResidentActorWorkbenchError::ActorProtocol("green spawn continuation is no longer parked".into()))?;
                                 if realm != actor_realm { return Err(ResidentActorWorkbenchError::ActorProtocol("green spawn differs from executing continuation scope".into())); }
-                                let callback = session.live_payload_handle_owned_by(hole.cont_id(), realm)?.ok_or_else(|| ResidentActorWorkbenchError::ActorProtocol("green spawn has no retained callback".into()))?;
+                                let callback = session.capture_child_callback(&hole, realm, tidepool_runtime::session::resident::ChildBorrowKind::GreenThread)?.ok_or_else(|| ResidentActorWorkbenchError::ActorProtocol("green spawn has no retained callback".into()))?;
                                 GreenBoundary::Spawn { continuation: hole, callback }
                             }
                             AsyncDoneWith(token) => GreenBoundary::Done { continuation: hole, token },
@@ -33337,7 +33337,12 @@ pub(crate) mod request_tests {
         };
         let body_realm = RealmId::fresh();
         let body = runner
-            .run_rooted_entry(context.clone(), callback, body_realm)
+            .access
+            .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
+                session
+                    .run_scoped_child_entry(callback, 0, body_realm, settlement)
+                    .map_err(ResidentActorWorkbenchError::Resident)
+            })
             .await
             .unwrap();
         let boundary = runner
@@ -37095,7 +37100,12 @@ pub(crate) mod request_tests {
                 };
                 let other_id = continuation.cont_id().to_owned();
                 let successor = runner
-                    .run_rooted_entry(context.clone(), callback, RealmId::fresh())
+                    .access
+                    .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
+                        session
+                            .run_scoped_child_entry(callback, 0, RealmId::fresh(), settlement)
+                            .map_err(ResidentActorWorkbenchError::Resident)
+                    })
                     .await
                     .expect("the actual callback parks while its parent remains suspended");
                 (successor, other_id)
