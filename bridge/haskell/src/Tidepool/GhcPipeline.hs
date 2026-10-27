@@ -6583,7 +6583,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           foldM (restoreAuthoritativeHome phase) environment (Map.toAscList authoritative)
         beforeModule phase summary = do
           completed <- liftIO (readIORef finalizedModulesRef)
-          currentPhase <- getSession >>= liftIO . restoreAuthoritativeLoadHomes completed (phase summary)
+          let restorationPhase = phase summary
+          currentPhase <- getSession >>= liftIO . restoreAuthoritativeLoadHomes completed restorationPhase
           setSession currentPhase
           let selected owner = do
                 product' <- Map.lookup (moduleName owner) completed <|> Map.lookup (moduleName owner) memoPhaseProducts
@@ -6591,6 +6592,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 guard (mi_module (hm_iface home) == owner)
                 pure (product',home)
           cpBeforeModule plan (ModulePhaseInputs selected selectedCanonicalInterfaces) summary
+          -- Phase-owned hydration can reinstall same-identity support homes.
+          -- Seal the actual frontend environment with this same source snapshot.
+          settled <- getSession >>= liftIO . restoreAuthoritativeLoadHomes completed restorationPhase
+          setSession settled
         originalPhaseHook = runPhaseHook (hsc_hooks beforeLoad)
         publishLoadedFinalization loaded = do
           let name = ms_mod_name (loadedSummary loaded)
