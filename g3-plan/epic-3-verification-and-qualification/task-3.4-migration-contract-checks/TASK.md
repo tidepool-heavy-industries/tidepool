@@ -29,7 +29,7 @@ Use one explicit reviewed list of owning paths and forbidden **legacy API** or
 | Rule ID | Owning Task | Checked Files | Enforced Ownership / Deletion Invariant |
 |---|---|---|---|
 | `G3-C01` | 1.1, 1.2 | `bridge/haskell/src/Tidepool/*.hs`, `bridge/haskell/execution-schema/Tidepool/*.hs` | Forbidden legacy standing/projection identifiers (`CurrentOriginalInventory`, `currentOriginalBindingsExcept`, `keepPreparedTop`, `skippedFromRecovery`, `pprOriginalReferences`, `ownedPprOriginalReferences`, `pprOriginalBindings`, `ownedPprOriginalBindings`, `actualOriginalNamesRef`, `actualOriginalReferencesRef`, `completionExternalOriginals`, `completionExternalOriginalBindings`, `targetOriginalReferences`) and replaced coordinate/witness definitions (`type NativeGroupKey = (`, `type PriorHomeGroup = (`, `type GlobalWitnessFor reference = (`, `type PackageWitness = (`, `CertifiedPackageEvidence !Text !Text !Text`, `PackageOwner T.Text T.Text T.Text`). |
-| `G3-C02` | 1.1 | `bridge/haskell/src/Tidepool/StageNativeInventory.hs`, `bridge/haskell/execution-schema/Tidepool/ExecutionSchema.hs` | Layering boundary: `StageNativeInventory.hs` must not import `Tidepool.ExecutionProjection`, `Tidepool.PreparedRecovery`, `Tidepool.GhcPipeline`, `Tidepool.CertifiedProducts`, or `Tidepool.CompilerProducts`; `ExecutionSchema.hs` must not import `Tidepool.ExactScope`. |
+| `G3-C02` | 1.1 | `bridge/haskell/src/Tidepool/StageNativeInventory.hs`, `bridge/haskell/src/Tidepool/StageNativeInventory/Internal.hs`, declared Haskell importer paths including nested source and test/support modules, `bridge/haskell/execution-schema/Tidepool/ExecutionSchema.hs` | Layering and constructor-fence boundary: `StageNativeInventory.hs` and `StageNativeInventory/Internal.hs` must not import `Tidepool.OriginalProductRoots`, `Tidepool.ExecutionProjection`, `Tidepool.PreparedRecovery`, `Tidepool.GhcPipeline`, `Tidepool.CertifiedProducts`, or `Tidepool.CompilerProducts`; only `StageNativeInventory.hs`, `GhcPipeline.hs`, `CompilerProducts.hs`, and `CertifiedProducts.hs` may import `Tidepool.StageNativeInventory.Internal` ([Wave-1 backing resolution](../../reviews/argon/wave-1-backing-resolution.md) and [concrete corrections](../../reviews/astra/wave-1-backing-review.md)); `ExecutionSchema.hs` must not import `Tidepool.ExactScope`. |
 | `G3-C03` | 1.4 | `tidepool/toolchain/src/certified_products.rs`, `tidepool/toolchain/src/declaration_context.rs` | Single prior-product lookup: no `prior_nominal_member`, `prior_program_product(`, `prior_nominal_product`, `receipt_source_member(`, or `Option<PriorNativeProductReference` (or qualified equivalent). Whole-query completeness is enforced by Task 1.4's constructor/API and crossed-coordinate tests, not a wildcard scan. |
 | `G3-C04` | 2.1, 2.2, 2.3 | `tidepool/runtime/src/session/*.rs`, `exomonad/actor/src/**/*.rs` | Single return/lifecycle authority: no `resume_superseded_classified`, `resume_superseded_value`, `accept_retired_return`, `restore_lexical_scope`, `OwnerStamp::capture`, `publication_empty`, `owned.private`, `workbench: Option<ResidentWorkbench>`, or cell-terminal `ParkedHoleAbortGuard` on `OwnedExecution`. |
 
@@ -63,6 +63,13 @@ permitted exceptions. Do not claim completeness beyond the checks implemented.
 Keep rules in one owner; avoid a growing ad hoc exemption list.
 
 ## Integration and deletion gate
+
+The expanded constructor fence is a follow-up to the first checker checkpoint.
+Declare the actual importer source roster through existing source owners and
+compare its checked path set with the intended source/test set. A top-level
+`src/Tidepool/*.hs` scan cannot claim to exclude nested or test-module imports.
+Exercise a forbidden importer in each included class and an allowed issuer;
+do not silently skip an absent Internal module once that implementation lands.
 
 Wire the checker through a declared Buck action using pinned Python and explicit
 source inputs. Proposed label: `//scripts:g3_contract_check`. Add its unit tests

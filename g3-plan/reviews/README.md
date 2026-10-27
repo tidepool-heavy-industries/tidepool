@@ -39,7 +39,17 @@ and [Argon round-7 cross-check](argon/round-7-crosscheck.md) close the structura
 correctness enforcement (`A7-01`–`A7-05`), including the construction/commitment laws,
 two generated-history parcels ([`3.1.1`](../epic-3-verification-and-qualification/task-3.1-fast-compiler-matrix/subtask-3.1.1-generated-compiler-histories/SUBTASK.md) and [`3.2.1`](../epic-3-verification-and-qualification/task-3.2-fast-runtime-actor-matrix/subtask-3.2.1-generated-lifecycle-histories/SUBTASK.md)), intermediate obligation checks,
 four acceptance questions, C03's narrowed wildcard rule, and the ignored-test
-native runner routes. The accepted architecture and implementation pause remain unchanged.
+native runner routes.
+[Argon's Wave-1 backing resolution](argon/wave-1-backing-resolution.md) resolves the
+first compiler interface checkpoint ([`wave-1-checkpoint.md`](../wave-1-checkpoint.md),
+candidate `5f53d5c289`): concrete non-parameterized backing in `StageNativeInventory`
+with `StageNativeInventory.Internal` restricted to actual issuers (`GhcPipeline`,
+`CompilerProducts`, `CertifiedProducts`), no new `InventoryIdentity` token, and
+deletion of the duplicate certification/projection classifiers.
+[Astra's concrete follow-up](astra/wave-1-backing-review.md) preserves full
+classified rows, places reconciliation below its consumers, rules out renamed
+fallback classifiers, and requires nested/test importer coverage. These
+corrections are incorporated into Tasks 1.1, 1.2 and 3.4.
 
 An exact source citation must identify an existing definition on the recorded
 revision. Label new types/signatures as proposals, and inspect their real issuer

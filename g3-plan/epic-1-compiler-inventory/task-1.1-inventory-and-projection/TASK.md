@@ -207,8 +207,36 @@ Concrete adapter contract, corrected by [Astra round 5](../../reviews/astra/roun
    Candidate/exact backing retains unit/module/version/interface SHA/product SHA
    and ordinal. Prior backing retains the authenticated context plus coordinate;
    do not invent a per-group product digest absent from that owner. Check exact
-   binder membership and lossless inputs before sealing. A private upper-layer
-   backing sum may reference those stores; it must not be imported into the leaf.
+   binder membership and lossless inputs before sealing.
+   **Wave-1 backing resolution ([`reviews/argon/wave-1-backing-resolution.md`](../../reviews/argon/wave-1-backing-resolution.md), `ARGON-W1-01`–`ARGON-W1-04`)**:
+   Do **not** parameterize `StageNativeInventory groupBacking` / `TargetNativeSelection groupBacking`
+   over a backing sum in `CompilerProducts`: lower consumers (`ExecutionProjection`,
+   `OriginalProductRoots`, and `CertifiedProducts`) require origin-specific fields from
+   selected backing, and every constituent leaf field of `ObservedOriginalProduct`,
+   `AdmittedSourceCandidate`, and the prior-stage native store inside
+   `TargetCertificationContext` is already defined in modules strictly below
+   `StageNativeInventory`. Define concrete, non-parameterized `AdmittedSourceCandidate`,
+   `AdmittedEmittedModule`, `CertifiedStageNativeStore`, `AdmittedHomeGroupBacking`,
+   `AdmittedHomeGroup`, `StageNativeInputBasis`, `StageNativeInventory`, and
+   `TargetNativeSelection` in `Tidepool.StageNativeInventory.Internal` (re-exported
+   with opaque constructors from `Tidepool.StageNativeInventory`). Only
+   `Tidepool.StageNativeInventory`, `Tidepool.GhcPipeline` (issues `AdmittedSourceCandidate`
+   and `StageNativeInputBasis`), `Tidepool.CompilerProducts` (seals `StageNativeInventory`),
+   and `Tidepool.CertifiedProducts` (seals `CertifiedStageNativeStore` when certification
+   succeeds) may import `Tidepool.StageNativeInventory.Internal` (enforced by `G3-C02`).
+   No new `InventoryIdentity` token is needed: `TargetProjectionScope` and
+   `TargetNativeSelection` retain their issuing `StageNativeInventory`.
+   The coordinator accepts this direction with the concrete corrections in
+   [the Wave-1 backing review](../../reviews/astra/wave-1-backing-review.md):
+   admitted group inputs remain ordered `RecordedNativeInput` rows with their
+   full classified owners. `NativeInputRow (Maybe Generation)` is only a raw
+   projected-input view, not the sealed graph. Move the thin
+   `ReconciledOriginalProducts` record and its pure reconciliation/refusal
+   operation below OriginalProductRoots (or subsume them in the inventory seal);
+   do not introduce a leaf-to-OriginalProductRoots import. Relocated owner maps
+   must be derived indexes behind one exhaustive provenance query, never a new
+   public HOME/Original/prior fallback chain. Preserve the independent emitted
+   witness/use-closure check after admission.
    `CertifiedGroupRecord`, `CertifiedGroupOwner`, and `cgrOwner` are not existing
    source types. No fabricated record or lower-to-upper import can satisfy the seal.
 

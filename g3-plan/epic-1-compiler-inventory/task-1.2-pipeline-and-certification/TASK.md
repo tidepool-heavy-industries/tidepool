@@ -74,9 +74,20 @@ pairs, exchangeWorldNativeDemand, stage/item wire framing and Rust linkage guard
    reviewed and assigned. Normalize repeated checked
    references in selectWorldCellExecutionInputReferences only AFTER its
    exact-fact conflict check; earlierSelected is already Set.union.
-6. TargetCertificationContext holds the sealed inventory/selection reference and
-   independently encoded group/target witnesses. encodeGlobalWitness,
+6. TargetCertificationContext holds the sealed `CertifiedStageNativeStore`
+   (defined in `StageNativeInventory.Internal`, constructed only by `CertifiedProducts`
+   when stage certification succeeds; see [Wave-1 backing resolution](../../reviews/argon/wave-1-backing-resolution.md))
+   plus `targetPackageLinkIndex`, and certification consumes the sealed
+   `StageNativeInventory` / `TargetNativeSelection` directly instead of taking
+   parallel `fresh`/`cached`/`exact`/`reconciled`/`retainedProofs`/`emittedSeals`/`currentReferences`
+   maps or rebuilding `CertifiedOriginalInventory` (`CertifiedProducts.hs:877–948`).
+   encodeGlobalWitness,
    certifiedOriginalExternalDemand and item/stage selection query that owner.
+   These callers use one exhaustive owner query over the sealed partition;
+   relocating `targetOriginalReferences` under a new record name while retaining
+   fallback precedence is not a migration. Certified borrowed rows retain exact
+   historical destinations and package-owner seals, and stage/item witness-use
+   closure validation remains independent of inventory admission.
    Exact historical edges stay in the observed group graph. World Original leaves
    are excluded from staged HOME binder availability.
    **Nominal witness/digest migration (`R6`, corrected by [Astra round 6](../../reviews/astra/round-6-type-contract-review.md))**:
