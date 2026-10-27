@@ -1414,7 +1414,19 @@ data PendingWorldImportBasis = PendingWorldImportBasis
   [(String,String)] (Set.Set (String,String))
 
 data WorldImportBasis = WorldImportBasis
-  (Map.Map (String,String) WorldTypeClosureEntry) [WorldLexicalImport]
+  { worldImportTypeInputs :: !(Map.Map (String,String) WorldTypeClosureEntry)
+  , worldImportBaseLexical :: ![WorldLexicalImport]
+  , worldImportQualifiedSources :: !(Maybe WorldQualifiedSourceAdmission)
+  }
+
+-- Retain the successful source admission; a later graph chooses which of its
+-- owners are lexical inputs. A target-header projection cannot describe fresh
+-- dependency modules that downsweep has not observed yet.
+data WorldQualifiedSourceAdmission = WorldQualifiedSourceAdmission
+  { qualifiedSourceRoots :: !(Set.Set (String,String))
+  , qualifiedSourceValidation :: !ValidatedOriginalSources
+  , qualifiedSourceKeys :: !(Set.Set (String,String))
+  }
 
 -- A projection of successful current-source validation, never a TYPE-only
 -- association. It retains neither hydrated homes nor a compiler environment.
@@ -1560,10 +1572,10 @@ readWorldImportBasis owner environment facts declaration intents parsed = do
           CheckedValueEvidence -> "checked-value"))
 
 worldImportEntries :: WorldImportBasis -> [WorldTypeClosureEntry]
-worldImportEntries (WorldImportBasis entries _) = Map.elems entries
+worldImportEntries = Map.elems . worldImportTypeInputs
 
 qualifyWorldImportSources :: IORef HydratedInterfaceClosure -> PendingWorldImportBasis -> Ghc WorldImportBasis
-qualifyWorldImportSources _ (PendingWorldImportBasis entries lexical [] _) = pure (WorldImportBasis entries lexical)
+qualifyWorldImportSources _ (PendingWorldImportBasis entries lexical [] _) = pure (WorldImportBasis entries lexical Nothing)
 qualifyWorldImportSources accumulated (PendingWorldImportBasis entries lexical sources roots) = do
   environment <- getSession
   let selected = Map.restrictKeys entries (Set.fromList sources)
@@ -1574,11 +1586,35 @@ qualifyWorldImportSources accumulated (PendingWorldImportBasis entries lexical s
   inputs <- either (liftIO . throwIO) pure (hydratedClosureAsCapturedInputs private >>= \captured -> worldSourceValidationInputs entries captured proofs)
   (validated,selectedKeys) <- withHeldWorldSourceRefusal $
     validateCanonicalSourceInputs inputs Nothing (hsc_mod_graph environment) sources
-  qualified <- either (\detail -> liftIO $ do
+  _ <- either (\detail -> liftIO $ do
     emitWorldAcquisitionRejection "world source lexical qualification" "<held captured source>" detail
     throwIO WorldCellCorrupt) pure (projectWorldQualifiedSources entries lexical roots validated selectedKeys)
   liftIO (accumulateHydratedInterfaces accumulated (hydratedExactInputs (validatedOriginalInputs validated)))
-  pure (WorldImportBasis entries (lexical ++ maybe [] (pure . WorldQualifiedSourceLexicalImports) qualified))
+  pure (WorldImportBasis entries lexical (Just (WorldQualifiedSourceAdmission
+    { qualifiedSourceRoots=roots
+    , qualifiedSourceValidation=validated
+    , qualifiedSourceKeys=selectedKeys
+    })))
+
+worldImportBasisLexicalFor :: ModuleGraph -> WorldImportBasis -> Either String [WorldLexicalImport]
+worldImportBasisLexicalFor actual basis = case worldImportQualifiedSources basis of
+  Nothing -> Right (worldImportBaseLexical basis)
+  Just admission -> do
+    let graphRoots = Set.fromList
+          [ (unitString (moduleUnit (ms_mod summary)),moduleNameString (unLoc name))
+          | ModuleNode _ summary <- mgModSummaries' actual
+          , ms_hsc_src summary == HsSrcFile
+          , isJust (ml_hs_file (ms_location summary))
+          , (qualifier,name) <- ms_textual_imps summary
+          , case qualifier of
+              NoPkgQual -> True
+              ThisPkg unit -> unit == toUnitId (moduleUnit (ms_mod summary))
+              OtherPkg _ -> False ]
+        base = worldImportBaseLexical basis
+    qualified <- projectWorldQualifiedSources (worldImportTypeInputs basis) base
+      (Set.union (qualifiedSourceRoots admission) graphRoots)
+      (qualifiedSourceValidation admission) (qualifiedSourceKeys admission)
+    pure (base ++ maybe [] (pure . WorldQualifiedSourceLexicalImports) qualified)
 
 projectWorldQualifiedSources :: Map.Map (String,String) WorldTypeClosureEntry -> [WorldLexicalImport]
   -> Set.Set (String,String) -> ValidatedOriginalSources -> Set.Set (String,String)
@@ -1642,7 +1678,12 @@ projectWorldQualifiedSources entries lexical requested validated selectedKeys = 
     pure (Just (WorldQualifiedSourceImports (mkModuleGraph nodes) evidence rows))
 
 worldQualifiedSourceGraph :: WorldImportBasis -> ModuleGraph -> IO ModuleGraph
-worldQualifiedSourceGraph (WorldImportBasis _ lexical) actual = do
+worldQualifiedSourceGraph basis actual = do
+  lexical <- either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure
+    (worldImportBasisLexicalFor actual basis)
+  timing <- readTimingEnabled
+  emitCount timing "world.cell.qualified_source_owners" (toInteger (sum
+    [length rows | WorldQualifiedSourceLexicalImports (WorldQualifiedSourceImports _ _ rows) <- lexical]))
   let qualified = [(graph,evidence) | WorldQualifiedSourceLexicalImports (WorldQualifiedSourceImports graph evidence _) <- lexical]
   forM_ qualified $ \(_,evidence) -> do
     unchanged <- revalidateDependencyEvidence evidence
@@ -1679,9 +1720,11 @@ hydrateWorldImportBasis private basis environment = do
 -- the exact source-import graph rather than the broader TYPE requirement set.
 restoreWorldImportBasis :: CycleInterfaceViews -> SourceGraphObservation -> HydratedExactInterfaces
   -> CheckedValueImportAuthority -> WorldImportBasis -> HscEnv -> IO HscEnv
-restoreWorldImportBasis views observation previous checkedValues basis@(WorldImportBasis _ lexical) environment
-  | null lexical = hydratedExactEnvironment <$> restoreHydratedInterfaceEnvironment previous environment
+restoreWorldImportBasis views observation@(SourceGraphObservation observedGraph _) previous checkedValues basis environment
+  | null (worldImportEntries basis) = pure environment
   | otherwise = do
+      lexical <- either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure
+        (worldImportBasisLexicalFor observedGraph basis)
       let graph = worldLexicalImportGraph lexical
           owners = Set.fromList [(exactUnit artifact,exactModule artifact) | (artifact,_) <- graph]
           key summary = (unitString (moduleUnit (ms_mod summary)),moduleNameString (ms_mod_name summary))
@@ -3103,10 +3146,8 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
     WorldObservationSource {} -> pure (WorldPrefixLexicalOwners Map.empty)
     WorldCellNameSource {} -> pure (WorldPrefixLexicalOwners Map.empty)
   setSession current
-  importBasis@(WorldImportBasis _ lexicalImports) <- qualifyWorldImportSources accumulated pendingImports
+  importBasis <- qualifyWorldImportSources accumulated pendingImports
   traceStage "import-sources-qualified" []
-  liftIO (emitCount timing "world.cell.qualified_source_owners" (toInteger (sum
-    [length rows | WorldQualifiedSourceLexicalImports (WorldQualifiedSourceImports _ _ rows) <- lexicalImports])))
   qualified <- getSession
   importPrivate <- liftIO (readIORef accumulated)
   importHydrated <- liftIO (hydrateWorldImportBasis importPrivate importBasis qualified `catch` importFailure)
@@ -5459,9 +5500,11 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       _ -> liftIO (fail "import admission lacks its unique actual root summary")
     importContext <- case (pvExactScope variant,pvWorldSources variant) of
           (Just scope,Nothing) -> pure (FiniteImportContext scope)
-          (Nothing,Just (WorldSourceInputBasis _ facts _ _ _ imports (WorldPrefixLexicalOwners prefix))) ->
+          (Nothing,Just (WorldSourceInputBasis _ facts _ _ _ imports (WorldPrefixLexicalOwners prefix))) -> do
+            lexical <- either (liftIO . throwIO . WorldInputsFailure WorldInputsCorrupt) pure
+              (worldImportBasisLexicalFor modGraphDownsweep imports)
             pure (WorldImportContext (worldInputsIdentityBytes facts) (worldInputsCompilerIdentityBytes facts)
-              (worldInputsBindingScope facts) (worldLexicalImportGraph (case imports of WorldImportBasis _ rows -> rows))
+              (worldInputsBindingScope facts) (worldLexicalImportGraph lexical)
               (Map.toAscList prefix))
           (Nothing,Nothing) -> pure OrdinaryImportContext
           _ -> liftIO (throwIO CheckedPurposeMismatch)
