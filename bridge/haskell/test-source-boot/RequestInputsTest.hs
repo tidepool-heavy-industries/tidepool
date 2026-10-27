@@ -2601,7 +2601,8 @@ worldBashMixedInputs = worldCarriedImportFixture MixedBashInputsCase
 data CarriedImportFixtureCase = CarriedTypeCase | CarriedBashCase | MixedBashInputsCase
   deriving (Eq)
 
-data BashInputOutcome = BashInputAccepted | BashInputUnsupported | BashInputTypeRefused | BashInputSourceRefused
+data BashInputOutcome = BashInputAccepted | BashInputUnsupported
+  | BashInputNativeRefused String | BashInputTypeRefused String | BashInputSourceRefused String
   deriving (Eq)
 
 worldCarriedImportFixture :: CarriedImportFixtureCase -> IO ()
@@ -2795,112 +2796,6 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               "retainedLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
             unless (isJust (completedCompilerWorldCompletion quoted))
               (fail "source-less literal Bash lost its completed World owner")
-          when (fixtureCase == MixedBashInputsCase) $ do
-            libraryFiles <- captureWorldSourceFiles libraryRoot libraryRoot
-            effectsFiles <- captureWorldSourceFiles effectsRoot effectsRoot
-            let omittedLibrary = map (BS8.unpack . fst) libraryFiles
-                quoted = "boundaryLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
-                direct = "boundaryLiteral = [bash|$VAR `literal`|]"
-                directImport = "import Tidepool.QQ.Bash (bash)"
-                actualOwner name = mkModule (stringToUnit "main") (mkModuleName name)
-                allSelected selected = forM_ ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"] $ \name ->
-                  unless (isJust (worldOriginalReferenceFor selected (actualOwner name)))
-                    (fail ("Bash control lost its selected Original premise: " ++ name))
-                check label context disk replacements extra expression expected inspect = do
-                  let directory = rootB </> label
-                  createDirectory directory
-                  (inputPath,_) <- writeWorldCellAdmissionPacketEditingSources handles directory producer profile context
-                    (effectsFiles ++ extra) (if disk then [] else omittedLibrary) replacements
-                  selectedOwner <- newExactInputOwner
-                  outcome <- try $ do
-                    selected <- readWorldInputsWithOwner selectedOwner inputPath
-                    inspect selected
-                    runScope (pure ()) $ \currentCompiler -> do
-                      selectedReference <- scopedEnsureWorld currentCompiler
-                        (ExactInputsRequest (worldInputsIdentity selected) (CompleteExactInputs inputPath)) >>= requireReady
-                      forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
-                        let caseLabel = "attempt-" ++ show iteration
-                        void $ compileDeclarationWith (\completed -> when disk $ do
-                          finder <- initFinderCache
-                          let environment = (prHscEnv (pprPipelineResult (completedCompilerResult completed))) {hsc_FC=finder}
-                          forM_ ["Tidepool.Command.Types","Tidepool.Data.Text"] $ \name -> do
-                            found <- findImportedModule environment (mkModuleName name) NoPkgQual
-                            case found of
-                              Found location actual | actual == actualOwner name -> do
-                                source <- maybe (fail "disk Bash control lost its source location") pure (ml_hs_file location)
-                                present <- doesFileExist source
-                                unless present (fail "disk Bash control lost its actual source file")
-                              _ -> fail "disk Bash control did not observe its actual HOME source")
-                          currentCompiler selected selectedReference directory template Nothing
-                            caseLabel (401 + fromIntegral iteration) expression
-                  case (expected,outcome) of
-                    (BashInputAccepted,Right ()) -> pure ()
-                    (BashInputUnsupported,Left failure)
-                      | Just WorldCellUnsupported <- fromException failure -> pure ()
-                    (BashInputTypeRefused,Left failure)
-                      | Just WorldCellUnsupported <- fromException failure -> pure ()
-                      | Just WorldCellCorrupt <- fromException failure -> pure ()
-                      | Just (WorldInputsFailure WorldInputsCorrupt _) <- fromException failure -> pure ()
-                    (BashInputSourceRefused,Left failure)
-                      | Just WorldCellCorrupt <- fromException failure -> pure ()
-                      | Just WorldCellUnsupported <- fromException failure -> pure ()
-                      | isJust (sourceFailureDiagnostics failure) -> pure ()
-                    (_,Left failure) -> throwIO (failure :: SomeException)
-                    (_,Right ()) -> fail ("Bash input control accepted its refused input: " ++ label)
-                  hPutStrLn stderr ("Bash input control passed: " ++ label
-                    ++ if expected == BashInputAccepted then " (cold/warm)" else " (refused)")
-            check "carried-and-disk" carried True [] [] quoted BashInputAccepted allSelected
-            -- Ordinary exact selection deliberately omits one native owner;
-            -- lexical/type closure cannot add it back. This capture is solely
-            -- a negative control, not the positive publication's producer.
-            negativeOriginal <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
-              Nothing (rootA </> "CanonicalPartialFacadeAgain.hs") [rootA,libraryRoot,effectsRoot] Nothing
-            negativeCapture <- capturePreparedFixture rootA negativeOriginal
-            let nativeNames = capturedPreparedNames negativeCapture
-            forM_ [("command","Tidepool.Command.Types"),("text","Tidepool.Data.Text")] $ \(short,name) -> do
-              unless (name `elem` nativeNames) (fail "negative Bash capture lacks its genuine native owner")
-              (_,negativeParcel) <- writeGenuineExecutionScopeWithContext (filter (/= name) nativeNames)
-                [last facadeNames] rootA negativeCapture
-              negativeLexical <- lexical [carriedLine] negativeParcel
-              forM_ [False,True] $ \disk -> do
-                let suffix = if disk then "-disk" else "-no-disk"
-                check ("missing-native-" ++ short ++ suffix) negativeLexical disk [] [] quoted BashInputUnsupported $ \selected ->
-                  unless (worldHasSelectedPrimary selected ("main",name)
-                      && isNothing (worldOriginalReferenceFor selected (actualOwner name)))
-                    (fail "ordinary exact Bash negative lost its TYPE-only premise")
-                malformed <- omitBashTypePrimary rootB name carried
-                check ("missing-type-" ++ short ++ suffix) malformed disk [] [] quoted BashInputTypeRefused $ \selected ->
-                  unless (not (worldHasSelectedPrimary selected ("main",name)))
-                    (fail "malformed TYPE control retained the omitted primary owner")
-            emptyPath <- issueCodecFixturePacket rootB "world-context-blocks.cbor" (encode
-              (TList [TString "TPCODECFIXTURE1",TString "world-context-blocks",TList [TBytes producer]]))
-            emptyParcel <- BS.readFile emptyPath >>= lexical [directImport]
-            check "fresh-direct" emptyParcel True [] [] direct BashInputAccepted $ \selected ->
-              unless (not (any (\name -> worldHasSelectedPrimary selected ("main",name))
-                  ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"]))
-                (fail "fresh Bash control borrowed a selected recipe")
-            (_,textParcel) <- writeGenuineExecutionScopeWithContext ["Tidepool.Data.Text"] [] rootA negativeCapture
-            mixedText <- lexical [directImport] textParcel
-            check "fresh-quoter-command-selected-text" mixedText True [] [] direct BashInputAccepted $ \selected ->
-              unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text"))
-                  && not (worldHasSelectedPrimary selected ("main","Tidepool.QQ.Bash"))
-                  && not (worldHasSelectedPrimary selected ("main","Tidepool.Command.Types")))
-                (fail "mixed fresh/selected Bash control lost its exact provenance premise")
-            directCarried <- lexical [directImport] parcel
-            check "local-shadowed-quoter" directCarried False [] []
-              "boundaryLiteral = let bash = undefined in [bash|literal|]" BashInputUnsupported allSelected
-            foreignContext <- lexical [carriedLine,"import qualified Foreign"] parcel
-            let foreignSource = BS8.unlines
-                  ["module Foreign (bash) where", "import Language.Haskell.TH.Quote (QuasiQuoter(..))"
-                  ,"bash :: QuasiQuoter", "bash = QuasiQuoter deny deny deny deny"
-                  ,"  where deny _ = fail \"foreign quoter must not execute\""]
-            check "foreign-quoter" foreignContext False [] [("Foreign.hs",foreignSource)]
-              "boundaryLiteral = [Foreign.bash|literal|]" BashInputUnsupported allSelected
-            forM_ [("command","Tidepool/Command/Types.hs"),("text","Tidepool/Data/Text.hs")] $ \(short,path) -> do
-              originalBytes <- maybe (fail "shadow control lacks its declared source") pure
-                (lookup (BS8.pack path) libraryFiles)
-              check ("shadowed-source-" ++ short) carried True
-                [(BS8.pack path,originalBytes <> "\n-- changed captured source\n")] [] quoted BashInputSourceRefused allSelected
           _ <- compileDeclarationWith (\completed -> do
             completion <- maybe (fail "carried import lost its World completion") pure
               (completedCompilerWorldCompletion completed)
@@ -3150,6 +3045,139 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 , "CanonicalPartialFacadeAgain" `isInfixOf` sourceDiagnostics -> pure ()
                 | otherwise -> throwIO (failure :: SomeException)
               Right _ -> fail "newly authored import silently reused the source-less carried interface"
+        when (fixtureCase == MixedBashInputsCase) $ do
+          libraryFiles <- captureWorldSourceFiles libraryRoot libraryRoot
+          effectsFiles <- captureWorldSourceFiles effectsRoot effectsRoot
+          let omittedLibrary = map (BS8.unpack . fst) libraryFiles
+              quoted = "boundaryLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
+              direct = "boundaryLiteral = [bash|$VAR `literal`|]"
+              directImport = "import Tidepool.QQ.Bash (bash)"
+              actualOwner name = mkModule (stringToUnit "main") (mkModuleName name)
+              allSelected selected = forM_ ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"] $ \name ->
+                unless (isJust (worldOriginalReferenceFor selected (actualOwner name)))
+                  (fail ("Bash control lost its selected Original premise: " ++ name))
+              check label context disk replacements extra expression expected inspect = do
+                let directory = rootB </> label
+                createDirectory directory
+                (inputPath,_) <- writeWorldCellAdmissionPacketEditingSources handles directory producer profile context
+                  (effectsFiles ++ extra) (if disk then [] else omittedLibrary) replacements
+                selectedOwner <- newExactInputOwner
+                selected <- readWorldInputsWithOwner selectedOwner inputPath
+                inspect selected
+                runScope (pure ()) $ \currentCompiler -> do
+                  selectedReference <- scopedEnsureWorld currentCompiler
+                    (ExactInputsRequest (worldInputsIdentity selected) (CompleteExactInputs inputPath)) >>= requireReady
+                  (outcome,diagnostics) <- captureDiagnostics $ try $
+                    forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
+                      let caseLabel = "attempt-" ++ show iteration
+                      void $ compileDeclarationWith (\completed -> when disk $ do
+                        finder <- initFinderCache
+                        let environment = (prHscEnv (pprPipelineResult (completedCompilerResult completed))) {hsc_FC=finder}
+                        forM_ ["Tidepool.Command.Types","Tidepool.Data.Text"] $ \name -> do
+                          found <- findImportedModule environment (mkModuleName name) NoPkgQual
+                          case found of
+                            Found location actual | actual == actualOwner name -> do
+                              source <- maybe (fail "disk Bash control lost its source location") pure (ml_hs_file location)
+                              present <- doesFileExist source
+                              unless present (fail "disk Bash control lost its actual source file")
+                            _ -> fail "disk Bash control did not observe its actual HOME source")
+                        currentCompiler selected selectedReference directory template Nothing
+                          caseLabel (401 + fromIntegral iteration) expression
+                  let missingOriginal name = "literal Bash expansion input" `isInfixOf` diagnostics
+                        && ("literal Bash expansion lacks its selected Original; owner=main:" ++ name) `isInfixOf` diagnostics
+                  case (expected,outcome) of
+                    (BashInputAccepted,Right ()) -> pure ()
+                    (BashInputUnsupported,Left failure)
+                      | Just WorldCellUnsupported <- fromException failure
+                      , "world cell demand" `isInfixOf` diagnostics
+                      , "unproved literal Bash quoter" `isInfixOf` diagnostics -> pure ()
+                    (BashInputNativeRefused name,Left failure)
+                      | Just WorldCellUnsupported <- fromException failure
+                      , missingOriginal name -> pure ()
+                    (BashInputTypeRefused name,Left failure)
+                      | Just WorldCellUnsupported <- fromException failure
+                      , missingOriginal name -> pure ()
+                    (BashInputSourceRefused name,Left failure)
+                      | Just WorldCellUnavailable <- fromException failure
+                      , "world source import" `isInfixOf` diagnostics
+                      , "ExecutionSourceChangedDuring" `isInfixOf` diagnostics
+                      , "OriginalSourceBytesChanged" `isInfixOf` diagnostics
+                      , name `isInfixOf` diagnostics -> do
+                          hPutStrLn stderr (unlines (take 1 (filter (isInfixOf "OriginalSourceBytesChanged") (lines diagnostics))))
+                    (_,Left failure) -> do
+                      hPutStrLn stderr diagnostics
+                      throwIO (failure :: SomeException)
+                    (_,Right ()) -> fail ("Bash input control accepted its refused input: " ++ label)
+                  hPutStrLn stderr ("Bash input control passed: " ++ label
+                    ++ if expected == BashInputAccepted then " (cold/warm)" else " (refused)")
+          check "carried-and-disk" carried True [] [] quoted BashInputAccepted allSelected
+          -- Ordinary exact selection deliberately omits one native owner;
+          -- lexical/type closure cannot add it back. This capture is solely
+          -- a negative control, not the positive publication's producer.
+          negativeOriginal <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+            Nothing (rootA </> "CanonicalPartialFacadeAgain.hs") [rootA,libraryRoot,effectsRoot] Nothing
+          negativeCapture <- capturePreparedFixture rootA negativeOriginal
+          let nativeNames = capturedPreparedNames negativeCapture
+          forM_ [("command","Tidepool.Command.Types"),("text","Tidepool.Data.Text")] $ \(short,name) -> do
+            unless (name `elem` nativeNames) (fail "negative Bash capture lacks its genuine native owner")
+            (_,negativeParcel) <- writeGenuineExecutionScopeWithContext (filter (/= name) nativeNames)
+              [last facadeNames] rootA negativeCapture
+            negativeLexical <- lexical [carriedLine] negativeParcel
+            forM_ [False,True] $ \disk -> do
+              let suffix = if disk then "-disk" else "-no-disk"
+              check ("missing-native-" ++ short ++ suffix) negativeLexical disk [] [] quoted (BashInputNativeRefused name) $ \selected ->
+                unless (worldHasSelectedPrimary selected ("main",name)
+                    && isNothing (worldOriginalReferenceFor selected (actualOwner name)))
+                  (fail "ordinary exact Bash negative lost its TYPE-only premise")
+              malformed <- omitBashTypePrimary rootB name carried
+              check ("missing-type-" ++ short ++ suffix) malformed disk [] [] quoted (BashInputTypeRefused name) $ \selected ->
+                unless (not (worldHasSelectedPrimary selected ("main",name)))
+                  (fail "malformed TYPE control retained the omitted primary owner")
+          emptyPath <- issueCodecFixturePacket rootB "world-context-blocks.cbor" (encode
+            (TList [TString "TPCODECFIXTURE1",TString "world-context-blocks",TList [TBytes producer]]))
+          emptyParcel <- BS.readFile emptyPath >>= lexical [directImport]
+          check "fresh-direct" emptyParcel True [] [] direct BashInputAccepted $ \selected ->
+            unless (not (any (\name -> worldHasSelectedPrimary selected ("main",name))
+                ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"]))
+              (fail "fresh Bash control borrowed a selected recipe")
+          (_,textParcel) <- writeGenuineExecutionScopeWithContext ["Tidepool.Data.Text"] [] rootA negativeCapture
+          mixedText <- lexical [directImport] textParcel
+          check "fresh-quoter-command-selected-text" mixedText True [] [] direct BashInputAccepted $ \selected ->
+            unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text"))
+                && not (worldHasSelectedPrimary selected ("main","Tidepool.QQ.Bash"))
+                && not (worldHasSelectedPrimary selected ("main","Tidepool.Command.Types")))
+              (fail "mixed fresh/selected Bash control lost its exact provenance premise")
+          (_,textOnlyParcel) <- writeGenuineMetadataScopeWithContext ["Tidepool.Data.Text"] [] rootA negativeCapture
+          mixedTextOnly <- lexical [directImport] textOnlyParcel
+          check "fresh-quoter-command-text-interface-only" mixedTextOnly True [] [] direct
+            (BashInputNativeRefused "Tidepool.Data.Text") $ \selected ->
+              unless (worldHasSelectedPrimary selected ("main","Tidepool.Data.Text")
+                  && isNothing (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text"))
+                  && not (worldHasSelectedPrimary selected ("main","Tidepool.QQ.Bash"))
+                  && not (worldHasSelectedPrimary selected ("main","Tidepool.Command.Types")))
+                (fail "mixed TYPE-only Text control lost its exact provenance premise")
+          originalText <- maybe (fail "mixed Text drift control lacks its declared source") pure
+            (lookup "Tidepool/Data/Text.hs" libraryFiles)
+          check "fresh-quoter-command-selected-text-drift" mixedText True
+            [("Tidepool/Data/Text.hs",originalText <> "\n-- changed selected Text source\n")] [] direct
+            (BashInputSourceRefused "Tidepool.Data.Text") $ \selected ->
+              unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text")))
+                (fail "mixed Text drift control lost its selected Original")
+          directCarried <- lexical [directImport] parcel
+          check "local-shadowed-quoter" directCarried False [] []
+            "boundaryLiteral = let bash = undefined in [bash|literal|]" BashInputUnsupported allSelected
+          foreignContext <- lexical [carriedLine,"import qualified Foreign"] parcel
+          let foreignSource = BS8.unlines
+                ["module Foreign (bash) where", "import Language.Haskell.TH.Quote (QuasiQuoter(..))"
+                ,"bash :: QuasiQuoter", "bash = QuasiQuoter deny deny deny deny"
+                ,"  where deny _ = fail \"foreign quoter must not execute\""]
+          check "foreign-quoter" foreignContext False [] [("Foreign.hs",foreignSource)]
+            "boundaryLiteral = [Foreign.bash|literal|]" BashInputUnsupported allSelected
+          forM_ [("command","Tidepool/Command/Types.hs","Tidepool.Command.Types"),("text","Tidepool/Data/Text.hs","Tidepool.Data.Text")] $ \(short,path,name) -> do
+            originalBytes <- maybe (fail "shadow control lacks its declared source") pure
+              (lookup (BS8.pack path) libraryFiles)
+            check ("shadowed-source-" ++ short) carried True
+              [(BS8.pack path,originalBytes <> "\n-- changed captured source\n")] [] quoted (BashInputSourceRefused name) allSelected
   where
     requireReady (ExactInputsReady _ reference _) = pure reference
     requireReady other = fail ("carried-import fixture could not acquire its actual World: " ++ show other)
