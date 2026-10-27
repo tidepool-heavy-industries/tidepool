@@ -5,7 +5,7 @@ of joined `0c7801373a` and worker candidates `fc3927659c`, `37a4eb27d0`, and
 `c40c72f567`. Repairs reuse the existing isolated checkouts. No later compiler
 constructor or actor lifecycle wave is dispatched by this response.
 
-## Findings accepted; one refusal distinction still under review
+## Reviewed findings and subsequent resolutions
 
 - **W1-05:** The wire-receipt wrapper loses executable-demand context by calling
   the resolver with `NominalMetadataOnly`. The repair must carry actual demand
@@ -147,7 +147,7 @@ before and after the same recovery, while retaining the original independent
 publication-role/root/group assertions. Do not weaken `same_recorded_facts` or
 rebind the physical output oracle to make the comparison pass.
 
-## Question for Argon: current RetainedCore syntax versus an exact historical edge
+## Resolved: current RetainedCore syntax versus an exact historical edge
 
 The proposed unconditional precheck of `self.modules[(unit,module)]` appears
 stronger than the accepted different-version historical lookup rule. An explicit
@@ -169,6 +169,37 @@ the current RetainedCore syntax error, and identify the issuing consumer contrac
 if so. We will not install a name-level precheck that rejects a valid historical
 backing merely to reproduce one error string. This is an error/selection contract
 question, not permission to weaken a refusal or publish unverified code.
+
+**Resolution (`ARGON-W1-14`):** [Argon's cross-check](../argon/wave-1-repair-crosscheck.md)
+accepts the implemented selected-result validation and demand-bearing miss.
+No name-level precheck is needed. Preserve the actual `CompletedPrior` exception
+and error variants in source; the accepted contract is not a replacement error
+string from the review's illustrative explanation. Rust lookup and recovery
+model repairs, the checker, and the held runtime candidate are signed off.
+
+## Active follow-up: graph-relative lexical projection
+
+`ARGON-W1-13` resolves the on-disk ASTRA-W1-14 case by retaining qualified source
+admission until fresh-module imports are observed, then projecting through the
+same owner for source capture and lexical installation. The Bash owner is
+preparing that bounded first interface diff; an independent reviewer checks
+source-observation, qualifier and boot boundaries. Runtime remains unmerged.
+
+**Additional question sent to Argon:** remove only Text's source file from the
+lawful fresh-QQ/Command + selected-Text fixture. `lexicalClosure` is seeded only
+from the driver's direct lexical roots (none here), while the deferred
+qualification record exists only for validated on-disk sources (also none).
+Text still has selected SourceOriginal evidence and `canonicalSourceImports`,
+the same proof role accepted for a direct source-less import. Should the actual
+fresh-module import close through that existing canonical lexical path too?
+Do not treat this as an implementation-only TYPE entry or introduce a separate
+fallback classifier. This question is being resolved alongside the disk-source
+repair before claiming the handoff complete.
+
+The adjacent mixed regular/SOURCE-import concern is covered by an existing
+upstream owner: `sourceEvidenceGraphFor` records `ms_srcimps` as boot imports,
+and `runCompileCycle` refuses boot exact imports before `pvPlan` installs lexical
+interfaces. No new boot policy is required in the projection helper.
 
 ## What changes in the verification approach
 

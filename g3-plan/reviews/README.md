@@ -59,6 +59,13 @@ Bash (`37a4eb27d0`), and Compiler (`c40c72f567`) candidates.
 findings, tested corrections and the open RetainedCore refusal distinction and
 fresh-source/selected-interface lexical handoff. The checkpoint records joined
 Rust/checker repairs, the corrected recovery oracle, and the unmerged lanes.
+[Argon's Wave-1 repair cross-check](argon/wave-1-repair-crosscheck.md)
+(`ARGON-W1-13`–`ARGON-W1-18`) resolves `ASTRA-W1-14` (`fresh-quoter-command-selected-text`)
+at `WorldImportBasis` / `projectWorldQualifiedSources` in `Tidepool.GhcPipeline`,
+confirms the `RetainedCore` syntax check on the selected result, and verifies
+`9d3770b139` (`878cd0ff24`, `263e7e6da2`, `909849fb1d`), `c224c6de0a`, and `23ea5c1e3b`.
+
+
 
 An exact source citation must identify an existing definition on the recorded
 revision. Label new types/signatures as proposals, and inspect their real issuer

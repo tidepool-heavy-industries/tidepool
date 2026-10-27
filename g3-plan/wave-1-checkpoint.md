@@ -5,6 +5,12 @@ checkpoint does not accept either complete owner refactor or either fast matrix.
 Hosted qualification has not started. Earlier checkpoint history remains in Git
 and the retained evidence directory.
 
+[Argon's repair cross-check](reviews/argon/wave-1-repair-crosscheck.md) accepts
+the joined Rust/checker repairs and held runtime atomic reentry, and resolves
+the RetainedCore query distinction. The Bash lane has resumed first-interface
+work on graph-relative qualified-source projection. A source-less mixed-input
+adjacent contract is under review; no later compiler/lifecycle wave is started.
+
 ## Exact base and joined changes
 
 Integration: `integration/g2-domain-runtime-20261023` at

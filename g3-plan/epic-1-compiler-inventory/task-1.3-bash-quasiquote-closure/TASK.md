@@ -53,12 +53,14 @@ needed STG/recovery products without retainedCommand or fixture-only imports.
 Do not make every observed module name an executable root. Preserve the
 availability/selection distinction and exclude external World body recovery.
 
-Consumer (`readWorldImportBasis` in `GhcPipeline.hs:1442–1474`): quote-bearing
-parsed demand (`moduleDemandHasBashQuotes parsed`) requests the recipe's
-already-selected source-less owners (`bashQuoteRequiredOwners`) through
-`worldOriginalReferenceFor facts dep` (refusing if `Nothing` / `InterfaceOnly`)
-when no local source shadows them, adding them to `requiredOriginalOwners`
-(`basisOriginalInputs`) and `roots` for `readWorldTypeInputs`/`hydrateWorldImportBasis`.
+Consumer (`readWorldImportBasis`): quote-bearing parsed demand requests the
+recipe's selected owners through `worldOriginalReferenceFor facts dep`, refusing
+missing native selection even when a source file exists. Admission is per input:
+a genuinely fresh quoter may combine fresh Command source with selected Text;
+the presence of any selected recipe input does not require all three to be
+carried. Selected implicit inputs remain in the basis and physical sources are
+qualified against their original proofs. Only unselected inputs of a fresh
+quoter can use fresh source downsweep.
 Keep authored lexical import roots separate from implicit expansion input roots.
 Preserve exact Name checks after refinement, shadowing/splice refusals and
 `tcg_dus` accounting; never execute TH bytecode.
@@ -92,9 +94,42 @@ Preserve exact Name checks after refinement, shadowing/splice refusals and
    Remove `bashOwners` and dummy imports only when this real route supplies the
    required authority. Ordinary exact packets retain the missing-selection negatives.
 3. **Consumer (`GhcPipeline.hs:1442–1474`)**: Require `worldOriginalReferenceFor
-   facts dep == Just ref` for each unshadowed `dep` in `bashQuoteRequiredOwners`;
+   facts dep == Just ref` for each selected implicit input, and for the required
+   implicit inputs of a carried quoter;
    missing selected authority (`InterfaceOnly`) refuses without inferring authority
    from names, HPT, or transitive TYPE presence.
+
+## Fresh-source import handoff (`ARGON-W1-13`)
+
+[Argon's repair cross-check](../../reviews/argon/wave-1-repair-crosscheck.md)
+resolves the on-disk mixed-input failure through the existing
+`WorldImportBasis` / `projectWorldQualifiedSources` owner. Qualification occurs
+before fresh-source downsweep, so the basis must retain its admitted source
+evidence instead of discarding it when the cell's direct lexical roots are
+empty. Use a strict named qualification record for roots, validated source
+owner and selected keys; do not add a positional triple or a second independent
+classifier. These coordinate fields migrate with Task 1.1's shared nominal
+types, without requiring an unavailable leaf module in this slice.
+
+Project lexical imports relative to the actual observed source graph using one
+helper shared by `worldQualifiedSourceGraph` and `restoreWorldImportBasis`.
+Regular HOME textual imports can reach admitted Original inputs; external package
+qualifiers and boot imports cannot become regular HOME edges. Preserve the
+existing early qualification check, evidence revalidation and later capture of
+`SourceSelectedOriginals`. When the import basis is nonempty, run
+`installLexicalInterfaces` even for an empty lexical projection so observation
+and unadmitted-HOME-edge checks cannot be bypassed. Remove the old `null lexical`
+restoration shortcut. TYPE installation alone never grants instance reachability.
+
+First interface review also covers the adjacent source-less case: a fresh source
+module may import a selected SourceOriginal whose canonical import proof exists
+but whose source file does not. The existing direct-root lexical closure admits
+that proof role, whereas a deferred on-disk qualification record alone cannot
+handle the new root. The intended contract is being cross-checked with Argon;
+do not silently call this a TYPE-only refusal or widen all TYPE entries into
+lexical roots. The owning review records the concrete same-fixture variant and
+resolution before acceptance. Test actual import reachability against unrelated
+implementation-only TYPE instance leakage, and keep the SOURCE-import refusal.
 
 **Producer admission order and provenance (`A5-02`, [Astra round 5](../../reviews/astra/round-5-handover.md)):**
 1. Do not call consumer `resolveBashQuoteAuthority` (`BashQuote.hs:72–119`, which
