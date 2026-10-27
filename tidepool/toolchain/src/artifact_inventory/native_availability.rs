@@ -146,7 +146,9 @@ pub(super) fn select_target_group(
             )
         }
         ReceiptImportOwner::Source { .. } => {
-            let (entry, ordinal) = selection.target_source_entry(reference).map_err(evidence)?;
+            let source = selection.target_source_entry(reference).map_err(evidence)?;
+            let entry = source.entry();
+            let ordinal = source.ordinal();
             let ArtifactPayload::Original(product) = &entry.payload else {
                 return Err(failure("target Source lacks Original payload"));
             };
@@ -154,10 +156,7 @@ pub(super) fn select_target_group(
                 artifact: entry.descriptor.id,
                 original_ordinal: ordinal,
             };
-            match selection
-                .target_source_origin(key, &entry)
-                .map_err(evidence)?
-            {
+            match source.origin() {
                 crate::certified_products::TargetSourceOrigin::Current(current) => {
                     let completed = current.completed_for_target(physical)?;
                     let (binding, offer) = completed_target_group(&completed)?;
