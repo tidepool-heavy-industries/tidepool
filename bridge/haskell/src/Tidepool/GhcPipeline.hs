@@ -1680,7 +1680,7 @@ hydrateWorldImportBasis private basis environment = do
 restoreWorldImportBasis :: CycleInterfaceViews -> SourceGraphObservation -> HydratedExactInterfaces
   -> CheckedValueImportAuthority -> WorldImportBasis -> HscEnv -> IO HscEnv
 restoreWorldImportBasis views observation previous checkedValues basis@(WorldImportBasis _ lexical) environment
-  | null lexical = pure environment
+  | null lexical = hydratedExactEnvironment <$> restoreHydratedInterfaceEnvironment previous environment
   | otherwise = do
       let graph = worldLexicalImportGraph lexical
           owners = Set.fromList [(exactUnit artifact,exactModule artifact) | (artifact,_) <- graph]

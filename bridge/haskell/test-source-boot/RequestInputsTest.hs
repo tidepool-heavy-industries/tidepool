@@ -3057,6 +3057,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 unless (isJust (worldOriginalReferenceFor selected (actualOwner name)))
                   (fail ("Bash control lost its selected Original premise: " ++ name))
               check label context disk replacements extra expression expected inspect = do
+                hPutStrLn stderr ("Bash input control starting: " ++ label)
                 let directory = rootB </> label
                 createDirectory directory
                 (inputPath,_) <- writeWorldCellAdmissionPacketEditingSources handles directory producer profile context
@@ -3067,6 +3068,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 runScope (pure ()) $ \currentCompiler -> do
                   selectedReference <- scopedEnsureWorld currentCompiler
                     (ExactInputsRequest (worldInputsIdentity selected) (CompleteExactInputs inputPath)) >>= requireReady
+                  hPutStrLn stderr ("Bash input control admitted: " ++ label)
                   (outcome,diagnostics) <- captureDiagnostics $ try $
                     forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
                       let caseLabel = "attempt-" ++ show iteration
@@ -3083,14 +3085,14 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                             _ -> fail "disk Bash control did not observe its actual HOME source")
                         currentCompiler selected selectedReference directory template Nothing
                           caseLabel (401 + fromIntegral iteration) expression
-                  let missingOriginal name = "literal Bash expansion input" `isInfixOf` diagnostics
-                        && ("literal Bash expansion lacks its selected Original; owner=main:" ++ name) `isInfixOf` diagnostics
+                  let rejection required = filter (\entry -> all (`isInfixOf` entry) required) (lines diagnostics)
+                      missingOriginal name = not (null (rejection
+                        ["literal Bash expansion input","literal Bash expansion lacks its selected Original; owner=main:" ++ name]))
                   case (expected,outcome) of
                     (BashInputAccepted,Right ()) -> pure ()
                     (BashInputUnsupported,Left failure)
                       | Just WorldCellUnsupported <- fromException failure
-                      , "world cell demand" `isInfixOf` diagnostics
-                      , "unproved literal Bash quoter" `isInfixOf` diagnostics -> pure ()
+                      , not (null (rejection ["world cell demand","unproved literal Bash quoter"])) -> pure ()
                     (BashInputNativeRefused name,Left failure)
                       | Just WorldCellUnsupported <- fromException failure
                       , missingOriginal name -> pure ()
@@ -3099,11 +3101,8 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                       , missingOriginal name -> pure ()
                     (BashInputSourceRefused name,Left failure)
                       | Just WorldCellUnavailable <- fromException failure
-                      , "world source import" `isInfixOf` diagnostics
-                      , "ExecutionSourceChangedDuring" `isInfixOf` diagnostics
-                      , "OriginalSourceBytesChanged" `isInfixOf` diagnostics
-                      , name `isInfixOf` diagnostics -> do
-                          hPutStrLn stderr (unlines (take 1 (filter (isInfixOf "OriginalSourceBytesChanged") (lines diagnostics))))
+                      , sourceEvent:_ <- rejection ["world source import","ExecutionSourceChangedDuring"
+                          ,"OriginalSourceBytesChanged",name] -> hPutStrLn stderr sourceEvent
                     (_,Left failure) -> do
                       hPutStrLn stderr diagnostics
                       throwIO (failure :: SomeException)
