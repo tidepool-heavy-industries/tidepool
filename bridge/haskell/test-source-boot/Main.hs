@@ -130,6 +130,7 @@ tests = testGroup "source-boot"
   , testCase "package finder history isolation" packageFinderHistoryIsolation
   , testCase "compiler boot state survives END without HOME publication" compilerBootStateIsolation
   , testCase "lazy SOURCE backedge follows the current target after END" lazySourceBackedge
+  , testCase "two-boot warm targets preserve ordinary memo homes" twoBootWarmTarget
   , testCase "candidate deferral preserves selected source memo HOME" candidateDeferredMemoHome
   , testCase "candidate deferral reties selected SOURCE memo backedge" candidateDeferredSourceBackedge
   , testCase "candidate deferral reties acyclic transitive SOURCE memo backedges" candidateDeferredAcyclicSourceBackedge

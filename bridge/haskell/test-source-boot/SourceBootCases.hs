@@ -7668,6 +7668,73 @@ lazySourceBackedge = withTiming $ withScratch $ \work -> do
   withResidentCompilerScopes [work] $ \runScope ->
     runScope (pure ()) (\scope -> completed "independent cold SOURCE backedge" 0 scope >>= field "independent cold" boolTy)
 
+-- Two real boot backedges leave an ordinary memo owner visible as a boot
+-- dependency during Make. Each target gets an independently seeded history;
+-- choosing a target from timing output would assume its load order is stable.
+twoBootWarmTarget :: IO ()
+twoBootWarmTarget = withTiming $
+  forM_ [("TwoBootA","TwoBootB",intTy),("TwoBootB","TwoBootA",boolTy)] $
+    \(targetName,dependencyName,resultType) -> withScratch $ \work -> do
+      let files = ["TwoBootA.hs","TwoBootA.hs-boot","TwoBootB.hs","TwoBootB.hs-boot","TwoBootEntry.hs"]
+          fixture file = "test-source-boot/fixtures" </> file
+          compile file scope = scopedCompile scope (PreparedProducts Nothing) Set.empty GeneralCompile
+            Nothing (work </> file) [work] Nothing
+          homes prepared = forM ["TwoBootA","TwoBootB"] $ \name ->
+            maybe (fail ("two-boot completion lost " ++ name)) pure
+              (lookupHpt (hsc_HPT (prHscEnv (pprPipelineResult prepared))) (mkModuleName name))
+          field label exported expected home = do
+            identifier <- case [value | value <- typeEnvIds (md_types (hm_details home))
+                , getOccString value == exported] of
+              [value] -> pure value
+              _ -> fail (label ++ ": two-boot HOME lost exported " ++ exported)
+            actual <- case splitFunTys (idType identifier) of
+              ([argument],_) | Just (owner,[]) <- splitTyConApp_maybe (scaledThing argument)
+                , [constructor] <- tyConDataCons owner
+                , [payload] <- DC.dataConOrigArgTys constructor -> pure (scaledThing payload)
+              _ -> fail (label ++ ": two-boot HOME retained an abstract boot TyCon for " ++ exported)
+            unless (eqType actual expected) $
+              fail (label ++ ": two-boot HOME retained the wrong payload for " ++ exported
+                ++ ": " ++ renderType actual)
+          fields label retained = case retained of
+            [homeA,homeB] -> do
+              field label "fromB" boolTy homeA
+              field label "fromA" intTy homeB
+            _ -> fail (label ++ ": two-boot completion changed its owner count")
+          frontend decision name diagnostics = any (\line -> all (`isInfixOf` line)
+            ["\"stage\":\"source_frontend\"","\"decision\":\"" ++ decision ++ "\""
+            ,"\"module\":\"" ++ name ++ "\""]) (lines diagnostics)
+          complete label expected file scope = do
+            hPutStrLn stderr ("two-boot request starting: " ++ label)
+            (prepared,diagnostics) <- captureDiagnostics (compile file scope)
+            unless (null (pprAcceptedCandidates prepared)
+                && counterValues "transaction_reused_source_products" diagnostics == [expected]
+                && dependencyCacheSafe (preparedFreshDependencies prepared)
+                && dependencySelectionComplete (preparedFreshDependencies prepared)) $
+              fail (label ++ ": two-boot request lost its genuine memo/source premise: " ++ diagnostics)
+            pure (prepared,diagnostics)
+      forM_ files $ \file -> copyFile (fixture file) (work </> file)
+      originalBytes <- mapM (BS.readFile . (work </>)) files
+      withResidentCompilerScopes [work] $ \runScope -> do
+        cold <- runScope (pure ()) $ \scope -> do
+          (prepared,diagnostics) <- complete ("cold Entry for " ++ targetName) 0 "TwoBootEntry.hs" scope
+          unless (all (\name -> frontend "work" name diagnostics) ["TwoBootA","TwoBootB"]) $
+            fail ("two-boot seed did not compile both ordinary owners: " ++ diagnostics)
+          homes prepared
+        -- Observe actual returned HPT details after END, rather than the
+        -- finalized product map or the restoration helper's classification.
+        fields ("cold retained for " ++ targetName) cold
+        currentBytes <- mapM (BS.readFile . (work </>)) files
+        unless (currentBytes == originalBytes) (fail "two-boot fixture changed before warm request")
+        warm <- runScope (pure ()) $ \scope -> do
+          (prepared,diagnostics) <- complete ("warm " ++ targetName) 1 (targetName ++ ".hs") scope
+          unless (frontend "work" targetName diagnostics && frontend "hit" dependencyName diagnostics
+              && not (frontend "work" dependencyName diagnostics)
+              && maybe False (`eqType` resultType) (prResultType (pprPipelineResult prepared))) $
+            fail ("warm " ++ targetName ++ ": two-boot target/memo frontier differs: " ++ diagnostics)
+          homes prepared
+        fields ("warm " ++ targetName) warm
+        fields ("cold after warm " ++ targetName) cold
+
 -- Deferring an accepted candidate also defers its source importers from Make.
 -- A validated importer memo must remain installed when the deferred graph is
 -- empty, so native preparation can consume its actual completed HOME owner.
