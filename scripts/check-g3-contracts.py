@@ -28,6 +28,9 @@ RUNTIME = ("tidepool/runtime/src/session/*.rs", "exomonad/actor/src/**/*.rs")
 RULES = (
     Rule("G3-C01", "1.1,1.2", "delete legacy standing/projection APIs and witness definitions", HASKELL, (
         r"\b(?:CurrentOriginalInventory|currentOriginalBindingsExcept|keepPreparedTop|skippedFromRecovery|pprOriginalReferences|ownedPprOriginalReferences|pprOriginalBindings|ownedPprOriginalBindings|actualOriginalNamesRef|actualOriginalReferencesRef|completionExternalOriginals|completionExternalOriginalBindings|targetOriginalReferences)\b",
+        # Task 1.2's exact deletion manifest and the reviewed cpiProducts legacy
+        # spelling include wrappers even when absent from the baseline.
+        r"\b(?:currentOriginalAvailability|currentOriginalProducts|currentOriginalPackages|currentOriginalFinalized|currentReconciledOriginalProducts|currentOriginalMetadata|currentOriginalNames|currentOriginalExternalNames|OriginalBindingSelection|obsBindings|obsHomeOwners|pmciExternalOriginals|pmciExternalBindings|cpiProducts)\b",
         r"\btype\s+(?:NativeGroupKey|PriorHomeGroup|PackageWitness)\s*=\s*\(",
         r"\btype\s+GlobalWitnessFor\s+reference\s*=\s*\(",
         r"\bCertifiedPackageEvidence\s+!Text\s+!Text\s+!Text\b",

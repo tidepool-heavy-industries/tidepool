@@ -8,6 +8,7 @@ native_source_snapshot(
         ("//tidepool/toolchain:native_qualification_inputs", ""),
         ("//tidepool/runtime:native_qualification_inputs", ""),
         ("//exomonad/actor:native_qualification_inputs", ""),
+        ("//exomonad/actor:protocol_snapshot_sources", ""),
     ],
 )
 

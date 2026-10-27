@@ -59,6 +59,19 @@ class G3ContractsTests(unittest.TestCase):
             with self.subTest(declaration=declaration):
                 self.assertEqual(self.violations(checker.REQUIRED[0], declaration)[0]["rule"], "G3-C01")
 
+    def test_task_12_manifest_record_fields_and_branch_local_wrappers_fail(self):
+        names = ("currentOriginalAvailability", "currentOriginalProducts", "currentOriginalPackages",
+                 "currentOriginalFinalized", "currentReconciledOriginalProducts", "currentOriginalMetadata",
+                 "currentOriginalNames", "currentOriginalExternalNames", "OriginalBindingSelection",
+                 "obsBindings", "obsHomeOwners", "pmciExternalOriginals", "pmciExternalBindings", "cpiProducts")
+        for name in names:
+            with self.subTest(name=name):
+                hits = self.violations("bridge/haskell/src/Tidepool/CompilerProducts.hs", f"{name} = undefined")
+                self.assertEqual([hit["rule"] for hit in hits], ["G3-C01"])
+        # The fixed manifest is not a ban on unrelated prefixes or payload data.
+        self.assertEqual(self.violations("bridge/haskell/src/Tidepool/CompilerProducts.hs",
+                                        "cpiDiagnostic = 1\nobsBindingsCount = 2\ncurrentOriginalProductBytes = mempty"), [])
+
     def test_lower_to_upper_imports_fail_in_owning_files(self):
         for module in ("ExecutionProjection", "PreparedRecovery", "GhcPipeline", "CertifiedProducts", "CompilerProducts"):
             with self.subTest(module=module):
