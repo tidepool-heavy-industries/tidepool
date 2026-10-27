@@ -883,22 +883,42 @@ impl RuntimeSourceFence {
         successor: NotebookGenerationId,
         checked_return: Option<super::RuntimeCheckedReturnOwner>,
     ) -> Result<RuntimeSourceRetirementProof, (Self, SourceAdmissionError)> {
-        if checked_return
-            .as_ref()
-            .is_some_and(|selected| !selected.matches_source(&self.owner))
-        {
-            return Err((self, SourceAdmissionError::DifferentOriginalSource));
-        }
-        self.settle(SourceAdmissionPhase::Retired { successor })
-            .map(|()| RuntimeSourceRetirementProof {
+        let retire = |grant: Option<super::admission::CheckedReturnGrant<'_>>| {
+            let mut state = self.owner.0.state.lock();
+            self.validate_settlement(&state, SourceAdmissionPhase::Retired { successor })?;
+            let proof = RuntimeSourceRetirementProof {
                 owner: self.owner.clone(),
                 successor,
-                checked_return,
-            })
-            .map_err(|error| (self, error))
+                checked_return: checked_return.clone(),
+            };
+            // The item/prefix/private and source guards exclude observation of
+            // either half. Grant insertion is infallible before source mutation.
+            if let Some(grant) = grant {
+                grant.commit(proof.clone());
+            }
+            state.phase = SourceAdmissionPhase::Retired { successor };
+            Ok(proof)
+        };
+        let result = match &checked_return {
+            Some(selected) => {
+                selected.with_retirement_grant(&self.owner, |grant| retire(Some(grant)))
+            }
+            None => retire(None),
+        };
+        result.map_err(|error| (self, error))
     }
     fn settle(&self, phase: SourceAdmissionPhase) -> Result<(), SourceAdmissionError> {
         let mut state = self.owner.0.state.lock();
+        self.validate_settlement(&state, phase)?;
+        state.phase = phase;
+        Ok(())
+    }
+
+    fn validate_settlement(
+        &self,
+        state: &AdmissionState,
+        phase: SourceAdmissionPhase,
+    ) -> Result<(), SourceAdmissionError> {
         if state.phase
             != (SourceAdmissionPhase::Fenced {
                 attempt: self.attempt,
@@ -918,7 +938,6 @@ impl RuntimeSourceFence {
                 phase: state.phase,
             });
         }
-        state.phase = phase;
         Ok(())
     }
 }
