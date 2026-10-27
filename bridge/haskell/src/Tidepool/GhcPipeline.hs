@@ -6530,6 +6530,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           [mkNodeKey node | node@(ModuleNode _ summary) <- mgModSummaries' modGraphRaw
             , ms_hsc_src summary == HsBootFile]
         loadNodes = Set.fromList (map mkNodeKey (mgModSummaries' loadGraph))
+        refuseHome :: Module -> IO value
         refuseHome owner
           | pvWorldOnly variant = throwIO WorldCellCorrupt
           | otherwise = throwIO (CompletedModuleHomeMismatch owner)
