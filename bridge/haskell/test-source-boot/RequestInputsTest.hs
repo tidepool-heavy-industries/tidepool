@@ -69,7 +69,7 @@ import GHC.Unit.Finder (FindResult(..), findImportedModule)
 import GHC.Types.PkgQual (PkgQual(..))
 import GHC.Unit.Info (unitImportDirs, unitLibraryDirs, unitLibraryDynDirs, unitIncludeDirs)
 import GHC.Types.Unique.Map (mapUniqMap)
-import GHC.Tc.Types (tcg_mod)
+import GHC.Tc.Types (tcg_mod, tcg_dus)
 import GHC.Types.TypeEnv (typeEnvIds, typeEnvTyCons)
 import GHC.Types.Avail (availNames)
 import GHC.Core.TyCon (tyConName, tyConDataCons)
@@ -77,11 +77,15 @@ import GHC.Core.DataCon (dataConName, dataConOrigArgTys)
 import GHC.Core.Multiplicity (scaledThing)
 import GHC.Core.TyCo.Compare (eqType)
 import GHC.Core.Ppr ()
+import GHC.Core (flattenBinds)
+import GHC.Core.FVs (exprSomeFreeVars)
 import GHC.Unit.Module.ModGuts (cg_binds)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import GHC.Builtin.Types (intTy)
-import GHC.Types.Var (varName)
+import GHC.Types.Var (varName, isId)
+import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Types.Name (nameModule_maybe, nameOccName)
+import GHC.Types.Name.Set (allUses, elemNameSet)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Unit.Home.ModInfo (lookupHpt, hm_details, hm_iface)
 import GHC.Unit.Module.ModIface (mi_exports)
@@ -2615,6 +2619,12 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
         ,"import qualified CanonicalPartialFacadeAgain"
         ,"__prepared :: Int"
         ,"__prepared = CanonicalPartialFacadeAgain.usePartial 1"]
+      requireUserError "published Bash work/source overlap"
+        "published fixture work must be outside its captured include roots" $
+        writeGenuinePublishedScopeWithContext
+          (FixtureCompilerInput {fixtureWorkRoot=rootA,fixtureSourcePath=target
+            ,fixtureIncludeRoots=[rootA,libraryRoot,effectsRoot]})
+          "PublishedBashConsumer" "__prepared" ["CanonicalPartialFacadeAgain"]
       (scope,context) <- writeGenuinePublishedScopeWithContext
         (FixtureCompilerInput {fixtureWorkRoot=publicationWork,fixtureSourcePath=target
           ,fixtureIncludeRoots=[rootA,libraryRoot,effectsRoot]})
@@ -2710,18 +2720,36 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
               (fail ("TYPE-only carried import demanded Core or lacked complete evidence: " ++ counter))
           when literalBash $ forM_ [("literal-bash-cold",119),("literal-bash-warm",120)] $ \(label,generation) -> do
             quoted <- compileDeclarationWith (\completed -> do
-              let bindings = pprOriginalBindings (completedCompilerResult completed)
-                  references = pprOriginalReferences (completedCompilerResult completed)
-              forM_ [("Tidepool.Command.Types","bashCommand"),("Tidepool.Data.Text","pack")] $ \(owner,occurrence) ->
-                case [(name,identity) | (name,identity) <- Map.toList bindings
-                    , symbolModule identity == T.pack owner,symbolOccurrence identity == T.pack occurrence] of
-                  [(name,identity)] | Map.lookup identity references
-                    == (nameModule_maybe name >>= worldOriginalReferenceFor facts) -> pure ()
-                  _ -> fail ("literal Bash final Core lost its exact expansion dependency: " ++ owner ++ "." ++ occurrence
-                    ++ "; actual=" ++ show (take 32 (Map.elems bindings))
-                    ++ "; final-core=" ++ take 8192 (showSDocUnsafe (ppr
-                      (concatMap (cg_binds . finalizedTidyGuts)
-                        (Map.elems (pprFinalizedModules (completedCompilerResult completed))))))))
+              let prepared = completedCompilerResult completed
+                  pipeline = pprPipelineResult prepared
+                  environment = prHscEnv pipeline
+                  uses = allUses (tcg_dus (prTargetTcGblEnv pipeline))
+                  bindings = pprOriginalBindings prepared
+                  references = pprOriginalReferences prepared
+                  core = concatMap (cg_binds . finalizedTidyGuts) (Map.elems (pprFinalizedModules prepared))
+              -- Lowering registers the exact recipe Names even when ordinary
+              -- optimization later replaces the calls with helpers or bodies.
+              forM_ [("Tidepool.QQ.Bash","bash"),("Tidepool.Command.Types","bashCommand"),("Tidepool.Data.Text","pack")] $ \(owner,occurrence) -> do
+                home <- maybe (fail "literal Bash type uses lost their selected interface") pure
+                  (lookupHpt (hsc_HPT environment) (mkModuleName owner))
+                case [name | name <- concatMap availNames (mi_exports (hm_iface home))
+                    , nameModule_maybe name == Just (mkModule (stringToUnit "main") (mkModuleName owner))
+                    , occNameString (nameOccName name) == occurrence] of
+                  [name] | name `elemNameSet` uses -> pure ()
+                  _ -> fail ("literal Bash lowering lost its exact recipe type use: " ++ owner ++ "." ++ occurrence)
+              let commandOwner = mkModule (stringToUnit "main") (mkModuleName "Tidepool.Command.Types")
+                  commandNames = Set.fromList [varName identifier | (_,body) <- flattenBinds core
+                    , identifier <- nonDetEltsUniqSet (exprSomeFreeVars isId body)
+                    , nameModule_maybe (varName identifier) == Just commandOwner]
+                  boundCommands = Map.keysSet (Map.filter ((== "Tidepool.Command.Types") . symbolModule) bindings)
+              unless (commandNames == boundCommands)
+                (fail ("literal Bash optimized Core and native command references disagree; actual="
+                  ++ show (take 32 (Map.elems bindings)) ++ "; final-core=" ++ take 8192 (showSDocUnsafe (ppr core))))
+              forM_ (Map.toList bindings) $ \(name,identity) ->
+                case (Map.lookup identity references,nameModule_maybe name >>= worldOriginalReferenceFor facts) of
+                  (Just actual,Just expected) | actual == expected -> pure ()
+                  _ -> fail "literal Bash optimized dependency lost its exact selected Original"
+              putStrLn (label ++ ": exact recipe type uses=3; optimized originals=" ++ show (Map.elems bindings)))
               compiler facts reference rootB template Nothing label generation
               "retainedLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
             unless (isJust (completedCompilerWorldCompletion quoted))
