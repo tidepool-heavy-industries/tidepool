@@ -1442,7 +1442,7 @@ readWorldImportBasis owner environment facts declaration intents parsed = do
   -- the subsequent canonical validator checks bytes, imports and package facts.
   finder <- initFinderCache
   let sourceEnvironment = environment {hsc_FC=finder}
-  roots <- fmap Set.fromList $ fmap catMaybes $ forM (moduleImportRequests parsed) $ \(name,raw,boot) -> do
+  lexicalRoots <- fmap Set.fromList $ fmap catMaybes $ forM (moduleImportRequests parsed) $ \(name,raw,boot) -> do
     let qualifier = renameRawPkgQual (hsc_unit_env environment) name raw
         home = homeUnitId (hsc_home_unit environment)
         selected = case qualifier of
@@ -1461,10 +1461,25 @@ readWorldImportBasis owner environment facts declaration intents parsed = do
             , isJust (ml_hs_file location) -> Nothing
           _ -> Just key
       _ -> pure Nothing
+  -- Audited expansion inputs are implicit compiler dependencies, not lexical
+  -- imports. TYPE presence cannot substitute for their selected Original role.
+  quoteRoots <- if not (moduleDemandHasBashQuotes parsed) then pure Set.empty else
+    fmap Set.fromList $ fmap catMaybes $ forM (Set.toAscList bashQuoteRequiredOwners) $ \name -> do
+      let actual = mkModule (homeUnitAsUnit (hsc_home_unit environment)) name
+          key = (unitString (moduleUnit actual),moduleNameString name)
+      found <- findImportedModule sourceEnvironment name NoPkgQual
+      case found of
+        Found location selected | selected == actual, isJust (ml_hs_file location) -> pure Nothing
+        _ -> do
+          unless (isJust (worldOriginalReferenceFor facts actual)) $
+            throwIO (WorldInputsFailure WorldInputsUnavailable
+              ("literal Bash expansion lacks its selected Original; owner=" ++ fst key ++ ":" ++ snd key))
+          pure (Just key)
+  let roots = Set.union lexicalRoots quoteRoots
   if Set.null roots then pure (PendingWorldImportBasis Map.empty [] [] Set.empty) else do
     entries <- readWorldTypeInputs owner environment facts (Set.toAscList roots)
       >>= either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure
-    lexical <- lexicalClosure entries Set.empty (Set.toAscList roots)
+    lexical <- lexicalClosure entries Set.empty (Set.toAscList lexicalRoots)
     sources <- fmap catMaybes $ forM (Map.toAscList entries) $ \(key,entry) -> do
       found <- findImportedModule sourceEnvironment (mkModuleName (snd key)) (ThisPkg (homeUnitId (hsc_home_unit environment)))
       case found of

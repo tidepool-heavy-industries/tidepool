@@ -2563,8 +2563,7 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
         rootB = work </> "consumer"
         definingNames = ["CanonicalPartial", "CanonicalPartialConsumer"]
         facadeNames = ["CanonicalPartialFacade", "CanonicalPartialFacadeAgain"]
-        bashOwners = ["Tidepool.Command.Types", "Tidepool.Data.Text"]
-        bashSources = ["Tidepool/QQ/Bash.hs"]
+        bashSources = ["Tidepool/QQ/Bash.hs","Tidepool/Command/Types.hs","Tidepool/Data/Text.hs"]
         names = definingNames ++ facadeNames
         carriedLine = "import qualified CanonicalPartialFacadeAgain"
         observation = unlines
@@ -2592,11 +2591,8 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
     mapM_ (createDirectoryIfMissing True) [rootA,rootB]
     forM_ definingNames $ \name -> copyFile ("test-source-boot/fixtures" </> name ++ ".hs") (rootA </> name ++ ".hs")
     writeFile (rootA </> "CanonicalPartialFacade.hs") $ if literalBash then unlines
-      ["module CanonicalPartialFacade (module CanonicalPartialConsumer, bash, retainedCommand) where"
-      ,"import CanonicalPartialConsumer", "import Tidepool.QQ.Bash (bash)"
-      ,"import qualified Tidepool.Command.Types as Command"
-      ,"import qualified Tidepool.Data.Text as Text"
-      ,"retainedCommand = Command.bashCommand (Text.pack \"literal producer\")"]
+      ["module CanonicalPartialFacade (module CanonicalPartialConsumer, bash) where"
+      ,"import CanonicalPartialConsumer", "import Tidepool.QQ.Bash (bash)"]
       else unlines ["module CanonicalPartialFacade (module CanonicalPartialConsumer) where"
         ,"import CanonicalPartialConsumer"]
     writeFile (rootA </> "CanonicalPartialFacadeAgain.hs") $ unlines
@@ -2606,10 +2602,24 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
       (fail "missing declared literal Bash library source") pure
     effectsRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
       (fail "missing declared effect source") pure
-    original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
-      Nothing (rootA </> "CanonicalPartialFacadeAgain.hs") (if literalBash then [rootA,libraryRoot,effectsRoot] else [rootA]) Nothing
-    fixture <- capturePreparedFixture rootA original
-    (scopePath,parcel) <- writeGenuineExecutionScopeWithContext (names ++ if literalBash then bashOwners else []) names rootA fixture
+    (scopePath,parcel,originalEnvironment) <- if literalBash then do
+      let target = rootA </> "PublishedBashConsumer.hs"
+      writeFile target $ unlines
+        ["module PublishedBashConsumer (__prepared) where"
+        ,"import qualified CanonicalPartialFacadeAgain"
+        ,"__prepared :: Int"
+        ,"__prepared = CanonicalPartialFacadeAgain.usePartial 1"]
+      (scope,context) <- writeGenuinePublishedScopeWithContext
+        (FixtureCompilerInput {fixtureWorkRoot=rootA,fixtureSourcePath=target
+          ,fixtureIncludeRoots=[rootA,libraryRoot,effectsRoot]})
+        "PublishedBashConsumer" "__prepared" ["CanonicalPartialFacadeAgain"]
+      pure (scope,context,Nothing)
+    else do
+      original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+        Nothing (rootA </> "CanonicalPartialFacadeAgain.hs") [rootA] Nothing
+      fixture <- capturePreparedFixture rootA original
+      (scope,context) <- writeGenuineExecutionScopeWithContext names names rootA fixture
+      pure (scope,context,Just (prHscEnv (pprPipelineResult original)))
     scope <- readExactScope scopePath >>= either fail pure
     producer <- rawWorldHex (scopeProducerSha256 scope)
     profile <- rawWorldHex rootedProfileIdentity
@@ -2629,7 +2639,10 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
           | name <- "CanonicalPartialConsumer" : facadeNames]
     unless (all (/= Nothing) selectedReferences && Set.size (Set.fromList selectedReferences) == 3)
       (fail "reexport fixture omitted distinct defining/facade Original associations")
-    sourceBasisConcurrency facts (prHscEnv (pprPipelineResult original))
+    forM_ originalEnvironment (sourceBasisConcurrency facts)
+    when literalBash $ forM_ ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"] $ \name ->
+      unless (isJust (worldOriginalReferenceFor facts (mkModule (stringToUnit "main") (mkModuleName name))))
+        (fail ("genuine Published Bash route omitted its selected Original: " ++ name))
     unless (all (\root -> all (\name -> not (Map.member (name ++ ".hs") (worldSourceFiles root))) names)
         (worldSourceRoots (worldInputsSources facts)))
       (fail "source-less World import fixture accidentally captured producer sources")
@@ -2689,7 +2702,16 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
             unless (fmap sum (capturedDiagnosticCounterValues counterEvidence counter) == Just 0)
               (fail ("TYPE-only carried import demanded Core or lacked complete evidence: " ++ counter))
           when literalBash $ forM_ [("literal-bash-cold",119),("literal-bash-warm",120)] $ \(label,generation) -> do
-            quoted <- compileDeclaration compiler facts reference rootB template Nothing label generation
+            quoted <- compileDeclarationWith (\completed -> do
+              let bindings = pprOriginalBindings (completedCompilerResult completed)
+                  references = pprOriginalReferences (completedCompilerResult completed)
+              forM_ [("Tidepool.Command.Types","bashCommand"),("Tidepool.Data.Text","pack")] $ \(owner,occurrence) ->
+                case [(name,identity) | (name,identity) <- Map.toList bindings
+                    , symbolModule identity == T.pack owner,symbolOccurrence identity == T.pack occurrence] of
+                  [(name,identity)] | Map.lookup identity references
+                    == (nameModule_maybe name >>= worldOriginalReferenceFor facts) -> pure ()
+                  _ -> fail ("literal Bash final Core lost its exact expansion dependency: " ++ owner ++ "." ++ occurrence))
+              compiler facts reference rootB template Nothing label generation
               "retainedLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
             unless (isJust (completedCompilerWorldCompletion quoted))
               (fail "source-less literal Bash lost its completed World owner")
