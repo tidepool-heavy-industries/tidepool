@@ -1409,23 +1409,37 @@ mergeWorldLexicalOwners = foldM insert Map.empty . concatMap Map.toAscList
 -- TYPE custody and lexical adjacency are separate: requirement-only rows
 -- hydrate GHC details but never become lexical imports or native grants.
 -- This request-local value retains neither a compiler environment nor Core.
-data PendingWorldImportBasis = PendingWorldImportBasis
-  (Map.Map (String,String) WorldTypeClosureEntry) [WorldLexicalImport]
-  [(String,String)] (Set.Set (String,String))
+data SourcelessDemandScope
+  = DirectLexicalImportRoot
+  | RecipeOrLexicalClosureCandidate
+  | PhysicalParentClosureCandidate
+  deriving (Eq, Ord, Show)
+
+data PhysicalSourceDemandScope
+  = DirectHeaderSourceRoot
+  | GraphDemandedSourceCandidate
+  deriving (Eq, Ord, Show)
+
+-- Physical presence is observed during discovery; only canonical validation
+-- replaces this private staging marker with its actual validated source.
+data PendingWorldPhysicalSource = PendingWorldPhysicalSource
+
+data WorldImportCandidate source
+  = AdmittedDeclarationFacade !VerifiedWorldDeclarationSurface
+  | AdmittedSourcelessOriginal !SourcelessDemandScope !ExactIfaceArtifact
+      !CanonicalInterfaceProof ![(String,String)]
+  | PhysicalWorldImportCandidate !PhysicalSourceDemandScope !ExactIfaceArtifact
+      !CanonicalInterfaceProof !source ![(String,String)]
+
+data WorldImportStageInputs = WorldImportStageInputs
+  { stageImportTypeInputs :: !(Map.Map (String,String) WorldTypeClosureEntry)
+  , stageImportCandidates :: !(Map.Map (String,String) (WorldImportCandidate PendingWorldPhysicalSource))
+  }
 
 data WorldImportBasis = WorldImportBasis
   { worldImportTypeInputs :: !(Map.Map (String,String) WorldTypeClosureEntry)
-  , worldImportBaseLexical :: ![WorldLexicalImport]
-  , worldImportQualifiedSources :: !(Maybe WorldQualifiedSourceAdmission)
-  }
-
--- Retain the successful source admission; a later graph chooses which of its
--- owners are lexical inputs. A target-header projection cannot describe fresh
--- dependency modules that downsweep has not observed yet.
-data WorldQualifiedSourceAdmission = WorldQualifiedSourceAdmission
-  { qualifiedSourceRoots :: !(Set.Set (String,String))
-  , qualifiedSourceValidation :: !ValidatedOriginalSources
-  , qualifiedSourceKeys :: !(Set.Set (String,String))
+  , worldImportCandidates :: !(Map.Map (String,String) (WorldImportCandidate ValidatedSourceModule))
+  , worldImportValidatedSources :: !(Maybe ValidatedOriginalSources)
   }
 
 -- A projection of successful current-source validation, never a TYPE-only
@@ -1447,7 +1461,7 @@ worldLexicalImportGraph = concatMap $ \case
   WorldQualifiedSourceLexicalImports (WorldQualifiedSourceImports _ _ rows) -> rows
 
 readWorldImportBasis :: ExactInputOwner -> HscEnv -> WorldInputFacts
-  -> Maybe VerifiedWorldDeclarationSurface -> [ImportIntent] -> ParsedModuleDemand -> IO PendingWorldImportBasis
+  -> Maybe VerifiedWorldDeclarationSurface -> [ImportIntent] -> ParsedModuleDemand -> IO WorldImportStageInputs
 readWorldImportBasis owner environment facts declaration intents parsed = do
   -- Exact TYPE hydration registers source-less locations in its Finder. Source
   -- presence must instead be observed under the actual captured search roots;
@@ -1498,18 +1512,44 @@ readWorldImportBasis owner environment facts declaration intents parsed = do
             throwIO WorldCellUnsupported
           pure (Just key)
   let roots = Set.union lexicalRoots quoteRoots
-  if Set.null roots then pure (PendingWorldImportBasis Map.empty [] [] Set.empty) else do
+  if Set.null roots then pure (WorldImportStageInputs Map.empty Map.empty) else do
     entries <- readWorldTypeInputs owner environment facts (Set.toAscList roots)
       >>= either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure
-    lexical <- lexicalClosure entries Set.empty (Set.toAscList lexicalRoots)
-    sources <- fmap catMaybes $ forM (Map.toAscList entries) $ \(key,entry) -> do
+    let headerRoots = Set.fromList [(unitString (homeUnitId (hsc_home_unit environment)),moduleNameString name)
+          | (name,raw,NotBoot) <- moduleImportRequests parsed
+          , let qualifier = renameRawPkgQual (hsc_unit_env environment) name raw
+          , qualifier == NoPkgQual || qualifier == ThisPkg (homeUnitId (hsc_home_unit environment))]
+        sourceImports key entry = do
+          let artifact = worldTypeEntryArtifact entry
+              iface = worldTypeEntryInterface entry
+          unless ((exactUnit artifact,exactModule artifact) == key
+              && (unitString (moduleUnit (mi_module iface)),moduleNameString (moduleName (mi_module iface))) == key
+              && mi_hsc_src iface == HsSrcFile) $
+            throwIO (WorldInputsFailure WorldInputsCorrupt "World import candidate has a conflicting regular owner")
+          case worldTypeEntryEvidence entry of
+            evidence@(ModuleInterfaceEvidence proof) | isSourceOriginal (canonicalOrigin proof) -> do
+              imports <- maybe (unsupported "candidate imports" key evidence) pure (canonicalSourceImports proof)
+              unless (all (\(_,_,boot,_) -> not boot) imports) $
+                throwIO (WorldInputsFailure WorldInputsCorrupt "World import candidate has a SOURCE edge")
+              let edges = Set.toAscList (Set.fromList [(unit,name) | (_,name,_,Just unit) <- imports])
+              unless (all (`Map.member` entries) edges) $
+                throwIO (WorldInputsFailure WorldInputsCorrupt "World import candidate lacks its exact TYPE association")
+              pure (proof,edges)
+            evidence -> unsupported "candidate imports" key evidence
+    -- Classify physical backing once, before traversing admitted canonical
+    -- adjacency. Failed physical qualification cannot fall back to source-less
+    -- custody. TYPE-only owners without physical source remain undiscovered.
+    physical <- foldM (\candidates (key,entry) -> do
       found <- findImportedModule sourceEnvironment (mkModuleName (snd key)) (ThisPkg (homeUnitId (hsc_home_unit environment)))
       case found of
         Found location actual
           | (unitString (moduleUnit actual),moduleNameString (moduleName actual)) == key
-          , isJust (ml_hs_file location) -> case worldTypeEntryEvidence entry of
-              ModuleInterfaceEvidence proof | isSourceOriginal (canonicalOrigin proof) -> pure (Just key)
-              evidence -> unsupported "current source qualification" key evidence
+          , isJust (ml_hs_file location) -> do
+              (proof,edges) <- sourceImports key entry
+              let scope | key `Set.member` headerRoots = DirectHeaderSourceRoot
+                        | otherwise = GraphDemandedSourceCandidate
+              pure (Map.insert key (PhysicalWorldImportCandidate scope (worldTypeEntryArtifact entry)
+                proof PendingWorldPhysicalSource edges) candidates)
         _ -> do
           let requests = [(boot == IsBoot,AuthoredSourceImport name raw `elem` intents)
                 | (name,raw,boot) <- moduleImportRequests parsed
@@ -1523,34 +1563,31 @@ readWorldImportBasis owner environment facts declaration intents parsed = do
                 ++ "; SOURCE=" ++ show (any fst requests)
                 ++ "; authored=" ++ show (any snd requests)
                 ++ "; selected-import-root=" ++ show (key `Set.member` roots)))
-          pure Nothing
-    let currentRoots = Set.fromList [(unitString (homeUnitId (hsc_home_unit environment)),moduleNameString name)
-          | (name,raw,NotBoot) <- moduleImportRequests parsed
-          , let qualifier = renameRawPkgQual (hsc_unit_env environment) name raw
-          , qualifier == NoPkgQual || qualifier == ThisPkg (homeUnitId (hsc_home_unit environment))]
-          `Set.intersection` Set.fromList sources
-    pure (PendingWorldImportBasis entries lexical sources currentRoots)
+          pure candidates) Map.empty (Map.toAscList entries)
+    let discover _ seen candidates [] = pure (seen,candidates)
+        discover scope seen candidates (key:rest)
+          | key `Set.member` seen = discover scope seen candidates rest
+          | otherwise = do
+              let next = Set.insert key seen
+              case Map.lookup key candidates of
+                Just (AdmittedDeclarationFacade _) -> discover scope next candidates rest
+                Just (AdmittedSourcelessOriginal _ _ _ edges) -> discover scope next candidates (edges ++ rest)
+                Just (PhysicalWorldImportCandidate _ _ _ _ edges) -> discover scope next candidates (edges ++ rest)
+                Nothing -> do
+                  entry <- maybe (throwIO (WorldInputsFailure WorldInputsCorrupt
+                    "World import candidate lost its selected TYPE owner")) pure (Map.lookup key entries)
+                  case verifiedJoin entry of
+                    Just facade -> discover scope next (Map.insert key (AdmittedDeclarationFacade facade) candidates) rest
+                    Nothing -> do
+                      (proof,edges) <- sourceImports key entry
+                      let eligibility | key `Set.member` lexicalRoots = DirectLexicalImportRoot
+                                      | otherwise = scope
+                          candidate = AdmittedSourcelessOriginal eligibility (worldTypeEntryArtifact entry) proof edges
+                      discover scope next (Map.insert key candidate candidates) (edges ++ rest)
+    (visited,admitted) <- discover RecipeOrLexicalClosureCandidate Set.empty physical (Set.toAscList roots)
+    (_,candidates) <- discover PhysicalParentClosureCandidate visited admitted (Map.keys physical)
+    pure (WorldImportStageInputs entries candidates)
   where
-    lexicalClosure _ _ [] = pure []
-    lexicalClosure entries visited (key:rest)
-      | key `Set.member` visited = lexicalClosure entries visited rest
-      | otherwise = do
-          entry <- maybe (throwIO (WorldInputsFailure WorldInputsCorrupt
-            "carried import lost its selected TYPE closure owner")) pure (Map.lookup key entries)
-          case verifiedJoin entry of
-            Just facade -> do
-              remaining <- lexicalClosure entries (Set.insert key visited) rest
-              pure (WorldDeclarationLexicalImport facade:remaining)
-            Nothing -> do
-              imports <- case worldTypeEntryEvidence entry of
-                evidence@(ModuleInterfaceEvidence proof) -> maybe
-                  (unsupported "lexical closure" key evidence) pure (canonicalSourceImports proof)
-                evidence -> unsupported "lexical closure" key evidence
-              let edges = Set.toAscList (Set.fromList [(unit,name) | (_,name,_,Just unit) <- imports])
-              unless (all (`Map.member` entries) edges) $
-                throwIO (WorldInputsFailure WorldInputsCorrupt "carried lexical import lacks its exact TYPE association")
-              remaining <- lexicalClosure entries (Set.insert key visited) (edges ++ rest)
-              pure (WorldSourceLexicalImport (worldTypeEntryArtifact entry) edges:remaining)
     verifiedJoin entry = case declaration of
       Just facade
         | worldTypeEntryArtifact entry == verifiedWorldDeclarationInterface facade
@@ -1574,94 +1611,112 @@ readWorldImportBasis owner environment facts declaration intents parsed = do
 worldImportEntries :: WorldImportBasis -> [WorldTypeClosureEntry]
 worldImportEntries = Map.elems . worldImportTypeInputs
 
-qualifyWorldImportSources :: IORef HydratedInterfaceClosure -> PendingWorldImportBasis -> Ghc WorldImportBasis
-qualifyWorldImportSources _ (PendingWorldImportBasis entries lexical [] _) = pure (WorldImportBasis entries lexical Nothing)
-qualifyWorldImportSources accumulated (PendingWorldImportBasis entries lexical sources roots) = do
-  environment <- getSession
-  let selected = Map.restrictKeys entries (Set.fromList sources)
-      proofs = Map.mapMaybe (\entry -> case worldTypeEntryEvidence entry of
-        ModuleInterfaceEvidence proof -> Just proof
-        _ -> Nothing) selected
-  private <- liftIO (readIORef accumulated)
-  inputs <- either (liftIO . throwIO) pure (hydratedClosureAsCapturedInputs private >>= \captured -> worldSourceValidationInputs entries captured proofs)
-  (validated,selectedKeys) <- withHeldWorldSourceRefusal $
-    validateCanonicalSourceInputs inputs Nothing (hsc_mod_graph environment) sources
+qualifyWorldImportSources :: IORef HydratedInterfaceClosure -> WorldImportStageInputs -> Ghc WorldImportBasis
+qualifyWorldImportSources accumulated staged = do
+  let entries = stageImportTypeInputs staged
+      candidates = stageImportCandidates staged
+      proofs = Map.mapMaybe (\case
+        PhysicalWorldImportCandidate _ _ proof _ _ -> Just proof
+        _ -> Nothing) candidates
+  validation <- if Map.null proofs then pure Nothing else do
+    environment <- getSession
+    private <- liftIO (readIORef accumulated)
+    inputs <- either (liftIO . throwIO) pure
+      (hydratedClosureAsCapturedInputs private >>= \captured -> worldSourceValidationInputs entries captured proofs)
+    (validated,selectedKeys) <- withHeldWorldSourceRefusal $
+      validateCanonicalSourceInputs inputs Nothing (hsc_mod_graph environment) (Map.keys proofs)
+    unless (selectedKeys == Map.keysSet proofs) $
+      liftIO (throwIO (WorldInputsFailure WorldInputsCorrupt "World physical import validation changed its selected owners"))
+    pure (Just validated)
+  let admit key = \case
+        AdmittedDeclarationFacade facade -> pure (AdmittedDeclarationFacade facade)
+        AdmittedSourcelessOriginal scope artifact proof edges ->
+          pure (AdmittedSourcelessOriginal scope artifact proof edges)
+        PhysicalWorldImportCandidate scope artifact proof _ edges -> do
+          source <- maybe (liftIO (throwIO (WorldInputsFailure WorldInputsCorrupt
+            "World physical import lost its validated source"))) pure
+            (validation >>= Map.lookup key . validatedOriginalSourceModules)
+          let actualEdges = Set.toAscList (Set.fromList
+                [(unit,name) | (_,name,_,Just unit) <- validatedSourceImports source])
+          unless (actualEdges == edges) $
+            liftIO (throwIO (WorldInputsFailure WorldInputsCorrupt "World physical import changed its canonical adjacency"))
+          pure (PhysicalWorldImportCandidate scope artifact proof source edges)
+  admitted <- Map.traverseWithKey admit candidates
+  let basis = WorldImportBasis entries admitted validation
   _ <- either (\detail -> liftIO $ do
     emitWorldAcquisitionRejection "world source lexical qualification" "<held captured source>" detail
-    throwIO WorldCellCorrupt) pure (projectWorldQualifiedSources entries lexical roots validated selectedKeys)
-  liftIO (accumulateHydratedInterfaces accumulated (hydratedExactInputs (validatedOriginalInputs validated)))
-  pure (WorldImportBasis entries lexical (Just (WorldQualifiedSourceAdmission
-    { qualifiedSourceRoots=roots
-    , qualifiedSourceValidation=validated
-    , qualifiedSourceKeys=selectedKeys
-    })))
+    throwIO WorldCellCorrupt) pure (projectWorldImportBasis Nothing basis)
+  forM_ validation $ \validated -> liftIO $
+    accumulateHydratedInterfaces accumulated (hydratedExactInputs (validatedOriginalInputs validated))
+  pure basis
 
 worldImportBasisLexicalFor :: ModuleGraph -> WorldImportBasis -> Either String [WorldLexicalImport]
-worldImportBasisLexicalFor actual basis = case worldImportQualifiedSources basis of
-  Nothing -> Right (worldImportBaseLexical basis)
-  Just admission -> do
-    let graphRoots = Set.fromList
-          [ (unitString (moduleUnit (ms_mod summary)),moduleNameString (unLoc name))
-          | ModuleNode _ summary <- mgModSummaries' actual
-          , ms_hsc_src summary == HsSrcFile
-          , isJust (ml_hs_file (ms_location summary))
-          , (qualifier,name) <- ms_textual_imps summary
-          , case qualifier of
-              NoPkgQual -> True
-              ThisPkg unit -> unit == toUnitId (moduleUnit (ms_mod summary))
-              OtherPkg _ -> False ]
-        base = worldImportBaseLexical basis
-    qualified <- projectWorldQualifiedSources (worldImportTypeInputs basis) base
-      (Set.union (qualifiedSourceRoots admission) graphRoots)
-      (qualifiedSourceValidation admission) (qualifiedSourceKeys admission)
-    pure (base ++ maybe [] (pure . WorldQualifiedSourceLexicalImports) qualified)
+worldImportBasisLexicalFor actual = projectWorldImportBasis (Just actual)
 
-projectWorldQualifiedSources :: Map.Map (String,String) WorldTypeClosureEntry -> [WorldLexicalImport]
-  -> Set.Set (String,String) -> ValidatedOriginalSources -> Set.Set (String,String)
-  -> Either String (Maybe WorldQualifiedSourceImports)
-projectWorldQualifiedSources entries lexical requested validated selectedKeys = do
-  let previous = Map.fromList [(key artifact,(artifact,edges))
-        | (artifact,edges) <- worldLexicalImportGraph lexical]
+-- Candidate availability comes only from the discovery/validation owner.
+-- Header roots and actual regular source imports select from that one map;
+-- transitive TYPE requirements do not become additional lexical roots.
+projectWorldImportBasis :: Maybe ModuleGraph -> WorldImportBasis -> Either String [WorldLexicalImport]
+projectWorldImportBasis actual basis = do
+  let candidates = worldImportCandidates basis
+      graphRoots = Set.fromList
+        [ (unitString (moduleUnit (ms_mod summary)),moduleNameString (unLoc name))
+        | graph <- maybe [] pure actual
+        , ModuleNode _ summary <- mgModSummaries' graph
+        , ms_hsc_src summary == HsSrcFile
+        , isJust (ml_hs_file (ms_location summary))
+        , (qualifier,name) <- ms_textual_imps summary
+        , case qualifier of
+            NoPkgQual -> True
+            ThisPkg unit -> unit == toUnitId (moduleUnit (ms_mod summary))
+            OtherPkg _ -> False ]
+      seed key = \case
+        AdmittedDeclarationFacade _ -> True
+        AdmittedSourcelessOriginal DirectLexicalImportRoot _ _ _ -> True
+        AdmittedSourcelessOriginal RecipeOrLexicalClosureCandidate _ _ _ -> key `Set.member` graphRoots
+        AdmittedSourcelessOriginal PhysicalParentClosureCandidate _ _ _ -> False
+        PhysicalWorldImportCandidate DirectHeaderSourceRoot _ _ _ _ -> True
+        PhysicalWorldImportCandidate GraphDemandedSourceCandidate _ _ _ _ -> key `Set.member` graphRoots
+      artifactFor = \case
+        AdmittedDeclarationFacade facade -> verifiedWorldDeclarationInterface facade
+        AdmittedSourcelessOriginal _ artifact _ _ -> artifact
+        PhysicalWorldImportCandidate _ artifact _ _ _ -> artifact
       key artifact = (exactUnit artifact,exactModule artifact)
-      sourceModules = validatedOriginalSourceModules validated
-      imports = Map.map validatedSourceImports sourceModules
-      roots = requested `Set.intersection` selectedKeys
       visit seen [] = Right seen
       visit seen (owner:rest)
-        | Map.member owner previous || Set.member owner seen = visit seen rest
+        | owner `Set.member` seen = visit seen rest
         | otherwise = do
-            unless (Set.member owner selectedKeys) (Left "qualified source edge leaves its validated selection")
-            entry <- maybe (Left "qualified source lost its exact TYPE association") Right (Map.lookup owner entries)
-            unless (key (worldTypeEntryArtifact entry) == owner) (Left "qualified source has a conflicting full owner")
-            case worldTypeEntryEvidence entry of
-              ModuleInterfaceEvidence proof | isSourceOriginal (canonicalOrigin proof) -> pure ()
-              _ -> Left "qualified source has another interface role"
-            edges <- maybe (Left "qualified source lost its checked imports") Right (Map.lookup owner imports)
-            unless (all (\(_,_,boot,_) -> not boot) edges) (Left "qualified source has a SOURCE edge")
-            let children = [(unit,name) | (_,name,_,Just unit) <- edges]
-            unless (all (\child -> Set.member child selectedKeys || Map.member child previous) children)
-              (Left "qualified source imports an unvalidated home owner")
+            candidate <- maybe (Left "World lexical import lacks its admitted candidate") Right (Map.lookup owner candidates)
+            unless (key (artifactFor candidate) == owner) (Left "World import candidate has a conflicting full owner")
+            let children = case candidate of
+                  AdmittedDeclarationFacade _ -> []
+                  AdmittedSourcelessOriginal _ _ _ edges -> edges
+                  PhysicalWorldImportCandidate _ _ _ _ edges -> edges
+            unless (all (`Map.member` candidates) children) (Left "qualified source imports an unvalidated home owner")
             visit (Set.insert owner seen) (children ++ rest)
-  reached <- visit Set.empty (Set.toAscList roots)
-  if Set.null reached then pure Nothing else do
+  reached <- visit Set.empty [owner | (owner,candidate) <- Map.toAscList candidates,seed owner candidate]
+  let selected = Map.restrictKeys candidates reached
+      declarations = [WorldDeclarationLexicalImport facade | AdmittedDeclarationFacade facade <- Map.elems selected]
+      sourceless = [WorldSourceLexicalImport artifact edges
+        | AdmittedSourcelessOriginal _ artifact _ edges <- Map.elems selected]
+      physicalKeys = Set.fromList
+        [owner | (owner,PhysicalWorldImportCandidate {}) <- Map.toAscList selected]
+  if Set.null physicalKeys then pure (declarations ++ sourceless) else do
+    validated <- maybe (Left "World physical lexical import lacks its validation") Right (worldImportValidatedSources basis)
     let nodes = [node | node@(ModuleNode _ summary) <- mgModSummaries' (validatedOriginalGraph validated)
-          , (unitString (moduleUnit (ms_mod summary)),moduleNameString (ms_mod_name summary)) `Set.member` reached]
+          , (unitString (moduleUnit (ms_mod summary)),moduleNameString (ms_mod_name summary)) `Set.member` physicalKeys]
         summaries = [summary | ModuleNode _ summary <- nodes]
         owners = Set.fromList [(unitString (moduleUnit (ms_mod summary)),moduleNameString (ms_mod_name summary))
           | summary <- summaries,ms_hsc_src summary == HsSrcFile,isJust (ml_hs_file (ms_location summary))]
-    unless (owners == reached && length summaries == Set.size reached)
+    unless (owners == physicalKeys && length summaries == Set.size physicalKeys)
       (Left "qualified source selection lost its exact regular source summaries")
-    let rows = [(worldTypeEntryArtifact (entries Map.! owner),Set.toAscList (Set.fromList
-                  [(unit,name) | (_,name,_,Just unit) <- imports Map.! owner]))
-          | owner <- Set.toAscList reached]
-        combined = Map.fromListWith (++) [(key artifact,[(artifact,edges)])
-          | (artifact,edges) <- worldLexicalImportGraph lexical ++ rows]
-    unless (all (\group -> case group of first:rest -> all (== first) rest; [] -> False) (Map.elems combined))
-      (Left "qualified lexical source conflicts with an exact carried interface")
-    let current = validatedOriginalEvidence validated
+    let rows = [(artifact,edges) | PhysicalWorldImportCandidate _ artifact _ _ edges <- Map.elems selected]
+        current = validatedOriginalEvidence validated
         modules = [node | node <- dependencyModules current
-          , (dependencyModuleUnit node,dependencyModuleName node) `Set.member` reached]
-        checkedSources = Map.restrictKeys sourceModules reached
+          , (dependencyModuleUnit node,dependencyModuleName node) `Set.member` physicalKeys]
+        checkedSources = Map.mapMaybe (\case
+          PhysicalWorldImportCandidate _ _ _ source _ -> Just source
+          _ -> Nothing) selected
         referenced = Set.fromList [(dependencyImportQualifier edge,dependencyImportName edge,dependencyImportBoot edge)
           | node <- modules,edge <- dependencyModuleImports node]
         evidence = current
@@ -1670,12 +1725,13 @@ projectWorldQualifiedSources entries lexical requested validated selectedKeys = 
           ,dependencyResolutions=filter (\resolution ->
             (dependencyResolutionQualifier resolution,dependencyResolutionModule resolution,dependencyResolutionBoot resolution)
               `Set.member` referenced) (dependencyResolutions current)}
-    unless (Set.fromList [(dependencyModuleUnit node,dependencyModuleName node) | node <- modules] == reached
-        && Map.keysSet checkedSources == reached
+    unless (Set.fromList [(dependencyModuleUnit node,dependencyModuleName node) | node <- modules] == physicalKeys
+        && Map.keysSet checkedSources == physicalKeys
         && all (\node -> maybe False ((== dependencyModuleSource node) . validatedSourceLogicalPath)
           (Map.lookup (dependencyModuleUnit node,dependencyModuleName node) checkedSources)) modules)
       (Left "qualified source lost its authenticated source evidence")
-    pure (Just (WorldQualifiedSourceImports (mkModuleGraph nodes) evidence rows))
+    pure (declarations ++ sourceless
+      ++ [WorldQualifiedSourceLexicalImports (WorldQualifiedSourceImports (mkModuleGraph nodes) evidence rows)])
 
 worldQualifiedSourceGraph :: WorldImportBasis -> ModuleGraph -> IO ModuleGraph
 worldQualifiedSourceGraph basis actual = do
