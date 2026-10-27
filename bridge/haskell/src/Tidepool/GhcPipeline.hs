@@ -5108,8 +5108,9 @@ observationInterface (CachedObservation _ entry) = hm_iface (finalizedHomeModInf
 observationInterface (CanonicalObservation _ input) = hm_iface (canonicalOriginalHome input)
 observationInterface (HydratedObservation _ home _) = hm_iface home
 
-observationBashQuoteInterface :: HscEnv -> ModuleObservation -> IO (Maybe BashQuoteProducerObservation)
-observationBashQuoteInterface environment observation = case observation of
+observationBashQuoteInterface :: HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
+  -> ModuleObservation -> IO (Maybe BashQuoteProducerObservation)
+observationBashQuoteInterface environment admissions observation = case observation of
   LoadedObservation loaded -> acquired (loadedAcquisition loaded)
   CachedObservation _ entry -> acquired $ case gmePayload entry of
     ValidationOnly _ _ acquisition -> acquisition
@@ -5118,7 +5119,7 @@ observationBashQuoteInterface environment observation = case observation of
   HydratedObservation _ _ candidate -> admitted (admittedCandidateProof candidate)
   where
     interface = observationInterface observation
-    admitted proof = observeAdmittedBashQuoteInterface environment (ModuleInterfaceAdmission proof) interface
+    admitted proof = observeAdmittedBashQuoteInterface environment admissions (ModuleInterfaceAdmission proof) interface
     acquired (FreshCompletion (FreshSourceAdmission owner kind source _) _) =
       pure (observeFreshBashQuoteInterface owner kind source interface)
     acquired (ReusedCanonical original) = admitted (admittedOriginalProof original)
@@ -7255,7 +7256,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               -- Sibling identities precede lowering even for native cycles.
               (siteEnvironment,preparedNormallyReusable,preparedReusable,observations') <- acquirePreparationEnvironment finalizedObservations
               facts <- liftIO (mapM observationFacts observations')
-              quoteObservations <- liftIO (mapM (observationBashQuoteInterface certifiedEnv) observations')
+              quoteObservations <- liftIO (mapM (observationBashQuoteInterface certifiedEnv selectedCanonicalInterfaces) observations')
               -- Fresh Core and admitted native outlines retain defining owners,
               -- including dictionaries and reexports. All source owners have
               -- been checked; this closure selects only fresh STG work.

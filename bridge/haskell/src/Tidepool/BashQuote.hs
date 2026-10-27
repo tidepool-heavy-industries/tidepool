@@ -109,9 +109,10 @@ observeFreshBashQuoteInterface owner kind source interface
       Just (BashQuoteProducerObservation interface Nothing)
   | otherwise = Nothing
 
-observeAdmittedBashQuoteInterface :: HscEnv -> CanonicalInterfaceAdmission -> ModIface
+observeAdmittedBashQuoteInterface :: HscEnv
+  -> Map.Map (String,String) CanonicalInterfaceAdmission -> CanonicalInterfaceAdmission -> ModIface
   -> IO (Maybe BashQuoteProducerObservation)
-observeAdmittedBashQuoteInterface environment admission interface
+observeAdmittedBashQuoteInterface environment admissions admission interface
   | not (recipeInterface interface) = pure Nothing
   | ModuleInterfaceAdmission proof <- admission
   , isSourceOriginal (canonicalOrigin proof) = do
@@ -124,14 +125,33 @@ observeAdmittedBashQuoteInterface environment admission interface
           [artifactSha256 (captureArtifactBytes source) | (name,_,source) <- bashQuoteRecipe
             , name == moduleNameString (moduleName owner)])
         (fail "literal Bash producer lacks its shipped source proof")
-      captured <- readVerifiedExactIfaceClosureWithCheckedValuesReader
-        (canonicalProofInterfaceBytes proof) environment [artifact] [] >>= either fail pure
+      -- The capture reader validates a complete dependency closure. Follow
+      -- only this selected proof's exact requirements, never the HPT inventory.
+      closure <- either fail pure (proofClosure Map.empty [admission])
+      let readInput wanted = case Map.lookup (exactUnit wanted,exactModule wanted) closure of
+            Just selectedProof -> canonicalProofInterfaceBytes selectedProof wanted
+            Nothing -> fail "literal Bash producer capture leaves its selected proof closure"
+      captured <- readVerifiedExactIfaceClosureWithCheckedValuesReader readInput environment
+        [selectedArtifact | selectedProof <- Map.elems closure
+          , let (selectedArtifact,_,_) = canonicalInterfaceInput selectedProof] [] >>= either fail pure
       selected <- either fail pure (selectVerifiedExactInterfaceProducts captured [artifact])
       case selected of
         [original] | sameRecipeInterface (snd (verifiedExactInterface original)) interface ->
           pure (Just (BashQuoteProducerObservation interface (Just admission)))
         _ -> fail "literal Bash producer interface differs from its selected capture"
   | otherwise = pure Nothing
+  where
+    proofClosure selected [] = Right selected
+    proofClosure selected (ModuleInterfaceAdmission proof:rest) = do
+      let (artifact,_,_) = canonicalInterfaceInput proof
+          key = (exactUnit artifact,exactModule artifact)
+      if Map.member key selected then proofClosure selected rest else do
+        dependencies <- forM (exactRequirements artifact) $ \required -> maybe
+          (Left "literal Bash producer lacks its exact canonical TYPE requirement") Right
+          (Map.lookup required admissions)
+        proofClosure (Map.insert key proof selected) (dependencies ++ rest)
+    proofClosure _ (LocalInterfaceAdmission _:_) =
+      Left "literal Bash producer canonical closure contains a native declaration"
 
 sameRecipeInterface :: ModIface -> ModIface -> Bool
 sameRecipeInterface expected actual = mi_module expected == mi_module actual
