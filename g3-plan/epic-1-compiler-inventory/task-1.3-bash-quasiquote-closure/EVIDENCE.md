@@ -224,3 +224,81 @@ those facts, while the supported mixed Text consumer exposes the still-missing
 source/instance edge; (4) source/interface/Original admission remains dynamically
 checked, the source-instance join and nominal compiler integration remain open,
 and no completed Task 1.3 or mutation/linker qualification is claimed.
+
+## ARGON-W1-13 source-present projection checkpoint
+
+The coordinator resumed bounded work after the ARGON-W1-13 source-interface
+review. Production candidate **c1127d5215d6f375df47a42437804bade761d387** retains
+successful source qualification as one private named record of header roots,
+ValidatedOriginalSources and selected keys. One graph-relative helper serves
+actual source receipt capture, SourceGraphObservation phase restoration and the
+already-downswept WorldImportContext. Early qualification checks remain; no
+parallel derived lexical projection is stored. Nonempty imported TYPE inputs
+always pass the existing lexical installer, including an empty lexical result.
+No whole TYPE-to-lexical promotion or instance injection was added.
+
+Independent exact source review accepted the source-present candidate; see the
+private compiler-oracle/argon-w1-13-review/C1127-REVIEW.md. It did not constitute
+runtime acceptance. Local source/receipt and HMI lifetime work remains held for
+the coordinator's iterated owner review, including revised ARGON-W1-13b.
+
+| Source | Command/result | Evidence |
+| --- | --- | --- |
+| c1127d5215 | swarm-build just build //bridge/haskell:source_boot_product_reuse_test_bin: BUILD SUCCEEDED; eight local action commands; compile/link only | argon-w1-13-compile.log |
+| c1127d5215 | swarm-build just test-native //bridge/haskell:source_boot_product_reuse_test --pattern 'World Bash selected inputs survive mixed disk sources': launcher exit1, one Tasty leaf failed180.27s | argon-w1-13-mixed.log, argon-w1-13-mixed.exit |
+| c112 plus separately retained temporary diagnostic diff | Same single mixed selector: diagnostic build succeeded13 local actions, launcher exit1, one Tasty leaf failed180.38s | argon-w1-13-diagnostic.patch, argon-w1-13-diagnostic-replay.log/.exit |
+
+Both runtime histories complete the same ten internal variants and twelve
+declaration attempts: carried-with-disk and fresh-direct each cold/warm (four
+accepted attempts), and eight exact missing-native/deliberately malformed-TYPE
+refusals with/without disk. Selected-Text cold admits then fails; its warm attempt
+and six later variants remain unexecuted. These are **one failed Tasty leaf**,
+not ten passing tests. The source-less probe, guard-removal mutant, new completed
+receipt assertion and rechecks of older positive/metadata gates did not run at
+c112. Earlier1f2 gate passes remain separate historical evidence.
+
+The actualgraph qualified-source counter reaches one. Fresh Time and Aeson.Value
+and the remaining Aeson modules now complete frontend/finalization, passing the
+prior missing-Pack-instance boundary. After Effects.Core frontend/desugar,
+GHC forces a Text lines interface unfolding and reports that
+main:Tidepool.Data.Text is not loaded. Effects.Core simplify completion is absent.
+The retained error is DependencySourceFailure: Cannot continue after interface
+file error. Exact bounded context is argon-w1-13-first-error.txt; constructor
+trace is argon-w1-13-source-trace.md. The predecessor stopped at Time before this
+interval, so these observations do not distinguish a candidate-created
+regression from an exposed earlier lazy-interface transition.
+
+The one authorized diagnostic replay logs Text present at its hydration knot
+construction and Effects.Core saved PostTc HPT, with matching interface hash.
+Rendering the selected-HPT Text.lines unfolding returns127 characters, then the
+original interface error still occurs. The diagnostic's evaluation-order change
+is explicit; stable-name hashes are observation labels, not authority or pointer
+identity proof. Rendering-depth interpretation remains under source review;
+current HPT presence alone does not identify the earlier lazy action's owner.
+See argon-w1-13-diagnostic-result.txt. No corrective installer or eager-forcing
+workaround was retained.
+
+The existing mixed success callback observes Finder source paths. It does not
+independently assert Text selectedOriginalRows, incoming exact imports and their
+resolution witnesses in completed WorldCell inputs. This run does not reach
+completion; no completed receipt is claimed. Existing source-stage field-level
+assertions around RequestInputsTest2958 provide an independent oracle for the
+bounded follow-up after owner review.
+
+The diagnostic diff was removed by its exact inverse, restoring clean candidate
+source c112. Only this evidence document changes in the final checkpoint. The
+diagnostic executable hash is retained separately in
+argon-w1-13-diagnostic-artifact.sha256; it is not a candidate artifact claim.
+No source/output paths were deleted. Scratch remained111GiB free (stop105,
+reserve100). All test sessions settled; owned idle Buck daemon2376285 was stopped
+with swarm-build bash scripts/buck2-run.sh kill, exit0, retaining source and
+outputs (argon-w1-13-idle-daemon-stop.log).
+
+Four-question handoff: (1) actual fresh-module imports now select validated
+source-backed lexical inputs through the existing owner; (2) the previous
+dropped early projection and empty-lexical bypass no longer choose admission;
+(3) independent runtime evidence passes the old instance failure but exposes a
+later lazy interface lifetime obligation, while completed receipt and adjacent
+source-less composition oracles remain pending; (4) Original/source and
+NameCache identity checks remain intact, nominal ModuleOwnerKey and joined native
+compiler interfaces remain dependencies, and cumulative Task1.3 is unaccepted.
