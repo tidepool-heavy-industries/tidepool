@@ -3,7 +3,8 @@
 Status: the coordinator lifted the implementation pause and dispatched Wave 1
 from `331c7ad23745662803a35000eacf1f0753d9cbdd`. The
 [checkpoint and dispatch ledger](wave-1-checkpoint.md) owns live lane status,
-evidence and open interface decisions. Later waves are not dispatched by this note.
+evidence and open interface decisions. The [independent dispatch](wave-2-dispatch.md)
+resumes 2.1.2 and 3.3.1 with first-interface review; Task 1.3 remains paused.
 Parent: [overall plan](README.md). Current design questions and source corrections:
 [Astra round 3](reviews/astra/round-3-handover.md).
 Latest: [Argon round-5 sign-off](reviews/argon/round-5-crosscheck.md) accepts

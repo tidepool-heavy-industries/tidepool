@@ -1,7 +1,9 @@
 # Wave 1 repair checkpoint
 
-This ledger owns live execution status. Production implementation is paused for
-the [joint phase-environment design review](reviews/astra/wave-1-phase-environment-review.md).
+This ledger owns Wave-1 candidate and acceptance status. Task 1.3 remains paused
+for the [joint phase-environment design review](reviews/astra/wave-1-phase-environment-review.md).
+The [independent dispatch](wave-2-dispatch.md) resumes runtime child transport
+and qualification policy with first-interface review.
 This checkpoint does not accept either complete owner refactor or either fast matrix.
 Hosted qualification has not started. Earlier checkpoint history remains in Git
 and the retained evidence directory.
@@ -17,7 +19,8 @@ selected-Text cold/warm but fails at the later local-shadowed-quoter source
 qualification; no passing mixed leaf is claimed. Blanket HMI replacement
 remains rejected. Review and acceptance boundaries are in the
 [coordinator response](reviews/astra/wave-1-repair-response.md#iterated-owner-review-disposition-of-w1-13-w1-19-and-w1-20).
-No later compiler/lifecycle wave has started.
+No later compiler migration has started; the independent dispatch records the
+new runtime parcel without accepting the held Wave-1 runtime candidate on integration.
 
 ## Exact base and joined changes
 
