@@ -285,6 +285,13 @@ pub(super) enum PrivateHostMountWindow {
     FreezingForPublication,
 }
 
+impl PrivateHostMountWindow {
+    fn admits(self, phase: PrivateExecutionPhase) -> bool {
+        phase == PrivateExecutionPhase::Open
+            || self == Self::FreezingForPublication && phase == PrivateExecutionPhase::Freezing
+    }
+}
+
 pub(super) struct PrivateFreezeTransition<'a> {
     admission: &'a PrivateExecutionAdmission,
     committed: bool,
@@ -5497,9 +5504,7 @@ impl PersistentSession {
         let association = self.current_private_world_association(execution)?;
         let (accepted_revision, unapplied_visible_hosts, prior_progress, frontier) = {
             let state = execution.state.lock();
-            let phase_ok = state.phase == PrivateExecutionPhase::Open
-                || window == PrivateHostMountWindow::FreezingForPublication
-                    && state.phase == PrivateExecutionPhase::Freezing;
+            let phase_ok = window.admits(state.phase);
             let PrivateAuthoredProgram::Ready(frontier) = &state.authored else {
                 return Err(SessionError::WorldCellPublicationIncomplete);
             };
@@ -5589,8 +5594,7 @@ impl PersistentSession {
 
         {
             let mut state = execution.state.lock();
-            let phase_ok = state.phase == PrivateExecutionPhase::Open
-                || freezing && state.phase == PrivateExecutionPhase::Freezing;
+            let phase_ok = window.admits(state.phase);
             if !phase_ok
                 || state.accepted_visible_revision != accepted_revision
                 || !matches!(&state.authored, PrivateAuthoredProgram::Ready(current)
