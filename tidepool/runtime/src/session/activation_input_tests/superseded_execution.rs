@@ -1528,8 +1528,8 @@ fn child_post_native_refusal_releases_result_and_unclassified_frame_custody() {
         );
         assert_eq!(
             resident.state.persistent_roots_count(),
-            parent_roots,
-            "post-native result/frame roots were released"
+            parent_roots - 1,
+            "the taken parent payload and post-native result/frame roots were released"
         );
         assert!(resident.capture_checked_return_owner(&execution).is_err());
         assert!(resident
