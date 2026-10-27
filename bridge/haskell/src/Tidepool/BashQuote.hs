@@ -85,8 +85,9 @@ bashQuoteRecipe =
 bashQuoteRequiredOwners :: Set.Set ModuleName
 bashQuoteRequiredOwners = Set.fromList [mkModuleName owner | (owner,_,_) <- drop 1 bashQuoteRecipe]
 
--- Constructed from actual source completion or captured canonical admission,
--- never from a module-name tag. Borrowed interfaces retain their original proof.
+-- Dependency metadata only. The pipeline supplies fresh source facts from its
+-- actual acquisition; these raw GHC facts alone grant no expansion authority.
+-- Borrowed interfaces retain their captured canonical admission.
 data BashQuoteProducerObservation = BashQuoteProducerObservation
   ModIface (Maybe CanonicalInterfaceAdmission)
 

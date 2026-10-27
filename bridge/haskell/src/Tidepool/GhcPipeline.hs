@@ -1471,9 +1471,13 @@ readWorldImportBasis owner environment facts declaration intents parsed = do
       case found of
         Found location selected | selected == actual, isJust (ml_hs_file location) -> pure Nothing
         _ -> do
-          unless (isJust (worldOriginalReferenceFor facts actual)) $
-            throwIO (WorldInputsFailure WorldInputsUnavailable
-              ("literal Bash expansion lacks its selected Original; owner=" ++ fst key ++ ":" ++ snd key))
+          unless (isJust (worldOriginalReferenceFor facts actual)) $ do
+            -- A syntactic candidate has not authenticated its quoter yet.
+            -- Missing recipe authority refuses the supported expression;
+            -- it cannot classify an unknown/shadowed quoter as unavailable.
+            emitWorldAcquisitionRejection "literal Bash expansion input" "<held Context association>"
+              ("literal Bash expansion lacks its selected Original; owner=" ++ fst key ++ ":" ++ snd key)
+            throwIO WorldCellUnsupported
           pure (Just key)
   let roots = Set.union lexicalRoots quoteRoots
   if Set.null roots then pure (PendingWorldImportBasis Map.empty [] [] Set.empty) else do
