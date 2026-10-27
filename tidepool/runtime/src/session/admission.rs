@@ -2547,6 +2547,7 @@ pub struct RuntimeCheckedPrefix {
 }
 
 #[cfg(test)]
+#[derive(Debug)]
 struct ReentryAdmissionGate {
     reached: std::sync::mpsc::SyncSender<()>,
     released: std::sync::mpsc::Receiver<()>,
