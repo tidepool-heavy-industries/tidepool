@@ -2604,13 +2604,15 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
       (fail "missing declared effect source") pure
     (scopePath,parcel,originalCapture) <- if literalBash then do
       let target = rootA </> "PublishedBashConsumer.hs"
+          publicationWork = work </> "published-bash"
+      createDirectory publicationWork
       writeFile target $ unlines
         ["module PublishedBashConsumer (__prepared) where"
         ,"import qualified CanonicalPartialFacadeAgain"
         ,"__prepared :: Int"
         ,"__prepared = CanonicalPartialFacadeAgain.usePartial 1"]
       (scope,context) <- writeGenuinePublishedScopeWithContext
-        (FixtureCompilerInput {fixtureWorkRoot=rootA,fixtureSourcePath=target
+        (FixtureCompilerInput {fixtureWorkRoot=publicationWork,fixtureSourcePath=target
           ,fixtureIncludeRoots=[rootA,libraryRoot,effectsRoot]})
         "PublishedBashConsumer" "__prepared" ["CanonicalPartialFacadeAgain"]
       pure (scope,context,Nothing)
