@@ -3,7 +3,8 @@
 The coordinator resumed the two parcels below on 2026-10-27. This supersedes
 their historical Draft/pause text, not their accepted contracts. The
 [wave ordering](execution-waves.md) still controls dependencies and review.
-Task 1.3 remains paused; its uncommitted Revision 5 is under review.
+Task 1.3 remains paused; its uncommitted Revision 6 has a
+[bounded coordinator review](reviews/astra/wave-1-phase-environment-revision-6-review.md).
 
 ## Sources and ownership
 
@@ -40,19 +41,36 @@ At each checkpoint the coordinator records answers to four questions:
    partial effect or stale handle, and what is still untested?
 4. What exact base/tip, artifacts, commands, counts and evidence support acceptance?
 
-The qualification first diff was reviewed through `_run_cohort`: it moves the
-existing process aggregate before behavioral/measurement acceptance and reuses
-it in reporting. That boundary is accepted for remaining cohort migration and
-paired receipt tests. Runtime's first interface is still pending. No execution
-results or parcel acceptance are claimed. Compilation, component execution,
-joined review and frozen qualification remain separate claims.
+Qualification candidate `2a2ffa9d758c4448596a130100f658562bad751b` is reviewed and
+joined as `aa7028be8d`. Its four acceptance answers are: `_run_cohort` owns the
+single aggregate before behavioral/measurement acceptance; the report-only
+placement and 17 missing cleanup gates are removed; otherwise-valid receipts
+are mutated to exercise missing/unconfirmed cleanup and reaping refusal; exact
+worker evidence is in `qualification/handoff.json`. The worker executed 174
+focused tests and 508 declared-suite tests successfully (overlapping counts).
+Independent review is in `qualification/independent-review.md`. Comparing the
+joined source to the tested worker shows differences only in the three dispatch
+Markdown files, so those unchanged tests are not repeated solely for the join.
+
+This accepts the policy parcel, not hosted qualification. The new A-to-B-to-C
+selector remains pending. `model-call-policy` may report no hosted campaign
+(`not_observed`); the stricter policy correctly refuses it. Genuine cleanup
+evidence or a separately reviewed applicability contract is still required.
+
+Runtime first interface `94fac3511583073c050851c4456920c5f2c31645` passed direct
+and independent source review, including repairs to stale parent issuance and
+post-evaluation disposal. Runtime and actor production/unit targets compile
+(build `b5211272-9458-4e7e-84e2-a0d99ca4a469`, zero tests). Green migration and
+production-entry controls are authorized. The first two Scope cases failed in
+fixture setup because their owned-resident compiler registration was missing;
+no child behavior was reached. Registration is repaired and rerun is pending.
+This incomplete runtime candidate remains unmerged.
 
 ## Held work and evidence
 
-Task 1.3 awaits three narrow contract corrections: preference authority must
-come from admitted homes rather than the whole HPT; product lookup must preserve
-verified alias selection and captured bytes; phase transitions must carry
-updated authority without restoring stale environments. Its latest candidate
+Task 1.3's Revision 6 addresses those three intended contracts. The linked
+review identifies two remaining installation/allocation transitions and a
+concrete product-lookup representation correction. Its latest candidate
 remains `90d1e84d41b0f089c26bc1b09502a74ede4ea1d5`, unmerged. No further compiler
 migration or actor cleanup parcel is dispatched here.
 
