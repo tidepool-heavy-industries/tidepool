@@ -1324,7 +1324,7 @@ impl<'a> SelectedPriorProduct<'a> {
     pub(crate) fn product(&self) -> &'a Arc<CompletedNativeProductAvailability> {
         self.product
     }
-    pub(crate) fn owner(&self) -> &'a CachedHomeOwner {
+    pub(crate) fn owner(&self) -> &'a tidepool_repr::execution_schema::CachedHomeOwner {
         self.product.row().original_owner()
     }
 }

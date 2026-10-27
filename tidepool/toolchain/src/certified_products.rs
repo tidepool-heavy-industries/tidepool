@@ -5794,9 +5794,9 @@ impl<'a> ResolvedSourceOwner<'a> {
     fn authenticates(&self, query: SourceReceiptQuery<'_>, sources: &SourceGroupMap) -> bool {
         match self.entry() {
             Some(entry) => source_entry_contains(entry, self.owner(), query.ordinal, query.binder),
-            None => {
-                sources.contains_key(&(self.owner().clone(), query.ordinal, query.binder.clone()))
-            }
+            None => sources
+                .get(&(self.owner().clone(), query.ordinal, query.binder.clone()))
+                .is_some(),
         }
     }
 }
