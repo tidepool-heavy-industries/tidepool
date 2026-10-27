@@ -675,17 +675,10 @@ fn retired_checked_returns_preserve_results_and_discard_unpublished_captures() {
         let successor = resident.mint_notebook_scope_with_lease(None).unwrap();
         let before = resident.public_visibility_snapshot_in(resident.public_scope());
         let successor_before = resident.public_visibility_snapshot_in(successor.scope());
-        let owner = resident
-            .capture_checked_return_owner(&execution, &hole)
-            .unwrap()
-            .unwrap();
+        let owner = resident.capture_checked_return_owner(&execution).unwrap();
         let proof = retire_return(&resident, owner);
-        assert!(resident
-            .capture_checked_return_owner(&execution, &hole)
-            .is_err());
-        let outcome = resident
-            .resume_superseded_classified(hole, (), &proof, &mut |_| {})
-            .unwrap();
+        assert!(resident.capture_checked_return_owner(&execution).is_err());
+        let outcome = resident.resume_classified(hole, (), &mut |_| {}).unwrap();
         let ResidentOutcome::SupersededReturn {
             bindings, result, ..
         } = outcome
@@ -779,10 +772,7 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
         first.clone(),
         "sleep (milliseconds 1)",
     );
-    let owner = resident
-        .capture_checked_return_owner(&first, &first_hole)
-        .unwrap()
-        .unwrap();
+    let owner = resident.capture_checked_return_owner(&first).unwrap();
     let sibling = begin_fixture_execution(&mut resident);
     let (_, sibling_hole) = start_parked_return(
         &mut resident,
@@ -790,9 +780,6 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
         sibling.clone(),
         "sleep (milliseconds 1)",
     );
-    assert!(resident
-        .capture_checked_return_owner(&sibling, &first_hole)
-        .is_err());
     let proof = retire_return(&resident, owner);
     let before = resident
         .parked_holes()
@@ -804,7 +791,7 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
         ResidentHole::plain("not-an-issued-hole".to_owned()),
     ] {
         assert!(matches!(
-            resident.resume_superseded_classified(hole, (), &proof, &mut |_| {}),
+            resident.resume_classified(hole, (), &mut |_| {}),
             Err(ResidentResumeError::Rejected(_))
         ));
         assert_eq!(
@@ -814,16 +801,25 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
     }
     assert!(matches!(
         resident
-            .resume_superseded_classified(first_hole, (), &proof, &mut |_| {})
+            .resume_classified(first_hole, (), &mut |_| {})
             .unwrap(),
         ResidentOutcome::SupersededReturn { .. }
     ));
+    assert!(matches!(
+        resident.resume_classified(sibling_hole.clone(), (), &mut |_| {}),
+        Err(ResidentResumeError::Rejected(_))
+    ));
+    assert_eq!(resident.parked_holes(), vec![sibling_hole.cont_id()]);
     assert!(
         resident
-            .resume_classified(sibling_hole, (), &mut |_| {})
+            .settle_superseded_private_execution(&sibling, &proof)
             .is_err(),
-        "ordinary sibling capture still needs open source"
+        "a rejected return still owns its affine completion"
     );
+    assert!(resident
+        .abort(sibling_hole.cont_id(), "retired sibling".into())
+        .is_err());
+    assert!(resident.parked_holes().is_empty());
     resident
         .settle_superseded_private_execution(&first, &proof)
         .unwrap();
@@ -847,11 +843,24 @@ fn source_retirement_without_selected_return_does_not_authorize_capture() {
     );
     let proof = retire(&resident);
     assert!(matches!(
-        resident.resume_superseded_classified(hole.clone(), (), &proof, &mut |_| {}),
+        resident.resume_classified(hole.clone(), (), &mut |_| {}),
         Err(ResidentResumeError::Rejected(_))
     ));
     assert_eq!(resident.parked_holes(), vec![hole.cont_id()]);
-    assert!(resident.resume_classified(hole, (), &mut |_| {}).is_err());
+    assert!(matches!(
+        resident.resume_classified(hole.clone(), (), &mut |_| {}),
+        Err(ResidentResumeError::Rejected(_))
+    ));
+    assert!(
+        resident
+            .settle_superseded_private_execution(&execution, &proof)
+            .is_err(),
+        "a rejected return must be aborted before private retirement"
+    );
+    assert!(resident
+        .abort(hole.cont_id(), "no selected return".into())
+        .is_err());
+    assert!(resident.parked_holes().is_empty());
     assert!(matches!(
         resident
             .settle_superseded_private_execution(&execution, &proof)
@@ -870,16 +879,9 @@ fn selected_return_survives_same_item_reparking_without_authorizing_tail() {
         execution.clone(),
         "sleep (milliseconds 1) >> sleep (milliseconds 2)\nlet forbiddenTail = 9 :: Int",
     );
-    let owner = resident
-        .capture_checked_return_owner(&execution, &hole)
-        .unwrap()
-        .unwrap();
+    let owner = resident.capture_checked_return_owner(&execution).unwrap();
     let proof = retire_return(&resident, owner);
-    let second = suspended(
-        resident
-            .resume_superseded_classified(hole, (), &proof, &mut |_| {})
-            .unwrap(),
-    );
+    let second = suspended(resident.resume_classified(hole, (), &mut |_| {}).unwrap());
     assert!(
         matches!(resident.resume_classified(second, (), &mut |_| {}).unwrap(), ResidentOutcome::SupersededReturn { bindings, .. } if bindings.is_empty())
     );
@@ -909,10 +911,7 @@ fn refused_source_retirement_cannot_seal_selected_return() {
         execution.clone(),
         "sleep (milliseconds 1)",
     );
-    let selected = resident
-        .capture_checked_return_owner(&execution, &hole)
-        .unwrap()
-        .unwrap();
+    let selected = resident.capture_checked_return_owner(&execution).unwrap();
     let original = resident.public_source.original_source().clone();
     let claim = original.admit_source().unwrap();
     let fence = original.source_admission().fence().unwrap();
@@ -934,4 +933,88 @@ fn refused_source_retirement_cannot_seal_selected_return() {
         execution.checked_progress(),
         PrivateCheckedItemProgress::Completed
     );
+}
+
+#[test]
+fn completed_selected_item_cannot_retire_source_or_grant_another_item() {
+    let (_root, recipe, mut resident) = session_with_effects(1909, &[tidepool_mcp::sleep_decl()]);
+    let execution = begin_fixture_execution(&mut resident);
+    let (checked, hole) = start_parked_return(
+        &mut resident,
+        &recipe,
+        execution.clone(),
+        "sleep (milliseconds 1)",
+    );
+    let selected = resident.capture_checked_return_owner(&execution).unwrap();
+    source_action(&mut resident, |resident, settlement| {
+        resident.resume_classified(hole, (), settlement)
+    })
+    .unwrap();
+    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
+    let original = resident.public_source.original_source().clone();
+    let fence = original.source_admission().fence().unwrap();
+    let (fence, _) = fence
+        .retire_with_checked_return(
+            NotebookGenerationId::INITIAL.next().unwrap(),
+            Some(selected),
+        )
+        .expect_err("completed item cannot authorize source retirement");
+    assert!(
+        original.admit_source().is_err(),
+        "refusal keeps the source fenced"
+    );
+    fence.reopen(&original).unwrap();
+    assert!(original.admit_source().is_ok());
+    assert_eq!(
+        execution.checked_progress(),
+        PrivateCheckedItemProgress::Completed
+    );
+}
+
+#[test]
+fn source_retirement_contender_wins_before_reentry_without_consuming_hole() {
+    let (_root, recipe, mut resident) = session_with_effects(1910, &[tidepool_mcp::sleep_decl()]);
+    let execution = begin_fixture_execution(&mut resident);
+    let (checked, hole) = start_parked_return(
+        &mut resident,
+        &recipe,
+        execution.clone(),
+        "sleep (milliseconds 1)",
+    );
+    let before = checked.prefix.snapshot();
+    let admission = checked.prefix.pause_next_reentry();
+    let original = resident.public_source.original_source().clone();
+    let contender = std::thread::spawn(move || {
+        admission.wait_until_reentry();
+        let proof = original
+            .source_admission()
+            .fence()
+            .unwrap()
+            .retire(NotebookGenerationId::INITIAL.next().unwrap())
+            .unwrap_or_else(|(_, error)| panic!("{error:?}"));
+        admission.release();
+        proof
+    });
+    let outcome = resident.resume_classified(hole.clone(), (), &mut |_| {});
+    let proof = contender.join().unwrap();
+    assert!(
+        matches!(outcome, Err(ResidentResumeError::Rejected(_))),
+        "retirement before admission must reject before consuming the native frame: {outcome:?}"
+    );
+    assert_eq!(resident.parked_holes(), vec![hole.cont_id()]);
+    assert!(Arc::ptr_eq(&before, &checked.prefix.snapshot()));
+    assert!(matches!(
+        resident.settle_superseded_private_execution(&execution, &proof),
+        Err(SessionError::WorldCellPublicationIncomplete)
+    ));
+    assert!(matches!(
+        resident.abort(hole.cont_id(), "retirement won reentry admission".into()),
+        Err(ResidentError::Run(crate::RuntimeError::Jit(
+            EffectError::Handler(_)
+        )))
+    ));
+    assert!(resident.parked_holes().is_empty());
+    resident
+        .settle_superseded_private_execution(&execution, &proof)
+        .unwrap();
 }

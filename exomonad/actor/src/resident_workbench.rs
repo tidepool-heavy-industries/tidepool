@@ -15439,7 +15439,6 @@ where
         context: crate::ActorSessionContext,
         execution: Option<Arc<ExecutionPrivateScope>>,
         control: Option<Arc<crate::WorkbenchExecutionControl>>,
-        hole: ResidentHole,
     ) -> Result<
         Option<tidepool_runtime::session::RuntimeCheckedReturnOwner>,
         ResidentActorWorkbenchError,
@@ -15462,38 +15461,9 @@ where
         self.access
             .with_machine(context, move |session, _, _| {
                 session
-                    .capture_checked_return_owner(&execution.admission, &hole)
+                    .capture_checked_return_owner(&execution.admission)
+                    .map(Some)
                     .map_err(ResidentActorWorkbenchError::Resident)
-            })
-            .await
-    }
-
-    pub(crate) async fn resume_superseded_value<T: ToHaskell + Send + 'static>(
-        &self,
-        context: crate::ActorSessionContext,
-        hole: ResidentHole,
-        outcome: T,
-        supersession: Arc<crate::local_actor::run_control::CommittedGenerationSupersession>,
-        control: Option<Arc<crate::WorkbenchExecutionControl>>,
-    ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
-        if !control
-            .as_ref()
-            .is_some_and(|control| supersession.matches(context.actor, control))
-        {
-            return Err(ResidentActorWorkbenchError::ActorProtocol(
-                "superseded return requires its original execution".into(),
-            ));
-        }
-        self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
-                session
-                    .resume_superseded_classified(
-                        hole,
-                        outcome,
-                        supersession.retirement(),
-                        settlement,
-                    )
-                    .map_err(classify_resumption)
             })
             .await
     }

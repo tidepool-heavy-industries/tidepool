@@ -9965,61 +9965,11 @@ where
     /// Select an existing parked checked return before its source is fenced.
     pub fn capture_checked_return_owner(
         &self,
-        private: &super::PrivateExecutionAdmission,
-        hole: &ResidentHole,
-    ) -> Result<Option<super::RuntimeCheckedReturnOwner>, ResidentError> {
-        let entry = self
-            .parked
-            .iter()
-            .find(|entry| entry.name == hole.cont_id())
-            .ok_or_else(|| ResidentError::WrongContinuation {
-                attempted: hole.cont_id().to_owned(),
-                pending: self.parked.iter().map(|entry| entry.name.clone()).collect(),
-            })?;
-        entry
-            .seed
-            .checked
-            .as_ref()
-            .map(|checked| {
-                checked
-                    .capture_return_owner(&self.state, private, hole.cont_id())
-                    .map_err(Into::into)
-            })
-            .transpose()
-    }
-
-    /// Resume only the checked return selected by this actual retirement.
-    pub fn resume_superseded_classified<T>(
-        &mut self,
-        hole: ResidentHole,
-        answer: T,
-        proof: &super::RuntimeSourceRetirementProof,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<ResidentOutcome, ResidentResumeError>
-    where
-        T: tidepool_bridge::ToHaskell + Send + 'static,
-    {
-        let entry = self
-            .parked
-            .iter()
-            .find(|entry| entry.name == hole.cont_id())
-            .ok_or_else(|| {
-                ResidentResumeError::Rejected(ResidentError::WrongContinuation {
-                    attempted: hole.cont_id().to_owned(),
-                    pending: self.parked.iter().map(|entry| entry.name.clone()).collect(),
-                })
-            })?;
-        if let Some(checked) = &entry.seed.checked {
-            checked
-                .accept_retired_return(&self.state, hole.cont_id(), proof)
-                .map_err(ResidentError::from)
-                .map_err(ResidentResumeError::Rejected)?;
-        } else if proof.checked_return().is_some() {
-            return Err(ResidentResumeError::Rejected(
-                SessionError::from(super::SessionTransitionReason::OwnerChanged).into(),
-            ));
-        }
-        self.resume_classified(hole, answer, settlement)
+        private: &Arc<super::PrivateExecutionAdmission>,
+    ) -> Result<super::RuntimeCheckedReturnOwner, ResidentError> {
+        private
+            .capture_checked_return_owner(&self.state)
+            .map_err(Into::into)
     }
 
     /// [`Self::resume`] with authoritative pre-consume versus post-consume
