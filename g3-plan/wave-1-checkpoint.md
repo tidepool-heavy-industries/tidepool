@@ -8,6 +8,15 @@ The joined production/tooling checkpoint is
 `8df94d27a25217736dc856680a4ee4f31fe54a69`; the subsequent documentation commit
 records this ledger and the backing-contract discussion.
 
+The bounded repair pass responds to
+[Argon's review](reviews/argon/wave-1-checkpoint-review.md) of documentation
+checkpoint `0c7801373a`. The Rust, runtime, Bash and checker owners have resumed
+in their existing isolated checkouts. Two independent reviewers inspect the
+historical-query contract and reentry transition. The
+[response](reviews/astra/wave-1-repair-response.md) records accepted findings and
+the remaining refusal distinction. These repairs do not dispatch later owner
+migrations or establish matrix/hosted acceptance.
+
 ## Base, integration and isolated lanes
 
 Branch: `integration/g2-domain-runtime-20261023` in

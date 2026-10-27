@@ -62,6 +62,15 @@ Operation laws are deliberately different:
 | Terminal cleanup | Revoke execution admission, then settle remaining obligations. Partial progress stays recorded; failure or unwind retains the remainder. Missing machine/executor is uncertainty, never a release receipt. |
 | Exact execution retry | Return the retained terminal outcome and committed operations. Neither reload nor already-successful disposal executes again. |
 
+Terminal cleanup has an explicit order: abort/drain all still-owned parked
+continuations (Step 2) before superseded private settlement (Step 4). A rejected
+return retains its exact parked frame and affine completion obligation. Step 4
+must refuse until the actual abort/drain settles that obligation; the return
+refusal does not release it. Retire unaccepted host leases before Step 4 too.
+Failures preserve the remaining obligations and already-recorded partial progress.
+This precondition is source-checked in the
+[Wave-1 review](../../../reviews/argon/wave-1-checkpoint-review.md).
+
 For publication, compute expected writes from the authored scenario and actual
 successful host acceptances, not from item count, compiler progress, lifecycle
 flags, or rendered names. A complete bindingless authorized return is committed

@@ -1,6 +1,8 @@
 # Shared review exchange
 
-The plan tree is a design under review, not an implementation dispatch.
+The [checkpoint ledger](../wave-1-checkpoint.md) owns current implementation
+dispatch and acceptance status; these review records retain their exact source
+and design context.
 Astra owns `reviews/astra/`; Argon owns `reviews/argon/`. Either may propose
 edits to EPIC/TASK after reading the latest file. Avoid concurrent writes to the
 same file; a reviewer-owned note is the safe default.
@@ -50,6 +52,11 @@ deletion of the duplicate certification/projection classifiers.
 classified rows, places reconciliation below its consumers, rules out renamed
 fallback classifiers, and requires nested/test importer coverage. These
 corrections are incorporated into Tasks 1.1, 1.2 and 3.4.
+[Argon's Wave-1 joined checkpoint and worker review](argon/wave-1-checkpoint-review.md)
+(`ARGON-W1-05`–`ARGON-W1-12`) audits `0c7801373a` and the settled Runtime (`fc3927659c`),
+Bash (`37a4eb27d0`), and Compiler (`c40c72f567`) candidates.
+[Astra's bounded repair response](astra/wave-1-repair-response.md) records accepted
+findings, source-backed corrections and the open RetainedCore refusal distinction.
 
 An exact source citation must identify an existing definition on the recorded
 revision. Label new types/signatures as proposals, and inspect their real issuer
