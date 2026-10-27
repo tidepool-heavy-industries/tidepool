@@ -970,3 +970,47 @@ fn completed_selected_item_cannot_retire_source_or_grant_another_item() {
         PrivateCheckedItemProgress::Completed
     );
 }
+
+#[test]
+fn source_retirement_contender_wins_before_reentry_without_consuming_hole() {
+    let (_root, recipe, mut resident) = session_with_effects(1910, &[tidepool_mcp::sleep_decl()]);
+    let execution = begin_fixture_execution(&mut resident);
+    let (checked, hole) = start_parked_return(
+        &mut resident,
+        &recipe,
+        execution.clone(),
+        "sleep (milliseconds 1)",
+    );
+    let before = checked.prefix.snapshot();
+    let admission = checked.prefix.pause_next_reentry();
+    let original = resident.public_source.original_source().clone();
+    let contender = std::thread::spawn(move || {
+        admission.wait_until_reentry();
+        let proof = original
+            .source_admission()
+            .fence()
+            .unwrap()
+            .retire(NotebookGenerationId::INITIAL.next().unwrap())
+            .unwrap_or_else(|(_, error)| panic!("{error:?}"));
+        admission.release();
+        proof
+    });
+    let outcome = resident.resume_classified(hole.clone(), (), &mut |_| {});
+    let proof = contender.join().unwrap();
+    assert!(
+        matches!(outcome, Err(ResidentResumeError::Rejected(_))),
+        "retirement before admission must reject before consuming the native frame: {outcome:?}"
+    );
+    assert_eq!(resident.parked_holes(), vec![hole.cont_id()]);
+    assert!(Arc::ptr_eq(&before, &checked.prefix.snapshot()));
+    assert!(resident
+        .settle_superseded_private_execution(&execution, &proof)
+        .is_err());
+    assert!(resident
+        .abort(hole.cont_id(), "retirement won reentry admission".into())
+        .is_err());
+    assert!(resident.parked_holes().is_empty());
+    resident
+        .settle_superseded_private_execution(&execution, &proof)
+        .unwrap();
+}

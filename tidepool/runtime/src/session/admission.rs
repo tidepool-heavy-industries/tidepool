@@ -2542,6 +2542,35 @@ pub struct RuntimeCheckedPrefix {
     first_item: tidepool_toolchain::checked_cell::ExactCheckedItem,
     program: Arc<tidepool_toolchain::checked_cell::CellProgram>,
     state: parking_lot::Mutex<RuntimeCheckedState>,
+    #[cfg(test)]
+    reentry_admission_gate: parking_lot::Mutex<Option<ReentryAdmissionGate>>,
+}
+
+#[cfg(test)]
+struct ReentryAdmissionGate {
+    reached: std::sync::mpsc::SyncSender<()>,
+    released: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+pub(in crate::session) struct ReentryAdmissionTestControl {
+    reached: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::SyncSender<()>,
+}
+
+#[cfg(test)]
+impl ReentryAdmissionTestControl {
+    pub(in crate::session) fn wait_until_reentry(&self) {
+        self.reached
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("reentry reaches its admission cut");
+    }
+
+    pub(in crate::session) fn release(self) {
+        self.release
+            .send(())
+            .expect("reentry retains its admission cut");
+    }
 }
 
 #[derive(Debug)]
@@ -2798,6 +2827,31 @@ impl RuntimeCheckedPrefixSnapshot {
 }
 
 impl RuntimeCheckedPrefix {
+    #[cfg(test)]
+    pub(in crate::session) fn pause_next_reentry(&self) -> ReentryAdmissionTestControl {
+        let (reached, reached_rx) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let gate = ReentryAdmissionGate { reached, released };
+        assert!(self.reentry_admission_gate.lock().replace(gate).is_none());
+        ReentryAdmissionTestControl {
+            reached: reached_rx,
+            release,
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_at_reentry_admission(&self) {
+        let gate = self.reentry_admission_gate.lock().take();
+        if let Some(gate) = gate {
+            gate.reached
+                .send(())
+                .expect("reentry admission observer retained");
+            gate.released
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("reentry admission cut released");
+        }
+    }
+
     pub(super) fn captured_source_origin(&self) -> &super::resident::CapturedSourceOrigin {
         self.settled.captured_source_origin()
     }
@@ -3271,13 +3325,68 @@ impl CheckedTurnCompletion {
         session: &PersistentSession,
         scope: ScopeId,
     ) -> Result<(), SessionError> {
-        self.validate_reentry(session, scope)?;
+        // Schedule only before acquiring owner locks. The phase change below
+        // remains inside the same source-gated admission as its validation.
+        #[cfg(test)]
+        self.prefix.wait_at_reentry_admission();
         let mut state = self.prefix.state.lock();
+        let private = self.prefix.admission.private_execution();
+        let private_state = private.map(|private| private.state.lock());
+        self.prefix.settled.checkpoint()?;
+        if !self.prefix.admission.belongs_to(session) {
+            return Err(super::SessionTransitionReason::OwnerChanged.into());
+        }
+        if self.prefix.admission.scope != scope {
+            return Err(super::SessionTransitionReason::ScopeRevoked.into());
+        }
+        session.validate_lexical_scope_lease(scope, &self.prefix.admission._retained_scope)?;
+        if private_state
+            .as_ref()
+            .is_some_and(|state| state.phase != PrivateExecutionPhase::Open)
+        {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
         if !matches!(&state.phase, CellPhase::Parked(running) if Arc::ptr_eq(running, &self.running))
         {
             return Err(super::SessionTransitionReason::WrongPhase.into());
         }
-        state.phase = CellPhase::Running(Arc::clone(&self.running));
+        if !state.snapshot().is_current_predecessor_locked(
+            &self.prefix.admission,
+            session,
+            scope,
+            private_state.as_deref(),
+        ) {
+            return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
+        }
+        state
+            .snapshot()
+            .scoped_inputs
+            .validate_item(session, self.running.execution.item())?;
+        let original = self.prefix.admission.original_source()?;
+        let proof = self.running.retirement.get();
+        if proof.is_some_and(|proof| {
+            proof.checked_return().is_none_or(|selected| {
+                !std::sync::Weak::ptr_eq(&selected.prefix, &Arc::downgrade(&self.prefix))
+                    || !std::sync::Weak::ptr_eq(&selected.running, &Arc::downgrade(&self.running))
+                    || selected.admission_digest != self.prefix.admission.digest()
+            })
+        }) {
+            return Err(super::SessionTransitionReason::OwnerChanged.into());
+        }
+        RuntimeOriginalSource::with_sources_and_targets(
+            [original.clone()],
+            [self.prefix.admission._retained_scope.clone()],
+            |sources, _| {
+                let commit = || state.phase = CellPhase::Running(Arc::clone(&self.running));
+                match proof {
+                    Some(proof) => proof.with_current(original.source_admission(), commit),
+                    None => super::RuntimeSourceAdmission::with_open_admissions(
+                        sources.iter().map(|source| source.source_admission()),
+                        commit,
+                    ),
+                }
+            },
+        )?;
         Ok(())
     }
 
@@ -3298,62 +3407,6 @@ impl CheckedTurnCompletion {
                 private.fail_authored_program(self.prefix.admission.digest());
             }
         }
-    }
-
-    pub(crate) fn validate_reentry(
-        &self,
-        session: &PersistentSession,
-        scope: ScopeId,
-    ) -> Result<(), SessionError> {
-        self.prefix.settled.checkpoint()?;
-        if !self.prefix.admission.belongs_to(session) {
-            return Err(super::SessionTransitionReason::OwnerChanged.into());
-        }
-        if self.prefix.admission.scope != scope {
-            return Err(super::SessionTransitionReason::ScopeRevoked.into());
-        }
-        session.validate_lexical_scope_lease(
-            self.prefix.admission.scope,
-            &self.prefix.admission._retained_scope,
-        )?;
-        if let Some(private) = self.prefix.admission.private_execution() {
-            private.ensure_open()?;
-        }
-        {
-            self.prefix
-                .admission
-                .original_source()?
-                .validate_source_issuer()?;
-        }
-        let state = self.prefix.state.lock();
-        if !matches!(&state.phase, CellPhase::Parked(running) if Arc::ptr_eq(running, &self.running))
-        {
-            return Err(super::SessionTransitionReason::WrongPhase.into());
-        }
-        if let Some(proof) = self.running.retirement.get() {
-            if proof.checked_return().is_none_or(|selected| {
-                !std::sync::Weak::ptr_eq(&selected.prefix, &Arc::downgrade(&self.prefix))
-                    || !std::sync::Weak::ptr_eq(&selected.running, &Arc::downgrade(&self.running))
-                    || selected.admission_digest != self.prefix.admission.digest()
-            }) {
-                return Err(super::SessionTransitionReason::OwnerChanged.into());
-            }
-            proof.validate_current(self.prefix.admission.original_source()?.source_admission())?;
-        } else {
-            self.prefix.admission.with_open_sources(|| ())?;
-        }
-        if !state.snapshot().is_current_predecessor(
-            &self.prefix.admission,
-            session,
-            self.prefix.admission.scope,
-        ) {
-            return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
-        }
-        state
-            .snapshot()
-            .scoped_inputs
-            .validate_item(session, self.running.execution.item())?;
-        Ok(())
     }
 
     /// Native installation changes runtime selection and custody, not the
@@ -5237,6 +5290,8 @@ impl PersistentSession {
                 phase: CellPhase::Ready(snapshot),
                 interface_index,
             }),
+            #[cfg(test)]
+            reentry_admission_gate: parking_lot::Mutex::new(None),
         })))
     }
 

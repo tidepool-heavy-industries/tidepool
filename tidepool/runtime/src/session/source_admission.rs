@@ -480,6 +480,14 @@ impl RuntimeSourceRetirementProof {
         &self,
         original: &RuntimeSourceAdmission,
     ) -> Result<(), SourceAdmissionError> {
+        self.with_current(original, || ())
+    }
+
+    pub(super) fn with_current<T>(
+        &self,
+        original: &RuntimeSourceAdmission,
+        action: impl FnOnce() -> T,
+    ) -> Result<T, SourceAdmissionError> {
         if !self.owner.same_owner(original) {
             return Err(SourceAdmissionError::DifferentOriginalSource);
         }
@@ -494,7 +502,7 @@ impl RuntimeSourceRetirementProof {
                 phase: state.phase,
             });
         }
-        Ok(())
+        Ok(action())
     }
 }
 

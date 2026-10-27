@@ -1388,6 +1388,7 @@ RUNTIME_SUPERSEDED_EXECUTION_CASES = ["session::resident::activation_input_tests
     "selected_return_survives_same_item_reparking_without_authorizing_tail",
     "refused_source_retirement_cannot_seal_selected_return",
     "completed_selected_item_cannot_retire_source_or_grant_another_item",
+    "source_retirement_contender_wins_before_reentry_without_consuming_hole",
 
 )]
 
