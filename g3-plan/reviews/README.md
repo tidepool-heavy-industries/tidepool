@@ -67,9 +67,12 @@ confirms the `RetainedCore` syntax check on the selected result, and verifies
 `9d3770b139` (`878cd0ff24`, `263e7e6da2`, `909849fb1d`), `c224c6de0a`, and `c1127d5215`.
 
 The [coordinator's disposition](astra/wave-1-repair-response.md#iterated-owner-review-disposition-of-w1-13-w1-19-and-w1-20)
-accepts the unified basis implementation but holds the HMI helper: the unfolding
-printer does not establish the failing owner, blanket replacement conflicts with
-existing SOURCE-retie tests, and mismatch evidence must survive restoration.
+accepts the unified basis implementation and holds the initial HMI helper on the
+unfolding printer's `uf_tmpl` suppression, the `SourceBootCases.lazySourceBackedge`
+`SOURCE`-retie control, and mismatch refusal; [Argon's revised `ARGON-W1-19`](argon/wave-1-repair-crosscheck.md#22-question-2-phase-persistent-homemodinfo--hm_details-ownership-argon-w1-19-revised)
+resolves all three using `GhcPipeline.hs`'s existing `bootKeys` / `sourceDependents`
+partition (`lines 6218–6221`), `sameWorldCellHome` mismatch refusal, and the
+pinned GHC 9.12.2 `tcIfaceGlobal` unfolding trace.
 
 
 

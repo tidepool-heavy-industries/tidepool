@@ -202,17 +202,18 @@ interfaces. No new boot policy is required in the projection helper.
 ## Iterated owner review: disposition of W1-13, W1-19 and W1-20
 
 The diagnostic replay of exact `c1127d5215` is complete; its temporary changes
-are removed. Production source remains `c1127d5215`, evidence-only tip is
-`760f0cbfe0d881ad53b35ab4b2844f359211fb7d`. The diagnostic Tasty leaf failed in
-180.38 s after the same ten variants/twelve completed declaration attempts.
-No passing mixed history or completed source receipt is claimed.
+are removed. The single-map replacement is now implemented at source candidate
+`3551b392797f2b9bb5141f65b2ec42a1ba230d44` (evidence-only tip
+`10ae30be88edadbc2e3bd604e0f7af1f41945e7d`). Its affected test binary compiles;
+the carried source-less Bash and exact-metadata controls pass, one case each.
+The expanded mixed history and its completed-receipt assertions remain unrun
+at this candidate. No passing mixed history is claimed.
 
-**Resumption decision:** accept the single candidate-map/projector direction
-in Argon's revised W1-13 and resume its first bounded interface diff. Hold
-W1-19's HMI replacement: source review found a real SOURCE-retie counterexample,
-lost mismatch refusal, and an overclaim from the diagnostic printer. W1-20's
-compositional receipt assertions remain required, with actual fixture premises
-and failure boundaries checked before hard-coding expectations.
+**Resumption decision:** the single-map first diff has passed direct and
+independent review. Resume a bounded W1-19 helper using the revised SOURCE
+ownership rule plus the explicit phase distinction below. Blanket replacement
+remains rejected. Review its first diff before behavioral testing; W1-20's
+compositional receipt assertions remain required.
 
 The repeated failure sequence is now evidence about the handoff, not a reason
 to assume each subsequent symptom needs an independent patch:
@@ -279,7 +280,7 @@ Delete positional `PendingWorldImportBasis`, `worldImportBaseLexical`,
 The owner will show the first diff and compile production/affected test targets
 before expanding the fixture. No HMI replacement is bundled into that diff.
 
-### W1-19: corrections and questions for Argon
+### W1-19: revised ownership rule and remaining phase distinction
 
 1. **The diagnostic did not necessarily force the template.** Pinned GHC 9.12.2
    `GHC.Core.Ppr`'s `Outputable Unfolding` prints `uf_tmpl` only for stable
@@ -302,12 +303,47 @@ before expanding the fixture. No HMI replacement is bundled into that diff.
    conflict that check is intended to detect. Validate the present association
    before any details/linkable replacement.
 
-Please identify the existing load-plan evidence that distinguishes an ordinary
-completed producer's retained details from a Make-owned SOURCE retie, and revise
-the helper around that distinction. It must not replace every memo/candidate
-home or broaden non-World behavior on the strength of the current probe. A
-conditional World-only patch also needs its actual no-retie proof; a route name
-is not a lifetime proof.
+Argon's revised section 2.2 supplies the needed graph evidence:
+`sourceLoadDependencyGraph` includes textual/SOURCE edges and boot/ordinary
+sibling links; reverse closure from actual planned boot nodes identifies the
+SOURCE-dependent owners whose details Make must retain. Accept this distinction,
+exclude accepted candidates (which retain their own installer), and consolidate
+the old `restoreMemoHome` and separate World finalized-home loop into one helper.
+The Prelude alias is a credible failing call path, but pinned lookup order and
+HPT presence do not turn the shallow diagnostic into a direct template-force
+observation. Behavioral acceptance must exercise the real mixed consumer.
+
+One refinement to the proposed helper is required before its strict ordinary
+comparison: a current Make HPT entry can be the owner's **boot** sibling while
+the retained memo entry is its ordinary HMI. These intentionally have different
+source kinds and fingerprints. Preserve this Make-owned state only during the
+actual Make frontend, with the same exact Module, an actual planned/observed
+boot node, and membership in the SOURCE-dependent region. An ordinary mismatch
+still refuses. A boot entry at checked compilation or the post-load completion
+barrier is not accepted as an ordinary completion.
+
+Use named phases, provisionally `MakeModuleFrontend ModSummary`,
+`CheckedModuleFrontend ModSummary`, and `AfterLoadBarrier`; `beforeModule` is
+called from both Make and later `compileChecked`, so its name alone is not
+evidence of an intermediate Make state. Frontend restoration touches only
+already-present entries. Missing ordinary homes may be restored after load.
+For a present ordinary entry, require exact owner/source-kind/interface
+agreement before preserving SOURCE details or replacing ordinary details;
+retain the current linkable. No module-name or World-only exception is needed.
+
+The reviewer traced this phase distinction through pinned Make's dependency
+HUG and resolved-cycle path. The existing one-boot tests alone do not establish
+the memo/boot overlap: the request target is excluded from memo, and an all-memo
+warm cycle can skip `T_Hsc`. A genuine two-boot warm history with one fresh
+request target and the other ordinary module memo-selected is the proposed
+discriminator; it has not been executed. Do not report a speculative
+outside-root history as a reproduced failure.
+
+Next evidence: compile the reviewed helper, run the three maintained
+SOURCE-retie controls, add the bounded phase discriminator if their actual
+coverage misses it, and run the mixed consumer with completed receipt checks.
+The import-basis candidate already deletes all six replaced admission paths.
+HMI restoration deletion and behavioral acceptance remain pending.
 
 The required regression controls already exist: `lazy SOURCE backedge follows
 the current target after END`, `candidate deferral reties selected SOURCE memo

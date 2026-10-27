@@ -142,7 +142,7 @@ premises and `worldCellSourceSelection`, `worldCellExactImports`,
 `worldCellTypeInterfaces` and exact Original references; Finder paths or counters
 alone are insufficient.
 
-## Interface lifetime repair held (`ARGON-W1-19`)
+## Phase-owned interface lifetime (`ARGON-W1-19`)
 
 The blanket HMI replacement in the review is **not accepted**. See the
 [coordinator's counterexample and questions](../../reviews/astra/wave-1-repair-response.md#iterated-owner-review-disposition-of-w1-13-w1-19-and-w1-20).
@@ -153,10 +153,28 @@ keeps its previous representation. Equal interface hashes cannot authorize
 replacing those current knots. Also refuse present module/source-kind/hash
 mismatches before any replacement; `_ -> home` must not erase conflict evidence.
 
-Revise this contract using the actual load-plan owner of details before editing
-HMI restoration. Preserve SOURCE-retie and candidate controls alongside the
-ordinary World positive. No unconditional all-memo/candidate or non-World
-replacement is authorized by this task's import-basis work.
+The revised contract uses the existing reverse closure from planned boot nodes
+in `sourceLoadDependencyGraph`. SOURCE-dependent owners keep Make's retied
+details; ordinary owners use retained finalized/memo details. Accepted
+candidates keep their existing installer. One helper replaces `restoreMemoHome`
+and the separate World finalized-home restoration loop, and is called before
+per-module preparation and after load.
+
+Distinguish actual Make frontend, later checked frontend, and post-load barrier
+with a named phase. Before comparing ordinary fingerprints, preserve a
+same-owner Make boot HMI only during the actual Make frontend, backed by an
+observed/planned boot sibling in the SOURCE-dependent region. Boot and ordinary
+interfaces intentionally differ. A remaining boot entry after load or during
+checked compilation, or an ordinary owner/source-kind/hash mismatch, refuses.
+Frontend restoration may replace only present entries; post-load restoration
+may install a missing ordinary home. Keep current linkables. Do not infer the
+phase from the shared `beforeModule` function, which has two distinct callers.
+
+Review the first helper diff before tests. Run the three existing SOURCE-retie
+controls alongside the ordinary mixed positive. Existing one-boot cases may
+not exercise retained-ordinary/current-boot overlap; use a genuine two-boot
+warm-target history to discriminate that phase if needed. An all-memo warm SCC
+can skip `T_Hsc`, so source plausibility alone is not coverage evidence.
 
 **Producer admission order and provenance (`A5-02`, [Astra round 5](../../reviews/astra/round-5-handover.md)):**
 1. Do not call consumer `resolveBashQuoteAuthority` (`BashQuote.hs:72–119`, which

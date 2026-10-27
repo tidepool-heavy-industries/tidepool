@@ -21,21 +21,12 @@
      - `AdmittedPhysicalSource !PhysicalSourceDemandScope !ExactIfaceArtifact !CanonicalInterfaceProof !ValidatedSourceModule ![(String, String)]` (every on-disk source validated in `ValidatedOriginalSources` remains eligible when in `DirectHeaderSourceRoot` or `graphRoots`, **even if not reached from a recipe or declaration root**; emits both lexical edges and physical `ModuleNode` + `DependencyEvidence`).
      - Both early header qualification (`qualifyWorldImportSources`, passing `Nothing`) and all graph-relative consumers (`WorldImportContext`, `worldQualifiedSourceGraph`, `restoreWorldImportBasis`, passing `Just actualGraph`) call `projectWorldImportBasis`.
 
-2. **Question 2 (Interface lifetime through compiler phases — `ARGON-W1-19`)**:
-   - **Root cause of the `Declaration for lines` failure in `c1127d5215`**:
-     In the diagnostic replay (`/srv/swarm/evidence/inanna/g3-wave1-20261026/bash/argon-w1-13-diagnostic-replay.log:9408–9415`), forcing `realIdUnfolding` of `Tidepool.Data.Text.lines` directly from `lookupHpt (hsc_HPT typedEnv) (mkModuleName "Tidepool.Data.Text")` (`details=234`) **succeeded** (`chars=127`), and immediately afterward `hscSimplify` of `Tidepool.Effects.Core` failed with:
-     ```text
-     typecheckIface
-     Declaration for lines
-     Unfolding of lines:
-       lines ErrorWithoutFlag
-               attempting to use module ‘main:Tidepool.Data.Text’ which is not loaded
-     ```
-     Why? Because `Tidepool.Effects.Core` (`Tidepool/Effects/Core.hs:962`: `let ls = lines src`) calls **`Tidepool.Prelude.lines`** ([`Prelude.hs:428–430`](../../../bridge/haskell/lib/Tidepool/Prelude.hs): `lines = T.lines`, `{-# INLINE lines #-}`), not `Tidepool.Data.Text.lines` directly!
-     `Tidepool.Prelude` was compiled in `load'` right before `Tidepool.Effects.Core` (`line 9400`). When `Tidepool.Prelude` finished `T_HscPostTc` ([`GhcPipeline.hs:6640–6663`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs)), it saved `finalized` (carrying the eager `hscTidy` `ModDetails` in `finalizedHomeModInfo`) into `finalizedModulesRef` (`line 6470`) and returned `HscUpdate skinny` to GHC Make.
-     Inside GHC Make (`hscIncrementalCompile`), `HscUpdate skinny` (and on warm runs, `UpToDate` in `loadCache`) calls `initModDetails phaseEnv skinny` (`initIfaceCheck (text "upsweep") phaseEnv (typecheckIface skinny)`) against **Make's internal upsweep `phaseEnv`** — whose `hsc_HPT` was pruned by Make to `loadGraph` and lacks `pvDownsweepExcludes` modules (`Tidepool.Data.Text`) because `beforeModule` only mutated the local `Session` `IORef` inside `T_Hsc`.
-     When `Tidepool.Effects.Core` ran `beforeModule` (`GhcPipeline.hs:6456–6464`), `cpBeforeModule` restored `Tidepool.Data.Text` into `Tidepool.Effects.Core`'s `HscEnv`, **but `beforeModule` never restored `finalizedHomeModInfo` from `finalizedModulesRef` (or `selectedLoadHomes` on warm runs) into `hsc_HPT`**! Notice that `GhcPipeline.hs:6802–6825` already had a post-`load'` loop commented `-- Make can replace a successful source home with an interface-only details knot`, but only ran it *after* `load'` finished and skipped `selectedLoadHomes` (`restoreMemoHome` at `line 6793` kept `Just _ -> homes`).
-   - **Owner repair**: One helper `restoreAuthoritativeLoadHomes` in `runCompileCycle` (`GhcPipeline.hs:6440–6465`, `6790–6825`) restores authoritative `HomeModInfo`s (`selectedLoadHomes`, `acceptedCandidates`, and `finalizedModulesRef`, preserving only Make's non-empty `hm_linkable`) in **both** `beforeModule` (before `selected` and `cpBeforeModule`) and at the post-`load'` barrier.
+2. **Question 2 (Interface lifetime through compiler phases — `ARGON-W1-19`, Revised)**:
+   - **Accepting the three `W1-19` review findings (`wave-1-repair-response.md:279–320`, `W1-19-REVIEW.md`)**:
+     1. `GHC.Core.Ppr.ppr` on `CoreUnfolding` suppresses `uf_tmpl` unless `isStableSource src && not (sdocSuppressUnfoldings ctx)`. Because `Tidepool.Data.Text.lines` (`Tidepool/Data/Text.hs:285–295`) has `uf_src = VanillaSrc` and `defaultSDocContext` sets `sdocSuppressUnfoldings = True`, the 127-character `W113DIAG` output did not force `uf_tmpl`. If a probe wants to force `uf_tmpl`, it must extract `maybeUnfoldingTemplate (realIdUnfolding identifier)` and render that `CoreExpr` with `(defaultSDocContext { sdocSuppressUnfoldings = False })` while logging `nameModule (idName identifier)` for both `Tidepool.Data.Text.lines` and `Tidepool.Prelude.lines`.
+     2. Even without another replay, pinned GHC 9.12.2's `.hi` unfolding of `tcIfaceGlobal` (`tcIfaceFamInst4` in `GHC/IfaceToCore.hi`) and `GHC.Driver.Env.$wlookupType` (`GHC/Driver/Env.hi`) proves why `Tidepool.Data.Text`'s own `hm_details` (`details=234`) cannot fail with `attempting to use module ‘main:Tidepool.Data.Text’ which is not loaded`: `tcIfaceGlobal` calls `GHC.Driver.Env.$wlookupType` on `hsc_HPT` of the `HscEnv` passed to `initIfaceCheck`, and only falls through to `GHC.Iface.Load.importDecl1` when `lookupType` returns `Nothing`. In `hydrateOriginalInterfaces` (`ExactHydration.hs:1819–1853`), `hsc_HPT knotted` contains `Tidepool.Data.Text` (`W113DIAG` line 1). Conversely, in `argon-w1-13-first-error.txt:36–47`, the error fires during `T_HscPostTc` (`hscSimplify`) of `Tidepool.Effects.Core`, which imports `Tidepool.Prelude` (`eval_prep.rs:158`) and calls `lines src` in `insertAfter` (`effect_defs.rs:1184`). `Tidepool.Prelude.lines` (`Prelude.hs:428–430`: `lines = T.lines`, `{-# INLINE lines #-}`) is the declaration whose `Unfolding of lines` references `main:Tidepool.Data.Text.lines` inside Make's `initModDetails phaseEnv skinny` thunk (where `phaseEnv` was pruned to `loadGraph` and lacks `Tidepool.Data.Text`).
+     3. **Existing load-plan evidence for `SOURCE` reties vs ordinary details (`GhcPipeline.hs:6212–6221`)**: `runCompileCycle` already computes `bootKeys` and `sourceDependents = reverseDependencyClosure loadDependencies bootKeys` (the transitive set of `NodeKey`s in `modGraphRaw` that depend on an `HsBootFile`). In `SourceBootCases.lazySourceBackedge`, `candidateDeferredSourceBackedge`, and `candidateDeferredAcyclicSourceBackedge` (`SourceBootCases.hs:7623–7805`), `LazyBackedgeTarget.hs-boot` is in `bootKeys`, so `LazyBackedgeDependency` and `LazyBackedgeRelay` are in `sourceDependents` (`sourceDependentOwners`) and keep Make's retied `Bool` `hm_details`. Any ordinary module (`ms_hsc_src == HsSrcFile`) whose `ms_mod` is **not** in `sourceDependentOwners` (which is every module when `Set.null bootKeys`, including all `pvWorldOnly` runs) has no `HsBootFile` dependency to retie; its authoritative `HomeModInfo` is in `finalizedModulesRef` (cold) or `selectedLoadHomes` (warm, excluding `acceptedCandidates`).
+     4. **Strict mismatch refusal**: Never use `_ -> home`. Validate `sameWorldCellHome previous home && mi_hsc_src (hm_iface previous) == HsSrcFile` (throwing `WorldCellCorrupt` in `pvWorldOnly` or `CompletedModuleHomeMismatch owner` otherwise) before replacing `previous` with `home { hm_linkable = hm_linkable previous }`. Run `restoreAuthoritativeLoadHomes False` in `beforeModule` (`GhcPipeline.hs:6363–6371`) and `restoreAuthoritativeLoadHomes True` after `load'` (`GhcPipeline.hs:6700–6732`).
 
 3. **Question 3 (Compositional acceptance — `ARGON-W1-20`)**:
    - Upgrade `MixedBashInputsCase` in [`RequestInputsTest.hs`](../../../bridge/haskell/test-source-boot/RequestInputsTest.hs) (`lines 2553–2559`, `3048–3209`) so `check` inspects `completedCompilerWorldCompletion` (`worldCellSourceSelection`, `worldCellExactImports`, `worldCellTypeInterfaces`) and `pprOriginalReferences` on both cold (`0`) and warm (`1`) iterations across all four boundaries:
@@ -174,9 +165,10 @@ projectWorldImportBasis mGraph basis = do
               visit (Set.insert owner seen) (edges ++ rest)
             Just (AdmittedPhysicalSource _ _ _ _ edges) -> do
               let validChild child = case Map.lookup child candidates of
+                    Just AdmittedDeclarationFacade{} -> True
                     Just AdmittedPhysicalSource{} -> True
                     Just AdmittedSourcelessOriginal{} -> True
-                    _ -> False
+                    Nothing -> False
               unless (all validChild edges)
                 (Left "qualified source imports an unvalidated home owner")
               visit (Set.insert owner seen) (edges ++ rest)
@@ -194,73 +186,118 @@ projectWorldImportBasis mGraph basis = do
 
 ---
 
-### 2.2 Question 2: Phase-Persistent `HomeModInfo` / `hm_details` Ownership (`ARGON-W1-19`)
+### 2.2 Question 2: Phase-Persistent `HomeModInfo` / `hm_details` Ownership (`ARGON-W1-19`, Revised)
 
-#### Why `Tidepool.Effects.Core` Failed on `Declaration for lines` After `Tidepool.Data.Text.lines` Forced Cleanly
-1. **`Tidepool.Data.Text`'s own `HomeModInfo` (`details=234`) is healthy**:
-   `hydrateOriginalInterfaces` ([`ExactHydration.hs:1819–1853`](../../../bridge/haskell/src/Tidepool/ExactHydration.hs)) ties `knotted` with `withDetails` (which inserts all `pending` modules, including `Tidepool.Data.Text`, into `hsc_HPT knotted`). In the diagnostic replay (`argon-w1-13-diagnostic-replay.log:9408–9410`), `Tidepool.Effects.Core`'s `typedEnv` held `details=234` for `Tidepool.Data.Text`, and forcing `realIdUnfolding` of `Tidepool.Data.Text.lines` succeeded (`chars=127`).
-2. **The failing `Declaration for lines` is `Tidepool.Prelude.lines`, whose `HomeModInfo` in `hsc_HPT` was replaced by GHC Make**:
-   - `Tidepool.Prelude` ([`Prelude.hs:428–430`](../../../bridge/haskell/lib/Tidepool/Prelude.hs)) defines `lines = T.lines` with `{-# INLINE lines #-}`.
-   - `Tidepool.Effects.Core` (`Tidepool/Effects/Core.hs:962`) imports `Tidepool.Prelude` and calls `lines src`.
-   - During `load'` ([`GhcPipeline.hs:6762`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs)), `Tidepool.Prelude` compiles right before `Tidepool.Effects.Core`. In `T_HscPostTc` (`GhcPipeline.hs:6640–6663`), `hscTidy` produces an eager `ModDetails` (`pendingDetails pending`), `retainLoaded` stores `finalized` (with that eager `ModDetails` in `finalizedHomeModInfo`) into `finalizedModulesRef` (`line 6470`), and `T_HscPostTc` returns `HscUpdate skinny` to GHC Make.
-   - Inside GHC Make (`hscIncrementalCompile`), receiving `HscUpdate skinny` (or on a warm run, seeing `UpToDate` in `loadCache` at `line 6739`) triggers `initModDetails phaseEnv skinny` (`initIfaceCheck (text "upsweep") phaseEnv (typecheckIface skinny)`). Make's `phaseEnv` is Make's internal upsweep environment: Make pruned its `hsc_HPT` to `loadGraph` (excluding `pvDownsweepExcludes` such as `Tidepool.Data.Text`), and `beforeModule` in `T_Hsc` (`line 6578`) only mutated a local `Session` `IORef`, never Make's `phaseEnv`.
-   - When `Tidepool.Effects.Core` enters `T_Hsc` (`line 6564`), Make passes `phaseEnv` containing Make's interface-only `HomeModInfo` for `Tidepool.Prelude` (whose `hm_details` is closed over Make's un-restored `phaseEnv` lacking `Tidepool.Data.Text`).
-   - `beforeModule` (`GhcPipeline.hs:6456–6464`) runs `cpBeforeModule` (`restoreWorldImportBasis`), which puts `Tidepool.Data.Text` into `Tidepool.Effects.Core`'s `HscEnv`, **but never replaces Make's interface-only `HomeModInfo` for `Tidepool.Prelude` in `hsc_HPT` with the authoritative `finalizedHomeModInfo` from `finalizedModulesRef` (or `selectedLoadHomes`)!**
-   - Consequently, when `hscSimplify` on `Tidepool.Effects.Core` (`line 6638`) inlines `Tidepool.Prelude.lines`, forcing `Tidepool.Prelude`'s `hm_details` runs Make's `typecheckIface` thunk in Make's un-restored `phaseEnv`, where `main:Tidepool.Data.Text` is not loaded.
+Astra's disposition ([`wave-1-repair-response.md:279–320`](../astra/wave-1-repair-response.md)) and the compiler-oracle review (`W1-19-REVIEW.md`) identified three real flaws in the initial `ARGON-W1-19` sketch:
+1. `GHC.Core.Ppr.ppr` on `CoreUnfolding` suppresses `uf_tmpl` unless `isStableSource src && not (sdocSuppressUnfoldings ctx)`, so the 127-character `W113DIAG` output did not force `uf_tmpl` of `Tidepool.Data.Text.lines`.
+2. Blanket replacement of `selectedLoadHomes` (`validatedMemo` / `acceptedCandidates`) overwrites Make-retied `hm_details` in `SourceBootCases.lazySourceBackedge`, `candidateDeferredSourceBackedge`, and `candidateDeferredAcyclicSourceBackedge` ([`SourceBootCases.hs:7623–7805`](../../../bridge/haskell/test-source-boot/SourceBootCases.hs)), where a `validatedMemo` dependency's interface hash is unchanged while Make reties its current `hm_details` from `Int` to `Bool`.
+3. The `_ -> home` fallback in `mergeAuthoritativeHome` silently overwrites a present `HomeModInfo` on unit, `mi_hsc_src`, or `mi_iface_hash` mismatch instead of refusing.
 
-#### Why Existing Post-`load'` Restoration (`GhcPipeline.hs:6790–6825`) Missed This
-- Lines `6802–6825` already noted `-- Make can replace a successful source home with an interface-only details knot`, but:
-  1. It only ran **after** `load'` completed (`line 6805`), never inside `beforeModule` (`lines 6456–6464`) between modules in `load'`.
-  2. At `lines 6793–6799`, `restoreMemoHome` did `case lookupHpt homes name of Just _ -> homes`, which **kept Make's poisoned `UpToDate -> initModDetails` knot** for every warm `validatedMemo` / `canonicalHomes` module in `loadGraph` instead of restoring `selectedLoadHomes`!
-  3. Lines `6805–6825` were gated on `when (pvWorldOnly variant)`, even though non-World `ExactScope` / session runs also use `pvDownsweepExcludes`.
+All three points are accepted. Below is the exact evidence from the pinned GHC 9.12.2 `.hi` files and `GhcPipeline.hs`'s existing load plan that resolves all three.
 
-#### Exact Owner-Level Repair (`GhcPipeline.hs:6440–6465`, `6790–6825`)
+#### 1. Why `Tidepool.Prelude.lines` (Not `Tidepool.Data.Text.lines`) Is the Failing `typecheckIface` Closure
+- **How to force `uf_tmpl` directly if a diagnostic probe is ever needed**:
+  Because `Tidepool.Data.Text.lines` ([`Tidepool/Data/Text.hs:285–295`](../../../bridge/haskell/lib/Tidepool/Data/Text.hs)) has no `INLINE` pragma (`uf_src = VanillaSrc`) and `defaultSDocContext` sets `sdocSuppressUnfoldings = True`, forcing `uf_tmpl` requires extracting `maybeUnfoldingTemplate (realIdUnfolding identifier)` and rendering that `CoreExpr` with `(defaultSDocContext { sdocSuppressUnfoldings = False })` while logging `nameModule (idName identifier)` for both `Tidepool.Data.Text.lines` and `Tidepool.Prelude.lines`.
+- **Why pinned GHC 9.12.2's `tcIfaceGlobal` unfolding already proves `Tidepool.Prelude.lines` is the failing closure**:
+  - Inspecting `tcIfaceGlobal` (`tcIfaceFamInst4` in pinned `GHC/IfaceToCore.hi`) and `GHC.Driver.Env.$wlookupType` (`GHC/Driver/Env.hi`) via `ghc --show-iface` shows the exact lookup order inside `typecheckIface`:
+    1. `tcIfaceGlobal` checks `if_rec_types` (`KnotVars` from `hsc_type_env_vars`).
+    2. When `if_rec_types` returns `Nothing`, `$svia_external` calls `GHC.Driver.Env.$wlookupType` on `ue_home_unit_graph` (**`hsc_HPT` of the `HscEnv` passed to `initIfaceCheck`**).
+    3. When `GHC.Driver.Env.$wlookupType` finds the `Name`'s module in `hsc_HPT`, it returns `Just thing` from that home's `md_types (hm_details hmi)` and **never** calls `GHC.Iface.Load.importDecl1`.
+    4. **Only** when `GHC.Driver.Env.$wlookupType` returns `Nothing` (meaning `main:Tidepool.Data.Text` is **absent from `hsc_HPT`** of the `HscEnv` captured by that `initIfaceCheck` thunk) does `$svia_external` call `GHC.Iface.Load.importDecl1`, which fails with `attempting to use module ‘main:Tidepool.Data.Text’ which is not loaded`.
+  - In `hydrateOriginalInterfaces` ([`ExactHydration.hs:1819–1853`](../../../bridge/haskell/src/Tidepool/ExactHydration.hs)), `knotted = withDetails recursiveDetails` installs every `pending` module — including `Tidepool.Data.Text` (`W113DIAG hydrate-knot ... text-hpt=Just "Tidepool.Data.Text"`) — into `hsc_HPT knotted` before calling `initIfaceCheck`. Any reference inside `Tidepool.Data.Text`'s own `ModDetails` (`details=234`) to another binder in `main:Tidepool.Data.Text` (such as `lines`'s worker loop) therefore hits `GHC.Driver.Env.$wlookupType` in `hsc_HPT knotted` and never calls `importDecl1`.
+  - Conversely, in `argon-w1-13-first-error.txt:36–47`, the failure fires during `T_HscPostTc` (`hscSimplify`) of **`Tidepool.Effects.Core`**, which imports `Tidepool.Prelude` ([`eval_prep.rs:158`](../../../bridge/mcp/src/eval_prep.rs)) and calls `let ls = lines src` in `insertAfter` ([`effect_defs.rs:1184`](../../../bridge/mcp/src/effect_defs.rs)). `Tidepool.Prelude.lines` ([`Prelude.hs:428–430`](../../../bridge/haskell/lib/Tidepool/Prelude.hs): `lines = T.lines`, `{-# INLINE lines #-}`) has `Declaration for lines` / `Unfolding of lines` referencing `main:Tidepool.Data.Text.lines`.
+  - When `Tidepool.Prelude` finished `T_HscPostTc` earlier in the same `load'` ([`GhcPipeline.hs:6569–6570`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs)), `retainLoaded` stored `Tidepool.Prelude`'s eager `hscTidy` `finalizedHomeModInfo` in `finalizedModulesRef` and returned `HscUpdate skinny` to GHC Make. Make then called `initModDetails phaseEnv skinny` (`initIfaceCheck (text "upsweep") phaseEnv (typecheckIface skinny)`) using Make's internal `phaseEnv` — whose `hsc_HPT` Make had pruned at the start of `load'` to `loadGraph` (excluding `pvDownsweepExcludes` such as `Tidepool.Data.Text`). Because `beforeModule` (`GhcPipeline.hs:6363–6371`) did not restore `finalizedModulesRef` before `Tidepool.Effects.Core` ran, `Tidepool.Effects.Core` inherited Make's `HomeModInfo` for `Tidepool.Prelude`.
 
-In `runCompileCycle`, GHC Make (`load'`) may contribute `hm_linkable` when a backend phase runs, but must never replace the authoritative `hm_iface` / `hm_details` owned by `selectedLoadHomes` (`validatedMemo` + `canonicalHomes`), `acceptedCandidates` (in `certifiedEnv`), or `finalizedModulesRef`:
+#### 2. Which Existing Load-Plan Evidence Distinguishes Authoritative Ordinary Details from Make-Owned `SOURCE` Reties
+`runCompileCycle` **already computes** the exact partition between Make-owned `SOURCE` reties and ordinary modules at [`GhcPipeline.hs:6212–6221`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`lines 6305–6316` in the Bash checkout):
+```haskell
+loadDependencies = sourceLoadDependencyGraph modGraphRaw
+...
+-- SOURCE importers, including transitive users of their types, need
+-- Make to tie their details against the current ordinary homes. Keep
+-- affected dependents and their dependencies in the existing plan.
+bootKeys = Set.fromList [mkNodeKey node
+  | node@(ModuleNode _ summary) <- mgModSummaries' (cpLoadGraph originalPlan)
+  , ms_hsc_src summary == HsBootFile]
+sourceDependents = reverseDependencyClosure loadDependencies bootKeys
+```
+- **Why `sourceDependents` is the exact `SOURCE`-retie boundary**:
+  - `loadDependencies` (`sourceLoadDependencyGraph modGraphRaw`, `GhcPipeline.hs:4765–4778`) includes all downsweep edges (`nodeDependencies False`), all textual and `{-# SOURCE #-}` edges (`sourceImportNodeKeys`), and `(HsBootFile <-> HsSrcFile)` sibling pairs.
+  - `bootKeys` is the set of `HsBootFile` nodes in `cpLoadGraph originalPlan`.
+  - `sourceDependents = reverseDependencyClosure loadDependencies bootKeys` is the complete transitive set of `NodeKey`s in `modGraphRaw` that depend (directly or transitively) on an `HsBootFile`.
+  - In `lazySourceBackedge`, `candidateDeferredSourceBackedge`, and `candidateDeferredAcyclicSourceBackedge` ([`SourceBootCases.hs:7623–7805`](../../../bridge/haskell/test-source-boot/SourceBootCases.hs)), `LazyBackedgeTarget.hs-boot` is in `bootKeys`, so `LazyBackedgeTarget`, `LazyBackedgeDependency`, and (in the transitive case) `LazyBackedgeRelay` are all in `sourceDependents`. Make owns retying their `hm_details` in `hsc_HPT` (`Note [Rehydrating Modules]`), while `CompletedModuleVersion` retains the prior `HomeModInfo`.
+  - Conversely, define:
+    ```haskell
+    sourceDependentOwners = Set.fromList
+      [ ms_mod summary
+      | node@(ModuleNode _ summary) <- mgModSummaries' modGraphRaw
+      , mkNodeKey node `Set.member` sourceDependents ]
+    ```
+    Any ordinary module (`ms_hsc_src summary == HsSrcFile`) whose `ms_mod` is **not** in `sourceDependentOwners` (which is **every** module when `Set.null bootKeys`, including all `pvWorldOnly` runs and all acyclic non-`SOURCE` modules) has **zero** `HsBootFile` dependencies to retie. Any `HomeModInfo` that Make installs in `phaseEnv` for such a module (via `HscUpdate -> initModDetails phaseEnv skinny` on a fresh compile, or `UpToDate -> rehydrateMod` from `loadCache` on a warm compile) is merely an un-restored `phaseEnv` interface knot, never a `SOURCE` retie.
+- **Note on `acceptedCandidates`**:
+  `acceptedCandidates` already has its own post-load verification and HPT installer in `plan.cpAfterLoad` (`GhcPipeline.hs:6238–6256`, which checks `CandidateLoadForExecution` linkables before calling `installPreparedInterface name hmi`). It should not be mixed into the ordinary source-home restoration helper.
 
-1. **Define one authoritative HPT restoration helper in `runCompileCycle` (`around GhcPipeline.hs:6450`)**:
+#### 3. Exact Validated Restoration Helper (Preserving Mismatch Refusals and `SOURCE` Reties)
+Look at the existing post-`load'` World restoration loop at [`GhcPipeline.hs:6712–6732`](../../../bridge/haskell/src/Tidepool/GhcPipeline.hs) (`lines 6805–6825` in the Bash checkout):
+```haskell
+-- Make can replace a successful source home with an interface-only
+-- details knot. World completion retains the actual finalized source
+-- owner before any declaration or native consumer observes it.
+when (pvWorldOnly variant) $ do
+  finalized <- liftIO (readIORef finalizedModulesRef)
+  ...
+```
+That block already knew Make replaces a source home with an interface-only `details` knot and already enforced strict mismatch refusal (`sameWorldCellHome previous home && mi_hsc_src (hm_iface previous) == HsSrcFile`), but it had two gaps: (a) it only ran **after** `load'` finished, never inside `beforeModule` (`GhcPipeline.hs:6363–6371`) before downstream modules in the same `load'` (like `Tidepool.Effects.Core`), and (b) for warm non-`sourceDependentOwners` modules in `selectedLoadHomes`, `restoreMemoHome` (`GhcPipeline.hs:6700–6704`) kept Make's `Just _` knot when Make rehydrated `UpToDate` entries from `loadCache`.
+
+1. **Define one validated restoration helper in `runCompileCycle` (`around GhcPipeline.hs:6360`)**:
    ```haskell
-   let candidateHomes = Map.fromList
-         [ (mi_module (hm_iface hmi), hmi)
-         | name <- Map.keys acceptedCandidates
-         , Just hmi <- [lookupHpt (hsc_HPT certifiedEnv) name] ]
-       mergeAuthoritativeHome home homes =
-         let name = moduleName (mi_module (hm_iface home))
-             selected = case lookupHpt homes name of
-               Just previous
-                 | mi_module (hm_iface previous) == mi_module (hm_iface home)
-                 , mi_hsc_src (hm_iface previous) == mi_hsc_src (hm_iface home)
-                 , mi_iface_hash (mi_final_exts (hm_iface previous))
-                     == mi_iface_hash (mi_final_exts (hm_iface home))
-                 , let linkable = hm_linkable previous
-                 , isJust (homeMod_bytecode linkable) || isJust (homeMod_object linkable) ->
-                     home { hm_linkable = linkable }
-               _ -> home
-         in addToHpt homes name selected
-       restoreAuthoritativeLoadHomes environment = do
+   let sourceDependentOwners = Set.fromList
+         [ ms_mod summary
+         | node@(ModuleNode _ summary) <- mgModSummaries' modGraphRaw
+         , mkNodeKey node `Set.member` sourceDependents ]
+       ordinarySourceSummaries = Map.fromListWith (++)
+         [ (ms_mod summary, [summary])
+         | ModuleNode _ summary <- mgModSummaries' modGraphRaw
+         , ms_hsc_src summary == HsSrcFile ]
+       mismatchFailure owner
+         | pvWorldOnly variant = toException WorldCellCorrupt
+         | otherwise = toException (CompletedModuleHomeMismatch owner)
+       restoreAuthoritativeHome installMissing environment (name, home) = do
+         let iface = hm_iface home
+             owner = mi_module iface
+             summaries = Map.findWithDefault [] owner ordinarySourceSummaries
+         unless (name == moduleName owner && mi_hsc_src iface == HsSrcFile
+             && moduleUnit owner == homeUnitAsUnit (hsc_home_unit environment)
+             && (not (pvWorldOnly variant) || length summaries == 1)) $
+           throwIO (mismatchFailure owner)
+         case lookupHpt (hsc_HPT environment) name of
+           Nothing
+             | installMissing ->
+                 pure (hscUpdateHPT (\table -> addToHpt table name home) environment)
+             | otherwise ->
+                 pure environment
+           Just previous -> do
+             unless (sameWorldCellHome previous home
+                 && mi_hsc_src (hm_iface previous) == HsSrcFile) $
+               throwIO (mismatchFailure owner)
+             if owner `Set.member` sourceDependentOwners
+               then pure environment
+               else pure (hscUpdateHPT (\table ->
+                 addToHpt table name home { hm_linkable = hm_linkable previous }) environment)
+       restoreAuthoritativeLoadHomes installMissing environment = do
          completed <- readIORef finalizedModulesRef
-         let finalizedHomes = Map.fromList
-               [ (mi_module (hm_iface home), home)
-               | product' <- Map.elems completed
-               , let home = finalizedHomeModInfo product' ]
-             authoritative = Map.unions [finalizedHomes, selectedLoadHomes, candidateHomes]
-         pure (hscUpdateHPT (\homes -> foldr mergeAuthoritativeHome homes (Map.elems authoritative)) environment)
+         let finalizedByName = Map.map finalizedHomeModInfo completed
+             memoByName = Map.fromList
+               [ (moduleName owner, home)
+               | (owner, home) <- Map.toAscList selectedLoadHomes
+               , moduleName owner `Map.notMember` acceptedCandidates ]
+             authoritative = Map.union finalizedByName memoByName
+         foldM (restoreAuthoritativeHome installMissing) environment (Map.toAscList authoritative)
    ```
-2. **Call `restoreAuthoritativeLoadHomes` at the start of `beforeModule` (`GhcPipeline.hs:6456–6464`)**:
-   ```haskell
-   beforeModule summary = do
-     completed <- liftIO (readIORef finalizedModulesRef)
-     currentPhase <- getSession >>= liftIO . restoreAuthoritativeLoadHomes
-     setSession currentPhase
-     let selected owner = do
-           product' <- Map.lookup (moduleName owner) completed <|> Map.lookup (moduleName owner) memoPhaseProducts
-           home <- lookupHpt (hsc_HPT currentPhase) (moduleName owner)
-           guard (mi_module (hm_iface home) == owner)
-           pure (product',home)
-     cpBeforeModule plan (ModulePhaseInputs selected selectedCanonicalInterfaces) summary
-   ```
-3. **Call `restoreAuthoritativeLoadHomes` at the post-`load'` barrier (`GhcPipeline.hs:6790–6825`)**:
-   - Replace the buggy `restoreMemoHome` (`Just _ -> homes` at `lines 6793–6799`) with `restoreAuthoritativeLoadHomes`, while keeping the `when (pvWorldOnly variant)` invariant check on `finalizedModulesRef` (`lines 6805–6825`).
+2. **Call `restoreAuthoritativeLoadHomes False` at the start of `beforeModule` (`GhcPipeline.hs:6363–6371`)**:
+   - With `installMissing = False`, `beforeModule` only touches homes already present (`Just previous`) in `hsc_HPT currentPhase`: it validates `sameWorldCellHome previous home && mi_hsc_src (hm_iface previous) == HsSrcFile`, preserves Make's retied `hm_details` when `owner `Set.member` sourceDependentOwners`, and replaces Make's interface-only `initModDetails phaseEnv` knot with the authoritative `finalizedByName` / `memoByName` `HomeModInfo` (preserving `hm_linkable previous`) when `owner `Set.notMember` sourceDependentOwners`. Unrelated `selectedLoadHomes` modules that are `Nothing` in `currentPhase` are not injected mid-`load'`.
+3. **Call `restoreAuthoritativeLoadHomes True` after `load'` (`GhcPipeline.hs:6700–6732`)**:
+   - With `installMissing = True`, this unifies `restoreMemoHome` and the existing `when (pvWorldOnly variant)` `finalizedModulesRef` loop: missing `selectedLoadHomes` (`Nothing`) are restored, `sourceDependentOwners` keep Make's retied `hm_details` after `sameWorldCellHome` validation, and all non-`sourceDependentOwners` in `finalizedByName ∪ memoByName` receive their authoritative `HomeModInfo` with `hm_linkable previous` after `sameWorldCellHome` validation.
 
 ---
 
