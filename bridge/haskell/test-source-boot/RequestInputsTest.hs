@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
@@ -175,7 +175,7 @@ import Tidepool.OwnedInputTransport (OriginalInputKind(..), inputImageDigest, in
 import Tidepool.OwnedInputTransport qualified as Transport
 import Tidepool.Session (SessionScope(..), emptySessionScope, SessionModule(..), SessionModuleKind(..), Generation(..), scaffoldTargetName
   , capturedSessionInterface, capturedSessionInterfaceEvidence)
-import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), writeGenuineMetadataScope, writeGenuineCandidateManifestFor, writeGenuineAuthoredDeclarationScope, writeGenuineExecutionScope, writeGenuineExecutionScopeWithContext, writeGenuineMetadataScopeWithContext, writeGenuinePublishedScopeWithContext)
+import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), capturedPreparedNames, writeGenuineMetadataScope, writeGenuineCandidateManifestFor, writeGenuineAuthoredDeclarationScope, writeGenuineExecutionScope, writeGenuineExecutionScopeWithContext, writeGenuineMetadataScopeWithContext, writeGenuinePublishedScopeWithContext)
 import Tidepool.ModuleCandidates (readModuleCandidates, candidateModule, candidateGroups, candidateExecutionSource)
 import Tidepool.Test.CandidateCodec (CandidateCodecCase(..), writeCandidateCodecFixture)
 import Tidepool.Test.FixturePacket (PacketProducer(..), completedPacketOutput, newPacketDirectory, runPacketProducer, issueCodecFixturePacket)
@@ -2184,6 +2184,35 @@ worldFixtureReachableBlocks roots pairs = do
   pure (Map.toAscList (Map.restrictKeys available selected))
 
 -- Mutation data only: positive content addresses always come from Materializer.
+-- Deliberately malformed decoder DATA: remove one TYPE association from an
+-- already admitted issuer parcel. Remaining binding facts and byte custody are
+-- unchanged; the structural HAMT writer does not issue a compiler selection.
+omitBashTypePrimary :: FilePath -> String -> BS.ByteString -> IO BS.ByteString
+omitBashTypePrimary work omitted parcel = do
+  (context,primary,rows,durable,pairs,lexicalRoot) <- decode parcel >>= \term -> case term of
+    TList [context,TBytes primary,TList rows,durable,TList entries,lexicalRoot] -> do
+      pairs <- forM entries $ \entry -> case entry of
+        TList [TBytes cid,TBytes body] -> pure (cid,body)
+        _ -> fail "Bash TYPE control needs genuine block pairs"
+      pure (context,primary,rows,durable,pairs,lexicalRoot)
+    _ -> fail "Bash TYPE control needs a genuine issuer parcel"
+  original <- worldFixtureHamtRows pairs primary
+  remaining <- fmap concat $ forM original $ \(owner,reference) -> do
+    unit <- worldFixtureField "unit" owner
+    name <- worldFixtureField "module" owner
+    cid <- worldFixtureLink reference
+    pure [TList [unit,name,TBytes cid] | (unit,name) /= (TString "main",TString (T.pack omitted))]
+  unless (length remaining + 1 == length original) (fail "Bash TYPE control omitted another owner count")
+  path <- issueCodecFixturePacket work "world-primary-maps.cbor" (encode
+    (TList [TString "TPCODECFIXTURE1",TString "world-primary-maps",TList [TList [TList remaining]]]))
+  (root,added) <- BS.readFile path >>= decode >>= \term -> case term of
+    TList [TList [TBytes root,TList entries]] -> pure (root,entries)
+    _ -> fail "Bash TYPE control needs one canonical malformed map"
+  let retainedRows = [row | row@(TList [TList (TString unit:TString name:_),_]) <- rows
+        , (unit,name) /= ("main",T.pack omitted)]
+      blockEntries = [TList [TBytes cid,TBytes body] | (cid,body) <- pairs]
+  pure (encode (TList [context,TBytes root,TList retainedRows,durable,TList (added ++ blockEntries),lexicalRoot]))
+
 worldFixtureCID :: BS.ByteString -> IO BS.ByteString
 worldFixtureCID body = do
   digestBytes <- hexBytes (show (Crypto.hash body :: Crypto.Digest Crypto.Blake2b_256))
@@ -2559,15 +2588,25 @@ withCapturedWorldContext use = withTiming $ withScratch $ \work ->
 -- The lower compiler probe intentionally stops before certification; it tests
 -- TYPE/Name preservation, never executable readiness or exchange permissions.
 worldCarriedImportTypes :: IO ()
-worldCarriedImportTypes = worldCarriedImportFixture False
+worldCarriedImportTypes = worldCarriedImportFixture CarriedTypeCase
 
 worldCarriedLiteralBash :: IO ()
-worldCarriedLiteralBash = worldCarriedImportFixture True
+worldCarriedLiteralBash = worldCarriedImportFixture CarriedBashCase
 
-worldCarriedImportFixture :: Bool -> IO ()
-worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
+worldBashMixedInputs :: IO ()
+worldBashMixedInputs = worldCarriedImportFixture MixedBashInputsCase
+
+data CarriedImportFixtureCase = CarriedTypeCase | CarriedBashCase | MixedBashInputsCase
+  deriving (Eq)
+
+data BashInputOutcome = BashInputAccepted | BashInputUnsupported | BashInputTypeRefused | BashInputSourceRefused
+  deriving (Eq)
+
+worldCarriedImportFixture :: CarriedImportFixtureCase -> IO ()
+worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
   bracket (newIORef []) (\owners -> readIORef owners >>= mapM_ hClose) $ \handles -> do
-    let rootA = work </> "producer"
+    let literalBash = fixtureCase /= CarriedTypeCase
+        rootA = work </> "producer"
         rootB = work </> "consumer"
         definingNames = ["CanonicalPartial", "CanonicalPartialConsumer"]
         facadeNames = ["CanonicalPartialFacade", "CanonicalPartialFacadeAgain"]
@@ -2754,6 +2793,105 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
               "retainedLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
             unless (isJust (completedCompilerWorldCompletion quoted))
               (fail "source-less literal Bash lost its completed World owner")
+          when (fixtureCase == MixedBashInputsCase) $ do
+            libraryFiles <- captureWorldSourceFiles libraryRoot libraryRoot
+            effectsFiles <- captureWorldSourceFiles effectsRoot effectsRoot
+            let omittedLibrary = map (BS8.unpack . fst) libraryFiles
+                quoted = "boundaryLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
+                direct = "boundaryLiteral = [bash|$VAR `literal`|]"
+                directImport = "import Tidepool.QQ.Bash (bash)"
+                actualOwner name = mkModule (stringToUnit "main") (mkModuleName name)
+                allSelected selected = forM_ ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"] $ \name ->
+                  unless (isJust (worldOriginalReferenceFor selected (actualOwner name)))
+                    (fail ("Bash control lost its selected Original premise: " ++ name))
+                check label context disk replacements extra expression expected inspect = do
+                  let directory = rootB </> label
+                  createDirectory directory
+                  (inputPath,_) <- writeWorldCellAdmissionPacketEditingSources handles directory producer profile context
+                    (effectsFiles ++ extra) (if disk then [] else omittedLibrary) replacements
+                  selectedOwner <- newExactInputOwner
+                  outcome <- try $ do
+                    selected <- readWorldInputsWithOwner selectedOwner inputPath
+                    inspect selected
+                    runScope (pure ()) $ \currentCompiler -> do
+                      selectedReference <- scopedEnsureWorld currentCompiler
+                        (ExactInputsRequest (worldInputsIdentity selected) (CompleteExactInputs inputPath)) >>= requireReady
+                      forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
+                        let caseLabel = "attempt-" ++ show iteration
+                        (_,counts,diagnostics) <- captureDiagnosticsWithCounters [("world.cell.qualified_source_owners",32)] $
+                          compileDeclaration currentCompiler selected selectedReference directory template Nothing
+                            caseLabel (401 + fromIntegral iteration) expression
+                        when (expected == BashInputAccepted && disk && worldHasSelectedPrimary selected ("main","Tidepool.Data.Text")) $
+                          unless (maybe False ((> 0) . sum) (capturedDiagnosticCounterValues counts "world.cell.qualified_source_owners"))
+                            (fail ("mixed Bash control never qualified its selected disk source: " ++ diagnostics))
+                  case (expected,outcome) of
+                    (BashInputAccepted,Right ()) -> pure ()
+                    (BashInputUnsupported,Left failure)
+                      | Just WorldCellUnsupported <- fromException failure -> pure ()
+                    (BashInputTypeRefused,Left failure)
+                      | Just WorldCellUnsupported <- fromException failure -> pure ()
+                      | Just WorldCellCorrupt <- fromException failure -> pure ()
+                      | Just (WorldInputsFailure WorldInputsCorrupt _) <- fromException failure -> pure ()
+                    (BashInputSourceRefused,Left failure)
+                      | Just WorldCellCorrupt <- fromException failure -> pure ()
+                      | Just WorldCellUnsupported <- fromException failure -> pure ()
+                      | isJust (sourceFailureDiagnostics failure) -> pure ()
+                    (_,Left failure) -> throwIO (failure :: SomeException)
+                    (_,Right ()) -> fail ("Bash input control accepted its refused input: " ++ label)
+                  hPutStrLn stderr ("Bash input control passed: " ++ label
+                    ++ if expected == BashInputAccepted then " (cold/warm)" else " (refused)")
+            check "carried-and-disk" carried True [] [] quoted BashInputAccepted allSelected
+            -- Ordinary exact selection deliberately omits one native owner;
+            -- lexical/type closure cannot add it back. This capture is solely
+            -- a negative control, not the positive publication's producer.
+            negativeOriginal <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+              Nothing (rootA </> "CanonicalPartialFacadeAgain.hs") [rootA,libraryRoot,effectsRoot] Nothing
+            negativeCapture <- capturePreparedFixture rootA negativeOriginal
+            let nativeNames = capturedPreparedNames negativeCapture
+            forM_ [("command","Tidepool.Command.Types"),("text","Tidepool.Data.Text")] $ \(short,name) -> do
+              unless (name `elem` nativeNames) (fail "negative Bash capture lacks its genuine native owner")
+              (_,negativeParcel) <- writeGenuineExecutionScopeWithContext (filter (/= name) nativeNames)
+                [last facadeNames] rootA negativeCapture
+              negativeLexical <- lexical [carriedLine] negativeParcel
+              forM_ [False,True] $ \disk -> do
+                let suffix = if disk then "-disk" else "-no-disk"
+                check ("missing-native-" ++ short ++ suffix) negativeLexical disk [] [] quoted BashInputUnsupported $ \selected ->
+                  unless (worldHasSelectedPrimary selected ("main",name)
+                      && isNothing (worldOriginalReferenceFor selected (actualOwner name)))
+                    (fail "ordinary exact Bash negative lost its TYPE-only premise")
+                malformed <- omitBashTypePrimary rootB name carried
+                check ("missing-type-" ++ short ++ suffix) malformed disk [] [] quoted BashInputTypeRefused $ \selected ->
+                  unless (not (worldHasSelectedPrimary selected ("main",name)))
+                    (fail "malformed TYPE control retained the omitted primary owner")
+            emptyPath <- issueCodecFixturePacket rootB "world-context-blocks.cbor" (encode
+              (TList [TString "TPCODECFIXTURE1",TString "world-context-blocks",TList [TBytes producer]]))
+            emptyParcel <- BS.readFile emptyPath >>= lexical [directImport]
+            check "fresh-direct" emptyParcel True [] [] direct BashInputAccepted $ \selected ->
+              unless (not (any (\name -> worldHasSelectedPrimary selected ("main",name))
+                  ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"]))
+                (fail "fresh Bash control borrowed a selected recipe")
+            (_,textParcel) <- writeGenuineExecutionScopeWithContext ["Tidepool.Data.Text"] [] rootA negativeCapture
+            mixedText <- lexical [directImport] textParcel
+            check "fresh-quoter-command-selected-text" mixedText True [] [] direct BashInputAccepted $ \selected ->
+              unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text"))
+                  && not (worldHasSelectedPrimary selected ("main","Tidepool.QQ.Bash"))
+                  && not (worldHasSelectedPrimary selected ("main","Tidepool.Command.Types")))
+                (fail "mixed fresh/selected Bash control lost its exact provenance premise")
+            directCarried <- lexical [directImport] parcel
+            check "local-shadowed-quoter" directCarried False [] []
+              "boundaryLiteral = let bash = undefined in [bash|literal|]" BashInputUnsupported allSelected
+            foreignContext <- lexical [carriedLine,"import qualified Foreign"] parcel
+            let foreignSource = BS8.unlines
+                  ["module Foreign (bash) where", "import Language.Haskell.TH.Quote (QuasiQuoter(..))"
+                  ,"bash :: QuasiQuoter", "bash = QuasiQuoter deny deny deny deny"
+                  ,"  where deny _ = fail \"foreign quoter must not execute\""]
+            check "foreign-quoter" foreignContext False [] [("Foreign.hs",foreignSource)]
+              "boundaryLiteral = [Foreign.bash|literal|]" BashInputUnsupported allSelected
+            forM_ [("command","Tidepool/Command/Types.hs"),("text","Tidepool/Data/Text.hs")] $ \(short,path) -> do
+              originalBytes <- maybe (fail "shadow control lacks its declared source") pure
+                (lookup (BS8.pack path) libraryFiles)
+              check ("shadowed-source-" ++ short) carried True
+                [(BS8.pack path,originalBytes <> "\n-- changed captured source\n")] [] quoted BashInputSourceRefused allSelected
           _ <- compileDeclarationWith (\completed -> do
             completion <- maybe (fail "carried import lost its World completion") pure
               (completedCompilerWorldCompletion completed)
@@ -4454,7 +4592,13 @@ writeWorldCellAdmissionPacketWithSources handles work producer profile parcelByt
 writeWorldCellAdmissionPacketOmittingSources
   :: IORef [Handle] -> FilePath -> BS.ByteString -> BS.ByteString -> BS.ByteString
   -> [(BS.ByteString,BS.ByteString)] -> [FilePath] -> IO (FilePath,BS.ByteString)
-writeWorldCellAdmissionPacketOmittingSources handles work producer profile parcelBytes extraSources omitted = do
+writeWorldCellAdmissionPacketOmittingSources handles work producer profile parcelBytes extraSources omitted =
+  writeWorldCellAdmissionPacketEditingSources handles work producer profile parcelBytes extraSources omitted []
+
+writeWorldCellAdmissionPacketEditingSources
+  :: IORef [Handle] -> FilePath -> BS.ByteString -> BS.ByteString -> BS.ByteString
+  -> [(BS.ByteString,BS.ByteString)] -> [FilePath] -> [(BS.ByteString,BS.ByteString)] -> IO (FilePath,BS.ByteString)
+writeWorldCellAdmissionPacketEditingSources handles work producer profile parcelBytes extraSources omitted replacements = do
   (primary,association,base,durable,contextBlocks,lexical) <- worldParcel parcelBytes
   acquisition <- sealWorldParcel handles (TList durable)
   (_,emptyBinding,emptyBase,_,emptyBlocks,_) <- fixture "world-context-blocks" [TBytes producer] >>= worldParcel
@@ -4466,8 +4610,12 @@ writeWorldCellAdmissionPacketOmittingSources handles work producer profile parce
   libraryRoot <- lookupEnv "TIDEPOOL_PRELUDE_DIR" >>= maybe
     (fail "missing declared renderer source resource") pure
   library <- captureWorldSourceFiles libraryRoot libraryRoot
-  let capturedFiles = sortOn fst [(name,body) | (name,body) <- captured ++ library ++ extraSources
+  let available = [(name,body) | (name,body) <- captured ++ library ++ extraSources
         , BS8.unpack name `notElem` omitted]
+  forM_ replacements $ \(name,_) -> unless (length (filter ((== name) . fst) available) == 1)
+    (fail "source replacement requires one actual captured file")
+  let changed = Map.fromList replacements
+      capturedFiles = sortOn fst [(name,Map.findWithDefault body name changed) | (name,body) <- available]
       word32 value = BS.pack [fromIntegral (value `div` (256 ^ power)) | power <- [0..3 :: Int]]
       frame bytes = word32 (BS.length bytes) <> bytes
       sources = "TPCSRC01" <> frame "world-stage-source" <> word32 1 <> word32 (length capturedFiles)
