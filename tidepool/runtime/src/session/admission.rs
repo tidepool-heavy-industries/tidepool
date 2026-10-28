@@ -2892,7 +2892,7 @@ impl RuntimeCheckedPrefixSnapshot {
         admission: &RuntimeCellAdmission,
         session: &PersistentSession,
         scope: ScopeId,
-    ) -> bool {
+    ) -> Result<bool, SessionError> {
         let private = admission
             .private_execution()
             .map(|private| private.state.lock());
@@ -2905,35 +2905,34 @@ impl RuntimeCheckedPrefixSnapshot {
         session: &PersistentSession,
         scope: ScopeId,
         private: Option<&PrivateExecutionState>,
-    ) -> bool {
+    ) -> Result<bool, SessionError> {
         let continuing = private.is_some_and(|state| {
             state.phase == PrivateExecutionPhase::Open
                 && matches!(&state.authored, PrivateAuthoredProgram::Active { admission_digest, .. }
                     if *admission_digest == admission.digest())
         });
         if !continuing {
-            return self.is_current(session, scope);
+            // Only the active authored predecessor takes semantic revalidation.
+            // Other phases retain their conservative exact key gate.
+            return Ok(self.is_current(session, scope));
         }
         let (Ok(original), Ok(source)) = (
             admission.original_source(),
             admission.world_source_reference(),
         ) else {
-            return false;
+            return Ok(false);
         };
-        session
+        let Some(association) = session
             .lib()
             .tips
             .get(&scope)
             .and_then(|tip| tip.inspection_world.as_ref())
-            .is_some_and(|association| {
-                Arc::ptr_eq(&association.world, &self.world)
-                    && session.inspection_world_base_is_current(
-                        &association.base,
-                        source,
-                        &original,
-                    )
-                    && association.base.target.matches(&admission._retained_scope)
-            })
+        else {
+            return Ok(false);
+        };
+        Ok(Arc::ptr_eq(&association.world, &self.world)
+            && session.retained_world_base_is_current(&association.base, source, &original)?
+            && association.base.target.matches(&admission._retained_scope))
     }
 
     pub fn interfaces(&self) -> impl Iterator<Item = &AdmittedValueInterface> {
@@ -3069,7 +3068,7 @@ impl RuntimeCheckedPrefix {
             session,
             scope,
             private_state.as_deref(),
-        ) {
+        )? {
             Some(super::SessionTransitionReason::PublicBaselineChanged)
         } else {
             None
@@ -3144,7 +3143,7 @@ impl RuntimeCheckedPrefix {
                 session,
                 scope,
                 private_state.as_deref(),
-            ) {
+            )? {
                 return Err(SessionError::StaleStagedDeclaration);
             }
             state.begin_running(execution)
@@ -3332,7 +3331,7 @@ impl PrivateExecutionAdmission {
             session,
             self.private_scope(),
             Some(&private_state),
-        ) {
+        )? {
             return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
         }
         state
@@ -3440,7 +3439,7 @@ impl CheckedItemBorrow {
             session,
             scope,
             private_state.as_deref(),
-        ) {
+        )? {
             return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
         }
         state
@@ -3659,7 +3658,7 @@ impl CheckedTurnCompletion {
             session,
             scope,
             private_state.as_deref(),
-        ) {
+        )? {
             return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
         }
         state
@@ -3767,9 +3766,11 @@ impl CheckedTurnCompletion {
                     .running()
                     .map(|ticket| &ticket.execution)
                     .is_none_or(|execution| !Arc::ptr_eq(execution, &self.running.execution))
-                || !state
-                    .snapshot()
-                    .is_current_predecessor(&self.prefix.admission, session, scope)
+                || !state.snapshot().is_current_predecessor(
+                    &self.prefix.admission,
+                    session,
+                    scope,
+                )?
             {
                 return Err(SessionError::StaleStagedDeclaration.into());
             }
@@ -3784,11 +3785,11 @@ impl CheckedTurnCompletion {
                 let source = self.prefix.admission.world_source_reference()?;
                 let original = self.prefix.admission.original_source()?;
                 if !Arc::ptr_eq(&association.world, predecessor)
-                    || !session.inspection_world_base_is_current(
+                    || !session.retained_world_base_is_current(
                         &association.base,
                         source,
                         &original,
-                    )
+                    )?
                 {
                     return Err(SessionError::StaleStagedDeclaration.into());
                 }
@@ -3803,6 +3804,7 @@ impl CheckedTurnCompletion {
             let refreshed = session.compile_view_key_in(scope).map(|key| {
                 let mut base = association.base.clone();
                 base.key = key;
+                base.binding_snapshot = installed.binding_snapshot().clone();
                 Arc::new(super::inspection::InspectionWorldAssociation {
                     base,
                     world: association.world.clone(),
@@ -4175,7 +4177,7 @@ impl PreparedCheckedSnapshot {
                 base: super::inspection::InspectionWorldBase {
                     scope,
                     key: key.clone(),
-                    binding_snapshot: Arc::new(visibility.source_selection.clone()),
+                    binding_snapshot: visibility.source_selection.clone(),
                     owner: session.admission_owner().clone(),
                     epoch: session.admission_owner().epoch(),
                     source,
@@ -4661,7 +4663,7 @@ impl PersistentSession {
                 .is_none_or(|original| !Arc::ptr_eq(original, execution))
             || !state
                 .snapshot()
-                .is_current_predecessor(&prefix.admission, self, scope)
+                .is_current_predecessor(&prefix.admission, self, scope)?
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
@@ -4740,7 +4742,7 @@ impl PersistentSession {
                 self,
                 scope,
                 private_state.as_deref(),
-            )
+            )?
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
@@ -4808,7 +4810,7 @@ impl PersistentSession {
                 self,
                 scope,
                 private_state.as_deref(),
-            ) {
+            )? {
                 return Err(SessionError::StaleStagedDeclaration);
             }
             if let Some(execution) = prefix.admission.private_execution() {
@@ -4856,7 +4858,7 @@ impl PersistentSession {
             })
             || !state
                 .snapshot()
-                .is_current_predecessor(&prefix.admission, self, scope)
+                .is_current_predecessor(&prefix.admission, self, scope)?
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
@@ -5041,6 +5043,7 @@ impl PersistentSession {
                         base: super::inspection::InspectionWorldBase {
                             scope,
                             key: key.clone(),
+                            binding_snapshot: visibility.source_selection.clone(),
                             owner,
                             epoch,
                             source,
@@ -5959,7 +5962,7 @@ impl PersistentSession {
             &association.base,
             &execution.compiler_basis.source,
             &execution.original_source()?,
-        ) {
+        )? {
             return Err(SessionError::WorldCellPublicationBaseStale);
         }
         Ok(association)
@@ -6623,6 +6626,11 @@ impl PersistentSession {
                             base: super::inspection::InspectionWorldBase {
                                 scope: private_scope,
                                 key,
+                                binding_snapshot: Arc::new(
+                                    self.bindings()
+                                        .scope_snapshot(self.scope_tree(), private_scope)
+                                        .map_err(SessionError::InvalidPublicBindingPromotion)?,
+                                ),
                                 owner: prepared.owner.clone(),
                                 epoch: prepared.owner_epoch,
                                 source: facts.source.clone(),

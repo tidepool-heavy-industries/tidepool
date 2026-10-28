@@ -626,7 +626,7 @@ pub struct PublicVisibilitySnapshot {
     pub machine_incarnation: Option<SessionId>,
     pub bindings: Vec<(String, SessionVarId)>,
     pub source_instances: Vec<SourceLeaseKey>,
-    pub source_selection: tidepool_codegen::binding_table::BindingScopeSnapshot,
+    pub source_selection: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
 }
 
 /// Exact runtime issuing owner and incarnation. Epoch changes fence all held work.
@@ -661,29 +661,67 @@ pub struct PublicationSemanticBase {
     private_view: PublicationViewWitness,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(super) enum PublicationViewWitness {
     Finite([u8; 32]),
     World {
         key: persistent::CompileViewKey,
+        binding_snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
         logical: [u8; 32],
     },
 }
 
+impl PartialEq for PublicationViewWitness {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Finite(a), Self::Finite(b)) => a == b,
+            (
+                Self::World {
+                    key: a,
+                    binding_snapshot: issued,
+                    logical: x,
+                },
+                Self::World {
+                    key: b,
+                    binding_snapshot: observed,
+                    logical: y,
+                },
+            ) => {
+                x == y
+                    && (a == b
+                        || a.matches_revalidated_bindings(b, issued, || {
+                            Ok::<_, std::convert::Infallible>(observed.as_ref())
+                        })
+                        .unwrap_or_else(|never| match never {}))
+            }
+            _ => false,
+        }
+    }
+}
+impl Eq for PublicationViewWitness {}
+
 impl PublicationViewWitness {
-    fn is_current(&self, session: &PersistentSession, scope: ScopeId) -> bool {
+    fn is_current(
+        &self,
+        session: &PersistentSession,
+        scope: ScopeId,
+    ) -> Result<bool, SessionError> {
         match self {
-            Self::Finite(digest) => session.compile_view_digest_in(scope) == Some(*digest),
-            Self::World { key, logical } => {
-                session.compile_view_key_in(scope).as_ref() == Some(key)
+            Self::Finite(digest) => Ok(session.compile_view_digest_in(scope) == Some(*digest)),
+            Self::World {
+                key,
+                binding_snapshot,
+                logical,
+            } => Ok(
+                session.retained_world_key_is_current(scope, key, binding_snapshot)?
                     && session.has_lib()
                     && session
                         .lib()
                         .tips
                         .get(&scope)
                         .and_then(|tip| tip.inspection_world.as_ref())
-                        .is_some_and(|association| association.world.logical_id() == logical)
-            }
+                        .is_some_and(|association| association.world.logical_id() == logical),
+            ),
         }
     }
 

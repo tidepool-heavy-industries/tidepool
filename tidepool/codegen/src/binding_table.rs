@@ -97,12 +97,22 @@ impl BindingScopeWitness {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum BindingScopeMutationError {
-    #[error(transparent)]
-    Identity(#[from] BindingIdentityError),
-    #[error(transparent)]
-    Selection(#[from] BindingPromotionError),
+    Identity(BindingIdentityError),
+    Selection(BindingPromotionError),
+}
+
+impl From<BindingIdentityError> for BindingScopeMutationError {
+    fn from(error: BindingIdentityError) -> Self {
+        Self::Identity(error)
+    }
+}
+
+impl From<BindingPromotionError> for BindingScopeMutationError {
+    fn from(error: BindingPromotionError) -> Self {
+        Self::Selection(error)
+    }
 }
 
 /// Exact scoped binding and source-selection semantics for admission and
@@ -1684,7 +1694,16 @@ impl BindingTable {
     ) -> Result<(SessionVarId, Arc<BindingScopeSnapshot>), BindingScopeMutationError> {
         self.validate_bind_in(scope, &entry)?;
         self.validate_source_domain_selection_in(tree, scope)?;
-        self.validate_capture_capacity(usize::from(!self.live.contains_key(&entry.id)), false)?;
+        // A fresh HOST bind may be immediately rolled back in this checkout.
+        // This local budget is not a reservation for arbitrary future disposal.
+        self.validate_capture_capacity(
+            if self.live.contains_key(&entry.id) {
+                0
+            } else {
+                2
+            },
+            false,
+        )?;
         let selection = self
             .source_selection
             .get(&scope)
