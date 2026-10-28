@@ -3,7 +3,8 @@
 Status: partial implementation joined at `35079040ef`; shared lifecycle and
 ordinary-abandonment interface held for paired design review. The finite compiler
 work repair in 2.2.1 is joined and independently accepted at `bdc05191fc`.
-See the [replacement review](../../reviews/astra/runtime-replacement-review-1a95.md)
+The bounded HostInputCustody representation parcel is released separately below.
+See the [interface review](../../reviews/astra/runtime-interface-review-96a53.md)
 and [live evidence](../../wave-1-checkpoint.md). Older source anchors below are
 planning context, not evidence that a proposed API exists.
 Parent: [Epic 2](../EPIC.md).
@@ -83,16 +84,27 @@ API before implementation:
   abandoned writes or the inventory of externally held leases.
   Define exact live-scope staging retirement using the existing
   `retire_binding_owner_settled` machinery, preserving World association, metadata,
-  visibility and independently leased backing. The public retirement wrapper drains custody; do not reenter it
-  under queue/claim locks. Keep `settle_retired_scope`'s dead-scope precondition for
-  its actual callers. Do not classify accepted writes solely from
-  `unapplied_visible_hosts`, which omits already-applied private progress.
-- Preserve callback dependencies as well as scope liveness. Binding retirement
-  already preserves leased roots, so neither blanket retention nor blanket
-  deletion follows from a category name. Test a real published display capturing
-  hidden private input and accepted visible HOST values, then suffix failure,
-  disposal, collection and registry-selected expansion. A literal-only callback
-  cannot discriminate this dependency boundary.
+  visibility and independently leased backing. The public retirement wrapper
+  drains custody; do not reenter it under queue/claim locks. Claiming a queued
+  write transfers its exact custody to the attempt but leaves its pending id/kind
+  until successful settlement. Keep `settle_retired_scope`'s dead-scope contract,
+  including that pending accounting, for its actual callers. Completed values are
+  CertifiedPrivateValueWrite records, including authored captures, not pending
+  mounts; give completed-owner retirement its own authenticated operation.
+  Preserve confirmed per-write progress and unsettled claimed writes across
+  recoverable refusal as well as fault. A retry must neither repeat a retired
+  effect nor require its deleted binding entry. A remaining pending id may belong
+  to an in-flight cleanup claim, not an external lease. Do not classify accepted
+  writes solely from `unapplied_visible_hosts`, which omits applied progress.
+- Preserve callback dependencies as well as scope liveness. DisplaySlot owns
+  CallbackExecution and RootCustody with ProgramProvenance; it does not store an
+  explicit BindingLease for every captured value. Binding retirement preserves
+  actual dependency leases, but blanket completed-values retirement needs proof
+  through the real capture and public-transfer owners. Test a published display
+  capturing hidden private input and accepted visible HOST values, then suffix
+  failure, disposal, collection and registry-selected expansion. A literal-only
+  callback cannot discriminate this boundary; no root-corruption claim follows
+  from the source layout alone.
 
 Ordinary staging cleanup must preserve held source admission and uncertain
 original/target custody. `RetireSourceAdmission` removes both the canonical record
@@ -104,10 +116,15 @@ uncertainty may coexist and require independent accounting.
 Preserve the same frozen selection on eligible publication retry and account for
 all other intent aliases. Terminal cutoff is irreversible: recoverable cleanup
 refusal restores the exact stage payload under cleanup-only authority, never
-reopens Open/Frozen work admission. Taking the stage must not invalidate a live
-checked return or continuation owner; settle that owner first under the existing
-checked-prefix/private/source lock order. Cancellation or an unconfirmed compiler
-END does not authorize abortion of Running/Parked/Capturing work.
+reopens Open/Frozen work admission. CleanupOnly must still admit settlement by the
+exact already-issued checked owner while rejecting new starts, preparations and
+HOST acceptance. Current settle_captured, active_terminal and reentry checks use
+Open; explicitly migrate their settlement/admission distinction. Define whether
+that selected completion records private cleanup inventory or discards captures,
+without admitting another item or publication. Keep failure settlement once-only;
+do not blanket-enable ordinary reentry. Settle the real owner before taking its
+stage under the existing checked-prefix/private/source lock order. Cancellation
+or unconfirmed compiler END does not authorize abortion of Running/Parked/Capturing.
 
 On native fault, retain the taken stage, exact HOST debt and partial-effect evidence
 through the outer checkout settlement or transfer them to a named retained owner.
@@ -116,6 +133,14 @@ that payload: source uncertainty does not represent every native write obligatio
 Do not invoke source-custody retention under its own issuer writer lock or retry
 mutation on the faulted machine. Settled requires actual discharge or a confirmed
 transfer, including after publication.
+
+Before dispatch, name one typed surviving-attempt slot on the canonical incarnation
+owner, its issuer and the transfer that succeeds before the actor future can be
+lost. A proposed StageRetirementAttempt captured only by that future is not a
+surviving owner. Native cleanup borrows the enrolled claim; replacement/removal
+retains the predecessor incarnation's unresolved payload. The current registry
+alias and RetainedActorExit observation API do not already provide this slot.
+Its concrete interface remains part of the stage release gate, not a new registry.
 
 ## Private issuance versus terminal close
 
@@ -220,16 +245,18 @@ pending-operation registry is needed.
 | Cell-level ParkedHoleAbortGuard and private HostInputRetirement decision path | The same affine execution obligation owns cell cleanup, including zero holes. Preserve narrow non-cell hole custody and independent public binding retirement. |
 | Dead-scope HOST receipt used as a proposed live-scope cleanup shortcut | Exact terminal staging retirement with original write/admission identity. Use reviewed non-draining binding primitives and preserve World, visibility and metadata updates. Keep settle_retired_scope only for actual dead-scope callers. |
 
-A HostInputCustody sum must remove the actual HostInputRetirement alternatives:
-background_retire, retire_private, private_lease and write, including no-op callbacks.
-Its variants preserve MountedHostInput, BindingLease and the exact public retirement
-action or private PendingHostValueWrite/PrivateHostBindingLease custody. CustodyLease
-is external-ownership accounting, not a public binding retirement capability.
-Current keep_binding already accepts the private lease before clearing custody;
-preserve that ordering and refusal behavior. There is no existing accept callback
-field to delete. Replace PrivateHostMount's whole-stage retention with shared
-admission identity plus exact per-write backing; a Weak substitution to force a
-reference count to zero is invalid.
+The [HostInputCustody representation parcel](../task-2.3-autonomous-drop-cleanup/subtask-2.3.1-guard-and-registrations/SUBTASK.md#released-hostinputcustody-representation-parcel)
+is **released** independently of stage/lifecycle work. It replaces parallel
+public/private options and no-op callbacks at the actual sole constructor while
+preserving MountedHostInput, BindingLease, the public background-retirement action
+and the private lease's exact write. Current keep_binding already accepts before
+clearing custody; preserve its ordering and refusal behavior. This parcel changes
+neither public-drop nor private-cleanup mechanisms and claims no autonomous cleanup.
+
+The later stage migration must replace PrivateHostMount's whole-stage retention
+with shared admission identity plus exact per-write backing. That change and cell
+cleanup consolidation remain held; a Weak substitution to force a reference count
+to zero is invalid. The released sum must not introduce their new lifecycle owner.
 
 ### First coherent consumer
 

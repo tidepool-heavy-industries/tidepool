@@ -1,10 +1,11 @@
 # Subtask 2.3.2 — Own checkout settlement, cleanup scheduling and shutdown
 
-Status: bounded owned-checkout foundation released after source review of
-`1a95f9761c` (production `fe31f3cd6f`). New scheduler, ordinary-disposal integration,
-shutdown ownership and dedicated-session removal retain the gates below.
+Status: owned-checkout foundation and bounded common source-action consolidation
+released after the `1a95f9761c` / `96a53dfc47` reviews (production `fe31f3cd6f`).
+New scheduler, ordinary-disposal integration, shutdown ownership and dedicated-
+session removal retain the gates below.
 Parent: [task contract](../TASK.md). Coordinate shared mechanisms with 2.2/2.3.1.
-The [current replacement review](../../../reviews/astra/runtime-replacement-review-1a95.md)
+The [current interface review](../../../reviews/astra/runtime-interface-review-96a53.md)
 separates accepted directions, source findings and implementation release.
 
 ## Systems to replace
@@ -90,7 +91,41 @@ refusal and async waiter cancellation through with_host_machine. The next real
 checkout must restore or refuse, never remain stranded Running. Verify exact
 candidate and joined results; linking or zero selected tests do not pass this gate.
 
-## Canonical coordination and source action ownership
+## Released source-action consolidation
+
+Replace the duplicate claims/sources/leases inventories and admission/uncertainty
+loops in RuntimeSourceLeaseClaim and SourceCompilerHolds with one private affine
+action. Both direct claims and RuntimeSourceCompilerTransaction consume it;
+for_publication transfers the same owner into RuntimeSourcePublicationPrerequisite.
+Delete SourceCompilerHolds as a competing inventory, retaining transaction-specific
+origin, closed and once-only hook semantics in synchronized transaction state.
+Do not add an action registry, owner counters, notifier wiring, closed queue or
+removal API in this parcel. Those need the later teardown consumer.
+
+Keep exact sources and targets independently of gate deduplication. Extension
+stages only new claims/facts, commits once after all admission succeeds, and drops
+only that delta on refusal/unwind. Preserve the original action and publication
+transfer. The common payload's ordinary release and uncertain settlement must
+replace both implementations, with actual canonical uncertainty retained before
+its claims are released. Preserve the existing issuer lock order and hook timing.
+
+This first parcel deliberately preserves lazy gate acquisition and the current
+context.settle-before-close_sink ordering. Eager gate admission would change the
+existing fencing_source_refuses_late_binding_without_retiring_custody and
+fenced_original_refuses_before_claiming_open_target refusal contracts. Holding
+claims through an arbitrary close sink is also an admission/settlement contract
+change, not needed to delete the duplicate owners. Neither eager admission nor
+complete setup-to-close quiescence is qualified by this consolidation.
+
+Compile runtime unit and affected actor/host consumers. Execute direct claim,
+compiler transaction, publication prerequisite, origin/refusal, once-only hook,
+repeated target, multi-source/shared-gate, partial-extension refusal and uncertain
+settlement controls. Include both named fencing controls and relevant pure-
+continuation actor coverage. Verify a failed extension leaves the previously
+admitted action usable and no delta claim live. Review exact production deletions;
+do not equate a renamed SourceCompilerHolds wrapper with consolidation.
+
+## Canonical coordination and later source accounting
 
 The actor registry is the shared allocation across reconstructed workbench,
 runner and cleanup access wrappers. A generic queued-checkout ticket may expose
@@ -117,15 +152,12 @@ or current incarnation. Preserve ResidentMachineAccess::sharing's non-cleanup
 roles (source, capabilities, handler support, child factory, bootstrap and image
 registry); delete its cleanup-map sharing responsibility, not those useful roles.
 
-Source action accounting is a runtime ownership migration. Direct source lease
-claims and compiler transactions already acquire canonical issuer read locks,
-but duplicate gate/source/target collection and settlement. A gate can be shared
-by distinct runtime issuers; gate deduplication cannot supply machine membership.
-The proposed common action must derive exact participating issuers from the
-validated source/target dependency graph, admit additional targets through the
-same constructor, and own partial-refusal, ordinary and uncertain settlement.
-Retain canonical uncertainty before releasing the active action. Portable source
-facts do not identify a future installation's recipient machine.
+After the common action is consumed by both paths, source accounting can extend
+that owner for the actual teardown consumer. A gate can be shared by distinct
+runtime issuers; gate deduplication cannot supply machine membership. Derive exact
+participating issuers from the validated dependency graph; portable facts do not
+identify a future installation's recipient machine. Preserve canonical uncertainty
+before releasing active membership.
 
 One owner mutex for active-to-unconfirmed accounting is acceptable when only the
 affine action maintains it; an additional action-ID registry is not required for
@@ -138,6 +170,11 @@ Its synchronized owner-local observation and acyclic retention contract remain h
 Do not obtain zero by dropping uncertainty or imposing unrelated shared-gate work
 on every session. Cover initial compiler setup through context settlement and
 close-sink unwind, including entrypoints without C1 resident-work carriers.
+That stronger settlement owner must exist before compiler setup, default to
+Unconfirmed on unwind, close admission before the sink and confirm only after
+both the action and sink return with retired physical resources. Creating a guard
+only inside the close callback misses setup failure. Review the changed eager-
+admission and sink quiescence contracts explicitly before implementing them.
 Ordinary action settlement must wake the canonical cleanup driver after releasing
 ledger locks. It can make removal eligible while factual source/lease Arcs remain
 alive, so last-Drop notifications alone cannot supply progress.
@@ -192,6 +229,10 @@ with their behavior-loss handoff and placement receipt consumer:
   Normal Rejoined completion must instead retain its usable behavior resources;
   do not extract shutdown custody on every successful turn. Name the surviving
   admitted recipient, normal acceptance point and loss transfer before release.
+  Ordinary completion.finish invocation errors can leave B live too; success of
+  the authored operation cannot be the guard's sole disarm criterion. Stale
+  completion still owns its local B/payload and must dispose that custody without
+  extracting another live actor's shared state.
 
 - Before the first actual await (currently invocation cleanup), transfer complete
   retained handlers and staged boot responsibilities. Preserve original staged
@@ -207,6 +248,10 @@ with their behavior-loss handoff and placement receipt consumer:
   Absent lookup, zero counts and stale entry are not an already-disposed receipt.
   The runtime-issued outcome must refer to the enrolled placement's own remaining
   responsibility; unrelated session debt cannot become its substitute.
+  PreserveHeldSourceAdmission still retires lexical resources. Its automatic
+  reaper first proves the canonical lease has no live holder; observing placement
+  debt is not that proof. Retain the placement untouched until eligible, or issue
+  an authenticated cutoff for the exact active holders before resource release.
 - Keep the placement attempt with the outer detached checkout/receipt owner.
   Capturing it only in operation drops it before machine settlement. Async timeout
   must not enable a second attempt while native work still owns the first.
@@ -221,6 +266,13 @@ release_session_state also consumes normal shutdown resources. Account for that
 overlap before claiming whole-shutdown replacement. A queue on RetainedActorExit
 without an admitted surviving consumer does not establish progress; its current
 retain_cleanup records outcomes/compiler custody, not a shutdown payload driver.
+For a bounded predecessor/staged parcel, move complete RetainedHandler,
+PreparedSuccessor/ReplacementCustody and their startup/placement owners; do not
+claim current actor/cast retirement while its other roots and continuation owners
+remain on B. SuspendedCast owns more than its realm id. Check the actual owner
+graph: ChildSessionStartupLease's discard closure retains a runner and its machine
+registry, so retaining that payload on the same registry through a coordinator
+creates a strong cycle unless that edge is explicitly migrated.
 
 Preserve the committed host workspace transfer and its existing successor exit
 observer. A predecessor holding an alias cannot rebind that observer or project

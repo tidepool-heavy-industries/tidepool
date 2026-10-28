@@ -2,9 +2,10 @@
 
 The [live checkpoint](../wave-1-checkpoint.md) owns current implementation and
 executed evidence. The owning Epic/Task/Subtask files define current contracts
-and release gates. The [replacement review](astra/runtime-replacement-review-1a95.md)
-is the current paired-review entry point. It releases the owned-checkout foundation
-with complete receipt deletion and corrects the other first-consumer contracts.
+and release gates. The [interface review](astra/runtime-interface-review-96a53.md)
+is the current paired-review entry point. Owned checkout is underway; common
+source-action, HOST custody sum and display preview parcels are released with
+explicit deletions while the stage/shutdown lifetime contracts are resolved.
 C1 is joined and independently accepted; ordinary abandonment, canonical
 scheduling, shutdown ownership and removal retain explicit release gates. Earlier adjudications remain
 source-specific review history.

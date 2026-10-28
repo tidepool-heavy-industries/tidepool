@@ -122,12 +122,13 @@ replacement under cleanup obstruction.
 | Runtime child/checkpoint custody | Cumulative candidate `9a7b176e50` is joined; actual delayed-child actor 2/2 and runtime admission/release 9/9 pass at `f976c97342` | Runtime foreign-observation-edge fallback with unchanged local frame and nonempty TYPE enrichment remain unqualified; dedicated-session teardown is separate |
 | Cleanup-only authority, drop cleanup and dedicated-session teardown | Checkpoint/HOST cleanup, successor custody, superseded completion and C1 compiler-work residency are joined; C1 passes 11 joined cases and five target compilations | Owned-checkout foundation released after the `1a95f9761c` source review; implementation/execution pending. Shared lifecycle/abandonment, scheduler and shutdown retain specific contract gates. Renderer, source-action accounting and final removal remain separate |
 
-The [current replacement review](reviews/astra/runtime-replacement-review-1a95.md)
-releases the bounded OwnedCheckout/with_host_machine replacement and complete
-receipt deletion. Four Astra-high peers reviewed actual source and consumers.
-The owning Epic/Task/Subtask files carry the corrected stage, source-action and
-shutdown contracts; these remain held at their named interfaces, independently
-of the checkout parcel. C1 and the stale-destructor repair are already joined
+The [current interface review](reviews/astra/runtime-interface-review-96a53.md)
+keeps OwnedCheckout/with_host_machine implementation active and releases common
+source-action ownership, HOST custody sum and display preview cleanup as bounded
+parcels. Four Astra-high peers reviewed the runtime/actor contracts. The source
+parcel preserves lazy admission and settlement-before-close-sink; ledger, wake
+and removal work remain separate. Stage/shutdown retain their named interface
+gates. C1 and the stale-destructor repair are already joined
 and independently accepted above. No plan percentage or historical scan count
 is a release forecast, and no generic settlement callback or removal protocol
 is released by the checkout foundation.

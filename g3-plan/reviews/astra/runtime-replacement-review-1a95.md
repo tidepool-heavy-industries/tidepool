@@ -1,5 +1,8 @@
 # Replacement review: release owned checkout, correct the remaining contracts
 
+Current release follow-up: [96a53 interface review](runtime-interface-review-96a53.md).
+The owned-checkout release below remains in force.
+
 Reviewed plan `1a95f9761c274175c385a441a197374c8f491dd8`; production source
 `fe31f3cd6fe3b53405009120ab18dfd65b4e85bf`. This adjudicates
 [Argon's replacement specification](/home/inanna/.gemini/antigravity-cli/brain/9bc29193-195c-4f0d-9905-dc913b8a6eb4/argon_review_1a95f9761c.md).

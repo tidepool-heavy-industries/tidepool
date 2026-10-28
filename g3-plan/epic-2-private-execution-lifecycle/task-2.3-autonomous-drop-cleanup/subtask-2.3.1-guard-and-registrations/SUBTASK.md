@@ -1,7 +1,8 @@
 # Subtask 2.3.1 — Transfer one affine cell cleanup obligation
 
-Status: design review; implementation held pending the shared Task 2.2/2.3
-release gate. Parent: [task contract](../TASK.md).
+Status: shared stage/carrier implementation held pending Task 2.2/2.3 review.
+Only the bounded HostInputCustody representation parcel below is released.
+Parent: [task contract](../TASK.md).
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Source anchors: c07fc9f467; use named functions after migration.
 
@@ -15,19 +16,63 @@ Own `exomonad/actor/src/resident_actor/owned_workbench.rs` task/completion owner
 All upstream issuance, format and refusal contracts in the parent are read-only
 unless this parcel explicitly owns their migration.
 
-## Replacement and deletion gate
+## Released HostInputCustody representation parcel
+
+**Released independently of stage disposal and the affine lifecycle migration.**
+Own HostInputRetirement::new, with_write, keep_binding, retire_for_publication and
+Drop, the sole production constructor in mount_prepared_host_input, and directly
+affected tests in resident_workbench.rs. Preserve common MountedHostInput and
+BindingLease fields. Encode public/private choice in the constructor's typed
+argument, replacing parallel Options and dummy callbacks:
+
+- Public retains its optional PendingHostValueWrite and real background_retire
+  callback.
+- Private retains actual PrivateHostInputCustody and its existing fallible
+  retire_private callback. Its PrivateHostBindingLease owns the exact pending write.
+
+Both private mount branches currently supply private custody with write=None;
+the public branch supplies write=Some with no private custody. There is no duplicate
+private write to discard. Enforce that issuer invariant in the variant constructors;
+preserve any additional discovered caller's real custody until its invariant is
+proved. A consumed/disarmed state may remain explicit. Keep shared-lease aliasing
+needed by the current retirement callback without introducing a self-cycle.
+
+Current keep_binding already calls fallible lease.accept before clearing custody.
+Preserve acceptance refusal, retirement refusal, successful disarm and exactly-once
+Drop behavior. Existing public background retirement and private lease queueing stay
+unchanged; this parcel introduces no lifecycle owner, scheduler or autonomous-cleanup
+guarantee. CustodyLease accounting cannot replace BindingLease or a retirement
+operation. There is no current accept callback field or acceptance-order defect.
+
+Compile the changed actor test target and directly affected hosted consumers under
+the crate guide. Run the declared resource-owning controls:
+
+```sh
+swarm-build just test-native //exomonad/actor:actor_private_host_custody_test
+swarm-build just test-native //exomonad/actor:actor_host_mount_controls
+```
+
+These select three rooted private-custody cases and two mount cases respectively;
+require actual nonzero execution. Preserve the request_tests controls
+private_input_retirement_refusal_retains_original_cleanup_owner and
+retired_source_private_inputs_retire_through_cleanup_checkout. The relevant
+publication controls abandoned_visible_host_mount_repairs_private_world_and_allows_publication,
+hidden_private_input_retires_then_allows_publication and
+host_only_private_execution_publishes_its_exact_retained_text are registered in
+actor_n2_publication_tests; use their supported resource-owning runner.
+Add or identify real public-constructor accepted/Drop coverage and keep_binding
+acceptance-refusal coverage; retirement refusal alone does not test either branch.
+Migrate field-inspecting tests to the variants without compatibility fields or
+production test escape hatches. Independent candidate review must trace constructor,
+with_write, acceptance, explicit retirement and Drop before integration.
+
+## Held lifecycle replacement and deletion gate
 
 Migrate continuation-resource deduplication with the combined custody/token slot.
-Replace HostInputRetirement's actual background_retire/retire_private/private_lease/
-write alternatives with public/private custody variants. Preserve MountedHostInput,
-BindingLease, the public binding-retirement action and the private exact write in
-PrivateHostBindingLease. The private branch uses the same lifecycle obligation;
-CustodyLease accounting is not a substitute for either branch's resources.
-Current keep_binding already calls fallible lease.accept before clearing custody.
-Preserve this order and refusal retention while deleting contradictory alternatives
-and no-op callbacks; there is no current accept callback field to remove.
-Keep checkpoint disposal tokens in retained obligation slots through refusal/unwind,
-using the existing release/confirm registry owner rather than another record.
+The later private branch uses the same lifecycle obligation; that migration is not
+part of the released sum. Keep checkpoint disposal tokens in retained obligation
+slots through refusal/unwind, using the existing release/confirm registry owner
+rather than another record.
 
 Create the affine guard at OwnedExecution birth with its checkpoint boundary.
 At the current source, dispatch constructs OwnedExecution with `private: None`
@@ -88,14 +133,25 @@ restores the exact payload under irreversible cleanup-only authority. Unwind or
 native fault retains the taken stage, HOST debt and partial-effect evidence through
 the outer checkout settlement or a confirmed transfer to a retained recipient.
 A Faulted summary or source-custody retention alone cannot replace that owner;
-never retry mutation on the faulted machine. Disarm only after settlement or an
-accepted transfer, including obligations surviving publication. Keep the existing
-notification delivery owner rather than adding a parallel journal.
+never retry mutation on the faulted machine. The retained attempt requires one
+concrete typed slot and issuer on the canonical incarnation owner before dispatch,
+with the same unresolved payload retained after actor loss or registry replacement.
+An actor-future-local claim or an unnamed registry/lifecycle slot is insufficient.
+Disarm only after settlement or an accepted transfer, including obligations surviving
+publication. Keep the existing notification delivery owner rather than another journal.
 
-The [replacement review](../../../reviews/astra/runtime-replacement-review-1a95.md)
+Task 2.2 owns the runtime completion distinction: CleanupOnly rejects new work but
+must settle the exact already-issued checked owner. Native write retirement retains
+pending identity until success and exact claimed-write/progress custody across
+recoverable refusal. Completed-value retirement is not pending-mount settlement.
+The carrier transfers these real obligations rather than reconstructing them from
+counts, missing queue entries or a Faulted summary.
+
+The [interface review](../../../reviews/astra/runtime-interface-review-96a53.md)
 records source evidence and release boundaries. This stage/carrier consumer remains
-held independently of the owned-checkout foundation. Its first vertical consumer
-includes ordinary failing-cell finalization, not a fixture-only guard.
+held independently of both the owned-checkout foundation and the HostInputCustody
+representation parcel. Its first vertical consumer includes ordinary failing-cell
+finalization, not a fixture-only guard.
 
 Delete cell-terminal ParkedHoleAbortGuard/state. Enumerate non-cell sub-operation and cross-turn handoff callers; retain only narrow hole custody there, with no duplicate owner or normal-return cell cleanup. Do not add another global job registry or last-Arc trigger.
 Use the parent's exact deletion searches plus manual production-caller review.
