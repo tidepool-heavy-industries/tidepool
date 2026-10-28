@@ -26,6 +26,7 @@ data NativeInventoryError
   | ForeignHomeGroupBinder !Module !Name
   | MixedHomeGroupOwnership !Module
   | PriorNativeBindingWithoutCertificate !SymbolIdentity
+  | PriorNativeInputConflict !String
   deriving (Eq)
 
 instance Exception NativeInventoryError
@@ -39,6 +40,8 @@ instance Show NativeInventoryError where
   show (MixedHomeGroupOwnership owner) = "HOME recursive group mixes local and admitted native binders in "
     ++ showSDocUnsafe (ppr owner)
   show (PriorNativeBindingWithoutCertificate symbol) = "prior native Name lacks certified backing: " ++ show symbol
+
+  show (PriorNativeInputConflict reason) = "prior native input conflict: " ++ reason
 
 basisOriginalBindings :: StageNativeInputBasis -> Map.Map Name SymbolIdentity
 basisOriginalBindings = Map.map fst . inputBasisBindings

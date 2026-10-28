@@ -13,7 +13,7 @@ module Tidepool.CompilerProducts
   , CompletedWorldProducts, completeWorldProducts, completedWorldNative, completedWorldPredecessor
   , WorldStageInputs, bindWorldStageInputs, bindWorldStageInputsWithNativeDemand, requireWorldStageInputs, exchangeWorldNativeDemand, worldStagePriorOriginals, withWorldStageBindings, withPreparedWorldStageInputs, withWorldStageCompilation, withWorldStageBasis, newPreparedWorldInterfaceArtifacts
   , StagedOriginalProducts, stagedOriginalEntryOrdinal, stagedFinalizedArtifacts, stagedOriginalOutputFiles
-  , StagedProductFailure(..), stagedOriginalBinders, withStagedOriginalBindings, stagedOriginalExternalDemand, stagedOriginalReference, validateStagedPriorHomeGroups, withWorldStageInputs, newPreparedOriginalInterfaceArtifactsWithPrior
+  , validateStagedNativeInputs, StagedProductFailure(..), stagedOriginalBinders, withStagedOriginalBindings, stagedOriginalExternalDemand, stagedOriginalReference, validateStagedPriorHomeGroups, withWorldStageInputs, newPreparedOriginalInterfaceArtifactsWithPrior
   , retainTypeInterfaceCaptures, retainedTypeInterfaceBody
   , writeCertifiedSegmentProducts, writeCertifiedSegmentItemProducts, writeCertifiedSegmentItemProductsWithInputs
   , stagedDeclarationInputReferences
@@ -81,7 +81,7 @@ import System.Mem.StableName (makeStableName)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactDigestBytes)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
-  ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , selectItemPackage, encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
   , issuePackageLinkIndex
   , PackageLinkIndex, emptyPackageLinkIndex )
@@ -487,6 +487,14 @@ stagedOriginalBindings prepared (StagedOriginalProducts certified _ _ _ _) = do
         base == oldBase && domain == oldDomain
       _ -> False) (throwIO StagedWorldMismatch)
   pure bindings
+
+-- Validation observes an existing certification; it neither admits compiler
+-- Names nor issues a replacement stage/certificate.
+validateStagedNativeInputs :: HscEnv -> StagedOriginalProducts -> StageNativeInputBasis -> IO ()
+validateStagedNativeInputs env (StagedOriginalProducts certified _ _ _ _) basis =
+  case certifiedTargetContext certified of
+    Nothing -> throwIO (PriorNativeInputConflict "staged native certification is unavailable")
+    Just certification -> validatePriorNativeInputs env certification basis >>= either throwIO pure
 
 validateStagedOriginalProducts :: PreparedPipelineResult -> StagedOriginalProducts -> IO ()
 validateStagedOriginalProducts prepared staged = do
@@ -1199,6 +1207,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
             Nothing | Map.null names -> pure selected
             Nothing -> throwIO (PriorNativeBindingWithoutCertificate (snd (Map.findMin names)))
             Just certification -> do
+              validateStagedNativeInputs env staged selected
               let store = certifiedStageNativeStore certification
                   backed identity = Map.member identity (NativeInventory.certifiedNativeReferences store)
                     || case Map.lookup identity (NativeInventory.certifiedNativeBinderOwners store) of

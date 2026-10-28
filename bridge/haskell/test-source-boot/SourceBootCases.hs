@@ -144,7 +144,7 @@ import Tidepool.CompilerProducts
   , preparedCurrentOriginalInventory, currentOriginalBinders, currentOriginalBindingsExcept
   , preparedProductInventory
   , writeCertifiedProductsKeepingWithOriginals, certifiedOriginalProducts
-  , writeCertifiedSegmentProducts, publishStagedOriginalProducts, stagedOriginalExternalDemand, validateStagedPriorHomeGroups
+  , validateStagedNativeInputs, stagedOriginalBinders, writeCertifiedSegmentProducts, publishStagedOriginalProducts, stagedOriginalExternalDemand, validateStagedPriorHomeGroups
   , exactProgramProductVersionFromDigest )
 import Tidepool.CertifiedProducts (encodeCertifiedProducts, resolvePackageGlobal, captureSelectedPackageWitnesses)
 import Tidepool.FinalizedModuleArtifacts
@@ -4513,6 +4513,22 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
   let scope = emptySessionScope { ssRoot = work, ssExactScope = Just scopePath }
   original <- runPipelineSelected (PreparedProducts Nothing) (work </> "MetadataQuoter.hs") [work]
   originalFixture <- capturePreparedFixture work original
+  let originalEnv = prHscEnv (pprPipelineResult original)
+      sourceDirectory = work </> "source-native-prior"
+  createDirectory sourceDirectory
+  sourceContext <- prepareCompilerProjectionContext original Map.empty
+    (tcg_mod (prTargetTcGblEnv (pprPipelineResult original))) "__result" [] Nothing
+  sourceInterfaces <- newOriginalInterfaceArtifacts originalEnv (pprFinalizedModules original)
+    (retainedOriginalInterfaces original) sourceDirectory
+  (_,sourceProducts) <- prepareOriginalProducts (pprNativeInputBasis original) originalEnv
+    (compilationScope <$> preparedExactCompilation original) (pprProductInterfaces original)
+    sourceContext Set.empty (pprModules original)
+  sourceAdmitted <- admitCurrentOriginalProducts sourceInterfaces sourceDirectory original sourceProducts
+  sourcePrior <- writeCertifiedSegmentProducts [work] sourceInterfaces
+    (sourceDirectory </> "staged") original sourceAdmitted
+  nativeScopePath <- writeGenuineExecutionScope ["MetadataQuoteSupport"] ["MetadataQuoteSupport"] work originalFixture
+  exactPrepared <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty GeneralCompile
+    (Just scope {ssExactScope=Just nativeScopePath}) (work </> "MetadataQuotedTarget.hs") [work] Nothing
   writeGenuineCandidateManifestFor ["MetadataQuoteSupport"] work originalFixture
   bracket (lookupEnv "TIDEPOOL_COMPILER_PRODUCER")
     (maybe (unsetEnv "TIDEPOOL_COMPILER_PRODUCER") (setEnv "TIDEPOOL_COMPILER_PRODUCER")) $ \configured -> do
@@ -4650,6 +4666,32 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
             (compilationScope <$> preparedExactCompilation reused) (pprProductInterfaces reused)
             context supported (pprModules reused)
           issuedProducts <- admitCurrentOriginalProducts originals output reused products
+          when (expected == 42) $ do
+            candidatePrior <- writeCertifiedSegmentProducts [work] originals (output </> "staged") reused issuedProducts
+            let overlap = Set.fromList (Map.elems actual) `Set.intersection` stagedOriginalBinders candidatePrior
+                crossedOverlap = overlap `Set.intersection` stagedOriginalBinders sourcePrior
+            unless (not (Set.null overlap) && not (Set.null crossedOverlap)) $
+              fail "native compatibility control lacks genuine shared symbols"
+            validateStagedNativeInputs env candidatePrior (pprNativeInputBasis reused)
+            unless (not (Set.null (Set.fromList (Map.elems (pprOriginalBindings exactPrepared)) `Set.intersection` overlap))) $
+              fail "exact overlap control lacks the genuine shared native symbols"
+            validateStagedNativeInputs (prHscEnv (pprPipelineResult exactPrepared)) candidatePrior
+              (pprNativeInputBasis exactPrepared)
+            let shared = Set.findMin crossedOverlap
+            sourceDemand <- either fail (maybe (fail "source prior lost shared native owner") pure)
+              (stagedOriginalExternalDemand (Just sourcePrior) shared)
+            candidateDemand <- either fail (maybe (fail "candidate prior lost shared native owner") pure)
+              (stagedOriginalExternalDemand (Just candidatePrior) shared)
+            let sourceOwners = Map.keysSet (priorOriginalHomeGroups sourceDemand)
+                candidateOwners = Map.keysSet (priorOriginalHomeGroups candidateDemand)
+            unless (any (\(_,_,version,_) -> version == Nothing) (Set.toList sourceOwners)
+                && any (\(_,_,version,_) -> isJust version) (Set.toList candidateOwners)
+                && sourceOwners /= candidateOwners) $
+              fail "native overlap refusal control did not change the actual issued source owner"
+            refused <- try (validateStagedNativeInputs env sourcePrior (pprNativeInputBasis reused))
+              :: IO (Either NativeInventoryError ())
+            unless (case refused of Left (PriorNativeInputConflict _) -> True; _ -> False) $
+              fail "native basis accepted equal symbols with incompatible certified owners"
           inventory <- maybe (fail "candidate original admission did not issue an inventory") pure
             (preparedCurrentOriginalInventory issuedProducts)
           let imported = currentOriginalBindingsExcept inventory

@@ -7,7 +7,7 @@ module Tidepool.CertifiedProducts
   , encodeCertifiedOriginalProducts, encodeCertifiedOriginalProductsWithPrior
   , ItemPackageSelection, selectItemPackage, encodeCertifiedItemProductsWithInputs
   , issuePackageLinkIndex
-  , certifiedStageNativeStore, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  , validatePriorNativeInputs, certifiedStageNativeStore, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , resolvePackageGlobal, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
   , PackageOccurrence, PackageLinks, PackageLinkIndex
   , emptyPackageLinks, emptyPackageLinkIndex, encodePackageLinks
@@ -21,7 +21,7 @@ import Codec.CBOR.Encoding
   ( Encoding, encodeBool, encodeBytes, encodeListLen, encodeNull, encodeString, encodeWord
   , encodeWord64 )
 import Codec.CBOR.Write (toStrictByteString)
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, try, evaluate)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.ByteString as BS
@@ -50,10 +50,14 @@ import GHC.Types.Avail (availNames)
 import GHC.Types.TyThing (TyThing(..), implicitTyThings)
 import GHC.Data.Maybe (MaybeErr(..))
 import Numeric (showHex)
+import System.Mem.StableName (makeStableName)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 
-import Tidepool.StageNativeInventory.Internal (CertifiedStageNativeStore(..))
+import Tidepool.StageNativeInventory (NativeInventoryError(..))
+import Tidepool.StageNativeInventory.Internal
+  ( CertifiedStageNativeStore(..), StageNativeInputBasis(..), AdmittedNativeModule(..)
+  , AdmittedNativeInput(..), AdmittedSourceCandidate(..) )
 
 import Tidepool.ExecutionSource (WorkerExecutionSource, encodeWorkerExecutionSource)
 import Tidepool.DependencyEvidence
@@ -306,6 +310,96 @@ certifiedStageNativeStore context = CertifiedStageNativeStore
   (targetBinderOwners context) (targetGroupWitnesses context)
   (targetOriginalReferences context) (targetNativeSourceSeals context)
 
+-- Reconcile admitted native observations before their compiler Names share a
+-- basis. Classification remains with the same certifier used at publication.
+validatePriorNativeInputs :: HscEnv -> TargetCertificationContext -> StageNativeInputBasis
+  -> IO (Either NativeInventoryError ())
+validatePriorNativeInputs env prior basis = fmap (either (Left . PriorNativeInputConflict) Right) $ do
+  let modules = Map.elems (inputBasisImportedModules basis)
+      candidates = [admittedCandidateOriginal admission | CandidateNativeModule admission <- modules]
+      exactInputs = [(scope,product) | ExactNativeModule scope product <- modules]
+  keyedExact <- forM exactInputs $ \(scope,product) -> do
+    key <- evaluate scope >>= makeStableName
+    pure (key,scope,product)
+  let scopes = foldr (\(key,scope,_) known ->
+        if any ((== key) . fst) known then known else (key,scope):known) [] keyedExact
+      scopeObservations = [(key,scopeAvailableNativeGroupObservations scope) | (key,scope) <- scopes]
+      candidateRows = [((T.pack (candidateUnit candidate),T.pack (candidateModule candidate),
+          Just (T.pack (candidateModuleVersion candidate)),candidateGroupOrdinal group),group)
+        | candidate <- candidates, group <- candidateGroups candidate]
+      exactRows = [((T.pack (originalUnit product),T.pack (originalModule product),
+          Just (T.pack (originalVersion product)),originalOrdinal group),group)
+        | (_,product) <- exactInputs, group <- originalGroups product]
+      binderRows = [(binder,coordinate) | (coordinate,group) <- candidateRows,binder <- candidateGroupBinders group]
+        ++ [(binder,coordinate) | (coordinate,group) <- exactRows,binder <- originalBinders group]
+      owners = Map.fromList binderRows
+      references = Map.fromList [(symbol,reference)
+        | (symbol,WorldOriginalNativeInput reference) <- Map.elems (inputBasisBindings basis)]
+      worldOwners = Map.fromList [(worldOriginalReferenceOwner reference,reference)
+        | WorldOriginalNativeModule reference <- modules]
+      priorOwners = targetBinderOwners prior
+      priorReferences = targetOriginalReferences prior
+      conflicts = maybe [] pure (duplicateOriginalBinder binderRows)
+        ++ nativeOwnerConflicts owners references priorOwners priorReferences
+        ++ [PriorOriginalReferenceConflict symbol old current
+           | (symbol,old) <- Map.toAscList priorReferences
+           , Just current <- [Map.lookup (worldOriginalReferenceOwner old) worldOwners],old /= current]
+      mergedOwners = Map.union owners priorOwners
+      mergedReferences = Map.union references priorReferences
+      exactObservations = fmap concat $ forM keyedExact $ \(key,scope,product) -> do
+        observed <- maybe (Left "exact native backing lost its scope observation") id (lookup key scopeObservations)
+        groups <- maybe (Left "exact native backing differs from its admitted product") Right (lookup product observed)
+        forM groups $ \group -> do
+          globals <- forM (zip [0..] (Native.nativeGroupGlobals group)) $ \(index,global) ->
+            nativeGlobalWitness scope product (Native.nativeGroupOrdinal group) index global
+          pure ((T.pack (originalUnit product),T.pack (originalModule product),
+            Just (T.pack (originalVersion product)),Native.nativeGroupOrdinal group),
+            CertifiedGroup (Native.nativeGroupBinders group) globals)
+      mergeObservedGroups = foldM (\known (coordinate,group) ->
+        mergeCertifiedGroupObservations known (Map.singleton coordinate group))
+      priorSelections = [(symbol,store) | (symbol,PriorNativeInput store) <- Map.elems (inputBasisBindings basis)]
+      validatePriorSelection (symbol,store) = do
+        unless (Map.lookup symbol (certifiedNativeBinderOwners store) == Map.lookup symbol priorOwners
+            && Map.lookup symbol (certifiedNativeReferences store) == Map.lookup symbol priorReferences)
+          (Left ("prior native selection changed: " ++ show symbol))
+        forM_ (Map.lookup symbol (certifiedNativeBinderOwners store)) $ \coordinate@(unit,name,version,_) -> do
+          unless (Map.lookup coordinate (certifiedNativeGroups store) == Map.lookup coordinate (targetGroupWitnesses prior)
+              && Map.lookup (unit,name,version) (certifiedNativeSourceSeals store)
+                == Map.lookup (unit,name,version) (targetNativeSourceSeals prior))
+            (Left ("prior native witness changed: " ++ show coordinate))
+      preflight = do
+        case conflicts of
+          first:_ -> Left (renderOriginalInventoryRefusal first)
+          [] -> Right ()
+        mapM_ validatePriorSelection priorSelections
+        currentExact <- exactObservations
+        _ <- mergeObservedGroups (targetGroupWitnesses prior) currentExact
+        let exactSeals = Map.fromList
+              [((T.pack (originalUnit product),T.pack (originalModule product),Just (T.pack (originalVersion product))),
+                (T.pack (originalVersion product),T.pack (originalIfaceSha256 product),T.pack (originalProductSha256 product)))
+              | (_,product) <- exactInputs]
+        seals <- renderNativeSourceSealResult (mergeNativeSourceSeals (targetNativeSourceSeals prior) exactSeals)
+        _ <- renderNativeSourceSealResult (admittedNativeSourceSeals Nothing candidates >>= mergeNativeSourceSeals seals)
+        Right ()
+  case preflight of
+    Left reason -> pure (Left reason)
+    Right () -> do
+      (resolveGlobal,_) <- newPackageGlobalResolver False env
+      packages <- newIORef []
+      candidateObservations <- forM
+        [(coordinate,group) | (coordinate,group) <- candidateRows,Map.member coordinate (targetGroupWitnesses prior)] $
+        \(coordinate,group) -> do
+          globals <- forM (candidateGroupGlobals group) $ \global ->
+            encodeGlobalWitness env (fmap (fmap snd) . resolveGlobal) packages mergedReferences mergedOwners
+              (targetHomeModules prior) (candidateGlobalIdentity global) (candidateGlobalRep global)
+              (candidateGlobalSignature global) (candidateGlobalEvaluated global)
+              (fromIntegral <$> candidateGlobalGeneration global)
+          pure ((coordinate,) . CertifiedGroup (candidateGroupBinders group) <$> sequence globals)
+      pure $ do
+        current <- sequence candidateObservations
+        _ <- mergeObservedGroups (targetGroupWitnesses prior) current
+        Right ()
+
 -- These are observations, not a source of compilation or certificate authority.
 data OriginalUseClosureFailure reference
   = OriginalUseMissingLocalBinding SymbolIdentity
@@ -551,6 +645,20 @@ data OriginalInventoryRefusal
   | PriorOriginalReferenceConflict SymbolIdentity WorldOriginalReference WorldOriginalReference
   | OriginalBinderReferenceConflict SymbolIdentity BinderOwner WorldOriginalReference
   | PriorNativeOwnerConflict (T.Text,T.Text) (Maybe BinderOwner) (Maybe BinderOwner)
+
+nativeOwnerConflicts :: Map.Map SymbolIdentity BinderOwner
+  -> Map.Map SymbolIdentity WorldOriginalReference -> Map.Map SymbolIdentity BinderOwner
+  -> Map.Map SymbolIdentity WorldOriginalReference -> [OriginalInventoryRefusal]
+nativeOwnerConflicts current references prior priorReferences =
+  [PriorBinderOwnerConflict binder expected observed
+    | (binder,observed) <- Map.toAscList current
+    , Just expected <- [Map.lookup binder prior], observed /= expected]
+  ++ [PriorOriginalReferenceConflict binder expected observed
+    | (binder,observed) <- Map.toAscList references
+    , Just expected <- [Map.lookup binder priorReferences], observed /= expected]
+  ++ [OriginalBinderReferenceConflict binder owner reference
+    | (binder,owner) <- Map.toAscList (Map.union current prior)
+    , Just reference <- [Map.lookup binder (Map.union references priorReferences)]]
 
 renderOriginalInventoryRefusal :: OriginalInventoryRefusal -> String
 renderOriginalInventoryRefusal refusal = limitInventoryDiagnostic inventoryDiagnosticCharacters $ case refusal of
@@ -915,15 +1023,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
         ++ [reason | Left reason <- freshProductResults]
         ++ [reason | length binders /= Map.size freshOwnerMap
            , Just reason <- [duplicateOriginalBinder binders]]
-        ++ [PriorBinderOwnerConflict binder expected observed
-           | (binder,observed) <- Map.toAscList freshOwnerMap
-           , Just expected <- [Map.lookup binder priorOwners], observed /= expected]
-        ++ [PriorOriginalReferenceConflict binder expected observed
-           | (binder,observed) <- Map.toAscList currentReferences
-           , Just expected <- [Map.lookup binder previousReferences], observed /= expected]
-        ++ [OriginalBinderReferenceConflict binder owner reference
-           | (binder,owner) <- Map.toAscList freshOwnerMap
-           , Just reference <- [Map.lookup binder originalReferences]]
+        ++ nativeOwnerConflicts freshOwnerMap currentReferences priorOwners previousReferences
         ++ [PriorNativeOwnerConflict owner
               (find (\(unit,name,_,_) -> (unit,name) == owner)
                 (Map.keys (maybe Map.empty targetGroupWitnesses prior)))
