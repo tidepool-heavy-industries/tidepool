@@ -5367,22 +5367,36 @@ impl PrivateHostInputCustody {
     }
 }
 
-/// Keeps an original host binding leased until its consumer accepts or abandons it.
-/// Private abandonment transfers the original receipt to resident cleanup.
-struct HostInputRetirement {
-    input: MountedHostInput,
-    _lease: tidepool_runtime::session::resident::BindingLease,
-    background_retire: Box<dyn FnOnce() + Send>,
-    retire_private: Option<
-        Box<
+/// The custody issued by a successful native mount, before binding cleanup callbacks.
+enum HostInputMount {
+    Public(tidepool_runtime::session::PendingHostValueWrite),
+    Private(PrivateHostInputCustody),
+}
+
+enum HostInputCustody {
+    Public {
+        write: Option<tidepool_runtime::session::PendingHostValueWrite>,
+        // Taken during Drop; the write still drops after the common binding lease.
+        background_retire: Option<Box<dyn FnOnce() + Send>>,
+    },
+    Private {
+        retire_private: Box<
             dyn Fn() -> futures_util::future::BoxFuture<
                     'static,
                     Result<(), ResidentActorWorkbenchError>,
                 > + Send,
         >,
-    >,
-    private_lease: Option<PrivateHostInputCustody>,
-    write: Option<tidepool_runtime::session::PendingHostValueWrite>,
+        lease: PrivateHostInputCustody,
+    },
+    Disarmed,
+}
+
+/// Keeps an original host binding leased until its consumer accepts or abandons it.
+/// Private abandonment transfers the original receipt to resident cleanup.
+struct HostInputRetirement {
+    input: MountedHostInput,
+    _lease: tidepool_runtime::session::resident::BindingLease,
+    custody: HostInputCustody,
 }
 
 impl HostInputRetirement {
@@ -5391,61 +5405,66 @@ impl HostInputRetirement {
         context: crate::ActorSessionContext,
         input: MountedHostInput,
         lease: tidepool_runtime::session::resident::BindingLease,
-        write: Option<tidepool_runtime::session::PendingHostValueWrite>,
-        private_lease: Option<PrivateHostInputCustody>,
+        mount: HostInputMount,
     ) -> Self
     where
         H: DispatchEffect<O> + Send + 'static,
         O: OutputSink + Sync + 'static,
     {
-        let background_retire: Box<dyn FnOnce() + Send> = if private_lease.is_some() {
-            Box::new(|| {})
-        } else {
-            let machines = Arc::clone(&access.machines);
-            let source = access.source.clone();
-            let context = context.clone();
-            let binder = input.binder.clone();
-            Box::new(move || {
-                tokio::spawn(async move {
-                    let access = ResidentMachineAccess::new(machines, source);
-                    if let Err(error) = access
-                        .with_machine(context, move |session, ctx, _| {
-                            let session_root =
-                                carrier_mount_session_root(session, ctx.placement.lexical_scope)?;
-                            session.retire_host_binding_owner(&session_root, &binder);
-                            Ok(())
-                        })
-                        .await
-                    {
-                        tracing::warn!(%error, "failed to retire an abandoned host binding");
-                    }
-                });
-            })
-        };
-        let retire_private = private_lease.as_ref().map(|lease| {
-            let access = access.sharing();
-            let session_id = lease.execution.session();
-            let stamp = lease.lease.lock().owner_stamp().clone();
-            let lease = lease.clone();
-            Box::new(move || -> futures_util::future::BoxFuture<'static, Result<(), ResidentActorWorkbenchError>> {
+        let custody = match mount {
+            HostInputMount::Public(write) => {
+                let machines = Arc::clone(&access.machines);
+                let source = access.source.clone();
+                let context = context.clone();
+                let binder = input.binder.clone();
+                HostInputCustody::Public {
+                    write: Some(write),
+                    background_retire: Some(Box::new(move || {
+                        tokio::spawn(async move {
+                            let access = ResidentMachineAccess::new(machines, source);
+                            if let Err(error) = access
+                                .with_machine(context, move |session, ctx, _| {
+                                    let session_root = carrier_mount_session_root(
+                                        session,
+                                        ctx.placement.lexical_scope,
+                                    )?;
+                                    session.retire_host_binding_owner(&session_root, &binder);
+                                    Ok(())
+                                })
+                                .await
+                            {
+                                tracing::warn!(%error, "failed to retire an abandoned host binding");
+                            }
+                        });
+                    })),
+                }
+            }
+            HostInputMount::Private(lease) => {
                 let access = access.sharing();
-                let stamp = stamp.clone();
-                let lease = lease.clone();
-                Box::pin(async move {
-                    access.with_cleanup_owner(session_id, stamp, move |cleanup| {
-                        cleanup.retire_private_host_binding_lease(&lease.execution, &mut lease.lease.lock())
-                            .map_err(ResidentActorWorkbenchError::Resident)
-                    }).await
-                })
-            }) as Box<dyn Fn() -> futures_util::future::BoxFuture<'static, Result<(), ResidentActorWorkbenchError>> + Send>
-        });
+                let session_id = lease.execution.session();
+                let stamp = lease.lease.lock().owner_stamp().clone();
+                let retirement_lease = lease.clone();
+                let retire_private = Box::new(move || -> futures_util::future::BoxFuture<'static, Result<(), ResidentActorWorkbenchError>> {
+                    let access = access.sharing();
+                    let stamp = stamp.clone();
+                    let lease = retirement_lease.clone();
+                    Box::pin(async move {
+                        access.with_cleanup_owner(session_id, stamp, move |cleanup| {
+                            cleanup.retire_private_host_binding_lease(&lease.execution, &mut lease.lease.lock())
+                                .map_err(ResidentActorWorkbenchError::Resident)
+                        }).await
+                    })
+                });
+                HostInputCustody::Private {
+                    retire_private,
+                    lease,
+                }
+            }
+        };
         Self {
             input,
             _lease: lease,
-            background_retire,
-            retire_private,
-            private_lease,
-            write,
+            custody,
         }
     }
 
@@ -5453,40 +5472,36 @@ impl HostInputRetirement {
         &self,
         body: impl FnOnce(Option<&tidepool_runtime::session::PendingHostValueWrite>) -> R,
     ) -> R {
-        match &self.private_lease {
-            Some(lease) => body(lease.lease.lock().write()),
-            None => body(self.write.as_ref()),
+        match &self.custody {
+            HostInputCustody::Public { write, .. } => body(write.as_ref()),
+            HostInputCustody::Private { lease, .. } => body(lease.lease.lock().write()),
+            HostInputCustody::Disarmed => body(None),
         }
     }
 
     fn keep_binding(&mut self) -> Result<(), ResidentActorWorkbenchError> {
-        if let Some(lease) = &self.private_lease {
+        if let HostInputCustody::Private { lease, .. } = &self.custody {
             lease
                 .lease
                 .lock()
                 .accept()
                 .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
         }
-        self.private_lease.take();
-        self.write.take();
-        self.retire_private = None;
-        self.background_retire = Box::new(|| {});
+        self.custody = HostInputCustody::Disarmed;
         Ok(())
     }
 
     async fn retire_for_publication(&mut self) -> Result<(), ResidentActorWorkbenchError> {
-        let retirement = {
-            let retire = self.retire_private.as_ref().ok_or_else(|| {
-                ResidentActorWorkbenchError::ActorProtocol(
+        let retirement = match &self.custody {
+            HostInputCustody::Private { retire_private, .. } => retire_private(),
+            HostInputCustody::Public { .. } | HostInputCustody::Disarmed => {
+                return Err(ResidentActorWorkbenchError::ActorProtocol(
                     "host input lacks its original private retirement owner".into(),
-                )
-            })?;
-            retire()
+                ));
+            }
         };
         retirement.await?;
-        self.retire_private = None;
-        self.private_lease.take();
-        self.background_retire = Box::new(|| {});
+        self.custody = HostInputCustody::Disarmed;
         Ok(())
     }
 
@@ -5518,9 +5533,15 @@ impl RetainedHostBinding {
 
 impl Drop for HostInputRetirement {
     fn drop(&mut self) {
-        // The private lease queues exact custody synchronously on its final drop.
-        let background = std::mem::replace(&mut self.background_retire, Box::new(|| {}));
-        background();
+        // Private custody queues synchronously after the common binding lease drops.
+        if let HostInputCustody::Public {
+            background_retire, ..
+        } = &mut self.custody
+        {
+            if let Some(background) = background_retire.take() {
+                background();
+            }
+        }
     }
 }
 
@@ -11086,9 +11107,9 @@ where
                     OwnedHostPayload::Text(value) => HostPayload::Text(value),
                     OwnedHostPayload::Job(value) => HostPayload::Job(value),
                 };
-                let (private_write, write) = match private.as_ref() {
-                    Some(execution) if hidden => (
-                        Some(PrivateHostInputCustody::new(
+                let mount = match private.as_ref() {
+                    Some(execution) if hidden => {
+                        HostInputMount::Private(PrivateHostInputCustody::new(
                             execution.clone(),
                             session
                                 .mount_private_hidden_host_input(
@@ -11098,30 +11119,23 @@ where
                                     settlement,
                                 )
                                 .map_err(ResidentActorWorkbenchError::Resident)?,
-                        )),
-                        None,
-                    ),
-                    Some(execution) => (
-                        Some(PrivateHostInputCustody::new(
-                            execution.clone(),
-                            session
-                                .mount_private_visible_host_input(
-                                    execution,
-                                    &carrier,
-                                    host_payload,
-                                    settlement,
-                                )
-                                .map_err(ResidentActorWorkbenchError::Resident)?,
-                        )),
-                        None,
-                    ),
-                    None => (
-                        None,
-                        Some(
-                            session
-                                .mount_checked_host_input(&carrier, host_payload, settlement)
-                                .map_err(ResidentActorWorkbenchError::Resident)?,
-                        ),
+                        ))
+                    }
+                    Some(execution) => HostInputMount::Private(PrivateHostInputCustody::new(
+                        execution.clone(),
+                        session
+                            .mount_private_visible_host_input(
+                                execution,
+                                &carrier,
+                                host_payload,
+                                settlement,
+                            )
+                            .map_err(ResidentActorWorkbenchError::Resident)?,
+                    )),
+                    None => HostInputMount::Public(
+                        session
+                            .mount_checked_host_input(&carrier, host_payload, settlement)
+                            .map_err(ResidentActorWorkbenchError::Resident)?,
                     ),
                 };
                 let scope = context.placement.lexical_scope;
@@ -11135,7 +11149,7 @@ where
                     _ => Ok(()),
                 };
                 if let Err(error) = presentation {
-                    if private_write.is_none() {
+                    if let HostInputMount::Public(_) = &mount {
                         session.retire_host_binding_owner(&session_root, &binder);
                     }
                     // A private receipt transfers exact cleanup to the resident
@@ -11158,8 +11172,7 @@ where
                     guard_context,
                     mounted,
                     lease,
-                    write,
-                    private_write,
+                    mount,
                 ))
             })
             .await
@@ -18723,6 +18736,88 @@ pub(crate) mod request_tests {
         }).await
     }
 
+    #[tokio::test]
+    async fn public_host_input_acceptance_and_abandonment_preserve_owned_bindings() {
+        with_test_compiler_owner(|client| async move {
+            let fixture = RootedWorldInputTest::new(client, 0).await;
+            let layers: crate::ActorSourceLayerResolver = fixture.source_owner.clone();
+            let (context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
+                fixture.public.clone(),
+                fixture.captured.clone(),
+                None,
+                Some(&layers),
+            )
+            .expect("the original source owner admits the actual public context");
+            let workbench = fixture
+                .workbench
+                .shared_view()
+                .with_compilation_authority(authority);
+            assert!(workbench.private_execution().is_none());
+            let mut accepted = workbench
+                .bind_tool_result(
+                    context.clone(),
+                    "acceptedPublicHost".into(),
+                    "retained text".into(),
+                )
+                .await
+                .expect("the production public mount issues its original custody");
+            let mounted = accepted.mounted.as_mut().unwrap();
+            assert!(matches!(
+                &mounted.custody,
+                HostInputCustody::Public {
+                    write: Some(_),
+                    background_retire: Some(_),
+                }
+            ));
+            assert!(
+                matches!(
+                    mounted.retire_for_publication().await,
+                    Err(ResidentActorWorkbenchError::ActorProtocol(_))
+                ),
+                "public custody cannot retire through a private owner"
+            );
+            assert!(
+                mounted.with_write(|write| write.is_some()),
+                "private-retirement refusal retains the public write"
+            );
+            mounted.keep_binding().unwrap();
+            assert!(mounted.with_write(|write| write.is_none()));
+            let accepted_name = accepted
+                .accept()
+                .expect("repeated keep after disarm remains harmless");
+            drop(accepted);
+            let accepted_identity = workbench
+                .host_binding_identity_for_test(context.clone(), &accepted_name)
+                .await;
+
+            let abandoned = workbench
+                .bind_tool_result(
+                    context.clone(),
+                    "abandonedPublicHost".into(),
+                    "unused text".into(),
+                )
+                .await
+                .expect("a second public mount retains independent abandonment custody");
+            assert!(matches!(
+                &abandoned.mounted.as_ref().unwrap().custody,
+                HostInputCustody::Public { .. }
+            ));
+            let abandoned_name = abandoned.name().to_owned();
+            drop(abandoned);
+            workbench
+                .wait_for_host_input_retirement_for_test(context.clone(), abandoned_name)
+                .await;
+            assert_eq!(
+                workbench
+                    .host_binding_identity_for_test(context, &accepted_name)
+                    .await,
+                accepted_identity,
+                "public abandonment cannot retire the accepted binding"
+            );
+        })
+        .await;
+    }
+
     /// Preparing a checked carrier off-checkout preserves the captured view
     /// until its actual private owner installs the payload.
     #[tokio::test]
@@ -21792,8 +21887,26 @@ pub(crate) mod request_tests {
             let fixture = RootedWorldInputTest::new(client.clone(), 17).await;
             let (frontend, context) = fixture.private().await;
             let mut input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
-            let lease = input.private_lease.as_ref().unwrap().lease.clone();
-            let original_retirement = input.retire_private.take().unwrap();
+            assert!(input.with_write(|write| write.is_some()));
+            assert!(
+                matches!(
+                    input.keep_binding(),
+                    Err(ResidentActorWorkbenchError::Resident(
+                        ResidentError::Session(
+                            tidepool_runtime::session::SessionError::StaleStagedDeclaration
+                        )
+                    ))
+                ),
+                "a hidden input cannot be accepted as a visible host result"
+            );
+            assert!(
+                input.with_write(|write| write.is_some()),
+                "acceptance refusal preserves the original pending write"
+            );
+            let lease = match &input.custody {
+                HostInputCustody::Private { lease, .. } => lease.lease.clone(),
+                _ => panic!("the actual private mount retains private custody"),
+            };
             let (foreign, _) = fixture.private().await;
             let foreign_execution = foreign
                 .private_execution
@@ -21805,21 +21918,30 @@ pub(crate) mod request_tests {
             let session_id = context.placement.session;
             let stamp = lease.lock().owner_stamp().clone();
             let failed_lease = lease.clone();
-            input.retire_private = Some(Box::new(move || {
-                let access = access.sharing();
-                let lease = failed_lease.clone();
-                let stamp = stamp.clone();
-                let execution = foreign_execution.clone();
-                Box::pin(async move {
-                    access
-                        .with_cleanup_owner(session_id, stamp, move |cleanup| {
-                            cleanup
-                                .retire_private_host_binding_lease(&execution, &mut lease.lock())
-                                .map_err(ResidentActorWorkbenchError::Resident)
-                        })
-                        .await
-                })
-            }));
+            let HostInputCustody::Private { retire_private, .. } = &mut input.custody else {
+                panic!("acceptance refusal must retain private cleanup");
+            };
+            let original_retirement = std::mem::replace(
+                retire_private,
+                Box::new(move || {
+                    let access = access.sharing();
+                    let lease = failed_lease.clone();
+                    let stamp = stamp.clone();
+                    let execution = foreign_execution.clone();
+                    Box::pin(async move {
+                        access
+                            .with_cleanup_owner(session_id, stamp, move |cleanup| {
+                                cleanup
+                                    .retire_private_host_binding_lease(
+                                        &execution,
+                                        &mut lease.lock(),
+                                    )
+                                    .map_err(ResidentActorWorkbenchError::Resident)
+                            })
+                            .await
+                    })
+                }),
+            );
             assert!(matches!(
                 input.retire_for_publication().await,
                 Err(ResidentActorWorkbenchError::Resident(
@@ -21830,11 +21952,15 @@ pub(crate) mod request_tests {
                 lease.lock().write().is_some(),
                 "crossed-owner refusal retains the exact receipt"
             );
-            assert!(Arc::ptr_eq(
-                &input.private_lease.as_ref().unwrap().lease,
-                &lease
-            ));
-            input.retire_private = Some(original_retirement);
+            let HostInputCustody::Private {
+                lease: retained,
+                retire_private,
+            } = &mut input.custody
+            else {
+                panic!("retirement refusal must retain private cleanup");
+            };
+            assert!(Arc::ptr_eq(&retained.lease, &lease));
+            *retire_private = original_retirement;
             input
                 .retire_for_publication()
                 .await
@@ -21884,14 +22010,10 @@ pub(crate) mod request_tests {
                 )
                 .await
                 .unwrap();
-            let stamp = queued
-                .private_lease
-                .as_ref()
-                .unwrap()
-                .lease
-                .lock()
-                .owner_stamp()
-                .clone();
+            let stamp = match &queued.custody {
+                HostInputCustody::Private { lease, .. } => lease.lease.lock().owner_stamp().clone(),
+                _ => panic!("the actual queued private mount retains private custody"),
+            };
             let source = execution.original_source().unwrap();
             let _proof = source
                 .source_admission()
