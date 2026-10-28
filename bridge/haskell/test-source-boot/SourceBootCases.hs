@@ -260,6 +260,7 @@ import Tidepool.ExactScope
   , canonicalCertificatePath, canonicalCertificateSha256, canonicalRequirements
   , ExactInterfaceEvidence(..), SourceSelectedOriginals(..)
   , extendSourceSelectedOriginals, validateCanonicalInterfaceProof, validateCandidateCanonicalInterfaceProof, canonicalSourceImports
+  , validateCandidateNativeCensus, CandidateNativeCensusFailure(..)
   , originalGroupFromCandidate, originalGroupFromProjected, normalizeInterfaceEvidence
   , extendExactExecutionSources, extendExactExecutionSourcesWithinBudget, scopeExecutionNativeOwners
   )
@@ -4362,7 +4363,7 @@ candidateCompactInventory = withScratch $ \work -> do
   issuedPath <- writeCandidateCodecFixture work CompactCandidateInventory
   issued <- readCodecTerm issuedPath
   (symbols,globalTable,rows,fields) <- case issued of
-    TList values@[TString "TPMCAN",TString "11",symbols,globalTable,TList rows,_,_,_] ->
+    TList values@[TString "TPMCAN",TString "12",symbols,globalTable,TList rows,_,_,_] ->
       pure (symbols,globalTable,rows,values)
     _ -> fail "production compact fixture has another candidate envelope"
   let envelope symbolTable globals' rows' = TList (replace 2 symbolTable
@@ -4395,7 +4396,7 @@ candidateCompactInventory = withScratch $ \work -> do
   unless (map candidateGroups decoded == [groups,reverse groups]) $
     fail "compact inventory changed exact values, order or ordinal"
   firstRow <- case rows of
-    TList row:_ | length row == 16 -> pure row
+    TList row:_ | length row == 17 -> pure row
     _ -> fail "production candidate fixture has another row layout"
   let badGroup binders globalRefs = [TList (replace 10
         (TList [TList [TInt 91,TList binders,TList globalRefs]]) firstRow)]
@@ -4456,7 +4457,8 @@ candidateCompactInventory = withScratch $ \work -> do
   -- Historical decoder refusals retain only their unsupported framing.
   refuse "unsupported6" "unsupported" (TList [TString "TPMCAN",TString "6",TList rows])
   refuse "unsupported7" "unsupported" (TList [TString "TPMCAN",TString "7",TList rows,fields !! 5])
-  putStrLn "candidate compact inventory: production codec values/order/ordinals, complete interning, unavailable/out-of-range indices, dangling globals, duplicate owners, shared identities/globals/signatures beyond legacy expansion, table/list/signature/wire bounds and unsupported6/7 passed"
+  refuse "unsupported11" "unsupported" (TList (replace 1 (TString "11") fields))
+  putStrLn "candidate compact inventory: production codec values/order/ordinals, complete interning, unavailable/out-of-range indices, dangling globals, duplicate owners, shared identities/globals/signatures beyond legacy expansion, table/list/signature/wire bounds and unsupported6/7/11 passed"
   where
     replace index value fields = [if ordinal == index then value else field
       | (ordinal,field) <- zip [0::Int ..] fields]
@@ -4545,6 +4547,19 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
   nativeScopePath <- writeGenuineExecutionScope ["MetadataQuoteSupport"] ["MetadataQuoteSupport"] work originalFixture
   exactPrepared <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty GeneralCompile
     (Just scope {ssExactScope=Just nativeScopePath}) (work </> "MetadataQuotedTarget.hs") [work] Nothing
+  let otherDirectory = work </> "crossed-native-census"
+  createDirectory otherDirectory
+  copyFile "test-source-boot/fixtures/RetainedSummaryProvider.hs" (otherDirectory </> "RetainedSummaryProvider.hs")
+  writeFile (otherDirectory </> "CensusOtherConsumer.hs")
+    "module CensusOtherConsumer where\nimport RetainedSummaryProvider\nvalue = answer\n"
+  otherPrepared <- runPipelineSelected (PreparedProducts Nothing)
+    (otherDirectory </> "CensusOtherConsumer.hs") [otherDirectory]
+  otherFixture <- capturePreparedFixture otherDirectory otherPrepared
+  writeGenuineCandidateManifestFor ["RetainedSummaryProvider"] otherDirectory otherFixture
+  genuineCandidates <- readModuleCandidates (manifest otherDirectory) >>= either fail pure
+  otherCensus <- case filter ((== "RetainedSummaryProvider") . candidateModule) genuineCandidates of
+    [candidate] -> pure (candidateNativeCensus candidate)
+    _ -> fail "crossed census control lost its genuinely issued second owner"
   writeGenuineCandidateManifestFor ["MetadataQuoteSupport"] work originalFixture
   bracket (lookupEnv "TIDEPOOL_COMPILER_PRODUCER")
     (maybe (unsetEnv "TIDEPOOL_COMPILER_PRODUCER") (setEnv "TIDEPOOL_COMPILER_PRODUCER")) $ \configured -> do
@@ -4581,6 +4596,24 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
         fail ("native candidate reuse skipped GHC execution or retained an old quoted helper body: "
           ++ show (expected, accepted, fresh) ++ "\n" ++ diagnostics ++ "\n"
           ++ showSDocUnsafe (ppr (prBinds result)))
+      when (expected == 42) $ do
+        admission <- case pprCandidateAdmissions reused of
+          [value] -> pure value
+          _ -> fail "native census control lacks its genuine admitted candidate"
+        let candidate = preparedCandidateOriginal admission
+            proof = preparedCandidateProof admission
+        _ <- validateCandidateNativeCensus proof candidate >>= either (fail . show) pure
+        crossed <- validateCandidateNativeCensus proof candidate {candidateNativeCensus=otherCensus}
+        unless (case crossed of Left CandidateNativeCensusOwnerMismatch -> True; _ -> False) $
+          fail "candidate native admission accepted another genuinely issued owner's census"
+        let groups = candidateGroups candidate
+            reordered = reverse groups
+        unless (length groups > 1 && reordered /= groups) $
+          fail "ordered census control lacks distinct genuine native groups"
+        forM_ [candidate {candidateGroups=reordered},candidate {candidateGroups=drop 1 groups}] $ \changed -> do
+          refused <- validateCandidateNativeCensus proof changed
+          unless (case refused of Left CandidateNativeCensusGroupsMismatch -> True; _ -> False) $
+            fail "candidate native admission accepted reordered or omitted genuine group evidence"
       case lookupHpt (hsc_HPT (prHscEnv result)) helper of
         Just hmi | let linkable = hm_linkable hmi
                  , isJust (homeMod_bytecode linkable) || isJust (homeMod_object linkable) -> do
@@ -6612,12 +6645,12 @@ packageInputs = withScratch $ \work -> do
     BS.writeFile badSidecar badBytes
     term <- readCodecTerm (manifest work)
     (fields, rows) <- case term of
-      TList values@[TString "TPMCAN",TString "11",_,_,TList values',_,_,TList [TString "fresh-files"]] ->
+      TList values@[TString "TPMCAN",TString "12",_,_,TList values',_,_,TList [TString "fresh-files"]] ->
         pure (values,values')
       _ -> fail "optional package control requires its genuine durable candidate delivery"
     let replaceField index value values = take index values ++ [value] ++ drop (index+1) values
         change row = case row of
-          TList values | length values == 16
+          TList values | length values == 17
             , take 2 values == [TString (T.pack (candidateUnit bad)),TString "OptionalSupport"] ->
               TList (replaceField 11 (TString (T.pack badSidecar))
                 (replaceField 12 (TString (T.pack (digest badBytes))) values))

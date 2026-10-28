@@ -81,7 +81,7 @@ import System.Mem.StableName (makeStableName)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactDigestBytes)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
-  ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, nativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, nativeGlobalWitness, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , selectItemPackage, encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
   , issuePackageLinkIndex
   , PackageLinkIndex, emptyPackageLinkIndex, lookupNativeSourceSeal )
@@ -838,12 +838,12 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
         pure (key,projectedBinders group,NativeInventory.EmittedHomeGroupBacking module_ group)
     candidateSeeds <- fmap concat $ forM candidates $ \admission -> do
       let candidate = NativeInventory.admittedCandidateOriginal admission
-      forM (candidateGroups candidate) $ \group -> do
+      forM (Native.nativeCensusGroupObservations (NativeInventory.admittedCandidateNativeCensus admission)) $ \group -> do
         key <- nativeKey (T.pack (candidateUnit candidate),T.pack (candidateModule candidate),
-          Just (T.pack (candidateModuleVersion candidate)),candidateGroupOrdinal group)
+          Just (T.pack (candidateModuleVersion candidate)),Native.nativeGroupOrdinal group)
         identity <- borrowedIdentity key (T.pack (candidateModuleVersion candidate))
           (T.pack (candidateInterfaceSha256 candidate)) (T.pack (candidateProductSha256 candidate))
-        pure (key,candidateGroupBinders group,NativeInventory.CandidateHomeGroupBacking identity admission group)
+        pure (key,Native.nativeGroupBinders group,NativeInventory.CandidateHomeGroupBacking identity admission group)
     exactSeeds <- fmap concat $ forM keyedExact $ \(identity,scope,product) -> do
       observed <- backingResult $ maybe (Left "exact observation lost its admitted scope") id (lookup identity observations)
       groups <- maybe (Left (NativeInventoryBackingFailure "exact observation lost its admitted product")) Right
@@ -880,6 +880,23 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
     selected <- foldM (\known (identity,reference) -> insertStanding known (identity,NativeInventory.NativeWorldBinding reference))
       bindings originalReferences
     groups <- foldM (admitGroup selected) Map.empty (priorSeeds ++ currentSeeds)
+    forM_ candidates $ \admission -> do
+      let census = NativeInventory.admittedCandidateNativeCensus admission
+          sources = Native.nativeCensusSourceOwners census
+      forM_ (Native.nativeCensusGroupObservations census) $ \group ->
+        forM_ (Native.nativeGroupGlobals group) $ \global -> case Native.nativeGlobalImport global of
+          Native.NativeSourceImport unit name version ordinal binder -> do
+            key <- nativeKey (T.pack unit,T.pack name,Just (T.pack version),ordinal)
+            (_,_,_,iface,native) <- case filter (\(u,m,v,_,_) -> (u,m,v) == (unit,name,version)) sources of
+              [source] -> Right source
+              _ -> Left (NativeInventoryBackingFailure "candidate source import lost its recorded backing")
+            expected <- borrowedIdentity key (T.pack version) (T.pack iface) (T.pack native)
+            destination <- maybe (Left (NativeInventoryMissingGroup key)) Right (Map.lookup key groups)
+            unless (binder `elem` NativeInventory.admittedGroupBinders destination)
+              (Left (NativeInventoryMissingHomeBinding binder))
+            actual <- backingIdentity key (NativeInventory.admittedGroupBacking destination)
+            unless (actual == Right expected) (Left (NativeInventoryGroupConflict key))
+          _ -> Right ()
     forM_ (Map.elems groups) $ \group -> forM_ (NativeInventory.admittedGroupInputs group) $ \row ->
       case Execution.recordedInputOwner row of
         NativeInventory.HomeGroupInput key -> case Map.lookup key groups of
@@ -967,10 +984,9 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
       rows <- case backing of
         NativeInventory.EmittedHomeGroupBacking _ group -> do
           raw <- either (Left . NativeInventoryBackingFailure . show) Right (Execution.projectedNativeInputRows group)
-          traverse (classify selected Nothing) raw
-        NativeInventory.CandidateHomeGroupBacking _ admission group -> traverse
-          (classify selected (Just (NativeInventory.admittedCandidateRoots admission)) . candidateInput)
-          (candidateGroupGlobals group)
+          traverse (classify selected) raw
+        NativeInventory.CandidateHomeGroupBacking _ _ group ->
+          backingResult (traverse candidateNativeGlobalWitness (Native.nativeGroupGlobals group)) >>= traverse recordedWitness
         NativeInventory.ExactHomeGroupBacking _ _ _ _ witnesses -> traverse recordedWitness witnesses
         NativeInventory.PriorHomeGroupBacking _ _ group -> traverse recordedWitness (certifiedGroupGlobals group)
       case Map.lookup key known of
@@ -988,24 +1004,14 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
     backingIdentity _ (NativeInventory.ExactHomeGroupBacking identity _ _ _ _) = Right (Right identity)
     backingIdentity key (NativeInventory.PriorHomeGroupBacking identity _ _) =
       maybe (Left (NativeInventoryBackingUnavailable key)) (Right . Right) identity
-    candidateInput global = Execution.NativeInputRow (candidateGlobalIdentity global) (candidateGlobalRep global)
-      (candidateGlobalSignature global) (Execution.evaluationGuarantee (candidateGlobalEvaluated global))
-      (Execution.Generation . fromIntegral <$> candidateGlobalGeneration global)
-    classify selected packages row = do
+    classify selected row = do
       owner <- case Execution.recordedInputOwner row of
         Just generation -> Right (NativeInventory.RetainedGenerationInput generation)
         Nothing -> case Map.lookup identity selected of
           Just (NativeInventory.NativeHomeBinding key) -> Right (NativeInventory.HomeGroupInput key)
           Just (NativeInventory.NativeWorldBinding reference) -> Right (NativeInventory.WorldOriginalInput reference)
           Nothing | symbolUnit identity `Set.member` homeUnits -> Left (NativeInventoryMissingHomeBinding identity)
-          Nothing -> NativeInventory.ExternalPackageInput <$> case packages of
-            Nothing -> Right NativeInventory.UnresolvedPackageDemand
-            Just evidence -> case Set.toAscList (Set.fromList
-                [T.pack (packageSha256 root) | root <- packageInterfaces evidence
-                  , T.pack (packageUnit root) == symbolUnit identity, T.pack (packageModule root) == symbolModule identity]) of
-              [seal] -> NativeInventory.CertifiedPackageEvidence . NativeInventory.CertifiedPackageOwner
-                (Execution.ModuleOwnerKey (symbolUnit identity) (symbolModule identity)) <$> shape (Execution.parseSha256Hex seal)
-              _ -> Left (NativeInventoryMissingPackageWitness identity)
+          Nothing -> Right (NativeInventory.ExternalPackageInput NativeInventory.UnresolvedPackageDemand)
       pure row {Execution.recordedInputOwner=owner}
       where identity = Execution.recordedInputIdentity row
     recordedWitness row = do

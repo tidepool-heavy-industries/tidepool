@@ -22,6 +22,7 @@ import Tidepool.ExactScope
   , WorldOriginalReference )
 import Tidepool.HomeProducts (CanonicalOriginalInput)
 import Tidepool.ModuleCandidates (ModuleCandidate, CandidateGroup)
+import Tidepool.NativeOriginalCensus (OriginalNativeCensus, NativeGroupObservation)
 import Tidepool.PackageWitness (PackageImportEvidence)
 
 data CandidateLoading = CandidateInterfaceOnly | CandidateLoadForExecution
@@ -32,6 +33,7 @@ data AdmittedSourceCandidate = AdmittedSourceCandidate
   , admittedCandidateRoots :: !PackageImportEvidence
   , admittedCandidateLoading :: !CandidateLoading
   , admittedCandidateProof :: !CanonicalInterfaceProof
+  , admittedCandidateNativeCensus :: !OriginalNativeCensus
   , admittedCandidateSummary :: !ModSummary
   }
 
@@ -118,7 +120,7 @@ type RecordedNativeInput = NativeInputRow RecordedNativeInputOwner
 
 data AdmittedHomeGroupBacking
   = EmittedHomeGroupBacking !AdmittedEmittedModule !ProjectedGroup
-  | CandidateHomeGroupBacking !BorrowedBackingIdentity !AdmittedSourceCandidate !CandidateGroup
+  | CandidateHomeGroupBacking !BorrowedBackingIdentity !AdmittedSourceCandidate !NativeGroupObservation
   | ExactHomeGroupBacking !BorrowedBackingIdentity !ExactScope !ExactProduct !ExactOriginalGroup ![GlobalWitnessFor WorldOriginalReference]
   | PriorHomeGroupBacking !(Maybe BorrowedBackingIdentity) !CertifiedStageNativeStore !(CertifiedGroupFor WorldOriginalReference)
 

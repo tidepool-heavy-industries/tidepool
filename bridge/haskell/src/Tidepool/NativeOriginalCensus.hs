@@ -5,7 +5,7 @@
 module Tidepool.NativeOriginalCensus
   ( OriginalNativeCensus
   , readOriginalNativeCensus, readOriginalNativeCensusWith, decodeOriginalNativeCensusBody
-  , nativeCensusOwner
+  , nativeCensusOwner, nativeCensusSourceOwners
   , ExactOriginalGroup(..), nativeCensusExactGroups, selectNativeCensusGroups, nativeCensusSelectionMatches
   , NativeGroupObservation, NativeGlobalObservation, NativeImportObservation(..)
   , nativeCensusGroupObservations, selectNativeCensusGroupObservations
@@ -39,7 +39,13 @@ data OriginalNativeCensus = OriginalNativeCensus
   , censusObservedGroups :: !(Map.Map Word NativeGroupObservation)
   , censusRequirements :: !(Map.Map (String, String) String)
   , censusCanonicalCertificate :: !(Maybe String)
+  , censusSourceOwners :: ![HomeOwner]
   } deriving (Eq, Show)
+
+-- Full physical child identities belong to the authenticated witness. Group
+-- coordinates alone cannot prove that a receiving carrier has the same bytes.
+nativeCensusSourceOwners :: OriginalNativeCensus -> [(String,String,String,String,String)]
+nativeCensusSourceOwners = censusSourceOwners
 
 -- The authenticated census owns both projections once. Requests select existing
 -- group facts by ordinal; they cannot supply replacement binder/global outlines.
@@ -386,6 +392,7 @@ project parsed =
       | (ordinal, binders, globals) <- parsedGroups parsed]
   , censusRequirements = Map.fromList (parsedRequirements parsed)
   , censusCanonicalCertificate = parsedCanonicalCertificate parsed
+  , censusSourceOwners = parsedSources parsed
   }
 
 requiresDefinition :: NativeGlobal -> Bool

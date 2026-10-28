@@ -7,7 +7,7 @@ module Tidepool.CertifiedProducts
   , encodeCertifiedOriginalProducts, encodeCertifiedOriginalProductsWithPrior
   , ItemPackageSelection, selectItemPackage, encodeCertifiedItemProductsWithInputs
   , issuePackageLinkIndex
-  , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, candidateNativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , resolvePackageGlobal, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
   , PackageOccurrence, PackageLinks, PackageLinkIndex
   , emptyPackageLinks, emptyPackageLinkIndex, encodePackageLinks
@@ -463,16 +463,28 @@ validateTargetOriginalUses target context roots witnesses declared =
 nativeGlobalWitness :: ExactScope -> ExactProduct -> Word -> Word
   -> Native.NativeGlobalObservation -> Either String GlobalWitness
 nativeGlobalWitness scope product ordinal index global = do
+  case Native.nativeGlobalImport global of
+      Native.NativeOriginalBindingImport{} -> do
+        (unit,name,version,targetOrdinal) <- scopeNativeOriginalResolution scope product ordinal index global
+        Right (nativeObservedWitness global (SourceOwner (T.pack unit) (T.pack name) (Just (T.pack version)) targetOrdinal))
+      _ -> candidateNativeGlobalWitness global
+
+-- Candidates retain native census imports, not a new classification through the
+-- receiving symbol namespace. Direct Original references require continuation
+-- authority and cannot originate in a context-free source candidate.
+candidateNativeGlobalWitness :: Native.NativeGlobalObservation -> Either String GlobalWitness
+candidateNativeGlobalWitness global = do
   owner <- case Native.nativeGlobalImport global of
       Native.NativeSourceImport unit name version ordinal _ ->
         Right (SourceOwner (T.pack unit) (T.pack name) (Just (T.pack version)) ordinal)
       Native.NativeRetainedImport _ generation -> Right (RetainedOwner generation)
       Native.NativePackageImport unit name seal _ -> Right (PackageOwner (T.pack unit) (T.pack name) (T.pack seal))
-      Native.NativeOriginalBindingImport{} -> do
-        (unit,name,version,targetOrdinal) <- scopeNativeOriginalResolution scope product ordinal index global
-        Right (SourceOwner (T.pack unit) (T.pack name) (Just (T.pack version)) targetOrdinal)
-  pure (NativeInputRow (Native.nativeGlobalIdentity global) (Native.nativeGlobalRep global)
-    (Native.nativeGlobalSignature global) (evaluationGuarantee (Native.nativeGlobalEvaluated global)) owner)
+      Native.NativeOriginalBindingImport{} -> Left "source candidate contains a direct Original binding import"
+  Right (nativeObservedWitness global owner)
+
+nativeObservedWitness :: Native.NativeGlobalObservation -> WitnessOwner -> GlobalWitness
+nativeObservedWitness global owner = NativeInputRow (Native.nativeGlobalIdentity global) (Native.nativeGlobalRep global)
+  (Native.nativeGlobalSignature global) (evaluationGuarantee (Native.nativeGlobalEvaluated global)) owner
 
 mergeCertifiedGroupObservations :: Eq reference => Map.Map BinderOwner (CertifiedGroupFor reference)
   -> Map.Map BinderOwner (CertifiedGroupFor reference)
