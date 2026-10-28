@@ -2183,19 +2183,15 @@ struct CheckpointSnapshotSource {
 
 impl CheckpointSnapshotSource {
     fn validate(&self) -> Result<(), SessionError> {
-        if let Some(parent) = &self.parent {
-            parent.validate_lexical_issuer()?;
-        }
-        if let Some(parent) = &self.parent_source {
-            parent.validate_source_issuer()?;
-        }
-        for lease in &self.lexical {
-            lease.validate_lexical_issuer()?;
-        }
-        for source in &self.sources {
-            source.validate_source_issuer()?;
-        }
-        Ok(())
+        RuntimeOriginalSource::with_sources_and_targets(
+            self.parent_source
+                .iter()
+                .chain(self.sources.iter())
+                .cloned(),
+            self.parent.iter().chain(self.lexical.iter()).cloned(),
+            |_, _| Ok(()),
+        )
+        .map_err(SessionError::from)
     }
 }
 
@@ -5260,7 +5256,7 @@ impl PersistentSession {
     }
 
     pub(super) fn prepared_notebook_scope_lease(
-        &self,
+        &mut self,
         scope: ScopeId,
         prerequisite: Option<Arc<RuntimeLexicalScopeLease>>,
     ) -> Result<Arc<RuntimeLexicalScopeLease>, SessionError> {
@@ -5270,15 +5266,19 @@ impl PersistentSession {
         // An unleased captured scope has custody provenance, but has not yet
         // selected its own executable world. Only initial notebook adoption
         // replaces that inherited admission with the actual issuer's gate.
-        {
+        let independent_source = {
             let mut scopes = self.admission_owner().lexical_leases.lock();
+            let independent = scopes
+                .get(&scope)
+                .is_none_or(|record| record.lease.is_none());
             if scopes
                 .get(&scope)
                 .is_some_and(|record| record.lease.is_none())
             {
                 scopes.remove(&scope);
             }
-        }
+            independent
+        };
         let lease = self.prepared_lexical_scope_lease_with_source(scope, prerequisite.clone())?;
         let expected = prerequisite.into_iter().collect::<Vec<_>>();
         if lease.prerequisites.len() != expected.len()
@@ -5289,6 +5289,9 @@ impl PersistentSession {
                 .all(|(a, b)| Arc::ptr_eq(a, b))
         {
             return Err(super::SourceAdmissionError::StaleSourceLease.into());
+        }
+        if independent_source {
+            self.clear_independent_source_observation(scope);
         }
         Ok(lease)
     }
@@ -5470,8 +5473,19 @@ impl PersistentSession {
         })
     }
 
+    fn clear_independent_source_observation(&mut self, scope: ScopeId) {
+        // A copied association observes the old original-source/canonical pair.
+        // Independent ownership keeps facts/facades, but must establish its own
+        // inspection world. Borrowing private scopes never take this path.
+        if self.has_lib() {
+            if let Some(state) = self.lib_mut().tips.get_mut(&scope) {
+                state.inspection_world = None;
+            }
+        }
+    }
+
     fn prepare_checkpoint_capsule(
-        &self,
+        &mut self,
         scope: ScopeId,
         epoch: u64,
         source: &CheckpointSnapshotSource,
@@ -5505,7 +5519,9 @@ impl PersistentSession {
                 },
             );
         }
-        self.prepared_lexical_scope_lease(scope)
+        let lease = self.prepared_lexical_scope_lease(scope)?;
+        self.clear_independent_source_observation(scope);
+        Ok(lease)
     }
 
     pub(super) fn capture_checkpoint_scope(
@@ -5536,30 +5552,44 @@ impl PersistentSession {
             // taking the final local issuer guard; a waiting writer must not
             // turn an ordinary second read into a recursive-lock deadlock.
             let retained_capsule = self.prepare_checkpoint_capsule(capsule, epoch, &source)?;
-            let _issuance = owner.source_issuance.read();
-            if owner.epoch() != epoch || retained_capsule.owner_epoch != epoch {
-                return Err(SessionError::StaleStagedDeclaration);
-            }
-            retained_capsule.validate_local_source_issuer()?;
-            if let Some(parent) = &source.parent {
-                parent.validate_local_source_issuer()?;
-            }
-            // Snapshot issuance cannot revive a fenced/retired parent. Once
-            // issued, B owns its captured facts independently of P's lifetime.
-            super::RuntimeSourceAdmission::with_open_admissions(source.gate.iter(), || {
-                CapturedCheckpointScope {
-                    retained_disposal: RuntimeScopeDisposal {
-                        scope,
-                        stamp: super::OwnerStamp {
-                            owner: owner.clone(),
-                            epoch,
+            // The final issuer boundary retains every original/lexical owner
+            // guard through all source gates and result issuance. Never nest
+            // this complete DAG validator under a separate local read guard.
+            RuntimeOriginalSource::with_sources_and_targets(
+                source
+                    .parent_source
+                    .iter()
+                    .chain(source.sources.iter())
+                    .cloned(),
+                std::iter::once(retained_capsule.clone())
+                    .chain(source.parent.iter().chain(source.lexical.iter()).cloned()),
+                |sources, leases| {
+                    super::RuntimeSourceAdmission::with_open_admissions(
+                        sources
+                            .iter()
+                            .map(|source| source.source_admission())
+                            .chain(leases.iter().map(|lease| lease.source_admission()))
+                            .chain(source.gate.iter()),
+                        || {
+                            if owner.epoch() != epoch || retained_capsule.owner_epoch != epoch {
+                                return Err(SessionError::StaleStagedDeclaration);
+                            }
+                            Ok(CapturedCheckpointScope {
+                                retained_disposal: RuntimeScopeDisposal {
+                                    scope,
+                                    stamp: super::OwnerStamp {
+                                        owner: owner.clone(),
+                                        epoch,
+                                    },
+                                    retired: None,
+                                },
+                                retained_capsule,
+                            })
                         },
-                        retired: None,
-                    },
-                    retained_capsule,
-                }
-            })
-            .map_err(SessionError::from)
+                    )
+                },
+            )
+            .map_err(SessionError::from)?
         })();
         if captured.is_err() {
             for scope in capsule_root.into_iter().chain(token_root) {
@@ -8171,6 +8201,54 @@ mod checkpoint_capture_lock_tests {
         drop(parent);
         drop(external);
         session.reap_admission_leases();
+    }
+
+    #[test]
+    fn checkpoint_snapshot_refuses_closed_original_only_external_source() {
+        let mut session = PersistentSession::new(None, 1024);
+        let external_scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let external = session
+            .prepared_lexical_scope_lease(external_scope)
+            .unwrap();
+        let parent_scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let parent = session
+            .with_source_compiler_transaction(
+                external.original_source().clone(),
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                crate::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |session, _| session.prepared_lexical_scope_lease(parent_scope),
+            )
+            .unwrap()
+            .into_outcome()
+            .action
+            .unwrap();
+        assert!(!parent
+            .source_admission()
+            .depends_on(external.source_admission()));
+        assert!(parent
+            .original_source()
+            .prerequisites
+            .iter()
+            .any(|source| Arc::ptr_eq(source, external.original_source())));
+        let _proof = external
+            .source_admission()
+            .fence_if_idle()
+            .unwrap()
+            .retire(super::super::NotebookGenerationId::INITIAL.next().unwrap())
+            .unwrap_or_else(|(_, error)| panic!("{error:?}"));
+        let before = session.scope_tree().len();
+        assert!(matches!(
+            session.capture_checkpoint_scope(parent_scope),
+            Err(SessionError::SourceAdmission(
+                super::super::SourceAdmissionError::Closed { .. }
+            ))
+        ));
+        assert_eq!(session.scope_tree().len(), before);
+        assert!(session.scope_tree().is_live(parent_scope));
+        session.retire_scope(parent_scope);
+        session.retire_scope(external_scope);
     }
 
     #[test]
