@@ -97,6 +97,14 @@ impl BindingScopeWitness {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum BindingScopeMutationError {
+    #[error(transparent)]
+    Identity(#[from] BindingIdentityError),
+    #[error(transparent)]
+    Selection(#[from] BindingPromotionError),
+}
+
 /// Exact scoped binding and source-selection semantics for admission and
 /// publication. Cache revisions do not participate in this proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1586,6 +1594,22 @@ impl BindingTable {
         // The existing selection owner validates every selected lease and
         // authored domain before its metadata can authorize publication.
         self.validate_source_domain_selection_in(tree, scope)?;
+        let selection = origin.map(|p| p.selection.clone()).unwrap_or_else(|| {
+            self.source_selection
+                .get(&scope)
+                .cloned()
+                .unwrap_or_else(|| SourceSelectionView::for_scope(scope))
+        });
+        Ok(self.build_scope_snapshot(tree, scope, changes, selection))
+    }
+
+    fn build_scope_snapshot(
+        &self,
+        tree: &ScopeTree,
+        scope: ScopeId,
+        changes: Option<&PreparedDeclarationBindingChanges>,
+        selection: SourceSelectionView,
+    ) -> BindingScopeSnapshot {
         let excluded = changes
             .map(|p| p.observations.as_slice())
             .unwrap_or_default();
@@ -1642,17 +1666,80 @@ impl BindingTable {
             })
             .collect();
         observation_dependencies.sort_by_key(|(id, _)| id.raw());
-        Ok(BindingScopeSnapshot {
+        BindingScopeSnapshot {
             inherited: self.tip_id(scope),
             dependencies,
             observation_dependencies,
-            selection: origin.map(|p| p.selection.clone()).unwrap_or_else(|| {
-                self.source_selection
-                    .get(&scope)
-                    .cloned()
-                    .unwrap_or_else(|| SourceSelectionView::for_scope(scope))
-            }),
-        })
+            selection,
+        }
+    }
+
+    /// Bind and issue facts from the resulting graph under one exclusive owner.
+    /// All fallible selection, identity and counter checks precede the mutation.
+    pub fn bind_in_with_scope_snapshot(
+        &mut self,
+        tree: &ScopeTree,
+        scope: ScopeId,
+        entry: BindingEntry,
+    ) -> Result<(SessionVarId, Arc<BindingScopeSnapshot>), BindingScopeMutationError> {
+        self.validate_bind_in(scope, &entry)?;
+        self.validate_source_domain_selection_in(tree, scope)?;
+        self.validate_capture_capacity(usize::from(!self.live.contains_key(&entry.id)), false)?;
+        let selection = self
+            .source_selection
+            .get(&scope)
+            .cloned()
+            .unwrap_or_else(|| SourceSelectionView::for_scope(scope));
+        let id = self.bind_in(scope, entry)?;
+        Ok((
+            id,
+            Arc::new(self.build_scope_snapshot(tree, scope, None, selection)),
+        ))
+    }
+
+    /// Retire the exact owner and return both its actual cleanup entry and the
+    /// resulting facts. Leased roots and transitive observation edges are read
+    /// from the committed graph, rather than approximated by deleting an ID.
+    pub fn retire_owner_with_scope_snapshot(
+        &mut self,
+        tree: &ScopeTree,
+        scope: ScopeId,
+        id: SessionVarId,
+    ) -> Result<(Option<BindingEntry>, Arc<BindingScopeSnapshot>), BindingPromotionError> {
+        let entry = self
+            .live
+            .get(&id)
+            .filter(|entry| entry.scope == scope)
+            .ok_or(BindingPromotionError::MissingOrForeignBinding)?;
+        self.validate_source_domain_selection_in(tree, scope)?;
+        let leased = self.leases.get(&id).copied().unwrap_or(0) > 0;
+        let advances = if leased {
+            usize::from(
+                !self.retired_owners.contains(&id)
+                    || self
+                        .current
+                        .get(&scope)
+                        .and_then(|frame| frame.get(&entry.name))
+                        == Some(&id),
+            )
+        } else {
+            1 + usize::from(self.observations.contains_key(&id))
+        };
+        self.revision_after(advances)
+            .ok_or(BindingPromotionError::MutationWitnessExhausted {
+                revision: self.revision,
+                advances,
+            })?;
+        let selection = self
+            .source_selection
+            .get(&scope)
+            .cloned()
+            .unwrap_or_else(|| SourceSelectionView::for_scope(scope));
+        let retired = self.retire_owner(id);
+        Ok((
+            retired,
+            Arc::new(self.build_scope_snapshot(tree, scope, None, selection)),
+        ))
     }
 
     /// Exact prospective visible bindings; seeded scopes keep inherited names
