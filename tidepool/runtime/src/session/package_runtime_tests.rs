@@ -248,9 +248,12 @@ fn refused_install_retains_primary_and_uncertain_abort_separately() {
     let source = uncertain
         .source()
         .unwrap()
-        .downcast_ref::<PreparedRuntimeError>()
+        .downcast_ref::<Box<PreparedRuntimeError>>()
         .unwrap();
-    assert!(matches!(source, PreparedRuntimeError::SourceScopeAdmission));
+    assert!(matches!(
+        source.as_ref(),
+        PreparedRuntimeError::SourceScopeAdmission
+    ));
     match uncertain {
         PreparedRuntimeError::InstallCleanup { primary, cleanup } => {
             assert!(matches!(
