@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use exomonad_host::exomonad::HostCommandError;
 
 #[derive(Debug, Parser)]
 #[command(name = "exomonad", about = "Run typed Tidepool actor ensembles")]
@@ -242,30 +243,15 @@ enum OperatorCommand {
     },
 }
 
-/// The default `Result`-returning `main` prints an unhandled `Err` via
-/// `Debug`, not `Display` — so every `runtime_error`/`ConfigError`/`BinError`
-/// message this binary hand-crafts for an operator (including
-/// `ConfigError::NoWorkspace`'s and `BinError`'s Display impls) was silently
-/// discarded in favor of the derived struct/enum dump (`NoWorkspace {
-/// workspace: "...", config: "..." }`, `Os { code: 2, kind: NotFound, ... }`)
-/// that operators actually saw. Print the Display text ourselves instead.
+/// Print operator diagnostics through Display and preserve permanent host refusal exits.
 fn main() {
     if let Err(error) = try_main() {
         eprintln!("Error: {error}");
-        std::process::exit(
-            if error
-                .downcast_ref::<exomonad_host::exomonad::HostBootRefusal>()
-                .is_some()
-            {
-                exomonad_host::exomonad::HOST_BOOT_REFUSAL_EXIT
-            } else {
-                1
-            },
-        );
+        std::process::exit(error.exit_code());
     }
 }
 
-fn try_main() -> Result<(), Box<dyn std::error::Error>> {
+fn try_main() -> Result<(), HostCommandError> {
     let command = Cli::parse().command;
     if let Command::HarnessStoreSchema = command {
         println!(
@@ -293,11 +279,13 @@ fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     if let Command::ProcessSupervisor { manifest } = command {
         // Like namespace entry, the scope supervisor must run before Tokio,
         // compiler discovery, provider construction, or host initialization.
-        return exomonad_host::exomonad::process_supervisor(manifest);
+        return exomonad_host::exomonad::process_supervisor(manifest)
+            .map_err(HostCommandError::other);
     }
     if let Command::EnterView { view, cwd, command } = command {
         use std::os::unix::process::CommandExt;
-        let entry: exomonad_node::NamespaceEntry = serde_json::from_str(&view)?;
+        let entry: exomonad_node::NamespaceEntry =
+            serde_json::from_str(&view).map_err(HostCommandError::other)?;
         let mut process = entry.command(&cwd, command[0].as_ref())?;
         process.args(&command[1..]);
         // Namespace entry must precede construction of the multithreaded runtime.
@@ -309,7 +297,7 @@ fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         .block_on(run(command))
 }
 
-async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(command: Command) -> Result<(), HostCommandError> {
     match command {
         Command::HarnessStoreSchema => unreachable!("handled before runtime construction"),
         Command::Auth {
@@ -321,13 +309,15 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let path = match credential_file {
                 Some(path) => path,
-                None => harness::transport::auth::ChatGptPlanAuth::default_path()?,
+                None => harness::transport::auth::ChatGptPlanAuth::default_path()
+                    .map_err(HostCommandError::other)?,
             };
             harness::transport::auth::chatgpt::login(path.clone(), port, |url| {
                 println!("Continue with ChatGPT in your browser:\n{url}");
                 println!("The callback uses 127.0.0.1 on the host running this command.");
             })
-            .await?;
+            .await
+            .map_err(HostCommandError::other)?;
             println!(
                 "Saved the protected Exomonad registration at {}",
                 path.display()
@@ -337,7 +327,9 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
         Command::MountHelper => unreachable!("handled before runtime construction"),
         Command::InSlice { .. } => unreachable!("handled before runtime construction"),
         Command::Resources { socket, policy } => {
-            exomonad_host::exomonad::resources::serve(socket, policy).await
+            exomonad_host::exomonad::resources::serve(socket, policy)
+                .await
+                .map_err(HostCommandError::other)
         }
         Command::Cleanup {
             run_root,
@@ -350,7 +342,8 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     &exomonad_host::actor_host::workspace_cleanup::cleanup(
                         &run_root, apply, source
                     )?
-                )?
+                )
+                .map_err(HostCommandError::other)?
             );
             Ok(())
         }
@@ -371,9 +364,11 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             json,
         } => {
             let now_unix_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(HostCommandError::other)?
                 .as_millis()
-                .try_into()?;
+                .try_into()
+                .map_err(HostCommandError::other)?;
 
             let codex_home = None;
             let observation = exomonad_host::run_map::Observation {
@@ -396,14 +391,19 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     execution,
                     call_id,
                 },
-            )?;
+            )
+            .map_err(HostCommandError::other)?;
             if perfetto {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&report.perfetto_trace())?
+                    serde_json::to_string_pretty(&report.perfetto_trace())
+                        .map_err(HostCommandError::other)?
                 );
             } else if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(HostCommandError::other)?
+                );
             } else {
                 println!("{}", report.concise());
             }
@@ -450,7 +450,9 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     relative_path: path,
                 },
             };
-            exomonad_host::operator::command(&socket, action).await
+            exomonad_host::operator::command(&socket, action)
+                .await
+                .map_err(HostCommandError::other)
         }
         Command::Proxy {
             session,
@@ -458,22 +460,22 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             json,
             fresh,
             actors,
-        } => {
-            exomonad_host::operator::proxy::proxy(exomonad_host::operator::proxy::ProxyOptions {
-                session,
-                file,
-                json,
-                fresh,
-                actors,
-                runs_dir: None,
-            })
-            .await
-        }
+        } => exomonad_host::operator::proxy::proxy(exomonad_host::operator::proxy::ProxyOptions {
+            session,
+            file,
+            json,
+            fresh,
+            actors,
+            runs_dir: None,
+        })
+        .await
+        .map_err(HostCommandError::other),
         Command::New { path } => {
             exomonad_host::exomonad::new(exomonad_host::exomonad::NewOptions {
                 path,
                 ..Default::default()
             })
+            .map_err(HostCommandError::other)
         }
         Command::Check {
             workspace,
@@ -492,18 +494,19 @@ async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                         ))
                     })?;
             }
-            exomonad_host::exomonad::check_recipe(workspace, recipes, recipe).await
+            exomonad_host::exomonad::check_recipe(workspace, recipes, recipe)
+                .await
+                .map_err(HostCommandError::other)
         }
         Command::Prepare {
             workspace,
             directory,
-        } => {
-            exomonad_host::exomonad::prepare(exomonad_host::exomonad::PrepareOptions {
-                workspace,
-                directory,
-            })
-            .await
-        }
+        } => exomonad_host::exomonad::prepare(exomonad_host::exomonad::PrepareOptions {
+            workspace,
+            directory,
+        })
+        .await
+        .map_err(HostCommandError::other),
         Command::Init {
             workspace,
             prepared,

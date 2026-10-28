@@ -92,5 +92,18 @@ fn host_cli_permanent_admission_refusal_does_not_allocate_an_epoch() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("Error: host admission refused: "));
+    assert!(!root.path().join("host-incarnation.json").exists());
+
+    let ordinary = Command::new(env!("CARGO_BIN_EXE_exomonad"))
+        .args(["restart", "--run-id", "invalid-run"])
+        .output()
+        .unwrap();
+    assert_eq!(ordinary.status.code(), Some(1));
+    let expected = uuid::Uuid::parse_str("invalid-run").unwrap_err();
+    assert_eq!(
+        String::from_utf8(ordinary.stderr).unwrap(),
+        format!("Error: {expected}\n")
+    );
     assert!(!root.path().join("host-incarnation.json").exists());
 }

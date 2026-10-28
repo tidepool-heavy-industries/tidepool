@@ -1737,22 +1737,23 @@ async fn await_host_lease_release(
 }
 
 async fn acknowledge_completed_run_release(
-    outcome: Result<(), Box<dyn std::error::Error>>,
+    outcome: Result<(), crate::exomonad::HostCommandError>,
     mut released: watch::Receiver<host_incarnation::HostLeaseRelease>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), crate::exomonad::HostCommandError> {
     // Resource-bearing failures retain their original owner and error type.
     // Only successful completion may promise physical run release.
     outcome?;
     await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT)
         .await
         .map_err(runtime_error)
+        .map_err(crate::exomonad::HostCommandError::other)
 }
 
 pub(crate) async fn run(
     config: ActorHostConfig,
     readiness: mpsc::UnboundedSender<ActorHostReadiness>,
     host_incarnation: HostIncarnationLease,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), crate::exomonad::HostCommandError> {
     let released = host_incarnation.release_observation();
     let outcome = run_owned(
         config,
@@ -1776,7 +1777,7 @@ pub(crate) async fn run_with_test_hooks(
     readiness: mpsc::UnboundedSender<ActorHostReadiness>,
     host_incarnation: HostIncarnationLease,
     hooks: HostTestHooks,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), crate::exomonad::HostCommandError> {
     let released = host_incarnation.release_observation();
     let outcome = run_owned(config, readiness, host_incarnation, None, Some(hooks)).await;
     acknowledge_completed_run_release(outcome, released).await
@@ -1788,7 +1789,7 @@ async fn run_with_test_transport(
     readiness: mpsc::UnboundedSender<ActorHostReadiness>,
     host_incarnation: HostIncarnationLease,
     transport: Arc<dyn harness::engine::ResponsesTransport>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), crate::exomonad::HostCommandError> {
     let released = host_incarnation.release_observation();
     let outcome = run_owned(config, readiness, host_incarnation, Some(transport), None).await;
     acknowledge_completed_run_release(outcome, released).await
@@ -1801,7 +1802,7 @@ async fn run_owned(
     host_incarnation: HostIncarnationLease,
     #[cfg(test)] test_transport: Option<Arc<dyn harness::engine::ResponsesTransport>>,
     #[cfg(test)] mut test_hooks: Option<hosted_test_context::HostTestHooks>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), crate::exomonad::HostCommandError> {
     let settings = config
         .embedded
         .as_ref()
@@ -1813,12 +1814,12 @@ async fn run_owned(
             .as_ref()
             .is_some_and(|auth| auth.backend() != settings.provider)
     {
-        return Err(runtime_error(
-            "model, reasoning and transport must select one run backend",
-        ));
+        return Err(
+            (runtime_error("model, reasoning and transport must select one run backend")).into(),
+        );
     }
     if config.model.value().trim().is_empty() {
-        return Err(runtime_error("run model must be nonempty"));
+        return Err(runtime_error("run model must be nonempty").into());
     }
     if let Some(auth) = &config.inference_auth {
         auth.validate_for(settings).map_err(runtime_error)?;
@@ -1828,11 +1829,12 @@ async fn run_owned(
     let (host_incarnation, boot_registration) = host_incarnation.into_boot_registration();
     let run_root = config.run_directory.path().to_path_buf();
     if !host_incarnation.owns_run(&run_root)? {
-        return Err(runtime_error(
-            "host incarnation belongs to another run directory",
-        ));
+        return Err(runtime_error("host incarnation belongs to another run directory").into());
     }
-    config.run_directory.create_dir_all("")?;
+    config
+        .run_directory
+        .create_dir_all("")
+        .map_err(crate::exomonad::HostCommandError::other)?;
     let workspace = config.workspace.clone();
     let resource_run_directory = config.run_directory.clone();
     #[cfg(test)]
@@ -1851,7 +1853,9 @@ async fn run_owned(
                     })
                 })
         })
-        .await??;
+        .await
+        .map_err(crate::exomonad::HostCommandError::other)?
+        .map_err(crate::exomonad::HostCommandError::other)?;
     let bindings = Arc::new(Mutex::new(bindings));
     let worktree_authority =
         ActorWorktreeAuthority::new(runtime_namespace(&run_root), Arc::clone(&bindings));
@@ -1927,21 +1931,23 @@ async fn run_owned(
             image_registry,
             recovery_store,
         },
-    ) = exomonad_actor::CompilerPreparationOwner::new().prepare_resident_root(|settlement| {
-        compile_root(
-            &config,
-            &config.run_directory,
-            &worktree_directory,
-            worktrees.clone(),
-            worktree_authority.clone(),
-            web,
-            source_layers.as_ref(),
-            Arc::clone(&host_incarnation),
-            run_journal_mode,
-            Some(startup_observation),
-            settlement,
-        )
-    })?;
+    ) = exomonad_actor::CompilerPreparationOwner::new()
+        .prepare_resident_root(|settlement| {
+            compile_root(
+                &config,
+                &config.run_directory,
+                &worktree_directory,
+                worktrees.clone(),
+                worktree_authority.clone(),
+                web,
+                source_layers.as_ref(),
+                Arc::clone(&host_incarnation),
+                run_journal_mode,
+                Some(startup_observation),
+                settlement,
+            )
+        })
+        .map_err(crate::exomonad::HostCommandError::other)?;
     let prior_actor_records = actor_recovery.records().await?;
     let accepted_source = active_source_identity(&run_root, config.workspace_inputs.is_some())?;
     let prepared_validation = config
@@ -1975,7 +1981,8 @@ async fn run_owned(
         Some(worktree_admission.clone()),
         host_incarnation.incarnation(),
     )
-    .await?;
+    .await
+    .map_err(crate::exomonad::HostCommandError::other)?;
     let forest = forest
         .with_recovery_journal(actor_recovery.clone())
         .with_child_session_factory(child_session_factory)
@@ -2035,7 +2042,7 @@ async fn run_owned(
     if contains_durable_root_admission(&prior_actor_records) && recovered_root.is_none() {
         return Err(crate::exomonad::boot_stage_refusal("root identity", runtime_error(
             "host recovery cannot adopt a root without complete durable actor, source, and conversation evidence",
-        )));
+        )).into());
     }
 
     forest
@@ -2046,7 +2053,8 @@ async fn run_owned(
                 .map(|record| record.admission.actor.id)
                 .chain(recovered_root.map(|(_, actor)| actor.id)),
         )
-        .await?;
+        .await
+        .map_err(crate::exomonad::HostCommandError::other)?;
     let mut startup_intent = embedded_startup
         .intent(
             &run_root,
@@ -2104,7 +2112,7 @@ async fn run_owned(
         forest.shutdown().await;
         return Err(runtime_error(format!(
             "root application ownership could not be journalled before declaration recovery: {error}"
-        )));
+        )).into());
     }
     let declaration_recovery = async {
         let intent = &startup_intent;
@@ -2166,12 +2174,13 @@ async fn run_owned(
             tidepool_runtime::session::PublicManifestCommit::Durable => {}
             tidepool_runtime::session::PublicManifestCommit::Refused { error }
             | tidepool_runtime::session::PublicManifestCommit::RecoveryRequired { error } => {
-                return Err(runtime_error(error.to_string()));
+                return Err(runtime_error(error.to_string()).into());
             }
             outcome => {
                 return Err(runtime_error(format!(
                     "root startup manifest did not become durable: {outcome:?}"
-                )))
+                ))
+                .into())
             }
         }
         #[cfg(test)]
@@ -2266,7 +2275,7 @@ async fn run_owned(
                 "root declaration recovery cleanup remains unconfirmed");
         }
         forest.shutdown().await;
-        return Err(runtime_error(summary));
+        return Err(runtime_error(summary).into());
     }
 
     let unavailable_records = prior_actor_records
@@ -2301,7 +2310,8 @@ async fn run_owned(
                 unavailable.join(", ")
             },
         ));
-        tidepool_atomic_write::write_durable(&notice_path, notice.as_bytes())?;
+        tidepool_atomic_write::write_durable(&notice_path, notice.as_bytes())
+            .map_err(crate::exomonad::HostCommandError::other)?;
     }
     worktree_authority.install_grant(root_actor.identity().into(), ActorWorktreeGrant::Repository);
     let provision_forest = forest.clone();
@@ -2419,7 +2429,7 @@ async fn run_owned(
         Ok(operator) => operator,
         Err(error) => {
             forest.shutdown().await;
-            return Err(Box::new(error));
+            return Err(crate::exomonad::HostCommandError::other(error));
         }
     };
     tracing::info!(socket = %operator_socket.display(), "operator control and attachment ready");
@@ -2547,6 +2557,7 @@ async fn run_owned(
         ))),
     };
     handoff_application_owners(application_owners, applications_task, cleanup, result)
+        .map_err(crate::exomonad::HostCommandError::other)
 }
 
 /// An embedded application has no independently running native process.

@@ -34,7 +34,8 @@ pub(crate) async fn connect_existing(
                     | std::io::ErrorKind::InvalidData
                     | std::io::ErrorKind::PermissionDenied
             ) {
-                super::boot_stage_refusal("resource admission", error)
+                Box::new(super::boot_stage_refusal("resource admission", error))
+                    as Box<dyn std::error::Error>
             } else {
                 error.into()
             }
@@ -45,16 +46,21 @@ pub(super) async fn connect(
     policy: CommandResourcePolicy,
     run: CommandRunIdentity,
     slice: &exomonad_node::systemd_slice::SystemdSlice,
-) -> Result<Arc<CommandResourceClient>> {
-    policy.validate()?;
+) -> std::result::Result<Arc<CommandResourceClient>, super::HostCommandError> {
+    policy.validate().map_err(super::HostCommandError::other)?;
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .ok_or("XDG_RUNTIME_DIR is required for shared command resources")?;
+        .ok_or("XDG_RUNTIME_DIR is required for shared command resources")
+        .map_err(super::HostCommandError::other)?;
     let runtime = PathBuf::from(runtime);
     if !runtime.is_absolute() {
-        return Err("XDG_RUNTIME_DIR must name an established absolute directory".into());
+        return Err(super::HostCommandError::other(
+            "XDG_RUNTIME_DIR must name an established absolute directory",
+        ));
     }
-    let directory_anchor = tidepool_atomic_write::DirectoryAnchor::open_existing(&runtime)?
-        .child("exomonad-commands")?;
+    let directory_anchor = tidepool_atomic_write::DirectoryAnchor::open_existing(&runtime)
+        .map_err(super::HostCommandError::other)?
+        .child("exomonad-commands")
+        .map_err(super::HostCommandError::other)?;
     let directory = directory_anchor.path();
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
     let lock = std::fs::File::options()
@@ -77,8 +83,11 @@ pub(super) async fn connect(
         let policy_file = directory.join("policy.toml");
         tidepool_atomic_write::write_best_effort(
             &policy_file,
-            toml::to_string(&policy)?.as_bytes(),
-        )?;
+            toml::to_string(&policy)
+                .map_err(super::HostCommandError::other)?
+                .as_bytes(),
+        )
+        .map_err(super::HostCommandError::other)?;
         // `systemd-run` transfers ownership of the launched unit to systemd
         // itself (KillMode=process, Restart=on-failure above); this process
         // never holds the long-lived child, only the short-lived launcher
@@ -135,7 +144,7 @@ pub(super) async fn connect(
                             | std::io::ErrorKind::PermissionDenied
                     ) =>
                 {
-                    return Err(super::boot_stage_refusal("resource admission", error));
+                    return Err(super::boot_stage_refusal("resource admission", error).into());
                 }
                 Err(error) => last_error = Some(error),
             }
@@ -145,7 +154,7 @@ pub(super) async fn connect(
                 || "endpoint was not published".into(),
                 |error| error.to_string(),
             );
-            return Err(format!("shared command resource service did not become ready after reconciliation: {detail}").into());
+            return Err(super::HostCommandError::other(format!("shared command resource service did not become ready after reconciliation: {detail}")));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

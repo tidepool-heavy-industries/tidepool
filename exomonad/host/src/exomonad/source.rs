@@ -858,22 +858,24 @@ struct RetainedSourceGraph {
         Mutex<Option<Arc<tidepool_toolchain::compiler_world::CapturedCompilerSources>>>,
 }
 
-fn captured_compiler_source_error(
-    error: &(dyn std::error::Error + 'static),
-) -> exomonad_actor::SourceInspectionError {
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-            matches!(
-                error.kind(),
-                std::io::ErrorKind::Interrupted | std::io::ErrorKind::NotFound
-            )
-        }) {
-            return exomonad_actor::SourceInspectionError::Unavailable(error.to_string());
-        }
-        cause = error.source();
+fn captured_source_io_error(error: std::io::Error) -> exomonad_actor::SourceInspectionError {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted | std::io::ErrorKind::NotFound
+    ) {
+        exomonad_actor::SourceInspectionError::Unavailable(error.to_string())
+    } else {
+        exomonad_actor::SourceInspectionError::Unreadable(error.to_string())
     }
-    exomonad_actor::SourceInspectionError::Unreadable(error.to_string())
+}
+
+fn captured_compiler_source_error(
+    error: tidepool_toolchain::CompileError,
+) -> exomonad_actor::SourceInspectionError {
+    match error {
+        tidepool_toolchain::CompileError::Io(error) => captured_source_io_error(error),
+        error => exomonad_actor::SourceInspectionError::Unreadable(error.to_string()),
+    }
 }
 
 impl RetainedSourceGraph {
@@ -883,6 +885,7 @@ impl RetainedSourceGraph {
         Option<Arc<tidepool_toolchain::compiler_world::CapturedCompilerSources>>,
         exomonad_actor::SourceInspectionError,
     > {
+        use super::workspace::{CapturedSourceReadBudget, CapturedSourceReadError};
         use exomonad_actor::SourceInspectionError;
         use tidepool_toolchain::compiler_world::{
             CapturedCompilerSourceRoot, CapturedCompilerSources,
@@ -908,8 +911,7 @@ impl RetainedSourceGraph {
             ));
         }
         let mut captured = loop {
-            tidepool_extract_cmd::compiler_host_checkpoint()
-                .map_err(|error| captured_compiler_source_error(&error))?;
+            tidepool_extract_cmd::compiler_host_checkpoint().map_err(captured_source_io_error)?;
             if let Some(captured) = self
                 .compiler_sources
                 .try_lock_for(std::time::Duration::from_millis(2))
@@ -924,7 +926,7 @@ impl RetainedSourceGraph {
             match catalog.validate_captured_source_lookup(&self.include_paths, &self.manifests) {
                 Ok(()) => {}
                 Err(tidepool_toolchain::toolchain::ModulePackageError::Interrupted(error)) => {
-                    return Err(captured_compiler_source_error(&error));
+                    return Err(captured_source_io_error(error));
                 }
                 Err(error) => {
                     tracing::debug!(%error, "captured compiler world catalog lookup unsupported");
@@ -933,13 +935,15 @@ impl RetainedSourceGraph {
             }
         }
         let allowance = CapturedCompilerSources::capture_byte_allowance()
-            .map_err(|error| captured_compiler_source_error(&error))?;
-        let mut budget = super::workspace::CapturedSourceReadBudget::new(allowance);
+            .map_err(captured_compiler_source_error)?;
+        let mut budget = CapturedSourceReadBudget::new(allowance);
         let mut roots = Vec::with_capacity(self.include_paths.len());
         for (path, expected) in self.include_paths.iter().zip(&self.manifests) {
-            let (files, bodies) =
-                super::workspace::read_captured_source_files(path, &mut budget)
-                    .map_err(|error| captured_compiler_source_error(error.as_ref()))?;
+            let (files, bodies) = super::workspace::read_captured_source_files(path, &mut budget)
+                .map_err(|error| match error {
+                CapturedSourceReadError::Io(error) => captured_source_io_error(error),
+                error => SourceInspectionError::Unreadable(error.to_string()),
+            })?;
             let manifest = tidepool_toolchain::cache::SourceRootManifest::from_file_digests(files)
                 .map_err(|error| SourceInspectionError::Unreadable(error.to_string()))?;
             if !same_source_manifest(&manifest, expected) {
@@ -963,7 +967,7 @@ impl RetainedSourceGraph {
                 Arc::from(self.evidence.reference.bytes()),
                 owner,
             )
-            .map_err(|error| captured_compiler_source_error(&error))?,
+            .map_err(captured_compiler_source_error)?,
         );
         *captured = Some(Arc::clone(&sources));
         Ok(Some(sources))
@@ -2372,6 +2376,25 @@ mod tests {
         assert!(body(&captured_b, "Public/Later.hs").is_some());
         assert_ne!(captured_a.seal(), captured_b.seal());
         let restored = reload.restore_graph(&reference).unwrap();
+        let source_root = restored
+            .include_paths()
+            .iter()
+            .find(|root| root.join("Public/Unimported.hs").is_file())
+            .unwrap();
+        let retained_root = source_root.with_extension("retained");
+        std::fs::rename(source_root, &retained_root).unwrap();
+        assert!(matches!(
+            restored.capture_compiler_sources(),
+            Err(exomonad_actor::SourceInspectionError::Unavailable(_))
+        ));
+        std::fs::rename(retained_root, source_root).unwrap();
+        let original_file = source_root.join("Public/Unimported.hs");
+        std::fs::write(&original_file, "corrupt retained source").unwrap();
+        assert!(matches!(
+            restored.capture_compiler_sources(),
+            Err(exomonad_actor::SourceInspectionError::Unreadable(_))
+        ));
+        std::fs::write(original_file, a).unwrap();
         let cold_a = restored.capture_compiler_sources().unwrap().unwrap();
         assert_eq!(body(&cold_a, "Public/Unimported.hs"), Some(a.as_slice()));
         assert!(body(&cold_a, "Public/Later.hs").is_none());

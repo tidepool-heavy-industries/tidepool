@@ -216,7 +216,7 @@ fn outer_host_process() {
             result = &mut host => {
                 if phase.starts_with("refusal-") {
                     let error = result.expect_err("missing evidence must refuse startup");
-                    let permanent = error.downcast_ref::<HostBootRefusal>().is_some();
+                    let permanent = matches!(error, HostCommandError::BootRefusal(_));
                     write_json(&evidence(&root, &phase, "refusal.json"), &json!({"permanent":permanent,"error":error.to_string()}));
                     assert!(permanent, "startup refusal lost its permanent typed classification: {error}");
                     return;

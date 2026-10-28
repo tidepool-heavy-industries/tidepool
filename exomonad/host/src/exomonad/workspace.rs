@@ -1522,6 +1522,29 @@ pub(super) fn inspect_sources(source: &Path) -> Result<BTreeMap<PathBuf, String>
     Ok(files)
 }
 
+/// Preserve direct filesystem/checkpoint I/O through the captured source traversal.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CapturedSourceReadError {
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Invalid(#[source] Box<dyn std::error::Error>),
+}
+
+impl CapturedSourceReadError {
+    fn invalid(error: impl Into<Box<dyn std::error::Error>>) -> Self {
+        Self::Invalid(error.into())
+    }
+}
+
+impl From<String> for CapturedSourceReadError {
+    fn from(error: String) -> Self {
+        Self::invalid(error)
+    }
+}
+
+type CapturedSourceResult<T> = std::result::Result<T, CapturedSourceReadError>;
+
 /// A capture-local allocation safeguard, shared across every ordered root.
 /// Body bytes and retained record/path storage consume the existing capture
 /// allowance. The factory separately checks exact encoded framing size.
@@ -1535,7 +1558,7 @@ impl CapturedSourceReadBudget {
         Self { limit, consumed: 0 }
     }
 
-    fn charge(&mut self, bytes: u64) -> Result<()> {
+    fn charge(&mut self, bytes: u64) -> CapturedSourceResult<()> {
         let observed = self.consumed.checked_add(bytes).ok_or_else(|| {
             format!("captured compiler source collection accounting overflow after {} bytes; allowance is {} bytes", self.consumed, self.limit)
         })?;
@@ -1556,7 +1579,7 @@ struct CapturedSourceFileBodies<'a> {
 }
 
 impl CapturedSourceFileBodies<'_> {
-    fn read(&mut self, source: &Path, relative: &Path) -> Result<Vec<u8>> {
+    fn read(&mut self, source: &Path, relative: &Path) -> CapturedSourceResult<Vec<u8>> {
         use std::io::Read;
         // Charge both retained map keys and their value headers, plus the
         // 64-byte hex digest, before allocating another retained record. This
@@ -1567,14 +1590,17 @@ impl CapturedSourceFileBodies<'_> {
             + 64;
         self.budget
             .charge(path_bytes.saturating_mul(2).saturating_add(record_bytes))?;
-        let mut file = std::fs::File::from(rustix::fs::open(
-            source,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::NONBLOCK,
-            rustix::fs::Mode::empty(),
-        )?);
+        let mut file = std::fs::File::from(
+            rustix::fs::open(
+                source,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::CLOEXEC
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(CapturedSourceReadError::invalid)?,
+        );
         if !file.metadata()?.is_file() {
             return Err(format!(
                 "captured compiler source is not a regular file: {}",
@@ -1612,7 +1638,9 @@ impl CapturedSourceFileBodies<'_> {
             if count == 0 {
                 return Ok(bytes);
             }
-            bytes.try_reserve(count)?;
+            bytes
+                .try_reserve(count)
+                .map_err(CapturedSourceReadError::invalid)?;
             bytes.extend_from_slice(&chunk[..count]);
         }
     }
@@ -1623,7 +1651,7 @@ impl CapturedSourceFileBodies<'_> {
 pub(super) fn read_captured_source_files(
     source: &Path,
     budget: &mut CapturedSourceReadBudget,
-) -> Result<(
+) -> CapturedSourceResult<(
     BTreeMap<PathBuf, String>,
     BTreeMap<PathBuf, std::sync::Arc<[u8]>>,
 )> {
@@ -1695,6 +1723,7 @@ fn capture_tree(
         all_authored,
         &mut None,
     )
+    .map_err(Into::into)
 }
 
 /// Durable memory is not authored source, even when `.exomonad` is a source root.
@@ -1717,7 +1746,7 @@ fn inspect_source_tree(
     files: &mut BTreeMap<PathBuf, String>,
     all_authored: bool,
     bodies: &mut Option<&mut CapturedSourceFileBodies<'_>>,
-) -> Result<()> {
+) -> CapturedSourceResult<()> {
     if bodies.is_some() {
         tidepool_extract_cmd::compiler_host_checkpoint()?;
     }
@@ -1774,7 +1803,8 @@ fn inspect_source_tree(
                 None => std::fs::read(entry.path())?,
             };
             if let Some(destination) = destination {
-                tidepool_atomic_write::write_durable(&destination.join(&path), &bytes)?;
+                tidepool_atomic_write::write_durable(&destination.join(&path), &bytes)
+                    .map_err(CapturedSourceReadError::invalid)?;
             }
             if let Some(bodies) = bodies.as_mut() {
                 bodies

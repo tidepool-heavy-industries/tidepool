@@ -189,17 +189,58 @@ impl std::error::Error for HostBootRefusal {
     }
 }
 pub use exomonad_node::systemd_slice::HOST_BOOT_REFUSAL_EXIT;
-fn boot_refusal(error: impl Into<Box<dyn std::error::Error>>) -> Box<dyn std::error::Error> {
+
+/// Host admission policy survives until the process reporting boundary.
+#[derive(Debug, thiserror::Error)]
+pub enum HostCommandError {
+    #[error("{0}")]
+    BootRefusal(#[from] HostBootRefusal),
+    #[error("{0}")]
+    Other(#[from] Box<dyn std::error::Error>),
+}
+
+impl HostCommandError {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::BootRefusal(_) => HOST_BOOT_REFUSAL_EXIT,
+            Self::Other(_) => 1,
+        }
+    }
+
+    pub fn other(error: impl Into<Box<dyn std::error::Error>>) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+impl From<std::io::Error> for HostCommandError {
+    fn from(error: std::io::Error) -> Self {
+        Self::other(error)
+    }
+}
+
+impl From<&str> for HostCommandError {
+    fn from(error: &str) -> Self {
+        Self::other(error)
+    }
+}
+
+impl From<String> for HostCommandError {
+    fn from(error: String) -> Self {
+        Self::other(error)
+    }
+}
+
+fn boot_refusal(error: impl Into<Box<dyn std::error::Error>>) -> HostBootRefusal {
     boot_stage_refusal("admission", error)
 }
 pub(crate) fn boot_stage_refusal(
     stage: &'static str,
     error: impl Into<Box<dyn std::error::Error>>,
-) -> Box<dyn std::error::Error> {
-    Box::new(HostBootRefusal {
+) -> HostBootRefusal {
+    HostBootRefusal {
         stage,
         source: error.into(),
-    })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1247,16 +1288,19 @@ pub async fn prepare(options: PrepareOptions) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-pub async fn init(options: InitOptions) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
     let workspace = resolve_workspace(options.workspace)?;
     // A run starts nothing before its workspace is known to exist: no build,
     // no tmux session, no scaffolding.
-    let configuration = read_project_config(&workspace)?.0;
+    let configuration = read_project_config(&workspace)
+        .map_err(HostCommandError::other)?
+        .0;
     let selected_backend = configuration.launch.backend;
     if selected_backend == ExomonadBackend::Codex {
         return Err(runtime_error(
             "the Codex backend is retired; historical runs cannot be resumed",
-        ));
+        )
+        .into());
     }
     let (state_boundary, state_relative) = durable_state_scope()?;
     let slice = configuration.launch.systemd_slice;
@@ -1273,14 +1317,15 @@ pub async fn init(options: InitOptions) -> Result<(), Box<dyn std::error::Error>
             .map(|line| line.check)
             .collect();
         if !failed.is_empty() {
-            return Err(runtime_error(format!(
-                "launch preflight failed: {}",
-                failed.join(", ")
-            )));
+            return Err(
+                (runtime_error(format!("launch preflight failed: {}", failed.join(", ")))).into(),
+            );
         }
     }
 
-    exomonad_worktree::GitCli::new().ensure_exomonad_local_exclude(&workspace)?;
+    exomonad_worktree::GitCli::new()
+        .ensure_exomonad_local_exclude(&workspace)
+        .map_err(HostCommandError::other)?;
     let agent = resolve_agent_defaults(
         configuration.defaults,
         &configuration.models,
@@ -1290,23 +1335,27 @@ pub async fn init(options: InitOptions) -> Result<(), Box<dyn std::error::Error>
     let session_name = options
         .session
         .unwrap_or_else(|| default_session_name(&workspace));
-    let tmux = TmuxSession::new(session_name.clone())?;
+    let tmux = TmuxSession::new(session_name.clone()).map_err(HostCommandError::other)?;
 
-    if tmux.exists().await? && !options.recreate {
+    if tmux.exists().await.map_err(HostCommandError::other)? && !options.recreate {
         return Err(runtime_error(format!(
             "tmux session {session_name:?} already exists; attach with `tmux attach -t {session_name}` or replace it with `exomonad init --recreate`"
-        )));
+        )).into());
     }
-    let session_directory = tidepool_atomic_write::DirectoryAnchor::open_existing(&workspace)?
-        .child(Path::new(".exomonad/sessions").join(&session_name))?;
+    let session_directory = tidepool_atomic_write::DirectoryAnchor::open_existing(&workspace)
+        .map_err(HostCommandError::other)?
+        .child(Path::new(".exomonad/sessions").join(&session_name))
+        .map_err(HostCommandError::other)?;
     let session_root = session_directory.path();
     preflight(&workspace).await?;
     let run_id = uuid::Uuid::new_v4().to_string();
     let log_path = exomonad_log_path(&workspace, &run_id);
     let compiler_log_path = exomonad_compiler_log_path(&workspace, &run_id);
     let run_directory = state_boundary
-        .child(&state_relative)?
-        .child(Path::new("exomonad/runs").join(&run_id))?;
+        .child(&state_relative)
+        .map_err(HostCommandError::other)?
+        .child(Path::new("exomonad/runs").join(&run_id))
+        .map_err(HostCommandError::other)?;
     let run_root = run_directory.path().to_path_buf();
     ensure_private_run_root(&run_directory)?;
     let compiler_socket = run_root.join("compiler.sock");
@@ -1320,11 +1369,14 @@ pub async fn init(options: InitOptions) -> Result<(), Box<dyn std::error::Error>
     let view_helper = exomonad_node::view_command::helper_path()?;
     retain_run_executable(&run_root, "exomonad-view-helper", &view_helper)?;
     let compiler_deployment =
-        tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::from_env()?;
+        tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::from_env()
+            .map_err(HostCommandError::other)?;
     let tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::Configured(authority) =
         &compiler_deployment
     else {
-        return Err(tidepool_toolchain::toolchain::DeploymentAdmissionError::Unknown.into());
+        return Err(HostCommandError::other(
+            tidepool_toolchain::toolchain::DeploymentAdmissionError::Unknown,
+        ));
     };
     // Retain the configured artifacts, not a launcher wrapper that can replace
     // the worker selection. Readiness checks the copied bytes against this same
@@ -1334,7 +1386,11 @@ pub async fn init(options: InitOptions) -> Result<(), Box<dyn std::error::Error>
     let worker =
         retain_run_executable(&run_root, "tidepool-extract-worker", &authority.worker_path)?;
     let deployment_path = run_root.join("compiler-deployment.json");
-    tidepool_atomic_write::write_durable(&deployment_path, &serde_json::to_vec_pretty(authority)?)?;
+    tidepool_atomic_write::write_durable(
+        &deployment_path,
+        &serde_json::to_vec_pretty(authority).map_err(HostCommandError::other)?,
+    )
+    .map_err(HostCommandError::other)?;
     let selected_environment = compiler_environment(&run_root, authority, &compiler_bin, &worker);
     let coordinates = RunLaunchCoordinates {
         version: RUN_LAUNCH_VERSION,
@@ -1350,7 +1406,7 @@ pub async fn init(options: InitOptions) -> Result<(), Box<dyn std::error::Error>
                 "cannot safely replace supervised session {session_name:?} without its recorded run identity: {error}"
             ))
         })?;
-        uuid::Uuid::parse_str(previous_run.trim())?;
+        uuid::Uuid::parse_str(previous_run.trim()).map_err(HostCommandError::other)?;
         let previous_root = state_boundary
             .path()
             .join(&state_relative)
@@ -1358,14 +1414,16 @@ pub async fn init(options: InitOptions) -> Result<(), Box<dyn std::error::Error>
             .join(previous_run.trim());
         let previous = RunLaunchCoordinates::read(&previous_root, previous_run.trim())?;
         if previous.workspace != workspace || previous.session != session_name {
-            return Err(runtime_error(
-                "recorded previous run does not own this workspace session",
-            ));
+            return Err(
+                runtime_error("recorded previous run does not own this workspace session").into(),
+            );
         }
         stop_admitted_run(&previous_root, &previous).await?;
     }
-    crate::actor_host::ensure_actor_workspace_available(&workspace)?;
-    tidepool_atomic_write::write_durable(&session_root.join("run-id"), run_id.as_bytes())?;
+    crate::actor_host::ensure_actor_workspace_available(&workspace)
+        .map_err(HostCommandError::other)?;
+    tidepool_atomic_write::write_durable(&session_root.join("run-id"), run_id.as_bytes())
+        .map_err(HostCommandError::other)?;
     let status_path = run_root.join("status.json");
     write_status(
         &status_path,
@@ -1415,7 +1473,7 @@ pub async fn init(options: InitOptions) -> Result<(), Box<dyn std::error::Error>
             &agent,
             &error,
         )?;
-        return Err(error.into());
+        return Err(HostCommandError::other(error));
     }
     if let Err(error) =
         wait_until_compiler_daemon(&tmux, &compiler_socket, &compiler_deployment).await
@@ -1431,7 +1489,7 @@ pub async fn init(options: InitOptions) -> Result<(), Box<dyn std::error::Error>
         if let Err(kill_error) = tmux.kill().await {
             tracing::warn!(%kill_error, "cannot kill tmux session after startup failure");
         }
-        return Err(error);
+        return Err(error.into());
     }
 
     launch_host_window(
@@ -1457,7 +1515,7 @@ pub async fn init(options: InitOptions) -> Result<(), Box<dyn std::error::Error>
             return Err(runtime_error(format!(
                 "{failure}; session {session_name:?} retained for inspection; native execution may still be running. Status: {}",
                 status_path.display()
-            )));
+            )).into());
         }
     };
     match &interactive.phase {
@@ -1498,7 +1556,7 @@ pub async fn init(options: InitOptions) -> Result<(), Box<dyn std::error::Error>
     } else {
         tmux.attach_or_switch()
             .await
-            .map_err(|failure| Box::new(failure) as Box<dyn std::error::Error>)
+            .map_err(HostCommandError::other)
     }
 }
 
@@ -1532,8 +1590,8 @@ async fn admit_run_launch(
 }
 
 /// Relaunch the same admitted run. Validation happens before stopping its host.
-pub async fn restart(run_id: &str) -> Result<(), Box<dyn std::error::Error>> {
-    uuid::Uuid::parse_str(run_id)?;
+pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
+    uuid::Uuid::parse_str(run_id).map_err(HostCommandError::other)?;
     let run_root = durable_state_directory()?
         .path()
         .join("exomonad/runs")
@@ -1582,7 +1640,7 @@ pub async fn restart(run_id: &str) -> Result<(), Box<dyn std::error::Error>> {
     let minimum_generation = prior_generation
         .checked_add(1)
         .ok_or_else(|| boot_refusal("host epoch exhausted"))?;
-    let tmux = TmuxSession::new(coordinates.session.clone())?;
+    let tmux = TmuxSession::new(coordinates.session.clone()).map_err(HostCommandError::other)?;
     if !compiler_ready {
         let mut launch = compiler_daemon_launch(
             &coordinates.workspace,
@@ -1602,10 +1660,14 @@ pub async fn restart(run_id: &str) -> Result<(), Box<dyn std::error::Error>> {
         ));
         launch.program = scoped.program;
         launch.args = scoped.args;
-        if tmux.exists().await? {
-            tmux.spawn_window(&launch).await?;
+        if tmux.exists().await.map_err(HostCommandError::other)? {
+            tmux.spawn_window(&launch)
+                .await
+                .map_err(HostCommandError::other)?;
         } else {
-            tmux.create(&launch).await?;
+            tmux.create(&launch)
+                .await
+                .map_err(HostCommandError::other)?;
         }
         wait_until_compiler_daemon(&tmux, &compiler_socket, &deployment).await?;
     }
@@ -1665,7 +1727,7 @@ async fn launch_host_window(
     slice: &exomonad_node::systemd_slice::SystemdSlice,
     filesystem: &exomonad_node::systemd_slice::HostFilesystemPolicy,
     tmux: &TmuxSession,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), HostCommandError> {
     let frozen = workspace::FrozenWorkspace::load_prepared_run(&coordinates.workspace, run_root)
         .map_err(boot_refusal)?;
     let catalog = frozen
@@ -1708,10 +1770,14 @@ async fn launch_host_window(
         environment,
         unset_environment,
     };
-    if tmux.exists().await? {
-        tmux.spawn_window(&launch).await?;
+    if tmux.exists().await.map_err(HostCommandError::other)? {
+        tmux.spawn_window(&launch)
+            .await
+            .map_err(HostCommandError::other)?;
     } else {
-        tmux.create(&launch).await?;
+        tmux.create(&launch)
+            .await
+            .map_err(HostCommandError::other)?;
     }
     Ok(())
 }
@@ -1739,19 +1805,21 @@ fn verify_retained_executable(root: &Path, name: &str) -> std::io::Result<PathBu
 pub fn init_run_host_tracing(
     root: &Path,
     run_id: &str,
-) -> Result<(PathBuf, tracing_appender::non_blocking::WorkerGuard), Box<dyn std::error::Error>> {
+) -> Result<(PathBuf, tracing_appender::non_blocking::WorkerGuard), HostCommandError> {
     let coordinates = RunLaunchCoordinates::read(root, run_id).map_err(boot_refusal)?;
-    init_host_tracing(&coordinates.workspace, run_id)
+    init_host_tracing(&coordinates.workspace, run_id).map_err(HostCommandError::other)
 }
 
-pub async fn stop(run_id: &str) -> Result<(), Box<dyn std::error::Error>> {
-    uuid::Uuid::parse_str(run_id)?;
+pub async fn stop(run_id: &str) -> Result<(), HostCommandError> {
+    uuid::Uuid::parse_str(run_id).map_err(HostCommandError::other)?;
     let root = durable_state_directory()?
         .path()
         .join("exomonad/runs")
         .join(run_id);
     let coordinates = RunLaunchCoordinates::read(&root, run_id).map_err(boot_refusal)?;
-    stop_admitted_run(&root, &coordinates).await
+    stop_admitted_run(&root, &coordinates)
+        .await
+        .map_err(HostCommandError::other)
 }
 
 async fn stop_admitted_run(
@@ -2022,7 +2090,7 @@ async fn read_bounded_diagnostics(
     Ok(bytes)
 }
 
-pub async fn host(options: HostOptions) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn host(options: HostOptions) -> Result<(), HostCommandError> {
     host_owned(
         options,
         #[cfg(test)]
@@ -2038,7 +2106,7 @@ pub(crate) async fn host_with_test_hooks(
     options: HostOptions,
     hooks: crate::actor_host::HostTestHooks,
     resource_endpoint: PathBuf,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), HostCommandError> {
     host_owned(options, Some(hooks), Some(resource_endpoint)).await
 }
 
@@ -2046,7 +2114,7 @@ async fn host_owned(
     options: HostOptions,
     #[cfg(test)] hooks: Option<crate::actor_host::HostTestHooks>,
     #[cfg(test)] resource_endpoint: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), HostCommandError> {
     // `init` establishes this root. An explicit host/recovery invocation must
     // supply an existing durable root; it cannot adopt a partially created tree.
     let run_directory = reopen_run_directory(&options.run_root).map_err(boot_refusal)?;
@@ -2109,7 +2177,7 @@ async fn run_host(
     run_directory: tidepool_atomic_write::DirectoryAnchor,
     #[cfg(test)] hooks: Option<crate::actor_host::HostTestHooks>,
     #[cfg(test)] resource_endpoint: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), HostCommandError> {
     let workspace_inputs =
         workspace::FrozenWorkspace::load_prepared_run(&options.workspace, &options.run_root)
             .map_err(boot_refusal)?;
@@ -2125,9 +2193,9 @@ async fn run_host(
     let lost_state = recovery_lost_state(host_generation);
     let configuration = workspace_inputs.config().map_err(boot_refusal)?;
     if configuration.launch.backend != ExomonadBackend::Embedded {
-        return Err(boot_refusal(
-            "workspace backend differs from the admitted run backend",
-        ));
+        return Err(
+            (boot_refusal("workspace backend differs from the admitted run backend")).into(),
+        );
     }
     configuration
         .launch
@@ -2141,8 +2209,9 @@ async fn run_host(
     let limits = slice.inspect().await?;
     tidepool_atomic_write::write_best_effort(
         &options.run_root.join("resource-budget.json"),
-        &serde_json::to_vec_pretty(&limits)?,
-    )?;
+        &serde_json::to_vec_pretty(&limits).map_err(HostCommandError::other)?,
+    )
+    .map_err(HostCommandError::other)?;
     let haskell_root = workspace_inputs.runtime_actors().to_path_buf();
     if host_generation > 1 {
         let mut status = RunStatus::new(
@@ -2184,7 +2253,8 @@ async fn run_host(
         tidepool_atomic_write::write_durable(
             &options.run_root.join("host-recovery-notice.txt"),
             notice.as_bytes(),
-        )?;
+        )
+        .map_err(HostCommandError::other)?;
     }
     let mut recovered_actors = Vec::new();
     if host_generation > 1 {
@@ -2470,10 +2540,10 @@ fn reopen_run_directory(root: &Path) -> std::io::Result<tidepool_atomic_write::D
 }
 
 fn settle_host_result(
-    result: Result<(), Box<dyn std::error::Error>>,
+    result: Result<(), HostCommandError>,
     options: &AdmittedHost,
     host_generation: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), HostCommandError> {
     let phase = match &result {
         Ok(()) => RunPhase::Exited,
         Err(failure) => RunPhase::Failed {
@@ -2502,7 +2572,7 @@ fn settle_host_result(
     }
     match (result, write_status(&options.status_path, &status)) {
         (result, Ok(())) => result,
-        (Ok(()), Err(status_error)) => Err(status_error),
+        (Ok(()), Err(status_error)) => Err(status_error.into()),
         (Err(run_error), Err(status_error)) => {
             tracing::error!(error = %status_error, "could not publish terminal Exomonad status");
             Err(run_error)
@@ -5263,7 +5333,7 @@ mod tests {
         })
         .await
         .unwrap_err();
-        assert!(error.downcast_ref::<HostBootRefusal>().is_some());
+        assert!(matches!(error, HostCommandError::BootRefusal(_)));
         assert!(!root.path().join("host-incarnation.json").exists());
     }
 
