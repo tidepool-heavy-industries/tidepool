@@ -2519,7 +2519,7 @@ enum StartupInput<'a> {
 pub struct PreparedSourceStartupEntry {
     installation_scope: Arc<super::RuntimeLexicalScopeLease>,
     original_source: Arc<super::RuntimeOriginalSource>,
-    // Source and installation release must precede the entry's final custody drop.
+    // On abandonment, source and installation release precede the final custody drop.
     entry: PreparedStartupEntry,
 }
 
@@ -14005,9 +14005,14 @@ mod authored_publication_tests {
     #[test]
     fn abandoned_startup_releases_original_install_pin() {
         let (_root, mut session) = startup_session();
-        let entry = session
-            .prepare_startup_entry_installed(startup_code(false), StartupCompileIdentity::Fixture)
-            .unwrap();
+        let source = session.mint_isolated_scope_with_lease().unwrap();
+        let entry = source_action(&mut session, &source, |session, _| {
+            session.prepare_startup_entry_installed(
+                startup_code(false),
+                StartupCompileIdentity::Fixture,
+            )
+        })
+        .unwrap();
         assert_eq!(session.outstanding_custody(), 1);
         let program = entry.program.unwrap();
         drop(entry);
@@ -14022,14 +14027,15 @@ mod authored_publication_tests {
     fn startup_source_release_precedes_final_custody_notification() {
         for mode in 0..3 {
             let (_root, mut session) = startup_session();
-            let mut entry = session
-                .prepare_startup_entry_installed(
+            let lexical = session.mint_isolated_scope_with_lease().unwrap();
+            let mut entry = source_action(&mut session, &lexical, |session, _| {
+                session.prepare_startup_entry_installed(
                     startup_code(false),
                     StartupCompileIdentity::Fixture,
                 )
-                .unwrap();
+            })
+            .unwrap();
             let program = entry.program.unwrap();
-            let lexical = session.mint_isolated_scope_with_lease().unwrap();
             let source = lexical.original_source().clone();
             let released_source = Arc::downgrade(&source);
             let action: Box<dyn FnOnce() + Send> = if mode == 0 {
