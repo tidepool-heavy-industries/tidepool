@@ -1,100 +1,116 @@
 # Critical-path review dispatch to Argon
 
-Inspect these immutable commits, not the workers' moving working trees. All
-objects are available from the integration repository. Reviews are source
-adjudication requests; passing component counts do not accept the complete wave.
+Review immutable commits and their actual production consumers. The workers may
+have newer unreviewed diffs. The [delivery adjudication](overnight-delivery-adjudication.md)
+records scope and corrections; this file identifies the current frontier.
 
-## 1. Checkpoint registration versus issuer retirement — first priority
+## Joined, undergoing combined acceptance
 
-- Checkout: `/srv/swarm/checkouts/tidepool-g3-w2-child-transport-20261027`.
-- Base: `c9589cffe3fc0c94f49e79174410a79ed0bb2f65`.
-- Candidate: `575c0820bf4e5e829f6601477bc3f6921d4a32c3`.
-- Proposed repair: `b13abe8647e2e0f483310b305fe693a6c2312a74`
-  (compare against `575c0820bf`; compilation/execution and fresh review are pending).
-- [Fresh review](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/checkpoint-fresh-review-round1.md).
+Integration source before the next test campaign: `41afb02999f51dc94f8eadf496672cfc841841dd`.
 
-Source finding: cancelled blocking capture can register Pending after issuer
-shutdown's sweep, leaving the new inert affine A disposal without a cleanup
-request. Current runtime 2/2 and actor 18/18 controls pass; the cancellation
-control covers insertion before the sweep, not this reverse order.
+| Parcel | Accepted candidate | Joined commits | Current evidence |
+|---|---|---|---|
+| Seven supplemental parcels | See [supplemental record](supplemental-review-join.md) | Through `f7842fb2ec` | 246 tests across two checkpoints plus eight corpus programs; scoped acceptance complete |
+| Daemon rotation | `84ca6d1451ed4ddde2d4c8bb52f861446f22e228` | `b603c64f46..8cfc150edd` | Nine joined controls pass; real rooted boot remains unexecuted |
+| Host typed errors | `7fb6c04e04aa1c2754298231218e9911b9d3e305` | `06f12ed8eb..efabc9c387` | 14 joined controls and host compile pass |
+| Compiler input basis/module gate | `bca506927f59a6b612f900be9b56f94c70ad7805` | `9171391114..3fd5603260` | Seven worker controls, fresh review and two repeated fallback controls pass; joined execution pending |
+| Actor terminal/workspace custody | `3b55f68fa81bd450f5c46a3166a2a7473d3d1d75` | `c7ec4af0d9..b40d9a9fd5` | Seven worker controls, actor/host compile and fresh review pass; joined execution pending |
 
-Review the atomic boundary between registry insertion and exact-issuer cutoff.
-The author is repairing it in the existing registry: a late admission retains a
-Failed disposal obligation and returns its typed cleanup request to the still
-owning capture checkout. Verify refusal/unwind retains retry authority and that
-no raw scope, observer, weak count, or timeout substitutes for a disposal receipt.
-This is independent of the machine-teardown extension below.
+`41afb02999` adapts the newly joined actor cohort to S01's `RuntimeInputs` record.
+The full 27-package generator check passes with no generated BUCK change. The
+initial check invocation omitted required package arguments and exited 2 without
+checking anything; its log is retained separately.
 
-## 2. Dedicated-session teardown — design, no implementation commit
+The daemon/host joined campaign ran at exact `efabc9c38778b785dba1b72956452e6252c822e7`:
+23 tests passed, all six commands exited zero. Commands, reports, hashes and
+joined-source reviews are in `/srv/swarm/evidence/inanna/g3-joined-boundaries-20261027/`.
+No earlier worker count is substituted for the new integrated revision.
 
-- Integration reference: `f3130b3b6dd1ff9f0efc7bbe4792b11c7b4b15aa`.
-- [Proposal](/srv/swarm/evidence/inanna/g3-foundations-20261027/checkpoint-teardown-continuation-design.md).
-- [Fresh critique](/srv/swarm/evidence/inanna/g3-foundations-20261027/checkpoint-teardown-design-fresh-review.md).
-- [Coordinator questions](checkpoint-teardown-review-questions.md).
+## 1. Checkpoint independence across actual parent retirement
 
-Before accepting residency transport and removing `session_retained`, resolve:
-distinct-session replacement's retained predecessor has no automatic teardown
-registration; `stopped` can await notification delivery before registering;
-and counted custody can reach zero before later fields enqueue native release.
-Trace RootCustody, CustodyTransfer, and PreparedSourceStartupEntry destruction.
-Compare existing terminal observation and custody owners with the proposed pin;
-do not introduce a mirrored actor/session count. Abnormal loss must also have
-an owner that requests teardown when `stopped` never runs.
+Checkout: `/srv/swarm/checkouts/tidepool-g3-w2-child-transport-20261027`.
+Cumulative base: `c9589cffe3fc0c94f49e79174410a79ed0bb2f65`.
+Latest reviewed production proposal: `184637f23c6eb230e6febe02db74fa91f78b625c`.
+[Fresh findings](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/checkpoint-independent-source-review-184637.md).
 
-## 3. Prior-native module eligibility — parallel compiler review
+The atomic late-registration cutoff and A/B lifetime separation are accepted
+component contracts. The actual delayed-child history demonstrated that B still
+depended on retired P before C could be minted. The capture-owner repair issues
+independent snapshot ownership and retains authenticated external prerequisites.
+Two relationships still require repair: inherited `inspection_world` association_P
+must not survive independent source ownership, and final issuance must guard the
+whole external source DAG. Preserve borrowed-private WorldBorrowHit, foreign/stale
+refusal and exact source epochs; do not weaken generic validators. The current
+writer owns this parcel. Machine residency remains separate.
 
-- Checkout: `/srv/swarm/checkouts/tidepool-g3-foundation-inventory-20261027`.
-- Cumulative base: `1e05613f4f0a81ddf7cd178f921e54299052f241`.
-- Candidate: `ef9bf53080806d45142289e1e8c20f15e2a90499`.
-- Proposed module-gate repair: `bca506927f59a6b612f900be9b56f94c70ad7805`
-  (seven focused cases pass; fresh review and integration pending).
-- [Existing independent review](/srv/swarm/evidence/inanna/g3-foundations-20261027/inventory/independent-review-ef9bf530.md).
+## 2. Dedicated-session residency and active compiler work
 
-Seven cases pass, but coordinator review found that prior native binder backing
-enters inputBasisBindings without its issued module ownership entering the
-HOME-recovery gate. Existing certification forbids re-emitting an already native
-module; the worklist should enforce that owner boundary before lowering, even
-for an empty filtered view. The author is preparing a bounded follow-up using
-actual targetNativeOwners in CertifiedStageNativeStore, preserving source-only
-canonical recovery when no prior native module owner exists. Review the full,
-empty, warm-cache refusal and genuine source-only recovery contrast. Do not
-derive native ownership from source-capture presence or Name census alone.
+Reference actor/runtime source for current design: `efabc9c387` (before the actor
+terminal join). [Design and source-work appendix](/srv/swarm/evidence/inanna/g3-foundations-20261027/checkpoint-teardown-design-adjudication.md).
+[Adjacent-claim adjudication](/srv/swarm/evidence/inanna/g3-foundations-20261027/checkpoint-teardown-adjacent-source-audit.md).
 
-## 4. World provenance/phase installation — secondary compiler review
+The proposed zero/removal proof remains open without residency on actual admitted
+off-checkout compiler work. Carry the existing counted owner from native capture
+through runtime transaction settlement and ticket close, including uncertainty.
+Do not mint it from portable source metadata. Runtime/actor interfaces and real
+consumer wiring must be one coherent reviewed migration before removing the old
+retention predicate. Scope/placement failures retain their original owning pin.
 
-- Checkout: `/srv/swarm/checkouts/tidepool-g3-w1-bash-20261026`.
-- Focused base: `d5a116704a31ad38ea2e8f4cce2ab48d0a071c4e`.
-- Candidate: `0ee89f0ff984c0113509fad4422e7c636d957c25`.
-- Follow-up: `24c8b62f7e243fbabc24c5bbab67e637283eaf03` repairs the fixture
-  and completed-basis result handoff; review this revision for the remaining
-  source-observation mismatch.
+Several supplied adjacent claims do not match this source: there is no
+`SessionRegistry::acquire_session_residency`; `record_startup_cleanup` retains
+ActorCleanup(Unconfirmed); named ReplacementCustody helpers are absent. Require
+exact source before adding speculative repairs. Retained predecessor pin ordering,
+synchronous teardown registration, and field release ordering remain required.
 
-The completed-basis/WorldLexicalInputs slice compiles. Matrix02's new fixture
-assumed a Core-to-Acceptor canonical edge that the genuine certificate lacks;
-this is a fixture finding, not evidence to weaken product authority. The author
-is using the real Core-to-Duration edge and removing unrelated recipe roots from
-the paired fresh-import histories. Review physical/source-less receipt separation,
-the completed owner through every consumer, and the genuine negative/positive
-reachability premise. Matrix03 at `24c8b62f7e` now reaches the first mixed disk
-control and refuses `Tidepool.Aeson`: the completed qualified physical graph has
-additional modules absent from the raw-only source observation used by final
-installation. The owner must issue one coherent completed physical observation
-without broadening lexical authority. Final after-load consolidation remains
-outside this slice. Repeated resident invocation alone does not establish
-committed source-cache reuse.
+## 3. Compiler sealing and final target/certification migration
 
-## 5. Actor workspace custody — optional adjacent lifecycle review
+The input-basis/module-gate candidate is joined above. Two independent traces
+and actual fallback controls reject the alleged prior-enriched fallback failure:
+`validatePriorModule` does not exist at bca, World preparation has no reusable
+worklist, and exposed ordinary worklists have no prior enrichment.
 
-- Checkout: `/srv/swarm/checkouts/tidepool-g3-actor-terminal-20261027`.
-- Focused base: `9e957f745ea2005ebbf9b5947c7f62ad3fb84d52`.
-- Held candidate: `10cc33c8073976f66c7d1dec148cea275cb12eff`.
-- Proposed owner-handoff repair: `e068f5766c388242fddd9fb47ef61fe265405661`
-  (source review underway; test-fixture corrections and final execution pending).
-- [Round 2 findings](/srv/swarm/evidence/inanna/g3-foundations-20261027/actor-terminal/fresh-review-round2.md).
+The [next sealed parcel](/srv/swarm/evidence/inanna/g3-foundations-20261027/inventory/next-sealed-parcel.md)
+remains unimplemented. Dispatch from the exact tested joined base, with concrete
+backing, a real final target consumer, and deletion of the competing standing
+classifier. Include certification atomically if it still reconstructs standing;
+no adapter to preserve the old parallel maps.
 
-The single workspace owner still loses terminal observation when installation
-finishes after the empty-owner callback, or replacement sends custody before
-successor activation. Author and fresh reviewer are repairing these windows.
-Check the revised owner against the existing retained terminal authority;
-another independently maintained terminal cache would recreate the original
-problem. The separate host Retired delivery limitation is not claimed fixed.
+## 4. World phase and selected completion
+
+Checkout: `/srv/swarm/checkouts/tidepool-g3-w1-bash-20261026`.
+Accepted bounded World candidate: `e7456867519b8b8a1bb038f2518e7408b5c7d5f8`.
+[Bounded acceptance](/srv/swarm/evidence/inanna/g3-wave2-20261027/phase-environment/world-completion-fresh-review-round7-acceptance.md).
+
+Three World controls pass (19 internal mixed cases), plus 14 phase-consumer
+controls. Broader after-load source review and Available/stale-knot sensitivity
+remain distinct obligations. Selected-handle completion is a newer parcel at
+`a61c5ba48f`: two real controls pass, while independent review is ongoing.
+
+Preserve actual prefix/import/operand/target handles through completion; incoming
+new aliases authenticate against their actual issuer, not the older handle's
+alias set. Do not delete `sameWorldCellHome` globally: it still has phase/candidate
+consumers. Investigate deferred canonical homes against the admitted source-order
+roster without giving arbitrary present HPT entries authority or widening Make's
+load graph.
+
+## 5. Genuine rooted daemon acceptance
+
+The immutable `compiler_service_deployment` producer and owned lifecycle target
+exist. Replacing its worker and recomputing local digests would not establish
+acceptance under that original declaration. The daemon owner is identifying an
+actual real-worker boot/replacement trigger and the smallest declared gate.
+No full hosted bundle is authorized as a substitute for this focused investigation.
+
+## Four-question acceptance record
+
+1. New owner types must reach their real production consumers and delete the
+   competing decision route; a compiled foundation does not close its parent task.
+2. Remaining deletion obligations include compiler standing maps and the old
+   cell lifecycle/cleanup routes. The checker is diagnostic until all required
+   inputs and semantic migrations are joined.
+3. Every checkpoint records source/artifact hashes, commands, nonzero executed
+   counts, refusal/partial-effect controls and independent review. Joined tests
+   must cover interactions with S01/S04 and the current compiler worker.
+4. No complete fast-matrix, frozen bundle or hosted Persona acceptance follows
+   from these component joins. Source/fixture/provider failures keep separate
+   evidence; no assertions or cleanup gates are weakened for green counts.

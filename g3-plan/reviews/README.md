@@ -141,3 +141,7 @@ for Argon; worker working trees may contain newer unreviewed repairs.
 [Supplemental review and joined checkpoint](astra/supplemental-review-join.md)
 records exact worker/join revisions, independent reviews, deletion status and
 executed versus pending checks for the seven mechanical parcels.
+
+[Autonomous delivery adjudication and Argon handover](astra/overnight-delivery-adjudication.md)
+records current foundation limits, corrections to the proposed overnight actions,
+and four bounded independent investigations.

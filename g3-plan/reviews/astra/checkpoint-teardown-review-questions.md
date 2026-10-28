@@ -4,6 +4,14 @@ Current review base: `f3130b3b6dd1ff9f0efc7bbe4792b11c7b4b15aa`.
 The capture/disposal repair remains independently authorized in the child-transport
 checkout. This note does not authorize expanding that writer into session removal.
 
+The [source adjudication and active-compiler appendix](/srv/swarm/evidence/inanna/g3-foundations-20261027/checkpoint-teardown-design-adjudication.md)
+answers the transport/registration questions below but leaves the final zero/removal
+proof open: admitted off-checkout source work needs actual counted custody through
+both transaction and ticket settlement. The [adjacent source audit](/srv/swarm/evidence/inanna/g3-foundations-20261027/checkpoint-teardown-adjacent-source-audit.md)
+separates confirmed transport requirements from nonexistent or already guarded APIs.
+No proposed `uncertain_source_custody_count` or registry method is existing-source
+evidence until its issuer and consumer are implemented and checked.
+
 The [source-traced proposal](/srv/swarm/evidence/inanna/g3-foundations-20261027/checkpoint-teardown-continuation-design.md)
 extends the existing native `CustodyLease` with an opaque residency pin, transports
 it through actual checkpoint/placement/actor custody, and always retains the
