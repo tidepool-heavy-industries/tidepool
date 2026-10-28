@@ -4157,8 +4157,9 @@ mod tests {
 
         assert!(
             matches!(
-                error.downcast_ref::<ConfigError>(),
-                Some(ConfigError::NoWorkspace { .. })
+                &error,
+                HostCommandError::Other(cause)
+                    if matches!(cause.downcast_ref::<ConfigError>(), Some(ConfigError::NoWorkspace { .. }))
             ),
             "{error}"
         );
