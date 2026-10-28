@@ -208,7 +208,7 @@ pub(super) fn plan_checked_cell(
     source_owner: &Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
     execution: Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
     specification: Arc<tidepool_extract_cmd::WorldCellRecipe>,
-) -> Arc<tidepool_runtime::session::RuntimeCellAdmission> {
+) -> tidepool_runtime::session::CellAdmissionWork {
     use tidepool_runtime::session::turn::{
         finish_world_cell_plan_admitted, prepare_world_cell_plan_admitted,
     };

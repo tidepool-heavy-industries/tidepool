@@ -169,7 +169,7 @@ impl CheckedExecution {
     fn consume(
         &self,
         session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
-        admission: Arc<tidepool_runtime::session::RuntimeCellAdmission>,
+        admission: tidepool_runtime::session::CellAdmissionWork,
         label: &str,
     ) -> (
         BoundBinder,
@@ -285,12 +285,14 @@ impl CheckedExecution {
             .unwrap();
         let plan = finish_world_cell_plan_admitted(settled).unwrap();
         let admission = source_action(session, &self.source, |session, _| {
+            let residency = session.acquire_session_residency();
             session.admit_world_planned_private_host_carrier(
                 preparation,
                 plan,
                 name.to_owned(),
                 expected,
                 digest,
+                residency,
             )
         })
         .unwrap();

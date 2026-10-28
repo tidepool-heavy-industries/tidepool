@@ -2657,6 +2657,16 @@ struct CustodyLease(Arc<CustodyCleanup>);
 #[derive(Clone, Debug)]
 pub struct ResidentSessionResidency(CustodyLease);
 
+impl ResidentSessionResidency {
+    pub(super) fn validate_for(&self, session: &PersistentSession) -> Result<(), SessionError> {
+        if Arc::ptr_eq(&self.0 .0, &session.custody_cleanup) {
+            Ok(())
+        } else {
+            Err(SessionError::ForeignSessionResidency)
+        }
+    }
+}
+
 impl CustodyLease {
     fn new(cleanup: Arc<CustodyCleanup>) -> Self {
         cleanup.external_leases.fetch_add(1, Ordering::Relaxed);
@@ -4949,7 +4959,8 @@ where
         binding: String,
         expected: HostBindingType,
         authority_digest: [u8; 32],
-    ) -> Result<Arc<super::RuntimeCellAdmission>, SessionError> {
+        residency: super::ResidentSessionResidency,
+    ) -> Result<super::CellAdmissionWork, SessionError> {
         self.settle_dropped_custody();
         self.state.admit_world_planned_host_carrier_cell_in(
             scope,
@@ -4957,6 +4968,7 @@ where
             binding,
             expected,
             authority_digest,
+            residency,
         )
     }
 
@@ -4981,10 +4993,11 @@ where
         &mut self,
         execution: Arc<super::PrivateExecutionAdmission>,
         plan: super::turn::RuntimeWorldCellPlan,
-    ) -> Result<Arc<super::RuntimeCellAdmission>, SessionError> {
+    ) -> Result<super::CellAdmissionWork, SessionError> {
         self.settle_dropped_custody();
+        let residency = self.acquire_session_residency();
         self.state
-            .admit_world_planned_cell_for_execution(execution, plan)
+            .admit_world_planned_cell_for_execution(execution, plan, residency)
     }
 
     /// Reserve against the exact atomic private input mount retained by its guard.
@@ -4993,18 +5006,21 @@ where
         execution: Arc<super::PrivateExecutionAdmission>,
         plan: super::turn::RuntimeWorldCellPlan,
         input: Option<&super::PendingHostValueWrite>,
-    ) -> Result<Arc<super::RuntimeCellAdmission>, SessionError> {
+    ) -> Result<super::CellAdmissionWork, SessionError> {
         self.settle_dropped_custody();
+        let residency = self.acquire_session_residency();
         self.state
-            .admit_world_planned_cell_with_input(execution, plan, input)
+            .admit_world_planned_cell_with_input(execution, plan, input, residency)
     }
 
     pub fn prepare_private_execution_snapshot(
         &mut self,
         execution: Arc<super::PrivateExecutionAdmission>,
-    ) -> Result<Arc<super::PrivatePreparationSnapshot>, SessionError> {
+    ) -> Result<super::PrivatePreparationWork, SessionError> {
         self.settle_dropped_custody();
-        self.state.prepare_private_execution_snapshot(execution)
+        let residency = self.acquire_session_residency();
+        self.state
+            .prepare_private_execution_snapshot(execution, residency)
     }
 
     /// Capture readiness and its optional exact hidden input in one checkout.
@@ -5014,9 +5030,12 @@ where
         input: Option<&super::PendingHostValueWrite>,
     ) -> Result<super::PrivateCellPreparation, SessionError> {
         self.settle_dropped_custody();
-        let snapshot = self
-            .state
-            .prepare_private_execution_snapshot_with_input(execution.clone(), input)?;
+        let residency = self.acquire_session_residency();
+        let snapshot = self.state.prepare_private_execution_snapshot_with_input(
+            execution.clone(),
+            input,
+            residency,
+        )?;
         let operand = input
             .map(|input| {
                 let binding = self.lease_bindings(&[tidepool_repr::VarId(input.id().raw())]);
@@ -5050,7 +5069,8 @@ where
         binding: String,
         expected: HostBindingType,
         authority_digest: [u8; 32],
-    ) -> Result<Arc<super::RuntimeCellAdmission>, SessionError> {
+        residency: super::ResidentSessionResidency,
+    ) -> Result<super::CellAdmissionWork, SessionError> {
         self.settle_dropped_custody();
         self.state.admit_world_planned_private_host_carrier(
             preparation,
@@ -5058,6 +5078,7 @@ where
             binding,
             expected,
             authority_digest,
+            residency,
         )
     }
 
@@ -5072,10 +5093,10 @@ where
     pub fn admit_world_planned_cell_with_snapshot(
         &mut self,
         execution: Arc<super::PrivateExecutionAdmission>,
-        snapshot: Arc<super::PrivatePreparationSnapshot>,
+        snapshot: super::PrivatePreparationWork,
         plan: super::turn::RuntimeWorldCellPlan,
         input: Option<&super::PendingHostValueWrite>,
-    ) -> Result<Arc<super::RuntimeCellAdmission>, SessionError> {
+    ) -> Result<super::CellAdmissionWork, SessionError> {
         self.settle_dropped_custody();
         self.state
             .admit_world_planned_cell_with_snapshot(execution, snapshot, plan, input)
@@ -10826,14 +10847,16 @@ where
         self.custody_cleanup.set_notifier(notify);
     }
 
-    /// External rooted values, binding leases, and in-flight transfers still
-    /// retaining this session. A dropped lease queues cleanup and releases its
-    /// count before waking the lifecycle owner, so notification never reports
-    /// the final releasing token as an outstanding reader.
+    /// Observe counted external work without executing queued cleanup.
+    pub fn external_custody_count(&self) -> usize {
+        self.custody_cleanup.external_leases.load(Ordering::Acquire)
+    }
+
+    /// Drain released custody and observe external leases plus private-host
+    /// cleanup refusals. This does not establish final session-removal eligibility.
     pub fn outstanding_custody(&mut self) -> usize {
         self.settle_dropped_custody();
-        self.custody_cleanup.external_leases.load(Ordering::Acquire)
-            + self.custody_cleanup.private_host_bindings.lock().len()
+        self.external_custody_count() + self.custody_cleanup.private_host_bindings.lock().len()
     }
 
     /// A child can lose admission while its native advance runs. Dispose that

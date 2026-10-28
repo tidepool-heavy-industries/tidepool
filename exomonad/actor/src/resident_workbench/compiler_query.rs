@@ -1023,7 +1023,7 @@ where
                 .admit_work()
         })?;
         let dependency = context.source_dependency().clone();
-        let work = work.for_inspection(admitted);
+        let work = work.for_resident_work(admitted);
         let mut cancel_on_drop = CancelCompilerTransactionOnDrop(Some(work.control()));
         let inspected = crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
             let settled = work.run_source_compiler_phase(

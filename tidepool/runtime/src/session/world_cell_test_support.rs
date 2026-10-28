@@ -1,10 +1,20 @@
 //! Shared captured-source and World admission setup for resident runtime tests.
 
 use super::*;
+#[derive(Clone)]
+struct FixtureOutput;
+impl OutputSink for FixtureOutput {
+    fn drain(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn snapshot(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 use crate::session::{
     resident_cell_check_template, resident_workbench_templates, turn, PrivateExecutionAdmission,
-    RuntimeCellAdmission, RuntimeLexicalScopeLease, RuntimeOriginalSource, SourceImports,
-    WorldInspectionError,
+    RuntimeLexicalScopeLease, RuntimeOriginalSource, SourceImports, WorldInspectionError,
 };
 
 /// The same owned source bytes and includes supply the admission and compiler.
@@ -160,16 +170,6 @@ pub(in crate::session) fn bootstrap_state_world_for(
     recipe: &InputRecipe,
     source: &Arc<RuntimeLexicalScopeLease>,
 ) -> Arc<tidepool_toolchain::compiler_world::CompilerWorld> {
-    #[derive(Clone)]
-    struct FixtureOutput;
-    impl OutputSink for FixtureOutput {
-        fn drain(&self) -> Vec<String> {
-            Vec::new()
-        }
-        fn snapshot(&self) -> Vec<String> {
-            Vec::new()
-        }
-    }
     let mut resident = ResidentSession::from_persistent_for_test(
         frunk::HNil,
         FixtureOutput,
@@ -180,11 +180,25 @@ pub(in crate::session) fn bootstrap_state_world_for(
     world
 }
 
+pub(in crate::session) fn prepare_state_fixture_snapshot(
+    state: &mut PersistentSession,
+    execution: Arc<PrivateExecutionAdmission>,
+) -> Result<crate::session::PrivatePreparationWork, SessionError> {
+    let mut resident = ResidentSession::from_persistent_for_test(
+        frunk::HNil,
+        FixtureOutput,
+        std::mem::replace(state, PersistentSession::new(None, 1024)),
+    );
+    let snapshot = resident.prepare_private_execution_snapshot(execution);
+    *state = resident.state;
+    snapshot
+}
+
 pub(in crate::session) fn plan_state_fixture_specification_for(
     state: &mut PersistentSession,
     execution: Arc<PrivateExecutionAdmission>,
     specification: Arc<tidepool_extract_cmd::WorldCellRecipe>,
-) -> Result<Arc<RuntimeCellAdmission>, WorldInspectionError> {
+) -> Result<crate::session::CellAdmissionWork, WorldInspectionError> {
     let original = execution
         .original_source()
         .map_err(crate::RuntimeError::from)?;
@@ -195,7 +209,7 @@ pub(in crate::session) fn plan_state_fixture_specification_for(
             crate::CompilerTransactionCancellation::new(),
             None,
             |_| {},
-            |state, _| state.prepare_private_execution_snapshot(execution.clone()),
+            |state, _| prepare_state_fixture_snapshot(state, execution.clone()),
         )
         .map_err(crate::RuntimeError::from)?;
     assert!(settled.close().resources_retired());
@@ -356,7 +370,7 @@ pub(in crate::session) fn plan_fixture_cell_for<H, O>(
     recipe: &InputRecipe,
     source: &str,
     execution: Arc<crate::session::PrivateExecutionAdmission>,
-) -> Result<Arc<crate::session::RuntimeCellAdmission>, crate::session::WorldInspectionError>
+) -> Result<crate::session::CellAdmissionWork, crate::session::WorldInspectionError>
 where
     H: crate::DispatchEffect<O> + Send,
     O: OutputSink + Sync,
@@ -369,7 +383,7 @@ pub(in crate::session) fn plan_fixture_specification_for<H, O>(
     resident: &mut ResidentSession<H, O>,
     specification: Arc<tidepool_extract_cmd::WorldCellRecipe>,
     execution: Arc<crate::session::PrivateExecutionAdmission>,
-) -> Result<Arc<crate::session::RuntimeCellAdmission>, crate::session::WorldInspectionError>
+) -> Result<crate::session::CellAdmissionWork, crate::session::WorldInspectionError>
 where
     H: crate::DispatchEffect<O> + Send,
     O: OutputSink + Sync,

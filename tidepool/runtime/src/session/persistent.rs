@@ -1837,6 +1837,7 @@ impl PersistentSession {
         residency: super::ResidentSessionResidency,
         hidden: impl Fn(tidepool_repr::SessionVarId) -> bool,
     ) -> Result<super::inspection::AdmittedInspectionWorld, SessionError> {
+        residency.validate_for(self)?;
         use super::inspection::{
             AdmittedInspectionWorld, InspectionWorldBase, InspectionWorldInputs,
         };
@@ -9883,6 +9884,7 @@ impl PersistentSession {
         residency: super::ResidentSessionResidency,
         hidden: impl Fn(tidepool_repr::SessionVarId) -> bool,
     ) -> Result<super::AdmittedInspectionWorld, SessionError> {
+        residency.validate_for(self)?;
         let target = self.source_lease_in(prepared.scope)?;
         if !Arc::ptr_eq(target.original_source(), original_source) {
             return Err(super::SourceAdmissionError::ForeignTransaction.into());

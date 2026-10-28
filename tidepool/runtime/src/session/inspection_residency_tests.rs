@@ -459,3 +459,189 @@ fn world_observation_refuses_changed_or_foreign_base() {
         original_source.original_source()
     ));
 }
+
+#[test]
+#[ignore = "requires the rooted runtime World lifetime group"]
+fn work_capture_and_reservation_refuse_a_real_foreign_session_lease() {
+    use crate::session::world_cell_test_support::{
+        bootstrap_world_for, source_action_with_original as source_action, InputRecipe,
+    };
+    use tidepool_testing::effect_surface::TestEffectSurface;
+    let effects = TestEffectSurface::minimal(&[]).unwrap();
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let mut library = SessionLib::open(
+        tidepool_repr::SessionId(9111),
+        root.path(),
+        crate::session::ModuleEnv::standalone_default(),
+    )
+    .unwrap()
+    .with_validation_include(recipe.include.clone());
+    let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
+    tidepool_testing::with_settlement(|settlement| {
+        recovery.attach(
+            &mut library,
+            crate::session::recovery_store::RecoveryDomainId::Session(tidepool_repr::SessionId(
+                9111,
+            )),
+            settlement,
+        )
+    })
+    .unwrap();
+    let mut resident =
+        ResidentSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024 * 1024, Some(library));
+    let scope = resident.mint_notebook_scope_with_lease(None).unwrap();
+    bootstrap_world_for(&mut resident, &recipe, &scope);
+    let mut foreign = ResidentSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
+    let facts = |resident: &ResidentSession<frunk::HNil, EmptyOutput>, scope| {
+        (
+            resident.state.val_gen(),
+            resident.state.lib().log.generation(),
+            resident.state.public_visibility_snapshot_in(scope),
+            resident.state.scope_tree().len(),
+        )
+    };
+    let before_capture = facts(&resident, scope.scope());
+    let token = foreign.acquire_session_residency();
+    assert_eq!(foreign.external_custody_count(), 1);
+    assert!(matches!(
+        resident.state.capture_inspection_world_in(
+            scope.scope(),
+            &recipe.reference,
+            scope.original_source(),
+            token,
+            |_| false
+        ),
+        Err(SessionError::ForeignSessionResidency)
+    ));
+    assert_eq!(foreign.external_custody_count(), 0);
+    assert_eq!(resident.external_custody_count(), 0);
+    assert_eq!(facts(&resident, scope.scope()), before_capture);
+    let execution = Arc::new(
+        source_action(
+            &mut resident,
+            scope.original_source().clone(),
+            |resident, _| resident.begin_private_execution(scope.scope()),
+        )
+        .unwrap(),
+    );
+    let before_snapshot = facts(&resident, execution.private_scope());
+    let token = foreign.acquire_session_residency();
+    let refused_snapshot = source_action(
+        &mut resident,
+        scope.original_source().clone(),
+        |resident, _| {
+            resident
+                .state
+                .prepare_private_execution_snapshot(execution.clone(), token)
+        },
+    );
+    assert!(matches!(
+        refused_snapshot,
+        Err(SessionError::ForeignSessionResidency)
+    ));
+    assert_eq!(facts(&resident, execution.private_scope()), before_snapshot);
+    let snapshot = source_action(
+        &mut resident,
+        scope.original_source().clone(),
+        |resident, _| resident.prepare_private_execution_snapshot(execution),
+    )
+    .unwrap();
+    assert_eq!(foreign.external_custody_count(), 0);
+    assert_eq!(resident.external_custody_count(), 1);
+    let specification = crate::session::world_cell_test_support::fixture_cell_recipe(
+        &recipe,
+        "foreignCarrier <- pure (7 :: Int)",
+        &crate::session::SourceImports::default(),
+    );
+    let settled = scope
+        .with_source_compiler_transaction(
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |owner, _| {
+                crate::session::turn::prepare_world_cell_plan_admitted(
+                    owner,
+                    snapshot.world(),
+                    specification.clone(),
+                    None,
+                )
+            },
+        )
+        .unwrap();
+    let plan = crate::session::turn::finish_world_cell_plan_admitted(settled).unwrap();
+    let before_reservation = facts(&resident, scope.scope());
+    let token = foreign.acquire_session_residency();
+    let refused_reservation = source_action(
+        &mut resident,
+        scope.original_source().clone(),
+        |resident, _| {
+            resident.state.admit_world_planned_host_carrier_cell_in(
+                scope.scope(),
+                plan,
+                "foreignCarrier".into(),
+                HostBindingType::TEXT,
+                [0; 32],
+                token,
+            )
+        },
+    );
+    assert!(matches!(
+        refused_reservation,
+        Err(SessionError::ForeignSessionResidency)
+    ));
+    assert_eq!(
+        facts(&resident, scope.scope()),
+        before_reservation,
+        "foreign custody must refuse before burning identities or changing receiver visibility"
+    );
+
+    // The same receiver and actual plan path can reserve when its own lease is
+    // supplied, so the observations above detect a check moved after allocation.
+    let settled = scope
+        .with_source_compiler_transaction(
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |owner, _| {
+                crate::session::turn::prepare_world_cell_plan_admitted(
+                    owner,
+                    snapshot.world(),
+                    specification,
+                    None,
+                )
+            },
+        )
+        .unwrap();
+    let plan = crate::session::turn::finish_world_cell_plan_admitted(settled).unwrap();
+    let token = resident.acquire_session_residency();
+    let admitted = source_action(
+        &mut resident,
+        scope.original_source().clone(),
+        |resident, _| {
+            resident.admit_world_planned_host_carrier_cell_in(
+                scope.scope(),
+                plan,
+                "foreignCarrier".into(),
+                HostBindingType::TEXT,
+                [0; 32],
+                token,
+            )
+        },
+    )
+    .unwrap();
+    assert!(
+        resident.state.val_gen() > before_reservation.0,
+        "the positive control actually burns a value identity"
+    );
+    drop(admitted);
+    assert_eq!(foreign.external_custody_count(), 0);
+    drop(snapshot);
+    assert_eq!(resident.external_custody_count(), 0);
+}

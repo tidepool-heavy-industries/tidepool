@@ -652,7 +652,10 @@ fn fenced_run_refuses_value_only_cell_and_private_scope_activation() {
     assert_eq!(session.lib().generation(), Generation(0));
     let original = private.original_source().unwrap();
     let snapshot = state_source_action(&mut session, original.clone(), |session| {
-        session.prepare_private_execution_snapshot(private.clone())
+        crate::session::world_cell_test_support::prepare_state_fixture_snapshot(
+            session,
+            private.clone(),
+        )
     })
     .unwrap();
     let prepared = original

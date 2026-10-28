@@ -101,13 +101,14 @@ pub use persistent::{
 };
 
 pub use admission::{
-    CapturedCheckpointScope, DiscardedPrivateBinding, DiscardedPrivateWrites,
+    CapturedCheckpointScope, CellAdmissionWork, DiscardedPrivateBinding, DiscardedPrivateWrites,
     HostCarrierAdmissionFailure, PendingHostValueWrite, PrivateCellPreparation,
     PrivateExecutionAdmission, PrivateHostCarrierPreparation, PrivatePreparationSnapshot,
-    ReservedNotebookScope, RuntimeBindingInterfaceReservation, RuntimeCellAdmission,
-    RuntimeCheckedItemAdmission, RuntimeCheckedPrefix, RuntimeCheckedPrefixSnapshot,
-    RuntimeCheckedReturnOwner, RuntimeDurablePublicReadiness, RuntimeHostBindingAdmission,
-    RuntimeLexicalScopeLease, RuntimeOriginalSource, RuntimeScopeDisposal, RuntimeWorldCellOperand,
+    PrivatePreparationWork, ReservedNotebookScope, ResidentSessionWork,
+    RuntimeBindingInterfaceReservation, RuntimeCellAdmission, RuntimeCheckedItemAdmission,
+    RuntimeCheckedPrefix, RuntimeCheckedPrefixSnapshot, RuntimeCheckedReturnOwner,
+    RuntimeDurablePublicReadiness, RuntimeHostBindingAdmission, RuntimeLexicalScopeLease,
+    RuntimeOriginalSource, RuntimeScopeDisposal, RuntimeWorldCellOperand,
     SupersededCompilerProgress, SupersededPrivateExecution, UnpublishedNotebookScope,
 };
 pub use paired_publication::FrozenWorldExecution;
@@ -458,6 +459,8 @@ pub enum DeclarationFactsFailure {
 
 #[derive(thiserror::Error, Debug)]
 pub enum SessionError {
+    #[error("work residency belongs to a different resident session")]
+    ForeignSessionResidency,
     #[error("initial notebook facade selection changed or was adopted after World publication")]
     InitialNotebookFacadesChanged,
     #[error(transparent)]

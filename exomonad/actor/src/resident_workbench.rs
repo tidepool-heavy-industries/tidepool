@@ -4884,7 +4884,7 @@ where
         let work = crate::capabilities::CompilerOwnerScope::current()?
             .with_source_dependency(&dependency)
             .admit_work()?;
-        let work = work.for_inspection(admitted);
+        let work = work.for_resident_work(admitted);
         let mut cancel_on_drop = CancelCompilerTransactionOnDrop(Some(work.control()));
         let completed = crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
             let settled = work.run_source_compiler_phase(
@@ -10586,7 +10586,7 @@ where
                     let owner = session
                         .admit_activation_input_for_execution(
                             &_private_owner.admission,
-                            &snapshot,
+                            snapshot.facts(),
                             input,
                         )
                         .map_err(ResidentActorWorkbenchError::Resident)?;
@@ -10611,7 +10611,7 @@ where
                             interface,
                             settlement,
                             &_private_owner.admission,
-                            &snapshot,
+                            snapshot.facts(),
                         )
                         .map_err(ResidentActorWorkbenchError::Resident)?;
                     let binding = mounted.binding();
@@ -11205,21 +11205,26 @@ where
             .private_execution
             .as_ref()
             .map(|execution| execution.admission.clone());
-        let (reused, private_carrier) = self
+        let (operation, reused) = self
             .access
             .with_compiler_machine(context.clone(), move |session, context, _, _| {
+                let residency = session.acquire_session_residency();
                 let private_carrier = private_execution
                     .map(|execution| {
                         session.prepare_private_host_carrier(execution, authority_digest)
                     })
                     .transpose()
                     .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
+                let operation = HostOperation {
+                    private: private_carrier,
+                    residency,
+                };
                 let Some(prototype) =
                     session.host_binding_prototype(kind.host_binding_type(), authority_digest)
                 else {
-                    return Ok((None, private_carrier));
+                    return Ok((operation, None));
                 };
-                let admission = match private_carrier.as_ref() {
+                let admission = match operation.private.as_ref() {
                     Some(preparation) => session.admit_private_host_binding_interface(
                         preparation.clone(),
                         reuse_binding,
@@ -11234,6 +11239,7 @@ where
                 .map_err(ResidentActorWorkbenchError::Resident)?;
                 let lease = session.lease_bindings(&[]);
                 Ok((
+                    operation,
                     Some((
                         admission,
                         CellPreparationLease {
@@ -11242,12 +11248,10 @@ where
                             _checked_prefix: None,
                         },
                     )),
-                    private_carrier,
                 ))
             })
             .await?;
         if let Some((admission, dependencies)) = reused {
-            let original_admission = admission.clone();
             let mut cancel_on_drop = CancelCompilerTransactionOnDrop(None);
             let compiler_work =
                 crate::capabilities::CompilerOwnerScope::current().and_then(|scope| {
@@ -11255,9 +11259,23 @@ where
                         .with_source_dependency(context.source_dependency())
                         .admit_work()
                 })?;
+            let compiler_work = compiler_work.for_resident_work(ReusedHostInterfaceWork {
+                admission: admission.clone(),
+                operation: operation.clone(),
+            });
             cancel_on_drop.0 = Some(compiler_work.control());
+            #[cfg(test)]
+            let compiler_probe = host_residency_probe::capture(
+                host_residency_probe::Stage::ReusedInterface,
+                compiler_work.control(),
+            );
             let interface = crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
-                compiler_work.run(|settlement| {
+                #[cfg(test)]
+                let _finished = host_residency_probe::finished(&compiler_probe);
+                compiler_work.run(|work, settlement| {
+                    #[cfg(test)]
+                    host_residency_probe::block(&compiler_probe);
+                    let original_admission = &work.admission;
                     let prototype = original_admission.prototype();
                     tidepool_toolchain::artifacts::issue_host_binding_interface(
                         prototype.compiler().clone(),
@@ -11294,7 +11312,7 @@ where
             CellPreparationPurpose::HostCarrier {
                 binding: binding.clone(),
                 expected: kind.host_binding_type(),
-                private: private_carrier,
+                operation: operation.clone(),
             },
             None,
         ))
@@ -11454,15 +11472,21 @@ where
                 "checked cell preparation requires its admitted context and source revision".into(),
             ));
         }
-        let (preparation, cell_operand, leased_input) = match purpose.execution() {
-            Some(execution) => {
-                let execution = execution.admission.clone();
+        let specification = self.world_cell_recipe(
+            &context,
+            cell_source,
+            &purpose,
+            leased_input.as_ref().map(|guard| guard.mounted_input()),
+        )?;
+        let (custody, cell_operand, leased_input) = match purpose {
+            CellPreparationPurpose::PrivateExecution(execution) => {
+                let runtime_execution = execution.admission.clone();
                 let (preparation, leased_input) = self
                     .access
                     .with_compiler_machine(context.clone(), move |session, _, _, _| {
                         let prepare =
                             |write: Option<&tidepool_runtime::session::PendingHostValueWrite>| {
-                                session.prepare_private_execution(execution, write)
+                                session.prepare_private_execution(runtime_execution, write)
                             };
                         let preparation = match leased_input.as_ref() {
                             Some(input) => input.with_write(prepare),
@@ -11472,37 +11496,45 @@ where
                         Ok((preparation.into_parts(), leased_input))
                     })
                     .await?;
-                (Some(preparation.0), preparation.1, leased_input)
+                (
+                    CellPreparationCustody::Private {
+                        execution,
+                        snapshot: preparation.0,
+                    },
+                    preparation.1,
+                    leased_input,
+                )
             }
-            // Internal carriers never acquire authored input or program ownership.
-            None if leased_input.is_none() => (None, None, None),
-            None => {
+            CellPreparationPurpose::HostCarrier {
+                binding,
+                expected,
+                operation,
+            } if leased_input.is_none() => (
+                CellPreparationCustody::Host {
+                    binding,
+                    expected,
+                    operation,
+                },
+                None,
+                None,
+            ),
+            CellPreparationPurpose::HostCarrier { .. } => {
                 return Err(ResidentActorWorkbenchError::ActorProtocol(
                     "a cell input requires its private execution owner".into(),
                 ))
             }
         };
-        let world = match (&preparation, &purpose) {
-            (Some(preparation), _) => preparation.world().clone(),
-            (
-                None,
-                CellPreparationPurpose::HostCarrier {
-                    private: Some(preparation),
-                    ..
-                },
-            ) => preparation.world().clone(),
-            (None, _) => {
-                self.access
-                    .with_compiler_world(context.clone(), None, |_, _, world| Ok(world))
-                    .await?
-            }
+        let world = match &custody {
+            CellPreparationCustody::Private { snapshot, .. } => snapshot.world().clone(),
+            CellPreparationCustody::Host { operation, .. } => match &operation.private {
+                Some(preparation) => preparation.world().clone(),
+                None => {
+                    self.access
+                        .with_compiler_world(context.clone(), None, |_, _, world| Ok(world))
+                        .await?
+                }
+            },
         };
-        let specification = self.world_cell_recipe(
-            &context,
-            cell_source,
-            &purpose,
-            leased_input.as_ref().map(|guard| guard.mounted_input()),
-        )?;
         let mut cancel_on_drop = CancelCompilerTransactionOnDrop(None);
         let parser_recipe = specification.clone();
         let parser_source = context.source_dependency().clone();
@@ -11512,18 +11544,33 @@ where
                     .with_source_dependency(context.source_dependency())
                     .admit_work()
             })?;
+        let compiler_work = compiler_work.for_resident_work(CellParserWork {
+            world,
+            recipe: parser_recipe,
+            operand: cell_operand,
+            custody: custody.clone(),
+        });
         cancel_on_drop.0 = Some(compiler_work.control());
+        #[cfg(test)]
+        let compiler_probe = host_residency_probe::capture(
+            host_residency_probe::Stage::Parser,
+            compiler_work.control(),
+        );
         let plan = crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
+            #[cfg(test)]
+            let _finished = host_residency_probe::finished(&compiler_probe);
             let settled = compiler_work
                 .run_source_compiler_phase(
                     &parser_source,
                     tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                    |owner, _| {
+                    |owner, work, _| {
+                        #[cfg(test)]
+                        host_residency_probe::block(&compiler_probe);
                         tidepool_runtime::session::turn::prepare_world_cell_plan_admitted(
                             owner,
-                            &world,
-                            parser_recipe,
-                            cell_operand,
+                            &work.world,
+                            work.recipe,
+                            work.operand,
                         )
                     },
                 )
@@ -11534,21 +11581,23 @@ where
         .await
         .map_err(ResidentActorWorkbenchError::Join)??;
         let authority_digest = authority.authority_digest();
+        let admission_custody = custody.clone();
         let (admission, leased_input) = self
             .access
             .with_compiler_machine(context.clone(), move |session, context, _, _| {
-                let admitted = match purpose {
-                    CellPreparationPurpose::HostCarrier {
+                let admitted = match admission_custody {
+                    CellPreparationCustody::Host {
                         binding,
                         expected,
-                        private,
-                    } => match private {
+                        operation,
+                    } => match operation.private {
                         Some(preparation) => session.admit_world_planned_private_host_carrier(
                             preparation,
                             plan,
                             binding,
                             expected,
                             authority_digest,
+                            operation.residency,
                         ),
                         None => session.admit_world_planned_host_carrier_cell_in(
                             context.placement.lexical_scope,
@@ -11556,16 +11605,18 @@ where
                             binding,
                             expected,
                             authority_digest,
+                            operation.residency,
                         ),
                     },
-                    CellPreparationPurpose::PrivateExecution(execution) => {
+                    CellPreparationCustody::Private {
+                        execution,
+                        snapshot,
+                    } => {
                         let admit =
                             |write: Option<&tidepool_runtime::session::PendingHostValueWrite>| {
                                 session.admit_world_planned_cell_with_snapshot(
                                     execution.admission.clone(),
-                                    preparation
-                                        .clone()
-                                        .expect("authored preparation has a snapshot"),
+                                    snapshot,
                                     plan,
                                     write,
                                 )
@@ -11591,13 +11642,23 @@ where
                     .with_source_dependency(context.source_dependency())
                     .admit_work()
             })?;
+        let compiler_work = compiler_work.for_resident_work(check_admission);
         cancel_on_drop.0 = Some(compiler_work.control());
+        #[cfg(test)]
+        let compiler_probe = host_residency_probe::capture(
+            host_residency_probe::Stage::Checking,
+            compiler_work.control(),
+        );
         let (checked, program) =
             crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
+                #[cfg(test)]
+                let _finished = host_residency_probe::finished(&compiler_probe);
                 let prepared = compiler_work.run_source_compiler_phase(
                     &check_source,
                     tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                    |source_owner, settlement| {
+                    |source_owner, check_admission, settlement| {
+                        #[cfg(test)]
+                        host_residency_probe::block(&compiler_probe);
                         tidepool_runtime::session::turn::prepare_cell_program_admitted(
                             source_owner,
                             check_admission,
@@ -11646,6 +11707,8 @@ where
                 })
             })
             .await?;
+        #[cfg(test)]
+        host_residency_probe::before_binding_lease().await;
         let items = item_capabilities
             .into_iter()
             .map(|item| PreparedCellItem {
@@ -11691,7 +11754,7 @@ where
                 Ok(bindings)
             })
             .await?;
-        Ok((
+        let result = (
             checked,
             PreparedCell {
                 items,
@@ -11701,7 +11764,9 @@ where
                     _checked_prefix: prefix,
                 },
             },
-        ))
+        );
+        drop(custody);
+        Ok(result)
     }
 
     pub(crate) async fn status_discovery(
@@ -12069,7 +12134,7 @@ where
                     .admit_work()
             })?;
         let compiler_dependency = context.source_dependency().clone();
-        let compiler_work = compiler_work.for_inspection(admitted);
+        let compiler_work = compiler_work.for_resident_work(admitted);
         let mut cancel_on_drop = CancelCompilerTransactionOnDrop(Some(compiler_work.control()));
         let compiler_source = source.clone();
         let compiler_observation = observation.clone();
@@ -16952,9 +17017,10 @@ pub(crate) struct PreparedCellItem {
 /// execution and publication settle. Child callbacks borrow the prefix weakly;
 /// the current drive retains it when the root's terminal item returns first.
 pub(crate) struct CellPreparationLease {
-    _bindings: tidepool_runtime::session::resident::BindingLease,
     _input: Option<HostInputRetirement>,
     _checked_prefix: Option<Arc<tidepool_runtime::session::RuntimeCheckedPrefix>>,
+    // Input and prefix drops publish cleanup before the final handoff lease.
+    _bindings: tidepool_runtime::session::resident::BindingLease,
 }
 
 impl CellPreparationLease {
@@ -16978,12 +17044,66 @@ impl From<tidepool_runtime::session::resident::BindingLease> for CellPreparation
     }
 }
 
+#[derive(Clone)]
+struct HostOperation {
+    private: Option<Arc<tidepool_runtime::session::PrivateHostCarrierPreparation>>,
+    residency: tidepool_runtime::session::ResidentSessionResidency,
+}
+impl crate::termination::ResidentCompilerWork for HostOperation {
+    fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
+        &self.residency
+    }
+}
+
+#[derive(Clone)]
+enum CellPreparationCustody {
+    Private {
+        execution: Arc<ExecutionPrivateScope>,
+        snapshot: tidepool_runtime::session::PrivatePreparationWork,
+    },
+    Host {
+        binding: String,
+        expected: HostBindingType,
+        operation: HostOperation,
+    },
+}
+impl crate::termination::ResidentCompilerWork for CellPreparationCustody {
+    fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
+        match self {
+            Self::Private { snapshot, .. } => snapshot.residency(),
+            Self::Host { operation, .. } => &operation.residency,
+        }
+    }
+}
+
+struct CellParserWork {
+    world: Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
+    recipe: Arc<tidepool_extract_cmd::WorldCellRecipe>,
+    operand: Option<Arc<tidepool_runtime::session::RuntimeWorldCellOperand>>,
+    custody: CellPreparationCustody,
+}
+impl crate::termination::ResidentCompilerWork for CellParserWork {
+    fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
+        crate::termination::ResidentCompilerWork::residency(&self.custody)
+    }
+}
+
+struct ReusedHostInterfaceWork {
+    admission: Arc<tidepool_runtime::session::RuntimeHostBindingAdmission>,
+    operation: HostOperation,
+}
+impl crate::termination::ResidentCompilerWork for ReusedHostInterfaceWork {
+    fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
+        &self.operation.residency
+    }
+}
+
 enum CellPreparationPurpose {
     PrivateExecution(Arc<ExecutionPrivateScope>),
     HostCarrier {
         binding: String,
         expected: HostBindingType,
-        private: Option<Arc<tidepool_runtime::session::PrivateHostCarrierPreparation>>,
+        operation: HostOperation,
     },
 }
 
@@ -17054,7 +17174,7 @@ where
                 .admit_work()
         })?;
         let dependency = context.source_dependency().clone();
-        let work = work.for_inspection(admitted);
+        let work = work.for_resident_work(admitted);
         let mut cancel_on_drop = CancelCompilerTransactionOnDrop(Some(work.control()));
         let completed = crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
             let settled = work.run_source_compiler_phase(
@@ -17544,6 +17664,91 @@ fn projected_binding_receipt(
         receipt.push_str(&output.join("\n"));
     }
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod host_residency_probe {
+    use super::*;
+    use crate::termination::CompilerWorkControl;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Stage {
+        Parser,
+        Checking,
+        ReusedInterface,
+        BeforeBindingLease,
+    }
+
+    pub(super) struct Probe {
+        pub(super) stage: Stage,
+        pub(super) reached: tokio::sync::Notify,
+        pub(super) finished: tokio::sync::Notify,
+        pub(super) control: Mutex<Option<CompilerWorkControl>>,
+        resume: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        resume_async: tokio::sync::Notify,
+    }
+    impl Probe {
+        pub(super) fn new(stage: Stage) -> Arc<Self> {
+            let (resume, release) = std::sync::mpsc::channel();
+            Arc::new(Self {
+                stage,
+                reached: tokio::sync::Notify::new(),
+                finished: tokio::sync::Notify::new(),
+                control: Mutex::new(None),
+                resume,
+                release: Mutex::new(release),
+                resume_async: tokio::sync::Notify::new(),
+            })
+        }
+        pub(super) fn resume(&self) {
+            self.resume.send(()).unwrap();
+            self.resume_async.notify_one();
+        }
+    }
+    tokio::task_local! { pub(super) static PROBE: Arc<Probe>; }
+
+    pub(super) fn capture(stage: Stage, control: CompilerWorkControl) -> Option<Arc<Probe>> {
+        let probe = PROBE
+            .try_with(Arc::clone)
+            .ok()
+            .filter(|probe| probe.stage == stage)?;
+        *probe.control.lock() = Some(control);
+        Some(probe)
+    }
+    pub(super) fn block(probe: &Option<Arc<Probe>>) {
+        if let Some(probe) = probe {
+            probe.reached.notify_one();
+            probe
+                .release
+                .lock()
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap();
+        }
+    }
+    pub(super) struct Finished(Option<Arc<Probe>>);
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            if let Some(probe) = &self.0 {
+                probe.finished.notify_one();
+            }
+        }
+    }
+    pub(super) fn finished(probe: &Option<Arc<Probe>>) -> Finished {
+        Finished(probe.clone())
+    }
+
+    pub(super) async fn before_binding_lease() {
+        let Some(probe) = PROBE
+            .try_with(Arc::clone)
+            .ok()
+            .filter(|probe| probe.stage == Stage::BeforeBindingLease)
+        else {
+            return;
+        };
+        probe.reached.notify_one();
+        probe.resume_async.notified().await;
+    }
 }
 
 /// Test-only observation of [`ResidentActorWorkbench::prepare_cell`]: a
@@ -18246,6 +18451,250 @@ pub(crate) mod request_tests {
             ActorWorkbenchSource::new(preamble, include),
             session_root,
         )
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum HostResidencyBranch {
+        ColdOrdinary,
+        ColdPrivate,
+        Reused,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum ResidencyExit {
+        Normal,
+        CancelWaiter,
+        CompilerRefusal,
+    }
+
+    async fn residency_frontend(
+        fixture: &RootedWorldInputTest,
+        private: bool,
+    ) -> (
+        ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
+        crate::ActorSessionContext,
+    ) {
+        if private {
+            return fixture.private_with_input(None).await;
+        }
+        let layers: crate::ActorSourceLayerResolver = fixture.source_owner.clone();
+        let (context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
+            fixture.public.clone(),
+            fixture.captured.clone(),
+            None,
+            Some(&layers),
+        )
+        .unwrap();
+        (
+            fixture
+                .workbench
+                .shared_view()
+                .with_compilation_authority(authority),
+            context,
+        )
+    }
+    async fn residency_probe_reached(probe: &host_residency_probe::Probe) {
+        tokio::time::timeout(std::time::Duration::from_secs(60), probe.reached.notified())
+            .await
+            .unwrap();
+    }
+    fn observed_external_work(
+        fixture: &RootedWorldInputTest,
+        context: &crate::ActorSessionContext,
+    ) -> usize {
+        fixture
+            .workbench
+            .access
+            .machines
+            .peek(context.placement.session, |session| {
+                session.external_custody_count()
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the rooted host operation residency group"]
+    async fn host_operations_retain_custody_across_all_compiler_branches_and_waiter_loss() {
+        with_test_compiler_owner(|client| async move {
+            use host_residency_probe::{Probe, Stage, PROBE};
+            for (branch, stage) in [
+                (HostResidencyBranch::ColdOrdinary, Stage::Parser),
+                (HostResidencyBranch::ColdOrdinary, Stage::Checking),
+                (HostResidencyBranch::ColdPrivate, Stage::Parser),
+                (HostResidencyBranch::ColdPrivate, Stage::Checking),
+                (HostResidencyBranch::Reused, Stage::ReusedInterface),
+            ] {
+                for exit in [ResidencyExit::Normal, ResidencyExit::CancelWaiter, ResidencyExit::CompilerRefusal] {
+                    let fixture = RootedWorldInputTest::new(client.clone(), 7).await;
+                    let (workbench, context) = residency_frontend(&fixture,
+                        !matches!(branch, HostResidencyBranch::ColdOrdinary)).await;
+                    if matches!(branch, HostResidencyBranch::Reused) {
+                        drop(workbench.prepare_host_input(context.clone(), HostCarrierKind::Text,
+                            Some("residencyWarmup".into())).await.unwrap());
+                    }
+                    let baseline = observed_external_work(&fixture, &context);
+                    assert_eq!(baseline, 0, "the fixture and retained prototypes own no external work");
+                    let probe = Probe::new(stage);
+                    let scope = crate::capabilities::CompilerOwnerScope::current().unwrap();
+                    let operation_context = context.clone();
+                    let operation_probe = probe.clone();
+                    let operation = tokio::spawn(async move {
+                        scope.scope(PROBE.scope(operation_probe, async move {
+                            workbench.prepare_host_input(operation_context, HostCarrierKind::Text,
+                                Some("residencyCarrier".into())).await
+                        })).await
+                    });
+                    residency_probe_reached(&probe).await;
+                    let control = probe.control.lock().as_ref().unwrap().clone();
+                    assert_eq!(control.observation().observation(), crate::termination::CompilerWorkClose::Pending);
+                    assert!(observed_external_work(&fixture, &context) > baseline, "{branch:?}/{stage:?}/{exit:?}");
+                    match exit {
+                        ResidencyExit::CancelWaiter => {
+                            operation.abort();
+                            assert!(matches!(operation.await, Err(error) if error.is_cancelled()));
+                            assert!(observed_external_work(&fixture, &context) > baseline,
+                                "blocking work outlives its cancelled async operation: {branch:?}/{stage:?}");
+                            assert_eq!(control.observation().observation(), crate::termination::CompilerWorkClose::Pending);
+                            probe.resume();
+                        }
+                        ResidencyExit::CompilerRefusal => {
+                            control.cancel();
+                            probe.resume();
+                            assert!(operation.await.unwrap().is_err(), "cancelled compiler admission refuses: {branch:?}/{stage:?}");
+                        }
+                        ResidencyExit::Normal => {
+                            probe.resume();
+                            let prepared = operation.await.unwrap().unwrap();
+                            assert!(observed_external_work(&fixture, &context) > baseline,
+                                "returned binding custody overlaps the operation: {branch:?}/{stage:?}");
+                            drop(prepared);
+                        }
+                    }
+                    tokio::time::timeout(std::time::Duration::from_secs(60), probe.finished.notified()).await.unwrap();
+                    assert!(!matches!(control.observation().observation(), crate::termination::CompilerWorkClose::Pending));
+                    assert_eq!(observed_external_work(&fixture, &context), baseline,
+                        "finite work leaves no standing prototype/World pin: {branch:?}/{stage:?}/{exit:?}");
+                }
+            }
+        }).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the rooted host operation residency group"]
+    async fn private_parser_and_checking_retain_real_snapshot_custody_on_cancellation() {
+        with_test_compiler_owner(|client| async move {
+            use host_residency_probe::{Probe, Stage, PROBE};
+            for stage in [Stage::Parser, Stage::Checking] {
+                let fixture = RootedWorldInputTest::new(client.clone(), 7).await;
+                let (workbench, context) = fixture.private_with_input(None).await;
+                let baseline = observed_external_work(&fixture, &context);
+                assert_eq!(
+                    baseline, 0,
+                    "the fixture and retained prototypes own no external work"
+                );
+                let probe = Probe::new(stage);
+                let scope = crate::capabilities::CompilerOwnerScope::current().unwrap();
+                let operation_context = context.clone();
+                let operation_probe = probe.clone();
+                let operation = tokio::spawn(async move {
+                    scope
+                        .scope(PROBE.scope(operation_probe, async move {
+                            workbench
+                                .prepare_checked_cell(
+                                    operation_context,
+                                    "privateWork <- pure (7 :: Int)".into(),
+                                    workbench.compilation_authority.clone().unwrap(),
+                                    workbench.private_execution.clone().unwrap(),
+                                    None,
+                                )
+                                .await
+                        }))
+                        .await
+                });
+                residency_probe_reached(&probe).await;
+                let control = probe.control.lock().as_ref().unwrap().clone();
+                operation.abort();
+                assert!(matches!(operation.await, Err(error) if error.is_cancelled()));
+                assert!(observed_external_work(&fixture, &context) > baseline);
+                assert_eq!(
+                    control.observation().observation(),
+                    crate::termination::CompilerWorkClose::Pending
+                );
+                probe.resume();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    probe.finished.notified(),
+                )
+                .await
+                .unwrap();
+                assert!(!matches!(
+                    control.observation().observation(),
+                    crate::termination::CompilerWorkClose::Pending
+                ));
+                assert_eq!(observed_external_work(&fixture, &context), baseline);
+            }
+        })
+        .await;
+    }
+
+    enum ResidencyPrepared {
+        Host(HostCarrier, CellPreparationLease),
+        Private(CellCheck, PreparedCell),
+    }
+    #[tokio::test]
+    #[ignore = "requires the rooted host operation residency group"]
+    async fn operation_custody_overlaps_post_begin_binding_lease_even_for_empty_cells() {
+        with_test_compiler_owner(|client| async move {
+            use host_residency_probe::{Probe, Stage, PROBE};
+            for (private, authored) in [(false, None), (true, None),
+                (true, Some("privateGap <- pure (7 :: Int)")), (true, Some(""))] {
+                for cancel in [false, true] {
+                    let fixture = RootedWorldInputTest::new(client.clone(), 7).await;
+                    let (workbench, context) = residency_frontend(&fixture, private).await;
+                    let baseline = observed_external_work(&fixture, &context);
+                    assert_eq!(baseline, 0, "the fixture and retained prototypes own no external work");
+                    let probe = Probe::new(Stage::BeforeBindingLease);
+                    let scope = crate::capabilities::CompilerOwnerScope::current().unwrap();
+                    let operation_context = context.clone();
+                    let operation_probe = probe.clone();
+                    let operation = tokio::spawn(async move {
+                        scope.scope(PROBE.scope(operation_probe, async move {
+                            match authored {
+                                Some(source) => workbench.prepare_checked_cell(operation_context, source.into(),
+                                    workbench.compilation_authority.clone().unwrap(),
+                                    workbench.private_execution.clone().unwrap(), None).await
+                                    .map(|(check, prepared)| ResidencyPrepared::Private(check, prepared)),
+                                None => workbench.prepare_host_input(operation_context, HostCarrierKind::Text,
+                                    Some("gapCarrier".into())).await
+                                    .map(|(carrier, dependencies)| ResidencyPrepared::Host(carrier, dependencies)),
+                            }
+                        })).await
+                    });
+                    residency_probe_reached(&probe).await;
+                    assert!(observed_external_work(&fixture, &context) > baseline,
+                        "the operation protects the gap, including prefix=None: {private}/{authored:?}");
+                    if cancel {
+                        operation.abort();
+                        assert!(matches!(operation.await, Err(error) if error.is_cancelled()));
+                    } else {
+                        probe.resume();
+                        let prepared = operation.await.unwrap().unwrap();
+                        assert!(observed_external_work(&fixture, &context) > baseline);
+                        match &prepared {
+                            ResidencyPrepared::Host(carrier, dependencies) => {
+                                assert_eq!(carrier.binding().unwrap().name, "gapCarrier");
+                                assert!(dependencies._input.is_none());
+                            }
+                            ResidencyPrepared::Private(check, prepared) => {
+                                assert_eq!(check.items.len(), prepared.items.len());
+                                assert_eq!(prepared.items.is_empty(), authored == Some(""));
+                            }
+                        }
+                        drop(prepared);
+                    }
+                    assert_eq!(observed_external_work(&fixture, &context), baseline);
+                }
+            }
+        }).await;
     }
 
     #[tokio::test]
@@ -21533,12 +21982,16 @@ pub(crate) mod request_tests {
                 tidepool_runtime::CompilerTransactionClose::NotStarted
             }
         };
+        let preparation_execution = execution.clone();
         let ((preparation, operand), input) = frontend
             .access
             .with_machine(context.clone(), move |session, _, _| {
                 let preparation = input
                     .with_write(|write| {
-                        session.prepare_private_execution(execution.admission.clone(), write)
+                        session.prepare_private_execution(
+                            preparation_execution.admission.clone(),
+                            write,
+                        )
                     })
                     .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
                 let (snapshot, operand) = preparation.into_parts();
@@ -21570,17 +22023,26 @@ pub(crate) mod request_tests {
                     .with_source_dependency(&dependency)
                     .admit_work()
                     .unwrap();
+                let work = work.for_resident_work(CellParserWork {
+                    world,
+                    recipe,
+                    operand: Some(operand),
+                    custody: CellPreparationCustody::Private {
+                        execution: execution.clone(),
+                        snapshot: preparation,
+                    },
+                });
                 spawn_blocking_in_span(move || {
                     let settled = work
                         .run_source_compiler_phase(
                             &dependency,
                             tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                            |owner, _| {
+                            |owner, work, _| {
                                 tidepool_runtime::session::turn::prepare_world_cell_plan_admitted(
                                     owner,
-                                    &world,
-                                    recipe,
-                                    Some(operand),
+                                    &work.world,
+                                    work.recipe,
+                                    work.operand,
                                 )
                             },
                         )
@@ -26201,7 +26663,7 @@ pub(crate) mod request_tests {
                     .with_source_dependency(&dependency)
                     .admit_work()
                     .unwrap();
-                let work = work.for_inspection(admitted);
+                let work = work.for_resident_work(admitted);
                 let warmed = spawn_blocking_in_span(move || {
                     let settled = work
                         .run_source_compiler_phase(
@@ -34085,7 +34547,7 @@ pub(crate) mod request_tests {
             .with_source_dependency(&dependency)
             .admit_work()
             .unwrap();
-        let compiler_work = compiler_work.for_inspection(admitted_world);
+        let compiler_work = compiler_work.for_resident_work(admitted_world);
         let settled_world = compiler_work.run_source_compiler_phase(
             &dependency, tidepool_toolchain::artifacts::CompileWorkload::Foreground,
             |owner, admitted, _| tidepool_runtime::session::run_admitted_compiler_world(
@@ -34170,14 +34632,20 @@ pub(crate) mod request_tests {
             .with_source_dependency(&dependency)
             .admit_work()
             .unwrap();
+        let snapshot = fixture_setup(&mut session, &fixture_source, |session| {
+            session
+                .prepare_private_execution_snapshot(execution.clone())
+                .unwrap()
+        });
+        let plan_work = plan_work.for_resident_work(snapshot.clone());
         let settled_plan = plan_work
             .run_source_compiler_phase(
                 &dependency,
                 tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                |owner, _| {
+                |owner, snapshot, _| {
                     tidepool_runtime::session::turn::prepare_world_cell_plan_admitted(
                         owner,
-                        &world,
+                        snapshot.world(),
                         specification.clone(),
                         None,
                     )
@@ -34193,7 +34661,7 @@ pub(crate) mod request_tests {
         let receiver_compile_started = std::time::Instant::now();
         let admission = fixture_setup(&mut session, &fixture_source, |session| {
             session
-                .admit_world_planned_cell_for_execution(execution.clone(), plan)
+                .admit_world_planned_cell_with_snapshot(execution.clone(), snapshot, plan, None)
                 .unwrap()
         });
         let check_work = crate::capabilities::CompilerOwnerScope::current()
@@ -34201,11 +34669,12 @@ pub(crate) mod request_tests {
             .with_source_dependency(&dependency)
             .admit_work()
             .unwrap();
+        let check_work = check_work.for_resident_work(admission);
         let prepared_program = check_work
             .run_source_compiler_phase(
                 &dependency,
                 tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                |owner, settlement| {
+                |owner, admission, settlement| {
                     tidepool_runtime::session::turn::prepare_cell_program_admitted(
                         owner, admission, settlement,
                     )

@@ -95,6 +95,7 @@ pub fn classify_session(err: &SessionError) -> FailureEnvelope {
         | SessionError::InvalidDurablePublicAdmission { .. }
         | SessionError::InvalidRecoveryInitialization { .. }
         | SessionError::InitialNotebookFacadesChanged
+        | SessionError::ForeignSessionResidency
         | SessionError::InvalidHostCarrierAdmission { .. }
         | SessionError::UnsupportedPrivateValueReplacement
         | SessionError::InvalidPublicBindingPromotion(_)

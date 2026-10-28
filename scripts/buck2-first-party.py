@@ -1562,14 +1562,28 @@ def runtime_test_cases(binary):
         '    visibility = ["PUBLIC"],', ")", "",
     ]))
     lifetime_inputs = compiler_service_test_inputs("tidepool-runtime", "runtime_world_lifetime_tests")
-    lifetime_test = "session::resident::inspection_residency_tests::completed_world_holds_exact_source_custody_until_install_and_abandonment"
+    lifetime_tests = [
+        "session::resident::inspection_residency_tests::completed_world_holds_exact_source_custody_until_install_and_abandonment",
+        "session::resident::inspection_residency_tests::work_capture_and_reservation_refuse_a_real_foreign_session_lease",
+    ]
     rules.append("\n".join([
         "tidepool_rust_test_cases(", '    name = "runtime_world_lifetime_tests",',
         f"    binary = {json.dumps(':' + binary)},",
-        f"    exact_tests = [{json.dumps(lifetime_test)}],",
-        "    expected_count = 1,", "    ignored = True,", "    jobs = 1,", "    timeout = 180,",
-        "    test_rule_timeout_ms = 240000,", runtime_arguments(lifetime_inputs),
-        "    case_compiler_modes = {" + json.dumps(lifetime_test) + ': "owned-resident"},',
+        "    exact_tests = [", render_strings(lifetime_tests, 8), "    ],",
+        f"    expected_count = {len(lifetime_tests)},", "    ignored = True,", "    jobs = 1,", "    timeout = 180,",
+        "    test_rule_timeout_ms = 420000,", runtime_arguments(lifetime_inputs),
+        '    case_compiler_modes = {' + ", ".join(json.dumps(test) + ': "owned-resident"' for test in lifetime_tests) + "},",
+        '    visibility = ["PUBLIC"],', ")", "",
+    ]))
+    owner_test = "session::resident::inspection_residency_tests::work_capture_and_reservation_refuse_a_real_foreign_session_lease"
+    owner_inputs = compiler_service_test_inputs("tidepool-runtime", "runtime_residency_owner_control")
+    rules.append("\n".join([
+        "tidepool_rust_test_cases(", '    name = "runtime_residency_owner_control",',
+        f"    binary = {json.dumps(':' + binary)},",
+        f"    exact_tests = [{json.dumps(owner_test)}],", "    expected_count = 1,",
+        "    ignored = True,", "    jobs = 1,", "    timeout = 180,",
+        "    test_rule_timeout_ms = 240000,", runtime_arguments(owner_inputs),
+        "    case_compiler_modes = {" + json.dumps(owner_test) + ': "owned-resident"},',
         '    visibility = ["PUBLIC"],', ")", "",
     ]))
     semantic_tests = RUNTIME_TYPED_SEGMENT_SEMANTIC_CASES
@@ -2324,6 +2338,11 @@ tidepool_buildscript_run(
                         "resident_workbench::request_tests::public_module_world_hot_queries_skip_retained_history_preparation",
                         "resident_workbench::request_tests::public_module_world_retains_source_domain_and_invalidates_runtime_base",
                     ]),
+                    ("actor_host_operation_residency_tests", [
+                        "resident_workbench::request_tests::host_operations_retain_custody_across_all_compiler_branches_and_waiter_loss",
+                        "resident_workbench::request_tests::private_parser_and_checking_retain_real_snapshot_custody_on_cancellation",
+                        "resident_workbench::request_tests::operation_custody_overlaps_post_begin_binding_lease_even_for_empty_cells",
+                    ]),
                     ("actor_world_status_test", [
                         "resident_workbench::request_tests::binding_status_rejects_actual_world_answer_after_publication",
                     ]),
@@ -2366,6 +2385,22 @@ tidepool_buildscript_run(
                         runtime_arguments(world_inputs),
                         '    visibility = ["PUBLIC"],', ")", "",
                     ]))
+                host_mount_tests = [
+                    "resident_workbench::request_tests::typed_host_mount_carriers_compile_and_bind",
+                    "resident_workbench::request_tests::text_carrier_split_compile_then_install_publishes_the_binding",
+                ]
+                host_mount_inputs = compiler_service_test_inputs(package_name, "actor_host_mount_controls")
+                rules.append("\n".join([
+                    "tidepool_rust_test_cases(", '    name = "actor_host_mount_controls",',
+                    f"    binary = {json.dumps(':' + unit_target['name'])},",
+                    "    exact_tests = [", render_strings(host_mount_tests, 8), "    ],",
+                    f"    expected_count = {len(host_mount_tests)},", "    ignored = False,",
+                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 1260000,",
+                    '    case_compiler_modes = {' + ", ".join(
+                        json.dumps(test) + ': "owned-resident"' for test in host_mount_tests
+                    ) + "},", runtime_arguments(host_mount_inputs),
+                    '    visibility = ["PUBLIC"],', ")", "",
+                ]))
                 renderer_inputs = compiler_service_test_inputs(
                     package_name, "activation_renderer_terminal_tests"
                 )

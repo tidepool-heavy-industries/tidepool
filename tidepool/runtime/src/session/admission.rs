@@ -321,6 +321,43 @@ impl Drop for PrivateFreezeTransition<'_> {
     }
 }
 
+/// Finite work custody is separate from the facts retained after installation.
+#[derive(Debug)]
+pub struct ResidentSessionWork<T> {
+    facts: Arc<T>,
+    residency: super::ResidentSessionResidency,
+}
+impl<T> ResidentSessionWork<T> {
+    fn new(facts: T, residency: super::ResidentSessionResidency) -> Self {
+        Self {
+            facts: Arc::new(facts),
+            residency,
+        }
+    }
+    pub fn facts(&self) -> &Arc<T> {
+        &self.facts
+    }
+    pub fn residency(&self) -> &super::ResidentSessionResidency {
+        &self.residency
+    }
+}
+impl<T> Clone for ResidentSessionWork<T> {
+    fn clone(&self) -> Self {
+        Self {
+            facts: self.facts.clone(),
+            residency: self.residency.clone(),
+        }
+    }
+}
+impl<T> std::ops::Deref for ResidentSessionWork<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.facts
+    }
+}
+pub type PrivatePreparationWork = ResidentSessionWork<PrivatePreparationSnapshot>;
+pub type CellAdmissionWork = ResidentSessionWork<RuntimeCellAdmission>;
+
 /// One exact authored preparation offer. It names the session's current World
 /// association and accepted/applied watermarks without owning mutable state.
 pub struct PrivatePreparationSnapshot {
@@ -335,21 +372,16 @@ pub struct PrivatePreparationSnapshot {
 /// One readiness issuance, including the exact optional hidden operand.
 /// Neither part is minted against a different compiler predecessor.
 pub struct PrivateCellPreparation {
-    pub(super) snapshot: Arc<PrivatePreparationSnapshot>,
+    pub(super) snapshot: PrivatePreparationWork,
     pub(super) operand: Option<Arc<RuntimeWorldCellOperand>>,
 }
 
 impl PrivateCellPreparation {
-    pub fn snapshot(&self) -> &Arc<PrivatePreparationSnapshot> {
+    pub fn snapshot(&self) -> &PrivatePreparationWork {
         &self.snapshot
     }
 
-    pub fn into_parts(
-        self,
-    ) -> (
-        Arc<PrivatePreparationSnapshot>,
-        Option<Arc<RuntimeWorldCellOperand>>,
-    ) {
+    pub fn into_parts(self) -> (PrivatePreparationWork, Option<Arc<RuntimeWorldCellOperand>>) {
         (self.snapshot, self.operand)
     }
 }
@@ -2653,7 +2685,7 @@ impl<I: Clone + AsRef<ValueInterfaceSnapshot>> CheckedInterfaces<I> {
 /// Snapshots remain immutable while compilation runs off checkout.
 #[derive(Debug)]
 pub struct RuntimeCheckedPrefix {
-    settled: super::SettledCellProgram,
+    started: super::turn::StartedCellProgram,
     admission: Arc<RuntimeCellAdmission>,
     first_item: tidepool_toolchain::checked_cell::ExactCheckedItem,
     program: Arc<tidepool_toolchain::checked_cell::CellProgram>,
@@ -3022,7 +3054,7 @@ impl RuntimeCheckedPrefix {
     }
 
     pub(super) fn captured_source_origin(&self) -> &super::resident::CapturedSourceOrigin {
-        self.settled.captured_source_origin()
+        self.started.captured_source_origin()
     }
 
     pub fn cell_program(&self) -> &Arc<tidepool_toolchain::checked_cell::CellProgram> {
@@ -3044,7 +3076,7 @@ impl RuntimeCheckedPrefix {
         if let Some(private) = self.admission.private_execution() {
             private.ensure_open()?;
         }
-        self.settled.checkpoint()?;
+        self.started.checkpoint()?;
         session.validate_lexical_scope_lease(scope, &self.admission._retained_scope)?;
         {
             self.admission.original_source()?.validate_source_issuer()?;
@@ -3323,7 +3355,7 @@ impl PrivateExecutionAdmission {
         .ok_or(super::SessionTransitionReason::WrongPhase)?;
         let state = prefix.state.lock();
         let private_state = self.state.lock();
-        prefix.settled.checkpoint()?;
+        prefix.started.checkpoint()?;
         let CellPhase::Parked(running) = &state.phase else {
             return Err(super::SessionTransitionReason::WrongPhase.into());
         };
@@ -3422,7 +3454,7 @@ impl CheckedItemBorrow {
         let state = prefix.state.lock();
         let private = prefix.admission.private_execution();
         let private_state = private.map(|private| private.state.lock());
-        prefix.settled.checkpoint()?;
+        prefix.started.checkpoint()?;
         if !prefix.admission.belongs_to(session) {
             return Err(super::SessionTransitionReason::OwnerChanged.into());
         }
@@ -3650,7 +3682,7 @@ impl CheckedTurnCompletion {
         let mut state = self.prefix.state.lock();
         let private = self.prefix.admission.private_execution();
         let private_state = private.map(|private| private.state.lock());
-        self.prefix.settled.checkpoint()?;
+        self.prefix.started.checkpoint()?;
         if !self.prefix.admission.belongs_to(session) {
             return Err(super::SessionTransitionReason::OwnerChanged.into());
         }
@@ -4664,7 +4696,7 @@ impl PersistentSession {
     ) -> Result<(), SessionError> {
         let store = self.held_admission_store()?;
         let prefix = admission.prefix();
-        prefix.settled.checkpoint()?;
+        prefix.started.checkpoint()?;
         if let RuntimeCellPurpose::HostCarrier {
             private_preparation: Some(preparation),
             ..
@@ -4736,7 +4768,7 @@ impl PersistentSession {
         prefix: Arc<RuntimeCheckedPrefix>,
         item: tidepool_toolchain::checked_cell::ExactCheckedItem,
     ) -> Result<Arc<RuntimeCheckedItemAdmission>, SessionError> {
-        prefix.settled.checkpoint()?;
+        prefix.started.checkpoint()?;
         let scope = prefix.admission.scope;
         self.validate_lexical_scope_lease(scope, &prefix.admission._retained_scope)?;
         {
@@ -4872,7 +4904,7 @@ impl PersistentSession {
         // before any declaration can commit against that scope's old view.
         self.reap_admission_leases();
         let prefix = &admission.prefix;
-        prefix.settled.checkpoint()?;
+        prefix.started.checkpoint()?;
         let mut state = prefix.state.lock();
         let scope = prefix.admission.scope;
         let item = admission.item();
@@ -5900,8 +5932,9 @@ impl PersistentSession {
                 .map_err(|_| SessionError::StaleStagedDeclaration)?;
             Ok(())
         })??;
+        let started = settled.into_started();
         Ok(Some(Arc::new(RuntimeCheckedPrefix {
-            settled,
+            started,
             admission,
             first_item,
             program,
@@ -6322,15 +6355,18 @@ impl PersistentSession {
     pub fn prepare_private_execution_snapshot(
         &mut self,
         execution: Arc<PrivateExecutionAdmission>,
-    ) -> Result<Arc<PrivatePreparationSnapshot>, SessionError> {
-        self.prepare_private_execution_snapshot_with_input(execution, None)
+        residency: super::ResidentSessionResidency,
+    ) -> Result<PrivatePreparationWork, SessionError> {
+        self.prepare_private_execution_snapshot_with_input(execution, None, residency)
     }
 
     pub(super) fn prepare_private_execution_snapshot_with_input(
         &mut self,
         execution: Arc<PrivateExecutionAdmission>,
         input: Option<&PendingHostValueWrite>,
-    ) -> Result<Arc<PrivatePreparationSnapshot>, SessionError> {
+        residency: super::ResidentSessionResidency,
+    ) -> Result<PrivatePreparationWork, SessionError> {
+        residency.validate_for(self)?;
         let selected_input = input
             .map(|input| {
                 input
@@ -6361,14 +6397,17 @@ impl PersistentSession {
             }
             _ => return Err(SessionError::StaleStagedDeclaration),
         };
-        let snapshot = Arc::new(PrivatePreparationSnapshot {
-            execution: execution.clone(),
-            association,
-            accepted_revision: state.accepted_visible_revision,
-            applied_revision: state.applied_visible_revision,
-            frontier,
-            selected_input,
-        });
+        let snapshot = ResidentSessionWork::new(
+            PrivatePreparationSnapshot {
+                execution: execution.clone(),
+                association,
+                accepted_revision: state.accepted_visible_revision,
+                applied_revision: state.applied_visible_revision,
+                frontier,
+                selected_input,
+            },
+            residency,
+        );
         Ok(snapshot)
     }
 
@@ -6735,8 +6774,9 @@ impl PersistentSession {
         &mut self,
         execution: Arc<PrivateExecutionAdmission>,
         plan: super::turn::RuntimeWorldCellPlan,
-    ) -> Result<Arc<RuntimeCellAdmission>, SessionError> {
-        let snapshot = self.prepare_private_execution_snapshot(execution.clone())?;
+        residency: super::ResidentSessionResidency,
+    ) -> Result<CellAdmissionWork, SessionError> {
+        let snapshot = self.prepare_private_execution_snapshot(execution.clone(), residency)?;
         self.admit_world_planned_cell_with_snapshot(execution, snapshot, plan, None)
     }
 
@@ -6745,19 +6785,24 @@ impl PersistentSession {
         execution: Arc<PrivateExecutionAdmission>,
         plan: super::turn::RuntimeWorldCellPlan,
         input: Option<&PendingHostValueWrite>,
-    ) -> Result<Arc<RuntimeCellAdmission>, SessionError> {
-        let snapshot =
-            self.prepare_private_execution_snapshot_with_input(execution.clone(), input)?;
+        residency: super::ResidentSessionResidency,
+    ) -> Result<CellAdmissionWork, SessionError> {
+        let snapshot = self.prepare_private_execution_snapshot_with_input(
+            execution.clone(),
+            input,
+            residency,
+        )?;
         self.admit_world_planned_cell_with_snapshot(execution, snapshot, plan, input)
     }
 
     pub fn admit_world_planned_cell_with_snapshot(
         &mut self,
         execution: Arc<PrivateExecutionAdmission>,
-        snapshot: Arc<PrivatePreparationSnapshot>,
+        snapshot: PrivatePreparationWork,
         plan: super::turn::RuntimeWorldCellPlan,
         input: Option<&PendingHostValueWrite>,
-    ) -> Result<Arc<RuntimeCellAdmission>, SessionError> {
+    ) -> Result<CellAdmissionWork, SessionError> {
+        snapshot.residency().validate_for(self)?;
         execution.ensure_snapshot_current(&snapshot)?;
         if !Arc::ptr_eq(&snapshot.execution, &execution) {
             return Err(SessionError::StaleStagedDeclaration);
@@ -6835,6 +6880,7 @@ impl PersistentSession {
             );
             return Err(SessionError::StaleStagedDeclaration);
         }
+        let residency = snapshot.residency().clone();
         self.reserve_world_cell(
             scope,
             plan,
@@ -6845,7 +6891,8 @@ impl PersistentSession {
             source,
             execution.session(),
             snapshot.association().clone(),
-            Some(snapshot),
+            Some(snapshot.facts().clone()),
+            residency,
         )
     }
 
@@ -6860,7 +6907,9 @@ impl PersistentSession {
         binding: String,
         expected: super::resident::HostBindingType,
         authority_digest: [u8; 32],
-    ) -> Result<Arc<RuntimeCellAdmission>, SessionError> {
+        residency: super::ResidentSessionResidency,
+    ) -> Result<CellAdmissionWork, SessionError> {
+        residency.validate_for(self)?;
         if self
             .source_lease_in(scope)?
             .private_lifecycle
@@ -6876,6 +6925,7 @@ impl PersistentSession {
             expected,
             authority_digest,
             None,
+            residency,
         )
     }
 
@@ -6886,7 +6936,9 @@ impl PersistentSession {
         binding: String,
         expected: super::resident::HostBindingType,
         authority_digest: [u8; 32],
-    ) -> Result<Arc<RuntimeCellAdmission>, SessionError> {
+        residency: super::ResidentSessionResidency,
+    ) -> Result<CellAdmissionWork, SessionError> {
+        residency.validate_for(self)?;
         self.validate_private_host_carrier(&preparation)?;
         if authority_digest != preparation.authority_digest {
             return Err(SessionError::StaleStagedDeclaration);
@@ -6898,6 +6950,7 @@ impl PersistentSession {
             expected,
             authority_digest,
             Some(preparation),
+            residency,
         )
     }
 
@@ -6909,7 +6962,8 @@ impl PersistentSession {
         expected: super::resident::HostBindingType,
         authority_digest: [u8; 32],
         private_preparation: Option<Arc<PrivateHostCarrierPreparation>>,
-    ) -> Result<Arc<RuntimeCellAdmission>, SessionError> {
+        residency: super::ResidentSessionResidency,
+    ) -> Result<CellAdmissionWork, SessionError> {
         let (plan, operand) = plan.into_parts();
         if operand.is_some() || plan.operand().is_some() {
             return Err(SessionError::StaleStagedDeclaration);
@@ -6986,6 +7040,7 @@ impl PersistentSession {
             session,
             published,
             None,
+            residency,
         )
     }
 
@@ -7004,7 +7059,9 @@ impl PersistentSession {
         session: super::SessionId,
         association: Arc<super::inspection::InspectionWorldAssociation>,
         preparation: Option<Arc<PrivatePreparationSnapshot>>,
-    ) -> Result<Arc<RuntimeCellAdmission>, SessionError> {
+        residency: super::ResidentSessionResidency,
+    ) -> Result<CellAdmissionWork, SessionError> {
+        residency.validate_for(self)?;
         use tidepool_toolchain::cell_plan::ParsedCellPlanKind as Kind;
         use tidepool_toolchain::cell_plan::WorldCellReservationRequest as Request;
 
@@ -7186,32 +7243,35 @@ impl PersistentSession {
         } else {
             None
         };
-        Ok(Arc::new(RuntimeCellAdmission {
-            owner: self.admission_owner().clone(),
-            owner_epoch: self.admission_owner().epoch(),
-            session,
-            purpose,
-            _retained_scope: retained_scope,
-            prefix_started: std::sync::atomic::AtomicBool::new(false),
-            scope,
-            reserved_generations,
-            initial_value_generation,
-            declarations: RuntimeCellDeclarations {
-                root: self.lib().root.clone(),
-                initial_context,
-                declaration_baseline,
-                prepared_declarations: std::sync::OnceLock::new(),
+        Ok(ResidentSessionWork::new(
+            RuntimeCellAdmission {
+                owner: self.admission_owner().clone(),
+                owner_epoch: self.admission_owner().epoch(),
+                session,
+                purpose,
+                _retained_scope: retained_scope,
+                prefix_started: std::sync::atomic::AtomicBool::new(false),
+                scope,
+                reserved_generations,
+                initial_value_generation,
+                declarations: RuntimeCellDeclarations {
+                    root: self.lib().root.clone(),
+                    initial_context,
+                    declaration_baseline,
+                    prepared_declarations: std::sync::OnceLock::new(),
+                },
+                compiler_basis: RuntimeWorldCellInputs {
+                    reservation,
+                    preparation,
+                    association,
+                    source,
+                    original_source,
+                    _operand: operand,
+                },
+                digest,
             },
-            compiler_basis: RuntimeWorldCellInputs {
-                reservation,
-                preparation,
-                association,
-                source,
-                original_source,
-                _operand: operand,
-            },
-            digest,
-        }))
+            residency,
+        ))
     }
 
     /// Capture the current private environment before freezing its recipe.

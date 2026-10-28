@@ -2961,7 +2961,7 @@ fn compile_activation_renderer_inner(
 /// first native effect. The compiler owns and seals the complete immutable
 /// program, including original declaration and Val interface identities.
 pub fn compile_cell_program_admitted(
-    admission: Arc<super::RuntimeCellAdmission>,
+    admission: super::CellAdmissionWork,
     settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
 ) -> Result<(CellCheck, SettledCellProgram), CellCheckFailure> {
     compile_cell_program_admitted_inner(
@@ -2974,7 +2974,7 @@ pub fn compile_cell_program_admitted(
 
 #[cfg(test)]
 fn compile_cell_program_admitted_receipt_controls(
-    admission: Arc<super::RuntimeCellAdmission>,
+    admission: super::CellAdmissionWork,
     test_name: &'static str,
 ) -> Result<(CellCheck, SettledCellProgram), CellCheckFailure> {
     tidepool_testing::with_settlement(|settlement| {
@@ -2997,7 +2997,7 @@ enum CellProgramAudit<'a> {
 
 #[cfg(test)]
 fn compile_cell_program_admitted_native_emission_controls(
-    admission: Arc<super::RuntimeCellAdmission>,
+    admission: super::CellAdmissionWork,
     old_owners: &std::collections::BTreeSet<(String, String)>,
 ) -> Result<(CellCheck, SettledCellProgram), CellCheckFailure> {
     tidepool_testing::with_settlement(|settlement| {
@@ -3038,7 +3038,7 @@ fn audit_current_native_emission(
 
 #[cfg(test)]
 fn compile_cell_program_admitted_work_controls(
-    admission: Arc<super::RuntimeCellAdmission>,
+    admission: super::CellAdmissionWork,
     expected_shape: Option<scaling_tests::SegmentWorkShape>,
 ) -> Result<(CellCheck, SettledCellProgram), CellCheckFailure> {
     tidepool_testing::with_settlement(|settlement| {
@@ -3055,10 +3055,10 @@ fn compile_cell_program_admitted_work_controls(
 pub struct PreparedRuntimeCell {
     origin: crate::CompilerTransactionOrigin,
     source_origin: super::resident::CapturedSourceOrigin,
-    admission: Arc<super::RuntimeCellAdmission>,
     checked: CellCheck,
     program: tidepool_toolchain::artifacts::PreparedCellProgram,
     evidence: Arc<tidepool_toolchain::compiler_world::CheckedWorldCellProgram>,
+    work: super::CellAdmissionWork,
 }
 
 /// Executable runtime admission issued only after the SAME compiler owner has
@@ -3067,20 +3067,39 @@ pub struct PreparedRuntimeCell {
 #[derive(Clone, Debug)]
 pub struct SettledCellProgram {
     source_origin: super::resident::CapturedSourceOrigin,
-    admission: Arc<super::RuntimeCellAdmission>,
     program: Arc<tidepool_toolchain::checked_cell::CellProgram>,
     cancellation: crate::HostAdmissionCancellation,
+    work: super::CellAdmissionWork,
 }
 
 impl SettledCellProgram {
-    pub(super) fn captured_source_origin(&self) -> &super::resident::CapturedSourceOrigin {
-        &self.source_origin
-    }
     pub fn program(&self) -> &Arc<tidepool_toolchain::checked_cell::CellProgram> {
         &self.program
     }
     pub fn admission(&self) -> &Arc<super::RuntimeCellAdmission> {
-        &self.admission
+        self.work.facts()
+    }
+    pub(super) fn checkpoint(&self) -> Result<(), CompileError> {
+        self.cancellation.checkpoint().map_err(CompileError::from)
+    }
+    pub(super) fn into_started(self) -> StartedCellProgram {
+        StartedCellProgram {
+            source_origin: self.source_origin,
+            cancellation: self.cancellation,
+        }
+    }
+}
+
+/// Installed prefix permission retains its exact source and stop relationship,
+/// independently of the compiler work that issued it.
+#[derive(Debug)]
+pub(super) struct StartedCellProgram {
+    source_origin: super::resident::CapturedSourceOrigin,
+    cancellation: crate::HostAdmissionCancellation,
+}
+impl StartedCellProgram {
+    pub(super) fn captured_source_origin(&self) -> &super::resident::CapturedSourceOrigin {
+        &self.source_origin
     }
     pub(super) fn checkpoint(&self) -> Result<(), CompileError> {
         self.cancellation.checkpoint().map_err(CompileError::from)
@@ -3171,7 +3190,7 @@ pub fn finish_world_cell_plan_admitted(
 
 pub fn prepare_cell_program_admitted(
     source: &super::RuntimeSourceCompilerTransaction,
-    admission: Arc<super::RuntimeCellAdmission>,
+    admission: super::CellAdmissionWork,
     settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
 ) -> Result<PreparedRuntimeCell, CellCheckFailure> {
     prepare_cell_program_admitted_inner(source, admission, settlement)
@@ -3250,7 +3269,7 @@ impl PreparedRuntimeCell {
             self.checked,
             SettledCellProgram {
                 source_origin: self.source_origin,
-                admission: self.admission,
+                work: self.work,
                 program,
                 cancellation: cancellation.clone(),
             },
@@ -3259,10 +3278,11 @@ impl PreparedRuntimeCell {
 }
 
 fn compile_cell_program_admitted_inner(
-    admission: Arc<super::RuntimeCellAdmission>,
+    admission: super::CellAdmissionWork,
     #[cfg(test)] audit: CellProgramAudit<'_>,
     settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
 ) -> Result<(CellCheck, SettledCellProgram), CellCheckFailure> {
+    let _residency = admission.residency().clone();
     let cancellation = crate::CompilerTransactionCancellation::new();
     let settlement = std::cell::RefCell::new(settlement);
     let source = admission.compiler_preparation_source();
@@ -3309,7 +3329,7 @@ fn compile_cell_program_admitted_inner(
 #[tracing::instrument(target = "exomonad_harness::timing", name = "cell_program.prepare", level = "debug", skip_all, fields(inclusive = true, cell_bytes = tracing::field::Empty))]
 fn prepare_cell_program_admitted_inner(
     source: &super::RuntimeSourceCompilerTransaction,
-    admission: Arc<super::RuntimeCellAdmission>,
+    admission: super::CellAdmissionWork,
     settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
 ) -> Result<PreparedRuntimeCell, CellCheckFailure> {
     admission.admit_compiler_preparation(source)?;
@@ -3359,15 +3379,15 @@ fn prepare_cell_program_admitted_inner(
         )?;
         checked.warnings = output.compiler_observation().diagnostics().to_vec();
         checked.authority = Some(program.checked_cell().clone());
-        checked.admission = Some(admission.clone());
+        checked.admission = Some(admission.facts().clone());
         tracing::debug!(target: "exomonad_harness::timing", logical_world = ?output.logical().logical_id(), certificate = ?output.certificate_sha256(), origin = ?output.origin(), "world cell compiler output prepared");
         return Ok(PreparedRuntimeCell {
             origin,
             source_origin,
-            admission,
             checked,
             program,
             evidence: output,
+            work: admission,
         });
     }
 }
@@ -5274,7 +5294,7 @@ mod tests {
     }
 
     struct CheckedHomeCell {
-        admission: Arc<crate::session::RuntimeCellAdmission>,
+        admission: crate::session::CellAdmissionWork,
         checked: CellCheck,
         program: SettledCellProgram,
     }
@@ -5380,7 +5400,7 @@ mod tests {
             effects: &tidepool_testing::effect_surface::TestEffectSurface,
             source: &str,
             imports: &[&str],
-        ) -> Result<Arc<crate::session::RuntimeCellAdmission>, CompileError> {
+        ) -> Result<crate::session::CellAdmissionWork, CompileError> {
             use crate::session::{
                 resident_cell_check_template, resident_workbench_templates, SourceImports,
             };
@@ -6823,12 +6843,14 @@ mod tests {
             &mut resident,
             original.clone(),
             |resident, _| {
+                let residency = resident.acquire_session_residency();
                 resident.admit_world_planned_host_carrier_cell_in(
                     scope,
                     plan,
                     "carrier".to_owned(),
                     HostBindingType::TEXT,
                     [1; 32],
+                    residency,
                 )
             },
         )

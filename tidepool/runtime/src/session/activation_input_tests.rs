@@ -1544,8 +1544,7 @@ fn plan_fixture_cell(
     recipe: &InputRecipe,
     source: &str,
     execution: Arc<crate::session::PrivateExecutionAdmission>,
-) -> Arc<crate::session::RuntimeCellAdmission> {
-    let original = resident.public_source.clone();
+) -> crate::session::CellAdmissionWork {
     plan_fixture_cell_for(&mut resident.resident, recipe, source, execution)
         .expect("plan fixture through its actual World")
 }
@@ -1605,6 +1604,181 @@ fn try_check_fixture_cell(
         .unwrap()
         .expect("compiled fixture has executable items");
     Ok(CheckedFixtureCell { checked, prefix })
+}
+
+#[test]
+fn completed_checked_metadata_does_not_retain_compiler_work_custody() {
+    tidepool_testing::eval_harness::require_extract();
+    let effects = TestEffectSurface::minimal(&[]).unwrap();
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let library = SessionLib::open(
+        SessionId(1911),
+        root.path(),
+        ModuleEnv::standalone_default(),
+    )
+    .unwrap()
+    .with_validation_include(recipe.include.clone());
+    let mut resident = TestSession::unbootstrapped(
+        frunk::HNil,
+        EmptyOutput,
+        crate::DEFAULT_NURSERY_SIZE,
+        Some(library),
+    );
+    resident.bootstrap_world(&recipe);
+    let execution = begin_fixture_execution(&mut resident);
+    assert_eq!(resident.external_custody_count(), 0);
+    let preparation = source_action(&mut resident, |resident, _| {
+        resident.prepare_private_execution(execution.clone(), None)
+    })
+    .unwrap();
+    let (snapshot, operand) = preparation.into_parts();
+    assert!(operand.is_none());
+    let snapshot_facts = snapshot.facts().clone();
+    let cloned_work = snapshot.clone();
+    assert!(Arc::ptr_eq(snapshot.facts(), cloned_work.facts()));
+    assert_eq!(resident.external_custody_count(), 2);
+    drop(cloned_work);
+    let plan = parse_fixture_cell(
+        &mut resident,
+        snapshot.world(),
+        fixture_cell_recipe(&recipe, "_ <- pure (41 :: Int)", &SourceImports::new()),
+    );
+    let admission = source_action(&mut resident, |resident, _| {
+        resident.admit_world_planned_cell_with_snapshot(execution.clone(), snapshot, plan, None)
+    })
+    .unwrap();
+    let admission_facts = admission.facts().clone();
+    let original = resident.public_source.original_source().clone();
+    let settled = original
+        .with_source_compiler_transaction(
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |owner, report| turn::prepare_cell_program_admitted(owner, admission, report),
+        )
+        .unwrap();
+    let (checked, program) = turn::finish_cell_program_admitted(settled).unwrap();
+    assert!(Arc::ptr_eq(checked.admission().unwrap(), &admission_facts));
+    assert!(Arc::ptr_eq(program.admission(), &admission_facts));
+    assert_eq!(
+        resident.external_custody_count(),
+        1,
+        "the settled pending packet retains work until begin"
+    );
+    let prefix = resident.begin_cell_program(program).unwrap().unwrap();
+    assert_eq!(
+        resident.external_custody_count(),
+        0,
+        "installed facts do not retain pending compiler work"
+    );
+    let checked = CheckedFixtureCell { checked, prefix };
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: execution.private_scope(),
+            ..resident.public_context()
+        })
+        .unwrap();
+    let (bound, compiled, reservation) = checked.compile_binding(&mut resident, 0);
+    assert!(bound.is_empty(), "the metadata control captures no value");
+    assert!(matches!(
+        source_action(&mut resident, |resident, report| {
+            resident.run_with_sites("zeroCapture", compiled.code(), report)
+        })
+        .unwrap(),
+        ResidentOutcome::Completed { .. }
+    ));
+    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
+    assert!(Arc::ptr_eq(checked.prefix.admission(), &admission_facts));
+    assert!(Arc::ptr_eq(
+        snapshot_facts.world(),
+        admission_facts.world_reservation().plan().world_owned()
+    ));
+    assert_eq!(
+        resident.external_custody_count(),
+        0,
+        "live snapshot, admission, checked, prefix and compiled metadata are passive facts"
+    );
+    // Keep every passive owner live across the count observation.
+    std::hint::black_box((
+        &snapshot_facts,
+        &admission_facts,
+        &checked,
+        &compiled,
+        &reservation,
+    ));
+}
+
+#[test]
+fn convenience_compiler_refusal_retains_work_through_close_and_sink_unwind() {
+    tidepool_testing::eval_harness::require_extract();
+    let effects = TestEffectSurface::minimal(&[]).unwrap();
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let library = SessionLib::open(
+        SessionId(1912),
+        root.path(),
+        ModuleEnv::standalone_default(),
+    )
+    .unwrap()
+    .with_validation_include(recipe.include.clone());
+    let mut resident = TestSession::unbootstrapped(
+        frunk::HNil,
+        EmptyOutput,
+        crate::DEFAULT_NURSERY_SIZE,
+        Some(library),
+    );
+    resident.bootstrap_world(&recipe);
+    let execution = begin_fixture_execution(&mut resident);
+    let first = plan_fixture_cell(&mut resident, &recipe, "pure (1 :: Int)", execution.clone());
+    let second = plan_fixture_cell(&mut resident, &recipe, "pure (2 :: Int)", execution);
+    assert_eq!(resident.external_custody_count(), 2);
+    let original = resident.public_source.original_source().clone();
+    let _retirement = original
+        .source_admission()
+        .fence()
+        .unwrap()
+        .retire(
+            crate::session::NotebookGenerationId::INITIAL
+                .next()
+                .unwrap(),
+        )
+        .unwrap_or_else(|(_, error)| panic!("{error:?}"));
+    let closed = std::cell::Cell::new(false);
+    let refused = turn::compile_cell_program_admitted(first, &mut |close| {
+        assert_eq!(close, crate::CompilerTransactionClose::NotStarted);
+        assert_eq!(
+            resident.external_custody_count(),
+            2,
+            "first action is gone; its runner guard and second work remain through close"
+        );
+        closed.set(true);
+    });
+    assert!(refused.is_err());
+    assert!(closed.get());
+    assert_eq!(resident.external_custody_count(), 1);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        turn::compile_cell_program_admitted(second, &mut |close| {
+            assert_eq!(close, crate::CompilerTransactionClose::NotStarted);
+            assert_eq!(
+                resident.external_custody_count(),
+                1,
+                "the consumed action's runner guard survives its close sink"
+            );
+            panic!("deterministic close sink unwind");
+        })
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(resident.external_custody_count(), 0);
 }
 
 impl CheckedFixtureCell {
@@ -5908,7 +6082,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         &mut resident,
         captured,
         recipe.clone(),
-        Some((&activation_execution, &snapshot)),
+        Some((&activation_execution, snapshot.facts())),
     );
     let mounted = source_action(&mut resident, |resident, settlement| {
         resident.mount_activation_input_for_execution(
@@ -5916,7 +6090,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
             interface,
             settlement,
             &activation_execution,
-            &snapshot,
+            snapshot.facts(),
         )
     })
     .unwrap();
@@ -6629,12 +6803,14 @@ fn checked_text_host_carrier(
     );
     let plan = parse_fixture_cell(resident, preparation.world(), specification);
     let admission = source_action(resident, |resident, _| {
+        let residency = resident.acquire_session_residency();
         resident.admit_world_planned_private_host_carrier(
             preparation,
             plan,
             name.to_owned(),
             HostBindingType::TEXT,
             [19; 32],
+            residency,
         )
     })
     .unwrap();
@@ -8923,11 +9099,15 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
         &mut resident,
         first,
         fixture.recipe.clone(),
-        Some((&execution, &snapshot)),
+        Some((&execution, snapshot.facts())),
     );
     let mounted = source_action(&mut resident, |resident, settlement| {
         resident.mount_activation_input_for_execution(
-            input, interface, settlement, &execution, &snapshot,
+            input,
+            interface,
+            settlement,
+            &execution,
+            snapshot.facts(),
         )
     })
     .unwrap();
@@ -8964,7 +9144,7 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
     let interface_requests = tidepool_toolchain::artifacts::host_binding_interface_request_count();
     let parked = resident.parked_count();
     let refused = source_action(&mut resident, |resident, _| {
-        resident.admit_activation_input_for_execution(&execution, &snapshot, second)
+        resident.admit_activation_input_for_execution(&execution, snapshot.facts(), second)
     });
     assert!(
         matches!(refused, Err(ResidentError::Session(SessionError::HostBindingNameCollision {
@@ -9074,7 +9254,7 @@ mod admission_pair_tests {
 
     fn compile_admission(
         resident: &TestSession,
-        admission: Arc<crate::session::RuntimeCellAdmission>,
+        admission: crate::session::CellAdmissionWork,
     ) -> (turn::CellCheck, crate::session::SettledCellProgram) {
         let original = resident.public_source.original_source().clone();
         let settled = original
@@ -9166,12 +9346,14 @@ mod admission_pair_tests {
         let plan = parse_fixture_cell(&mut resident, preparation.world(), specification);
         unrelated_observation(&mut resident, private, 4);
         let admission = source_action(&mut resident, |resident, _| {
+            let residency = resident.acquire_session_residency();
             resident.admit_world_planned_private_host_carrier(
                 preparation,
                 plan,
                 "hostValue".to_owned(),
                 HostBindingType::TEXT,
                 [19; 32],
+                residency,
             )
         })
         .unwrap();
@@ -9231,12 +9413,14 @@ mod admission_pair_tests {
         let baseline_plan =
             parse_fixture_cell(&mut resident, preparation.world(), specification.clone());
         source_action(&mut resident, |resident, _| {
+            let residency = resident.acquire_session_residency();
             resident.admit_world_planned_private_host_carrier(
                 preparation.clone(),
                 baseline_plan,
                 "laterHost".to_owned(),
                 HostBindingType::TEXT,
                 [19; 32],
+                residency,
             )
         })
         .expect("the same preparation admits the genuine TEXT recipe before mutation");
@@ -9268,12 +9452,14 @@ mod admission_pair_tests {
         let before = resident.state.val_gen();
         assert!(matches!(
             source_action(&mut resident, |resident, _| {
+                let residency = resident.acquire_session_residency();
                 resident.admit_world_planned_private_host_carrier(
                     preparation,
                     plan,
                     "laterHost".to_owned(),
                     HostBindingType::TEXT,
                     [19; 32],
+                    residency,
                 )
             }),
             Err(SessionError::StaleStagedDeclaration)

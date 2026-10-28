@@ -409,11 +409,32 @@ pub(crate) struct CompilerWorkTicket {
     residency: Option<tidepool_runtime::session::ResidentSessionResidency>,
 }
 
-/// One admitted inspection and its independently retained compiler obligation.
-/// Unused work drops the captured leases before the ticket publishes abandonment.
+/// Actual runtime work supplies its existing checkout-issued lease.
+pub(crate) trait ResidentCompilerWork {
+    fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency;
+}
+
+impl ResidentCompilerWork for tidepool_runtime::session::AdmittedInspectionWorld {
+    fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
+        self.residency()
+    }
+}
+impl ResidentCompilerWork for tidepool_runtime::session::PrivatePreparationWork {
+    fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
+        self.residency()
+    }
+}
+impl ResidentCompilerWork for tidepool_runtime::session::CellAdmissionWork {
+    fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
+        self.residency()
+    }
+}
+
+/// One actual work carrier and its independently retained compiler obligation.
+/// Unused work drops its source owners before ticket abandonment releases custody.
 #[must_use]
-pub(crate) struct InspectionCompilerWorkTicket {
-    admitted: tidepool_runtime::session::AdmittedInspectionWorld,
+pub(crate) struct ResidentCompilerWorkTicket<W: ResidentCompilerWork> {
+    work: W,
     ticket: CompilerWorkTicket,
 }
 
@@ -609,7 +630,7 @@ impl CompilerWorkTicket {
         )
     }
 
-    pub(crate) fn run_source_compiler_phase<T>(
+    fn run_source_compiler_phase<T>(
         self,
         dependency: &crate::resident_workbench::generation_admission::SourceDependency,
         workload: tidepool_toolchain::artifacts::CompileWorkload,
@@ -639,17 +660,13 @@ impl CompilerWorkTicket {
         )
     }
 
-    /// Pair inspection work before blocking-task handoff. The action can drop
-    /// its captured world before END without releasing the ticket's work lease.
-    pub(crate) fn for_inspection(
+    /// Pair actual runtime work before handing it to a blocking task.
+    pub(crate) fn for_resident_work<W: ResidentCompilerWork>(
         mut self,
-        admitted: tidepool_runtime::session::AdmittedInspectionWorld,
-    ) -> InspectionCompilerWorkTicket {
-        self.residency = Some(admitted.residency().clone());
-        InspectionCompilerWorkTicket {
-            admitted,
-            ticket: self,
-        }
+        work: W,
+    ) -> ResidentCompilerWorkTicket<W> {
+        self.residency = Some(work.residency().clone());
+        ResidentCompilerWorkTicket { work, ticket: self }
     }
 
     pub(crate) fn source_admission_hook(
@@ -736,7 +753,7 @@ impl CompilerWorkTicket {
     }
 }
 
-impl InspectionCompilerWorkTicket {
+impl<W: ResidentCompilerWork> ResidentCompilerWorkTicket<W> {
     pub(crate) fn control(&self) -> CompilerWorkControl {
         self.ticket.control()
     }
@@ -747,7 +764,7 @@ impl InspectionCompilerWorkTicket {
         workload: tidepool_toolchain::artifacts::CompileWorkload,
         action: impl FnOnce(
             &tidepool_runtime::session::RuntimeSourceCompilerTransaction,
-            tidepool_runtime::session::AdmittedInspectionWorld,
+            W,
             &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
         ) -> T,
     ) -> Result<
@@ -757,11 +774,19 @@ impl InspectionCompilerWorkTicket {
         // The close sink consumes the ticket before the source transaction's
         // own context and hook drop. Retain work through that entire return or
         // unwind, independently of portable source references held by callers.
-        let _residency = self.admitted.residency().clone();
-        let Self { admitted, ticket } = self;
+        let _residency = self.work.residency().clone();
+        let Self { work, ticket } = self;
         ticket.run_source_compiler_phase(dependency, workload, |owner, close| {
-            action(owner, admitted, close)
+            action(owner, work, close)
         })
+    }
+    pub(crate) fn run<T>(
+        self,
+        action: impl FnOnce(W, &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose)) -> T,
+    ) -> T {
+        let _residency = self.work.residency().clone();
+        let Self { work, ticket } = self;
+        ticket.run(|close| action(work, close))
     }
 }
 
@@ -2302,7 +2327,7 @@ mod tests {
             } else {
                 ticket
             };
-            let ticket = ticket.for_inspection(admitted);
+            let ticket = ticket.for_resident_work(admitted);
             let observation = ticket.control().observation();
             assert_eq!(session.outstanding_custody(), 2);
 

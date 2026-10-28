@@ -1332,7 +1332,47 @@ tidepool_rust_test_cases(
 tidepool_rust_test_cases(
     name = "runtime_world_lifetime_tests",
     binary = ":tidepool_runtime_unit_tests",
-    exact_tests = ["session::resident::inspection_residency_tests::completed_world_holds_exact_source_custody_until_install_and_abandonment"],
+    exact_tests = [
+        "session::resident::inspection_residency_tests::completed_world_holds_exact_source_custody_until_install_and_abandonment",
+        "session::resident::inspection_residency_tests::work_capture_and_reservation_refuse_a_real_foreign_session_lease",
+    ],
+    expected_count = 2,
+    ignored = True,
+    jobs = 1,
+    timeout = 180,
+    test_rule_timeout_ms = 420000,
+    env = {
+        "TIDEPOOL_KEEP_TEST_LOGS": "1",
+    },
+    resources = [
+        "//bridge/haskell:facade_embedded_sources",
+        "//bridge/haskell:freer_resume_prepared",
+        "//bridge/haskell:freer_retention_prepared",
+        "//bridge/haskell:m3_vertical_prepared",
+        "toolchains//:ghc",
+        "//build/package:compiler_service_deployment",
+    ],
+    resource_env = {
+        "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_service_deployment)/compiler-deployment.json",
+        "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin",
+        "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
+        "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
+        "TIDEPOOL_FREER_RESUME_FIXTURE_DIR": "$(location //bridge/haskell:freer_resume_prepared)",
+        "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR": "$(location //bridge/haskell:freer_retention_prepared)",
+        "TIDEPOOL_GHC": "$(exe toolchains//:ghc)",
+        "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
+        "TIDEPOOL_M3_FIXTURE_DIR": "$(location //bridge/haskell:m3_vertical_prepared)",
+        "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
+    },
+    haskell_worker = True,
+    case_compiler_modes = {"session::resident::inspection_residency_tests::completed_world_holds_exact_source_custody_until_install_and_abandonment": "owned-resident", "session::resident::inspection_residency_tests::work_capture_and_reservation_refuse_a_real_foreign_session_lease": "owned-resident"},
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "runtime_residency_owner_control",
+    binary = ":tidepool_runtime_unit_tests",
+    exact_tests = ["session::resident::inspection_residency_tests::work_capture_and_reservation_refuse_a_real_foreign_session_lease"],
     expected_count = 1,
     ignored = True,
     jobs = 1,
@@ -1362,7 +1402,7 @@ tidepool_rust_test_cases(
         "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
     },
     haskell_worker = True,
-    case_compiler_modes = {"session::resident::inspection_residency_tests::completed_world_holds_exact_source_custody_until_install_and_abandonment": "owned-resident"},
+    case_compiler_modes = {"session::resident::inspection_residency_tests::work_capture_and_reservation_refuse_a_real_foreign_session_lease": "owned-resident"},
     visibility = ["PUBLIC"],
 )
 
