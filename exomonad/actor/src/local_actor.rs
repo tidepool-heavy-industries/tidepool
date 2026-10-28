@@ -102,9 +102,11 @@ const SHUTDOWN_CHILD_MARGIN: Duration = Duration::from_secs(5);
 pub(crate) enum ExitAuthority<'a> {
     /// The actor's own `finish_actor`: an ordinary stop (W1) or a
     /// replacement fence (W2). Carries the children snapshot taken after
-    /// child admission closed; empty for a replaced predecessor, since
-    /// ownership of every child already moved to the successor.
-    Own { children: &'a [LocalActorRef] },
+    /// child admission closed. A failed final observation stays distinct
+    /// from an observed empty inventory in the retained cleanup evidence.
+    Own {
+        children: Result<&'a [LocalActorRef], &'a run_control::DirectoryError>,
+    },
     /// The direct supervisor publishes on behalf of a child whose task is
     /// gone or was killed (W3, W4). This publication issues no cleanup
     /// evidence; the child's task owner may separately retain uncertainty.
@@ -1226,7 +1228,8 @@ pub trait KernelBehavior: Send + 'static {
         })
     }
 
-    /// Observe the immutable terminal result after cleanup and publication.
+    /// Observe the immutable terminal after shutdown components and publication.
+    /// Final cleanup evidence follows this projection.
     ///
     /// Lifecycle adapters belong here rather than in `shutdown`: consumers
     /// must never observe retirement before `wait` can retrieve the retained
@@ -1236,6 +1239,12 @@ pub trait KernelBehavior: Send + 'static {
         context: &'a KernelContext,
         terminal: &'a ActorTerminal,
     ) -> BoxFuture<'a, ()>;
+
+    /// Custody needed after an owned serial task drops the behavior on panic.
+    /// The retained exit and lifecycle remain the authoritative terminal owners.
+    fn abnormal_retirement(&self) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
+        Box::new(|_, _| {})
+    }
 
     /// Apply an immutable child exit on the actor queue; external cleanup belongs
     /// to the child and its retained lifecycle owner.
@@ -1272,15 +1281,29 @@ pub struct LocalActorState<B> {
     active_ingress: Option<crate::kernel::lifecycle::AdmittedKernelLease>,
     context: std::sync::Arc<KernelContext>,
     behavior: BehaviorSlot<B>,
+    abnormal_retirement: Option<Box<dyn FnOnce(ActorRef, ActorTerminal) + Send>>,
     pending_tasks: HashMap<u64, PendingActorTask>,
     next_task_generation: u64,
     pending_child_exits: Vec<ChildExitNotice>,
     terminal: RetainedActorExit,
+    pending_cleanup: Option<crate::ResidentCleanupOutcome>,
     deferred_mailbox: VecDeque<KernelMessage>,
     mailbox_drain_scheduled: bool,
 }
 
 impl<B> LocalActorState<B> {
+    fn retire_abnormal(&mut self) {
+        if let Some(retire) = self.abnormal_retirement.take() {
+            let terminal = self
+                .terminal
+                .get()
+                .expect("abnormal retirement retains an exit");
+            self.lifecycle.retire_resident(terminal.clone());
+            self.lifecycle.executor_retired();
+            retire(self.context.identity, terminal);
+        }
+    }
+
     fn accept_message(
         &mut self,
         message: KernelMessage,
@@ -1359,7 +1382,15 @@ impl<B> Drop for LocalActorState<B> {
                 PendingActorTask::Kernel(_) => {}
             }
         }
-        if unconfirmed {
+        if let Some(mut cleanup) = self.pending_cleanup.take() {
+            cleanup.hook = combine_cleanup(
+                cleanup.hook,
+                crate::CleanupComponentOutcome::Unconfirmed(
+                    "actor retirement ended before stopped projection completed".into(),
+                ),
+            );
+            self.terminal.retain_cleanup(cleanup);
+        } else if unconfirmed || self.abnormal_retirement.is_some() {
             retain_unconfirmed_exit(&self.terminal, self.context.identity, detail);
         } else if self.terminal.get().is_none() {
             retain_unconfirmed_exit(
@@ -1368,6 +1399,7 @@ impl<B> Drop for LocalActorState<B> {
                 "actor execution ended before publishing its terminal; execution and cleanup are unconfirmed",
             );
         }
+        self.retire_abnormal();
         for control in self.lifecycle.hosted_cell().take_all_and_clear() {
             control.request_cancellation();
             control.mark_unconfirmed();
@@ -2175,13 +2207,16 @@ where
             active_ingress: None,
             context,
             behavior: BehaviorSlot(Some(arguments.behavior)),
+            abnormal_retirement: None,
             pending_tasks: HashMap::new(),
             next_task_generation: 0,
             pending_child_exits: Vec::new(),
             terminal: arguments.terminal,
+            pending_cleanup: None,
             deferred_mailbox: VecDeque::new(),
             mailbox_drain_scheduled: false,
         });
+        state.abnormal_retirement = Some(state.behavior.abnormal_retirement());
         state.behavior.observe_exit(&state.context);
         // Refused startup retains its actual cell without reopening a closing
         // coordinator. Ordinary startup still requires Starting admission.
@@ -3257,6 +3292,7 @@ fn fail_unconfirmed_task<B: KernelBehavior>(
 
     state.lifecycle.close_abandoned();
     retain_unconfirmed_exit(&state.terminal, state.context.identity, &detail);
+    state.retire_abnormal();
     myself.stop(Some(detail));
 }
 
@@ -3707,33 +3743,34 @@ where
                 .behavior
                 .shutdown_components(&state.context, &requested, deadline)
                 .await;
+            let (children_snapshot, children) =
+                final_children_cleanup(&state.context, children).await;
             // Q2-B: the exit kind is what was requested; cleanup uncertainty
             // is a separate, already-retained fact and never rewrites it.
-            state
-                .terminal
-                .retain_cleanup(crate::ResidentCleanupOutcome {
-                    actor: state.context.identity,
-                    hook,
-                    realm,
-                    children,
-                });
-            let children_snapshot = match state.context.children().await {
-                Ok(children) => children,
-                Err(error) => {
-                    tracing::error!(%error,"child retirement observation is unavailable");
-                    Vec::new()
-                }
-            };
+            state.terminal.close_terminal_cleanup_admission();
+            state.pending_cleanup = Some(crate::ResidentCleanupOutcome {
+                actor: state.context.identity,
+                hook,
+                realm,
+                children,
+            });
             publish_exit(
                 &state.terminal,
                 &requested,
                 ExitAuthority::Own {
-                    children: &children_snapshot,
+                    children: children_snapshot.as_deref(),
                 },
             );
             state.behavior.stopped(&state.context, &requested).await;
             state.lifecycle.retire_resident(requested.clone());
             state.lifecycle.executor_retired();
+            state.terminal.retain_cleanup(
+                state
+                    .pending_cleanup
+                    .take()
+                    .expect("stopped cleanup receipt"),
+            );
+            state.abnormal_retirement.take();
             myself.stop(Some(requested.summary.clone()));
             requested
         }
@@ -3748,26 +3785,20 @@ where
             // every child and resource before this call. The predecessor's
             // retained ingress and resource leases prevent retirement from
             // overtaking that ownership handoff.
-            state
-                .terminal
-                .retain_cleanup(crate::ResidentCleanupOutcome {
-                    actor: state.context.identity,
-                    hook: crate::CleanupComponentOutcome::Confirmed,
-                    realm: crate::CleanupComponentOutcome::Confirmed,
-                    children: admission_cleanup,
-                });
-            let children_snapshot = match state.context.children().await {
-                Ok(children) => children,
-                Err(error) => {
-                    tracing::error!(%error,"child retirement observation is unavailable");
-                    Vec::new()
-                }
-            };
+            let (children_snapshot, children) =
+                final_children_cleanup(&state.context, admission_cleanup).await;
+            state.terminal.close_terminal_cleanup_admission();
+            state.pending_cleanup = Some(crate::ResidentCleanupOutcome {
+                actor: state.context.identity,
+                hook: crate::CleanupComponentOutcome::Confirmed,
+                realm: crate::CleanupComponentOutcome::Confirmed,
+                children,
+            });
             publish_exit(
                 &state.terminal,
                 &terminal,
                 ExitAuthority::Own {
-                    children: &children_snapshot,
+                    children: children_snapshot.as_deref(),
                 },
             );
             state
@@ -3775,10 +3806,40 @@ where
                 .replacement_retired(&state.context, &terminal);
             state.lifecycle.retire_resident(terminal.clone());
             state.lifecycle.executor_retired();
+            state.terminal.retain_cleanup(
+                state
+                    .pending_cleanup
+                    .take()
+                    .expect("replacement cleanup receipt"),
+            );
+            state.abnormal_retirement.take();
             myself.stop(Some(terminal.summary.clone()));
             terminal
         }
     }
+}
+
+async fn final_children_cleanup(
+    context: &KernelContext,
+    prior: crate::CleanupComponentOutcome,
+) -> (
+    Result<Vec<LocalActorRef>, run_control::DirectoryError>,
+    crate::CleanupComponentOutcome,
+) {
+    let snapshot = context.children().await;
+    let cleanup = match &snapshot {
+        Ok(_) => prior,
+        Err(error) => {
+            tracing::error!(%error, "child retirement observation is unavailable");
+            combine_cleanup(
+                prior,
+                crate::CleanupComponentOutcome::Unconfirmed(format!(
+                    "final child ownership observation is unavailable: {error}"
+                )),
+            )
+        }
+    };
+    (snapshot, cleanup)
 }
 
 /// The only caller of [`RetainedActorExit::publish`] outside `termination`'s
@@ -3795,18 +3856,20 @@ fn publish_exit(
     authority: ExitAuthority<'_>,
 ) {
     if let ExitAuthority::Own { children } = &authority {
-        let all_children_exited = children
-            .iter()
-            .all(|child| child.terminal().get().is_some());
-        debug_assert!(
-            all_children_exited,
-            "actor published its own exit before every child had one: {terminal:?}"
-        );
-        if !all_children_exited {
-            tracing::error!(
-                ?terminal,
-                "actor published its own exit before every child had an exit"
+        if let Ok(children) = children {
+            let all_children_exited = children
+                .iter()
+                .all(|child| child.terminal().get().is_some());
+            debug_assert!(
+                all_children_exited,
+                "actor published its own exit before every child had one: {terminal:?}"
             );
+            if !all_children_exited {
+                tracing::error!(
+                    ?terminal,
+                    "actor published its own exit before every child had an exit"
+                );
+            }
         }
     }
     if let Err(error) = retained.publish(terminal.clone()) {
@@ -4534,6 +4597,7 @@ mod tests {
         /// Q2-B tests; `None` keeps the trait's default (delegate to
         /// `shutdown`, realm `Unsupported`).
         shutdown_override: Option<ShutdownOverride>,
+        stopped_override: Option<StoppedOverride>,
         workbench_gate: Option<(Arc<Notify>, Arc<Notify>)>,
         workbench_panics: bool,
         owned_workbench: bool,
@@ -4568,6 +4632,13 @@ mod tests {
         ),
         HangRealmUntilDeadline,
         HangRealmForever(Arc<Notify>),
+        Gate(Arc<Notify>, Arc<Notify>),
+    }
+
+    #[derive(Clone)]
+    enum StoppedOverride {
+        Gate(Arc<Notify>, Arc<Notify>),
+        Panic,
     }
 
     impl ProbeBehavior {
@@ -4706,6 +4777,14 @@ mod tests {
                     self.calls.lock().push("shutdown");
                     Box::pin(async move {
                         notify.notified().await;
+                        (Confirmed, Confirmed)
+                    })
+                }
+                Some(ShutdownOverride::Gate(entered, release)) => {
+                    self.calls.lock().push("shutdown");
+                    Box::pin(async move {
+                        entered.notify_one();
+                        release.notified().await;
                         (Confirmed, Confirmed)
                     })
                 }
@@ -5178,7 +5257,16 @@ mod tests {
             terminal: &ActorTerminal,
         ) -> BoxFuture<'_, ()> {
             self.terminal_callbacks.lock().push(terminal.clone());
-            Box::pin(async {})
+            match self.stopped_override.clone() {
+                None => Box::pin(async {}),
+                Some(StoppedOverride::Gate(entered, release)) => Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                }),
+                Some(StoppedOverride::Panic) => {
+                    Box::pin(async { panic!("stopped projection lost its behavior owner") })
+                }
+            }
         }
 
         fn child_exited(&mut self, notice: ChildExitNotice) {
@@ -5338,6 +5426,7 @@ mod tests {
                 pending_children: VecDeque::new(),
                 spawned_children,
                 shutdown_override: None,
+                stopped_override: None,
                 workbench_gate: None,
                 workbench_panics: false,
                 owned_workbench: false,
@@ -10322,6 +10411,141 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn final_child_observation_failure_keeps_completed_exit_unconfirmed() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let mut fixture = behavior(false);
+        fixture.behavior.start_observations = Some(observations.clone());
+        fixture
+            .behavior
+            .pending_children
+            .push_back(behavior(false).behavior);
+        fixture.behavior.shutdown_override = Some(ShutdownOverride::Gate(
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        ));
+        let children = fixture.behavior.spawned_children.clone();
+        let (actor, task) = spawn_local_actor(None, fixture.behavior).await.unwrap();
+        let (reply, receive) = oneshot::channel();
+        actor
+            .address()
+            .send_message(KernelMessage::Tool {
+                invocation: tool_invocation("spawn_queued"),
+                reply: reply.into(),
+            })
+            .unwrap();
+        receive.await.unwrap().unwrap();
+        let child = children.lock()[0].clone();
+        let directory = observations.lock()[0].0.directory.clone();
+        let shutdown = tokio::spawn({
+            let actor = actor.clone();
+            async move {
+                actor
+                    .shutdown(ActorTerminal::new(ActorExitKind::Completed, "done"))
+                    .await
+            }
+        });
+        entered.notified().await;
+        assert!(
+            child.terminal().get().is_some(),
+            "real child shutdown precedes the gate"
+        );
+        directory.stop_owner_for_test().await;
+        release.notify_one();
+        let terminal = shutdown.await.unwrap().unwrap();
+        task.await.unwrap();
+        assert_eq!(terminal.kind, ActorExitKind::Completed);
+        assert!(matches!(
+            actor.terminal().cleanup().unwrap().children(),
+            crate::CleanupComponentOutcome::Unconfirmed(detail)
+                if detail.contains("final child ownership observation")
+        ));
+
+        let (empty, empty_task) = spawn_local_actor(None, behavior(false).behavior)
+            .await
+            .unwrap();
+        empty
+            .shutdown(ActorTerminal::new(
+                ActorExitKind::Completed,
+                "empty inventory",
+            ))
+            .await
+            .unwrap();
+        empty_task.await.unwrap();
+        assert!(matches!(
+            empty.terminal().cleanup().unwrap().children(),
+            crate::CleanupComponentOutcome::Confirmed
+        ));
+    }
+
+    #[tokio::test]
+    async fn stopped_projection_publishes_cleanup_only_after_it_finishes() {
+        use crate::CleanupComponentOutcome::{Confirmed, Unconfirmed};
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut fixture = behavior(false);
+        fixture.behavior.shutdown_override = Some(ShutdownOverride::Fixed(Confirmed, Confirmed));
+        fixture.behavior.stopped_override =
+            Some(StoppedOverride::Gate(entered.clone(), release.clone()));
+        let (actor, task) = spawn_local_actor(None, fixture.behavior).await.unwrap();
+        let shutdown = tokio::spawn({
+            let actor = actor.clone();
+            async move {
+                actor
+                    .shutdown(ActorTerminal::new(ActorExitKind::Completed, "done"))
+                    .await
+            }
+        });
+        entered.notified().await;
+        assert_eq!(
+            actor.terminal().get().unwrap().kind,
+            ActorExitKind::Completed
+        );
+        assert!(actor.terminal().cleanup().is_none());
+        let early = actor
+            .shutdown_with_cleanup(ActorTerminal::new(ActorExitKind::Cancelled, "late"))
+            .await
+            .unwrap();
+        assert_eq!(early.terminal.kind, ActorExitKind::Completed);
+        assert!(matches!(early.cleanup.hook(), Unconfirmed(_)));
+        release.notify_one();
+        assert_eq!(
+            shutdown.await.unwrap().unwrap().kind,
+            ActorExitKind::Completed
+        );
+        task.await.unwrap();
+        let cleanup = actor.terminal().cleanup().unwrap();
+        assert!(matches!(cleanup.hook(), Confirmed));
+        assert!(matches!(cleanup.realm(), Confirmed));
+        assert!(matches!(cleanup.children(), Confirmed));
+
+        let mut panic_fixture = behavior(false);
+        panic_fixture.behavior.shutdown_override =
+            Some(ShutdownOverride::Fixed(Confirmed, Confirmed));
+        panic_fixture.behavior.stopped_override = Some(StoppedOverride::Panic);
+        let (panicked, panic_task) = spawn_local_actor(None, panic_fixture.behavior)
+            .await
+            .unwrap();
+        let _ = panicked
+            .shutdown(ActorTerminal::new(
+                ActorExitKind::Completed,
+                "stopped panics",
+            ))
+            .await;
+        let _ = panic_task.await;
+        assert_eq!(
+            panicked.terminal().get().unwrap().kind,
+            ActorExitKind::Completed
+        );
+        let cleanup = panicked.terminal().cleanup().unwrap();
+        assert!(matches!(cleanup.hook(), Unconfirmed(detail)
+            if detail.contains("stopped projection")));
+        assert!(matches!(cleanup.realm(), Confirmed));
+        assert!(matches!(cleanup.children(), Confirmed));
+    }
+
     /// Q2-B: unconfirmed hook/resource-scope cleanup no longer rewrites the exit kind
     /// to `Failed`. The requested kind is preserved and cleanup uncertainty
     /// stays a separate, already-retained fact.
@@ -10571,10 +10795,12 @@ mod tests {
             lifecycle,
             context,
             behavior: BehaviorSlot(Some(Box::new(behavior(false).behavior))),
+            abnormal_retirement: None,
             pending_tasks: HashMap::new(),
             next_task_generation: 0,
             pending_child_exits: Vec::new(),
             terminal: terminal.clone(),
+            pending_cleanup: None,
             deferred_mailbox: VecDeque::new(),
             mailbox_drain_scheduled: false,
         };

@@ -98,7 +98,6 @@ pub(crate) async fn assert_owner_observation_contract(dependency: GenerationDepe
                 },
             ),
             bound_worktree: None,
-            terminal: None,
             runtime_observation: Default::default(),
             scheduler_root: true,
             displays: Default::default(),

@@ -1259,6 +1259,28 @@ def actor_observation_test_cases(binary):
     return "\n".join(rules)
 
 
+def actor_terminal_retirement_test_cases(binary):
+    tests = (
+        "resident_actor::forest_shutdown_tests::resident_root_serial_owner_panic_retires_requests_without_shutdown",
+        "resident_actor::provider_owner_tests::published_exit_is_visible_before_resident_metadata_retirement",
+    )
+    env, resources, worker = compiler_service_test_inputs("exomonad-actor", "actor_terminal_retirement_tests")
+    env["TIDEPOOL_KEEP_TEST_LOGS"] = "1"
+    return "\n".join([
+        "tidepool_rust_test_cases(",
+        '    name = "actor_terminal_retirement_tests",',
+        f"    binary = {json.dumps(':' + binary)},",
+        "    exact_tests = [", render_strings(tests, 8), "    ],",
+        f"    expected_count = {len(tests)},",
+        "    jobs = 1,", "    timeout = 120,", "    test_rule_timeout_ms = 360000,",
+        '    case_compiler_modes = {' + ", ".join(
+            json.dumps(test) + ': "owned-resident"' for test in tests
+        ) + "},",
+        runtime_arguments(env, resources, worker),
+        '    visibility = ["PUBLIC"],', ")", "",
+    ])
+
+
 def actor_private_publication_test_cases(binary):
     """Private histories retain both finite fixture and owned World resources."""
     tests = ["resident_workbench::request_tests::" + name for name in (
@@ -2729,6 +2751,7 @@ tidepool_buildscript_run(
             rules.append(runtime_world_publication_test_cases(unit_target["name"]))
         if package_name == "exomonad-actor":
             rules.append(actor_observation_test_cases(unit_target["name"]))
+            rules.append(actor_terminal_retirement_test_cases(unit_target["name"]))
             rules.append(actor_private_publication_test_cases(unit_target["name"]))
     selected_tests = [target for target in tests if not (
         package_name == "tidepool-runtime" and target["name"] == "compile_fail"

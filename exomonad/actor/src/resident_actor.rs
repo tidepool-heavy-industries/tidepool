@@ -552,16 +552,11 @@ impl<H, O> ResidentEnvironment<H, O> {
     }
 }
 
-fn retain_retired_metadata<H, O>(
-    environment: &ResidentEnvironment<H, O>,
-    actor: ActorRef,
-    terminal: &ActorTerminal,
-) {
+fn retain_retired_metadata<H, O>(environment: &ResidentEnvironment<H, O>, actor: ActorRef) {
     environment.actor_admissions.fail_issuer_checkpoints(actor);
     environment.actor_admissions.retire_actor(actor);
     if let Some(record) = environment.actors.lock().get_mut(&actor) {
         record.descriptor.source_imports().release_capture();
-        record.terminal = Some(terminal.clone());
         record.displays.lock().retire();
     }
 }
@@ -571,15 +566,20 @@ fn publish_retired<H, O>(
     actor: ActorRef,
     terminal: ActorTerminal,
 ) {
-    retain_retired_metadata(environment, actor, &terminal);
+    retain_retired_metadata(environment, actor);
     let mut retired = environment.retired.lock();
-    if !retired.contains(&actor)
-        && environment
+    if !retired.contains(&actor) {
+        match environment
             .deployments
             .try_send(LocalResidentDeployment::Retired { actor, terminal })
-            .is_ok()
-    {
-        retired.insert(actor);
+        {
+            Ok(()) => {
+                retired.insert(actor);
+            }
+            Err(error) => {
+                tracing::error!(?actor, %error, "host retirement publication is unconfirmed");
+            }
+        }
     }
 }
 
@@ -591,7 +591,7 @@ async fn publish_retired_confirmed<H, O>(
     actor: ActorRef,
     terminal: ActorTerminal,
 ) -> Result<(), String> {
-    retain_retired_metadata(environment, actor, &terminal);
+    retain_retired_metadata(environment, actor);
     if environment.retired.lock().contains(&actor) {
         return Ok(());
     }
@@ -617,7 +617,6 @@ struct ResidentActorRecord {
     interactive_policy_installed: bool,
     descriptor: ActorDescriptor,
     bound_worktree: Option<String>,
-    terminal: Option<ActorTerminal>,
     runtime_observation: crate::ActorRuntimeObservationHandle,
     /// Scheduler ownership can differ from retained logical parentage after recovery.
     scheduler_root: bool,
@@ -627,7 +626,7 @@ struct ResidentActorRecord {
 impl ResidentActorRecord {
     fn owns_display_resources(&self, context: &ActorSessionContext) -> bool {
         let placement = self.descriptor.placement();
-        self.terminal.is_none()
+        self.lifecycle.retained_terminal().get().is_none()
             && placement.session == context.placement.session
             && placement.resource_scope == context.placement.resource_scope
     }
@@ -2293,7 +2292,7 @@ fn enrich_pending_progress<H, O>(
         ));
     }
     crate::ResponseObservation::Pending(crate::PendingProgress {
-        actor_terminal: record.terminal.clone(),
+        actor_terminal: record.lifecycle.retained_terminal().get(),
         provider_turn: runtime.provider_turn.clone(),
         last_activity_unix_ms: runtime
             .provider_usage
@@ -2325,7 +2324,7 @@ fn watch_pending_observation<H, O>(
     };
     let runtime = record.runtime_observation.snapshot();
     crate::WatchObservation::Pending(crate::PendingProgress {
-        actor_terminal: record.terminal.clone(),
+        actor_terminal: record.lifecycle.retained_terminal().get(),
         provider_turn: runtime.provider_turn.clone(),
         last_activity_unix_ms: runtime
             .provider_usage
@@ -3168,6 +3167,9 @@ pub struct ResidentKernelBehavior<H, O> {
     launch_worktrees: Vec<String>,
     prepared_workspace: Option<crate::PreparedWorkspaceAttachment>,
     worktree_custody: Option<Arc<dyn crate::WorkspaceCustody>>,
+    abnormal_worktree_custody: Arc<Mutex<Option<Arc<dyn crate::WorkspaceCustody>>>>,
+    #[cfg(test)]
+    stopped_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     policy_installed: bool,
     actor_program_snapshot: Option<crate::resident_workbench::ActorRequestSnapshot>,
     initial_configuration: InitialActorConfiguration,
@@ -4213,6 +4215,9 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             launch_worktrees,
             prepared_workspace: None,
             worktree_custody: None,
+            abnormal_worktree_custody: Arc::default(),
+            #[cfg(test)]
+            stopped_gate: None,
             policy_installed: false,
             actor_program_snapshot: None,
             initial_configuration: InitialActorConfiguration::Unselected,
@@ -4736,7 +4741,9 @@ impl<H, O> ResidentKernelBehavior<H, O> {
                 return None;
             }
             let record = records.get(&actor)?;
-            if record.interactive_policy_installed && record.terminal.is_none() {
+            if record.interactive_policy_installed
+                && record.lifecycle.retained_terminal().get().is_none()
+            {
                 return Some(actor);
             }
             next = record.descriptor.supervisor_parent();
@@ -4911,9 +4918,9 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             .filter(|(identity, _)| observable.contains(*identity))
             .filter(|(_identity, record)| {
                 record
-                    .terminal
-                    .clone()
-                    .or_else(|| record.lifecycle.retained_terminal().get())
+                    .lifecycle
+                    .retained_terminal()
+                    .get()
                     .is_some_and(|terminal| terminal.kind != ActorExitKind::Failed)
             })
             .count();
@@ -4927,9 +4934,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
                     identity.id.0,
                     identity.incarnation.0
                 );
-                let terminal = record.terminal.clone().or_else(|| {
-                    record.lifecycle.retained_terminal().get()
-                });
+                let terminal = record.lifecycle.retained_terminal().get();
                 if terminal.as_ref().is_some_and(|terminal| terminal.kind != ActorExitKind::Failed)
                     && view == StatusView::Concise {
                     return None;
@@ -5288,7 +5293,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         let own = self.runtime_observation.snapshot();
         let records = self.environment.actors.lock().clone();
         let live = |_identity: &ActorRef, record: &ResidentActorRecord| {
-            record.terminal.is_none() && record.lifecycle.retained_terminal().get().is_none()
+            record.lifecycle.retained_terminal().get().is_none()
         };
         let operator_checkout = if self.descriptor.is_root() {
             own.source_drift.checkout.clone()
@@ -6566,10 +6571,7 @@ where
                         actor: inspection.target,
                         descriptor: record.descriptor.clone(),
                         bound_worktree: record.bound_worktree.clone(),
-                        terminal: record
-                            .terminal
-                            .clone()
-                            .or_else(|| record.lifecycle.retained_terminal().get()),
+                        terminal: record.lifecycle.retained_terminal().get(),
                         runtime: record.runtime_observation.snapshot(),
                     })
                 });
@@ -6659,10 +6661,7 @@ where
                             actor: *actor,
                             descriptor: record.descriptor.clone(),
                             bound_worktree: record.bound_worktree.clone(),
-                            terminal: record
-                                .terminal
-                                .clone()
-                                .or_else(|| record.lifecycle.retained_terminal().get()),
+                            terminal: record.lifecycle.retained_terminal().get(),
                             runtime: record.runtime_observation.snapshot(),
                         },
                     )
@@ -7127,12 +7126,7 @@ where
                     let records = self.environment.actors.lock();
                     records.get(&forget.target).and_then(|record| {
                         permitted
-                            .then(|| {
-                                record
-                                    .terminal
-                                    .clone()
-                                    .or_else(|| record.lifecycle.retained_terminal().get())
-                            })
+                            .then(|| record.lifecycle.retained_terminal().get())
                             .flatten()
                     })
                 };
@@ -9443,6 +9437,7 @@ where
                             ResidentActorWorkbenchError::ActorProtocol(error.to_string())
                         })?,
                 );
+                *self.abnormal_worktree_custody.lock() = self.worktree_custody.clone();
             }
         }
         if self.worktree_custody.is_none() && !self.launch_worktrees.is_empty() {
@@ -12245,6 +12240,23 @@ where
     H: DispatchEffect<O> + Send + 'static,
     O: OutputSink + Sync + 'static,
 {
+    fn abnormal_retirement(&self) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
+        let environment = self.environment.clone();
+        let worktree_custody = self.abnormal_worktree_custody.clone();
+        let installed_tools = self.installed_tools.clone();
+        let spawn_admission = self.spawn_admission.clone();
+        Box::new(move |actor, terminal| {
+            if let Some(custody) = worktree_custody.lock().take() {
+                custody.actor_stopped(&terminal);
+            }
+            if let Some(admission) = spawn_admission {
+                admission.fail(terminal.summary.clone());
+            }
+            drop(installed_tools.drain_retired());
+            publish_retired(&environment, actor, terminal);
+        })
+    }
+
     fn replacement_staged(&self) -> bool {
         matches!(self.boot, Some(ResidentBoot::Replacement(_)))
     }
@@ -12573,7 +12585,6 @@ where
                             interactive_policy_installed: false,
                             descriptor: self.descriptor.clone(),
                             bound_worktree: self.launch_worktrees.first().cloned(),
-                            terminal: None,
                             runtime_observation: self.runtime_observation.clone(),
                             scheduler_root: kernel.spawn_ownership().is_independent(),
                             displays: Default::default(),
@@ -14103,6 +14114,11 @@ where
         terminal: &'a ActorTerminal,
     ) -> futures_util::future::BoxFuture<'a, ()> {
         Box::pin(async move {
+            #[cfg(test)]
+            if let Some((entered, release)) = &self.stopped_gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             if let Some(custody) = &self.worktree_custody {
                 custody.actor_stopped(terminal);
             }
@@ -14119,7 +14135,8 @@ where
             // A live actor or published checkpoint keeps the issuing machine
             // available after this actor's terminal record is written.
             let live_session_actor = self.environment.actors.lock().values().any(|record| {
-                record.descriptor.placement().session == session && record.terminal.is_none()
+                record.descriptor.placement().session == session
+                    && record.lifecycle.retained_terminal().get().is_none()
             });
             let retained_checkpoint = self.environment.actor_admissions.retains_session(session);
             tracing::info!(
@@ -14951,9 +14968,9 @@ where
                 }
             }
             visible.insert(*actor);
-            // Retired metadata already owns the exact published terminal. Its
-            // observation must not depend on the directory remaining live.
-            if record.terminal.is_some() {
+            // The lifecycle retains the exact published terminal even after
+            // the directory becomes unavailable.
+            if record.lifecycle.retained_terminal().get().is_some() {
                 continue;
             }
             lifecycles.insert(
@@ -14979,8 +14996,9 @@ where
                     supervisor_parent: record.descriptor.supervisor_parent(),
                     context_parent: record.descriptor.context_parent(),
                     lifecycle: record
-                        .terminal
-                        .clone()
+                        .lifecycle
+                        .retained_terminal()
+                        .get()
                         .map(crate::ActorLifecycle::Exited)
                         .or_else(|| lifecycles.get(actor).cloned().flatten()),
                     workbench: runtime.workbench_posture,

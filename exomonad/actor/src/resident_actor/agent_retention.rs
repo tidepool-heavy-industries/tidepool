@@ -221,7 +221,6 @@ mod tests {
                 interactive_policy_installed: false,
                 descriptor,
                 bound_worktree: None,
-                terminal: None,
                 runtime_observation: Default::default(),
                 scheduler_root: false,
                 displays: Default::default(),

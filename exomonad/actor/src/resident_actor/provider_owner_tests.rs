@@ -4,6 +4,70 @@ use tidepool_runtime::session::{ModuleEnv, SessionLib};
 use super::test_forest::{Forest, TestForest};
 
 #[tokio::test]
+async fn published_exit_is_visible_before_resident_metadata_retirement() {
+    let fixture = TestForest::new().await;
+    let forest = fixture.forest.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let actor = path_workbench_with_stopped_gate(
+        &forest,
+        crate::ActorPersistencePolicy::Ephemeral,
+        Some((entered.clone(), release.clone())),
+    )
+    .await;
+    let context = forest
+        .directory
+        .session_context(actor.identity())
+        .await
+        .unwrap()
+        .unwrap();
+    let shutdown = tokio::spawn({
+        let actor = actor.clone();
+        async move {
+            actor
+                .shutdown(ActorTerminal::new(crate::ActorExitKind::Completed, "done"))
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("stopped projection follows terminal publication");
+    let terminal = actor
+        .terminal()
+        .get()
+        .expect("terminal published before stopped");
+    assert_eq!(terminal.kind, crate::ActorExitKind::Completed);
+    assert!(actor.terminal().cleanup().is_none());
+    {
+        let records = forest.environment.actors.lock();
+        let record = &records[&actor.identity()];
+        assert!(!record.owns_display_resources(&context));
+        assert!(
+            !record.displays.lock().retired,
+            "metadata projection is still gated"
+        );
+    }
+    let graph = forest.inspect_host_graph().await.unwrap();
+    assert!(graph.iter().any(|node| {
+        node.actor == actor.identity()
+            && matches!(&node.lifecycle, Some(crate::ActorLifecycle::Exited(_)))
+    }));
+    release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), shutdown)
+        .await
+        .expect("retirement resumes after publication capacity")
+        .unwrap()
+        .unwrap();
+    assert!(
+        forest.environment.actors.lock()[&actor.identity()]
+            .displays
+            .lock()
+            .retired
+    );
+    forest.shutdown().await;
+}
+
+#[tokio::test]
 async fn retirement_releases_inherited_capture_while_metadata_remains() {
     let fixture = TestForest::new().await;
     let forest = &fixture.forest;
@@ -29,12 +93,7 @@ async fn retirement_releases_inherited_capture_while_metadata_remains() {
         record.descriptor = record.descriptor.clone().with_source_imports(imports);
         record.descriptor.clone()
     };
-    let terminal = ActorTerminal {
-        kind: crate::ActorExitKind::Completed,
-        summary: "capture retirement".into(),
-        diagnostic: None,
-    };
-    retain_retired_metadata(&forest.environment, actor.identity(), &terminal);
+    retain_retired_metadata(&forest.environment, actor.identity());
     assert!(matches!(
         descriptor_observation.source_imports().inherited_scope(),
         Err(crate::ActorCompileViewError::ReleasedInheritedScope)
@@ -48,10 +107,11 @@ async fn retirement_releases_inherited_capture_while_metadata_remains() {
     let next_child = session.mint_scope_from_lease(&child_lease).unwrap();
     assert!(!session.scope_tree().is_live(captured_scope));
     assert!(session.scope_tree().is_live(next_child));
-    assert_eq!(
-        forest.environment.actors.lock()[&actor.identity()].terminal,
-        Some(terminal)
-    );
+    assert!(forest.environment.actors.lock()[&actor.identity()]
+        .lifecycle
+        .retained_terminal()
+        .get()
+        .is_none());
     session.retire_scope(child_lease.scope());
     drop(child_lease);
     session.retire_scope(source);
@@ -62,13 +122,22 @@ async fn retirement_releases_inherited_capture_while_metadata_remains() {
 }
 
 async fn path_workbench(forest: &Forest, policy: crate::ActorPersistencePolicy) -> LocalActorRef {
-    workbench_with_parent(forest, policy, None).await
+    workbench_with_parent(forest, policy, None, None).await
+}
+
+async fn path_workbench_with_stopped_gate(
+    forest: &Forest,
+    policy: crate::ActorPersistencePolicy,
+    gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+) -> LocalActorRef {
+    workbench_with_parent(forest, policy, None, gate).await
 }
 
 async fn workbench_with_parent(
     forest: &Forest,
     policy: crate::ActorPersistencePolicy,
     parent: Option<ActorRef>,
+    stopped_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 ) -> LocalActorRef {
     let placement = forest
         .environment
@@ -82,12 +151,13 @@ async fn workbench_with_parent(
     if let Some(parent) = parent {
         descriptor = descriptor.with_creator(parent);
     }
-    let behavior = ResidentKernelBehavior::with_boot(
+    let mut behavior = ResidentKernelBehavior::with_boot(
         descriptor,
         forest.environment.clone(),
         ResidentBoot::Workbench,
         Vec::new(),
     );
+    behavior.stopped_gate = stopped_gate;
     crate::local_actor::spawn_local_actor_in_directory(
         None,
         behavior,
@@ -220,6 +290,7 @@ async fn unscoped_program_child_of_durable_actor_cannot_gain_provider_attachment
         &forest,
         crate::ActorPersistencePolicy::Ephemeral,
         Some(parent.identity()),
+        None,
     )
     .await;
     assert!(forest

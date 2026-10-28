@@ -1433,9 +1433,15 @@ impl RetainedActorExit {
     }
 
     pub(crate) fn retain_cleanup(&self, outcome: crate::ResidentCleanupOutcome) {
+        self.close_cleanup_with(Some(outcome));
+    }
+
+    fn close_cleanup_with(&self, outcome: Option<crate::ResidentCleanupOutcome>) {
         let receipts = {
             let mut state = self.state.cleanup.lock();
-            state.outcome.get_or_insert(outcome);
+            if let Some(outcome) = outcome {
+                state.outcome.get_or_insert(outcome);
+            }
             state.compiler_admission = CompilerAdmission::Closed;
             state.compilers.clone()
         };
@@ -1443,6 +1449,12 @@ impl RetainedActorExit {
             receipt.request_cancellation();
         }
         self.notify_compiler_close();
+    }
+
+    /// Close compiler admission at terminal publication while the behavior's
+    /// stopped projection still has to finish before cleanup can be issued.
+    pub(crate) fn close_terminal_cleanup_admission(&self) {
+        self.close_cleanup_with(None);
     }
 
     pub(crate) fn register_compiler_work(&self, receipt: CompilerWorkRegistration) -> bool {

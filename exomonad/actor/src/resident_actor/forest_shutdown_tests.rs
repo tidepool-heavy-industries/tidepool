@@ -93,6 +93,10 @@ struct ObservedBehavior {
 }
 
 impl KernelBehavior for ObservedBehavior {
+    fn abnormal_retirement(&self) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
+        self.inner.abnormal_retirement()
+    }
+
     fn observe_exit(&mut self, context: &KernelContext) {
         self.inner.observe_exit(context);
     }
@@ -1337,29 +1341,7 @@ async fn host_graph_retains_paused_owner_lifecycle_and_recorded_exit() {
         without_directory.inspect_host_graph().await.unwrap()[0].terminal(),
         Some(&terminal)
     );
-    forest
-        .environment
-        .actors
-        .lock()
-        .get_mut(&identity)
-        .unwrap()
-        .terminal = None;
-    assert_eq!(
-        without_directory.inspect_host_graph().await.unwrap()[0].lifecycle,
-        None
-    );
     without_directory.directory.stop_owner_for_test().await;
-    assert!(matches!(
-        without_directory.inspect_host_graph().await,
-        Err(crate::DirectoryError::Unavailable)
-    ));
-    forest
-        .environment
-        .actors
-        .lock()
-        .get_mut(&identity)
-        .unwrap()
-        .terminal = actor.terminal().get();
     let retired = without_directory.inspect_host_graph().await.unwrap();
     assert_eq!(retired.len(), 1);
     assert_eq!(retired[0].actor, identity);
@@ -1655,7 +1637,9 @@ async fn dropped_resident_startup_caller_cleans_configured_actor_and_exact_place
         .lock()
         .get(&actor.identity())
         .unwrap()
-        .terminal
+        .lifecycle
+        .retained_terminal()
+        .get()
         .is_some());
     let outcomes = forest.shutdown().await;
     assert!(
@@ -1687,6 +1671,10 @@ struct ForcedRetirementBehavior {
 }
 
 impl KernelBehavior for ForcedRetirementBehavior {
+    fn abnormal_retirement(&self) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
+        self.inner.abnormal_retirement()
+    }
+
     fn observe_exit(&mut self, context: &KernelContext) {
         self.inner.observe_exit(context);
         if self.refuse_before_start {
@@ -1937,6 +1925,49 @@ async fn resident_root_serial_owner_panic_retires_requests_without_shutdown() {
     .await
     .unwrap();
     let _context = receive.await.unwrap();
+    let displays = forest.environment.actors.lock()[&actor.identity()]
+        .displays
+        .clone();
+    let page = || WorkbenchDisplayPage {
+        identity: (0, 0, 0),
+        text: "pending display".into(),
+        expansions: Vec::new(),
+        unavailable: false,
+    };
+    let (_display, _answer) = displays
+        .lock()
+        .stage(
+            actor.identity(),
+            page(),
+            None,
+            false,
+            8192,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(displays.lock().pending_count(), 1);
+    let checkpoint = forest.environment.actor_admissions.capture_checkpoint(
+        "pending capture".into(),
+        actor.identity(),
+        crate::ActorCapabilities::default(),
+        None,
+        None,
+        crate::CheckpointSourceLayer::default(),
+        forest.session,
+        tidepool_codegen::scope::ScopeId::ROOT,
+        crate::ContextCheckpointBoundary::external(
+            "panic-thread".into(),
+            "panic-call".into(),
+            "panic-call".into(),
+        ),
+    );
+    let checkpoint = forest
+        .environment
+        .actor_admissions
+        .checkpoint(&checkpoint, forest.session)
+        .unwrap();
     let (owner, request, unwatched, watch) = watch_forced_target(&fixture, &actor);
     let (reply, _receive) = tokio::sync::oneshot::channel();
     actor
@@ -1967,6 +1998,48 @@ async fn resident_root_serial_owner_panic_retires_requests_without_shutdown() {
         .unwrap()
         .summary
         .contains("serial actor continuation panicked"));
+    let cleanup = actor
+        .terminal()
+        .cleanup()
+        .expect("abnormal cleanup evidence");
+    assert!(matches!(
+        cleanup.hook(),
+        crate::CleanupComponentOutcome::Unconfirmed(_)
+    ));
+    assert!(matches!(
+        cleanup.realm(),
+        crate::CleanupComponentOutcome::Unconfirmed(_)
+    ));
+    assert!(matches!(
+        cleanup.children(),
+        crate::CleanupComponentOutcome::Unconfirmed(_)
+    ));
+    assert!(fixture
+        .forest
+        .environment
+        .retired
+        .lock()
+        .contains(&actor.identity()));
+    assert!(matches!(
+        checkpoint.wait_published().await,
+        Err(crate::CheckpointRefusal::CaptureFailed)
+    ));
+    assert!(displays
+        .lock()
+        .stage(
+            actor.identity(),
+            page(),
+            None,
+            false,
+            8192,
+            None,
+            None,
+            false
+        )
+        .is_err());
+    let records = fixture.forest.environment.actors.lock();
+    assert!(records[&actor.identity()].displays.lock().retired);
+    drop(records);
     assert_eq!(shutdowns.load(Ordering::Relaxed), 0);
     assert_eq!(stopped.load(Ordering::Relaxed), 0);
 }

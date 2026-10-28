@@ -3003,7 +3003,6 @@ async fn worker_lifetime_transfer_changes_supervision_and_scope_membership_once(
             )
             .with_supervisor_parent(owner),
             bound_worktree: None,
-            terminal: None,
             runtime_observation: Default::default(),
             scheduler_root: false,
             displays: Default::default(),
