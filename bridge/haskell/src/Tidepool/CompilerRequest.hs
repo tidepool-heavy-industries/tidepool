@@ -42,6 +42,7 @@ import System.IO (hPutStrLn, stderr)
 import GHC (Ghc)
 import GHC.Conc (getNumCapabilities, setNumCapabilities)
 import GHC.Driver.Session (DynFlags)
+import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.CheckedAdmission (matchesInspectionAdmission)
 import Tidepool.CompilerExecution
   ( CompilerExecutionGrant, CompilerExecutor, compilerExecutionGrant
@@ -535,7 +536,7 @@ prepareOriginals prepared recovery executor worklist prior context external = do
       modules = pprModules prepared
   case worklist of
     Just completed -> prepareOriginalProductsWithWorklist completed env exact interfaces context external modules
-    Nothing -> prepareOriginalProductsWithCacheAndReuse (Just (pprReuseContext prepared))
+    Nothing -> prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
       (compilerPreparedBodies recovery) (Just (compilerOriginalProjections recovery)) executor
       prior
       env exact interfaces context external modules

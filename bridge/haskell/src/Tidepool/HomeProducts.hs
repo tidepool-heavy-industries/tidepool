@@ -6,7 +6,7 @@ module Tidepool.HomeProducts
   , CandidateCoreFailure(..), validateCandidateInterfaceRequirements
   , validateCandidateCompilerViewProfile, materializeCandidateCompilerView, materializeAdmittedCompilerView
   , admittedCompilerInterface, validateAdmittedInterfaceRequirements
-  , CanonicalOriginalInputs, captureCanonicalOriginalInputs, validateCanonicalOriginalInputs, canonicalOriginalInputAdditions, lookupCanonicalOriginalInput
+  , CanonicalOriginalInputs, captureCanonicalOriginalInputs, validateCanonicalOriginalInputs, canonicalOriginalInputAdditions, lookupCanonicalOriginalInput, canonicalOriginalInputEntries
   , CanonicalOriginalInput, canonicalOriginalOwner
   , canonicalOriginalVersion, canonicalOriginalHome, canonicalOriginalProof, canonicalOriginalPackages
   , materializeCanonicalOriginalView
@@ -160,6 +160,9 @@ newtype CanonicalOriginalInputs = CanonicalOriginalInputs (Map.Map Module Canoni
 
 lookupCanonicalOriginalInput :: CanonicalOriginalInputs -> Module -> Maybe CanonicalOriginalInput
 lookupCanonicalOriginalInput (CanonicalOriginalInputs inputs) owner = Map.lookup owner inputs
+
+canonicalOriginalInputEntries :: CanonicalOriginalInputs -> [(Module, CanonicalOriginalInput)]
+canonicalOriginalInputEntries (CanonicalOriginalInputs inputs) = Map.toAscList inputs
 
 -- New acquisitions are checked against the same request's issued predecessor.
 -- Details may complete a current SOURCE knot; product identity stays exact.

@@ -8,7 +8,7 @@ module Tidepool.GhcPipeline
   , CheckedPublicModuleResult, checkedPublicModuleIdentity, checkedPublicModuleEvidence
   , WorldModulePolicyFailure(..), WorldModulePolicy(..)
   , pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprReuseContext
-  , AdmittedSourceCandidate, pprAcceptedCandidates, preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, revalidatePreparedCandidateInputs, PreparedSegmentProductsResult(..), TypedSegmentPreparation, CheckedEnvironmentResult(..)
+  , AdmittedSourceCandidate, pprNativeInputBasis, pprAcceptedCandidates, preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, revalidatePreparedCandidateInputs, PreparedSegmentProductsResult(..), TypedSegmentPreparation, CheckedEnvironmentResult(..)
   , PreparedDependencies, PreparedSourceRoute(..), preparedSourceRoute
   , preparedFreshDependencies, preparedExactCompilation, preparedHomeRequirements
   , runPipelineSelected, runPipelineSessionSelected
@@ -56,6 +56,11 @@ module Tidepool.GhcPipeline
   , withExactInterfaceTransaction
   ) where
 
+import Tidepool.StageNativeInventory
+  ( StageNativeInputBasis, basisOriginalBindings, basisWorldOriginalReferences )
+import Tidepool.StageNativeInventory.Internal
+  ( AdmittedSourceCandidate(..), CandidateLoading(..), AdmittedNativeInput(..), AdmittedNativeModule(..)
+  , StageNativeInputBasis(..) )
 import Tidepool.RequestCompletion
   ( Completion, CleanupStage(CompilerScopeRestore), captureCompletion, withCompletionRelease
   , attemptReleases, appendCleanupFailures, asCleanupFailures, finishCompletion, completionResult, BodyOutcome(..) )
@@ -233,6 +238,7 @@ import Tidepool.FinalizedModuleArtifacts
   ( FinalizedModuleArtifacts, LocalFinalizedAdmission, finalizedLocalAdmissions, localFinalizedInterface
   , localFinalizedRequirements, localFinalizedCore
   , matchesCapturedFinalization, localFinalizedPackageEvidence, finalizedInterfaceSeals )
+import Tidepool.HomeProducts (canonicalOriginalInputEntries)
 import Tidepool.HomeProducts.Internal
   ( CycleInterfaceViews, withCompilerInterfaceViews, compilerInterfaceDirectory
   , materializeCapturedInterfaceView, backedInterfaceLocation, registerBackedInterface )
@@ -428,11 +434,9 @@ data PreparedModuleCompletionInputs = PreparedModuleCompletionInputs
   { completionRecovery :: Maybe CompilerRecoveryCaches
   , completionSourceOwners :: Set.Set Module
   , completionSiblings :: Map.Map String Id
-  , completionExternalOriginals :: Set.Set SymbolIdentity
-  , completionExternalOriginalBindings :: Map.Map Name SymbolIdentity
+  , completionNativeInputBasis :: StageNativeInputBasis
   , completionReuseContext :: ReuseContext
   , completionCanonicalInterfaces :: Map.Map (String,String) CanonicalInterfaceAdmission
-  , completionCanonicalOriginalInputs :: Maybe CanonicalOriginalInputs
   , completionAcquiredCanonicalOriginals :: Map.Map Module AdmittedFinalizedOriginal
   }
 
@@ -485,9 +489,8 @@ data PreparedPipelineResult = PreparedPipelineResult
   , ownedPprProductInterfaces :: Map.Map ModuleName ModIface
   , ownedPprFinalizedModules :: Map.Map ModuleName FinalizedModule
   , ownedPprPackageImports :: Map.Map ModuleName PackageImportEvidence
+  , ownedPprNativeInputBasis :: StageNativeInputBasis
   , ownedPprCandidateAdmissions :: [AdmittedSourceCandidate]
-  , ownedPprOriginalReferences :: Map.Map SymbolIdentity WorldOriginalReference
-  , ownedPprOriginalBindings :: Map.Map Name SymbolIdentity
   , ownedPprReuseContext :: ReuseContext
   , ownedPprCanonicalOriginalInputs :: Maybe CanonicalOriginalInputs
   , ownedPprAcquiredCanonicalOriginals :: Map.Map Module AdmittedFinalizedOriginal
@@ -525,14 +528,17 @@ pprAcquiredCanonicalOriginals = ownedPprAcquiredCanonicalOriginals
 pprPackageImports :: PreparedPipelineResult -> Map.Map ModuleName PackageImportEvidence
 pprPackageImports = ownedPprPackageImports
 
+pprNativeInputBasis :: PreparedPipelineResult -> StageNativeInputBasis
+pprNativeInputBasis = ownedPprNativeInputBasis
+
 pprCandidateAdmissions :: PreparedPipelineResult -> [AdmittedSourceCandidate]
 pprCandidateAdmissions = ownedPprCandidateAdmissions
 
 pprOriginalBindings :: PreparedPipelineResult -> Map.Map Name SymbolIdentity
-pprOriginalBindings = ownedPprOriginalBindings
+pprOriginalBindings = basisOriginalBindings . pprNativeInputBasis
 
 pprOriginalReferences :: PreparedPipelineResult -> Map.Map SymbolIdentity WorldOriginalReference
-pprOriginalReferences = ownedPprOriginalReferences
+pprOriginalReferences = basisWorldOriginalReferences . pprNativeInputBasis
 
 pprReuseContext :: PreparedPipelineResult -> ReuseContext
 pprReuseContext = ownedPprReuseContext
@@ -4558,6 +4564,7 @@ data CanonicalFrontendFailure
   | CandidateOriginalHomeMissing ModuleName
   | OriginalNativeHomeMissing Module
   | OriginalNativeInterfaceMismatch Module
+  | OriginalNativeInputOwnerConflict Module
   | OriginalNativeNameConflict Name
   | CandidateFrontendReplayRefused ModuleName
   | MissingFinalizedFacts ModuleName
@@ -4578,6 +4585,7 @@ instance Show CanonicalFrontendFailure where
     CandidateOriginalHomeMissing owner -> argument "CandidateOriginalHomeMissing" (showsPrec 11 owner)
     OriginalNativeHomeMissing owner -> renderGhc "OriginalNativeHomeMissing" owner
     OriginalNativeInterfaceMismatch owner -> renderGhc "OriginalNativeInterfaceMismatch" owner
+    OriginalNativeInputOwnerConflict owner -> renderGhc "OriginalNativeInputOwnerConflict" owner
     OriginalNativeNameConflict name -> renderGhc "OriginalNativeNameConflict" name
     CandidateFrontendReplayRefused owner -> argument "CandidateFrontendReplayRefused" (showsPrec 11 owner)
     MissingFinalizedFacts owner -> argument "MissingFinalizedFacts" (showsPrec 11 owner)
@@ -5383,8 +5391,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     productInterfacesRef <- liftIO (newIORef Map.empty)
     finalizedModulesRef <- liftIO (newIORef Map.empty)
     acquiredCanonicalOriginalsRef <- liftIO (newIORef Map.empty)
-    actualOriginalNamesRef <- liftIO (newIORef Map.empty)
-    actualOriginalReferencesRef <- liftIO (newIORef Map.empty)
+    worldNativeInputsRef <- liftIO (newIORef Map.empty)
+    nativeInputBasisRef <- liftIO (newIORef Nothing)
     loadedModulesRef <- liftIO (newIORef Map.empty)
     targetEnvironmentRef <- liftIO (newIORef Nothing)
     targetImportFrontendRef <- liftIO (newIORef Nothing)
@@ -6421,8 +6429,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             , isNothing (nullaryWorkerConstructor identifier)
             , let identity = preparedRootIdentity identifier
             , identity `Set.member` nativeBinders])
-        availableOriginalBindings env = do
-          actualNames <- readIORef actualOriginalNamesRef
+        availableNativeInputBasis env sourceOwners = do
+          worldBindings <- readIORef worldNativeInputsRef
           candidateBindings <- forM (Map.toAscList acceptedCandidates) $ \(name, admission) -> do
             home <- maybe (throwIO (CandidateOriginalHomeMissing name)) pure
               (lookupHpt (hsc_HPT env) name)
@@ -6434,19 +6442,46 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     , binder <- candidateGroupBinders group]
             unless (mi_module (hm_iface home) == owner) $
               throwIO (CandidateInterfaceBytesMismatch name)
-            originalInterfaceBindings env owner (candidateInterfaceSha256 candidate) nativeBinders
+            bindings <- originalInterfaceBindings env owner (candidateInterfaceSha256 candidate) nativeBinders
+            let groups = Map.fromList [(binder,group) | group <- candidateGroups candidate
+                  , binder <- candidateGroupBinders group]
+            Map.traverseWithKey (\name identity -> case Map.lookup identity groups of
+              Nothing -> throwIO (OriginalNativeNameConflict name)
+              Just group -> pure (identity,CandidateNativeInput admission group)) bindings
           nativeBindings <- forM
-            [original | scope <- maybe [] pure (pvExactScope variant)
-              , original <- scopeAvailableOriginalProducts scope] $ \original -> do
+            [(scope,original) | scope <- maybe [] pure (pvExactScope variant)
+              , original <- scopeAvailableOriginalProducts scope] $ \(scope,original) -> do
             let owner = mkModule (stringToUnit (originalUnit original)) (mkModuleName (originalModule original))
                 nativeBinders = Set.fromList
                   [binder | group <- originalGroups original, binder <- originalBinders group]
-            originalInterfaceBindings env owner (originalIfaceSha256 original) nativeBinders
-          foldM (\known bindings -> do
-            forM_ (Map.toAscList bindings) $ \(name,identity) ->
-              forM_ (Map.lookup name known) $ \previous -> unless (previous == identity)
-                (throwIO (OriginalNativeNameConflict name))
-            pure (Map.union known bindings)) (pvWorldOriginalBindings variant) (actualNames : candidateBindings ++ nativeBindings)
+            bindings <- originalInterfaceBindings env owner (originalIfaceSha256 original) nativeBinders
+            let groups = Map.fromList [(binder,group) | group <- originalGroups original
+                  , binder <- originalBinders group]
+            Map.traverseWithKey (\name identity -> case Map.lookup identity groups of
+              Nothing -> throwIO (OriginalNativeNameConflict name)
+              Just group -> pure (identity,ExactNativeInput scope original group)) bindings
+          unless (Map.null (pvWorldOriginalBindings variant)) $
+            throwIO (userError "prior native bindings require their certified backing")
+          selected <- foldM (\known bindings -> do
+            forM_ (Map.keys bindings) $ \name -> when (Map.member name known)
+              (throwIO (OriginalNativeNameConflict name))
+            pure (Map.union known bindings)) worldBindings (candidateBindings ++ nativeBindings)
+          let moduleRows =
+                [(ms_mod (admittedCandidateSummary admission), CandidateNativeModule admission)
+                  | admission <- Map.elems acceptedCandidates]
+                ++ [(mkModule (stringToUnit (originalUnit original)) (mkModuleName (originalModule original)),
+                    ExactNativeModule scope original)
+                  | scope <- maybe [] pure (pvExactScope variant)
+                  , original <- scopeAvailableOriginalProducts scope]
+                ++ [(owner, WorldOriginalNativeModule reference)
+                  | (owner,references) <- Map.toAscList nativeOriginalInputs
+                  , reference <- Set.toAscList references]
+          moduleOwners <- foldM (\known (owner,backing) -> do
+            when (Map.member owner known || owner `Set.member` sourceOwners)
+              (throwIO (OriginalNativeInputOwnerConflict owner))
+            pure (Map.insert owner backing known)) Map.empty moduleRows
+          pure (StageNativeInputBasis selected moduleOwners
+            (Map.fromList (maybe [] canonicalOriginalInputEntries canonicalOriginalInputs)))
         retainLoaded pending iface = do
           unless (mi_module iface == ms_mod (pendingSummary pending)) $
             throwIO LoadedFinalizationOwnerMismatch
@@ -6993,16 +7028,19 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                             [loadedFinalized (payloadLoaded summary (gmePayload entry))]
                           HydratedObservation{} -> []
                           CanonicalObservation{} -> []]
-                    bindings = concatMap (cg_binds . finalizedTidyGuts) finalized
-                dependencies <- preparedExecutableDependencies env bindings (freeIdsOfBinds bindings)
-                let identifiers = filter (isNothing . nullaryWorkerConstructor) dependencies
+                identifiers <- fmap concat $ forM (Map.keys nativeOriginalInputs) $ \owner -> do
+                  home <- maybe (throwIO (OriginalNativeHomeMissing owner)) pure
+                    (lookupHpt (hsc_HPT env) (moduleName owner))
+                  unless (mi_module (hm_iface home) == owner) $
+                    throwIO (OriginalNativeInterfaceMismatch owner)
+                  pure [identifier | identifier <- typeEnvIds (md_types (hm_details home))
+                    , nameModule_maybe (idName identifier) == Just owner
+                    , isNothing (nullaryWorkerConstructor identifier)]
                 selected <- fmap catMaybes $ forM identifiers $ \identifier -> do
                   reference <- referenceForName (idName identifier)
                   pure ((\value -> (idName identifier,preparedRootIdentity identifier,value)) <$> reference)
-                let names = Map.fromList [(name,identity) | (name,identity,_) <- selected]
-                    references = Map.fromList [(identity,reference) | (_,identity,reference) <- selected]
-                writeIORef actualOriginalNamesRef names
-                writeIORef actualOriginalReferencesRef references
+                writeIORef worldNativeInputsRef (Map.fromList
+                  [(name,(identity,WorldOriginalNativeInput reference)) | (name,identity,reference) <- selected])
                 writeIORef preparedSiblingsRef (Map.unions (map resolvePreparedSiblings
                   [cg_binds (finalizedTidyGuts product) | product <- finalized]))
               acquirePreparationEnvironment observations = do
@@ -7038,28 +7076,26 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   _ -> pure ()
                 liftIO (emitReuseComplete timing reuseContext SiteWitness)
                 pure (siteEnvironment,preparedNormallyReusable,preparedReusable,selectedObservations)
-              acquireCompletion observations tasks = case completionFactoryFor selection of
-                Nothing -> pure (PreparedModuleObserver (\_ -> pure ()) (\_ -> pure ()))
-                Just factory -> do
-                  env <- getSession
-                  interfaces <- liftIO (readIORef productInterfacesRef)
-                  siblings <- liftIO (readIORef preparedSiblingsRef)
-                  externalBindings <- liftIO (availableOriginalBindings env)
-                  recovery <- liftIO (readIORef completionRecoveryRef)
-                  acquiredCanonical <- liftIO (readIORef acquiredCanonicalOriginalsRef)
-                  let taskNames = Set.fromList (map fst tasks)
-                      sourceOwners = Set.fromList
-                        [ ms_mod summary | observation <- observations
-                        , let summary = observationSummary observation
-                        , ms_mod_name summary `Set.member` taskNames ]
-                      -- Native availability and exact compiler Names come
-                      -- from the same issued selection, including prior World
-                      -- Originals. Neither projection selects runtime roots.
-                      externalOriginals = Set.fromList (Map.elems externalBindings)
-                      inputs = PreparedModuleCompletionInputs recovery sourceOwners siblings externalOriginals externalBindings reuseContext selectedCanonicalInterfaces
-                        canonicalOriginalInputs acquiredCanonical
-                  liftIO (factory (env {hsc_logger = loweringLogger}) interfaces
-                    targetOwner (pvExactScope variant) inputs)
+              acquireCompletion observations tasks = do
+                env <- getSession
+                let taskNames = Set.fromList (map fst tasks)
+                    sourceOwners = Set.fromList
+                      [ ms_mod summary | observation <- observations
+                      , let summary = observationSummary observation
+                      , ms_mod_name summary `Set.member` taskNames ]
+                nativeInputs <- liftIO (availableNativeInputBasis env sourceOwners)
+                liftIO (writeIORef nativeInputBasisRef (Just nativeInputs))
+                case completionFactoryFor selection of
+                  Nothing -> pure (PreparedModuleObserver (\_ -> pure ()) (\_ -> pure ()))
+                  Just factory -> do
+                    interfaces <- liftIO (readIORef productInterfacesRef)
+                    siblings <- liftIO (readIORef preparedSiblingsRef)
+                    recovery <- liftIO (readIORef completionRecoveryRef)
+                    acquiredCanonical <- liftIO (readIORef acquiredCanonicalOriginalsRef)
+                    let inputs = PreparedModuleCompletionInputs recovery sourceOwners siblings nativeInputs reuseContext selectedCanonicalInterfaces
+                          acquiredCanonical
+                    liftIO (factory (env {hsc_logger = loweringLogger}) interfaces
+                      targetOwner (pvExactScope variant) inputs)
               lowerTasks preparedNormallyReusable observer tasks = liftIO $ timePhase timing "prepared_graph" $ do
                 let summariesByName = Map.fromList [(ms_mod_name summary,summary) | summary <- summaries]
                     lower attempt input = do
@@ -7675,6 +7711,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             exactCompilation <- liftIO completeActualImports
             capturedDependencies <- liftIO (preparedDependencies variant dependencies exactCompilation)
             acquiredCanonicalOriginals <- liftIO (readIORef acquiredCanonicalOriginalsRef)
+            nativeInputs <- liftIO (readIORef nativeInputBasisRef) >>= maybe
+              (liftIO (fail "prepared completion has no issued native input basis")) pure
             pure PreparedPipelineResult
               { ownedPprPipelineResult = result
               , ownedPprModules = modules
@@ -7682,9 +7720,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               , ownedPprProductInterfaces = productInterfaces
               , ownedPprFinalizedModules = finalizedModules
               , ownedPprPackageImports = packageRoots
+              , ownedPprNativeInputBasis = nativeInputs
               , ownedPprCandidateAdmissions = []
-              , ownedPprOriginalReferences = Map.empty
-              , ownedPprOriginalBindings = Map.empty
               , ownedPprReuseContext = reuseContext
               , ownedPprCanonicalOriginalInputs = canonicalOriginalInputs
               , ownedPprAcquiredCanonicalOriginals = acquiredCanonicalOriginals
@@ -7694,11 +7731,11 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             valid <- liftIO $ revalidateAcceptedCandidates (ownedPrHscEnv result) (Map.elems acceptedCandidates)
             when (not valid) $ liftIO $ ioError $ userError
               "accepted module candidate changed before artifact publication"
-            originalBindings <- liftIO (availableOriginalBindings (ownedPrHscEnv result))
-            originalReferences <- liftIO (readIORef actualOriginalReferencesRef)
             exactCompilation <- liftIO completeActualImports
             capturedDependencies <- liftIO (preparedDependencies variant dependencies exactCompilation)
             acquiredCanonicalOriginals <- liftIO (readIORef acquiredCanonicalOriginalsRef)
+            nativeInputs <- liftIO (readIORef nativeInputBasisRef) >>= maybe
+              (liftIO (fail "prepared completion has no issued native input basis")) pure
             pure PreparedPipelineResult
               { ownedPprPipelineResult = result
               , ownedPprModules = modules
@@ -7706,9 +7743,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               , ownedPprProductInterfaces = productInterfaces
               , ownedPprFinalizedModules = finalizedModules
               , ownedPprPackageImports = packageRoots
+              , ownedPprNativeInputBasis = nativeInputs
               , ownedPprCandidateAdmissions = Map.elems acceptedCandidates
-              , ownedPprOriginalReferences = originalReferences
-              , ownedPprOriginalBindings = originalBindings
               , ownedPprReuseContext = reuseContext
               , ownedPprCanonicalOriginalInputs = canonicalOriginalInputs
               , ownedPprAcquiredCanonicalOriginals = acquiredCanonicalOriginals
@@ -7788,8 +7824,6 @@ captureDependencySources graph = do
 -- source bytes, negative home selections, GHC's own recompilation decision,
 -- and every interface in a closed home dependency set must agree in this
 -- transaction before any source module can be skipped.
-data CandidateLoading = CandidateInterfaceOnly | CandidateLoadForExecution
-  deriving (Eq, Show)
 
 candidateInputBody :: ModuleCandidate -> FilePath -> String -> Int -> IO ArtifactBytes
 candidateInputBody candidate path sha bound = case candidateInputCustody candidate of
@@ -7802,13 +7836,6 @@ candidateInputBody candidate path sha bound = case candidateInputCustody candida
     when (BS.length bytes > bound) (fail "fresh candidate input exceeds its artifact bound")
     pure (captureArtifactBytes bytes)
 
-data AdmittedSourceCandidate = AdmittedSourceCandidate
-  { admittedCandidateOriginal :: ModuleCandidate
-  , admittedCandidateRoots :: PackageImportEvidence
-  , admittedCandidateLoading :: CandidateLoading
-  , admittedCandidateProof :: CanonicalInterfaceProof
-  , admittedCandidateSummary :: ModSummary
-  }
 
 data CandidateAdmissionReason
   = CandidateManifestDecode | CandidateMissingSummary | CandidateMissingNode

@@ -1,5 +1,7 @@
 module SourceBootCases where
 
+import Tidepool.StageNativeInventory (NativeInventoryError(..))
+import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.RequestCompletion (finishCompletion)
 import Tidepool.CompilerRequest
   ( BoundCompilerRequest, withBoundCompilerRequest, boundRequestExactScope, withBoundExactInterfaceTransaction
@@ -156,7 +158,7 @@ import Tidepool.ExecutionProjection
   , ReferenceFact(..), preparedModuleReferenceFacts, preparedRootIdentity, projectPrepared
   , projectRawOriginalHomeModuleProducts, rawOriginalProductBinders, rawOriginalProductDemands )
 import Tidepool.ExecutionProjection (packageTargetGroups, packageTargetLocalHomeBindings, projectedPackageModule, projectedPackageInterfaceBody)
-import Tidepool.ExecutionProjection (resolveTextPackageUnit, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions)
+import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions)
 import Tidepool.PreparedStg
   ( newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
   , acquirePreparedModuleWithSiteEnvironment, resolvePreparedSiteEnvironment
@@ -437,10 +439,10 @@ nativeGraphSchedulingEquality = withTiming $ withScratch $ \work -> do
       rawFacts modules = Map.fromList
         [(pmModule prepared, (rawOriginalProductBinders raw, rawOriginalProductDemands raw))
         | prepared <- modules
-        , let raw = projectRawOriginalHomeModuleProducts env interfaces context prepared]
+        , let raw = projectRawOriginalHomeModuleProducts (pprNativeInputBasis produced) env interfaces context prepared]
       referenceFacts = rawFacts originals
       referenceOutcomes modules = preparedModuleProductOutcomes
-        (projectOriginalHomeModuleProducts env interfaces context Set.empty (sortOn pmModule modules))
+        (projectOriginalHomeModuleProducts (pprNativeInputBasis produced) env interfaces context Set.empty (sortOn pmModule modules))
       ownerDemands name = maybe Set.empty snd
         (Map.lookup (mkModule (stringToUnit "main") (mkModuleName name)) referenceFacts)
       shared = SymbolIdentity "main" "ScheduleShared" "value" "shared" Nothing
@@ -460,7 +462,7 @@ nativeGraphSchedulingEquality = withTiming $ withScratch $ \work -> do
           workers <- newMVar Set.empty
           releaseFirst <- newEmptyMVar
           let inputs = PreparedModuleCompletionInputs Nothing
-                (Set.fromList (map pmModule queue)) siblings Set.empty Map.empty (ReuseContext 0 "scheduling-fixture") Map.empty Nothing Map.empty
+                (Set.fromList (map pmModule queue)) siblings (pprNativeInputBasis produced) (ReuseContext 0 "scheduling-fixture") Map.empty Map.empty
               firstOwner = pmModule (head queue)
               secondOwner = pmModule (queue !! 1)
           (observer,worklist) <- observeOriginalProjectionWithRecovery rawCache bodyCache executor
@@ -2477,17 +2479,17 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
       entryOwner = mkModule (stringToUnit "main") (mkModuleName "OriginalTextConsumer")
       requestOwner = mkModule (stringToUnit "main") (mkModuleName "OriginalTextRequest")
   context <- prepareCompilerProjectionContext produced Map.empty entryOwner "sitedResult" [] Nothing
-  (modules, _) <- prepareOriginalProducts env Nothing interfaces context Set.empty (pprModules produced)
+  (modules, _) <- prepareOriginalProducts (pprNativeInputBasis produced) env Nothing interfaces context Set.empty (pprModules produced)
   -- Both runs lower the same issued prepared inputs through independent caches.
   -- The timing-disabled production result supplies the semantic comparison.
   disabledCache <- newOriginalProjectionCollector
   disabled <- bracket (lookupEnv "TIDEPOOL_TIMING")
     (maybe (unsetEnv "TIDEPOOL_TIMING") (setEnv "TIDEPOOL_TIMING")) $ \_ -> do
       setEnv "TIDEPOOL_TIMING" "0"
-      forM modules (projectCachedOriginalHomeModuleProducts disabledCache env interfaces context)
+      forM modules (projectCachedOriginalHomeModuleProducts (pprNativeInputBasis produced) disabledCache env interfaces context)
   cache <- newOriginalProjectionCollector
-  cold <- forM modules (projectCachedOriginalHomeModuleProducts cache env interfaces context)
-  warm <- forM modules (projectCachedOriginalHomeModuleProducts cache env interfaces context)
+  cold <- forM modules (projectCachedOriginalHomeModuleProducts (pprNativeInputBasis produced) cache env interfaces context)
+  warm <- forM modules (projectCachedOriginalHomeModuleProducts (pprNativeInputBasis produced) cache env interfaces context)
   unless (not (null cold) && all (not . fst) cold && all fst warm) $
     fail "original constructor control did not exercise fresh lowering and every warm cache hit"
   let settled rows withdrawn = fst (settleOriginalHomeModuleProductsWithoutOwners env Set.empty withdrawn (map snd rows))
@@ -2714,8 +2716,8 @@ originalPackageProjection = withScratch $ \work -> do
         , not (isHomeUnit (hsc_home_unit env) (moduleUnit owner))]
       retained = context { projectionRetainedGenerations = Map.fromList [(identity,0) | identity <- packages] }
       executable = preparedModuleProductOutcomes (projectPreparedModuleProducts retained modules)
-      sourceProducts = preparedModuleProductOutcomes (projectOriginalHomeModuleProducts env (pprProductInterfaces original) retained mempty modules)
-      coldProducts = preparedModuleProductOutcomes (projectOriginalHomeModuleProducts env (pprProductInterfaces original) context mempty modules)
+      sourceProducts = preparedModuleProductOutcomes (projectOriginalHomeModuleProducts (pprNativeInputBasis original) env (pprProductInterfaces original) retained mempty modules)
+      coldProducts = preparedModuleProductOutcomes (projectOriginalHomeModuleProducts (pprNativeInputBasis original) env (pprProductInterfaces original) context mempty modules)
       globals outcomes = [global | (_,Right groups) <- outcomes, group <- groups
         , global <- projectedGlobals (projectedBody group)]
       packageSet = Set.fromList packages
@@ -2741,7 +2743,7 @@ originalPackageProjection = withScratch $ \work -> do
         value = SymbolIdentity "main" "Tidepool.Session.Val.G7" "value" "liveValue" Nothing
         live = retained {projectionRetainedGenerations=Map.union (Map.fromList [(home,generation),(value,generation)])
           (projectionRetainedGenerations retained)}
-        homeProducts = preparedModuleProductOutcomes (projectOriginalHomeModuleProducts env (pprProductInterfaces original) live mempty modules)
+        homeProducts = preparedModuleProductOutcomes (projectOriginalHomeModuleProducts (pprNativeInputBasis original) env (pprProductInterfaces original) live mempty modules)
     forM_ [home,value] $ \identity ->
       unless (any (\global -> globalIdentity global == identity && globalRequiredGeneration global == Just generation)
           (globals homeProducts)) $
@@ -2752,14 +2754,14 @@ originalPackageProjection = withScratch $ \work -> do
   let
       supportOwner = mkModule (moduleUnit (mi_module supportInterface)) supportName
       fallback map' = lookup supportOwner
-        (preparedModuleProductOutcomes (projectOriginalHomeModuleProducts env map' retained mempty modules))
+        (preparedModuleProductOutcomes (projectOriginalHomeModuleProducts (pprNativeInputBasis original) env map' retained mempty modules))
   unless (fallback (Map.delete supportName paired) == lookup supportOwner executable
       && fallback (Map.insert supportName
         (set_mi_module (mkModule (stringToUnit "wrong-home-unit") supportName) supportInterface) paired)
           == lookup supportOwner executable) $
     fail "missing or wrong-unit native interface granted original product purpose"
   let incomplete = [prepared {preparedCoverage=ExactBodySubset} | prepared <- modules]
-      conservative = preparedModuleProductOutcomes (projectOriginalHomeModuleProducts env paired retained mempty incomplete)
+      conservative = preparedModuleProductOutcomes (projectOriginalHomeModuleProducts (pprNativeInputBasis original) env paired retained mempty incomplete)
   unless (any (isJust . globalRequiredGeneration) (globals conservative)) $
     fail "incomplete prepared coverage acquired generation-free original package requirements"
   target <- either (fail . show) pure (projectPrepared retained modules)
@@ -2836,7 +2838,7 @@ originalPackageCohort coreRoot output = do
       retained = context {projectionRetainedGenerations=Map.fromSet (const 0) packages}
       executable = preparedModuleProductOutcomes (projectPreparedModuleProducts retained modules)
       products = preparedModuleProductOutcomes
-        (projectOriginalHomeModuleProducts env (pprProductInterfaces original) retained mempty modules)
+        (projectOriginalHomeModuleProducts (pprNativeInputBasis original) env (pprProductInterfaces original) retained mempty modules)
       globals groups = [global | group <- groups, global <- projectedGlobals (projectedBody group)]
       names = ["Tidepool.Data.Time","Tidepool.FilePath","Tidepool.QQ.Fmt.Runtime","Tidepool.Prelude","Tidepool.Effects.Core"]
   forM_ names $ \name -> do
@@ -3683,7 +3685,7 @@ originalProjectionProductsWithRequest compiler work request = do
         (TargetDescriptor X86_64 LittleEndian 64 64 "sysv64" []) Map.empty Map.empty
         known [] Nothing Nothing Nothing Nothing
       consumerOutcome externalBinders = lookup (pmModule consumer)
-        (preparedModuleProductOutcomes (projectOriginalHomeModuleProducts pairedEnv
+        (preparedModuleProductOutcomes (projectOriginalHomeModuleProducts (pprNativeInputBasis paired) pairedEnv
           pairedInterfaces pairedContext externalBinders [consumer]))
   case consumerOutcome mempty of
     Just (Left (UnavailableOriginalHomeDependencies missing))
@@ -3696,7 +3698,7 @@ originalProjectionProductsWithRequest compiler work request = do
           other -> fail (ownerKind ++ " owner did not preserve its dependent product: " ++ show other)
   let incompleteModules = filter ((/= pmModule provider) . pmModule) (pprModules paired)
       incompleteProductContext =
-        projectOriginalHomeModuleProducts pairedEnv pairedInterfaces pairedContext mempty incompleteModules
+        projectOriginalHomeModuleProducts (pprNativeInputBasis paired) pairedEnv pairedInterfaces pairedContext mempty incompleteModules
       incompleteProducts = preparedModuleProductOutcomes incompleteProductContext
       availableOf productContext = Set.fromList
         [binder | (_,Right groups) <- preparedModuleProductOutcomes productContext
@@ -3731,7 +3733,7 @@ originalProjectionProductsWithRequest compiler work request = do
   unless (requireOriginalExecutableGlobals pairedEnv (Set.union providerBinders incompleteBinders)
       (programGlobals badProgram) == Right ()) $
     fail "native original binding census did not satisfy the emitted home demand"
-  let completeProducts = projectOriginalHomeModuleProducts pairedEnv pairedInterfaces
+  let completeProducts = projectOriginalHomeModuleProducts (pprNativeInputBasis paired) pairedEnv pairedInterfaces
         pairedContext mempty (pprModules paired)
   unless (requireOriginalExecutableGlobals pairedEnv (availableOf completeProducts)
       (programGlobals badProgram) == Right ()) $
@@ -3747,7 +3749,7 @@ originalProjectionProductsWithRequest compiler work request = do
     (retainedOriginalInterfaces paired) captureDirectory
   currentContext <- prepareCompilerProjectionContext paired Map.empty (pmModule consumer)
     "usesGood" ["auxiliary"] Nothing
-  (_,rawContext) <- prepareOriginalProducts pairedEnv Nothing pairedInterfaces
+  (_,rawContext) <- prepareOriginalProducts (pprNativeInputBasis paired) pairedEnv Nothing pairedInterfaces
     currentContext Set.empty (pprModules paired)
   let requestDirectory = work </> "request-original-products"
   createDirectory requestDirectory
@@ -4003,7 +4005,7 @@ originalProjectionProductsWithRequest compiler work request = do
   (withCompilerExecutor (const (pure ())) serialCompilerExecutionGrant >=> finishCompletion) $ \executor -> do
     let inputs = PreparedModuleCompletionInputs Nothing
           (Set.fromList (map pmModule (pprModules paired)))
-          (Map.unions (map pmSitedSiblings (pprModules paired))) Set.empty Map.empty (ReuseContext 0 "fixture") (prCanonicalInterfaceAdmissions (pprPipelineResult paired)) Nothing Map.empty
+          (Map.unions (map pmSitedSiblings (pprModules paired))) (pprNativeInputBasis paired) (ReuseContext 0 "fixture") (prCanonicalInterfaceAdmissions (pprPipelineResult paired)) Map.empty
         completionOrder = [consumer,ownerModule,provider,independent]
     (observer,pendingWorklist) <- observeOriginalProjectionWithRecovery pendingRawCache
       pendingBodyCache executor Map.empty [] Nothing pairedEnv pairedInterfaces
@@ -4041,7 +4043,7 @@ originalProjectionProductsWithRequest compiler work request = do
   capturedContext <- prepareCompilerProjectionContext captured Map.empty (pmModule consumer)
     "usesGood" [] Nothing
   let capturedEnv = prHscEnv (pprPipelineResult captured)
-      demand executor = prepareOriginalProductsWithCache bodyCache (Just rawCache) executor
+      demand executor = prepareOriginalProductsWithCache (pprNativeInputBasis captured) bodyCache (Just rawCache) executor
         capturedEnv (Just capturedScope) (pprProductInterfaces captured) capturedContext
         Set.empty (pprModules captured)
       recoveredIdentities originals = fmap Map.fromList $ forM
@@ -4060,7 +4062,7 @@ originalProjectionProductsWithRequest compiler work request = do
       [value] -> pure value
       _ -> fail "raw cache control requires its actual source target"
     let unrelated = SymbolIdentity "main" "UnrelatedNewCell" "value" "fresh" Nothing
-        projectRaw chosen = projectCachedOriginalHomeModuleProducts rawCache capturedEnv
+        projectRaw chosen = projectCachedOriginalHomeModuleProducts (pprNativeInputBasis captured) rawCache capturedEnv
           (pprProductInterfaces captured) chosen capturedConsumer
     (unrelatedHit,_) <- projectRaw (capturedContext
       {projectionRetainedGenerations=Map.singleton unrelated 1})
@@ -4070,7 +4072,7 @@ originalProjectionProductsWithRequest compiler work request = do
       fail "raw original cache missed unrelated inventory growth or reused a changed demanded generation"
     let inputs = PreparedModuleCompletionInputs Nothing
           (Set.fromList (map pmModule (pprModules captured)))
-          (Map.unions (map pmSitedSiblings (pprModules captured))) Set.empty Map.empty (ReuseContext 0 "fixture") (scopeCanonicalInterfaces capturedScope) Nothing Map.empty
+          (Map.unions (map pmSitedSiblings (pprModules captured))) (pprNativeInputBasis captured) (ReuseContext 0 "fixture") (scopeCanonicalInterfaces capturedScope) Map.empty
     (observer,earlyWorklist) <- observeOriginalProjectionWithRecovery rawCache bodyCache executor
       Map.empty [] Nothing capturedEnv (pprProductInterfaces captured) (pmModule consumer)
       (Just capturedScope) inputs
@@ -4282,7 +4284,7 @@ candidateRequestSitedSiblingsAt work = do
     fail "body-disable calibration displaced the normal completed original"
   fullRaw <- newOriginalProjectionCollector
   fullContext <- prepareCompilerProjectionContext original Map.empty fullOwner "result" [] Nothing
-  let rawFor prepared = projectCachedOriginalHomeModuleProducts fullRaw fullEnv
+  let rawFor prepared = projectCachedOriginalHomeModuleProducts (pprNativeInputBasis original) fullRaw fullEnv
         (pprProductInterfaces original) fullContext prepared
   (coldRawHit,_) <- rawFor cold
   (changedRawHit,_) <- rawFor changed
@@ -4563,12 +4565,34 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
             (tcg_mod (prTargetTcGblEnv result)) "__result" [] Nothing
           unless (projectionCurrentOriginals context == actual) $
             fail "accepted native original Names disappeared at the projection boundary"
+          when (expected == 42) $ do
+            helperPrepared <- case [prepared | prepared <- pprModules original
+                , moduleName (pmModule prepared) == helper] of
+              [prepared] -> pure prepared
+              _ -> fail "genuine candidate fixture lost its original prepared owner"
+            originalContext <- prepareCompilerProjectionContext original Map.empty
+              (pmModule helperPrepared) "__result" [] Nothing
+            let projectWith basis = projectOriginalHomeModuleProducts basis
+                  (prHscEnv (pprPipelineResult original)) (pprProductInterfaces original)
+                  originalContext Set.empty [helperPrepared]
+                control = projectWith (pprNativeInputBasis original)
+                crossed = projectWith (pprNativeInputBasis reused)
+                emitted = Set.fromList [binder | (_,Right groups) <- preparedModuleProductOutcomes control
+                  , group <- groups, binder <- projectedBinders group]
+                refusesImported omission = case omittedOriginalReason omission of
+                  ProjectionFailed (NativeInventoryProjectionError (ImportedModuleCannotEmitHome owner)) ->
+                    owner == pmModule helperPrepared
+                  _ -> False
+            unless (not (Set.null (emitted `Set.intersection` supported))) $
+              fail "home projection control did not emit the authenticated candidate's original group"
+            unless (any (any refusesImported . snd) (preparedModuleProductOmissions crossed)) $
+              fail "HOME lowering reissued an admitted borrowed candidate as a local group"
           let output = work </> ("candidate-current-originals-" ++ show expected)
               env = prHscEnv result
           createDirectoryIfMissing True output
           originals <- newOriginalInterfaceArtifacts env (pprFinalizedModules reused)
             (retainedOriginalInterfaces reused) output
-          (_, products) <- prepareOriginalProducts env
+          (_, products) <- prepareOriginalProducts (pprNativeInputBasis reused) env
             (compilationScope <$> preparedExactCompilation reused) (pprProductInterfaces reused)
             context supported (pprModules reused)
           issuedProducts <- admitCurrentOriginalProducts originals output reused products

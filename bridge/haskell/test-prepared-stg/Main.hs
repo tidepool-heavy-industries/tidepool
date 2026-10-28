@@ -1,5 +1,6 @@
 module Main (main, tests) where
 
+import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.PreparedStg.Internal (PreparedModule(..))
 import Tidepool.Test.Runner (TestTree, runTests, testCase, testGroup)
 
@@ -996,7 +997,7 @@ verifyRecoveredTypedPreparation dir = do
         , Projection.projectionTextUnit = Nothing
         }
       interfaces = Map.map (hm_iface . finalizedHomeModInfo) (pprFinalizedModules result)
-      products = Projection.projectOriginalHomeModuleProducts env interfaces context mempty
+      products = Projection.projectOriginalHomeModuleProducts (pprNativeInputBasis result) env interfaces context mempty
         (pprModules result)
       intrinsicRefused omission = case Projection.omittedOriginalReason omission of
         Projection.ProjectionFailed Projection.UnelaboratedCompilerIntrinsic{} -> True

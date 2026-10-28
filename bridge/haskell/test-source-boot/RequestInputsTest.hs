@@ -4,6 +4,7 @@
 
 module RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
+import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
@@ -2723,7 +2724,7 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
                     directory = rootB </> "carried-original-demand"
                 createDirectory directory
                 projection <- prepareCompilerProjectionContext current Map.empty owner scaffoldTargetName [] Nothing
-                (_,raw) <- prepareOriginalProductsWithCacheAndReuse (Just (pprReuseContext current))
+                (_,raw) <- prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis current) (Just (pprReuseContext current))
                   (compilerPreparedBodies recovery) (Just (compilerOriginalProjections recovery)) executor
                   (Just inputs) environment (compilationScope <$> preparedExactCompilation current)
                   (pprProductInterfaces current) projection (Map.keysSet references) (pprModules current)
@@ -3848,7 +3849,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                   captureDirectory = metadataDirectory </> "name-projection-control"
                               createDirectory captureDirectory
                               projection <- prepareCompilerProjectionContext prepared Map.empty owner scaffoldTargetName [] Nothing
-                              (_,rawProducts) <- prepareOriginalProductsWithCacheAndReuse (Just (pprReuseContext prepared))
+                              (_,rawProducts) <- prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
                                 (compilerPreparedBodies recovery) (Just (compilerOriginalProjections recovery)) actualExecutor
                                 (Just inputs) environment (compilationScope <$> preparedExactCompilation prepared)
                                 (pprProductInterfaces prepared) projection Set.empty (pprModules prepared)
@@ -4573,7 +4574,7 @@ compilerTimingRoundtrip = withTiming $ withScratch $ \work -> do
           cache <- newPreparedBodyCache
           context <- prepareCompilerProjectionContext prepared Map.empty
             (mkModule (stringToUnit "main") (mkModuleName owner)) "__original_projection" [] Nothing
-          void $ prepareOriginalProductsWithCacheAndReuse (Just (pprReuseContext prepared))
+          void $ prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
             cache Nothing executor Nothing (prHscEnv (pprPipelineResult prepared)) Nothing
             (pprProductInterfaces prepared) context Set.empty (pprModules prepared)
     plain <- runPipelineSessionSelected

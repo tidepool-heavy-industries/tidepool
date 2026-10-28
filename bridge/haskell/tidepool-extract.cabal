@@ -116,6 +116,8 @@ library tidepool-extract-internal
     Tidepool.Metadata
     Tidepool.ModuleCandidates
     Tidepool.OriginalProductRoots
+    Tidepool.StageNativeInventory
+    Tidepool.StageNativeInventory.Internal
     Tidepool.PlannedDeclaration
     Tidepool.PackageWitness
     Tidepool.CertifiedProducts

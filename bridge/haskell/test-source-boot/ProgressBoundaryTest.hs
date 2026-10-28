@@ -14,6 +14,7 @@ import GHC.Unit.Module (moduleName, moduleNameString)
 import System.Directory (createDirectoryIfMissing, copyFile, createDirectory, getTemporaryDirectory, removeDirectoryRecursive, removeFile)
 import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
+import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.EffectSchema (YieldSite(..), SiteType(..))
 import Tidepool.GhcPipeline
   ( prHscEnv, PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules
@@ -85,7 +86,7 @@ progressBoundaryChecks effects = bracket scratch removeDirectoryRecursive $ \wor
         (TargetDescriptor X86_64 LittleEndian 64 64 "sysv64" []) Map.empty Map.empty
         (SymbolIdentity "main" "ProgressBoundary" "value" "safeSibling" Nothing)
         [] Nothing Nothing Nothing Nothing
-      products = projectOriginalHomeModuleProducts
+      products = projectOriginalHomeModuleProducts (pprNativeInputBasis result)
         (prHscEnv (pprPipelineResult result)) (pprProductInterfaces result)
         context mempty (pprModules result)
       originalRefusals =
@@ -183,7 +184,7 @@ retainWatchReplyEvidence work result = do
           [] Nothing Nothing Nothing Nothing
         relevant owner = moduleNameString (moduleName owner) `elem`
           ["Tidepool.Agent.Watch.Internal", "WatchReplyEvidence"]
-        products = projectOriginalHomeModuleProducts environment (pprProductInterfaces result)
+        products = projectOriginalHomeModuleProducts (pprNativeInputBasis result) environment (pprProductInterfaces result)
           (context "registerSingle") mempty (pprModules result)
         outcomes = [(owner, outcome) | (owner, outcome) <- preparedModuleProductOutcomes products, relevant owner]
 

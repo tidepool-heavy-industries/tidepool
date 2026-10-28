@@ -4,6 +4,7 @@
 module ModuleProductRoundtripTest
   ( verifyModuleProductInterfaceRoundtrip, verifyOriginalProductCatalogue ) where
 
+import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.PreparedStg.Internal (PreparedModule(..))
 import Control.Monad (forM_, unless)
 import Control.Monad.IO.Class (liftIO)
@@ -338,7 +339,7 @@ verifyOriginalProductCatalogue work = do
         (program, _) <- prepareProjection (contextFor modul occurrence) modules
           >>= projectSelected
         pure program
-      products = projectOriginalHomeModuleProducts (prHscEnv (pprPipelineResult result))
+      products = projectOriginalHomeModuleProducts (pprNativeInputBasis result) (prHscEnv (pprPipelineResult result))
         (pprProductInterfaces result) context mempty (pprModules result)
       fresh =
         [ (unitString (moduleUnit owner), moduleNameString (moduleName owner),
@@ -379,7 +380,7 @@ verifyOriginalProductCatalogue work = do
     Left reason -> ioError (userError ("fresh safe original product closure failed: " ++ reason))
   originalInterfaces <- newOriginalInterfaceArtifacts (prHscEnv (pprPipelineResult result))
     (pprFinalizedModules result) [] directory
-  (originalModules, originalContext) <- Products.prepareOriginalProducts
+  (originalModules, originalContext) <- Products.prepareOriginalProducts (pprNativeInputBasis result)
     (prHscEnv (pprPipelineResult result)) Nothing (pprProductInterfaces result)
     context Set.empty (pprModules result)
   admitted <- Products.admitCurrentOriginalProducts originalInterfaces directory result originalContext

@@ -28,6 +28,10 @@ module Tidepool.CompilerProducts
   , currentReconciledOriginalProducts, currentOriginalGroupMetadata, lookupStageGroupMetadata, selectStageGroupMetadata
   ) where
 
+import Tidepool.StageNativeInventory
+  ( StageNativeInputBasis, basisOriginalBindings, basisOriginalBinders
+  , basisRecoverableCanonicalSource, homeModuleProjectionScope )
+import qualified Tidepool.StageNativeInventory.Internal as NativeInventory
 import Tidepool.RequestCompletion (finishCompletion)
 import Tidepool.CheckedCell (sealCheckedTypeWitness)
 import Tidepool.ConstructorIdentity (IssuedConstructor)
@@ -158,7 +162,7 @@ import Tidepool.PreparedStg
   , PreparedBodyCache, PreparedBodyReuse(..), newPreparedBodyCache, newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup, acquirePreparedModule )
 import Tidepool.CompilerExecution (CompilerExecutor, withCompilerExecutor, serialCompilerExecutionGrant, runCompilerTasks, runCompilerTasksWithAttempt)
 import Tidepool.HomeProducts
-  ( OriginalVersion, CanonicalOriginalInput, CanonicalOriginalInputs, validateCanonicalOriginalInputs, canonicalOriginalInputAdditions, canonicalOriginalVersion, lookupCanonicalOriginalInput
+  ( OriginalVersion, CanonicalOriginalInput, CanonicalOriginalInputs, validateCanonicalOriginalInputs, canonicalOriginalInputAdditions, canonicalOriginalInputEntries, canonicalOriginalVersion, lookupCanonicalOriginalInput
   , AdmittedFinalizedOriginal, admittedOriginalModule, admitCompiledCanonicalOriginal, CandidateCoreFailure(..)
   , admittedOriginalProof, admittedOriginalInterface, originalVersionLookup, originalVersionSeal )
 import Tidepool.FinalizedModule (finalizedHomeModInfo)
@@ -232,9 +236,9 @@ observeOriginalProjection completed retained auxiliaryRoots json
     environment interfaces owner _exact inputs = do
   baseContext <- prepareCompilerProjectionContextForEnvironment environment (completionCanonicalInterfaces inputs) retained owner
     "__original_projection" auxiliaryRoots json
-  let context = baseContext {projectionCurrentOriginals = completionExternalOriginalBindings inputs}
+  let context = baseContext {projectionCurrentOriginals = basisOriginalBindings (completionNativeInputBasis inputs)}
       observe prepared = do
-        _ <- projectCachedOriginalHomeModuleProducts completed environment interfaces context prepared
+        _ <- projectCachedOriginalHomeModuleProducts (completionNativeInputBasis inputs) completed environment interfaces context prepared
         pure ()
   pure (PreparedModuleObserver observe (\_ -> pure ()))
 
@@ -855,42 +859,41 @@ requireOriginalExecutableGlobals env available globals =
 -- Close emitted original home globals before adjudicating unavailable owners.
 -- Each defining owner is prepared once from its admitted complete Core pair.
 prepareOriginalProducts
-  :: HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
+  :: StageNativeInputBasis -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
   -> Set.Set SymbolIdentity -> [PreparedModule]
   -> IO ([PreparedModule], PreparedProductContext)
-prepareOriginalProducts env exact interfaces context external initial =
+prepareOriginalProducts basis env exact interfaces context external initial =
   (withCompilerExecutor (const (pure ())) serialCompilerExecutionGrant >=> finishCompletion) $ \executor ->
-    prepareOriginalProductsWithExecutor executor env exact interfaces context external initial
+    prepareOriginalProductsWithExecutor basis executor env exact interfaces context external initial
 
 prepareOriginalProductsWithExecutor
-  :: CompilerExecutor -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface
+  :: StageNativeInputBasis -> CompilerExecutor -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface
   -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
   -> IO ([PreparedModule], PreparedProductContext)
-prepareOriginalProductsWithExecutor = prepareOriginalProductsUsingCollector Nothing Nothing
+prepareOriginalProductsWithExecutor basis = prepareOriginalProductsUsingCollector basis Nothing Nothing
 
 prepareOriginalProductsWithCollector
-  :: OriginalProjectionCollector -> CompilerExecutor -> HscEnv -> Maybe ExactScope
+  :: StageNativeInputBasis -> OriginalProjectionCollector -> CompilerExecutor -> HscEnv -> Maybe ExactScope
   -> Map.Map ModuleName ModIface -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
   -> IO ([PreparedModule], PreparedProductContext)
-prepareOriginalProductsWithCollector collector = prepareOriginalProductsUsingCollector (Just collector) Nothing
+prepareOriginalProductsWithCollector basis collector = prepareOriginalProductsUsingCollector basis (Just collector) Nothing
 
 -- Production compilation supplies its completed universe's body cache. The
 -- serial adapters above keep an isolated cache for standalone fixture calls.
 prepareOriginalProductsWithCache
-  :: PreparedBodyCache -> Maybe OriginalProjectionCollector -> CompilerExecutor
+  :: StageNativeInputBasis -> PreparedBodyCache -> Maybe OriginalProjectionCollector -> CompilerExecutor
   -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
   -> Set.Set SymbolIdentity -> [PreparedModule] -> IO ([PreparedModule],PreparedProductContext)
-prepareOriginalProductsWithCache cache collector executor = prepareOriginalProductsWithCacheAndReuse Nothing cache collector executor Nothing
+prepareOriginalProductsWithCache basis cache collector executor = prepareOriginalProductsWithCacheAndReuse basis Nothing cache collector executor Nothing
 
 -- The fallback retains the issuing compile cycle. Its worklist finish owns
 -- the body/recovery/projection terminals, just as an acquired observer does.
 prepareOriginalProductsWithCacheAndReuse
-  :: Maybe ReuseContext -> PreparedBodyCache -> Maybe OriginalProjectionCollector -> CompilerExecutor
+  :: StageNativeInputBasis -> Maybe ReuseContext -> PreparedBodyCache -> Maybe OriginalProjectionCollector -> CompilerExecutor
   -> Maybe WorldStageInputs -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
   -> Set.Set SymbolIdentity -> [PreparedModule] -> IO ([PreparedModule],PreparedProductContext)
-prepareOriginalProductsWithCacheAndReuse reuse cache collector executor sourceInputs =
-  prepareOriginalProductsUsingCollectorWithReuse collector (Just cache) executor reuse sourceInputs
-    Nothing
+prepareOriginalProductsWithCacheAndReuse basis reuse cache collector executor sourceInputs =
+  prepareOriginalProductsUsingCollectorWithReuse basis collector (Just cache) executor reuse sourceInputs
     (case sourceInputs of Just (WorldStageInputs _ _ _ _ _ acquired _) -> acquired; Nothing -> Map.empty)
 
 -- The coordinator owns incorporation and demand discovery. Workers publish
@@ -915,10 +918,10 @@ observeOriginalProjectionWithRecovery collector cache executor retained auxiliar
     env interfaces owner exact inputs = do
   baseContext <- prepareCompilerProjectionContextForEnvironment env (completionCanonicalInterfaces inputs) retained owner
     "__original_projection" auxiliaryRoots json
-  let context = baseContext {projectionCurrentOriginals = completionExternalOriginalBindings inputs}
-  worklist <- newOriginalProductWorklist collector cache executor (Just (completionReuseContext inputs)) env exact interfaces context
-    (completionExternalOriginals inputs) (completionSourceOwners inputs) (completionSiblings inputs) Nothing
-    (completionCanonicalOriginalInputs inputs) (completionAcquiredCanonicalOriginals inputs)
+  let context = baseContext {projectionCurrentOriginals = basisOriginalBindings (completionNativeInputBasis inputs)}
+  worklist <- newOriginalProductWorklist (completionNativeInputBasis inputs) collector cache executor (Just (completionReuseContext inputs)) env exact interfaces context
+    (basisOriginalBinders (completionNativeInputBasis inputs)) (completionSourceOwners inputs) (completionSiblings inputs) Nothing
+    (completionAcquiredCanonicalOriginals inputs)
   pure (PreparedModuleObserver (worklistObserve worklist) (worklistComplete worklist),worklist)
 
 -- A later target may add relevant generations or host authority. Adoption
@@ -933,35 +936,36 @@ prepareOriginalProductsWithWorklist worklist env exact interfaces context extern
     else worklistFallback worklist env exact interfaces context external initial
 
 prepareOriginalProductsUsingCollector
-  :: Maybe OriginalProjectionCollector -> Maybe PreparedBodyCache -> CompilerExecutor -> HscEnv -> Maybe ExactScope
+  :: StageNativeInputBasis -> Maybe OriginalProjectionCollector -> Maybe PreparedBodyCache -> CompilerExecutor -> HscEnv -> Maybe ExactScope
   -> Map.Map ModuleName ModIface -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
   -> IO ([PreparedModule], PreparedProductContext)
-prepareOriginalProductsUsingCollector collector stable executor =
-  prepareOriginalProductsUsingCollectorWithReuse collector stable executor Nothing Nothing Nothing Map.empty
+prepareOriginalProductsUsingCollector basis collector stable executor =
+  prepareOriginalProductsUsingCollectorWithReuse basis collector stable executor Nothing Nothing Map.empty
 
 prepareOriginalProductsUsingCollectorWithReuse
-  :: Maybe OriginalProjectionCollector -> Maybe PreparedBodyCache -> CompilerExecutor
+  :: StageNativeInputBasis -> Maybe OriginalProjectionCollector -> Maybe PreparedBodyCache -> CompilerExecutor
   -> Maybe ReuseContext -> Maybe WorldStageInputs
-  -> Maybe CanonicalOriginalInputs -> Map.Map Module AdmittedFinalizedOriginal
+  -> Map.Map Module AdmittedFinalizedOriginal
   -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface
   -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
   -> IO ([PreparedModule],PreparedProductContext)
-prepareOriginalProductsUsingCollectorWithReuse collector stable executor reuse sourceInputs canonicalInputs acquired env exact interfaces context external initial = do
+prepareOriginalProductsUsingCollectorWithReuse basis collector stable executor reuse sourceInputs acquired env exact interfaces context external initial = do
   cache <- maybe newPreparedBodyCache pure stable
   completedRaw <- maybe newOriginalProjectionCache pure collector
-  worklist <- newOriginalProductWorklist completedRaw cache executor reuse env exact interfaces context external
-    (Set.fromList (map pmModule initial)) (Map.unions (map pmSitedSiblings initial)) sourceInputs canonicalInputs acquired
+  worklist <- newOriginalProductWorklist basis completedRaw cache executor reuse env exact interfaces context external
+    (Set.fromList (map pmModule initial)) (Map.unions (map pmSitedSiblings initial)) sourceInputs acquired
   _ <- runCompilerTasks executor
     (\prepared -> worklistObserve worklist prepared >> pure prepared)
     (\_ prepared -> worklistComplete worklist prepared) initial
   worklistFinish worklist
 
-newOriginalProductWorklist :: OriginalProjectionCollector -> PreparedBodyCache -> CompilerExecutor
+newOriginalProductWorklist :: StageNativeInputBasis -> OriginalProjectionCollector -> PreparedBodyCache -> CompilerExecutor
   -> Maybe ReuseContext -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
   -> Set.Set SymbolIdentity -> Set.Set Module -> Map.Map String Id
   -> Maybe WorldStageInputs
-  -> Maybe CanonicalOriginalInputs -> Map.Map Module AdmittedFinalizedOriginal -> IO OriginalProductWorklist
-newOriginalProductWorklist completedRaw cache executor reuse env exact interfaces context external sourceOwners frozenSiblings sourceInputs canonicalInputs acquired = do
+  -> Map.Map Module AdmittedFinalizedOriginal -> IO OriginalProductWorklist
+newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env exact interfaces context external sourceOwners frozenSiblings sourceInputs acquired = do
+  basis <- foldM admitCanonical pipelineBasis (maybe [] stageCanonicalInputs sourceInputs)
   timing <- readTimingEnabled
   workRef <- newIORef (0 :: Integer,0 :: Integer)
   reuseRef <- newIORef (0 :: Integer,0 :: Integer)
@@ -972,8 +976,7 @@ newOriginalProductWorklist completedRaw cache executor reuse env exact interface
   attemptedRef <- newIORef Set.empty
   rawRef <- newIORef Map.empty
   knownRef <- newIORef external
-  let lookupCanonical owner = (canonicalInputs >>= (\inputs -> lookupCanonicalOriginalInput inputs owner))
-        <|> (sourceInputs >>= (\inputs -> lookupStageCanonical inputs owner))
+  let lookupCanonical = basisRecoverableCanonicalSource basis
   canonicalPreparer <- newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupCanonical
   let canonicalVersion = maybe (const Nothing) originalVersionLookup exact
       ownerVersion selected owner =
@@ -987,12 +990,14 @@ newOriginalProductWorklist completedRaw cache executor reuse env exact interface
             _ -> Nothing
       report stage decision reason owner bytes = forM_ reuse $ \identity ->
         emitReuse timing identity stage decision reason owner 1 bytes
-      acquireOriginal siblings owner producer missing = case lookupCanonical owner of
-        Just input -> do
-          forM_ sourceInputs $ \(WorldStageInputs stage _ _ _ _ _ _) ->
-            forM_ (canonicalOriginalVersion input) (inheritCompiledWorldCanonicalRecovery stage)
-          canonicalPreparer siblings owner
-        Nothing -> acquirePrior siblings owner producer missing
+      acquireOriginal siblings owner producer missing = do
+        _ <- either throwIO pure (homeModuleProjectionScope basis owner)
+        case lookupCanonical owner of
+          Just input -> do
+            forM_ sourceInputs $ \(WorldStageInputs stage _ _ _ _ _ _) ->
+              forM_ (canonicalOriginalVersion input) (inheritCompiledWorldCanonicalRecovery stage)
+            canonicalPreparer siblings owner
+          Nothing -> acquirePrior siblings owner producer missing
       acquirePrior siblings owner producer missing = do
         local <- case sourceInputs of
           Nothing -> pure Nothing
@@ -1046,7 +1051,7 @@ newOriginalProductWorklist completedRaw cache executor reuse env exact interface
               _ -> Nothing
         (hit,raw) <- timeTaskDetailPhase timing "prepared_graph" "raw_projection_task_service" reuse Nothing
           (TaskOwner (pmModule prepared) versionStamp Nothing WholeModuleTask) $
-          projectCachedOriginalHomeModuleProducts completedRaw env selected context prepared
+          projectCachedOriginalHomeModuleProducts basis completedRaw env selected context prepared
         report RawProjection (if hit then ReuseHit else ReuseMiss)
           (if hit then Matched else Recovery) version (if hit then Just 0 else Nothing)
         observeRawOriginalGroupWork timing reuse
@@ -1131,7 +1136,7 @@ newOriginalProductWorklist completedRaw cache executor reuse env exact interface
         pure ()
       observe prepared = lower interfaces prepared >> pure ()
       complete prepared = do
-        captured <- lookupCachedOriginalHomeModuleProducts completedRaw env interfaces context prepared
+        captured <- lookupCachedOriginalHomeModuleProducts basis completedRaw env interfaces context prepared
         raw <- maybe (fail "native completion has no worker-published original projection") pure captured
         completed prepared raw
       finish = do
@@ -1176,13 +1181,27 @@ newOriginalProductWorklist completedRaw cache executor reuse env exact interface
             case Map.lookup (pmModule prepared) originals of
               Nothing -> pure False
               Just oldRaw -> do
-                selectedRaw <- lookupCachedOriginalHomeModuleProducts completedRaw selectedEnv
+                selectedRaw <- lookupCachedOriginalHomeModuleProducts basis completedRaw selectedEnv
                   selected selectedContext prepared
                 maybe (pure False) (`samePhysical` oldRaw) selectedRaw
           pure (sameSource && sameRaw)
-      fallback = prepareOriginalProductsUsingCollectorWithReuse
-        (Just completedRaw) (Just cache) executor reuse sourceInputs canonicalInputs acquired
+      fallback = prepareOriginalProductsUsingCollectorWithReuse basis
+        (Just completedRaw) (Just cache) executor reuse sourceInputs acquired
   pure (OriginalProductWorklist observe complete finish matches fallback)
+  where
+    stageCanonicalInputs (WorldStageInputs _ prior _ _ current _ _) =
+      completedCanonicalInputs prior ++ [current]
+    completedCanonicalInputs previous = collect previous []
+      where
+        collect Nothing inputs = inputs
+        collect (Just (CompletedWorldProducts _
+            (StagedOriginalProducts _ _ _ _ (StageInputAdditions _ current _)) earlier _)) inputs =
+          collect earlier (current : inputs)
+    admitCanonical selected additions = do
+      let previous = NativeInventory.inputBasisCanonicalSources selected
+      validateCanonicalOriginalInputs (`Map.lookup` previous) additions
+      pure selected {NativeInventory.inputBasisCanonicalSources = Map.union
+        (Map.fromList (maybe [] canonicalOriginalInputEntries additions)) previous}
 
 -- Captures come from the exact scope, including its admitted checked values,
 -- or the candidate owner. Their original bytes supply type dependency seals;

@@ -25,6 +25,7 @@ import GHC.Tc.Types (tcg_mod)
 import GHC.Unit.Module (moduleName, moduleNameString)
 import System.Environment (lookupEnv)
 import System.FilePath ((</>), isAbsolute)
+import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.Test.FixturePacket
   ( PacketProducer(..), PacketCompletion, completedPacketOutput, newPacketDirectory, runPacketProducer )
 import Tidepool.ExecutionProjection (projectOriginalHomeModuleProducts)
@@ -247,7 +248,7 @@ capturePacket includes packet prepared = do
       environment = prHscEnv result
       owner = tcg_mod (prTargetTcGblEnv result)
   context <- prepareCompilerProjectionContext prepared Map.empty owner "__result" [] Nothing
-  let products = projectOriginalHomeModuleProducts environment
+  let products = projectOriginalHomeModuleProducts (pprNativeInputBasis prepared) environment
         (pprProductInterfaces prepared) context
         (Set.fromList [binder | candidate <- pprAcceptedCandidates prepared
           , group <- candidateGroups candidate, binder <- candidateGroupBinders group])

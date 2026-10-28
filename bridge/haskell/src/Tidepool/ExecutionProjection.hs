@@ -77,6 +77,9 @@ import Tidepool.PreparedBuiltins
 import Tidepool.ModuleCandidates
   ( ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..) )
 import Tidepool.ExactScope (WorldOriginalReference, ExactProduct(..), ExactOriginalGroup(..))
+import Tidepool.StageNativeInventory
+  ( StageNativeInputBasis, HomeModuleProjectionScope, NativeInventoryError(..), basisOriginalBindings
+  , homeModuleProjectionScope, homeProjectionKeepsGroup )
 import Tidepool.OriginalProductRoots
   ( OriginalDemandSeed(..), PriorHomeGroup, OriginalExternalDemand, originalExternalHomeGroups, originalExternalPriorHomeGroups
   , ReconciledOriginalProducts, unrecoveredExactProducts )
@@ -185,6 +188,7 @@ data ProjectionContext = ProjectionContext
 
 data ProjectionError
   = UnsupportedPreparedShape Text
+  | NativeInventoryProjectionError NativeInventoryError
   | InvalidPreparedIdentity Text
   | InvalidPreparedRepresentation Text
   | InvalidPreparedLayout Text
@@ -207,7 +211,7 @@ data ProjectionError
 
 data ProjectionPurpose
   = ExecutableTarget
-  | OriginalHomeProduct (Module -> Bool)
+  | OriginalHomeProduct HomeModuleProjectionScope (Module -> Bool)
 
 data EntryContractAdmission = FinalEntryContracts | DeferredEntryContracts
 
@@ -347,20 +351,20 @@ projectPreparedModuleProducts context modules = PreparedModuleProducts
 -- The compiler's actual home unit, complete source coverage and current module
 -- own original issuance. Package globals are sealed later against their exact
 -- canonical defining interfaces; executable targets keep their live imports.
-projectOriginalHomeModuleProducts :: HscEnv -> Map ModuleName ModIface
+projectOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
   -> ProjectionContext -> Set SymbolIdentity -> [PreparedModule]
   -> PreparedModuleProducts
-projectOriginalHomeModuleProducts env interfaces context externalBinders modules =
-  fst (projectOriginalHomeModuleProductDemand env interfaces context externalBinders modules)
+projectOriginalHomeModuleProducts basis env interfaces context externalBinders modules =
+  fst (projectOriginalHomeModuleProductDemand basis env interfaces context externalBinders modules)
 
 -- Actual projected home globals request defining code. Canonical interfaces,
 -- lexical imports and type requirements do not supply original native groups.
-projectOriginalHomeModuleProductDemand :: HscEnv -> Map ModuleName ModIface
+projectOriginalHomeModuleProductDemand :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
   -> ProjectionContext -> Set SymbolIdentity -> [PreparedModule]
   -> (PreparedModuleProducts, Set SymbolIdentity)
-projectOriginalHomeModuleProductDemand env interfaces context externalBinders modules =
+projectOriginalHomeModuleProductDemand basis env interfaces context externalBinders modules =
   settleOriginalHomeModuleProducts env externalBinders
-    (map (projectRawOriginalHomeModuleProducts env interfaces context) modules)
+    (map (projectRawOriginalHomeModuleProducts basis env interfaces context) modules)
 
 -- Independent lowering retains each group's original ordinal and failure.
 -- Missing owners remain demands until the compiler worklist has settled.
@@ -368,19 +372,21 @@ projectOriginalHomeModuleProductDemand env interfaces context externalBinders mo
 -- the semantic record, never compared by cache admission and never serialized.
 data RawModuleProducts = RawModuleProducts RawModuleSemantics (Maybe ProjectionObservation)
 
-data RawModuleSemantics = RawModuleSemantics
-  Module (Maybe [(Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)])
-  (Either ProjectionError [ProjectedGroupEvidence])
+data RawModuleSemantics
+  = OriginalModuleSemantics Module
+      [(Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)]
+  | ExecutableModuleSemantics Module (Either ProjectionError [ProjectedGroupEvidence])
 
 rawOriginalProductOwner :: RawModuleProducts -> Module
-rawOriginalProductOwner (RawModuleProducts (RawModuleSemantics owner _ _) _) = owner
+rawOriginalProductOwner (RawModuleProducts semantics _) = case semantics of
+  OriginalModuleSemantics owner _ -> owner
+  ExecutableModuleSemantics owner _ -> owner
 
 rawOriginalProductGroups :: RawModuleProducts
   -> Maybe [(Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)]
-rawOriginalProductGroups (RawModuleProducts (RawModuleSemantics _ groups _) _) = groups
-
-rawExecutableProduct :: RawModuleProducts -> Either ProjectionError [ProjectedGroupEvidence]
-rawExecutableProduct (RawModuleProducts (RawModuleSemantics _ _ executable) _) = executable
+rawOriginalProductGroups (RawModuleProducts semantics _) = case semantics of
+  OriginalModuleSemantics _ groups -> Just groups
+  ExecutableModuleSemantics _ _ -> Nothing
 
 rawProjectionObservation :: RawModuleProducts -> Maybe ProjectionObservation
 rawProjectionObservation (RawModuleProducts _ observation) = observation
@@ -402,7 +408,7 @@ observeRawOriginalGroupWork True context stage raw = case rawOriginalProductGrou
 -- neither a nominal owner nor a request identifier admits a hit.
 data OriginalProjectionEntry = OriginalProjectionEntry
   (StableName PreparedModule) (Set Name) (Set SymbolIdentity) (Set SymbolIdentity)
-  ProjectionContext (Set UnitId) Bool RawModuleProducts
+  ProjectionContext (Set UnitId) Bool (Either NativeInventoryError ()) RawModuleProducts
 
 newtype OriginalProjectionCache = OriginalProjectionCache
   (MVar (Map Module [OriginalProjectionEntry]))
@@ -443,27 +449,30 @@ normalizeOriginalProjectionContext names symbols tops context = context
   , projectionAuxiliaryRoots = Set.toAscList (Set.fromList (projectionAuxiliaryRoots context)
       `Set.intersection` tops) }
 
-lookupCachedOriginalHomeModuleProducts :: OriginalProjectionCache -> HscEnv
+lookupCachedOriginalHomeModuleProducts :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Maybe RawModuleProducts)
-lookupCachedOriginalHomeModuleProducts (OriginalProjectionCache entries) env interfaces context prepared = do
+lookupCachedOriginalHomeModuleProducts basis (OriginalProjectionCache entries) env interfaces targetContext prepared = do
+  let context = targetContext {projectionCurrentOriginals = basisOriginalBindings basis}
   identity <- evaluate prepared >>= makeStableName
   let owner = pmModule prepared
       homes = hsc_all_home_unit_ids env
       hasInterface = maybe False ((== owner) . mi_module) (Map.lookup (moduleName owner) interfaces)
-      matches (OriginalProjectionEntry old names symbols tops oldContext oldHomes oldInterface _) =
+      matches (OriginalProjectionEntry old names symbols tops oldContext oldHomes oldInterface oldEligibility _) =
         identity == old && homes == oldHomes && hasInterface == oldInterface
+          && (() <$ homeModuleProjectionScope basis owner) == oldEligibility
           && normalizeOriginalProjectionContext names symbols tops context == oldContext
   known <- Map.findWithDefault [] owner <$> readMVar entries
-  pure (listToMaybe [raw | entry@(OriginalProjectionEntry _ _ _ _ _ _ _ raw) <- known, matches entry])
+  pure (listToMaybe [raw | entry@(OriginalProjectionEntry _ _ _ _ _ _ _ _ raw) <- known, matches entry])
 
-projectCachedOriginalHomeModuleProducts :: OriginalProjectionCache -> HscEnv
+projectCachedOriginalHomeModuleProducts :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Bool,RawModuleProducts)
-projectCachedOriginalHomeModuleProducts cache@(OriginalProjectionCache entries) env interfaces context prepared = do
-  hit <- lookupCachedOriginalHomeModuleProducts cache env interfaces context prepared
+projectCachedOriginalHomeModuleProducts basis cache@(OriginalProjectionCache entries) env interfaces targetContext prepared = do
+  hit <- lookupCachedOriginalHomeModuleProducts basis cache env interfaces context prepared
   case hit of
     Just raw -> pure (True,raw)
     Nothing -> project
  where
+  context = targetContext {projectionCurrentOriginals = basisOriginalBindings basis}
   project = do
     identity <- evaluate prepared >>= makeStableName
     let owner = pmModule prepared
@@ -480,23 +489,41 @@ projectCachedOriginalHomeModuleProducts cache@(OriginalProjectionCache entries) 
         normalized = normalizeOriginalProjectionContext names symbols tops context
     enabled <- readTimingEnabled
     observation <- newProjectionObservation enabled
-    let RawModuleProducts semantics _ = projectRawOriginalHomeModuleProducts env interfaces context prepared
+    let RawModuleProducts semantics _ = projectRawOriginalHomeModuleProducts basis env interfaces normalized prepared
     raw <- forceRawModuleProducts (RawModuleProducts semantics observation)
     modifyMVar_ entries (pure . Map.insertWith (++) owner
-      [OriginalProjectionEntry identity names symbols tops normalized homes hasInterface raw])
+      [OriginalProjectionEntry identity names symbols tops normalized homes hasInterface
+        (() <$ homeModuleProjectionScope basis owner) raw])
     pure (False,raw)
 
-projectRawOriginalHomeModuleProducts :: HscEnv -> Map ModuleName ModIface
+projectRawOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
   -> ProjectionContext -> PreparedModule -> RawModuleProducts
-projectRawOriginalHomeModuleProducts env interfaces context prepared =
-  RawModuleProducts (RawModuleSemantics owner original executable) Nothing
+projectRawOriginalHomeModuleProducts basis env interfaces suppliedContext prepared =
+  RawModuleProducts (case original of
+    Just groups -> OriginalModuleSemantics owner groups
+    Nothing -> ExecutableModuleSemantics owner executable) Nothing
   where
     owner = pmModule prepared
+    facts = extractPreparedFacts owner (map fst (pmBindings prepared))
+    identifiers = preparedReferencedIds facts ++ concatMap snd (preparedClosureCaptures facts)
+      ++ [binder | (binding,_) <- pmBindings prepared, binder <- topBinders binding]
+    identities = preparedTopIdentityBindings [prepared]
+    names = Set.fromList (map varName identifiers)
+    symbols = Set.fromList (Map.elems identities ++ map (idSymbol "value") identifiers)
+    tops = Set.fromList (Map.elems identities)
+    context = normalizeOriginalProjectionContext names symbols tops
+      (suppliedContext {projectionCurrentOriginals = basisOriginalBindings basis})
     isHome modul = toUnitId (moduleUnit modul) `Set.member` hsc_all_home_unit_ids env
     original = case Map.lookup (moduleName owner) interfaces of
       Just interface | pmCoverage prepared == CompleteSourceModule && isHome owner
-        && mi_module interface == owner -> Just
-          (projectPreparedModuleGroupResultsFor (OriginalHomeProduct isHome) context prepared Nothing)
+        && mi_module interface == owner -> Just $ case homeModuleProjectionScope basis owner of
+          Left reason ->
+            [(ordinal, map (idSymbol "value") (topBinders binding),
+              Left (NativeInventoryProjectionError reason))
+              | (ordinal,group) <- preparedBindingGroups prepared
+              , (binding,_) <- pmBindings group]
+          Right scope -> projectPreparedModuleGroupResultsFor (OriginalHomeProduct scope isHome)
+            context prepared Nothing
       _ -> Nothing
     executable = traverse (\(_,_,result) -> result)
       (projectPreparedModuleGroupResultsFor ExecutableTarget context prepared Nothing)
@@ -512,8 +539,8 @@ forceRawModuleProducts raw = do
         -- These are forcing boundaries, not exclusive pure-function costs.
         -- Projection remaining lazy after result WHNF is charged to encoding.
       owner = rawOriginalProductOwner raw
-  selected <- timed "raw_result_readiness" owner $ case rawOriginalProductGroups raw of
-    Just outcomes -> do
+  selected <- timed "raw_result_readiness" owner $ case raw of
+    RawModuleProducts (OriginalModuleSemantics _ outcomes) _ -> do
       if enabled then do
         _ <- evaluate (length [() | (_,_,result) <- outcomes,
           either (const True) (const True) result])
@@ -522,8 +549,8 @@ forceRawModuleProducts raw = do
       -- preparedBindingGroups issues ascending original ordinals. Force
       -- successful payloads in that order, before retaining compiler identities.
       pure [group | (_,_,Right group) <- outcomes]
-    Nothing -> do
-      outcome <- evaluate (rawExecutableProduct raw)
+    RawModuleProducts (ExecutableModuleSemantics _ executable) _ -> do
+      outcome <- evaluate executable
       case outcome of
         Left _ -> pure []
         Right groups -> pure groups
@@ -650,12 +677,13 @@ settleOriginalHomeModuleProductsWithoutOwners env externalBinders withdrawn rows
       finish raw | rawOriginalProductOwner raw `Set.member` withdrawn =
         (rawOriginalProductOwner raw, Left (UnavailableOriginalHomeDependencies
           (Set.toAscList (rawOriginalProductBinders raw))), [])
-      finish raw = case rawOriginalProductGroups raw of
-        Nothing -> (rawOriginalProductOwner raw, rawExecutableProduct raw, [])
-        Just _ | rawOriginalProductOwner raw `Set.member` unavailableOwners ->
+      finish (RawModuleProducts (ExecutableModuleSemantics owner executable) _) =
+        (owner, executable, [])
+      finish raw@(RawModuleProducts (OriginalModuleSemantics _ outcomes) _)
+        | rawOriginalProductOwner raw `Set.member` unavailableOwners =
           (rawOriginalProductOwner raw,
             Left (UnavailableOriginalHomeDependencies (Set.toAscList unavailableHomeReferences)), [])
-        Just outcomes ->
+        | otherwise =
           let owner = rawOriginalProductOwner raw
               failed = [OriginalGroupOmission ordinal symbols (ProjectionFailed reason)
                 | (ordinal, symbols, Left reason) <- outcomes]
@@ -838,7 +866,10 @@ projectPreparedModuleGroupResultsWithIdentities purpose context identities codeO
       | (ordinal, onlyGroup) <- preparedBindingGroups prepared
       , item@(binding, _) <- pmBindings onlyGroup
       , not (null (topBinders binding))
-      , keepPreparedTop context binding
+      , case purpose of
+          ExecutableTarget -> keepPreparedTop context binding
+          OriginalHomeProduct scope _ -> homeProjectionKeepsGroup scope
+            [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding]
       , maybe True (Set.member ordinal) selection ]
     groupBinderSymbols (binding, _) =
       mapMaybe (lookupVarEnv identities) (topBinders binding)
@@ -2638,7 +2669,7 @@ validateExpectedEntry :: PreparedModule -> Id -> HeapRhs -> P ()
 validateExpectedEntry prepared binder rhs = do
   purpose <- gets projectionPurpose
   case purpose of
-    OriginalHomeProduct _ -> pure ()
+    OriginalHomeProduct _ _ -> pure ()
     ExecutableTarget -> validate
  where
   validate = case preparedExpectedEntry prepared binder of
@@ -3416,7 +3447,7 @@ internGlobal binder = do
               symbol = fromMaybe (idSymbol "value" externalBinder)
                 (lookupVarEnv names externalBinder)
               retainedGeneration = case purpose of
-                OriginalHomeProduct isHome
+                OriginalHomeProduct _ isHome
                   | Just owner <- nameModule_maybe (varName externalBinder)
                   , not (isHome owner) -> Nothing
                 _ -> Map.lookup symbol generations
