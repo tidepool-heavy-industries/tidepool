@@ -2139,6 +2139,74 @@ pub struct RuntimeLexicalScopeLease {
     private_lifecycle: OnceLock<std::sync::Weak<parking_lot::Mutex<PrivateExecutionState>>>,
 }
 
+/// One captured environment with distinct token-root and admitted-capsule
+/// lifetimes. The issuer captures both under the same checkout; disposing the
+/// token root must leave already-admitted capsule shares usable.
+pub struct CapturedCheckpointScope {
+    retained_disposal: RuntimeScopeDisposal,
+    retained_capsule: Arc<RuntimeLexicalScopeLease>,
+}
+
+impl std::fmt::Debug for CapturedCheckpointScope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CapturedCheckpointScope")
+            .field("token_root", &self.retained_disposal)
+            .field("retained_capsule", &self.retained_capsule)
+            .finish()
+    }
+}
+
+impl CapturedCheckpointScope {
+    pub fn captured_scope(&self) -> ScopeId {
+        self.retained_disposal.scope()
+    }
+
+    pub fn retained_capsule(&self) -> &Arc<RuntimeLexicalScopeLease> {
+        &self.retained_capsule
+    }
+
+    pub fn into_disposal(self) -> RuntimeScopeDisposal {
+        self.retained_disposal
+    }
+}
+
+/// Issued only with a newly captured token root. A scope id or an installation
+/// lease cannot be converted into disposal authority.
+#[must_use]
+pub struct RuntimeScopeDisposal {
+    scope: ScopeId,
+    stamp: super::OwnerStamp,
+    retired: Option<super::ScopeRetirement>,
+}
+
+impl std::fmt::Debug for RuntimeScopeDisposal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeScopeDisposal")
+            .field("scope", &self.scope)
+            .field("retired", &self.retired)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RuntimeScopeDisposal {
+    pub fn scope(&self) -> ScopeId {
+        self.scope
+    }
+
+    pub fn owner_stamp(&self) -> &super::OwnerStamp {
+        &self.stamp
+    }
+
+    pub fn retirement_receipt(&self) -> Option<super::ScopeRetirement> {
+        self.retired
+    }
+}
+
+static_assertions::assert_not_impl_any!(RuntimeScopeDisposal: Clone, Copy);
+static_assertions::assert_not_impl_any!(CapturedCheckpointScope: Clone, Copy);
+
 #[derive(Clone, Copy)]
 pub(super) enum CompilerWorldAdmission {
     Install,
@@ -5320,6 +5388,85 @@ impl PersistentSession {
         lease.validate_lexical_issuer()?;
         Ok(())
     }
+    pub(super) fn capture_checkpoint_scope(
+        &mut self,
+        parent: ScopeId,
+    ) -> Result<CapturedCheckpointScope, SessionError> {
+        let owner = self.admission_owner().clone();
+        let mut token_root = None;
+        let mut capsule_root = None;
+        let captured = (|| {
+            let issuance = owner.source_issuance.read();
+            let epoch = owner.epoch();
+            let scope = self
+                .mint_detached_scope(parent)
+                .ok_or(SessionError::DeadScope(parent))?;
+            token_root = Some(scope);
+            // Both roots capture the same frozen declaration/source/binding
+            // environment under this checkout. Sibling topology makes capsule
+            // admission independent of the disposable token root's lifetime.
+            let capsule = self
+                .mint_detached_scope(parent)
+                .ok_or(SessionError::DeadScope(parent))?;
+            capsule_root = Some(capsule);
+            drop(issuance);
+            // Lease preparation validates its whole prerequisite DAG and may
+            // acquire this same owner's read lock. Finish that validation before
+            // taking the final local issuer guard; a waiting writer must not
+            // turn an ordinary second read into a recursive-lock deadlock.
+            let retained_capsule = self.prepared_lexical_scope_lease(capsule)?;
+            let _issuance = owner.source_issuance.read();
+            if owner.epoch() != epoch || retained_capsule.owner_epoch != epoch {
+                return Err(SessionError::StaleStagedDeclaration);
+            }
+            retained_capsule.validate_local_source_issuer()?;
+            Ok(CapturedCheckpointScope {
+                retained_disposal: RuntimeScopeDisposal {
+                    scope,
+                    stamp: super::OwnerStamp {
+                        owner: owner.clone(),
+                        epoch,
+                    },
+                    retired: None,
+                },
+                retained_capsule,
+            })
+        })();
+        if captured.is_err() {
+            for scope in capsule_root.into_iter().chain(token_root) {
+                self.retire_scope(scope);
+            }
+        }
+        captured
+    }
+
+    pub(super) fn retire_checkpoint_scope(
+        &mut self,
+        disposal: &mut RuntimeScopeDisposal,
+    ) -> Result<super::ScopeRetirement, SessionError> {
+        let owner = self.admission_owner().clone();
+        owner.with_source_transition(|_| {
+            if !disposal.stamp.matches(&owner) || disposal.scope.is_root() {
+                return Err(SessionError::StaleStagedDeclaration);
+            }
+            if let Some(receipt) = disposal.retired {
+                return Ok(receipt);
+            }
+            if !self.scope_tree().is_live(disposal.scope) {
+                return Err(SessionError::DeadScope(disposal.scope));
+            }
+            // Only this owner can construct disposal, together with a fresh
+            // token root. The affine object cannot be made from an arbitrary
+            // scope id or lexical lease, and has no lexical Drop behaviour.
+            let receipt = self.retire_scope_exclusive(
+                disposal.scope,
+                ScopeSourceRetirement::RetireSourceAdmission,
+            );
+            disposal.retired = Some(receipt);
+            Ok(receipt)
+        })
+    }
+
     pub fn mint_scope_from_lease(
         &mut self,
         lease: &RuntimeLexicalScopeLease,

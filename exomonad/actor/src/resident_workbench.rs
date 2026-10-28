@@ -2728,6 +2728,9 @@ impl ActorGenerationPublicationRefusalObservation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ActorPublicationFailureCause {
+    Checkpoint(crate::CheckpointRefusal),
+    CheckpointCleanup(crate::CheckpointCleanupError),
+    SpawnAdmission(crate::SpawnClaimError),
     SourceAdmission(tidepool_runtime::session::SourceAdmissionError),
     OperationDiagnostic(crate::WorkbenchDiagnosticRefusal),
     Io(std::io::ErrorKind),
@@ -8392,6 +8395,12 @@ fn admit_explicit_effects(
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResidentActorWorkbenchError {
+    #[error(transparent)]
+    SpawnAdmission(#[from] crate::SpawnClaimError),
+    #[error(transparent)]
+    Checkpoint(#[from] crate::CheckpointRefusal),
+    #[error(transparent)]
+    CheckpointCleanup(#[from] crate::CheckpointCleanupError),
     /// Publication/cleanup failed after an independently failed continuation.
     /// Neither failure replaces the other or changes the original execution kind.
     #[error("{primary}; subsequent finalization failure: {secondary}")]
@@ -8586,6 +8595,9 @@ impl ResidentActorWorkbenchError {
     pub(crate) fn publication_failure_cause(&self) -> ActorPublicationFailureCause {
         use ActorPublicationFailureCause as Cause;
         match self {
+            Self::Checkpoint(error) => Cause::Checkpoint(*error),
+            Self::CheckpointCleanup(error) => Cause::CheckpointCleanup(*error),
+            Self::SpawnAdmission(error) => Cause::SpawnAdmission(error.clone()),
             Self::FinalizationAfterFailure { primary, .. } => primary.publication_failure_cause(),
             Self::SourceAdmission(source) => Cause::SourceAdmission(source.clone()),
             Self::OperationDiagnostic(refusal) => Cause::OperationDiagnostic(*refusal),
@@ -13715,32 +13727,27 @@ where
 
     /// Capture the token root and an independently retained runtime capsule
     /// under one checkout. Admission may keep the capsule after token release.
-    pub(crate) async fn capture_retained_context_scope(
+    pub(crate) async fn capture_checkpoint(
         &self,
         context: crate::ActorSessionContext,
-    ) -> Result<
-        (
-            ScopeId,
-            Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
-        ),
-        ResidentActorWorkbenchError,
-    > {
+        registry: crate::ActorAdmissionRegistry,
+        metadata: crate::CheckpointCaptureMetadata,
+    ) -> Result<crate::CheckpointToken, ResidentActorWorkbenchError> {
+        if metadata.session != context.placement.session || metadata.issuer != context.actor {
+            return Err(crate::CheckpointRefusal::CaptureFailed.into());
+        }
         self.access
-            .with_machine(context, |session, context, _| {
-                let scope = session
-                    .mint_detached_scope(context.placement.lexical_scope)
-                    .ok_or_else(|| {
-                        ResidentActorWorkbenchError::ActorProtocol(
-                            "checkpoint source scope was retired".into(),
-                        )
-                    })?;
-                match session.retain_lexical_scope(scope) {
-                    Ok(retained) => Ok((scope, retained)),
-                    Err(error) => {
-                        session.retire_scope(scope);
-                        Err(error.into())
-                    }
-                }
+            .with_machine(context, move |session, context, _| {
+                let captured = session
+                    .capture_checkpoint_scope(context.placement.lexical_scope)
+                    .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
+                // Native custody reaches its registry owner before this blocking
+                // checkout can return a result to a cancelled async waiter.
+                Ok(registry.capture_checkpoint(crate::CheckpointCapture {
+                    metadata,
+                    host_attachment: None,
+                    captured,
+                }))
             })
             .await
     }
@@ -13781,40 +13788,21 @@ where
             .await
     }
 
-    pub(crate) async fn retire_context_scopes(
+    pub(crate) async fn retire_checkpoint_cleanup(
         &self,
-        context: crate::ActorSessionContext,
-        scopes: Vec<tidepool_codegen::scope::ScopeId>,
+        obligations: Vec<crate::lineage::CheckpointCleanup>,
     ) -> Result<(), ResidentActorWorkbenchError> {
-        if scopes.is_empty() {
-            return Ok(());
+        for obligation in obligations {
+            self.access
+                .with_host_machine(
+                    "checkpoint-cleanup",
+                    obligation.session(),
+                    None,
+                    move |session, _| obligation.retire_in(session),
+                )
+                .await?;
         }
-        self.access
-            .with_machine(context, move |session, _, _| {
-                for scope in scopes {
-                    session.retire_scope(scope);
-                }
-                Ok(())
-            })
-            .await
-    }
-
-    pub(crate) async fn retire_checkpoint_scopes(
-        &self,
-        session_id: tidepool_repr::SessionId,
-        scopes: Vec<tidepool_codegen::scope::ScopeId>,
-    ) -> Result<(), ResidentActorWorkbenchError> {
-        if scopes.is_empty() {
-            return Ok(());
-        }
-        self.access
-            .with_host_machine("checkpoint", session_id, None, move |session, _| {
-                for scope in scopes {
-                    session.retire_scope(scope);
-                }
-                Ok(())
-            })
-            .await
+        Ok(())
     }
 
     pub(crate) async fn capture_boundary(
@@ -17803,8 +17791,33 @@ pub(crate) mod request_tests {
         );
         let id = context.placement.session;
         let mut checkout = machines.checkout_run(id).unwrap();
-        let scope = checkout.machine().mint_isolated_scope();
-        let mut empty = Box::pin(runner.retire_checkpoint_scopes(id, Vec::new()));
+        let captured = checkout
+            .machine()
+            .capture_checkpoint_scope(ScopeId::ROOT)
+            .unwrap();
+        let scope = captured.captured_scope();
+        let registry = crate::ActorAdmissionRegistry::new();
+        let token = registry.capture_checkpoint(crate::CheckpointCapture {
+            metadata: crate::CheckpointCaptureMetadata {
+                session: id,
+                name: "nonempty".into(),
+                issuer: context.actor,
+                issuer_capabilities: crate::ActorCapabilities::default(),
+                issuer_model: None,
+                issuer_reasoning: None,
+                issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                boundary: crate::ContextCheckpointBoundary::external(
+                    "thread".into(),
+                    "call".into(),
+                    "call".into(),
+                ),
+                issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+            },
+            host_attachment: None,
+            captured,
+        });
+        let cleanup = registry.release_checkpoint(&token, id).unwrap().unwrap();
+        let mut empty = Box::pin(runner.retire_checkpoint_cleanup(Vec::new()));
         assert!(
             matches!(
                 futures_util::poll!(&mut empty),
@@ -17813,7 +17826,7 @@ pub(crate) mod request_tests {
             "an empty issued selection has no machine work"
         );
         drop(empty);
-        let mut nonempty = Box::pin(runner.retire_checkpoint_scopes(id, vec![scope]));
+        let mut nonempty = Box::pin(runner.retire_checkpoint_cleanup(vec![cleanup]));
         assert!(
             futures_util::poll!(&mut nonempty).is_pending(),
             "a real scope still waits for its owning machine"
@@ -36457,31 +36470,34 @@ pub(crate) mod request_tests {
             .expect("certified binding publishes before checkpoint capture");
         drop(binding_workbench);
 
-        let (captured_scope, retained) = runner
-            .capture_retained_context_scope(context.clone())
-            .await
-            .expect("capture independently owned parent Haskell environment");
-        let retained_scope = retained.scope();
         let admissions = crate::ActorAdmissionRegistry::new();
         let boundary = crate::ContextCheckpointBoundary::external(
             "thread".into(),
             "unfinished-parent".into(),
             "unfinished-parent".into(),
         );
-        let token = admissions.capture_checkpoint_with_retained_scope(
-            "real Haskell context".into(),
-            context.actor,
-            crate::ActorCapabilities::default(),
-            None,
-            None,
-            crate::CheckpointSourceLayer::default(),
-            context.placement.session,
-            captured_scope,
-            boundary.clone(),
-            None,
-            retained,
-            crate::ActorPersistencePolicy::Ephemeral,
-        );
+        let token = runner
+            .capture_checkpoint(
+                context.clone(),
+                admissions.clone(),
+                crate::CheckpointCaptureMetadata {
+                    session: context.placement.session,
+                    name: "real Haskell context".into(),
+                    issuer: context.actor,
+                    issuer_capabilities: crate::ActorCapabilities::default(),
+                    issuer_model: None,
+                    issuer_reasoning: None,
+                    issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                    boundary: boundary.clone(),
+                    issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+                },
+            )
+            .await
+            .expect("capture independently owned Haskell environment");
+        let captured_scope = admissions
+            .checkpoint(&token, context.placement.session)
+            .unwrap()
+            .scope;
         admissions
             .settle_checkpoint(&token, context.placement.session, true)
             .expect("Haskell checkpoint answer delivered");
@@ -36489,17 +36505,38 @@ pub(crate) mod request_tests {
             .claim_spawn(context.actor, context.placement.session, Some(&token), None)
             .expect("first child and checkpoint admitted before parent completion")
             .checkpoint
-            .unwrap()
-            .0;
+            .unwrap();
         let second = admissions
             .claim_spawn(context.actor, context.placement.session, Some(&token), None)
             .expect("second child and checkpoint admitted before parent completion")
             .checkpoint
-            .unwrap()
-            .0;
+            .unwrap();
+        let retained_scope = first.capsule().scope();
+        assert_ne!(captured_scope, retained_scope);
+        workbench
+            .access
+            .with_machine(context.clone(), move |session, _, _| {
+                let a = session
+                    .public_visibility_snapshot_in(captured_scope)
+                    .unwrap();
+                let b = session
+                    .public_visibility_snapshot_in(retained_scope)
+                    .unwrap();
+                assert_eq!(a.declaration_tip, b.declaration_tip);
+                assert_eq!(a.bindings, b.bindings);
+                assert_eq!(a.source_instances, b.source_instances);
+                assert_eq!(a.source_selection, b.source_selection);
+                assert!(session
+                    .binding_names_in(captured_scope)
+                    .contains(&"capturedValue".into()));
+                Ok(())
+            })
+            .await
+            .expect("sibling capture preserves the exact declaration/source/binding environment");
+
         let (release_first, first_ready) = tokio::sync::oneshot::channel();
         let (release_second, second_ready) = tokio::sync::oneshot::channel();
-        let delayed_child = |admitted: crate::lineage::CheckpointLease,
+        let delayed_child = |admitted: crate::lineage::ClaimedCheckpoint,
                              ready: tokio::sync::oneshot::Receiver<()>,
                              actor_id| {
             let runner = &runner;
@@ -36509,7 +36546,7 @@ pub(crate) mod request_tests {
                 // Production start_child retains this exact share before its
                 // asynchronous workspace admission. Model that await here;
                 // the actor integration fixture exercises the actual adapter.
-                let capsule = Arc::clone(admitted.retained_scope().unwrap());
+                let capsule = Arc::clone(admitted.capsule());
                 ready.await.expect("workspace admission resumes");
                 let provisional = workbench
                     .access
@@ -36540,7 +36577,7 @@ pub(crate) mod request_tests {
                     .adopt_final_source_scope(child.clone())
                     .await
                     .expect("captured LLM child adopts its independently issued source owner");
-                (child, admitted)
+                (child, admitted.finish_adoption())
             }
         };
         let retire_original = async {
@@ -36592,28 +36629,20 @@ pub(crate) mod request_tests {
                 .unwrap()
                 .decision
                 .terminate());
-            runner
-                .retire_context_scopes(
-                    failing_context.clone(),
-                    vec![failing_context.placement.lexical_scope],
-                )
-                .await
-                .expect("failed private parent releases its unpublishable scope");
+            let stamp = failing_workbench
+                .private_execution
+                .as_ref()
+                .unwrap()
+                .admission
+                .owner_stamp();
+            let private_scope = failing_context.placement.lexical_scope;
             drop(failing_workbench);
-            runner
-                .retire_context_scopes(failing_context.clone(), Vec::new())
-                .await
-                .expect("empty cleanup does not reacquire the retired private context");
-            assert!(
-                runner
-                    .retire_context_scopes(
-                        failing_context.clone(),
-                        vec![failing_context.placement.lexical_scope]
-                    )
-                    .await
-                    .is_err(),
-                "nonempty cleanup still validates its context"
-            );
+            drop(failing_context);
+            workbench.access.with_cleanup_owner(context.placement.session, stamp, move |_| Ok(())).await
+                .expect("ordinary abandonment reaps the failed private owner without execution admission");
+            let mut checkout = machines.checkout_run(context.placement.session).unwrap();
+            assert!(checkout.machine().compile_view_in(private_scope).is_none());
+            checkout.restore_suspended(Vec::new());
             assert!(admissions
                 .settle_checkpoints(context.actor, &boundary, false)
                 .is_empty());
@@ -36621,13 +36650,12 @@ pub(crate) mod request_tests {
             let retired = admissions
                 .release_checkpoint(&token, context.placement.session)
                 .expect("release token while both children await workspace admission");
+            let retired = retired.expect("the token root has one pending disposal");
+            assert_eq!(retired.scope(), captured_scope);
             runner
-                .retire_checkpoint_scopes(context.placement.session, retired.into_iter().collect())
+                .retire_checkpoint_cleanup(vec![retired])
                 .await
-                .expect("original captured scope retires before remint");
-            admissions
-                .confirm_checkpoint_release(&token, context.placement.session, captured_scope)
-                .expect("original scope retirement acknowledged");
+                .expect("original captured scope retires with a receipt before remint");
             assert!(admissions.retains_session(context.placement.session));
             assert!(matches!(
                 admissions.preview_checkpoint(&token, context.placement.session),
@@ -36646,29 +36674,14 @@ pub(crate) mod request_tests {
             &first.source_dependency().source_lease().unwrap(),
             &second.source_dependency().source_lease().unwrap(),
         ));
+        assert_eq!(first_lease.0.scope, captured_scope);
+        assert_eq!(second_lease.0.scope, captured_scope);
+        assert!(
+            !admissions.retains_session(context.placement.session),
+            "adopted children retain metadata only"
+        );
         drop(first_lease);
-        assert!(admissions.retains_session(context.placement.session));
-        workbench
-            .access
-            .with_machine(context.clone(), move |session, _, _| {
-                session.outstanding_custody();
-                assert!(
-                    session.compile_view_in(retained_scope).is_some(),
-                    "first lease drop preserves the capsule"
-                );
-                assert!(session
-                    .binding_names_in(retained_scope)
-                    .contains(&"capturedValue".into()));
-                assert!(
-                    session.residency().unwrap().persistent_roots > 0,
-                    "captured closure has real machine roots"
-                );
-                Ok(())
-            })
-            .await
-            .expect("runtime owner observes surviving capture");
         drop(second_lease);
-        assert!(!admissions.retains_session(context.placement.session));
         workbench
             .access
             .with_machine(context.clone(), move |session, context, _| {
@@ -36748,26 +36761,33 @@ pub(crate) mod request_tests {
             Arc::clone(&machines),
             (source).bind_preparation(preparation_client.clone()),
         );
-        let scope = runner
-            .capture_context_scope(context.clone())
-            .await
-            .expect("captured scope");
         let admissions = crate::ActorAdmissionRegistry::new();
-        let token = admissions.capture_checkpoint(
-            "retryable release".into(),
-            context.actor,
-            crate::ActorCapabilities::default(),
-            None,
-            None,
-            crate::CheckpointSourceLayer::default(),
-            context.placement.session,
-            scope,
-            crate::ContextCheckpointBoundary::external(
-                "thread".into(),
-                "call".into(),
-                "call".into(),
-            ),
-        );
+        let token = runner
+            .capture_checkpoint(
+                context.clone(),
+                admissions.clone(),
+                crate::CheckpointCaptureMetadata {
+                    session: context.placement.session,
+                    name: "retryable release".into(),
+                    issuer: context.actor,
+                    issuer_capabilities: crate::ActorCapabilities::default(),
+                    issuer_model: None,
+                    issuer_reasoning: None,
+                    issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                    boundary: crate::ContextCheckpointBoundary::external(
+                        "thread".into(),
+                        "call".into(),
+                        "call".into(),
+                    ),
+                    issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+                },
+            )
+            .await
+            .expect("real capture owner");
+        let scope = admissions
+            .checkpoint(&token, context.placement.session)
+            .unwrap()
+            .scope;
         admissions
             .settle_checkpoint(&token, context.placement.session, true)
             .expect("capture published");
@@ -36777,17 +36797,18 @@ pub(crate) mod request_tests {
                 "inject checkpoint cleanup checkout failure",
             )
             .expect("machine was registered");
-        assert_eq!(
-            admissions.release_checkpoint(&token, context.placement.session),
-            Ok(Some(scope))
-        );
+        let cleanup = admissions
+            .release_checkpoint(&token, context.placement.session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleanup.scope(), scope);
         assert!(runner
-            .retire_checkpoint_scopes(context.placement.session, vec![scope])
+            .retire_checkpoint_cleanup(vec![cleanup.clone()])
             .await
             .is_err());
         assert_eq!(
-            admissions.pending_release_scopes(context.placement.session),
-            vec![(token.clone(), scope)]
+            admissions.pending_checkpoint_releases(context.placement.session),
+            vec![cleanup.clone()]
         );
         assert!(admissions.retains_session(context.placement.session));
         assert_eq!(
@@ -36803,16 +36824,13 @@ pub(crate) mod request_tests {
         let retry = admissions
             .release_checkpoint(&token, context.placement.session)
             .expect("idempotent retry");
-        assert_eq!(retry, Some(scope));
+        assert_eq!(retry, Some(cleanup.clone()));
         runner
-            .retire_checkpoint_scopes(context.placement.session, vec![scope])
+            .retire_checkpoint_cleanup(vec![cleanup])
             .await
-            .expect("retry retires exact scope");
-        admissions
-            .confirm_checkpoint_release(&token, context.placement.session, scope)
-            .expect("cleanup acknowledged");
+            .expect("retry retires exact issued scope and confirms receipt");
         assert!(admissions
-            .pending_release_scopes(context.placement.session)
+            .pending_checkpoint_releases(context.placement.session)
             .is_empty());
         assert!(!admissions.retains_session(context.placement.session));
         assert_eq!(

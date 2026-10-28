@@ -130,8 +130,9 @@ pub use kernel::{
     NativeProviderStartError, NativeProviderTurnLease, ProviderIdleProbe, WorkbenchStepKey,
 };
 pub use lineage::{
-    ActorAdmissionRegistry, CheckpointLease, CheckpointRefusal, SpawnAdmission,
-    SpawnAdmissionOutcome, SpawnCleanupOutcome,
+    ActorAdmissionRegistry, CheckpointCapture, CheckpointCaptureMetadata, CheckpointCleanupError,
+    CheckpointLease, CheckpointRefusal, CheckpointToken, SpawnAdmission, SpawnAdmissionOutcome,
+    SpawnClaimError, SpawnCleanupOutcome,
 };
 pub use local_actor::{
     spawn_local_actor, spawn_local_actor_in_incarnation, ActorAbandonGuard, ActorAdvance,

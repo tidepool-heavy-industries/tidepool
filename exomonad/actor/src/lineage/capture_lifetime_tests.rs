@@ -1,45 +1,44 @@
+use super::test_support::RuntimeCheckpointFixture;
 use super::*;
-use tidepool_runtime::session::PersistentSession;
-
-fn drain_dropped_capsules(session: &mut PersistentSession) {
-    // A normal runtime admission entry drains its owner's retirement queue.
-    let temporary = session.retain_lexical_scope(ScopeId::ROOT).unwrap();
-    let scope = temporary.scope();
-    drop(temporary);
-    session.retire_scope(scope);
-}
 
 fn capture(
     registry: &ActorAdmissionRegistry,
-    session: &mut PersistentSession,
-) -> (String, ScopeId, ScopeId, ContextCheckpointBoundary) {
-    let parent = session.mint_isolated_scope();
-    let original = session.mint_detached_scope(parent).unwrap();
-    let retained = session.retain_lexical_scope(original).unwrap();
-    let retained_scope = retained.scope();
+    runtime: &mut RuntimeCheckpointFixture,
+) -> (CheckpointToken, ScopeId, ScopeId, ContextCheckpointBoundary) {
+    let captured = runtime
+        .session
+        .capture_checkpoint_scope(ScopeId::ROOT)
+        .unwrap();
+    let original = captured.captured_scope();
+    let retained_scope = captured.retained_capsule().scope();
+    assert_ne!(
+        original, retained_scope,
+        "token disposal and admitted capsule have separate lifetimes"
+    );
     let boundary = ContextCheckpointBoundary::external(
         "thread".into(),
         "request".into(),
         "unfinished-parent".into(),
     );
-    let token = registry.capture_checkpoint_with_retained_scope(
-        "capture".into(),
-        ActorRef::first(crate::ActorId(1)),
-        crate::ActorCapabilities::default(),
-        None,
-        None,
-        crate::CheckpointSourceLayer::default(),
-        SessionId(7),
-        original,
-        boundary.clone(),
-        None,
-        retained,
-        crate::ActorPersistencePolicy::Durable,
-    );
+    let token = registry.capture_checkpoint(CheckpointCapture {
+        metadata: CheckpointCaptureMetadata {
+            session: runtime.id,
+            name: "capture".into(),
+            issuer: ActorRef::first(crate::ActorId(1)),
+            issuer_capabilities: crate::ActorCapabilities::default(),
+            issuer_model: None,
+            issuer_reasoning: None,
+            issuer_source_layer: crate::CheckpointSourceLayer::default(),
+            boundary: boundary.clone(),
+            issuer_persistence_policy: crate::ActorPersistencePolicy::Durable,
+        },
+        host_attachment: None,
+        captured,
+    });
     (token, original, retained_scope, boundary)
 }
 
-fn claim_capture(registry: &ActorAdmissionRegistry, token: &str) -> CheckpointLease {
+fn claim_capture(registry: &ActorAdmissionRegistry, token: &CheckpointToken) -> ClaimedCheckpoint {
     registry
         .claim_spawn(
             ActorRef::first(crate::ActorId(1)),
@@ -50,84 +49,88 @@ fn claim_capture(registry: &ActorAdmissionRegistry, token: &str) -> CheckpointLe
         .unwrap()
         .checkpoint
         .unwrap()
-        .0
 }
 
 #[test]
 fn released_capture_preserves_two_admissions_until_last_lexical_share() {
     let registry = ActorAdmissionRegistry::new();
-    let mut session = PersistentSession::new(None, 1024);
-    let (token, original, retained_scope, boundary) = capture(&registry, &mut session);
+    let mut runtime = RuntimeCheckpointFixture::new(SessionId(7));
+    let (token, original, retained_scope, boundary) = capture(&registry, &mut runtime);
     registry
-        .settle_checkpoint(&token, SessionId(7), true)
+        .settle_checkpoint(&token, runtime.id, true)
         .unwrap();
     let first = claim_capture(&registry, &token);
     let second = claim_capture(&registry, &token);
+    let metadata = first.lease().clone();
     assert_eq!(
-        first.issuer_persistence_policy,
+        metadata.issuer_persistence_policy,
         crate::ActorPersistencePolicy::Durable
     );
     assert_eq!(
-        second.issuer_persistence_policy,
+        second.lease().issuer_persistence_policy,
         crate::ActorPersistencePolicy::Durable
     );
-    // Both admissions won while the parent's enclosing execution is unfinished.
     assert!(registry
-        .settle_checkpoints(first.issuer, &boundary, false)
+        .settle_checkpoints(metadata.issuer, &boundary, false)
         .is_empty());
-    registry.retire_actor(first.issuer);
-    assert_eq!(
-        registry.release_checkpoint(&token, SessionId(7)),
-        Ok(Some(original))
-    );
-    session.retire_scope(original);
-    registry
-        .confirm_checkpoint_release(&token, SessionId(7), original)
+    registry.retire_actor(metadata.issuer);
+    let cleanup = registry
+        .release_checkpoint(&token, runtime.id)
+        .unwrap()
         .unwrap();
+    assert_eq!(cleanup.scope(), original);
+    cleanup.retire_in(&mut runtime.session).unwrap();
+    assert!(runtime.session.compile_view_in(original).is_none());
     assert!(
-        registry.retains_session(SessionId(7)),
-        "in-flight admissions retain the machine"
+        registry.retains_session(runtime.id),
+        "admitted native capsules retain the machine"
     );
     assert!(matches!(
-        registry.preview_checkpoint(&token, SessionId(7)),
+        registry.preview_checkpoint(&token, runtime.id),
         Err(CheckpointRefusal::ReleasedCheckpoint)
     ));
-    // Original-root retirement happened before either asynchronous admission
-    // resumed. They mint from their actual capsules, never the dead scope ID.
-    let first_child = session
-        .mint_scope_from_lease(first.retained_scope().unwrap())
+    let first_child = runtime
+        .session
+        .mint_scope_from_lease(first.capsule())
         .unwrap();
-    let second_child = session
-        .mint_scope_from_lease(second.retained_scope().unwrap())
+    let second_child = runtime
+        .session
+        .mint_scope_from_lease(second.capsule())
         .unwrap();
     drop(first);
-    drain_dropped_capsules(&mut session);
-    assert!(session.scope_tree().is_live(retained_scope));
+    runtime.session.outstanding_custody();
+    assert!(runtime.session.compile_view_in(retained_scope).is_some());
     drop(second);
-    drain_dropped_capsules(&mut session);
-    assert!(!session.scope_tree().is_live(retained_scope));
-    assert!(!registry.retains_session(SessionId(7)));
-    assert!(session.scope_tree().is_live(first_child));
-    assert!(session.scope_tree().is_live(second_child));
-    session.retire_scope(first_child);
-    session.retire_scope(second_child);
+    runtime.session.outstanding_custody();
+    assert!(runtime.session.compile_view_in(retained_scope).is_none());
+    assert!(
+        !registry.retains_session(runtime.id),
+        "metadata clones carry no native capsule"
+    );
+    assert_eq!(metadata.scope, original);
+    assert!(runtime.session.compile_view_in(first_child).is_some());
+    assert!(runtime.session.compile_view_in(second_child).is_some());
+    runtime.session.retire_scope(first_child);
+    runtime.session.retire_scope(second_child);
 }
 
 #[test]
 fn undelivered_capture_releases_its_runtime_capsule() {
     let registry = ActorAdmissionRegistry::new();
-    let mut session = PersistentSession::new(None, 1024);
-    let (token, original, retained_scope, boundary) = capture(&registry, &mut session);
-    assert_eq!(
-        registry.settle_checkpoints(ActorRef::first(crate::ActorId(1)), &boundary, false),
-        vec![(SessionId(7), original)]
+    let mut runtime = RuntimeCheckpointFixture::new(SessionId(7));
+    let (token, original, retained_scope, boundary) = capture(&registry, &mut runtime);
+    let cleanup = registry.settle_checkpoints(ActorRef::first(crate::ActorId(1)), &boundary, false);
+    assert_eq!(cleanup.len(), 1);
+    assert_eq!(cleanup[0].scope(), original);
+    assert!(
+        registry.retains_session(runtime.id),
+        "failed capture keeps its unresolved disposal"
     );
-    session.retire_scope(original);
-    drain_dropped_capsules(&mut session);
-    assert!(!session.scope_tree().is_live(retained_scope));
-    assert!(!registry.retains_session(SessionId(7)));
+    cleanup[0].retire_in(&mut runtime.session).unwrap();
+    assert!(runtime.session.compile_view_in(retained_scope).is_none());
+    assert!(!registry.retains_session(runtime.id));
     assert!(matches!(
-        registry.checkpoint(&token, SessionId(7)),
+        registry.checkpoint(&token, runtime.id),
         Err(CheckpointRefusal::CaptureFailed)
     ));
 }
@@ -135,14 +138,13 @@ fn undelivered_capture_releases_its_runtime_capsule() {
 #[test]
 fn retained_checkpoint_scope_refuses_another_runtime_owner() {
     let registry = ActorAdmissionRegistry::new();
-    let mut source = PersistentSession::new(None, 1024);
+    let mut source = RuntimeCheckpointFixture::new(SessionId(7));
     let (token, _, _, _) = capture(&registry, &mut source);
-    registry
-        .settle_checkpoint(&token, SessionId(7), true)
-        .unwrap();
+    registry.settle_checkpoint(&token, source.id, true).unwrap();
     let admitted = claim_capture(&registry, &token);
-    let mut foreign = PersistentSession::new(None, 1024);
+    let mut foreign = RuntimeCheckpointFixture::new(SessionId(7));
     assert!(foreign
-        .mint_scope_from_lease(admitted.retained_scope().unwrap())
+        .session
+        .mint_scope_from_lease(admitted.capsule())
         .is_err());
 }

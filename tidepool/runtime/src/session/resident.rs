@@ -4343,6 +4343,16 @@ where
     H: DispatchEffect<O> + Send,
     O: OutputSink + Sync,
 {
+    pub fn retire_checkpoint_scope(
+        &mut self,
+        disposal: &mut super::RuntimeScopeDisposal,
+    ) -> Result<super::ScopeRetirement, SessionError> {
+        if !self.stamp.same_identity(disposal.owner_stamp()) {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        self.session.state.retire_checkpoint_scope(disposal)
+    }
+
     /// Refusal leaves the original affine lease owned by the caller.
     pub fn retire_private_host_binding_lease(
         &mut self,
@@ -4385,8 +4395,7 @@ where
         stamp: &super::OwnerStamp,
         operation: impl FnOnce(&mut ResidentSessionCleanup<'_, H, O>) -> R,
     ) -> Result<R, ResidentError> {
-        if !self.state.has_lib()
-            || self.state.lib().session_id() != expected_session
+        if (self.state.has_lib() && self.state.lib().session_id() != expected_session)
             || !stamp.matches(self.state.admission_owner())
         {
             return Err(ResidentError::CleanupOwnerMismatch);
@@ -8115,6 +8124,14 @@ where
     }
 
     /// Freeze an actor's lexical environment into an independent retained root.
+    pub fn capture_checkpoint_scope(
+        &mut self,
+        parent: ScopeId,
+    ) -> Result<super::CapturedCheckpointScope, SessionError> {
+        self.settle_dropped_custody();
+        self.state.capture_checkpoint_scope(parent)
+    }
+
     pub fn mint_detached_scope(&mut self, parent: ScopeId) -> Option<ScopeId> {
         self.state.mint_detached_scope(parent)
     }
@@ -16929,5 +16946,98 @@ mod tool_presentation_failure_tests {
             ));
             assert_eq!(error.is_language_failure(), authored);
         }
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_scope_cleanup_tests {
+    use super::*;
+    use tidepool_repr::SessionId;
+
+    #[derive(Clone)]
+    struct EmptyOutput;
+    impl OutputSink for EmptyOutput {
+        fn drain(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn snapshot(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn no_library() -> ResidentSession<frunk::HNil, EmptyOutput> {
+        ResidentSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None)
+    }
+
+    #[test]
+    fn library_free_checkpoint_disposal_is_affine_and_requires_its_stored_owner_epoch() {
+        let mut session = no_library();
+        let captured = session.capture_checkpoint_scope(ScopeId::ROOT).unwrap();
+        let a = captured.captured_scope();
+        let b = captured.retained_capsule().scope();
+        assert_ne!(a, b);
+        assert!(session.state.scope_tree().is_live(a));
+        assert!(session.state.scope_tree().is_live(b));
+        let mut disposal = captured.into_disposal();
+        session.outstanding_custody();
+        assert!(
+            session.state.scope_tree().is_live(a),
+            "dropping B cannot dispose A"
+        );
+        assert!(!session.state.scope_tree().is_live(b));
+        let stamp = disposal.owner_stamp().clone();
+        let mut foreign = no_library();
+        assert!(matches!(
+            foreign.with_cleanup_owner(SessionId(7), &stamp, |_| ()),
+            Err(ResidentError::CleanupOwnerMismatch)
+        ));
+        session
+            .with_cleanup_owner(SessionId(7), &stamp, |cleanup| {
+                cleanup.retire_checkpoint_scope(&mut disposal)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(disposal.retirement_receipt().unwrap().scopes_retired, 1);
+        assert!(!session.state.scope_tree().is_live(a));
+        let receipt = disposal.retirement_receipt();
+        session
+            .with_cleanup_owner(SessionId(7), &stamp, |cleanup| {
+                cleanup.retire_checkpoint_scope(&mut disposal)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(disposal.retirement_receipt(), receipt);
+
+        let captured = session.capture_checkpoint_scope(ScopeId::ROOT).unwrap();
+        let a = captured.captured_scope();
+        let mut stale = captured.into_disposal();
+        let stale_stamp = stale.owner_stamp().clone();
+        session
+            .state
+            .invalidate_execution_admissions_after_owner_transfer(1);
+        let mut entered = false;
+        assert!(matches!(
+            session.with_cleanup_owner(SessionId(7), &stale_stamp, |cleanup| {
+                entered = true;
+                cleanup.retire_checkpoint_scope(&mut stale)
+            }),
+            Err(ResidentError::CleanupOwnerMismatch)
+        ));
+        assert!(!entered);
+        assert!(stale.retirement_receipt().is_none());
+        assert!(session.state.scope_tree().is_live(a));
+    }
+
+    #[test]
+    fn dropping_unconsumed_checkpoint_disposal_never_queues_token_root_retirement() {
+        let mut session = no_library();
+        let captured = session.capture_checkpoint_scope(ScopeId::ROOT).unwrap();
+        let a = captured.captured_scope();
+        let b = captured.retained_capsule().scope();
+        drop(captured);
+        session.outstanding_custody();
+        assert!(session.state.scope_tree().is_live(a));
+        assert!(!session.state.scope_tree().is_live(b));
+        session.retire_scope(a);
     }
 }

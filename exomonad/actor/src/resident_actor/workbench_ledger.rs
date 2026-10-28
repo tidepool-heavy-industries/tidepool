@@ -358,7 +358,7 @@ impl WorkbenchOperationDiagnosticOwner {
 
 #[derive(Clone, Default)]
 pub(super) struct BoundaryAbortCleanup {
-    pub scopes: Vec<tidepool_codegen::scope::ScopeId>,
+    pub checkpoints: Vec<crate::lineage::CheckpointCleanup>,
 }
 
 /// Exact admitted journal owner for abort extraction and progressive cleanup.
@@ -2493,17 +2493,27 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let token = checkpoints.capture_checkpoint(
-            "research".into(),
-            actor,
-            crate::ActorCapabilities::default(),
-            None,
-            None,
-            crate::CheckpointSourceLayer::default(),
-            SessionId(7),
-            ScopeId(3),
-            boundary.clone(),
-        );
+        let mut runtime = crate::lineage::test_support::RuntimeCheckpointFixture::new(SessionId(7));
+        let captured = runtime
+            .session
+            .capture_checkpoint_scope(ScopeId::ROOT)
+            .unwrap();
+        let captured_scope = captured.captured_scope();
+        let token = checkpoints.capture_checkpoint(crate::CheckpointCapture {
+            metadata: crate::CheckpointCaptureMetadata {
+                session: runtime.id,
+                name: "research".into(),
+                issuer: actor,
+                issuer_capabilities: crate::ActorCapabilities::default(),
+                issuer_model: None,
+                issuer_reasoning: None,
+                issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                boundary: boundary.clone(),
+                issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+            },
+            host_attachment: None,
+            captured,
+        });
         for (index, (thread, request, local, original, namespace)) in [
             ("thread", "turn", "call", "call", Some("haskell")),
             ("thread", "turn", "inner", "call", None),
@@ -2542,7 +2552,10 @@ mod tests {
                 error.detail,
                 "output abort has no exact admitted invocation owner"
             );
-            assert!(checkpoints.checkpoint(&token, SessionId(7)).is_ok());
+            assert_eq!(
+                checkpoints.checkpoint(&token, SessionId(7)).unwrap().scope,
+                captured_scope
+            );
         }
     }
 
@@ -2572,17 +2585,27 @@ mod tests {
         let checkpoints = crate::ActorAdmissionRegistry::new();
         let boundary =
             ContextCheckpointBoundary::external("thread".into(), "turn".into(), "call".into());
-        let token = checkpoints.capture_checkpoint(
-            "research".into(),
-            actor,
-            crate::ActorCapabilities::default(),
-            None,
-            None,
-            crate::CheckpointSourceLayer::default(),
-            SessionId(7),
-            ScopeId(3),
-            boundary.clone(),
-        );
+        let mut runtime = crate::lineage::test_support::RuntimeCheckpointFixture::new(SessionId(7));
+        let captured = runtime
+            .session
+            .capture_checkpoint_scope(ScopeId::ROOT)
+            .unwrap();
+        let captured_scope = captured.captured_scope();
+        let token = checkpoints.capture_checkpoint(crate::CheckpointCapture {
+            metadata: crate::CheckpointCaptureMetadata {
+                session: runtime.id,
+                name: "research".into(),
+                issuer: actor,
+                issuer_capabilities: crate::ActorCapabilities::default(),
+                issuer_model: None,
+                issuer_reasoning: None,
+                issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                boundary: boundary.clone(),
+                issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+            },
+            host_attachment: None,
+            captured,
+        });
         let owner = WorkbenchExecutions::boundary_abort_owner(&journal, &boundary, || true)
             .unwrap()
             .unwrap();
@@ -2592,14 +2615,11 @@ mod tests {
                 "checkpoint extraction must run unlocked"
             );
             BoundaryAbortCleanup {
-                scopes: checkpoints
-                    .settle_checkpoints(actor, &boundary, false)
-                    .into_iter()
-                    .map(|(_, scope)| scope)
-                    .collect(),
+                checkpoints: checkpoints.settle_checkpoints(actor, &boundary, false),
             }
         });
-        assert_eq!(cleanup.scopes, vec![ScopeId(3)]);
+        assert_eq!(cleanup.checkpoints.len(), 1);
+        assert_eq!(cleanup.checkpoints[0].scope(), captured_scope);
         assert!(matches!(
             checkpoints.checkpoint(&token, SessionId(7)),
             Err(crate::CheckpointRefusal::CaptureFailed)
@@ -2610,11 +2630,15 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut cleanup = retry.collect_cleanup(|| panic!("retry must not detach custody again"));
-        assert_eq!(cleanup.scopes, vec![ScopeId(3)]);
-        cleanup.scopes.clear();
+        assert_eq!(cleanup.checkpoints.len(), 1);
+        assert_eq!(cleanup.checkpoints[0].scope(), captured_scope);
+        cleanup.checkpoints[0]
+            .retire_in(&mut runtime.session)
+            .unwrap();
+        cleanup.checkpoints.clear();
         retry.retain_cleanup(cleanup);
         let completed = retry.collect_cleanup(|| panic!("completed abort remains idempotent"));
-        assert!(completed.scopes.is_empty());
+        assert!(completed.checkpoints.is_empty());
     }
 
     #[test]

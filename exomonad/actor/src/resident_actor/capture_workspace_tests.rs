@@ -354,13 +354,6 @@ impl CaptureFixture {
             .await
             .expect("directory context observation")
             .expect("issuer context");
-        let (scope, retained) = self
-            .forest
-            .environment
-            .runner
-            .capture_retained_context_scope(context)
-            .await
-            .expect("real native checkpoint lease");
         let capabilities = self
             .forest
             .environment
@@ -374,56 +367,57 @@ impl CaptureFixture {
         let conversation = capabilities.conversation_permission().unwrap();
         let model = conversation.model().model().clone();
         let reasoning = conversation.efforts()[0];
+        let registry = self.forest.environment.actor_admissions.clone();
         let token = self
             .forest
             .environment
-            .actor_admissions
-            .capture_checkpoint_with_retained_scope(
-                "completed-private".into(),
-                issuer.identity(),
-                capabilities,
-                Some(model),
-                Some(reasoning),
-                source,
-                self.session,
-                scope,
-                ContextCheckpointBoundary::external(
-                    "native-capture".into(),
-                    "capture-request".into(),
-                    "completed-capture".into(),
-                ),
-                None,
-                retained,
-                crate::ActorPersistencePolicy::Ephemeral,
-            );
+            .runner
+            .capture_checkpoint(
+                context,
+                registry.clone(),
+                crate::CheckpointCaptureMetadata {
+                    session: self.session,
+                    name: "completed-private".into(),
+                    issuer: issuer.identity(),
+                    issuer_capabilities: capabilities,
+                    issuer_model: Some(model),
+                    issuer_reasoning: Some(reasoning),
+                    issuer_source_layer: source,
+                    boundary: ContextCheckpointBoundary::external(
+                        "native-capture".into(),
+                        "capture-request".into(),
+                        "completed-capture".into(),
+                    ),
+                    issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+                },
+            )
+            .await
+            .expect("real native checkpoint capture");
+        let scope = registry.checkpoint(&token, self.session).unwrap().scope;
         self.forest
             .environment
             .actor_admissions
             .settle_checkpoint(&token, self.session, true)
             .expect("checkpoint publication");
-        (token, scope)
+        (token.to_string(), scope)
     }
 
     async fn release_checkpoint(&self, token: &str, scope: tidepool_codegen::scope::ScopeId) {
-        let retired = self
-            .forest
-            .environment
-            .actor_admissions
-            .release_checkpoint(token, self.session)
+        let registry = &self.forest.environment.actor_admissions;
+        let token = registry
+            .parse_checkpoint_token(token)
+            .expect("canonical token");
+        let retired = registry
+            .release_checkpoint(&token, self.session)
             .expect("token release")
-            .expect("original checkpoint root");
-        assert_eq!(retired, scope);
+            .expect("original root");
+        assert_eq!(retired.scope(), scope);
         self.forest
             .environment
             .runner
-            .retire_checkpoint_scopes(self.session, vec![scope])
+            .retire_checkpoint_cleanup(vec![retired])
             .await
-            .expect("original root retirement");
-        self.forest
-            .environment
-            .actor_admissions
-            .confirm_checkpoint_release(token, self.session, scope)
-            .expect("checkpoint release confirmation");
+            .expect("original root retirement and receipt");
     }
 
     async fn workspace_wait(&mut self) -> String {
@@ -718,7 +712,15 @@ async fn two_captured_readers_reply_before_parent_failure_and_survive_final_chec
         .forest
         .environment
         .actor_admissions
-        .checkpoint(&token, fixture.session)
+        .checkpoint(
+            &fixture
+                .forest
+                .environment
+                .actor_admissions
+                .parse_checkpoint_token(&token)
+                .unwrap(),
+            fixture.session,
+        )
         .expect("completed capture survives cell failure");
     for child in [&first, &second] {
         assert_captured_reader(child).await;
@@ -836,7 +838,15 @@ async fn partial_idle_spawn_failure_cleans_invocation_child_and_preserves_captur
         .forest
         .environment
         .actor_admissions
-        .checkpoint(&token, fixture.session)
+        .checkpoint(
+            &fixture
+                .forest
+                .environment
+                .actor_admissions
+                .parse_checkpoint_token(&token)
+                .unwrap(),
+            fixture.session,
+        )
         .expect("completed capture remains admitted");
     assert_captured_reader(&survivor).await;
     fixture
