@@ -7005,13 +7005,14 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
     let execution = begin_fixture_execution(&mut resident);
     assert!(
         Arc::ptr_eq(
-            &borrowed,
-            resident.state.lib().tips[&execution.private_scope()]
+            &borrowed.world,
+            &resident.state.lib().tips[&execution.private_scope()]
                 .inspection_world
                 .as_ref()
                 .unwrap()
+                .world
         ),
-        "private borrowing preserves the published World association"
+        "private borrowing preserves the published compiler World"
     );
     resident
         .set_run_context(SessionRunContext {
