@@ -1,12 +1,15 @@
 # Subtask 2.3.1 — Transfer one affine cell cleanup obligation
 
-Status: Draft; implementation paused. Parent: [task contract](../TASK.md).
+Status: design review; implementation held pending the shared Task 2.2/2.3
+release gate. Parent: [task contract](../TASK.md).
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Source anchors: c07fc9f467; use named functions after migration.
 
 ## Dependency and owned boundary
 
-2.2 lifecycle contract implemented; 2.3.2 cleanup operation interface (`A4-05`, `ARGON-R4-07`) specified together in [Argon round 4](../../../reviews/argon/round-4-response.md).
+The shared lifecycle is not implemented at `35079040ef`. Review its runtime
+abandonment capability, this affine handoff and 2.3.2's canonical drain as one
+contract. Older Round-4 signatures are design context, not existing APIs.
 
 Own `exomonad/actor/src/resident_actor/owned_workbench.rs` task/completion ownership; resident_workbench.rs guard/registration sites 5506–5664,9508–9531,10013–10030,12799–12857; local_actor.rs completion mailbox ownership.
 All upstream issuance, format and refusal contracts in the parent are read-only
@@ -16,7 +19,25 @@ unless this parcel explicitly owns their migration.
 
 A5-04 + ARGON-R6-03: migrate continuation-resource deduplication along with the combined custody/token slot, and register `HostInputCustody::Private { lease, lifecycle }` on `HostInputRetirement` without dummy callbacks. Preserve MountedHostInput/BindingLease and call the actual fallible lease acceptance before disarming; failure or lost lifecycle access retains exact cleanup custody. Keep checkpoint disposal tokens in retained obligation slots through refusal/unwind, sharing the existing release/confirm registry owner rather than adding another retirement record. See [Astra round 5](../../../reviews/astra/round-5-handover.md), [Argon round 6](../../../reviews/argon/round-6-type-hygiene-and-anti-jank.md), and the parent contract.
 
-Create ExecutionLifecycleGuard at OwnedExecution construction with actor checkpoint boundary. Transfer it exclusively through task and completion. Only confirmed normal finalization disarms it. Drop initiates cleanup with zero or many holes, without waiting for last Arc. Registrations use the same lifecycle allocation.
+Create the affine guard at OwnedExecution birth with its checkpoint boundary.
+At the current source, dispatch constructs OwnedExecution with `private: None`
+before the task obtains private admission. Enroll the later runtime-issued private
+disposal obligation inside that issuing checkout, before returning it across a
+handoff. Use the existing InvocationWork compiler registration and Task 2.2's
+issuance/close fence so an in-flight native issuer cannot appear after cleanup
+confirms. Move the guard through task, finalization and completion envelopes,
+including notification publishing and complete finalization. Do not store it in shared
+ExecutionResourceOwners or ExecutionPrivateScope. Those may retain facts and
+resource custody after task loss. A non-Clone field in an Arc still has a
+last-reference lifetime. The receiving terminal owner acquires the obligation
+before the sender disarms; failed mailbox/queue handoff retains it.
+
+Only actual retirement receipts or confirmed transfers disarm outstanding
+obligations. Successful publication alone cannot disarm. Drop initiates cleanup
+with zero or many holes, closing actual work admission and preserving uncertainty.
+Registrations refer to the same lifecycle and exact PublicationDecision allocation.
+Before choosing guard fields, trace the real task/finalization/completion structs;
+proposed control or cleanup types must be identified as new, not cited as source.
 
 Delete cell-terminal ParkedHoleAbortGuard/state. Enumerate non-cell sub-operation and cross-turn handoff callers; retain only narrow hole custody there, with no duplicate owner or normal-return cell cleanup. Do not add another global job registry or last-Arc trigger.
 Use the parent's exact deletion searches plus manual production-caller review.
@@ -37,5 +58,6 @@ parent's other affected controls and compile changed test consumers. Record exac
 base/tip, commands, nonzero execution, deleted routes, logs and remaining scope
 in this directory. Review the first interface with one actual consumer before
 expanding migration. A parcel checkpoint does not accept its parent task while
-other legacy decision-makers remain. No tests are run during this planning pause.
+other legacy decision-makers remain. The next review must include the concrete transfer table for every success,
+refusal, unwind and failed-send path before implementation is released.
 

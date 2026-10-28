@@ -1,10 +1,10 @@
 # Epic 1 — Compiler provenance and target selection
 
-Status: implementation Draft/paused; Wave-0 design accepted by Astra and
-[Argon round 5](../reviews/argon/round-5-crosscheck.md). Proposed owner: Astra high;
-task implementers: Sol high.
-No task is dispatched. The current task contracts supersede the historical
-R2/R3 proposals.
+Status: foundations joined; target-demand and remaining consumer migrations active.
+The sealed input/backing foundation is joined at `4ef241d103`. Target-selection
+candidate `2562391714` has bounded independent acceptance and local execution,
+but is not yet joined. The [live ledger](../wave-1-checkpoint.md) owns evidence;
+this epic remains incomplete through deletion and full matrix qualification.
 Parent: [overall plan](../README.md). See [parcel waves](../execution-waves.md).
 Latest accepted design: [Argon round-6 cross-check](../reviews/argon/round-6-crosscheck.md)
 confirms the three-phase architecture, correct payloads, bounded nominal types
@@ -14,7 +14,7 @@ there is no lower-to-upper import. The
 adds constructor/export audits, derived-index laws, refused-seal and recovery-round
 contracts, and maintained generated next-consumer histories in Task 3.1.1.
 Task 1.4 retains current-selection refusal and exact historical selection.
-No implementation starts from this review.
+Current owning task release gates govern implementation.
 
 The Round-6 refinements are corrected by [Astra's source review](../reviews/astra/round-6-type-contract-review.md).
 The current tasks preserve actual payload/transition semantics and bound the

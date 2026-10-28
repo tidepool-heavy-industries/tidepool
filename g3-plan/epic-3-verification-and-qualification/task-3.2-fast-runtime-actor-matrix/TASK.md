@@ -1,6 +1,8 @@
 # Task 3.2 — Return, settlement and task-loss oracle
 
-Status: Draft. Parent: [Epic 3](../EPIC.md).
+Status: matrix incomplete; targeted joined controls are recorded in the
+[live ledger](../../wave-1-checkpoint.md). Parent: [Epic 3](../EPIC.md).
+Current runtime contract review base: `35079040ef`.
 Dependencies: design alongside 2.1–2.3; their integrated candidate for acceptance.
 Parcel: [3.2.1 generated lifecycle histories](subtask-3.2.1-generated-lifecycle-histories/SUBTASK.md)
 owns the independent obligation model and deterministic handoff schedules used by
@@ -86,12 +88,37 @@ Preserve the suffix's real failure and operation receipt when cleanup fails.
 Observe resource release through owner completion plus independent state, not
 Arc counts. Do not wait for a subsequent unrelated cell to hide delayed cleanup.
 
+## Current ownership-boundary acceptance additions
+
+These histories refine the existing matrix; they are not evidence of passing
+full qualification. The owning Task 2.2/2.3 release gates decide when their
+implementation may proceed.
+
+| Boundary | Discriminating history and oracle |
+|---|---|
+| Finite compiler work / retained facts | Keep completed snapshot, admission, CellCheck and prefix facts alive after a genuine zero-capture program; new work residency must be gone. Separately retain real captured values and check their legitimate binding custody. Preserve the unchanged superseded-return 2-versus-0 regression. |
+| Detached compiler settlement | Cancel/error/unwind reused, cold-private and cold-ordinary host operations and the standalone runtime convenience compiler. Keep counted residency through transaction context settlement and close sink; preserve uncertain source debt after unconfirmed END. |
+| Activation renderer | Cover Wait and Produce with caller cancellation before final preview validation, plus actual compiler END. No standing token in cached/retained preview facts. |
+| Affine abandonment | Zero-hole loss before first park and after last resume, with dropped HOST debt and with a real live holder. Queued pending HOST entries must not be mistaken for live external leases. Test old-epoch refusal/retry without reissuing a stamp. |
+| Publication cuts | Lose the async caller after actual commit claim, and after visible publication before cleanup. The surviving claim owner resolves the commit; retain Unknown while unresolved. Preserve committed receipts and durability obligations. Keep the direct callback lexical-lifetime control, and add actual ActorDisplays publication→cell suffix failure/task loss→registry expansion, plus refused/unconfirmed display cases. |
+| Scheduler | Enqueue around last drain/settlement/final recheck; cancel the async waiter; block/release a holder; replace the entry epoch; panic in drain/inspection. Observe single-driver and single-receipt behavior, no spin and no lost obligations. |
+| Behavior loss | Exercise actual serial-task behavior loss and rejected completion delivery. InvocationWork and runtime cleanup survive independently of the missing behavior and cannot retire the same affine resource twice. |
+| Removal | Count originals and targets in uncertain source custody; release-before-count ordering and post-zero second drain; old waiter/new epoch refusal. Preserve A/B/C checkpoint and predecessor/successor session lifetimes. |
+
+For each controlled schedule, establish the cut using a real owner event/barrier.
+A diagnostic Unknown flag is insufficient if the only capability was discarded.
+Observer inspection must not perform the claimed autonomous cleanup. Generated
+histories model available retry authority and legitimate transfers, not merely
+whether a scope or queue is empty.
+
 ## Executable gates
 
 In addition to the fixed regression rows, 3.2.1 generates short histories and
-checks each issued obligation after intermediate transfers/refusals. An accepted
-mount or published checkpoint is a legitimate transfer, not a leak; failed
-cleanup retains explicit responsibility. Compare against independent registry,
+checks each issued obligation after intermediate transfers/refusals. A
+receipt-confirmed transfer to a public/external owner or a published checkpoint is
+not a leak; an accepted private HOST write remains private publication progress
+until its owning publication or retirement settles. Failed cleanup retains
+explicit responsibility. Compare against independent registry,
 hole, pending-write and receipt observations, not just the new lifecycle flags.
 Keep sequential transition claims separate from the controlled race schedules.
 The parent's existing four selectors host this coverage; no separate general

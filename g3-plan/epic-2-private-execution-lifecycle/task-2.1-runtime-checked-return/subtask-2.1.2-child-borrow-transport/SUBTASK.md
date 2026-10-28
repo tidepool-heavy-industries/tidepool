@@ -1,6 +1,8 @@
 # Subtask 2.1.2 — Carry parent-item authority through child frames
 
-Status: Draft; implementation paused. Parent: [task contract](../TASK.md).
+Status: bounded runtime repairs/controls joined; remaining migration and full
+acceptance require current-source dispatch under the [parent contract](../TASK.md).
+No blanket planning pause applies.
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Source anchors: c07fc9f467; use named functions after migration.
 
@@ -37,5 +39,5 @@ parent's other affected controls and compile changed test consumers. Record exac
 base/tip, commands, nonzero execution, deleted routes, logs and remaining scope
 in this directory. Review the first interface with one actual consumer before
 expanding migration. A parcel checkpoint does not accept its parent task while
-other legacy decision-makers remain. No tests are run during this planning pause.
+other legacy decision-makers remain. See the live ledger for exact joined evidence and remaining controls.
 

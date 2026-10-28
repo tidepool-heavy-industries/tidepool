@@ -1,12 +1,13 @@
 # Subtask 3.3.1 — One frozen qualification cleanup/roster contract
 
-Status: Draft; implementation paused. Parent: [task contract](../TASK.md).
+Status: cleanup/roster machinery implemented; exact candidate validation and full
+frozen qualification remain open. Parent: [task contract](../TASK.md).
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Source anchors: c07fc9f467; use named functions after migration.
 
 ## Dependency and owned boundary
 
-A3-09 reviewed; planning explicitly resumed. Independent of hosted run readiness; real new A->B->C selector registration waits for its executable test.
+Independent of hosted run readiness; any missing A->B->C selector registration waits for its actual executable history and roster audit.
 
 Own `build/package/qualification.py:64–88,213–362,3147–3260` and
 `scripts/tests/test_native_bundle_qualification.py`. Read-only isolated-libtest
@@ -18,9 +19,14 @@ unless this parcel explicitly owns their migration.
 
 ## Replacement and deletion gate
 
-Require confirmed domain cleanup for every owned-resident cohort. Derive aggregate process status once before final acceptance; require runner reaped and aggregate confirmed, then reuse for report. Register actual host reload/startup/new-history selectors with correct binary/resources. Preserve existing cohort obligations.
+Preserve the implemented confirmed domain cleanup, aggregate process status and
+runner-reaped acceptance checks. Verify actual host reload/startup registration
+and binary/resources. Audit missing new histories separately; source registration
+is not a passing frozen run. Keep one qualification owner and existing obligations.
 
-Delete any duplicated aggregate classifier/omission. Base has 22 cohorts, 17 lacking the flag; actor-notebook-contracts is not one. Do not add aggregate fields to case input records, weaken missing-evidence refusal, or rewrite frozen descriptors. Reaped gating is defense in depth, not a reproduced normal runner failure.
+Do not reintroduce a duplicated aggregate classifier or omit required cleanup.
+Historical cohort/flag counts are not current evidence; inspect the exact roster.
+The actor notebook native target is separate from this frozen host cohort roster. Do not add aggregate fields to case input records, weaken missing-evidence refusal, or rewrite frozen descriptors. Reaped gating is defense in depth, not a reproduced normal runner failure.
 Use the parent's exact deletion searches plus manual production-caller review.
 No stub, fallback to a competing classifier, or test-only authority bridge counts
 as completion. If a compiling migration requires a larger atomic change, escalate
@@ -39,5 +45,5 @@ parent's other affected controls and compile changed test consumers. Record exac
 base/tip, commands, nonzero execution, deleted routes, logs and remaining scope
 in this directory. Review the first interface with one actual consumer before
 expanding migration. A parcel checkpoint does not accept its parent task while
-other legacy decision-makers remain. No tests are run during this planning pause.
+other legacy decision-makers remain. Full hosted execution still requires both joined matrices and the independent deletion audit.
 

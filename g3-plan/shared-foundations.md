@@ -1,34 +1,50 @@
 # Compiled foundations and exact-base forks
 
-Foundation 1 is released to the existing phase writer at `58a0c3ef9b`:
-opaque selected/boot-shadow state with its issued artifact, strict installed
-retention versus explicit completed installation, and the closed Ordinary,
-Session and World phase interpreter. One writer owns ExactHydration and
-GhcPipeline until this compiles through a real consumer. The detailed next
-boundary and generic caller trace are retained at
-`/srv/swarm/evidence/inanna/g3-wave2-20261027/phase-environment/next-phase-owner-boundary.md`.
-CarriedType is an executed baseline; missing-home and stale-knot sensitivity
-remain unproved. The prior eight passes do not satisfy those laws.
+The [live checkpoint](wave-1-checkpoint.md) owns exact joined/tested status.
+This file defines dependency boundaries; it is not another acceptance ledger.
+Current contract review is against `35079040ef`. Local worker acceptance does not
+release forks that need an unjoined interface.
 
-Foundation 2 remains the accepted Haskell `StageNativeInputBasis`,
-`StageNativeInventory` and `TargetNativeSelection` contract in Tasks 1.1/1.2.
-P01's Rust cleanup is reviewed/integrated separately: its names are not a
-replacement inventory design and it does not by itself unblock overlapping
-GhcPipeline migration. Fork projection/demand, certification and test work only
-after the actual backing and a lowering consumer compile at one shared commit.
+## Compiler foundations
 
-Foundation 3 owns restricted cleanup authority and the active-to-terminal
-transition through the current runtime/actor owners: session `resident.rs`,
-`admission.rs`, `persistent.rs`, and actor `resident_workbench.rs` /
-`resident_actor/owned_workbench.rs` as required by Tasks 2.2/2.3. Reverify precise
-paths against the joined child-transport base before dispatch; do not substitute
-unverified kernel/registry filenames. P03/BA04/BA05 cannot run concurrently in
-those files. Complete their bounded signature changes before forks, or include
-the directly needed changes under this same foundation writer.
+Foundation 1's closed phase/provenance interpreter is joined. Task 1.3 still
+requires unlisted-home reuse mutation sensitivity and typed Make failure
+transport. The phase owner retains the HPT/interpreter functions; compiler demand
+work may proceed in explicitly disjoint functions on its recorded base.
 
-Each foundation checkpoint records the concrete issuer, real consumer,
-compilation and behavioral evidence, deletion status, and remaining laws. Workers
-fork that exact commit with disjoint ownership. Independent review overlaps
-implementation; root reviews joined consumers. Compatibility callbacks and
-duplicate classifiers are not accepted foundations. Source-only agreement or
-a new type declaration without a consumer does not release dependent forks.
+Foundation 2's sealed native inventory and candidate census certification are
+joined at `4ef241d103`. Candidate `2562391714` for target selection and package
+attachment has bounded independent acceptance and local executed evidence; it
+still needs integration and joined checks. Declaration-export root ownership,
+recovery predicates and remaining standing-map deletion are separate obligations.
+No owner-name fallback or flat-map reconstruction may bridge native issuers.
+
+## Runtime foundation and current holds
+
+Checkpoint A/B lifetime, bounded HOST cleanup, successor custody, superseded
+completion and inspection compiler residency are joined. These are usable exact
+bases; they do not establish whole-cell autonomous cleanup or session removal.
+
+The bounded finite cell-work repair in
+[2.2.1](epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/subtask-2.2.1-cleanup-access-authority/SUBTASK.md)
+is released. Retained facts stay free of new work-residency tokens; owned pending
+work spans END through installation and the actual binding-custody handoff.
+Activation renderer coverage is a separate follow-up.
+
+The [Task 2.2 release gate](epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/TASK.md#release-gate-for-the-shared-lifecycle)
+and [Task 2.3 scheduler gate](epic-2-private-execution-lifecycle/task-2.3-autonomous-drop-cleanup/subtask-2.3.2-cleanup-drain/SUBTASK.md#required-scheduler-contract-before-implementation)
+remain open. Agree the affine task trigger, actual abandonment authority,
+source-work/uncertainty treatment and canonical epoch-scoped wake protocol before
+forking their implementation. Do not introduce a second commit/cancel owner or
+cleanup inventory. Dedicated-session removal requires its own uncertainty count,
+release ordering and final-zero drain proof.
+
+## Fork and join discipline
+
+Each foundation checkpoint names its issuer, real consumer, exact source,
+compilation, executed evidence, deleted routes and remaining laws. Fork the
+reviewed joined commit with mechanism/function ownership. Overlapping function
+rewrites stay with one writer; file sharing alone is not a serialization rule.
+Reviewers inspect source while owners compile/test; the coordinator reviews actual
+joined consumers and verifies the integrated revision. A new type without a real
+consumer, compatibility callback or duplicated classifier does not release forks.

@@ -1,11 +1,12 @@
 # Task 3.3 — Joined hosted histories and one frozen bundle
 
-Status: Draft; blocked on accepted 3.1/3.2 and independent joined deletion audit; `ARGON-R3-06` and `ARGON-R3-07` added from [Argon round-2 review](../../reviews/argon/round-2-response.md).
-Parent: [Epic 3](../EPIC.md). No hosted run or provider call is authorized by
-writing this plan during the current pause.
-The isolated [3.3.1 qualification contract parcel](subtask-3.3.1-frozen-cohort-contract/SUBTASK.md)
-can be implemented and unit-tested earlier once planning resumes; it does not
-unlock hosted execution. Source corrections: `A3-09` in
+Status: cleanup/roster mechanisms implemented in the joined source; full hosted
+qualification remains gated on accepted 3.1/3.2 and the joined deletion audit.
+Parent: [Epic 3](../EPIC.md). The [live ledger](../../wave-1-checkpoint.md) owns
+bounded execution evidence. Source registration does not establish a frozen pass.
+The [3.3.1 qualification contract parcel](subtask-3.3.1-frozen-cohort-contract/SUBTASK.md)
+can be reviewed and unit-tested independently; it does not unlock hosted execution.
+Source corrections: `A3-09` in
 [Astra round 3](../../reviews/astra/round-3-handover.md).
 Optional [3.3.2 roster audit](subtask-3.3.2-roster-audit/SUBTASK.md) is a bounded
 Luna-high evidence task after 3.3.1; policy decisions remain with the parent.
@@ -25,37 +26,20 @@ bundle/source/profile identity and deployed provider configuration.
 
 ## Qualification changes and deletion gate (`ARGON-R3-06`, `ARGON-R3-07`)
 
-1. **Enforce confirmed cleanup and `runner_reaped` across owned-resident cohorts (`ARGON-R3-06`)**:
-   At `build/package/qualification.py:213–362` there are 22 owned-resident cohorts;
-   5 set `"require_confirmed_cleanup": True` and 17 omit it. `persona-release-contracts`
-   already sets it. `actor-notebook-contracts` is not a cohort in this function
-   (the actor notebook native target is a separate resource/runner contract).
-   Enable `"require_confirmed_cleanup": True` on all owned-resident cohorts
-   and require both `owner_receipt.get("runner_reaped") is True`
-   and `case_process_cleanup_status == "confirmed"` in final `completed`.
-   `case_confirmed` continues to check each record's process/hosted/compiler
-   fields. The aggregate `case_process_cleanup_status` is currently computed
-   later (3213–3236) and attached to the owner receipt (3259); it is NOT an
-   existing per-case input. Move/derive that aggregate once before final acceptance,
-   then reuse it for reporting. Do not invent a second cleanup classifier.
-   The runner already waits before returning `runner_reaped=True` (690–701),
-   and isolated-libtest.py:1624–1628 requires process cleanup for `passed`.
-   The explicit outer reaped/aggregate gate is defense in depth, not evidence
-   of a reproduced normal success with an unreaped runner. Missing cohort-wide
-   hosted/compiler checks are a separate strengthening.
-   Add a unit regression in `scripts/tests/test_native_bundle_qualification.py`
-   refusing otherwise passing evidence when reaping is false/missing or any
-   required cleanup field is missing/unconfirmed, using the actual record shape.
-   Confirm producers supply genuine no-resource/cleanup evidence where applicable;
-   never fabricate `confirmed` to make a newly gated cohort pass.
-2. **Register coherent reload acceptance selectors, `released_root_startup_already_owns_its_source_generation`, and `A -> B -> C` reload in `qualification.py` (`ARGON-R3-07`)**:
-   `PERSONA_STARTUP_TESTS` already includes an older coherent reload case at 85;
-   it does not include the five selectors below, the released-root startup
-   selector, or the new A -> B -> C history. Add those obligations once through
-   the appropriate existing host cohort (or a justified new descriptor-owned
-   cohort), preserving the old obligation. Register the new history after its
-   actual executable/test identity exists. Do not assume the actor notebook
-   target's selectors run in the host libtest binary.
+1. **Preserve implemented cleanup acceptance.** The joined qualification owner
+   already enables required confirmed cleanup for owned-resident cohorts, derives
+   aggregate process cleanup, and requires both runner_reaped and aggregate
+   confirmed for behavioral completion. Verify those existing producer/consumer
+   contracts and missing/false/unconfirmed regression controls on the candidate;
+   do not add another classifier or redispatch the historical flag migration.
+   Preserve genuine no-resource evidence and strict missing-evidence refusal.
+2. **Verify the complete exact roster and remaining histories.** The five reload
+   selectors below and released-root startup are already registered in
+   PERSONA_STARTUP_TESTS. Preserve them with their actual binary/resources.
+   Audit the full descriptor-owned discovered roster and map any missing
+   A -> B -> C/restart obligation to its real executable history before adding
+   a selector. Existing registration is not evidence that the integrated bundle
+   executed it. The actor notebook target remains a distinct resource contract.
 
 Do not add a parallel qualification script or an uncertain-effect recovery mode.
 Remove obsolete selectors/duplicate fixture setup only after their behavioral

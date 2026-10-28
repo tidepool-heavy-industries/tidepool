@@ -1,9 +1,11 @@
 # Task 1.3 — Authenticated literal Bash closure on both sides
 
-Status: In progress, Wave 1; unmerged. Implementation resumes at the first
-interface/consumer checkpoint under [the Revision 7 disposition](../../reviews/astra/wave-1-phase-environment-revision-7-disposition.md),
-including R7-ASTRA-01 decoded-TYPE reuse. Broad migration waits for that concrete
-review; no implementation or test acceptance is implied.
+Status: closed phase/provenance foundation and corrected mixed-input receipt
+controls joined. Unlisted-home reuse mutation sensitivity and typed Make failure
+transport remain open; repeated resident calls do not establish actual successor-
+publication replay. See the [live ledger](../../wave-1-checkpoint.md). Historical
+interface proposals below are governed by the implemented owner and current
+acceptance gaps, not a renewed wait for its first interface checkpoint.
 `A3-03` and `A4-02` producer/World handoff and provenance-aware support observation specified in
 [Argon round 3](../../reviews/argon/round-3-response.md) and [Argon round 4](../../reviews/argon/round-4-response.md)
 (responding to [Astra round 3](../../reviews/astra/round-3-handover.md) and [Astra round 4](../../reviews/astra/round-4-reconciliation.md));
@@ -13,7 +15,7 @@ single-owner source-basis completion (`completeWorldImportBasis`), closed `Phase
 [Argon Revision 7 response](../../reviews/argon/wave-1-phase-environment-response.md).
 `ARGON-R4-05` is retracted (`canonicalViews` and `selectedLoadHomes` already install canonical HPT interfaces upstream).
 Parent: [Epic 1](../EPIC.md). Coordinates with 1.2 on GhcPipeline.
-Existing consumer-only WIP is not a complete solution.
+The joined foundation does not yet establish the full task acceptance gate.
 
 ## Owned paths and source anchors
 

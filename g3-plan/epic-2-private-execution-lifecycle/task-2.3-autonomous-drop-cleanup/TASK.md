@@ -1,12 +1,13 @@
 # Task 2.3 — Autonomous cleanup owned by the execution lifecycle
 
-Status: Draft; cell/sub-operation distinction, ordinary abandonment vs. supersession,
-single-slot `ContinuationResourceOwner` token, affine `RuntimeScopeDisposal`, and obligation-level unwind-safe confirmation (`A3-08`, `A4-05`, `ARGON-R4-07`..`08`) specified in
-[Argon round 3](../../reviews/argon/round-3-response.md) and [Argon round 4](../../reviews/argon/round-4-response.md)
-(responding to [Astra round 3](../../reviews/astra/round-3-handover.md) and [Astra round 4](../../reviews/astra/round-4-reconciliation.md)).
+Status: shared lifecycle, ordinary abandonment and scheduler implementation held
+for paired review at `35079040ef`. Bounded abort/reap and successor-custody repairs
+are already joined; they do not establish autonomous whole-cell cleanup.
+See the [current disposition](../../reviews/astra/runtime-contract-revision-350790.md).
 Parent: [Epic 2](../EPIC.md). Depends on 2.1/2.2 ownership semantics.
-Parcels: [2.3.1 guard ownership](subtask-2.3.1-guard-and-registrations/SUBTASK.md),
-then [2.3.2 drain](subtask-2.3.2-cleanup-drain/SUBTASK.md).
+Parcels: [2.3.1 guard ownership](subtask-2.3.1-guard-and-registrations/SUBTASK.md)
+and [2.3.2 drain](subtask-2.3.2-cleanup-drain/SUBTASK.md) share the release gate with
+Task 2.2. Review issuance, transfer and drain together before splitting code work.
 
 ## Owned paths and upstream contracts
 
@@ -18,8 +19,10 @@ tidepool/runtime/src/session/resident.rs abort, reenter_with_observation, fail_h
 reconcile_failed_reentry and settle_dropped_custody; admission.rs lexical-lease
 drop and existing reaping entry point. Read actual named symbols at the base:
 line numbers move across this large file.
-Read-only: existing exact-session registry, actor checkpoint boundary/settlement,
-compiler ownership, source/lexical leases and cancellation result contract.
+Preserve existing exact-session identity, actor checkpoint boundary/settlement,
+compiler ownership, source/lexical leases and cancellation result contracts.
+Any registry/notifier interface change is assigned jointly through 2.3.2's review
+gate; it is not an independent actor or generic-registry rewrite.
 Shared files are assigned with 2.1/2.2, never independently overwritten.
 
 ## Replacement interface and ownership (`R2-07`, `ARGON-R3-02`, `ARGON-R3-04`)
@@ -56,99 +59,120 @@ can retain those resources. The active task/completion guard initiates cleanup
 while borrowed resource handles still exist. Review guard transfer at every
 spawn, await, parked frame, completion queue and normal finalization.
 
-## Cleanup sequence and failure semantics (`ARGON-R3-02`, `ARGON-R3-03`)
+## Cleanup contract and unresolved release conditions
 
-Use `ResidentSession::with_cleanup_owner` (`R2-03`) through the existing
-`ResidentMachineAccess`/registry exact-session cleanup path. Enqueue a retained
-job without awaiting in `Drop`; no new global registry or unbounded detached task
-family. Its ordered work inside `with_cleanup_owner` is:
+This section specifies required behavior, not an approved implementation of
+`PrivateExecutionAbandonment` or a new scheduler. Task 2.2's
+[release gate](../task-2.2-actor-execution-authority/TASK.md#release-gate-for-the-shared-lifecycle)
+owns the runtime capability decision. Subtask 2.3.2 owns the wake/drain protocol.
 
-1. Atomically transition `ExecutionLifecycle` to `CleanupOnly` and claim remaining
-   obligations from the shared lifecycle.
-2. Abort still-owned parked continuations (`cleanup_session.abort_owned_continuation`);
-   record each completed obligation. (Must precede Step 4 because
-   `settle_superseded_private_execution` at `admission.rs:5244` refuses while
-   `CellPhase` is `Parked`.)
-2b. Retire any unaccepted `PrivateHostBindingLease` (`HostInputRetirement` at
-   `resident_workbench.rs:5394`) via `cleanup_session.retire_private_host_binding_lease(&mut lease)`
-   (`ARGON-R3-02`). (Must precede Step 4 because `settle_superseded_private_execution`
-   at `admission.rs:5206` refuses while `!state.pending_hosts.is_empty()`.)
-3. Settle actor checkpoint boundary through `actor_admissions` and retire the
-   retained disposal obligations via the restricted checkpoint operation, without
-   execution under retired private/public context. The registry's existing
-   release/confirm path and boundary settlement share this affine owner. Borrow
-   tokens during fallible cleanup; retain them on Err/unwind and acknowledge only
-   a recorded successful retirement (`A5-04`).
-4. Settle the owned private execution according to its typed terminal cause:
-   - Authenticated supersession: invoke superseded settlement with both the
-     admission and its exact `RuntimeSourceRetirementProof` (resident.rs:8135).
-   - Ordinary abandonment (including pre-reload task loss): use the existing
-     private retirement/lease owner to retire only this execution's uncommitted
-     resources. It has no supersession proof and must not call the superseded
-     method with a fake/missing proof. Define this restricted abandonment operation
-     in 2.2.1; it is another transition of the same lifecycle, not another registry.
-   Preserve committed operation receipts and actual cleanup failures in either case.
-5. `Option::take` and drop the `Arc<ExecutionPrivateScope>` (and any queued
-   continuation/capture/lease owners) **inside** the cleanup checkout closure
-   before `with_cleanup_owner` runs its post-closure `self.settle_dropped_custody()`
-   (`reap_admission_leases()`, `ARGON-R3-03`).
-6. After the cleanup closure has returned and the wrapper's final reap and exact
-   remaining-obligation inspection have completed, record completion/failure and
-   terminal cancellation uncertainty. Never mark Confirmed inside the closure
-   whose return/Drop can still queue cleanup work.
+The terminal owner must close actual execution/InvocationWork admission using
+the same lifecycle and publication decision, then retain or settle outstanding
+compiler and external work. Await external InvocationWork cleanup outside the
+machine checkout. Publication cancellation by itself is not a compiler END or
+native cleanup receipt. Preserve any unresolved claim or source custody.
 
-Order these steps by actual ownership and the reviewed lock protocol in 2.1; if private
-retirement depends on an earlier step, encode that dependency rather than catch
-DeadScope and assume success. A failed step preserves remaining obligations for
-the existing retry/retention owner. Enqueue success is not cleanup confirmation.
-Session retirement, absent executor or queue failure stays observable Unconfirmed.
-Avoid registry/job/owner reference cycles.
+Inside exact-session cleanup, authenticate each remaining obligation; abort owned
+continuations, resolve pending HOST custody and checkpoint disposal, then perform
+authorized private settlement. Authenticated supersession still requires its real
+retirement proof. Ordinary task abandonment must not fabricate that proof or use
+a public scope as execution authority. Drop local custody inside the checkout
+before the final reap and exact per-execution inspection. Confirm only after the
+wrapper's post-closure releases have run. Preserve receipt-backed transfers to
+callbacks, external custody and admitted children. Accepted private HOST writes
+still belong to private publication progress and can be reported as discarded.
 
-The lifecycle `ContinuationOwnerToken` and `ExecutionResourceOwners` custody share
-the single `ContinuationResourceOwner` slot via `ContinuationResourceOwner::new_with_token`
-(`resident_workbench.rs:9212`, `A4-05` in [Argon round 4](../../reviews/argon/round-4-response.md)),
-never nesting `with_continuation_resource_owner` or displacing private/compiler custody.
+Confirmed requires a successful receipt or accepted transfer for every registered
+hole, HOST, checkpoint and private-settlement obligation, plus exact per-execution
+pending-debt inspection after the final reap. Do not require unrelated executions'
+queues to be empty. Keep the same-source/different-execution isolation control:
+one execution's unresolved HOST debt cannot confirm or block the other's result
+by source identity alone. Progress and reaper invocation are not receipts.
 
-**Unwind and obligation-level confirmation (`A5-04`, [Astra round 5](../../reviews/astra/round-5-handover.md)):**
-- `with_cleanup_owner` runs the existing `settle_dropped_custody` before the
-  restricted closure and after its resource owners are released. The proposed
-  `SettleDroppedCustodyOnExit` guard provides the unwind path, after all
-  prefix/private/source/leaf guards have left scope. It is a new helper, not an
-  existing checkout mechanism at this revision. Normal completion performs final
-  reap and inspection while still holding the exact session checkout, then returns
-  the observation to the actor; do not query through a wrapper that has dropped.
-- The proposed `UnfinishedCleanupBomb` and affine obligation claim retain pending
-  work if the closure/refusal/final reap/inspection fails or unwinds. A by-value
-  token already lost inside a failing callee cannot be recovered by this guard;
-  methods borrow retained obligation slots and acknowledge only success.
-  Enqueueing sets PendingDrain, never Confirmed. Executor/process loss stays
-  Unconfirmed; no promise of asynchronous cleanup after process death.
-- The real refused-host queue is `custody_cleanup.private_host_bindings`
-  (`resident.rs:10296–10323`), not `custody_cleanup.unresolved`. Attribute each
-  pending write using `private_mount_owner()` (`admission.rs:994–1000`) and exact
-  admission identity. Keep a weak execution reference for this post-drop check;
-  compare it with the queued owner's Arc identity without extending the private
-  scope's lifetime. Matching only `facts.original_source` is wrong: concurrent
-  private executions share generation A's source. Do not add a second queue.
-- Confirmed requires every registered hole, private host lease, checkpoint
-  disposal and private settlement obligation to have a successful receipt, plus
-  no pending host custody for this exact execution after final reap. Do not require
-  unrelated executions' queues to be empty, and do not let them count as this
-  execution's cleanup. Reaper invocation or its release count is insufficient.
-- Test checkpoint refusal then retry and unwind with the same pending token;
-  separately test one execution's unresolved host custody alongside another
-  clean execution sharing the source. A panic after possible partial retirement
-  retains uncertainty instead of inferring success from an absent scope.
+Three concrete issues remain before choosing the abandonment implementation:
 
-Parked abort paths also need prompt reaping after reconcile_failed_reentry drops
-owners. No unrelated later checkout may be required to make the test pass.
+1. **Queued HOST debt is not a live-holder count.** A dropped private host lease
+   whose exact retirement refuses is requeued; its pending write still holds the
+   admission. Draining hosts first therefore does not make every `pending_hosts`
+   entry an external live lease. Returning Deferred merely because that set is
+   nonempty can strand the same debt forever. Distinguish queued disposal debt
+   from live/transferred ownership by the actual receipt and admission identity.
+   Preserve the stale-epoch host control; do not weaken host custody or refresh
+   stamps to break the dependency.
+2. **Source uncertainty survives abandonment.** A proposed old-epoch private
+   disposal right is stronger than existing current-stamp checkpoint disposal.
+   Specify its issuer, record authentication, synchronous lock and source-work
+   cutoff. `PreserveHeldSourceAdmission` is the direction to investigate, not
+   proof that a private frame can be discarded while native work or callbacks
+   still use it. There is no source-admission `is_idle()` predicate at this base.
+   Trace real transaction/claim ownership and notify on its actual settlement;
+   shared/inherited source gates cannot be fenced as if execution-local.
+3. **Task and finalization ownership remain affine.** Keep the guard in the actual
+   task/finalization/completion envelope, not in shared `ExecutionResourceOwners`.
+   It must initiate cleanup with zero holes and while borrowed facts survive.
+   Disarm only against exact disposal receipts or confirmed transfer of remaining
+   responsibility. An absent scope, failed Weak upgrade or Published decision is
+   not such a receipt.
+
+## Canonical cleanup scheduling and panic handling
+
+Runtime queues remain the inventories of their obligations. A per-session,
+entry-epoch scheduler may coordinate wake/drain; it must not copy resource lists
+into a competing registry. Fresh `ResidentMachineAccess` wrappers are not a
+canonical storage anchor. Review the actual `SessionRegistry` entry and runtime
+notifier interfaces before choosing a generic wake-state API.
+
+Signals raised during Running must persist across final drain and checkout
+settlement. Use separate cleanup notification from FIFO checkout availability;
+fence the entry epoch because availability can survive entry replacement. Review
+the complete driver claim, clear/recheck, settlement and idle protocol, including
+at most one driver and drops on either side of the final recheck. Drain runnable
+work to no progress; blocked debt awaits a real holder/owner transition instead
+of spinning. Every promised notification needs a production issuer and consumer.
+A progress count alone is not proof of discharge or absence of concurrent work.
+
+Transfer exact continuation custody and its authenticated owner before the last
+armed guard disappears. A bag of hole strings plus a wake is insufficient for
+restricted cleanup. Avoid recursive draining: the public abort path itself enters
+and reaps runtime custody, so the drain cannot call it recursively without a
+reviewed single-drainer or settled inner operation. Late observer registration must join that same abandoned
+owner. Do not nest the single `ContinuationResourceOwner` slot or drop its actual
+resource custody when attaching the proposed token.
+
+On ordinary operation return, runtime release draining remains inside the
+checkout's panic boundary before settlement. Keep operation, drain, hole capture,
+receipt settlement and final wake in the surviving blocking owner: the async
+waiter may be cancelled at any time. Operation panic or engine fault
+uses existing fault-retirement handling; do not continue mutating a faulted
+machine. A drain panic also settles the checkout receipt exactly once. Ordinary
+Result::Err may be a refusal, not an engine fault. Retain outstanding cleanup
+responsibility on refusal, panic or registry retirement; recording Unknown and
+then dropping the only capability is not retention.
+
+`ResidentSessionCleanup::Drop` already provides its restricted post-closure drain
+at this source. It is not a generic panic-safe wrapper for every native reentry.
+Extend the owning checkout only after reviewing its current catch and settlement
+paths; do not add a second speculative unwind finalizer.
+
+External task-loss cleanup must survive a missing serial behavior and failed
+completion-message delivery. Retain the existing InvocationWork journal and the
+cleanup dependencies needed after behavior loss before dispatch. Reuse normal
+shutdown's owning operations with explicit transfer/claim rules, not a copied
+shutdown algorithm or blanket Arc-wrapping of actor state. The generic `KernelBehavior::abnormal_retirement` hook already exists and is
+retained before serial dispatch. Review extending that owning path before adding
+a new hook. It must observe actual live claim slots, including resources installed
+after startup. Taking an affine shutdown hook/cast/placement before an await must
+transfer it to cancellation-safe custody, not merely leave its shared Option empty. Missing behavior/registry/executor
+leaves an observable unconfirmed outcome, not permission to lose obligations.
 
 ## Obligation conservation through handoff
 
 Each issued settlement obligation has one accountable terminal owner until a
 confirmed transfer or release. This is not a one-Arc rule: borrowed/shared custody
-can coexist, and an accepted mount or delivered checkpoint can legitimately
-outlive the cell. Unconfirmed work remains owned through the existing retry path.
+can coexist, and receipt-confirmed transfer to a public/external owner or a
+published checkpoint can legitimately outlive the cell. An accepted private HOST
+write remains private publication progress until its owning publication or
+retirement settles. Unconfirmed work remains owned through the existing retry path.
 
 At task -> completion -> mailbox -> cleanup handoffs, the receiving owner acquires
 the affine guard/obligation before the sender disarms. Failed transfer must retain

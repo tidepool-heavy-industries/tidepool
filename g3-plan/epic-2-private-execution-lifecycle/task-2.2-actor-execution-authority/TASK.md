@@ -1,11 +1,71 @@
 # Task 2.2 — One actor execution authority and terminal settlement
 
-Status: Draft; handle-authenticated `ResidentSessionCleanup` (`A3-07`, `A4-05`, `A5-04`),
-`ARGON-R4-07`..`08` (`ARGON-R4-09` retracted), and parse-at-the-edge `CheckpointToken`/`CapturedCheckpointScope`/`HostInputCustody`/enum state hygiene (`ARGON-R6-03`) specified in [Argon round 3](../../reviews/argon/round-3-response.md),
-[Argon round 4](../../reviews/argon/round-4-response.md), [Astra round 5](../../reviews/astra/round-5-handover.md), and [Argon round 6](../../reviews/argon/round-6-type-hygiene-and-anti-jank.md); agree shared state with 2.3.
+Status: partial implementation joined at `35079040ef`; shared lifecycle and
+ordinary-abandonment interface held for paired design review. The finite compiler
+work repair in 2.2.1 is separately released, with acceptance still pending.
+See the [current disposition](../../reviews/astra/runtime-contract-revision-350790.md)
+and [live evidence](../../wave-1-checkpoint.md). Older source anchors below are
+planning context, not evidence that a proposed API exists.
 Parent: [Epic 2](../EPIC.md).
 Parcels: [2.2.1 cleanup access](subtask-2.2.1-cleanup-access-authority/SUBTASK.md)
 and [2.2.2 lifecycle/outcomes](subtask-2.2.2-terminal-outcomes/SUBTASK.md).
+
+## Release gate for the shared lifecycle
+
+Review 2.2 and 2.3 as one central transition contract, then dispatch bounded
+implementation slices. Before ordinary abandonment is released, specify:
+
+1. The runtime issuer, exact execution/scope and original `PublicationDecision`
+   allocation bound to its affine obligation. Retained context or a scope number
+   cannot mint this authority.
+2. The task/completion guard that owns and transfers it before every handoff.
+   `Arc<ExecutionPrivateScope>` may retain facts; its last drop cannot be the
+   task-loss trigger. Identify normal disarm by a retirement receipt or confirmed
+   transfer of every remaining obligation.
+3. The source-transition lock, current-versus-recorded epoch rule, and treatment
+   of live source work and uncertain compiler custody. Existing checkpoint
+   disposal checks the current stamp; the lexical reaper checks record epoch
+   **and no live lexical lease**, preserving held source admission. Retiring a
+   live private scope across an epoch change would be a stronger right, requiring
+   explicit review, not reuse of either existing invariant.
+4. The separation between publication and cleanup. Keep the existing
+   `PublicationDecision` as the only commit/cancellation owner. `Terminated`
+   does not prove compiler END or native settlement; `Published` does not prove
+   cleanup or directory durability. Unresolved `CommitClaimed` stays uncertain
+   until its actual owner resolves it. Continuing publication preserves its
+   committed receipt even though the decision returns to `Running` or
+   `CancellationRequested`.
+5. Survival of transferred callbacks, children and externally retained custody. Blanket
+   retirement of a published private scope is forbidden. Preserve the real
+   `retained_display_runs_after_private_admission_settles_and_current_scope_changes`
+   control as a lexical-lifetime check; it does not execute ActorDisplays
+   publication. Add actual registry publication followed by cell failure/task
+   loss and registry-selected expansion, with refused and unconfirmed display
+   controls, to verify the transfer. A private HOST
+   acceptance transfers into private progress; it does not itself publish a name.
+   Preserve `retired_source_refuses_pending_hosts_and_discards_accepted_hosts_without_reconciliation`
+   alongside external-custody survival controls.
+
+The proposed `PrivateExecutionAbandonment` type is a design candidate, not an
+approved implementation signature. Missing scope/record, enqueue success and a
+publication phase alone cannot discharge it. Do not weaken `PrivateHostMount`'s
+strong admission custody to make a reference count reach zero.
+
+## Private issuance versus terminal close
+
+Reuse the existing InvocationWork compiler registration enclosing private
+installation and `on_installed` issuance in `with_compiler_world` /
+`with_compiler_machine_for`. Enroll the private disposal obligation inside that
+operation before its source transaction settles. Invocation close refuses later
+ticket registration; an already-admitted operation remains pending until issuance
+fails or transfers its obligation to the same terminal owner. Cleanup cannot
+confirm before those registrations settle, and late enrollment cannot restore
+Active. This is an overlap/linearization requirement for the migration, not an
+established current defect. Do not add a pending-operation registry.
+
+C1 machine residency is separate from this enrollment fence. Test cancellation
+before ticket admission, during native issuance and after issuance but before
+async delivery, with zero parked holes. The blocking owner survives waiter loss.
 
 ## Owned paths at c07fc9f467
 
@@ -35,11 +95,21 @@ struct ExecutionLifecycle { /* one synchronized authority and obligation state *
 ```
 
 Payload constructors are private. Active binds actor, execution/publication
-decision, exact session/epoch (`OwnerStamp`) and admitted private scope. CleanupOnly
+decision and exact execution identity. The guard exists before private admission;
+attach a private scope and stored OwnerStamp only from its actual runtime issuer.
+The reviewed None/Active representation must retain invocation/checkpoint cleanup
+through this pre-private interval. CleanupOnly
 owns exact continuation/host-lease/checkpoint/private-retirement obligations and
-recorded completions. ExecutionSettlement records outcome and confirmed/unconfirmed
-cleanup. None means no private admission; it cannot substitute for a completed
-cleanup receipt.
+recorded completions. Private enrollment is orthogonal to whole-cell mode: a
+running cell may not yet have private admission, but still owns invocation and
+checkpoint obligations. The final representation should express this once,
+rather than give consumers competing None/Active classifiers.
+
+Terminal response publication does not remove unresolved cleanup custody.
+Settled is entered only after obligations are discharged or explicitly transferred
+to a retained owner whose receipt is recorded. An unconfirmed observation without
+such a transfer leaves cleanup ownership live. None means no private admission,
+not absence of a cell cleanup owner or proof of completion.
 
 ExecutionResourceOwners becomes storage for this same lifecycle, not another
 private OnceLock/state machine. OwnedExecution/workbench views borrow it.
@@ -47,13 +117,20 @@ private OnceLock/state machine. OwnedExecution/workbench views borrow it.
 remove the duplicate `Arc<ExecutionPrivateScope>` clone in
 `owned.workbench.private_execution` (`owned_workbench.rs:1173`). Keep
 `owned.state.effects.callback_scope` (`1165`) while the cell is `Active` so
-committed cells that publish selectable/expandable displays retain their
-`CallbackExecution.scope` lease (`display_callback_tests.rs:291–391`), and `.take()`
+display operations can transfer their exact `CallbackExecution.scope` lease to
+the existing registry, and `.take()`
 `owned.state.effects.callback_scope` when transitioning `Active -> CleanupOnly`
-(and at normal finalization entry), rolling back uncommitted display/source/watch/reply-tool
-registrations when a cell is not published (`ARGON-R4-08`). Also route Branch 3
+(and at normal finalization entry). Release the cell's share while preserving
+custody already transferred to each registration's existing owner. For displays,
+`ActorDisplays::stage` retains pending `CallbackExecution` and `reconcile` follows
+the exact `DisplayPublication` outcome: confirmed display publication survives a
+later cell suffix failure; refused publication releases its pending custody;
+unconfirmed publication retains it. A cell-level NotPublished result cannot undo
+that independent commitment. Apply source/watch/reply-tool owners' actual
+commitment and rollback contracts, not a blanket cell-publication predicate.
+No new callback registry or capability is needed. Also route Branch 3
 of `begin_owned_finalization` (`owned_workbench.rs:2446`, ordinary cell failure/rejection/cancellation)
-through `CleanupOnly` -> `with_execution_cleanup` -> `cleanup_session.abandon_private_execution(&private.admission)`,
+through the shared cleanup owner once the abandonment release gate above is met,
 and migrate private `HostInputRetirement` off the captured active-context closure.
 
 **Bounded state hygiene (`R6`, corrected by [Astra round 6](../../reviews/astra/round-6-type-contract-review.md))**:
@@ -96,11 +173,12 @@ impl<H, O> ResidentSession<H, O> {
         f: impl FnOnce(&mut ResidentSessionCleanup<'_, H, O>) -> R,
     ) -> Result<R, ResidentError>;
 }
-// Handle-authenticated cleanup methods on ResidentSessionCleanup<'a, H, O>:
-// - abort_owned_continuation(&mut self, cont_id: &str, owner_token: &ContinuationOwnerToken, reason: String) -> Result<bool, ResidentError>
-// - retire_private_host_binding_lease(&mut self, lease: &mut PrivateHostBindingLease) -> Result<(), ResidentError>
+// Existing handle-authenticated cleanup methods on ResidentSessionCleanup<'a, H, O>:
+// - retire_private_host_binding_lease(&mut self, execution: &PrivateExecutionAdmission, lease: &mut PrivateHostBindingLease) -> Result<(), ResidentError>
 // - retire_checkpoint_scope(&mut self, disposal: &mut RuntimeScopeDisposal) -> Result<ScopeRetirement, SessionError>
-// - abandon_private_execution(&mut self, execution: &PrivateExecutionAdmission) -> Result<ScopeRetirement, SessionError>
+// Proposed restricted additions, subject to the shared release gate:
+// - abort_owned_continuation(&mut self, cont_id: &str, owner_token: &ContinuationOwnerToken, reason: String) -> Result<bool, ResidentError>
+// - ordinary abandonment: capability/signature held by the release gate above
 // - settle_superseded_private_execution(&mut self, execution: &PrivateExecutionAdmission, proof: &RuntimeSourceRetirementProof) -> Result<SupersededPrivateExecution, SessionError>
 // - post-drain observation matches queued writes to the exact execution (Weak identity), not its shared source
 ```
@@ -111,23 +189,20 @@ impl<H, O> ResidentSession<H, O> {
      Cleanup never refreshes those stored stamps from the current owner. Fresh
      runtime capability issuance may capture its own issuer/epoch once at minting;
      that is not a replacement for a retained handle's stored stamp.
-   - **Fix `retire_private_host_binding_owner` catch-22 (`resident.rs:7460–7463`, `ARGON-R4-07`)**:
-     Replace `facts.original_source.with_open_target(&target, ...)` with
-     `RuntimeOriginalSource::with_sources_and_targets([facts.original_source.clone()], [target.clone()], |_, _| ...)`
-     so cleanup authenticates retained source/target custody without requiring
-     the source to remain open. Preserve the exact pending write, execution,
-     binder, epoch, live target and association checks; this is not fresh admission.
-     The source refusal path is verified, not yet an executed permanent-deadlock
-     reproduction. Test explicit lease retirement and queued dropped-host cleanup
-     after actual source retirement, before superseded settlement. Also preserve
-     the already-retired-scope settlement path and foreign-lease refusal.
+   - **Preserve the joined bounded HOST cleanup boundary.**
+     `retire_private_host_binding_owner` authenticates retained source/target
+     custody, exact pending write, execution, binder, epoch, target and association.
+     This does not authorize fresh admission or ordinary private abandonment.
+     The maintained stale-epoch control retains host debt until actual scope
+     retirement; reversing drain order alone cannot release a scope whose queued
+     host write still holds its admission. Keep that custody and refusal contract.
    - **Handle-authenticated `ResidentSessionCleanup` (`A3-07`, `A4-05` in [Argon round 4](../../reviews/argon/round-4-response.md))**:
      - **Single-slot `ContinuationResourceOwner` carrying `ContinuationOwnerToken`**:
        `with_continuation_resource_owner` (`resident.rs:5071–5082`) replaces a single slot already used by `ExecutionResourceOwners` (`resident_workbench.rs:9196–9217`). Attach `cleanup_token: Option<ContinuationOwnerToken>` directly to `ContinuationResourceOwner` (`ContinuationResourceOwner::new_with_token(custody, token)`) and embed `ContinuationOwnerToken` inside `ExecutionResourceOwners` so the single `session.with_continuation_resource_owner(resource_owners.continuation_owner(), ...)` call at `resident_workbench.rs:9212` installs both `ExecutionResourceOwners` custody and the runtime-verifiable `ContinuationOwnerToken` without nesting or slot displacement. Also migrate `retain_continuation_resource_owner` and `classify_parked` resource deduplication (`resident.rs:5087–5108,10392–10410`), preserving custody allocation identity and token on resuspension. A token is privately issued with the lifecycle; a UUID parsed or minted by an arbitrary caller is not cleanup authority. `abort_owned_continuation` verifies `entry.resource_owners.iter().any(|o| o.cleanup_token() == Some(owner_token))`.
      - **Retry-preserving affine checkpoint disposal and parse-at-the-edge `CheckpointToken` (`A5-04` in [Astra round 5](../../reviews/astra/round-5-handover.md), `ARGON-R6-03` in [Argon round 6](../../reviews/argon/round-6-type-hygiene-and-anti-jank.md))**:
-       - **Source-audited lifetime correction (2026-10-27):**
-         `capture_retained_context_scope` creates token root A, then
-         `retain_lexical_scope(A)` creates independently retained capsule scope B.
+       - **Preserve the joined capture lifetime:**
+         `capture_checkpoint_scope` issues token root A and independently retained
+         capsule scope B from the same captured parent state.
          They capture the same environment but have distinct lifetimes: releasing
          the token retires A while already admitted children may still remint from
          B. The earlier same-ScopeId prescription was incorrect. Replace the tuple
@@ -168,13 +243,12 @@ impl<H, O> ResidentSession<H, O> {
          boundary failure changes only Pending entries, never an independently
          delivered checkpoint already Published (`lineage.rs:497–572`).
        - The affine disposal authority belongs in the private registry obligation,
-         not the cloneable `CheckpointLease` preview. Migrate both
-         `settle_checkpoints` and existing `release_checkpoint` /
-         `confirm_checkpoint_release` (`lineage.rs:396–528`) through the same
-         transfer/acknowledgement owner, retaining its retry behavior.
+         not the cloneable `CheckpointLease` preview. Keep boundary settlement
+         and explicit checkpoint release on the joined transfer/acknowledgement
+         owner, retaining its retry behavior.
          Cleanup borrows `&mut RuntimeScopeDisposal` from the retained obligation.
-         Verify exact session/epoch, nonroot scope, issued lease and registration
-         ownership before mutation. Validation Err or unwind must leave that
+         Verify exact session/epoch, nonroot scope, issued affine disposal and registry
+         ownership before mutation. A has no lexical lease; B's capsule is separate. Validation Err or unwind must leave that
          obligation owned; do not consume the token by value into a fallible call.
          Remove/disarm it only after successful retirement and recorded receipt.
          The drain's RAII obligation claim returns pending tokens on failure/panic;
@@ -187,8 +261,10 @@ impl<H, O> ResidentSession<H, O> {
          `captured_haskell_binding_outlives_failed_parent_and_released_token_for_two_delayed_children`.
          Verify sensitivity to both single-scope unification and lease-A-before-B
          issuance; neither may pass the delayed-child lifetime contract.
-     - `abandon_private_execution` and `settle_superseded_private_execution`
-       take `&PrivateExecutionAdmission` and verify `execution.owner_stamp() == self.stamp`.
+     - Proof-required superseded settlement authenticates the retained admission
+       and its exact retirement proof. The separate ordinary-abandonment capability
+       must satisfy the release gate above; do not infer its authority from this
+       method or change current-epoch refusal silently.
 2. **Actor (`exomonad/actor/src/resident_workbench.rs`)**:
    - `with_active_execution` (and the task-local gate inside `with_machine_wait_mode`
      when an owned cell lifecycle is bound) validates `ExecutionLifecycle` inside the
@@ -197,6 +273,11 @@ impl<H, O> ResidentSession<H, O> {
      when `active.private` exists, requires `context.placement.lexical_scope` to match
      `active.private.private_scope` (or active `callback_scope`), rejecting any
      stale/cloned `public_scope` or post-`Active` context.
+   - Bind the lifecycle gate to cell-owned task/operation entrypoints. Registry-
+     selected `CallbackExecution` continues through its existing scope/source/
+     snapshot checks without requiring the producing cell to remain Active.
+     Do not embed the old cell gate in descriptive ActorSessionContext or a
+     retained callback. Transfer does not reopen retired source authority.
    - `with_execution_cleanup` takes `&Arc<ExecutionLifecycle>` (in `CleanupOnly`),
      never takes `&ActorSessionContext`, never calls `set_actor_execution`, and
      enters `session.with_cleanup_owner(...)`.

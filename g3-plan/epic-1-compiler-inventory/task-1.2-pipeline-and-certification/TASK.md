@@ -1,6 +1,7 @@
 # Task 1.2 — Pipeline admission through final certification
 
-Status: Draft. Parent: [Epic 1](../EPIC.md). Depends on 1.1's approved interface.
+Status: partial implementation joined; remaining consumer migration active.
+Parent: [Epic 1](../EPIC.md). Depends on 1.1's approved interface.
 Coordinate GhcPipeline ownership with 1.3; coordinate oracle with 3.1.
 Concrete A4-01 snippets are corrected by [Astra round 5](../../reviews/astra/round-5-handover.md); use Task 1.1's single neutral row schema (`ARGON-R6-01` nominal `ModuleOwnerKey`, `NativeGroupKey`, `Sha256Hex`, `EvaluationGuarantee`, `ExecutableDemandRole`, `CertifiedPackageOwner` in [Argon round 6](../../reviews/argon/round-6-type-hygiene-and-anti-jank.md)) and upper backing issuer.
 `A3-01`/`A3-02` and `A4-01` refine the seal, borrowed backing product identity, owner-derived `recordedInputIsRequired`, and `RecordedPackageEvidence` adapters; see
@@ -15,6 +16,29 @@ Implementation parcels, reviewed separately and integrated in order:
 [1.2.3 certification](subtask-1.2.3-certification-integration/SUBTASK.md).
 Intermediate compiling commits may be retained, but this task is not accepted
 while old classifiers remain. See [wave ownership](../../execution-waves.md).
+
+## Current migration boundary
+
+| Parcel | Current state | Remaining acceptance |
+|---|---|---|
+| 1.2.1 input basis | Basis/module eligibility and full census backing joined at `4ef241d103` | Preserve full/empty/warm prior-native refusal and genuine canonical-only recovery through later consumers |
+| 1.2.2 target demand | `2562391714` independently accepted, locally executed, unjoined | Integrate and run actual target/successor gates; declaration export-root producer remains open |
+| 1.2.3 certification | Sole backed store and DATA/native issuance split joined | Remove remaining standing reconstruction and witness precedence; preserve independent checks |
+
+The target-demand candidate removes the OriginalProductRoots demand walkers,
+CompilerRequest demand fallback/second split and repeated projection scans. Do
+not redispatch those removals after it joins. `keepPreparedTop`,
+`skippedFromRecovery`, PreparedRecovery native-name stopping and declaration
+export-root production remain separate work; retain mixed-SCC atomicity and the
+actual lexical/local and recovery semantics while replacing them.
+
+At the joined source, `pprOriginalBindings`, `pprOriginalReferences` and
+`targetOriginalReferences` are derived views, not independent stored maps.
+Certification still rebuilds `freshOwnerMap`/`ownerMap` and applies
+`encodeGlobalWitness` precedence. Review those actual decisions. Renaming a
+getter or payload-only record does not eliminate them. The existing Task 3.4
+source gate is unchanged by this documentation round; classify surviving matches
+against production consumers before changing its rules or claiming completion.
 
 ## Owned source at c07fc9f467
 
@@ -36,7 +60,7 @@ pairs, exchangeWorldNativeDemand, stage/item wire framing and Rust linkage guard
    `CurrentHomeModule` before knowing whether a module was lowered in `tasks`,
    recovered in `acquiredCanonicalOriginals`, or is in `canonicalOnlyHomeModules`
    (`R2-01`).
-2. Expose basisRecoverableCanonicalSources as the recovery eligibility view.
+2. Expose basisRecoverableCanonicalSource as the recovery eligibility view.
    CanonicalObservation still records validity and supplies HPT interfaces.
    Stage HOME recovery queries this view; World Original bodies are ineligible
    even when a canonical source interface is present.
@@ -81,8 +105,9 @@ pairs, exchangeWorldNativeDemand, stage/item wire framing and Rust linkage guard
    `StageNativeInventory` / `TargetNativeSelection` directly instead of taking
    parallel `fresh`/`cached`/`exact`/`reconciled`/`retainedProofs`/`emittedSeals`/`currentReferences`
    maps or rebuilding `CertifiedOriginalInventory` (`CertifiedProducts.hs:877–948`).
-   encodeGlobalWitness,
-   certifiedOriginalExternalDemand and item/stage selection query that owner.
+   Witness encoding and item/stage selection query that owner. The target-demand
+   candidate already deletes `certifiedOriginalExternalDemand`; preserve that
+   deletion after integration.
    These callers use one exhaustive owner query over the sealed partition;
    relocating `targetOriginalReferences` under a new record name while retaining
    fallback precedence is not a migration. Certified borrowed rows retain exact
@@ -121,21 +146,11 @@ target selection; it does not reconstruct a freshOwnerMap/originalReferences
 precedence decision. Public operations return typed refusal when evidence is
 missing, conflicting or ineligible.
 
-The following upper-layer adapters are required, with concrete argument types
-settled in 1.1's interface review:
-
-```haskell
--- Names derived from the admitted basis, never raw ambient HPT authority.
-resolveStageNativeNames :: HscEnv -> StageNativeInputBasis
-  -> IO StageNativeInputBasis
--- Product admission remains the issuer and performs the final seal.
--- Certification takes the final selected target plus independent emitted facts.
-validateTargetOriginalUses :: TargetCertificationContext
-  -> PreparedPackageTarget -> Either OriginalUseCertificationError ()
-```
-
-The changed signature is a proposal, not existing code. Do not implement a second
-checker just to preserve the old overload; migrate its production callers.
+Use the actual basis issuer's complete authenticated HPT Name resolution.
+No additional `resolveStageNativeNames` adapter is required. Product admission
+owns the seal, and certification consumes the selected final target plus
+independently emitted witness facts. Migrate existing production consumers;
+do not add a second checker to preserve an obsolete overload.
 
 ## Admission, recovery and attachment laws
 
@@ -151,6 +166,12 @@ round; never attach later metadata to a stale program. Failure may retain permit
 immutable interface/package custody or caches, but cannot promote them to selected
 execution authority. Do not promise rollback of all cache activity.
 
+A selection may be applied to a separately allocated admission of the same
+compiled inputs when the selected full backing identities, seals, ordered rows
+and relevant current-root standing agree. Do not require pointer identity between
+inventories. Refuse changed selected facts and test the genuine readmission and
+prior-Nothing-version successor paths; broad passive availability is not demand.
+
 Task 3.1.1 exercises the issuer and actual next consumer, including a subsequent
 stage. Refused selection leaves the input inventory and existing selection intact;
 valid retry preserves semantic demand and exact selected identities, subject to
@@ -158,19 +179,20 @@ the same supplied authority. Producer helper assertions alone cannot accept this
 
 ## Exact deletion manifest
 
-Remove CurrentOriginalInventory and actual fields:
-currentOriginalAvailability, currentOriginalProducts, currentOriginalPackages,
-currentOriginalFinalized, currentReconciledOriginalProducts,
-currentOriginalMetadata, currentOriginalNames, currentOriginalExternalNames.
-Retain necessary payloads through their existing owners or a payload-only record;
-no record-update interface may independently assign native standing.
+Remove CurrentOriginalInventory's standing decisions and obsolete view surface.
+Retain necessary products, package payloads, finalized modules and metadata through
+their actual owners or a payload-only record; no record-update interface may
+independently assign native standing. Candidate `2562391714` already removes the
+names/external-names/binders views. Finish the remaining migration after joining it.
 
-Remove pprOriginalReferences/ownedPprOriginalReferences and the independently
-issued pprOriginalBindings/ownedPprOriginalBindings; remove actualOriginalNamesRef
-and actualOriginalReferencesRef. Remove completionExternalOriginals and
-completionExternalOriginalBindings. Delete currentOriginalBindingsExcept and
-targetOriginalReferences, its demand/witness fallback chains, and the union of
-those keys into targetBinderAvailability. Preserve preparedSiblingsRef resolution.
+The `ownedPprOriginal*`, `actualOriginal*Ref` and `completionExternal*` storage
+routes are already absent at the joined source. Preserve their deletion.
+Migrate remaining `pprOriginal*`/`targetOriginalReferences` consumers away from
+independent demand or witness decisions; these names currently expose derived
+views, so their presence alone is not evidence of a second stored authority.
+Delete fallback chains and the competing availability union, preserving
+prepared-site sibling resolution. Any source-rule refinement requires Task 3.4
+review against this distinction; it cannot exempt a surviving classifier.
 
 ```sh
 rg -n 'CurrentOriginalInventory|currentOriginalBindingsExcept|pprOriginalReferences|ownedPprOriginalReferences|pprOriginalBindings|ownedPprOriginalBindings|actualOriginalNamesRef|actualOriginalReferencesRef|completionExternalOriginals|completionExternalOriginalBindings|targetOriginalReferences' bridge/haskell

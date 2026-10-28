@@ -1,12 +1,11 @@
 # Epic 3 — Compositional verification and exact qualification
 
-Status: Draft/paused. Wave-0 and bounded R6 contracts accepted in
-[Argon round-6 cross-check](../reviews/argon/round-6-crosscheck.md); the
-[correctness enforcement extension](../reviews/astra/round-7-correctness-enforcement.md)
-adds maintained oracle and handoff requirements for review.
-Proposed owner: Astra high; task implementers: Sol high.
-Parent: [overall plan](../README.md). Design the oracles alongside epics 1/2;
-execute only after implementation is resumed and required inputs are ready.
+Status: matrices and final qualification incomplete; checker and bounded
+qualification mechanisms implemented. Targeted joined evidence is in the
+[live ledger](../wave-1-checkpoint.md). Design and execute tests against available
+real issuers/consumers now; final matrix acceptance waits for all integrated
+dependencies. Full hosted qualification follows both matrices and deletion audit.
+Parent: [overall plan](../README.md).
 See [Astra round 3](../reviews/astra/round-3-handover.md) for added historical-edge,
 cleanup-capability and qualification evidence controls, and
 [Astra round 6](../reviews/astra/round-6-type-contract-review.md) for the bounded

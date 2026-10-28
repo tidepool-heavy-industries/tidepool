@@ -1,6 +1,7 @@
 # Subtask 2.2.2 — One lifecycle and orthogonal terminal facts
 
-Status: Draft; implementation paused. Parent: [task contract](../TASK.md).
+Status: returned-program completion accounting joined at `35079040ef`; remaining
+shared lifecycle implementation held by the [parent release gate](../TASK.md#release-gate-for-the-shared-lifecycle).
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Source anchors: c07fc9f467; use named functions after migration.
 
@@ -21,11 +22,29 @@ Do not implement the invented two-phase after-tool enum; retain its real
 prepare/run/answer/finish lifecycle and the supersession guard. See
 [Astra round 6](../../../reviews/astra/round-6-type-contract-review.md).
 
-Delete duplicate private authority fields/OnceLock and independently usable context clones; delete alternate superseded resume and dead presentation cases. Remove publication_empty's tail-based classifier. Preserve unconditional CheckedTurnCompletion::fail. No public-scope execution fallback or empty DiscardedPrivateWrites for an unstarted tail.
+Delete duplicate private authority fields/OnceLock and independently usable context clones; delete alternate superseded resume and dead presentation cases. Preserve the joined `ReturnedProgramCompletion` and expression-observation
+filter that replaced `publication_empty`; do not redispatch that deletion. Preserve unconditional CheckedTurnCompletion::fail. No public-scope execution fallback or empty DiscardedPrivateWrites for an unstarted tail.
 Use the parent's exact deletion searches plus manual production-caller review.
 No stub, fallback to a competing classifier, or test-only authority bridge counts
 as completion. If a compiling migration requires a larger atomic change, escalate
 to the epic owner to join parcels; do not add an adapter to hide it.
+
+## Publication and cleanup are separate owners
+
+Use the existing `Arc<PublicationDecision>` for commit/cancellation arbitration;
+do not add a competing lock or infer cleanup from its phase. At the review base,
+the variants are `Running`, `CancellationRequested`,
+`CommitClaimed { cancellation_pending }`, `Published` and `Terminated`.
+`published_continuing` returns to Running/CancellationRequested while retaining
+committed operation receipts. Unknown claim outcome stays unknown. Neither visible
+publication nor a returned `Ok` without an actual disposal/transfer receipt may
+disarm unrelated finalization obligations.
+
+The affine task guard must remain with the task/finalization/completion envelope;
+putting it in shared `ExecutionResourceOwners` would repeat the last-Arc trigger.
+Keep resource custody shared where needed and task-loss responsibility affine.
+After publication, preserve transferred display/callback scopes and continue
+InvocationWork, checkpoint and provider cleanup outside the machine checkout.
 
 ## Acceptance and handoff
 
@@ -40,5 +59,6 @@ parent's other affected controls and compile changed test consumers. Record exac
 base/tip, commands, nonzero execution, deleted routes, logs and remaining scope
 in this directory. Review the first interface with one actual consumer before
 expanding migration. A parcel checkpoint does not accept its parent task while
-other legacy decision-makers remain. No tests are run during this planning pause.
+other legacy decision-makers remain. Existing joined controls remain required. New lifecycle controls await the
+reviewed interface; design and source review may proceed while it is held.
 

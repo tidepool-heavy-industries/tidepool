@@ -1,34 +1,27 @@
 # Epic 2 — Private execution lifecycle and terminal cleanup
 
-Status: implementation Draft/paused; Wave-0 design accepted by Astra and
-[Argon round 5](../reviews/argon/round-5-crosscheck.md). Proposed owner: Astra high;
-task implementers: Sol high.
+Status: partial implementation joined; remaining lifecycle design under review.
+Current source: `35079040ef`; exact joins and executed evidence are in the
+[live checkpoint](../wave-1-checkpoint.md). This epic is not accepted as a whole.
 Parent: [overall plan](../README.md).
-Accepted directions: cleanup-only access, item borrow, affine cell guard,
-host-lease-before-private retirement and expression-observation filtering.
-See [smaller parcel waves](../execution-waves.md),
-[Astra round 5](../reviews/astra/round-5-handover.md), and
-[Argon round 6](../reviews/argon/round-6-type-hygiene-and-anti-jank.md) (`ARGON-R6-03`). Guard release and terminal
-row-transfer ordering are specified in 2.1. The corrected Green identity lifetime
-(A5-03) and retry-preserving cleanup/post-drain protocol (A5-04) passed the
-bounded Round-5 cross-check. Round 6 (`ARGON-R6-03`) replaces interior checkpoint
-token splitting (`CheckpointToken` / `CheckpointId`), ambiguous `(ScopeId, Arc<RuntimeLexicalScopeLease>)`
-and `(SessionId, ScopeId)` tuples (`CapturedCheckpointScope`, `CheckpointScopeObligation`),
-the alternative retirement paths on `HostInputRetirement`
-(`HostInputCustody::{Private, Public}`), bare boolean mode flags
-(`ScopeSourceRetirement`, `CheckpointSettlement`, `PrivateHostMountWindow`), and
-the redundant workbench/control optionality after removing the consuming duplicate
-private view. Host acceptance still precedes disarming cleanup. The source-retired
-host cleanup repair remains in 2.2/2.3;
-R4-09 and speculative restart repairs stay out. Implementation remains paused.
 
-The Round-6 refinements are corrected by [Astra's source review](../reviews/astra/round-6-type-contract-review.md).
-The current tasks preserve actual payload/transition semantics and bound the
-migration; [Argon round-6 cross-check](../reviews/argon/round-6-crosscheck.md)
-accepts them. The [correctness enforcement extension](../reviews/astra/round-7-correctness-enforcement.md)
-adds per-operation commitment/refusal laws and identity-level obligation checks
-at intermediate handoffs, implemented in the existing owners and Task 3.2.1.
-Broad tuple/conversion bans and invented source types are not gates.
+Checkpoint A/B custody, bounded HOST cleanup, continuation successor custody,
+superseded completion accounting and inspection compiler residency have joined.
+The remaining work is governed by the [current paired review disposition](../reviews/astra/runtime-contract-revision-350790.md):
+
+| Boundary | Dispatch state | Owner |
+|---|---|---|
+| Finite cell compiler work versus retained facts | Bounded C1 repair released; regression and joined acceptance pending | 2.2.1 |
+| Activation renderer residency | Separate follow-up; first concrete carrier/consumer review required | 2.2.1 |
+| Shared execution lifecycle and affine abandonment | Design hold on issuer, task-loss transfer and source settlement | 2.2 / 2.3.1 |
+| Autonomous drain/wakeup | Design hold on canonical epoch owner, no-lost-wake protocol and failure retention | 2.3.2 |
+| Dedicated-session removal | Not qualified by compiler pins or checkpoint release; uncertainty count and final drain proof remain | 2.3.2 |
+
+These holds do not pause independent accepted work. Source anchors in older
+sections describe the planning revision; use named symbols at the assigned base.
+The [correctness enforcement extension](../reviews/astra/round-7-correctness-enforcement.md)
+still requires per-operation commitment/refusal laws and identity-level obligation
+checks in Task 3.2.1. No broad syntax ban or new shadow resource registry is implied.
 
 ## Contract and source boundary
 
@@ -54,22 +47,32 @@ workbench retry journal and committed operation receipts.
 ## State and authority proposal
 
 One shared ExecutionLifecycle allocation replaces independent private fields and
-guard state. PrivateExecutionAuthority has None (not privately admitted), Active,
-CleanupOnly and Settled cases. These are ownership states, not four booleans.
+guard state. The lifecycle and affine guard exist from OwnedExecution birth,
+before private admission. The reviewed state representation must express that
+interval without losing invocation/checkpoint cleanup ownership. None (not
+privately admitted), Active, CleanupOnly and Settled describe the intended
+ownership distinctions; the exact representation remains under review.
+This shared direction does not yet release its abandonment/disposal interface.
+The existing `PublicationDecision` remains the sole commit/cancellation owner;
+the lifecycle must refer to that same allocation. Publication state does not
+establish compiler END, native cleanup or durability confirmation.
 
-- Active contains the admitted private scope and exact execution identity.
+- Active binds exact execution identity; any private scope/stamp comes from the
+  later genuine runtime issuance, never from descriptive context.
   The selected active item can hold a sealed return grant while source A is
   retired; this does not reopen any source admission.
 - CleanupOnly contains exact session/epoch and remaining owned obligations.
   It cannot run authored code, compile, mount values or invoke after_tool.
-- Settled contains the terminal cleanup outcome, including unconfirmed failure
-  where applicable; absence of a handle is never proof of successful cleanup.
+- A terminal response and completed cleanup are separate facts. Settled requires
+  discharge or receipted transfer of remaining obligations to a retained owner;
+  unconfirmed observation alone cannot remove cleanup custody.
 
 Active -> CleanupOnly occurs before physical private retirement. Drained
 continuations and retired scopes are recorded so late cancellation retries only
 pending obligations. CleanupOnly -> Settled happens only when the terminal result
-and cleanup outcome have been recorded by the owning finalizer. Registry/session
-loss remains explicit and unconfirmed.
+and cleanup outcome have been recorded by the owning finalizer, with remaining
+responsibility discharged or explicitly transferred. Registry/session loss stays
+unconfirmed under a retained owner.
 
 ActorSessionContext may retain immutable descriptive public placement. A derived
 private context is usable only with current Active authority. No cleanup operation
@@ -93,6 +96,12 @@ Agree the lifecycle/guard contract between 2.2 and 2.3 before either writes a
 replacement state record. 2.3 is not a second resource registry. Shared runtime
 edits require explicit assignment. 3.2 designs the real dispatch/drop matrix
 alongside these tasks and reviews their first consumer handoff.
+Keep task loss affine at the task/completion handoff, even when admission facts
+and execution resources have shared owners. A non-Clone field inside a shared
+`Arc` does not implement that trigger. Preserve legitimate published callback,
+checkpoint and child custody rather than retiring every resource at cell exit.
+Accepted private HOST writes remain private publication progress and may be
+reported as discarded writes; acceptance alone is not public ownership transfer.
 
 ## Deletion manifest and distinctions
 

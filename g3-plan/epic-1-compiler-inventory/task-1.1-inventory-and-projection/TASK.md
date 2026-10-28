@@ -1,6 +1,8 @@
 # Task 1.1 — Input basis, inventory and projection scopes
 
-Status: Draft; `A3-01`, `A3-02`, `A4-01`, `A5-01`/`A5-02`, and `ARGON-R6-01` nominal domain coordinates/edge parsing specified in [Argon round 3](../../reviews/argon/round-3-response.md), [Argon round 4](../../reviews/argon/round-4-response.md), [Astra round 5](../../reviews/astra/round-5-handover.md), and [Argon round 6](../../reviews/argon/round-6-type-hygiene-and-anti-jank.md).
+Status: input-basis/sealed-inventory foundation joined; target-selection candidate
+locally accepted but unjoined. Projection/recovery migration, deletion and full
+matrix acceptance remain open. See the [live ledger](../../wave-1-checkpoint.md).
 Parent: [Epic 1](../EPIC.md).
 Proposed implementer: Sol high; accountable reviewer: epic owner.
 Must coordinate API with 1.2 and test design with 3.1.
@@ -8,7 +10,7 @@ Must coordinate API with 1.2 and test design with 3.1.
 
 ## Owned files and upstream contracts
 
-Own new `bridge/haskell/src/Tidepool/StageNativeInventory.hs`,
+Own `bridge/haskell/src/Tidepool/StageNativeInventory.hs`,
 shared neutral coordinate/row types in `bridge/haskell/execution-schema/Tidepool/ExecutionSchema.hs`;
 concrete World-original owners stay in `StageNativeInventory.hs` above ExactScope,
 `OriginalProductRoots.hs:108, 129, 145–245`, `ExecutionProjection.hs:338–363,

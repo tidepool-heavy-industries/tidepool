@@ -1,8 +1,10 @@
 # Task 1.4 — One exact prior-product lookup and result
 
-Status: Draft; coupled selection, concrete origin-preserving `ResolvedSourceOwner<'a>`
-with sharpened historical-edge vs current-namespace resolution (`A3-04` and `ARGON-R4-01`; `ARGON-R4-02` and `ARGON-R4-03` retracted), and parse-at-the-edge `SourceReceiptQuery<'a>` / `SourceDemandPolicy` / self-contained `PriorNativeProductReference<'a>` (`ARGON-R6-02`) specified in
-[Astra round 4](../../reviews/astra/round-4-reconciliation.md), [Argon round 4](../../reviews/argon/round-4-response.md), and [Argon round 6](../../reviews/argon/round-6-type-hygiene-and-anti-jank.md).
+Status: exact Source lookup and recovery repairs joined at the
+[live-ledger checkpoints](../../wave-1-checkpoint.md). Preserve crossed-coordinate,
+current-selection refusal and exact historical selection through downstream joins.
+Full compiler matrix and final deletion acceptance remain open. Replacement
+contracts below govern preservation; they do not dispatch another resolver.
 Parent: [Epic 1](../EPIC.md).
 Own `tidepool/toolchain/src/certified_products.rs:503–537, 712–773, 5072–5112, 5249–5343,
 5815–5978, 6414–6546, 7233–7385, 9045–9072, 9153–9168, 19347–19845` and

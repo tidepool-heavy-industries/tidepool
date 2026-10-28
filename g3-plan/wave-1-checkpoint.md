@@ -110,10 +110,18 @@ replacement under cleanup obstruction.
 
 | Owner lane | Reviewed frontier | Remaining condition |
 |---|---|---|
-| Compiler inventory 1.1/1.2 | Sealed census and certification join at `4ef241d103`; four joined compiler cases pass | TargetNativeSelection and actual executable demand/package attachment are in review. Preserve full versioned backing and legitimate independently admitted same-source products; declaration roots, recovery filters and standing-map deletions remain open |
+| Compiler inventory 1.1/1.2 | Sealed census and certification join at `4ef241d103`; four joined compiler cases pass | Target-demand candidate `2562391714` has bounded independent acceptance and local execution, but is unjoined. Preserve full versioned backing and legitimate same-source readmission; declaration roots, recovery filters and standing reconstruction remain open |
 | World/phase environment 1.3 | Closed phase/provenance foundation and corrected W1-20 receipt fixture are joined; twenty internal mixed-input scenarios pass at `f976c97342` | Unlisted-reuse mutation sensitivity and typed Make failure transport remain unqualified. Repeated resident calls are not successor-publication replay; full Task 1.3 remains open |
 | Runtime child/checkpoint custody | Cumulative candidate `9a7b176e50` is joined; actual delayed-child actor 2/2 and runtime admission/release 9/9 pass at `f976c97342` | Runtime foreign-observation-edge fallback with unchanged local frame and nonempty TYPE enrichment remain unqualified; dedicated-session teardown is separate |
-| Cleanup-only authority, drop cleanup and dedicated-session teardown | Checkpoint/HOST cleanup, successor custody, superseded completion and inspection compiler residency are joined; latest combined six cases pass | Host/private preparation residency is compiling/testing under review. Shared ExecutionLifecycle/token, retained zero-hole cleanup ownership, activation work, uncertainty counting, post-zero drain and removal qualification remain open |
+| Cleanup-only authority, drop cleanup and dedicated-session teardown | Checkpoint/HOST cleanup, successor custody, superseded completion and inspection compiler residency are joined; latest combined six cases pass | C1 finite-work/facts repair has structural review and focused controls underway; it is unjoined. Shared lifecycle/abandonment and scheduler remain held by the updated task gates. Activation renderer work, uncertainty counting and final removal proof are separate |
+
+The [runtime contract revision](reviews/astra/runtime-contract-revision-350790.md)
+updates the owning Epic 2, Tasks 2.2/2.3, their subtasks and 3.2 acceptance histories
+for paired review. C1's reproduced retained-facts residency regression is addressed
+by the bounded worker repair; its focused gates and final join are not full
+lifecycle acceptance. Ordinary abandonment and scheduler implementation remain
+held pending exact capability, transfer and retained-debt protocols. No plan
+percentage or historical scan count is a release forecast.
 
 The runtime binding owner checkpoint `db29c52bc` factors a private infallible
 post-mutation snapshot builder behind validated bind/retire operations. HOST
@@ -166,7 +174,7 @@ writer does not edit phase/HPT functions or ExactHydration; the phase writer own
 those functions. Active runtime capture and actor cleanup interfaces must join
 before dependent residency transport forks. Read the [shared foundations](shared-foundations.md)
 and [frontier reservations](frontier-dispatch.md) with the current dispatch,
-not superseded paused headers in the design archive.
+alongside explicit current release gates in the owning tasks.
 
 The delayed-child histories now reach actual actor completion after parent
 retirement and token release. Their former dependency-revision refusal is repaired
@@ -221,8 +229,8 @@ carry independent uncertainty.
    binding proofs, distinguish unrelated revision changes from relevant mutations,
    and preserve independent checkpoint token/capsule lifetimes through actual
    delayed-child completion. Abort additionally runs the existing custody drain
-   after frame-owner release, before ordinary/error return. Sealed inventory and
-   full cleanup remain unfinished.
+   after frame-owner release, before ordinary/error return. The sealed inventory
+   foundation is joined; downstream owner migration and full cleanup remain unfinished.
 2. **Which competing decision routes disappeared?** Exact Rust Source selectors,
    duplicate terminal lookup, typed-error downcast/control-flow detours and bounded
    tuple/parallel-map routes have been removed in accepted parcels. Compiler standing

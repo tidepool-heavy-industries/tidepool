@@ -1,6 +1,7 @@
 # Subtask 3.1.1 — Generated selection histories and independent compiler oracles
 
-Status: Draft; implementation paused. Parent: [Task 3.1](../TASK.md).
+Status: model/test work against available real issuers may proceed; full generated
+history acceptance remains pending. Parent: [Task 3.1](../TASK.md).
 Proposed implementer: Sol high; reviewer: Epic 1 owner plus independent reviewer.
 Baseline: c07fc9f467; contracts from Tasks 1.1/1.2/1.4 and accepted Wave-0/R6/R7 ([Astra round 7](../../../reviews/astra/round-7-correctness-enforcement.md), [Argon round-7 cross-check](../../../reviews/argon/round-7-crosscheck.md)).
 This adds executable enforcement, not a new compiler architecture.

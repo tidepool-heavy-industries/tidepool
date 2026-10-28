@@ -1,9 +1,11 @@
 # Task 2.1 — Item-owned checked return and ordinary reentry
 
-Status: Draft; atomic issuance, global lock hierarchy and Drop edges (`A3-05`, `A4-03`), and zero-ambient-lookup
-child transport with `SynchronousScope` vs `GreenThread` borrow lifetime (`A3-06`, `A4-04`) specified in
-[Argon round 3](../../reviews/argon/round-3-response.md) and [Argon round 4](../../reviews/argon/round-4-response.md)
-(responding to [Astra round 3](../../reviews/astra/round-3-handover.md) and [Astra round 4](../../reviews/astra/round-4-reconciliation.md)). Parent: [Epic 2](../EPIC.md).
+Status: runtime return/custody repairs and bounded controls joined. Remaining
+selected-item/child-transport migration, deletion and full 3.2 acceptance are not
+established by those controls. Use the [live ledger](../../wave-1-checkpoint.md)
+and current Task 2.2/2.3 release gates. Assign remaining functions from the actual
+joined source before a new dispatch; old line anchors describe the planning base.
+Parent: [Epic 2](../EPIC.md).
 Parcels: [2.1.1 atomic issuance](subtask-2.1.1-atomic-return-issuance/SUBTASK.md),
 then [2.1.2 child transport](subtask-2.1.2-child-borrow-transport/SUBTASK.md).
 Own tidepool/runtime/src/session/{admission,resident,source_admission}.rs:

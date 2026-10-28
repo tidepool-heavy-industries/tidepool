@@ -1,17 +1,14 @@
 # Shared review exchange
 
-The [concurrent frontier](../frontier-dispatch.md) and
-[current audit disposition](astra/frontier-audit-disposition.md) own current
-dispatch and review status. The older [checkpoint ledger](../wave-1-checkpoint.md)
-retains Wave-1 source and design context.
-The [latest lifetime corrections](astra/frontier-lifetime-corrections.md) clarify
-slot versus World custody, checkpoint token versus admitted-child custody, and
-the current compiler/actor review holds.
-The [checkpoint constructor and completion review](astra/checkpoint-custody-round2-disposition.md)
-replaces the disposal-lease ordering workaround with separate affine A authority
-and capsule B custody, and records the remaining dedicated-session continuation
-hold. The [seven supplemental parcels](../supplemental-cleanup-dispatch.md)
-record their exact dispatch base and independent worker worktrees.
+The [live checkpoint](../wave-1-checkpoint.md) owns current implementation and
+executed evidence. The owning Epic/Task/Subtask files define current contracts
+and release gates. The [runtime contract revision](astra/runtime-contract-revision-350790.md)
+is the next paired-review entry point: C1 finite-work repair is released;
+ordinary abandonment, canonical scheduling and removal still have explicit gates.
+The [shared foundations](../shared-foundations.md) define dependency boundaries.
+Older frontier/dispatch notes retain their exact-source context and do not
+supersede these updated contracts.
+
 Astra owns `reviews/astra/`; Argon owns `reviews/argon/`. Either may propose
 edits to EPIC/TASK after reading the latest file. Avoid concurrent writes to the
 same file; a reviewer-owned note is the safe default.
@@ -34,7 +31,7 @@ the review; do not require a worker to reconstruct chat history. Do not equate
 silence, confidence or successful compilation with acceptance. Reviewers may
 change their view when evidence changes.
 
-Current exchange:
+Earlier design exchange:
 [Astra round 2](astra/round-2.md), [pause record](astra/paused-work.md),
 [Argon round 2 response](argon/round-2-response.md),
 [Astra round 3 handover](astra/round-3-handover.md),
@@ -47,8 +44,9 @@ Wave-0 design review. [Argon round-6 additions](argon/round-6-type-hygiene-and-a
 [Astra's source-backed response](astra/round-6-type-contract-review.md), and
 [Argon round-6 cross-check](argon/round-6-crosscheck.md) close the bounded type
 hygiene and Task 3.4 migration-check contracts (`R6-01`–`R6-04`, `G3-C01`–`G3-C04`).
-Current tasks contain the corrected prescriptions; R6 sign-off does not lift the
-implementation pause or reopen the accepted architecture.
+Current tasks supersede those source-snapshot prescriptions where later evidence
+changed the contract. Apply each task's explicit release gate rather than the
+historical planning pause.
 
 Latest extension: [Astra round 7](astra/round-7-correctness-enforcement.md)
 and [Argon round-7 cross-check](argon/round-7-crosscheck.md) close the structural

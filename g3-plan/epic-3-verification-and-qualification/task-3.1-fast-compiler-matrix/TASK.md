@@ -1,6 +1,7 @@
 # Task 3.1 — Multi-stage compiler and linker oracle
 
-Status: Draft. Parent: [Epic 3](../EPIC.md).
+Status: matrix incomplete; design and tests against available real consumers may
+proceed. Final acceptance awaits integrated dependencies. Parent: [Epic 3](../EPIC.md).
 Dependencies: design with 1.1/1.2; final execution also requires 1.3/1.4.
 Parcel: [3.1.1 generated compiler histories](subtask-3.1.1-generated-compiler-histories/SUBTASK.md)
 adds a maintained oracle to this same matrix, designed alongside the inventory.

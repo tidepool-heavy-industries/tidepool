@@ -1,15 +1,16 @@
 # Task 3.4 — Bounded migration contract checks
 
-Status: Draft; Round-6 contract accepted by Astra and [Argon round-6 cross-check](../../reviews/argon/round-6-crosscheck.md); implementation paused.
-Parent: [Epic 3](../EPIC.md). Proposed implementer: Sol high; accountable reviewer:
-epic owner. This task can proceed independently after its design is accepted and
-the pause is lifted; its number does not place it after hosted qualification.
+Status: checker, declared inputs and workflow tests implemented. The historical
+diagnostic deletion scan fails; current final gate and lint hookup remain pending.
+Parent: [Epic 3](../EPIC.md). The [live ledger](../../wave-1-checkpoint.md) owns
+source-specific counts; rerun on the actual integrated candidate before claiming
+current counts. This task is independent of hosted qualification.
 See [Astra round 6](../../reviews/astra/round-6-type-contract-review.md) and
 [Argon round-6 cross-check](../../reviews/argon/round-6-crosscheck.md).
 
 ## Owner, scope and read-only contracts
 
-Own proposed `scripts/check-g3-contracts.py`, its unit tests in
+Own `scripts/check-g3-contracts.py`, its unit tests in
 `scripts/tests/test_g3_contracts.py`, declared source/test inputs in `scripts/BUCK`,
 and minimal integration in `scripts/native-workflow.py`. Read the current
 `justfile:61–79`, workflow lint branch (`native-workflow.py:206–207`) and native
@@ -73,12 +74,18 @@ the intended checkout source/test/example set. A top-level
 Exercise a forbidden importer in each included class and an allowed issuer;
 do not silently skip an absent Internal module once that implementation lands.
 
-Wire the checker through a declared Buck action using pinned Python and explicit
-source inputs. Proposed label: `//scripts:g3_contract_check`. Add its unit tests
-to the existing workflow test action or an explicitly registered target selected
-by `just test-workflow-scripts`. Extend `native-workflow.py`'s lint route to build
-that action alongside the existing Rust native checks. Do not inspect ambient
-mutable files from an undeclared build action.
+The existing declared Buck action is `//scripts:g3_contract_check`; workflow
+script tests already include its unit fixtures. `native-workflow.py` exposes the
+`g3-contracts` route and explicitly defers lint integration until deletion passes.
+Preserve those owners and declared inputs. After the migration passes, attach
+this same action to lint alongside existing native checks; do not build another
+checker or inspect undeclared ambient files.
+
+The current four rules remain unchanged by this plan revision. A derived getter
+match does not establish a second stored authority, but classification alone
+is not an exemption or a passing deletion gate. Review actual consumers, migrate
+obsolete surfaces/decisions, and adjudicate any necessary rule change with source
+and falsifying evidence. Renaming an independent classifier does not satisfy it.
 
 Do not implement the superseded `check-g3-anti-jank.py` blanket syntax gate in
 parallel. One checker covers the bounded migration checks. No `<10ms` acceptance
@@ -87,7 +94,7 @@ source set. Linking, checking syntax and executing tests remain separate evidenc
 
 ## Acceptance
 
-Commands after the proposed target and tests are registered (not existing passes):
+Existing commands; their execution on the final joined source remains required:
 
 ```sh
 swarm-build just build //scripts:g3_contract_check

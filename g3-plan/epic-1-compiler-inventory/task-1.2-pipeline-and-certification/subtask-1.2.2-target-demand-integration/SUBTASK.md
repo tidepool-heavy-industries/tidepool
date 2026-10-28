@@ -1,6 +1,7 @@
 # Subtask 1.2.2 — Seal products and derive final target demand
 
-Status: Draft; implementation paused. Parent: [task contract](../TASK.md).
+Status: Target-demand candidate `2562391714` independently accepted and locally executed, not yet joined; declaration export-root work remains open.
+Parent: [task contract](../TASK.md).
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Source anchors: c07fc9f467; use named functions after migration.
 
@@ -40,5 +41,5 @@ parent's other affected controls and compile changed test consumers. Record exac
 base/tip, commands, nonzero execution, deleted routes, logs and remaining scope
 in this directory. Review the first interface with one actual consumer before
 expanding migration. A parcel checkpoint does not accept its parent task while
-other legacy decision-makers remain. No tests are run during this planning pause.
+other legacy decision-makers remain. See the parent current-migration table and live ledger; local passes do not replace joined qualification.
 

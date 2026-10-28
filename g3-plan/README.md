@@ -2,8 +2,9 @@
 
 **Status: foundations and owner migrations underway; hosted qualification has not started.**
 The [Wave-1 checkpoint and dispatch ledger](wave-1-checkpoint.md) owns live status.
-Draft/paused headers retained in the accepted task and review documents describe
-the dispatch-base snapshot, not a continuing implementation prohibition.
+The owning task's current release gate controls implementation. Historical
+review headers describe their source snapshot; they neither release a new
+boundary nor override an explicit hold in an updated task.
 This tree is the shared working plan for Astra and Argon. It replaces the active
 instructions in [the first draft](../plans/g2-structural-consolidation-20261026.md).
 The directory name does not defer these repairs until after G2: they are the
@@ -59,12 +60,15 @@ flowchart TD
 ```
 
 Test design starts with the interface design, not after implementation. The arrows
-govern implementation/integration readiness, not permission to design a counterexample.
+govern final acceptance, not permission to design a counterexample. Run a small
+representative joined consumer history as each dependency lands; do not defer the
+first integrated execution until the whole matrix implementation is complete.
 Tasks 1.2/1.3 share GhcPipeline; tasks 2.1/2.3 share runtime files. Epic owners
 serialize overlapping edits or assign disjoint functions explicitly.
 The [execution waves and parcel ownership](execution-waves.md) split the large
 migrations into smaller reviewed changes. Dependencies determine safe parallelism;
-a shared-file migration stays with one writer. Optional Luna-high work is a
+overlapping mechanisms stay with one writer, while explicitly reserved disjoint
+functions can proceed in separate checkouts. Optional Luna-high work is a
 bounded roster/evidence audit after the semantic contract exists.
 
 ## Non-negotiable distinctions
@@ -136,8 +140,16 @@ with evidence. Repair and re-review the affected joined consumers; acceptance
 requires no unresolved findings in the declared scope, not agreement by assertion.
 
 Each task is Draft -> Ready -> Implementing -> In review -> Accepted.
-Blocked questions remain visible. Historical Draft/paused headers record the
-accepted design snapshot; the live ledger and dispatch record implementation status.
+Blocked questions remain visible. An accepted direction is not acceptance of an
+unreviewed capability or scheduler. Update the owning task and affected subtasks
+when source evidence changes their contract; keep exact implementation and
+qualification evidence in the live ledger.
+
+The current [runtime contract revision](reviews/astra/runtime-contract-revision-350790.md)
+releases only the bounded finite-work residency repair. Private abandonment and
+autonomous scheduling have explicit design holds in Tasks 2.2/2.3. Independent
+compiler work and already reviewed runtime repairs continue. Plan agreement,
+implementation acceptance and integrated release qualification are separate gates.
 
 ## Shared editing
 

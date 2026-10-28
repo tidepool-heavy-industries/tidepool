@@ -1,6 +1,7 @@
 # Subtask 3.3.2 — Independent frozen roster audit
 
-Status: optional, Draft; planning pause remains. Parent: [3.3](../TASK.md).
+Status: optional exact-candidate audit after reviewed roster/discovery evidence
+is available. Parent: [3.3](../TASK.md). Missing discovery remains a reported gap.
 Proposed worker: Luna high; reviewer: Sol-high task owner / Astra-high epic owner.
 Depends on 3.3.1's reviewed roster and actual discovered test identities. This is
 an evidence audit, not permission to decide or weaken qualification policy.

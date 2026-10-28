@@ -1,6 +1,7 @@
 # Subtask 3.2.1 — Generated lifecycle histories and obligation handoffs
 
-Status: Draft; implementation paused. Parent: [Task 3.2](../TASK.md).
+Status: model/test design may proceed; implementation against the new shared
+lifecycle awaits Tasks 2.2/2.3 release gates. Parent: [Task 3.2](../TASK.md).
 Proposed implementer: Sol high; reviewer: Epic 2 owner plus independent reviewer.
 Baseline: c07fc9f467. Upstream contracts: Tasks 2.1–2.3, accepted Wave-0/R6/R7 ([Astra round 7](../../../reviews/astra/round-7-correctness-enforcement.md), [Argon round-7 cross-check](../../../reviews/argon/round-7-crosscheck.md)).
 
@@ -32,8 +33,10 @@ the new ExecutionLifecycle flags would make the oracle circular.
 After each handoff/refusal, every issued settlement obligation is exactly one of:
 
 - Held by its current accountable owner, including temporary in-flight claims.
-- Transferred to another legitimate owner, such as an accepted mount or delivered
-  checkpoint (not released merely because the cell returned).
+- Transferred with a receipt to a public/external owner or published checkpoint
+  (not released merely because the cell returned). Accepting a private HOST write
+  only transfers it into private publication progress; it remains held until its
+  owning publication or retirement settles.
 - Confirmed released by its owner.
 - Retained with explicit uncertainty and a responsible retry/cleanup owner.
 
@@ -77,6 +80,14 @@ barriers/owner progress events, never sleeps as proof of admission. Relevant cut
 2. Parent completion buffered before Green child entry in the same drive.
 3. Task completion prepared before mailbox ownership acceptance.
 4. Cleanup obligations claimed; then owners released before final reap/confirmation.
+5. Enqueue after the final drain, across checkout settlement and the final wake
+   recheck; cancel the async waiter without cancelling the blocking settlement owner.
+6. A genuine compiler transaction is still settling when the task disappears;
+   separately retain unconfirmed END debt after all finite work packets drop.
+7. Claim won before commit result, and visible publication before external cleanup.
+   Retained callbacks and confirmed transfers remain usable after task loss.
+8. Registry epoch replacement or actor behavior loss while an exact cleanup
+   obligation is in flight; preserve its retained owner and unresolved outcome.
 
 At these cuts exercise applicable cancellation, foreign reentry, task/mailbox
 drop, refusal or retry. Check the exact operations' legal outcomes, not a blanket
