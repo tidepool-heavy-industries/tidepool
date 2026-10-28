@@ -3149,10 +3149,9 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               authoredRoot template Nothing "current" 131 (carriedLine ++ "\nretainedCall local = CanonicalPartialFacadeAgain.usePartial local")
             case refused of
               Left failure
-                | (case fromException failure of Just WorldCellUnsupported -> True; _ -> False)
-                    || (case sourceFailureDiagnostics failure of Just _ -> True; _ -> False)
-                , "Could not find module" `isInfixOf` sourceDiagnostics
-                , "CanonicalPartialFacadeAgain" `isInfixOf` sourceDiagnostics -> pure ()
+                | Just WorldCellUnavailable <- fromException failure
+                , "world input acquisition rejected: world carried import" `isInfixOf` sourceDiagnostics
+                , "current source import lacks captured source" `isInfixOf` sourceDiagnostics -> pure ()
                 | otherwise -> hPutStrLn stderr sourceDiagnostics >> throwIO (failure :: SomeException)
               Right _ -> fail "newly authored import silently reused the source-less carried interface"
         when (fixtureCase == MixedBashInputsCase) $ do

@@ -5310,18 +5310,21 @@ data CanonicalLoadFailure
   = CanonicalLoadFrontendFailure CanonicalFrontendFailure
   | CanonicalLoadNativeFailure NativePreparationFailure
   | CanonicalLoadWorldInputsFailure WorldInputsFailure
+  | CanonicalLoadWorldRefusal WorldCellRefusal
 
 retainCanonicalLoadFailure :: CanonicalLoadFailure -> Maybe CanonicalLoadFailure -> Maybe CanonicalLoadFailure
 retainCanonicalLoadFailure incoming previous = case (incoming,previous) of
   (_,Nothing) -> Just incoming
   (CanonicalLoadNativeFailure _,Just (CanonicalLoadFrontendFailure _)) -> Just incoming
   (CanonicalLoadWorldInputsFailure _,Just (CanonicalLoadFrontendFailure _)) -> Just incoming
+  (CanonicalLoadWorldRefusal _,Just (CanonicalLoadFrontendFailure _)) -> Just incoming
   _ -> previous
 
 throwCanonicalLoadFailure :: CanonicalLoadFailure -> IO a
 throwCanonicalLoadFailure (CanonicalLoadFrontendFailure failure) = throwIO failure
 throwCanonicalLoadFailure (CanonicalLoadNativeFailure failure) = throwIO failure
 throwCanonicalLoadFailure (CanonicalLoadWorldInputsFailure failure) = throwIO failure
+throwCanonicalLoadFailure (CanonicalLoadWorldRefusal failure) = throwIO failure
 
 -- Imported Originals are global Ids, which exprFreeVars deliberately omits.
 freeIdsOfBinds :: [CoreBind] -> [Id]
@@ -7522,6 +7525,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           `catch` (\failure -> do
             atomicModifyIORef' canonicalFailureRef (\known ->
               (retainCanonicalLoadFailure (CanonicalLoadWorldInputsFailure failure) known,()))
+            throwIO failure)
+          `catch` (\failure -> do
+            atomicModifyIORef' canonicalFailureRef (\known ->
+              (retainCanonicalLoadFailure (CanonicalLoadWorldRefusal failure) known,()))
             throwIO failure)
         observedCanonicalLoad :: TPhase a -> IO a
         observedCanonicalLoad phase@(T_Hsc _ summary)
