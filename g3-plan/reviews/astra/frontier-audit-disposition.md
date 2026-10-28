@@ -97,8 +97,13 @@ verified the 15 execution receipts. Root integrated the two commits as
 `a5b06c19be` and `61aa48b6d4` after reading the issuance/projection/caller changes.
 The T13 worktree repair `6790620b3c9de082a76dfe0970cf5d80176244bf` passed owner
 compilation and two focused real-Git tests; root reviewed its complete diff and
-integrated it as `7dc2e45fb8`. Joined verification is dispatched at that exact
-revision; candidate checks are not substituted for it.
+integrated it as `7dc2e45fb82bcfb7dd2ff71eefcff4b7a533963f`. Joined verification at
+that exact revision compiled six targets and passed three counted controls:
+compiler invocation projection, accepted-response END/input-custody preservation,
+and the real-Git valid/absent/corrupt probe case. Each retained receipt includes
+the executable hash and confirmed process cleanup. Evidence:
+`/srv/swarm/evidence/inanna/g3-buttressing-20261027/p05-extract/joined-7dc2e45fb8/handoff.json`.
+This is incremental joined acceptance of these parcels, not full G3 qualification.
 
 Host source checkpoint `67dee6c88735ce5ff0178db70bc91ef71b31dea7` compiled all
 eight declared consumers and passed eight source controls. Root reviewed the
