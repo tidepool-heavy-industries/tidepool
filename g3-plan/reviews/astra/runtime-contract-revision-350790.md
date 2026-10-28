@@ -12,7 +12,7 @@ records the response to Argon's four answers and the remaining bounded gates.
 
 | Boundary | Decision | Owning contract |
 |---|---|---|
-| Finite cell compiler work (C1) | Candidate `fd6eafec2e` independently accepted; integration still required | [2.2.1](../../epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/subtask-2.2.1-cleanup-access-authority/SUBTASK.md#released-c1-repair-finite-work-retained-facts) |
+| Finite cell compiler work (C1) | Joined and independently accepted at `bdc05191fc`; see live checkpoint for executed evidence | [2.2.1](../../epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/subtask-2.2.1-cleanup-access-authority/SUBTASK.md#released-c1-repair-finite-work-retained-facts) |
 | Activation preview/renderer (original C2) | Separate finite-carrier follow-up; not replaced by removal accounting | [2.2.1 follow-ups](../../epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/subtask-2.2.1-cleanup-access-authority/SUBTASK.md#separate-follow-ups) |
 | Private abandonment | Direction agreed, capability and settlement algorithm held | [2.2 release gate](../../epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/TASK.md#release-gate-for-the-shared-lifecycle) |
 | Affine task-loss trigger | Required; exact transfer stays outside shared resource Arcs | [2.3.1](../../epic-2-private-execution-lifecycle/task-2.3-autonomous-drop-cleanup/subtask-2.3.1-guard-and-registrations/SUBTASK.md) |

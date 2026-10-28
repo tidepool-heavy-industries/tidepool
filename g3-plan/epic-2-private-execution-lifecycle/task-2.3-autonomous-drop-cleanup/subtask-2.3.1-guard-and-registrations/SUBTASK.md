@@ -39,30 +39,40 @@ Registrations refer to the same lifecycle and exact PublicationDecision allocati
 Before choosing guard fields, trace the real task/finalization/completion structs;
 proposed control or cleanup types must be identified as new, not cited as source.
 
-The fcefec3b60 review's eleven-step table identifies useful handoff cuts, but is
-not yet an approved carrier migration. Tie each row to its actual containing
-struct and completion owner. In particular, close is synchronous; wait through
-InvocationWork's retained cleanup/registration path. Publication must transfer
-any unfinished private retirement before its disposal slot is disarmed. Preserve
-the existing detached `publish_request_notifications` owner and retained notices
-instead of adding a competing `ExecutionNotifications` journal. On a rejected
-completion message, dropping recovered task custody and invoking abnormal cleanup
-must share one claim with the LocalActorState drop path, which can run first.
+### Replace handoff-by-convention with an owning carrier
 
-Any fallible/unwinding retirement borrows the affine capability from its claim.
-An Err carrying a consumed capability covers refusal only; it cannot restore
-that capability after unwinding. Define receipt/partial-effect retention before
-moving the capability through a consuming call. See the
-[release adjudication](../../../reviews/astra/runtime-release-adjudication-fcefec.md).
+One non-Clone field on OwnedExecution travels through the actual worker,
+completion envelope, fenced application and finalization. It retains the original
+InvocationWork and publication decision and accepts the runtime stage obligation
+inside issuance. Adding separate step/finalization guards would preserve the
+handoff gap; adding a guard inside shared resource Arcs would preserve the wrong
+lifetime. Remove the old cell guard and duplicate private-owner routes as the new
+carrier reaches its first production consumer.
 
-The later Table 1B does not replace the affine task-envelope contract: current
-OwnedExecution travels through task/completion closures, not as a stored value
-in WorkbenchExecutions. Separate armed-step and armed-finalization guards leave
-handoff gaps unless they transfer the same obligation. Include successful send
-into a subsequently destroyed mailbox, not only SendErr: the envelope must retain
-its cleanup responsibility until application or destruction. Preserve the exact
-once-claim shared with LocalActorState's existing abnormal callback. See the
-[bounded adjudication](../../../reviews/astra/runtime-bounded-adjudication-4f17.md).
+Mailbox send acceptance is not application. The envelope retains its obligation
+until the fenced recipient owns it; destruction transfers that same obligation to
+the retained cleanup owner. During completion.finish().await the application owner
+must already hold it. Preserve the current harmless stale-step refusal: disposal
+of an obsolete envelope must not consume the live actor's abnormal-retirement
+claim. Lost, Owned and Rejoined outcomes have different real payloads; document
+the recipient for each rather than treating every completion as a returned B.
+
+Use the existing actor abnormal hook for its terminal/host effects, with one
+arbitration point shared by state loss and completion delivery. Late serial-worker
+custody must still reach an admitted cleanup consumer after early actor terminal
+publication. A once callback plus a retained observation handle does not by itself
+provide that consumer.
+
+Fallible retirement borrows the capability through its claim. Refusal/unwind
+retains the exact payload and partial-effect receipts. Once the outer machine
+owner reports a fault, retain terminal uncertainty without a mutation retry.
+Disarm only after settlement or an accepted transfer, including all obligations
+that survive publication. Keep the existing notification delivery owner; do not
+add a parallel notification journal.
+
+The [replacement review](../../../reviews/astra/runtime-replacement-contract-c2.md)
+records source evidence and the remaining release boundaries. Its first vertical
+consumer includes ordinary failing-cell finalization, not a fixture-only guard.
 
 Delete cell-terminal ParkedHoleAbortGuard/state. Enumerate non-cell sub-operation and cross-turn handoff callers; retain only narrow hole custody there, with no duplicate owner or normal-return cell cleanup. Do not add another global job registry or last-Arc trigger.
 Use the parent's exact deletion searches plus manual production-caller review.

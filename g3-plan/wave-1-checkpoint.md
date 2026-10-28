@@ -10,7 +10,7 @@ Earlier checkpoints and superseded handoffs remain in Git and retained evidence.
 
 Integration branch: `integration/g2-domain-runtime-20261023` in
 `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`.
-Latest tested joined source: `35079040ef7bd1b35a4e67203a1a829a0445763a`.
+Latest tested joined source: `fe31f3cd6fe3b53405009120ab18dfd65b4e85bf`.
 Bounded phase and cleanup joins pass the checks recorded below. Complete Task 1.3,
 remaining owner migrations and release qualification remain open.
 The original dispatch base `331c7ad23745662803a35000eacf1f0753d9cbdd` committed
@@ -36,6 +36,9 @@ Implementation authorization remains in effect.
 | Observer-safe successor custody | `2b886dc0d64636919d818166039434ff9e3fc757` | Baseline reproduces native successor without resident custody after Retired callback panic. Worker repaired regression plus two adjacent controls pass 3/3; joined runtime regression and actor panic consumer pass 2/2 with compiler/process cleanup confirmed. Runtime custody is installed before callbacks; explicit abort recovery is qualified, Deferred replay and full autonomous lifecycle are not |
 | Sealed candidate inventory and certification | `4ef241d103202c4a902a978c94fb5dbda87a6a04` | Reviewed `7b60737049` joins TPMCAN12 transport, full Source backing checks and both census certification consumers. Joined candidate transport, candidate-to-exact-Original, mixed Bash and World admission recipe pass 4/4; worker eight focused/corpus cases pass. Full fixture qualification remains open |
 | Inspection compiler residency and superseded completion | `35079040ef7bd1b35a4e67203a1a829a0445763a` | Reviewed `6ddf21924f` and `a5184b38de` join. Six joined cases pass: three runtime return/refusal/frozen controls, deterministic ticket lifetime, physical World lifetime and actor scoped query. Five physical cases confirm compiler/process cleanup; synthetic ticket control observes no physical compiler. Host-operation residency and full lifecycle/removal remain incomplete |
+| Registry stale-machine destruction | `1d0dbb168389c4998875cb242d6d6ce0f2f5aa7e` | Stale removed/replaced machines drop outside the registry lock; 45 joined controls pass. Baseline destructor probe exposes the defect. No scheduler/removal acceptance |
+| Finite cell work and host-operation residency (C1) | `bdc05191fced27fe1a4925e811383f99a947bf96` | Five targets compile; 11 joined cases pass, including 25 operation histories. Ten retained products and 81 bounded source/evidence checks independently verified. Renderer, ordinary abandonment, scheduler and final removal remain separate |
+| Dead ENTER emitter cleanup and disposition-test registration | `fe31f3cd6fe3b53405009120ab18dfd65b4e85bf` | Codegen production/test targets compile and three joined controls pass. Actual workflow target executes 530 tests, including all 22 newly registered disposition cases exactly once. Both exact candidate and joined evidence independently accepted |
 
 Counts belong to those exact checkpoints, not a single accumulated release run.
 An earlier campaign retains one failed activation setup invocation using direct
@@ -47,6 +50,10 @@ exclusive-checkout boundary. It does not implement session residency or removal.
 
 Exact commands, exit codes, reports, executable hashes and copied evidence:
 
+- [Registry joined acceptance](/srv/swarm/evidence/inanna/g3-registry-stale-drop-20261028/joined/acceptance-index.json).
+- [C1 joined acceptance](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/host-operation-residency/joined-bdc05191/acceptance.json).
+- [Codegen joined verification](/srv/swarm/evidence/inanna/g3-cleanup-scouts-20261028/enter-cleanup/joined-fe31/independent-joined-verification.json).
+- [Workflow registration joined verification](/srv/swarm/evidence/inanna/g3-cleanup-scouts-20261028/disposition-registration/joined-fe31/independent-joined-review.md).
 - [Supplemental join record](reviews/astra/supplemental-review-join.md).
 - [Daemon/host campaign](/srv/swarm/evidence/inanna/g3-joined-boundaries-20261027/checks.json).
 - [Compiler/actor campaign](/srv/swarm/evidence/inanna/g3-joined-foundations-20261027/checks.json).
@@ -113,7 +120,7 @@ replacement under cleanup obstruction.
 | Compiler inventory 1.1/1.2 | Sealed census and certification join at `4ef241d103`; four joined compiler cases pass | Target-demand candidate `2562391714` has bounded independent acceptance and local execution, but is unjoined. Preserve full versioned backing and legitimate same-source readmission; declaration roots, recovery filters and standing reconstruction remain open |
 | World/phase environment 1.3 | Closed phase/provenance foundation and corrected W1-20 receipt fixture are joined; twenty internal mixed-input scenarios pass at `f976c97342` | Unlisted-reuse mutation sensitivity and typed Make failure transport remain unqualified. Repeated resident calls are not successor-publication replay; full Task 1.3 remains open |
 | Runtime child/checkpoint custody | Cumulative candidate `9a7b176e50` is joined; actual delayed-child actor 2/2 and runtime admission/release 9/9 pass at `f976c97342` | Runtime foreign-observation-edge fallback with unchanged local frame and nonempty TYPE enrichment remain unqualified; dedicated-session teardown is separate |
-| Cleanup-only authority, drop cleanup and dedicated-session teardown | Checkpoint/HOST cleanup, successor custody, superseded completion and inspection compiler residency are joined; latest combined six cases pass | C1 candidate `fd6eafec2e` is independently accepted with 11 local focused cases and five compiled targets, still unjoined. Shared lifecycle/abandonment and scheduler remain held by the updated task gates. Activation renderer work, uncertainty counting and final removal proof are separate |
+| Cleanup-only authority, drop cleanup and dedicated-session teardown | Checkpoint/HOST cleanup, successor custody, superseded completion and C1 compiler-work residency are joined; C1 passes 11 joined cases and five target compilations | Shared lifecycle/abandonment and scheduler remain held by the owning replacement contracts. Activation renderer work, source-claim accounting and final removal proof are separate |
 
 The [runtime contract revision](reviews/astra/runtime-contract-revision-350790.md)
 updates the owning Epic 2, Tasks 2.2/2.3, their subtasks and 3.2 acceptance histories

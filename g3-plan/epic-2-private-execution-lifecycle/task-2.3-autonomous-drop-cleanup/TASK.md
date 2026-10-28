@@ -1,9 +1,9 @@
 # Task 2.3 — Autonomous cleanup owned by the execution lifecycle
 
 Status: shared lifecycle, ordinary abandonment and scheduler implementation held
-for paired review at `35079040ef`. Bounded abort/reap and successor-custody repairs
-are already joined; they do not establish autonomous whole-cell cleanup.
-See the [current disposition](../../reviews/astra/runtime-contract-revision-350790.md).
+for paired review of the replacement contracts at `fe31f3cd6f`. Bounded abort/reap,
+registry and compiler-work repairs are joined; they do not establish autonomous
+whole-cell cleanup. See the [replacement contract](../../reviews/astra/runtime-replacement-contract-c2.md).
 Parent: [Epic 2](../EPIC.md). Depends on 2.1/2.2 ownership semantics.
 Parcels: [2.3.1 guard ownership](subtask-2.3.1-guard-and-registrations/SUBTASK.md)
 and [2.3.2 drain](subtask-2.3.2-cleanup-drain/SUBTASK.md) share the release gate with
@@ -24,6 +24,22 @@ compiler ownership, source/lexical leases and cancellation result contracts.
 Any registry/notifier interface change is assigned jointly through 2.3.2's review
 gate; it is not an independent actor or generic-registry rewrite.
 Shared files are assigned with 2.1/2.2, never independently overwritten.
+
+## Replacement objective
+
+Replace the current hole-driven cell lifetime, per-wrapper cleanup coordination
+and consumption-by-await-order shutdown with explicit owning transfers. The guard
+below is one carrier of the existing lifecycle, not an added cleanup mechanism.
+Subtask 2.3.1 deletes the cell's competing terminal trigger and private views;
+2.3.2 replaces split machine/receipt settlement, wrapper maps/notifiers and normal
+versus abnormal resource consumption. Runtime queues, source authority and
+InvocationWork remain the underlying owners.
+
+A parcel must name removed fields/APIs/fallbacks and migrate one real consumer
+through issuance, transfer and settlement. Report coexistence as incomplete;
+never keep old cleanup as a compatibility or test-only escape. Preserve separate
+callback, checkpoint, native-work and session lifetimes. Exact deletion targets
+and remaining contracts live in the subtasks rather than another global registry.
 
 ## Replacement interface and ownership (`R2-07`, `ARGON-R3-02`, `ARGON-R3-04`)
 
@@ -177,8 +193,9 @@ retirement settles. Unconfirmed work remains owned through the existing retry pa
 At task -> completion -> mailbox -> cleanup handoffs, the receiving owner acquires
 the affine guard/obligation before the sender disarms. Failed transfer must retain
 it or queue it with the existing owner. Record only successfully discharged
-obligations as done; retries attempt the remainder. No new production registry
-or shadow lifecycle is permitted for this accounting.
+obligations as done; retries attempt the remainder. Do not copy those inventories
+into a shadow registry or lifecycle. Canonical coordination replaces existing
+wrapper-owned scheduling; it does not become another resource authority.
 
 [3.2.1](../../epic-3-verification-and-qualification/task-3.2-fast-runtime-actor-matrix/subtask-3.2.1-generated-lifecycle-histories/SUBTASK.md)
 checks identities at intermediate cuts against parked frames, checkpoint registry

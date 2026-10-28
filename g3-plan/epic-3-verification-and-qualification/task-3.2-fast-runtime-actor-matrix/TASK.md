@@ -2,7 +2,7 @@
 
 Status: matrix incomplete; targeted joined controls are recorded in the
 [live ledger](../../wave-1-checkpoint.md). Parent: [Epic 3](../EPIC.md).
-Current runtime contract review base: `35079040ef`.
+Current runtime replacement review base: `fe31f3cd6f`; older anchors are historical.
 Dependencies: design alongside 2.1–2.3; their integrated candidate for acceptance.
 Parcel: [3.2.1 generated lifecycle histories](subtask-3.2.1-generated-lifecycle-histories/SUBTASK.md)
 owns the independent obligation model and deterministic handoff schedules used by
@@ -141,6 +141,33 @@ new passing tests or releasing the held lifecycle:
 - Queue lexical release immediately before the final-zero issuer fence; detect
   lock reentry rather than waiting on a hang. Treat native panic as retained
   uncertainty on a retired machine, not permission for same-machine mutation retry.
+
+The [replacement contract](../../reviews/astra/runtime-replacement-contract-c2.md)
+adds ownership discriminators to the same matrix:
+
+- Keep a shared admission handle after terminal staging transfer; producer-owned
+  leases and writes must be released while genuine callback/frozen-attempt custody
+  remains valid. Tests must detect retaining the old whole stage behind new types.
+- Reconstruct independent access wrappers over one registry and enqueue through
+  each; observe one canonical drain owner. Refuse a ticket from a second registry
+  even when session id and numeric epoch match.
+- Admit sources/targets from distinct issuers sharing a gate, then add a target
+  later in the transaction. Exercise partial refusal and uncertain settlement;
+  owner membership and settlement must come from the common action issuer.
+- Cancel after operation return but before machine receipt settlement. The owned
+  checkout must retain the machine and cleanup attempt; injecting a post-operation
+  drain/inspection panic cannot strand Running or enable a concurrent retry.
+- Reject a stale completion while the current actor stays live. Separately destroy
+  an accepted envelope and lose actor state before its serial worker returns;
+  the exact payload must reach its surviving teardown owner.
+- Take staged boot custody before the first await, then cancel shutdown; preserve
+  whole-placement versus realm-only policy. Exercise idempotent placement counts
+  separately from source uncertainty and actual confirmed cleanup.
+
+Alongside behavioral results, review deleted production callers and the joined
+ownership graph. A new abstraction with the old classifier/worker still active
+fails replacement acceptance even when focused tests pass. No new passing evidence
+is claimed for these required histories.
 
 ## Executable gates
 

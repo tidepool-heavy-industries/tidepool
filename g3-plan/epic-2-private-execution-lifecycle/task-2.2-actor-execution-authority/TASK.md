@@ -2,8 +2,8 @@
 
 Status: partial implementation joined at `35079040ef`; shared lifecycle and
 ordinary-abandonment interface held for paired design review. The finite compiler
-work repair in 2.2.1 is independently accepted at `fd6eafec2e`, still unjoined.
-See the [current disposition](../../reviews/astra/runtime-contract-revision-350790.md)
+work repair in 2.2.1 is joined and independently accepted at `bdc05191fc`.
+See the [replacement contract](../../reviews/astra/runtime-replacement-contract-c2.md)
 and [live evidence](../../wave-1-checkpoint.md). Older source anchors below are
 planning context, not evidence that a proposed API exists.
 Parent: [Epic 2](../EPIC.md).
@@ -48,8 +48,9 @@ implementation slices. Before ordinary abandonment is released, specify:
 
 The proposed `PrivateExecutionAbandonment` type is a design candidate, not an
 approved implementation signature. Missing scope/record, enqueue success and a
-publication phase alone cannot discharge it. Do not weaken `PrivateHostMount`'s
-strong admission custody to make a reference count reach zero.
+publication phase alone cannot discharge it. Migrating PrivateHostMount's whole-
+admission hold must preserve its exact per-write backing; a weak reference alone
+cannot replace that custody.
 
 ### Disposal contract after the fcefec3b60 peer review
 
@@ -57,9 +58,9 @@ The proposed `PrivateExecutionDisposal` does not yet satisfy this gate. Review
 the [release adjudication](../../reviews/astra/runtime-release-adjudication-fcefec.md)
 before implementation. Resolve these concrete boundaries in the owning API:
 
-- Use the actual private phases Open/Freezing/Frozen/Superseded and
-  `final_intent: OnceLock<Arc<FrozenWorldExecution>>`. Any new terminal state needs
-  an explicit migration of those transitions. A frozen intent is not a publication
+- At the reviewed base the private phases are Open/Freezing/Frozen/Superseded and
+  final_intent is a OnceLock of Arc<FrozenWorldExecution>. Replace that split
+  layout through an explicit migration of those transitions. A frozen intent is not a publication
   commitment: `publish_private_execution` can freeze and then return Cancelled.
   Trace freeze failure, cancellation before claim, claimed/unconfirmed commit,
   committed result and subsequent private cleanup against the same decision.
@@ -144,85 +145,95 @@ are jointly assigned with 2.1, not edited concurrently.
 Read-only: publication decision, runtime proof issuer, recorded operation receipt
 and WorkbenchExecutions replay contract.
 
-## Proposed replacement owner
+## Replacement architecture and deletion target
 
-```rust
-enum PrivateExecutionAuthority {
-    None,
-    Active(ActivePrivateExecution),
-    CleanupOnly(PrivateCleanup),
-    Settled(ExecutionSettlement),
-}
-struct ExecutionLifecycle { /* one synchronized authority and obligation state */ }
-```
+The object to replace is the current combination of shared admission identity,
+mutable staging and permanent resource custody. PrivateExecutionAdmission owns an
+unconditional scope lease, completed values and a frozen intent; queued HOST
+writes and ExecutionResourceOwners retain that whole object for authentication.
+That layout makes terminal cleanup depend on releasing the object that its own
+cleanup debt still retains. Adding another drop guard or changing final_intent
+alone does not remove the dependency.
 
-Payload constructors are private. Active binds actor, execution/publication
-decision and exact execution identity. The guard exists before private admission;
-attach a private scope and stored OwnerStamp only from its actual runtime issuer.
-The reviewed None/Active representation must retain invocation/checkpoint cleanup
-through this pre-private interval. CleanupOnly
-owns exact continuation/host-lease/checkpoint/private-retirement obligations and
-recorded completions. Private enrollment is orthogonal to whole-cell mode: a
-running cell may not yet have private admission, but still owns invocation and
-checkpoint obligations. The final representation should express this once,
-rather than give consumers competing None/Active classifiers.
+Keep shared admission identity and validation available to legitimate compiler,
+HOST and checked-prefix borrowers. Put execution-owned staging in one runtime
+payload governed by the existing lifecycle lock: its own lexical/source shares,
+completed writes, pending/accepted HOST progress and frozen-publication custody.
+The private phase owns this payload; do not add another optional payload beside
+independent phase/final-intent classifiers. compiler_basis is custody-bearing
+(original source, public target and published association), so it belongs in this
+migration too. Terminal settlement must take or transfer the payload exactly once
+while borrowers retain the exact resources they legitimately earned. A surviving
+admission reference must not silently keep already-settled staging alive.
+This is the selected replacement direction; the exact payload and terminal API
+remain subject to the release gate above.
 
-Terminal response publication does not remove unresolved cleanup custody.
-Settled is entered only after obligations are discharged or explicitly transferred
-to a retained owner whose receipt is recorded. An unconfirmed observation without
-such a transfer leaves cleanup ownership live. None means no private admission,
-not absence of a cell cleanup owner or proof of completion.
+Compare the alternatives explicitly:
 
-ExecutionResourceOwners becomes storage for this same lifecycle, not another
-private OnceLock/state machine. OwnedExecution/workbench views borrow it.
-**Manage `callback_scope` and duplicate `Arc` clones (`ARGON-R3-03`, `ARGON-R4-08`)**:
-remove the duplicate `Arc<ExecutionPrivateScope>` clone in
-`owned.workbench.private_execution` (`owned_workbench.rs:1173`). Keep
-`owned.state.effects.callback_scope` (`1165`) while the cell is `Active` so
-display operations can transfer their exact `CallbackExecution.scope` lease to
-the existing registry, and `.take()`
-`owned.state.effects.callback_scope` when transitioning `Active -> CleanupOnly`
-(and at normal finalization entry). Release the cell's share while preserving
-custody already transferred to each registration's existing owner. For displays,
-`ActorDisplays::stage` retains pending `CallbackExecution` and `reconcile` follows
-the exact `DisplayPublication` outcome: confirmed display publication survives a
-later cell suffix failure; refused publication releases its pending custody;
-unconfirmed publication retains it. A cell-level NotPublished result cannot undo
-that independent commitment. Apply source/watch/reply-tool owners' actual
-commitment and rollback contracts, not a blanket cell-publication predicate.
-No new callback registry or capability is needed. Also route Branch 3
-of `begin_owned_finalization` (`owned_workbench.rs:2446`, ordinary cell failure/rejection/cancellation)
-through the shared cleanup owner once the abandonment release gate above is met,
-and migrate private `HostInputRetirement` off the captured active-context closure.
+- Making the entire admission affine would rewrite legitimate concurrent
+  borrowers merely to encode terminal ownership. Keep those shared facts.
+- Making each field independently optional and adding cleanup flags would retain
+  the same competing routes. Use a single stage transition with exact receipts.
+- A new lifecycle must own the existing obligations and delete their old owners.
+  It must use the original PublicationDecision; it cannot arbitrate commit again.
 
-**Bounded state hygiene (`R6`, corrected by [Astra round 6](../../reviews/astra/round-6-type-contract-review.md))**:
-- A `HostInputCustody::{Private, Public}` sum replaces contradictory cleanup
-  alternatives and no-op callbacks. Retain `MountedHostInput`, its `BindingLease`,
-  and the real `PendingHostValueWrite` custody. The private branch refers to the
-  lifecycle's same registered lease obligation, not another retirement owner.
-  `keep_binding` must call the fallible `PrivateHostBindingLease::accept()` before
-  disarming custody. Failure retains the lease for cleanup; merely taking/dropping
-  it queues abandonment (`resident.rs:2435–2455`). Public background retirement
-  stays distinct. A weak lifecycle link avoids a cycle, but failed upgrade must
-  still transfer custody to the existing cleanup owner, never lose it.
-- `OwnedExecution.workbench` is currently taken at `owned_workbench.rs:1170–1174`
-  to call consuming `with_private_execution`. Make it nonoptional together with
-  the already-planned removal of that duplicate private view; do not claim it was
-  never taken or add a dummy replacement. In `WorkbenchEffectState` specifically,
-  constructors normalize control to Some: use the actual `Arc<WorkbenchExecutionControl>`
-  directly there. Other optional control APIs retain their distinct contracts.
-- Replace `ReadyBlock.observation` with a named record containing `binding_name`
-  and nonoptional `CheckedExpressionLift`. The sole constructor already rejects
-  missing lift (`resident_workbench.rs:17190–17222`); do not preserve a nested
-  Option/default-false state.
-- Do not impose R6's invented two-case AfterToolPhase. Actual after-tool state
-  carries preparation result, running fragment, answer and asynchronous finish
-  (`resident_actor.rs:3469,11220–11305`; `owned_workbench.rs:1507–1643`). Keep the
-  planned supersession skip; any broader state simplification needs that full
-  transition trace, and is outside this bounded hygiene addition.
+The actor task owns one affine cleanup obligation from OwnedExecution birth,
+including before private issuance. Shared ExecutionResourceOwners provides
+borrowed authority/resource custody; it is not a last-Arc task-loss trigger.
+Runtime private enrollment happens inside its registered issuing operation.
+Invocation close and late enrollment must meet at that same owner; no new
+pending-operation registry is needed.
 
-`ARGON-R4-09` remains retracted: explicit replacement is a same-generation live
-closure swap, not a new source-publication path.
+### Required removals in the first migrated consumer
+
+| Existing mechanism | Replacement and deletion condition |
+|---|---|
+| Unconditional admission.scope_lease plus permanent final_intent custody | Terminal extraction/transfer of the one stage payload. Preserve immutable frozen selection on eligible retry and explicit external intent aliases. Delete permanent execution-owned holds from the retained admission route. |
+| ExecutionResourceOwners.private OnceLock and duplicate OwnedExecution/workbench private classifiers | One enrolled private stage/obligation. Borrow its facts where needed; remove the alternate classification and duplicate private workbench view together. |
+| OwnedExecution.workbench Option used for consuming private-view installation | Nonoptional workbench after removing that consuming installation route. No dummy replacement or unwrap-based adapter. |
+| Optional WorkbenchEffectState.control and reply-derived terminal fallback | Actual nonoptional WorkbenchExecutionControl at this normalized boundary. Other optional-control APIs keep their distinct contracts. |
+| Cell-level ParkedHoleAbortGuard and private HostInputRetirement decision path | The same affine execution obligation owns cell cleanup, including zero holes. Preserve narrow non-cell hole custody and independent public binding retirement. |
+| Dead-scope HOST receipt used as a proposed live-scope cleanup shortcut | Exact terminal staging retirement with original write/admission identity. Use reviewed non-draining binding primitives and preserve World, visibility and metadata updates. Keep settle_retired_scope only for actual dead-scope callers. |
+
+A new HostInputCustody sum is useful only if its production constructors remove
+contradictory cleanup alternatives and no-op callbacks. Accept the actual
+PrivateHostBindingLease before disarming; refusal retains the same write.
+Replace PrivateHostMount's retention of the whole staging owner with shared
+admission identity plus the exact per-write backing it needs. That is an explicit
+custody migration; a Weak substitution to force a reference count to zero is invalid.
+
+### First coherent consumer
+
+Migrate ordinary failing/cancelled cell finalization from runtime private issuance
+through the OwnedExecution completion path and exact staging settlement. Include
+a non-suspending private binding and a real HOST-backed display published by an
+earlier unit before a later unit fails. The result must release execution-owned
+staging while registry-selected callback expansion still uses its captured values
+and source authority. Also cover queued HOST debt, an actual external HOST holder,
+frozen retry/cancellation and uncertain compiler END. A literal-only callback or
+an extraction-only helper does not qualify this replacement.
+
+The cell releases its callback_scope share on terminal transition; ActorDisplays
+continues to own confirmed, refused and unconfirmed display publication outcomes.
+Callbacks, checkpoint capsules, source uncertainty and finite compiler residency
+retain their separate lifetimes. This redesign consolidates decision owners,
+without equating all resource lifetimes or treating Published as cleanup proof.
+
+Unresolved release details are the exact terminal stage/write transition, its
+recorded-epoch authority and lock order, and transfer of the execution's own lease
+share. Machine panic retains faulted debt and last confirmed receipts; it never
+permits retry on the removed machine. These are requirements on the replacement
+operation, rather than additional fallback branches around the old layout.
+
+### Adjacent bounded type hygiene
+
+Keep the previously scoped ReadyBlock.observation migration: its constructor
+rejects missing CheckedExpressionLift, so carry a named binding/lift record and
+remove the nested Option<bool> encoding. This is independently bounded hygiene,
+not lifecycle acceptance. Preserve the real multi-stage after-tool preparation,
+running fragment and asynchronous finish; a synthetic two-case replacement is
+not authorized. Explicit actor replacement remains a same-generation closure
+swap, with no new source-publication authority.
 
 ## Cleanup access boundary (`ResidentSessionCleanup` + exact resource ownership, `A3-07`, `ARGON-R4-07`)
 

@@ -23,9 +23,9 @@ Task 3.2 may develop histories against genuine current owners; it cannot claim
 acceptance of the unimplemented lifecycle. Ordinary abandonment, the shared
 scheduler, lost-behavior claim migration and dedicated removal remain held.
 
-C1 finite compiler work is independently accepted at `fd6eafec2e`, still unjoined:
-11 focused cases pass and five affected targets compile. The
-[receipt](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/host-operation-residency/acceptance.json)
+C1 finite compiler work is now joined and independently accepted at `bdc05191fc`:
+11 joined cases pass and five affected targets compile. The
+[receipt](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/host-operation-residency/joined-bdc05191/acceptance.json)
 separates those checks from renderer, abandonment, scheduler and removal work.
 These results do not close the design gates below.
 

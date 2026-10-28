@@ -2,12 +2,12 @@
 
 The [live checkpoint](../wave-1-checkpoint.md) owns current implementation and
 executed evidence. The owning Epic/Task/Subtask files define current contracts
-and release gates. The [bounded adjudication](astra/runtime-bounded-adjudication-4f17.md)
-is the current paired-review entry point, following the
-[release adjudication](astra/runtime-release-adjudication-fcefec.md) and
-[runtime contract revision](astra/runtime-contract-revision-350790.md): C1 is
-independently accepted but unjoined;
-ordinary abandonment, canonical scheduling and removal still have explicit gates.
+and release gates. The [replacement contract](astra/runtime-replacement-contract-c2.md)
+is the current paired-review entry point. It names the ownership systems to
+replace, obsolete routes to delete and first production consumers. C1 is joined
+and independently accepted; ordinary abandonment, canonical scheduling, shutdown
+ownership and removal retain explicit release gates. Earlier adjudications remain
+source-specific review history.
 The [shared foundations](../shared-foundations.md) define dependency boundaries.
 Older frontier/dispatch notes retain their exact-source context and do not
 supersede these updated contracts.

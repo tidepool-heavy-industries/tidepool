@@ -7,7 +7,8 @@ with three Astra-high peers and direct coordinator source checks:
 [scheduler](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/plan-pair-review/argon-4f17-scheduler.md),
 [shutdown](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/plan-pair-review/argon-4f17-shutdown.md).
 This advances the [previous adjudication](runtime-release-adjudication-fcefec.md).
-It is source review, not execution evidence for the proposed lifecycle.
+The [current replacement contract](runtime-replacement-contract-c2.md) supersedes
+its open design directions. This is source review, not lifecycle execution evidence.
 
 ## Accepted directions and one released repair
 
@@ -19,14 +20,14 @@ receipt contracts are not yet complete.
 Release one independent source repair: `SessionRegistry::restore_suspended`
 (`registry.rs:601–620`) drops a stale machine while holding `slots.lock()`.
 Move that destructor outside the lock, preserving its API, epoch checks and wakes.
-Root and the scheduler peer verified the source. The Sol-high worker owns only
-`session/registry.rs` in `tidepool-g3-registry-stale-drop-20261028`, exact base above.
+Root and the scheduler peer verified the source. The completed parcel changed
+only `session/registry.rs` and its unit controls.
 The [2.3.2 parcel contract](../../epic-2-private-execution-lifecycle/task-2.3-autonomous-drop-cleanup/subtask-2.3.2-cleanup-drain/SUBTASK.md#released-independent-registry-repair)
 requires baseline exposure, removed/replaced/normal controls, independent review
-and joined validation. Dispatch is not acceptance or integration.
+and joined validation. It joined at `1d0dbb1683`; all 45 registry controls passed.
 
 Shared lifecycle, scheduler, shutdown-owner migration and dedicated removal
-remain held. C1 `fd6eafec2e` remains separately accepted and unjoined.
+remain held. C1 is separately joined and accepted at `bdc05191fc`.
 
 ## Lane 1: preserve authority as well as heap custody
 

@@ -1,24 +1,59 @@
 # Epic 2 — Private execution lifecycle and terminal cleanup
 
 Status: partial implementation joined; remaining lifecycle design under review.
-Current source: `35079040ef`; exact joins and executed evidence are in the
+Exact source checkpoints and executed evidence are in the
 [live checkpoint](../wave-1-checkpoint.md). This epic is not accepted as a whole.
 Parent: [overall plan](../README.md).
 
 Checkpoint A/B custody, bounded HOST cleanup, continuation successor custody,
 superseded completion accounting and inspection compiler residency have joined.
-The remaining work is governed by the [current paired review disposition](../reviews/astra/runtime-contract-revision-350790.md):
+The remaining work is governed by the [replacement contract](../reviews/astra/runtime-replacement-contract-c2.md):
 
 | Boundary | Dispatch state | Owner |
 |---|---|---|
-| Finite cell compiler work versus retained facts | Bounded C1 candidate `fd6eafec2e` independently accepted; joined checks pending | 2.2.1 |
+| Finite cell compiler work versus retained facts | Joined and independently accepted at `bdc05191fc`: five targets compiled; 11 cases, including 25 operation histories, passed | 2.2.1 |
 | Activation renderer residency | Separate follow-up; first concrete carrier/consumer review required | 2.2.1 |
 | Shared execution lifecycle and affine abandonment | Design hold on issuer, task-loss transfer and source settlement | 2.2 / 2.3.1 |
 | Autonomous drain/wakeup | Design hold on canonical epoch owner, no-lost-wake protocol and failure retention | 2.3.2 |
-| Dedicated-session removal | Not qualified by compiler pins or checkpoint release; uncertainty count and final drain proof remain | 2.3.2 |
+| Dedicated-session removal | Not qualified by compiler pins or checkpoint release; source-action ownership and queue-to-close proof remain | 2.3.2 |
 
 These holds do not pause independent accepted work. Source anchors in older
 sections describe the planning revision; use named symbols at the assigned base.
+
+## Architectural replacement objective
+
+Replace systems that infer ownership from control flow, shared references and
+parallel state. Each foundation must remove an existing decision route through
+one real production consumer. A new guard, counter, queue or wrapper is justified
+by the old mechanism it replaces and the invariant its constructor enforces.
+
+| Bug-generating structure | Replacement target | Owning work |
+|---|---|---|
+| Shared private admission permanently owns mutable staging; phase, frozen slot and write inventory must agree procedurally | Shared identity/validation plus one phase-owned, detachable staging payload and exact terminal settlement | 2.2 |
+| Cell cleanup follows holes while private ownership is copied into several task/workbench views | One affine task/completion obligation over the existing execution lifecycle; runtime enrollment before handoff | 2.3.1 with 2.2 |
+| Machine and receipt split across blocking control flow; cleanup state allocated by access wrappers | Owned detached checkout, then canonical per-incarnation coordination using existing runtime inventories | 2.3.2 |
+| Source lease claims and compiler transactions collect/settle the same graph independently | One admitted-action owner with exact participating issuers; no mirrored active/uncertain counter pair | 2.3.2 source/removal boundary |
+| Normal shutdown walks affine fields across awaits; abnormal loss uses separate consumption paths | One resident-owned shutdown payload and operation, carried through worker/envelope/application | 2.3.2 |
+
+Keep PublicationDecision, BindingTable, source gates, InvocationWork registrations,
+ActorDisplays and registry FIFO admission as their current mechanism owners.
+Consolidation does not merge callback, checkpoint, compiler or session lifetimes.
+Immutable data is not automatically custody-free; trace transitive leases before
+moving a value into retained facts.
+
+Sequence the smallest coherent replacements: owned detached checkout with its
+actual with_host_machine consumer; ordinary failing-cell staging and affine
+handoff; resident shutdown through the same retained cleanup boundary. Canonical
+coordination and source-action accounting must be concrete before their consumers
+are released. Dedicated-session removal remains a separately qualified consumer.
+No foundation is complete while its competing old route remains authoritative.
+
+Every parcel review includes a before/after ownership graph, exact deleted
+fields/APIs/fallbacks, retained lifetime distinctions and a production history that
+fails under the old ownership. Compile migrated callers without legacy adapters;
+independently inspect joined consumers for surviving bypasses. A small bug fix can
+land independently, but does not count as completing its architectural replacement.
+
 The [correctness enforcement extension](../reviews/astra/round-7-correctness-enforcement.md)
 still requires per-operation commitment/refusal laws and identity-level obligation
 checks in Task 3.2.1. No broad syntax ban or new shadow resource registry is implied.
@@ -49,9 +84,11 @@ workbench retry journal and committed operation receipts.
 One shared ExecutionLifecycle allocation replaces independent private fields and
 guard state. The lifecycle and affine guard exist from OwnedExecution birth,
 before private admission. The reviewed state representation must express that
-interval without losing invocation/checkpoint cleanup ownership. None (not
-privately admitted), Active, CleanupOnly and Settled describe the intended
-ownership distinctions; the exact representation remains under review.
+interval without losing invocation/checkpoint cleanup ownership. Active,
+CleanupOnly and Settled describe whole-cell authority and obligation ownership.
+Private enrollment is orthogonal: a cell already owns cleanup before private
+admission. Express that relationship once; the exact representation remains under
+review rather than adding a competing None/Active classifier.
 This shared direction does not yet release its abandonment/disposal interface.
 The existing `PublicationDecision` remains the sole commit/cancellation owner;
 the lifecycle must refer to that same allocation. Publication state does not
@@ -74,8 +111,10 @@ and cleanup outcome have been recorded by the owning finalizer, with remaining
 responsibility discharged or explicitly transferred. Registry/session loss stays
 unconfirmed under a retained owner.
 
-ActorSessionContext may retain immutable descriptive public placement. A derived
-private context is usable only with current Active authority. No cleanup operation
+ActorSessionContext may retain immutable descriptive public placement. A cell-owned
+derived private context is usable only with current Active authority. Independently
+transferred registry callbacks retain their existing source/snapshot authority.
+No cleanup operation
 uses public_scope as replacement execution authority: `ResidentSession::with_cleanup_owner`
 authenticates the stored `OwnerStamp` and each owned resource without calling
 `set_actor_execution`. A session stamp alone cannot retire another execution's
