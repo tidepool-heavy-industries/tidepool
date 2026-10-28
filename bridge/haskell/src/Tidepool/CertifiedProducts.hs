@@ -7,7 +7,7 @@ module Tidepool.CertifiedProducts
   , encodeCertifiedOriginalProducts, encodeCertifiedOriginalProductsWithPrior
   , ItemPackageSelection, selectItemPackage, encodeCertifiedItemProductsWithInputs
   , issuePackageLinkIndex
-  , certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  , certifiedStageNativeStore, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , resolvePackageGlobal, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
   , PackageOccurrence, PackageLinks, PackageLinkIndex
   , emptyPackageLinks, emptyPackageLinkIndex, encodePackageLinks
@@ -53,6 +53,8 @@ import Numeric (showHex)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 
+import Tidepool.StageNativeInventory.Internal (CertifiedStageNativeStore(..))
+
 import Tidepool.ExecutionSource (WorkerExecutionSource, encodeWorkerExecutionSource)
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencyModule(..), DependencySource(..)
@@ -61,7 +63,7 @@ import Tidepool.ExecutionSchema
   ( ConstructorDecl(..), ConstructorId(..), GlobalDecl(..), Group(..)
   , HeapBinding(..), HeapRhs(..), TopBinding(..), ProjectedGroup(..), ProjectedGroupBody(..)
   , ResultContract(..), RuntimeRep(..), Signature(..), SignatureId(..)
-  , SymbolIdentity(..), WireProgram(..) )
+  , SymbolIdentity(..), WireProgram(..), WitnessOwnerFor(..), CertifiedGroupFor(..), GlobalWitnessFor )
 import Tidepool.ExecutionEncode (encodeWireProgram)
 import Tidepool.ExecutionProjection
   ( PreparedPackageTarget, packageTargetName, packageTargetProgram, packageTargetImports
@@ -297,6 +299,12 @@ data TargetCertificationContext = TargetCertificationContext
   , targetNativeSourceSeals :: NativeSourceSeals
   , targetPackageLinkIndex :: PackageLinkIndex
   }
+
+-- Borrow the exact certified maps; admission retains this owner alongside Names.
+certifiedStageNativeStore :: TargetCertificationContext -> CertifiedStageNativeStore
+certifiedStageNativeStore context = CertifiedStageNativeStore
+  (targetBinderOwners context) (targetGroupWitnesses context)
+  (targetOriginalReferences context) (targetNativeSourceSeals context)
 
 -- These are observations, not a source of compilation or certificate authority.
 data OriginalUseClosureFailure reference
@@ -630,23 +638,8 @@ data OwnerCoordinate
   | OriginalBindingCoordinate WorldOriginalReference
   deriving (Eq, Ord)
 
-data WitnessOwnerFor reference
-  = SourceOwner T.Text T.Text (Maybe T.Text) Word
-  | RetainedOwner Word64
-  | OriginalBindingOwner reference
-  | PackageOwner T.Text T.Text T.Text
-  deriving (Eq, Ord)
-
 type WitnessOwner = WitnessOwnerFor WorldOriginalReference
-type GlobalWitnessFor reference = (SymbolIdentity, RuntimeRep, Maybe Signature, Bool, WitnessOwnerFor reference)
 type GlobalWitness = GlobalWitnessFor WorldOriginalReference
-
--- The exact group owns its binding membership and ordered dependency facts
--- together. Current symbol selection is used for roots, not historical edges.
-data CertifiedGroupFor reference = CertifiedGroup
-  { certifiedGroupBinders :: [SymbolIdentity]
-  , certifiedGroupGlobals :: [GlobalWitnessFor reference]
-  } deriving (Eq)
 
 ownerCoordinate :: WitnessOwner -> Maybe OwnerCoordinate
 ownerCoordinate (SourceOwner unit name version _) = Just (SourceCoordinate unit name version)

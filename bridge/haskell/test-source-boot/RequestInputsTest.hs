@@ -146,7 +146,7 @@ import Tidepool.GhcPipeline
   , pprReuseContext, pprModules, pprProductInterfaces, preparedSegmentProducts, prTargetTcGblEnv
   , preparedExactCompilation, preparedFreshDependencies
   , withResidentCompilerScopes, scopedRunGhc )
-import Tidepool.ExecutionSchema (SymbolIdentity(..))
+import Tidepool.ExecutionSchema (SymbolIdentity(..), ProjectedGroup(..))
 import Tidepool.PlannedDeclaration (plannedModule)
 import Tidepool.ImportSyntax
   ( CapturedImportSyntax, captureImportSyntax, capturedImportOccurrences
@@ -181,9 +181,9 @@ import Tidepool.CompilerProducts (prepareCompilerProjectionContext, prepareOrigi
   , admitCurrentOriginalProducts, preparedCurrentOriginalInventory, currentOriginalGroupMetadata
   , lookupStageGroupMetadata, selectStageGroupMetadata
   , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts
-  , stagedOriginalExternalDemand, stagedOriginalReference)
+  , stagedOriginalExternalDemand, stagedOriginalReference, stagedOriginalBinders, preparedProductInventory)
 import Tidepool.OriginalProductRoots (PriorOriginalExternalDemand(..))
-import Tidepool.ExecutionProjection (ProjectionContext(..))
+import Tidepool.ExecutionProjection (ProjectionContext(..), preparedModuleProductOutcomes)
 import Tidepool.ConstructorIdentity (issuedConstructorIdentity)
 import Tidepool.EffectSchema qualified as Effect
 import Tidepool.PreparedStg (newPreparedBodyCache, pmModule, pmIdentityResolver)
@@ -3981,6 +3981,46 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                               successorStage <- maybe (fail "metadata control lost its compiled successor") pure
                                 (completedCompilerWorldStage successor)
                               successorInputs <- bindWorldStageInputs successorStage (Just completedProducts)
+                              -- Revisit genuine predecessor bodies through the successor's
+                              -- production worklist. Their completed native authority must
+                              -- survive normalization even without ambient prior Name maps.
+                              -- Keep their genuine canonical interfaces with the replayed
+                              -- bodies, as ordinary canonical recovery does before lowering.
+                              withWorldStageCompilation successorInputs $ \later laterRecovery laterExecutor -> do
+                                let laterEnv = prHscEnv (pprPipelineResult later)
+                                    priorBinders = stagedOriginalBinders staged
+                                    replayInterfaces = Map.union (pprProductInterfaces later) (pprProductInterfaces prepared)
+                                    priorOwners = Set.fromList
+                                      [module_ | (module_,Right groups) <- preparedModuleProductOutcomes (preparedProductInventory rawProducts)
+                                        , any (any (`Set.member` priorBinders) . projectedBinders) groups]
+                                    priorModules = filter ((`Set.member` priorOwners) . pmModule) (pprModules prepared)
+                                    emitted context = Set.fromList
+                                      [binder | (_,Right groups) <- preparedModuleProductOutcomes (preparedProductInventory context)
+                                        , group <- groups, binder <- projectedBinders group]
+                                laterProjection <- prepareCompilerProjectionContext later Map.empty
+                                  (tcg_mod (prTargetTcGblEnv (pprPipelineResult later))) scaffoldTargetName [] Nothing
+                                let replay priorInputs = prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis later)
+                                      (Just (pprReuseContext later)) (compilerPreparedBodies laterRecovery)
+                                      (Just (compilerOriginalProjections laterRecovery)) laterExecutor
+                                      priorInputs laterEnv (compilationScope <$> preparedExactCompilation later)
+                                      replayInterfaces laterProjection priorBinders priorModules
+                                unless (not (null priorModules) && not (Set.null (emitted rawProducts `Set.intersection` priorBinders)))
+                                  (fail "prior projection control has no genuinely emitted certified binders")
+                                (_,withoutPrior) <- replay Nothing
+                                unless (not (Set.null (emitted withoutPrior `Set.intersection` priorBinders)))
+                                  (fail "same-input HOME control did not emit without certified prior standing")
+                                forM_ [1 :: Int,2] $ \attempt -> do
+                                  ((_,replayed),replayDiagnostics) <- captureDiagnostics (replay (Just successorInputs))
+                                  when (attempt == 2) $ unless
+                                    (any (> 0) (counterValues "original_raw_cache_hits" replayDiagnostics))
+                                    (fail "prior native replay did not exercise the real worklist cache")
+                                  unless (Set.null (emitted replayed `Set.intersection` priorBinders)
+                                      && all (either (const False) (const True) . snd)
+                                        (preparedModuleProductOutcomes (preparedProductInventory replayed)))
+                                    (fail ("successor HOME projection failed prior replay: overlap="
+                                      ++ show (Set.toAscList (emitted replayed `Set.intersection` priorBinders))
+                                      ++ " outcomes=" ++ show [(moduleNameString (moduleName module_),either (Left . show) (Right . length) outcome)
+                                        | (module_,outcome) <- preparedModuleProductOutcomes (preparedProductInventory replayed)]))
                               forM_ (Map.toAscList ownMetadata) $ \(key,expected) -> do
                                 retained <- either fail pure (lookupStageGroupMetadata successorInputs key)
                                 unless (metadataIdentity retained == metadataIdentity expected)

@@ -14,6 +14,7 @@ module Tidepool.ExecutionSchema
   , CheckedLayout(..), ConstructorDecl(..), constructorFamily, GlobalDecl(..), OperationDecl(..)
   , OperationIdentity(..), JsonLayout(..), WiredInErrorKind(..), ForeignConvention(..)
   , TopBinding(..), WireProgram(..), schemaVersion, executionAbiVersion
+  , WitnessOwnerFor(..), CertifiedGroupFor(..), GlobalWitnessFor
   , ProjectedGroup(..), ProjectedGroupBody(..), PackageCodeOwner(..)
   , TypeNodeId(..), TypeGraph, TypeNode, TypeGraphF(..), TypeNodeF(..), TypeEdgeF(..)
   , RootDomain(..), SourceBinderFlag(..), ParameterFlag(..), ForAllFlag(..)
@@ -285,3 +286,19 @@ data ConstructorReply
   | StaticReplyWithSite TypeNodeId Word32 Word32 (Maybe Word32)
   | ReplyAtSite
   deriving stock (Eq, Ord, Show, Generic)
+
+data WitnessOwnerFor reference
+  = SourceOwner Text Text (Maybe Text) Word
+  | RetainedOwner Word64
+  | OriginalBindingOwner reference
+  | PackageOwner Text Text Text
+  deriving (Eq, Ord)
+
+type GlobalWitnessFor reference = (SymbolIdentity, RuntimeRep, Maybe Signature, Bool, WitnessOwnerFor reference)
+
+-- The exact group owns its binding membership and ordered dependency facts
+-- together. Current symbol selection is used for roots, not historical edges.
+data CertifiedGroupFor reference = CertifiedGroup
+  { certifiedGroupBinders :: [SymbolIdentity]
+  , certifiedGroupGlobals :: [GlobalWitnessFor reference]
+  } deriving (Eq)

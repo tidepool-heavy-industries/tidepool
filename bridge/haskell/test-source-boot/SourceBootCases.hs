@@ -56,6 +56,8 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import GHC (runGhc, getSession, setSession, getSessionDynFlags, setSessionDynFlags, SafeHaskellMode(Sf_None), ms_mod, ms_mod_name, ms_location, ms_hsc_src, ms_hspp_buf, ms_hspp_file, ms_hspp_opts, parseModule, typecheckModule, TypecheckedModule(..), ParsedModule(..))
+import GHC.Stg.Syntax (GenStgTopBinding(..), GenStgBinding(..))
+import GHC.Types.Var.Set (unionVarSet)
 import GHC.Core qualified as Core
 import GHC.Builtin.Types (boolTy, intTy, charTy, stringTy, intDataCon)
 import GHC.Core.Type (mkVisFunTyMany, mkTyVarTy, mkForAllTy, splitFunTys, splitTyConApp_maybe)
@@ -158,9 +160,9 @@ import Tidepool.ExecutionProjection
   , ReferenceFact(..), preparedModuleReferenceFacts, preparedRootIdentity, projectPrepared
   , projectRawOriginalHomeModuleProducts, rawOriginalProductBinders, rawOriginalProductDemands )
 import Tidepool.ExecutionProjection (packageTargetGroups, packageTargetLocalHomeBindings, projectedPackageModule, projectedPackageInterfaceBody)
-import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions)
+import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions, newOriginalProjectionCache)
 import Tidepool.PreparedStg
-  ( newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
+  ( filterPreparedBindings, newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
   , acquirePreparedModuleWithSiteEnvironment, resolvePreparedSiteEnvironment
   , runPreparedModuleTask, copyPreparedBodyCache, selectPreparedBodyCaches
   , preparedSiteDependenciesEquivalent )
@@ -4572,21 +4574,73 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
               _ -> fail "genuine candidate fixture lost its original prepared owner"
             originalContext <- prepareCompilerProjectionContext original Map.empty
               (pmModule helperPrepared) "__result" [] Nothing
-            let projectWith basis = projectOriginalHomeModuleProducts basis
+            let projectWith basis modules = projectOriginalHomeModuleProducts basis
                   (prHscEnv (pprPipelineResult original)) (pprProductInterfaces original)
-                  originalContext Set.empty [helperPrepared]
-                control = projectWith (pprNativeInputBasis original)
-                crossed = projectWith (pprNativeInputBasis reused)
+                  originalContext Set.empty modules
+                control = projectWith (pprNativeInputBasis original) [helperPrepared]
+                crossed = projectWith (pprNativeInputBasis reused) [helperPrepared]
+                emptyPrepared = filterPreparedBindings (const False) helperPrepared
+                emptyCrossed = projectWith (pprNativeInputBasis reused) [emptyPrepared]
                 emitted = Set.fromList [binder | (_,Right groups) <- preparedModuleProductOutcomes control
                   , group <- groups, binder <- projectedBinders group]
-                refusesImported omission = case omittedOriginalReason omission of
-                  ProjectionFailed (NativeInventoryProjectionError (ImportedModuleCannotEmitHome owner)) ->
-                    owner == pmModule helperPrepared
+                refusesImported products = case preparedModuleProductOutcomes products of
+                  [(owner,Left (NativeInventoryProjectionError (ImportedModuleCannotEmitHome imported)))] ->
+                    owner == pmModule helperPrepared && imported == owner
                   _ -> False
             unless (not (Set.null (emitted `Set.intersection` supported))) $
               fail "home projection control did not emit the authenticated candidate's original group"
-            unless (any (any refusesImported . snd) (preparedModuleProductOmissions crossed)) $
-              fail "HOME lowering reissued an admitted borrowed candidate as a local group"
+            unless (refusesImported crossed && refusesImported emptyCrossed) $
+              fail "HOME lowering lost imported-owner refusal, including its empty group census"
+            emptyCache <- newOriginalProjectionCache
+            let cacheEmpty basis = projectCachedOriginalHomeModuleProducts basis emptyCache
+                  (prHscEnv (pprPipelineResult original)) (pprProductInterfaces original) originalContext emptyPrepared
+                settleEmpty raw = fst (settleOriginalHomeModuleProductsWithoutOwners
+                  (prHscEnv (pprPipelineResult original)) Set.empty Set.empty [raw])
+            (freshHit,_) <- cacheEmpty (pprNativeInputBasis original)
+            (crossedHit,crossedRaw) <- cacheEmpty (pprNativeInputBasis reused)
+            (warmHit,warmRaw) <- cacheEmpty (pprNativeInputBasis reused)
+            unless (not freshHit && not crossedHit && warmHit
+                && refusesImported (settleEmpty crossedRaw) && refusesImported (settleEmpty warmRaw)) $
+              fail "empty HOME cache lost imported eligibility or its typed refusal on reuse"
+            targetPrepared <- case [prepared | prepared <- pprModules original
+                , moduleName (pmModule prepared) == mkModuleName "MetadataQuoter"] of
+              [prepared] -> pure prepared
+              _ -> fail "genuine candidate fixture lost its target prepared owner"
+            let foreignGroups = helperPrepared {preparedBindings = pmBindings targetPrepared}
+                foreignProjection = projectWith (pprNativeInputBasis original) [foreignGroups]
+                refusesForeign omission = case omittedOriginalReason omission of
+                  ProjectionFailed (NativeInventoryProjectionError (ForeignHomeGroupBinder owner _)) ->
+                    owner == pmModule helperPrepared
+                  _ -> False
+            unless (any (any refusesForeign . snd) (preparedModuleProductOmissions foreignProjection)) $
+              fail "HOME group boundary accepted genuine bindings from a different prepared owner"
+            case ([(binder,rhs,facts) | (StgTopLifted (StgNonRec binder rhs),facts) <- pmBindings helperPrepared],
+                  [(binder,rhs,facts) | (StgTopLifted (StgNonRec binder rhs),facts) <- pmBindings targetPrepared]) of
+              ((local,rhs,free):_,(foreignBinder,foreignRhs,foreignFree):_) -> do
+                let mixed = helperPrepared {preparedBindings =
+                      [(StgTopLifted (StgRec [(local,rhs),(foreignBinder,foreignRhs)]),unionVarSet free foreignFree)]}
+                    mixedProjection = projectWith (pprNativeInputBasis original) [mixed]
+                unless (any (any refusesForeign . snd) (preparedModuleProductOmissions mixedProjection)
+                    && all (either (const True) null . snd) (preparedModuleProductOutcomes mixedProjection)) $
+                  fail "mixed-owner recursive group was partially emitted instead of atomically refused"
+              _ -> fail "crossed-owner fixture lacks genuine nonrecursive groups"
+            case [(binder,rhs,facts) | (StgTopLifted (StgNonRec binder rhs),facts) <- pmBindings helperPrepared
+                , preparedRootIdentity binder `Set.member` emitted] of
+              (retained,retainedRhs,retainedFree):(fresh,freshRhs,freshFree):_ -> do
+                let mixedLocal = helperPrepared {preparedBindings =
+                      (StgTopLifted (StgRec [(retained,retainedRhs),(fresh,freshRhs)]),unionVarSet retainedFree freshFree)
+                      : [(binding,free) | (binding,free) <- pmBindings helperPrepared
+                          , all (\binder -> binder /= retained && binder /= fresh) (topBinders binding)]}
+                    localContext = originalContext {projectionRetainedGenerations =
+                      Map.singleton (preparedRootIdentity retained) 7}
+                    kept = projectOriginalHomeModuleProducts (pprNativeInputBasis original)
+                      (prHscEnv (pprPipelineResult original)) (pprProductInterfaces original)
+                      localContext Set.empty [mixedLocal]
+                    pair = Set.fromList [preparedRootIdentity retained,preparedRootIdentity fresh]
+                unless (any (any (\group -> pair `Set.isSubsetOf` Set.fromList (projectedBinders group)))
+                    [groups | (_,Right groups) <- preparedModuleProductOutcomes kept]) $
+                  fail "HOME ownership check split a genuine local retained/new recursive group"
+              _ -> fail "retained-generation control lacks two genuinely emitted local groups"
           let output = work </> ("candidate-current-originals-" ++ show expected)
               env = prHscEnv result
           createDirectoryIfMissing True output

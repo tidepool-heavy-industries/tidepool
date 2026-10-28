@@ -375,17 +375,20 @@ data RawModuleProducts = RawModuleProducts RawModuleSemantics (Maybe ProjectionO
 data RawModuleSemantics
   = OriginalModuleSemantics Module
       [(Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)]
+  | RejectedOriginalModule Module ProjectionError
   | ExecutableModuleSemantics Module (Either ProjectionError [ProjectedGroupEvidence])
 
 rawOriginalProductOwner :: RawModuleProducts -> Module
 rawOriginalProductOwner (RawModuleProducts semantics _) = case semantics of
   OriginalModuleSemantics owner _ -> owner
+  RejectedOriginalModule owner _ -> owner
   ExecutableModuleSemantics owner _ -> owner
 
 rawOriginalProductGroups :: RawModuleProducts
   -> Maybe [(Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)]
 rawOriginalProductGroups (RawModuleProducts semantics _) = case semantics of
   OriginalModuleSemantics _ groups -> Just groups
+  RejectedOriginalModule _ _ -> Nothing
   ExecutableModuleSemantics _ _ -> Nothing
 
 rawProjectionObservation :: RawModuleProducts -> Maybe ProjectionObservation
@@ -500,7 +503,8 @@ projectRawOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map M
   -> ProjectionContext -> PreparedModule -> RawModuleProducts
 projectRawOriginalHomeModuleProducts basis env interfaces suppliedContext prepared =
   RawModuleProducts (case original of
-    Just groups -> OriginalModuleSemantics owner groups
+    Just (Left reason) -> RejectedOriginalModule owner (NativeInventoryProjectionError reason)
+    Just (Right groups) -> OriginalModuleSemantics owner groups
     Nothing -> ExecutableModuleSemantics owner executable) Nothing
   where
     owner = pmModule prepared
@@ -516,14 +520,10 @@ projectRawOriginalHomeModuleProducts basis env interfaces suppliedContext prepar
     isHome modul = toUnitId (moduleUnit modul) `Set.member` hsc_all_home_unit_ids env
     original = case Map.lookup (moduleName owner) interfaces of
       Just interface | pmCoverage prepared == CompleteSourceModule && isHome owner
-        && mi_module interface == owner -> Just $ case homeModuleProjectionScope basis owner of
-          Left reason ->
-            [(ordinal, map (idSymbol "value") (topBinders binding),
-              Left (NativeInventoryProjectionError reason))
-              | (ordinal,group) <- preparedBindingGroups prepared
-              , (binding,_) <- pmBindings group]
-          Right scope -> projectPreparedModuleGroupResultsFor (OriginalHomeProduct scope isHome)
-            context prepared Nothing
+        && mi_module interface == owner -> Just $ do
+          scope <- homeModuleProjectionScope basis owner
+          pure (projectPreparedModuleGroupResultsFor (OriginalHomeProduct scope isHome)
+            context prepared Nothing)
       _ -> Nothing
     executable = traverse (\(_,_,result) -> result)
       (projectPreparedModuleGroupResultsFor ExecutableTarget context prepared Nothing)
@@ -549,6 +549,7 @@ forceRawModuleProducts raw = do
       -- preparedBindingGroups issues ascending original ordinals. Force
       -- successful payloads in that order, before retaining compiler identities.
       pure [group | (_,_,Right group) <- outcomes]
+    RawModuleProducts (RejectedOriginalModule _ reason) _ -> evaluate reason >> pure []
     RawModuleProducts (ExecutableModuleSemantics _ executable) _ -> do
       outcome <- evaluate executable
       case outcome of
@@ -677,6 +678,7 @@ settleOriginalHomeModuleProductsWithoutOwners env externalBinders withdrawn rows
       finish raw | rawOriginalProductOwner raw `Set.member` withdrawn =
         (rawOriginalProductOwner raw, Left (UnavailableOriginalHomeDependencies
           (Set.toAscList (rawOriginalProductBinders raw))), [])
+      finish (RawModuleProducts (RejectedOriginalModule owner reason) _) = (owner, Left reason, [])
       finish (RawModuleProducts (ExecutableModuleSemantics owner executable) _) =
         (owner, executable, [])
       finish raw@(RawModuleProducts (OriginalModuleSemantics _ outcomes) _)
@@ -868,14 +870,19 @@ projectPreparedModuleGroupResultsWithIdentities purpose context identities codeO
       , not (null (topBinders binding))
       , case purpose of
           ExecutableTarget -> keepPreparedTop context binding
-          OriginalHomeProduct scope _ -> homeProjectionKeepsGroup scope
-            [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding]
+          OriginalHomeProduct scope _ -> either (const True) id (homeProjectionKeepsGroup scope
+            [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding])
       , maybe True (Set.member ordinal) selection ]
     groupBinderSymbols (binding, _) =
       mapMaybe (lookupVarEnv identities) (topBinders binding)
     owner = (Text.pack (unitString (moduleUnit (pmModule prepared))),
              Text.pack (moduleNameString (moduleName (pmModule prepared))))
     projectOne ordinal (binding, _) onlyGroup = do
+      case purpose of
+        ExecutableTarget -> pure ()
+        OriginalHomeProduct scope _ -> either (Left . NativeInventoryProjectionError) (const (Right ()))
+          (homeProjectionKeepsGroup scope
+            [(varName binder, retainedGenerationOf context binder) | binder <- topBinders binding])
       refuseUnelaboratedIntrinsics [prepared] [onlyGroup]
       case [ srMessage rejection
            | rejection <- selectOwnedEvidence (topBinders binding)

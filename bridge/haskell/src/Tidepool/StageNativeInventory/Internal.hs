@@ -3,10 +3,11 @@
 module Tidepool.StageNativeInventory.Internal where
 
 import qualified Data.Map.Strict as Map
+import qualified Data.Text as T
 import GHC.Types.Name (Name)
 import GHC.Unit.Module (Module)
 import GHC.Unit.Module.ModSummary (ModSummary)
-import Tidepool.ExecutionSchema (SymbolIdentity)
+import Tidepool.ExecutionSchema (SymbolIdentity, CertifiedGroupFor)
 import Tidepool.ExactScope
   ( ExactScope, ExactProduct, ExactOriginalGroup, CanonicalInterfaceProof
   , WorldOriginalReference )
@@ -31,6 +32,17 @@ data AdmittedNativeInput
   = CandidateNativeInput !AdmittedSourceCandidate !CandidateGroup
   | ExactNativeInput !ExactScope !ExactProduct !ExactOriginalGroup
   | WorldOriginalNativeInput !WorldOriginalReference
+  | PriorNativeInput !CertifiedStageNativeStore
+
+-- Issued from successful certification. Coordinates and source seals retain
+-- their actual versions; World references do not acquire invented group ids.
+type NativeGroupCoordinate = (T.Text,T.Text,Maybe T.Text,Word)
+data CertifiedStageNativeStore = CertifiedStageNativeStore
+  { certifiedNativeBinderOwners :: !(Map.Map SymbolIdentity NativeGroupCoordinate)
+  , certifiedNativeGroups :: !(Map.Map NativeGroupCoordinate (CertifiedGroupFor WorldOriginalReference))
+  , certifiedNativeReferences :: !(Map.Map SymbolIdentity WorldOriginalReference)
+  , certifiedNativeSourceSeals :: !(Map.Map (T.Text,T.Text,Maybe T.Text) (T.Text,T.Text,T.Text))
+  }
 
 data AdmittedNativeModule
   = CandidateNativeModule !AdmittedSourceCandidate

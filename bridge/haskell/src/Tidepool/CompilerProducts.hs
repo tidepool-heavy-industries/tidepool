@@ -29,7 +29,7 @@ module Tidepool.CompilerProducts
   ) where
 
 import Tidepool.StageNativeInventory
-  ( StageNativeInputBasis, basisOriginalBindings, basisOriginalBinders
+  ( StageNativeInputBasis, NativeInventoryError(..), basisOriginalBindings, basisOriginalBinders
   , basisRecoverableCanonicalSource, homeModuleProjectionScope )
 import qualified Tidepool.StageNativeInventory.Internal as NativeInventory
 import Tidepool.RequestCompletion (finishCompletion)
@@ -81,7 +81,7 @@ import System.Mem.StableName (makeStableName)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactDigestBytes)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
-  ( CertifiedProductKind(..), TargetCertificationContext, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , selectItemPackage, encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
   , issuePackageLinkIndex
   , PackageLinkIndex, emptyPackageLinkIndex )
@@ -120,7 +120,7 @@ import Tidepool.ExecutionProjection
 import Tidepool.PlannedDeclaration
   ( PlannedDeclarationInventory, plannedOriginalOwner, plannedInterfaceFingerprint )
 import Tidepool.ExecutionSchema
-  ( Architecture(..), Endianness(..), SymbolIdentity(..), TargetDescriptor(..), WireProgram
+  ( CertifiedGroupFor(..), Architecture(..), Endianness(..), SymbolIdentity(..), TargetDescriptor(..), WireProgram
   , GlobalDecl(..), ProjectedGroup(..), ProjectedGroupBody(..), PackageCodeOwner(..) )
 import qualified Tidepool.ExecutionSchema as Execution
 import Tidepool.ExecutionSource
@@ -965,7 +965,8 @@ newOriginalProductWorklist :: StageNativeInputBasis -> OriginalProjectionCollect
   -> Maybe WorldStageInputs
   -> Map.Map Module AdmittedFinalizedOriginal -> IO OriginalProductWorklist
 newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env exact interfaces context external sourceOwners frozenSiblings sourceInputs acquired = do
-  basis <- foldM admitCanonical pipelineBasis (maybe [] stageCanonicalInputs sourceInputs)
+  nativeBasis <- maybe (pure pipelineBasis) (admitPriorNative pipelineBasis) sourceInputs
+  basis <- foldM admitCanonical nativeBasis (maybe [] stageCanonicalInputs sourceInputs)
   timing <- readTimingEnabled
   workRef <- newIORef (0 :: Integer,0 :: Integer)
   reuseRef <- newIORef (0 :: Integer,0 :: Integer)
@@ -1189,6 +1190,27 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         (Just completedRaw) (Just cache) executor reuse sourceInputs acquired
   pure (OriginalProductWorklist observe complete finish matches fallback)
   where
+    admitPriorNative selected inputs = withPreparedWorldStageInputs inputs $ \prepared _ prior ->
+      case prior of
+        Nothing -> pure selected
+        Just staged@(StagedOriginalProducts certified _ _ _ _) -> do
+          names <- stagedOriginalBindings prepared staged
+          case certifiedTargetContext certified of
+            Nothing | Map.null names -> pure selected
+            Nothing -> throwIO (PriorNativeBindingWithoutCertificate (snd (Map.findMin names)))
+            Just certification -> do
+              let store = certifiedStageNativeStore certification
+                  backed identity = Map.member identity (NativeInventory.certifiedNativeReferences store)
+                    || case Map.lookup identity (NativeInventory.certifiedNativeBinderOwners store) of
+                      Nothing -> False
+                      Just coordinate -> maybe False (elem identity . certifiedGroupBinders)
+                        (Map.lookup coordinate (NativeInventory.certifiedNativeGroups store))
+              forM_ (Map.elems names) $ \identity -> unless (backed identity)
+                (throwIO (PriorNativeBindingWithoutCertificate identity))
+              _ <- mergeOriginalBindings (basisOriginalBindings selected) names
+              pure selected {NativeInventory.inputBasisBindings = Map.union
+                (Map.map (\identity -> (identity,NativeInventory.PriorNativeInput store)) names)
+                (NativeInventory.inputBasisBindings selected)}
     stageCanonicalInputs (WorldStageInputs _ prior _ _ current _ _) =
       completedCanonicalInputs prior ++ [current]
     completedCanonicalInputs previous = collect previous []
