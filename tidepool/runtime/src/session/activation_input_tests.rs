@@ -6706,6 +6706,21 @@ fn abandoned_private_mount_after_epoch_change_settles_only_after_scope_retiremen
     resident
         .state
         .invalidate_execution_admissions_after_owner_transfer(next);
+    let stamp = lease.owner_stamp().clone();
+    let mut entered = false;
+    assert!(matches!(
+        resident.with_cleanup_owner(execution.session(), &stamp, |_| {
+            entered = true;
+        }),
+        Err(ResidentError::CleanupOwnerMismatch)
+    ));
+    assert!(
+        !entered,
+        "a stale stored epoch refuses before the cleanup closure"
+    );
+    assert!(lease.write().is_some());
+    assert_eq!(execution.pending_host_count(), 1);
+    assert!(resident.state.bindings().get(binding).is_some());
     drop(lease);
     resident.settle_dropped_custody();
     assert_eq!(resident.outstanding_custody(), 1);

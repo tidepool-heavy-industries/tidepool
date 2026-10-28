@@ -1694,3 +1694,89 @@ fn stale_green_requester_cannot_capture_a_later_parked_root() {
         .is_err());
     resident.close_realm(child_realm);
 }
+
+#[test]
+fn retired_source_host_cleanup_requires_exact_execution_and_reaps_unwind_drops() {
+    let (_root, recipe, mut resident) = session(1898);
+    let first = begin_fixture_execution(&mut resident);
+    let second = begin_fixture_execution(&mut resident);
+    let mut mounted = Vec::new();
+    for (execution, name) in [
+        (&first, "firstCleanupInput"),
+        (&second, "secondCleanupInput"),
+    ] {
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: execution.private_scope(),
+                ..resident.public_context()
+            })
+            .unwrap();
+        let carrier = checked_text_host_carrier(&mut resident, &recipe, execution, name);
+        let binding = SessionVarId::from_extract(carrier.binding().unwrap().var_id);
+        let lease = source_action(&mut resident, |resident, settlement| {
+            resident.mount_private_visible_host_input(
+                execution,
+                &carrier,
+                HostPayload::Text("retained cleanup"),
+                settlement,
+            )
+        })
+        .unwrap();
+        drop(carrier);
+        mounted.push((lease, binding));
+    }
+    let (mut second_lease, second_binding) = mounted.pop().unwrap();
+    let (first_lease, first_binding) = mounted.pop().unwrap();
+    assert_eq!(first.pending_host_count(), 1);
+    assert_eq!(second.pending_host_count(), 1);
+    let first_stamp = first_lease.owner_stamp().clone();
+    let second_stamp = second_lease.owner_stamp().clone();
+    let _proof = retire(&resident);
+    let before_first = resident.public_visibility_snapshot_in(first.private_scope());
+    let before_second = resident.public_visibility_snapshot_in(second.private_scope());
+    let result = resident
+        .with_cleanup_owner(first.session(), &first_stamp, |cleanup| {
+            cleanup.retire_private_host_binding_lease(&first, &mut second_lease)
+        })
+        .unwrap();
+    assert!(matches!(result, Err(ResidentError::CleanupOwnerMismatch)));
+    assert!(second_lease.write().is_some());
+    assert_eq!(first.pending_host_count(), 1);
+    assert_eq!(second.pending_host_count(), 1);
+    assert_eq!(
+        resident.public_visibility_snapshot_in(first.private_scope()),
+        before_first
+    );
+    assert_eq!(
+        resident.public_visibility_snapshot_in(second.private_scope()),
+        before_second
+    );
+    resident
+        .with_cleanup_owner(second.session(), &second_stamp, |cleanup| {
+            cleanup.retire_private_host_binding_lease(&second, &mut second_lease)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(second_lease.write().is_none());
+    assert_eq!(second.pending_host_count(), 0);
+    assert!(resident.state.bindings().get(second_binding).is_none());
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = resident.with_cleanup_owner(first.session(), &first_stamp, move |_| {
+            drop(first_lease);
+            panic!("drop authentic source-retired host custody during cleanup");
+        });
+    }));
+    assert!(unwind.is_err());
+    assert_eq!(first.pending_host_count(), 0);
+    assert!(resident.state.bindings().get(first_binding).is_none());
+    assert!(resident
+        .custody_cleanup
+        .private_host_bindings
+        .lock()
+        .is_empty());
+    assert!(first
+        .original_source()
+        .unwrap()
+        .with_open_source_admission(|| ())
+        .is_err());
+}

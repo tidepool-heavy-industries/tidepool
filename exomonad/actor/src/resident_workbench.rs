@@ -5463,6 +5463,7 @@ impl HostInputRetirement {
                 .accept()
                 .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
         }
+        self.private_lease.take();
         self.write.take();
         self.retire_private = None;
         self.background_retire = Box::new(|| {});
@@ -5479,6 +5480,8 @@ impl HostInputRetirement {
             retire()
         };
         retirement.await?;
+        self.retire_private = None;
+        self.private_lease.take();
         self.background_retire = Box::new(|| {});
         Ok(())
     }
@@ -21315,28 +21318,41 @@ pub(crate) mod request_tests {
             let mut input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
             let lease = input.private_lease.as_ref().unwrap().lease.clone();
             let original_retirement = input.retire_private.take().unwrap();
+            let (foreign, _) = fixture.private().await;
+            let foreign_execution = foreign
+                .private_execution
+                .as_ref()
+                .unwrap()
+                .admission
+                .clone();
             let access = frontend.access.sharing();
-            let mut invalid_context = context.clone();
-            invalid_context.placement.lexical_scope = tidepool_codegen::scope::ScopeId(u64::MAX);
+            let session_id = context.placement.session;
+            let stamp = lease.lock().owner_stamp().clone();
             let failed_lease = lease.clone();
             input.retire_private = Some(Box::new(move || {
                 let access = access.sharing();
-                let context = invalid_context.clone();
                 let lease = failed_lease.clone();
+                let stamp = stamp.clone();
+                let execution = foreign_execution.clone();
                 Box::pin(async move {
                     access
-                        .with_machine(context, move |session, _, _| {
-                            session
-                                .retire_private_host_binding_lease(&mut lease.lock())
+                        .with_cleanup_owner(session_id, stamp, move |cleanup| {
+                            cleanup
+                                .retire_private_host_binding_lease(&execution, &mut lease.lock())
                                 .map_err(ResidentActorWorkbenchError::Resident)
                         })
                         .await
                 })
             }));
-            assert!(input.retire_for_publication().await.is_err());
+            assert!(matches!(
+                input.retire_for_publication().await,
+                Err(ResidentActorWorkbenchError::Resident(
+                    ResidentError::CleanupOwnerMismatch
+                ))
+            ));
             assert!(
                 lease.lock().write().is_some(),
-                "checkout refusal retains the exact receipt"
+                "crossed-owner refusal retains the exact receipt"
             );
             assert!(Arc::ptr_eq(
                 &input.private_lease.as_ref().unwrap().lease,
@@ -21360,7 +21376,7 @@ pub(crate) mod request_tests {
 
     #[tokio::test]
     #[ignore = "requires the dedicated rooted compiler-world service execution group"]
-    async fn dropped_private_input_retains_refused_cleanup_until_scope_retirement() {
+    async fn retired_source_private_inputs_retire_through_cleanup_checkout() {
         with_test_compiler_owner(|client| async move {
             let fixture = RootedWorldInputTest::new(client.clone(), 18).await;
             let (frontend, context) = fixture.private().await;
@@ -21370,60 +21386,87 @@ pub(crate) mod request_tests {
                 .unwrap()
                 .admission
                 .clone();
-            let baseline = frontend
+            let public_scope = fixture.public.placement.lexical_scope;
+            let mut explicit = frontend.lease_cell_input(&context).await.unwrap().unwrap();
+            let queued = frontend.lease_cell_input(&context).await.unwrap().unwrap();
+            let explicit_binding = explicit.mounted_input().binder.name.clone();
+            let queued_binding = queued.mounted_input().binder.name.clone();
+            assert_ne!(explicit_binding, queued_binding);
+            assert_eq!(execution.pending_host_count(), 2);
+            let before = frontend
                 .access
-                .with_machine(context.clone(), |session, _, _| {
-                    Ok(session.outstanding_custody())
-                })
+                .with_host_machine(
+                    "cleanup-control",
+                    execution.session(),
+                    None,
+                    move |session, _| {
+                        Ok((
+                            session.public_visibility_snapshot_in(public_scope),
+                            session.run_context(),
+                        ))
+                    },
+                )
                 .await
                 .unwrap();
-            let input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
-            let binding = input.mounted_input().binder.name.clone();
-            let target = execution.retained_lexical_scope();
-            let fence = target.source_admission().fence().unwrap();
-            drop(input);
+            let stamp = queued
+                .private_lease
+                .as_ref()
+                .unwrap()
+                .lease
+                .lock()
+                .owner_stamp()
+                .clone();
+            let source = execution.original_source().unwrap();
+            let _proof = source
+                .source_admission()
+                .fence()
+                .unwrap()
+                .retire(
+                    tidepool_runtime::session::NotebookGenerationId::INITIAL
+                        .next()
+                        .unwrap(),
+                )
+                .unwrap_or_else(|(_, error)| panic!("{error:?}"));
+            explicit
+                .retire_for_publication()
+                .await
+                .expect("the actual host guard disposes after source cutoff");
+            assert_eq!(execution.pending_host_count(), 1);
+            drop(queued);
+            frontend
+                .access
+                .with_cleanup_owner(execution.session(), stamp, |_| Ok(()))
+                .await
+                .unwrap();
             let checked_execution = execution.clone();
             frontend
                 .access
-                .with_machine(context.clone(), move |session, _, _| {
-                    assert_eq!(
-                        session.outstanding_custody(),
-                        baseline + 1,
-                        "refused cleanup remains an owned row after the actor guard drops"
-                    );
-                    assert!(session
-                        .current_binding_in(checked_execution.private_scope(), &binding)
-                        .is_some());
-                    assert!(
-                        matches!(session.freeze_private_execution(&checked_execution),
-                    Err(tidepool_runtime::session::SessionError::WorldCellPublicationIncomplete)),
-                        "unconfirmed cleanup keeps publication fenced"
-                    );
-                    assert_eq!(
-                        session.outstanding_custody(),
-                        baseline + 1,
-                        "another drain cannot discard the refused original"
-                    );
-                    session.retire_scope(checked_execution.private_scope());
-                    assert_eq!(
-                        session.outstanding_custody(),
-                        baseline,
-                        "actual scope retirement settles its original cleanup obligation"
-                    );
-                    Ok(())
-                })
+                .with_host_machine(
+                    "cleanup-control",
+                    execution.session(),
+                    None,
+                    move |session, _| {
+                        assert_eq!(checked_execution.pending_host_count(), 0);
+                        assert!(session
+                            .current_binding_in(
+                                checked_execution.private_scope(),
+                                &explicit_binding
+                            )
+                            .is_none());
+                        assert!(session
+                            .current_binding_in(checked_execution.private_scope(), &queued_binding)
+                            .is_none());
+                        assert_eq!(
+                            session.public_visibility_snapshot_in(public_scope),
+                            before.0
+                        );
+                        assert_eq!(session.run_context(), before.1);
+                        Ok(())
+                    },
+                )
                 .await
                 .unwrap();
-            // Private scope retirement preserves the shared source gate. Reopen
-            // this test's fence before the public-state check admits fresh work.
-            fence
-                .reopen_with(&execution.original_source().unwrap(), |reopen| {
-                    reopen.commit();
-                    Ok::<_, ()>(())
-                })
-                .unwrap()
-                .unwrap();
-            fixture.assert_public_unchanged().await;
+            assert!(source.with_open_source_admission(|| ()).is_err());
         })
         .await;
     }
