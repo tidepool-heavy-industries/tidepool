@@ -2640,7 +2640,7 @@ worldImportProvenanceLaws = do
 worldImportCandidateMergeLaws :: ExactScope -> IO (Map.Map (String,String) (ExactIfaceArtifact,CanonicalInterfaceProof,[(String,String)]))
 worldImportCandidateMergeLaws scope = do
   let parent = ("main","Tidepool.Effects.Core")
-      child = ("main","Tidepool.Acceptor")
+      child = ("main","Tidepool.Duration")
       visit known [] = pure known
       visit known (key:pending)
         | Map.member key known = visit known pending
@@ -3170,13 +3170,13 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     selectedRows = maybe [] selectedOriginalRows (worldCellSourceSelection inputs)
                     freshEdges = [(unit,name,boot) | (("main","FreshParent",False),edges) <- worldCellExactImports inputs
                       ,(_,name,boot,unit) <- edges,unit == "main"]
-                    expectedEdges = [("main","Tidepool.Acceptor",False),("main","Tidepool.Effects.Core",False)]
+                    expectedEdges = [("main","Tidepool.Duration",False),("main","Tidepool.Effects.Core",False)]
                 unless (sort selectedRows == expectedParentRows && sort freshEdges == sort expectedEdges)
                   (fail ("reached physical child changed its complete cold/warm receipt: " ++ show (selectedRows,freshEdges,expectedParentRows)))
                 let types = worldCellTypeInterfaces inputs
                     keys = [(exactUnit artifact,exactModule artifact) | (artifact,_) <- types]
                 unless (length keys == Set.size (Set.fromList keys)
-                    && all (`elem` keys) [("main","Tidepool.Acceptor"),("main","Tidepool.Effects.Core")])
+                    && all (`elem` keys) [("main","Tidepool.Duration"),("main","Tidepool.Effects.Core")])
                   (fail "reached physical child lost its exact TYPE roster")
                 forM_ types $ \(artifact,body) -> do
                   proof <- maybe (fail "World TYPE receipt gained an unauthenticated owner") pure
@@ -3245,7 +3245,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                       , sourceEvent:_ <- rejection ["world source import","ExecutionSourceChangedDuring"
                           ,"OriginalSourceBytesChanged",name] -> hPutStrLn stderr sourceEvent
                     (BashInputUnrootedRefused,Left failure)
-                      | "unauthorized source-less home import: main:Tidepool.Acceptor"
+                      | "unauthorized source-less home import: main:Tidepool.Duration"
                           `isInfixOf` (diagnostics ++ show failure) -> pure ()
                     (_,Left failure) -> do
                       hPutStrLn stderr diagnostics
@@ -3307,21 +3307,22 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text")))
                 (fail "mixed Text drift control lost its selected Original")
           directCarried <- lexical [directImport] parcel
-          freshParentContext <- lexical [directImport,"import FreshParent"] parcel
+          freshParentContext <- lexical ["import FreshParent"] parcel
           let freshParentSource imports = BS8.unlines
                 (["module FreshParent where"] ++ imports ++ ["freshParent :: Int","freshParent = 1"])
-              childImport = "import Tidepool.Acceptor ()"
+              parentUse = "freshParentUse = FreshParent.freshParent"
+              childImport = "import Tidepool.Duration ()"
               parentImport = "import Tidepool.Effects.Core ()"
               selectedChild selected = unless
-                (worldHasSelectedPrimary selected ("main","Tidepool.Acceptor")
+                (worldHasSelectedPrimary selected ("main","Tidepool.Duration")
                   && worldHasSelectedPrimary selected ("main","Tidepool.Effects.Core"))
                 (fail "paired World source control lacks selected physical parent and source-less child")
           check "unrooted-physical-child" freshParentContext False []
             [("FreshParent.hs",freshParentSource [childImport])]
-            direct BashInputUnrootedRefused selectedChild
+            parentUse BashInputUnrootedRefused selectedChild
           check "reached-physical-child" freshParentContext False []
             [("FreshParent.hs",freshParentSource [parentImport,childImport])]
-            direct BashInputAccepted selectedChild
+            parentUse BashInputAccepted selectedChild
           check "local-shadowed-quoter" directCarried False [] []
             "boundaryLiteral = let bash = undefined in [bash|literal|]" BashInputUnsupported allSelected
           foreignContext <- lexical [carriedLine,"import qualified Foreign"] parcel

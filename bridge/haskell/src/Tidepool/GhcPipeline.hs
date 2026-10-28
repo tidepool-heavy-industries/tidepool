@@ -1952,7 +1952,7 @@ restoreWorldImportBasisForPhase views observation previous checkedValues basis a
   pure (settled,bound)
 
 data WorldSourceSelection = WorldSourceSelection (Maybe SourceSelectedOriginals)
-  [((String,String,Bool),[(DependencyQualifier,String,Bool,String)])] [WorldTypeClosureEntry]
+  [((String,String,Bool),[(DependencyQualifier,String,Bool,String)])] WorldImportBasis
   (Map.Map (String,String) CanonicalInterfaceAdmission) (Maybe CanonicalOriginalInputs)
 
 candidateManifestFor :: PipelineSelection result -> Maybe FilePath
@@ -3498,11 +3498,11 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
       traceStage "compiler-stage-completed" []
       final <- getSession
       resolved <- liftIO requireResolved
-      (pending,recovery,WorldSourceSelection sourceSelection imports sourceTypes _ _,sourceImports) <- completeDependencies
+      (pending,recovery,WorldSourceSelection sourceSelection imports completedImports _ _,sourceImports) <- completeDependencies
       traceStage "dependencies-completed" []
       selectedInterfaces <- liftIO (readIORef accumulated)
       let selectedTypeArtifacts = nub [worldTypeEntryArtifact entry
-            | entry <- worldResolvedTypes resolved ++ sourceTypes ++ worldImportEntries importBasis
+            | entry <- worldResolvedTypes resolved ++ worldImportEntries completedImports
                 ++ maybe [] verifiedWorldDeclarationTypeInputs verifiedDeclaration
                 ++ maybe [] (Map.elems . worldCellOperandTypes) operand]
       selectedTypes <- either (liftIO . throwIO) pure
@@ -6659,10 +6659,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       ("canonical interface admissions duplicate an owner: " ++ show duplicateCanonicalOwners)
     let hostBindingOriginAdmissions = do
           selectedTypes <- pvHostBindingTypeInputs completedVariant (pvWorldSources completedVariant)
-          let sourceTypes = case worldSources of
-                Just (WorldSourceSelection _ _ types _ _) -> types
-                Nothing -> []
-          foldM retainOrigin selectedCanonicalInterfaces (sourceTypes ++ selectedTypes)
+          foldM retainOrigin selectedCanonicalInterfaces selectedTypes
         retainOrigin admitted entry = do
           origin <- either fail pure (worldTypeCanonicalInterfaceAdmission entry)
           case origin of
@@ -11080,7 +11077,7 @@ captureHeldWorldSourceSelection _owner facts accumulated imported (WorldPrefixLe
       ("selected primary owners lack admitted source associations (first 16): " ++ show (take 16 unsupported))
     throwIO WorldCellUnsupported
   carriedOwners <- liftIO (mergeWorldLexicalOwners [importedOwners,prefixOwners])
-  if Set.null demanded then pure (WorldSourceSelection Nothing (snd (sourceEvidenceGraphFor carriedOwners carriedOwners graph)) [] Map.empty Nothing) else do
+  if Set.null demanded then pure (WorldSourceSelection Nothing (snd (sourceEvidenceGraphFor carriedOwners carriedOwners graph)) imported Map.empty Nothing) else do
     let typeEntries = worldImportTypeInputs imported
         proofs = Map.mapMaybeWithKey (\key candidate -> case candidate of
           PhysicalWorldImportCandidate _ _ proof _ _ | key `Set.member` demanded -> Just proof
@@ -11148,7 +11145,7 @@ captureHeldWorldSourceSelection _owner facts accumulated imported (WorldPrefixLe
     canonical <- liftIO $ captureCanonicalOriginalInputs (hexBytes (worldInputsProducer facts)) closure
       [(proof,worldTypeEntryPackages entry) | (_,proof,entry) <- selectedPhysical]
     pure (WorldSourceSelection (Just (SourceSelectedOriginals claims evidence)) imports
-      (Map.elems typeEntries) selectedProofs (Just canonical))
+      imported selectedProofs (Just canonical))
 
 -- The logical module path and its canonical byte observation are paired at
 -- validation; their spellings need not coincide when a source path is aliased.
