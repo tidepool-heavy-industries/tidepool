@@ -10,7 +10,10 @@ Earlier checkpoints and superseded handoffs remain in Git and retained evidence.
 
 Integration branch: `integration/g2-domain-runtime-20261023` in
 `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`.
-Latest tested source: `11b92b86a9b7fae5e91f4f34e76e3c0b0d407d67`.
+Latest joined source: `a534eed2e0285ff0f0bf0d0776dcb91f631b6d50`.
+Acceptance is partial: the phase join at `ad3b24121366d0b30d02490b588a6375db5abd31`
+compiles but its mixed-Bash execution gate fails; later bounded cleanup checks
+pass at the checkpoints recorded below.
 The original dispatch base `331c7ad23745662803a35000eacf1f0753d9cbdd` committed
 the accepted plan and G2 pointers before worker creation; its production source
 matched planning revision `c07fc9f4674ff8592bd118bbf4ced0691d1e22ec`.
@@ -23,6 +26,10 @@ Implementation authorization remains in effect.
 | Daemon slot rotation and host typed errors | `efabc9c38778b785dba1b72956452e6252c822e7` | 23 native cases and host compilation pass; six commands exit zero |
 | Compiler input basis/module eligibility and actor terminal/workspace custody | `e4104e7a1aa3883e6853c53666775ad60d6f3cae` | Owning compiler/actor/host targets compile; 17 native cases and three workflow targets pass; independent joined reviews clear |
 | Genuine rooted service and runtime custody drop ordering | `11b92b86a9b7fae5e91f4f34e76e3c0b0d407d67` | Actor consumer compiles; six runtime cases and two genuine rooted-service cases pass; independent candidate reviews clear |
+| JSONL, worktree identity, compiler response and command queue cleanup | `8dbc6b795024a54cb7a5709d421cb020cbbb50bb`, `94ac499c2ac4cc068ea4e45d118f0940ae5ee91b` | 11 distinct joined cases pass across two checkpoints; independent reviews accepted all four parcels |
+| Closed phase environment and World provenance | `ad3b24121366d0b30d02490b588a6375db5abd31` | Five affected targets compile (463 local actions); first source-boot gate executes eight cases, seven pass and mixed-Bash native-reference equality fails; five direct consumers subsequently pass at `a534eed2e0`; foundation acceptance remains open |
+| Cache-stat ownership and independent request fixture repair | `5df9dbd329` | Registered cache target passes; four Rust request cases and one Haskell wire case pass; old-version negative controls remain intact |
+| Overlay command-resource consumer migration | `a534eed2e0285ff0f0bf0d0776dcb91f631b6d50` | Exact ignored OOM/COW case executes and passes through the public typed client; worker whole-node compilation and independent review passed |
 
 Counts belong to those exact checkpoints, not a single accumulated release run.
 The last campaign retains one failed activation setup invocation using direct
@@ -37,9 +44,21 @@ Exact commands, exit codes, reports, executable hashes and copied evidence:
 - [Supplemental join record](reviews/astra/supplemental-review-join.md).
 - [Daemon/host campaign](/srv/swarm/evidence/inanna/g3-joined-boundaries-20261027/checks.json).
 - [Compiler/actor campaign](/srv/swarm/evidence/inanna/g3-joined-foundations-20261027/checks.json).
-- [Latest joined acceptance index](/srv/swarm/evidence/inanna/g3-joined-custody-rooted-20261028/joined-acceptance-index.json),
+- [Custody/rooted acceptance index](/srv/swarm/evidence/inanna/g3-joined-custody-rooted-20261028/joined-acceptance-index.json),
   [initial commands](/srv/swarm/evidence/inanna/g3-joined-custody-rooted-20261028/checks.json) and
   [corrected runner/rooted commands](/srv/swarm/evidence/inanna/g3-joined-custody-rooted-20261028/resume-checks.json).
+
+New cleanup evidence is in [the joined cleanup index](/srv/swarm/evidence/inanna/g3-cleanup-20261028/joined/acceptance-index.json)
+and [additional acceptance index](/srv/swarm/evidence/inanna/g3-cleanup-20261028/joined/additional-acceptance-index.json).
+Five phase direct-consumer cases pass in [their separate record](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/direct-consumers-acceptance.json); these do not close the mixed-Bash failure.
+Two initial cleanup invocations selected zero tests because their full module names
+were wrong; those failures are retained and excluded from passing counts.
+The phase [merge review](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/merge-review.md),
+`build.log` and `sourceboot.log` retain exact join evidence. The failed assertion
+compares `pprOriginalBindings` with optimized Core command dependencies. The joined
+input-basis migration now carries broader availability there; the selected-output
+consumer must be traced before changing the oracle. This is an investigation,
+not a waived assertion or a passing mixed-input gate.
 
 The genuine boot-refusal case uses the real deployment/profile/worker and proves
 pre-runGhc refusal, no Ready endpoint/workload, and receipted worker/socket/source
@@ -50,10 +69,24 @@ replacement under cleanup obstruction.
 
 | Owner lane | Reviewed frontier | Remaining condition |
 |---|---|---|
-| Compiler inventory 1.1/1.2 | Input basis/module eligibility `bca506927f` is joined; next sealed interface on e410 compiles and two consumers pass | Paired census transport parcel forks from compiled `761b852c82`; prove candidate historical edges, migrate final demand/certification and delete standing maps atomically |
-| World/phase environment 1.3 | Selected completion `a61c5ba48f` has six passing controls; single-issuer prefix candidate `838d9d180c` passes 20 controls including Available/INLINE/conflicting dependency, SOURCE/Session and World | Complete mutation sensitivity gates, review cumulative deletion, then join and exercise combined compiler consumers |
+| Compiler inventory 1.1/1.2 | Input basis/module eligibility is joined; TPMCAN12 transport is locally joined and strict candidate census admission is at `b54e674793` | Historical Source imports satisfied by World Original need exact issuer-backed owner/seal evidence absent from the current dependency reply; protocol extension is held for adjudication. Mandatory prior group backing is a separate bounded repair; fresh unversioned World groups remain valid |
+| World/phase environment 1.3 | Candidate `788d40225f` is joined at `ad3b241213`; independent cumulative and conflict reviews accepted source; five targets compile | Resolve the mixed-Bash selected-versus-available oracle with production evidence; direct consumer checks continue. Unlisted-reuse mutation sensitivity and Make failure transport remain unqualified |
 | Runtime child/checkpoint custody | `d43c9c04d7`: eight native controls and independent review accept snapshot/epoch contracts | Actual delayed-child actor history still fails; resolve binding cache-witness versus semantic World admission through the existing owner without weakening stale-name/dependency refusals |
 | Cleanup-only authority, drop cleanup and dedicated-session teardown | Native drop ordering is joined; broader residency/removal design has source review | Carry counted residency through actual off-checkout compiler work, A/B/C custody and actor placement; prove settlement-before-final-drop and registry removal/waiter exclusion through real histories |
+
+The runtime binding owner checkpoint `db29c52bc` factors a private infallible
+post-mutation snapshot builder behind validated bind/retire operations. Runtime
+host consumers are still migrating; public-visibility counter capacity must be
+checked before irreversible mutation. The three remaining World admission gates
+need an exact issued key/proof pair carried through reservation and begin. A fresh
+key paired with an old snapshot (or the reverse) is not an acceptable semantic
+validation repair. See [consumer-gate review](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/world-semantic-consumer-gates-review.md).
+
+The off-checkout residency review additionally requires overlap from each
+checkout-issued carrier into the compiler ticket through both settlement stages.
+Existing uncertain source-custody vectors need an owning count in the final
+post-zero drain proof; carrier pins alone do not qualify session removal. See
+[residency adjudication](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/residency-settlement-adjudication.md).
 
 Workers retain separate checkouts and mechanism ownership. The compiler inventory
 writer does not edit phase/HPT functions or ExactHydration; the phase writer owns
