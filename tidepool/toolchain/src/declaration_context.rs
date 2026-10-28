@@ -39,10 +39,10 @@ mod source_admission;
 mod source_dependency;
 pub(crate) use published_source::PublishedOriginalEndorsement;
 pub use published_source::PublishedSourceOriginalSelection;
-use source_admission::ReceiptSourceClaims;
 pub(crate) use source_admission::{
     CompilerDependencies, RootSourceImportRoles, SourceAdmissionBundle,
 };
+use source_admission::{ReceiptSourceClaims, SourceModuleNode};
 pub use source_admission::{
     SourceAdmissionBoundary, SourceAdmissionFailure, SourceAdmissionRefusal, SourceLexicalClaim,
 };
@@ -10781,7 +10781,7 @@ impl<'a> ProductInputGroups<'a> {
         exact
             .into_iter()
             .flat_map(|groups| {
-                groups.bindings.keys().map(move |binding| {
+                groups.selected.keys().map(move |binding| {
                     groups
                         .rows
                         .get(binding)
@@ -11120,7 +11120,7 @@ impl ExactSourceAdmission {
     #[cfg(test)]
     pub(crate) fn source_import_role_rows(
         &self,
-    ) -> impl Iterator<Item = (&str, &str, bool, &str, u8, bool)> {
+    ) -> impl Iterator<Item = source_admission::SourceImportRoleRow<'_>> {
         self.claims.roles.observed_rows()
     }
 
@@ -12557,17 +12557,26 @@ impl ProductInputFacts<'_> {
         let source_owners: BTreeSet<_> = evidence
             .modules
             .iter()
-            .map(|module| (module.unit.as_str(), module.module.as_str(), module.boot))
+            .map(|module| SourceModuleNode {
+                unit: &module.unit,
+                module: &module.module,
+                is_boot: module.boot,
+            })
             .collect();
-        if source_owners.iter().any(|(unit, module, boot)| {
-            exact_owners.contains(&(*unit, *module))
+        if source_owners.iter().any(|owner| {
+            let SourceModuleNode {
+                unit,
+                module,
+                is_boot,
+            } = *owner;
+            exact_owners.contains(&(unit, module))
                 || (world
                     && context
                         .compiler_source_support()
                         .projection()
                         .snapshot_roles()
                         .contains_key(&identity(unit, module))
-                    && (*boot
+                    && (is_boot
                         || match &compilation_binding {
                             SourceCompilationBinding::World(binding) => self
                                 .prior_program_source(binding, context, &identity(unit, module))
@@ -12627,11 +12636,11 @@ impl ProductInputFacts<'_> {
         let mut exact_source_imports = BTreeMap::new();
         let mut scaffold_roots: BTreeMap<usize, BTreeSet<ExactModuleIdentity>> = BTreeMap::new();
         for module in &edges {
-            let owner = (
-                module.owner.unit.as_str(),
-                module.owner.module.as_str(),
-                module.boot,
-            );
+            let owner = SourceModuleNode {
+                unit: &module.owner.unit,
+                module: &module.owner.module,
+                is_boot: module.boot,
+            };
             if !source_owners.contains(&owner) || !seen.insert(owner) {
                 return Err(failure(
                     "exact import witness has another fresh source owner",
@@ -12651,9 +12660,9 @@ impl ProductInputFacts<'_> {
                         .modules
                         .iter()
                         .find(|module| {
-                            module.unit == owner.0
-                                && module.module == owner.1
-                                && module.boot == owner.2
+                            module.unit == owner.unit
+                                && module.module == owner.module
+                                && module.boot == owner.is_boot
                         })
                         .is_some_and(|module| {
                             // Completed-source validation bound this marker
@@ -12751,8 +12760,11 @@ impl ProductInputFacts<'_> {
                     home_unit: Some(unit.to_owned()),
                 });
             }
-            exact_source_imports.insert(identity(owner.0, owner.1), source_imports);
-            exact_imports.insert(identity(owner.0, owner.1), resolved.into_iter().collect());
+            exact_source_imports.insert(identity(owner.unit, owner.module), source_imports);
+            exact_imports.insert(
+                identity(owner.unit, owner.module),
+                resolved.into_iter().collect(),
+            );
         }
         if seen != source_owners {
             return Err(failure("exact import witness omits a fresh source module"));
@@ -14222,7 +14234,7 @@ pub(crate) fn assert_world_repeated_source_refusals(
             )
             .expect("a consuming target may reuse only the selected part of an available prefix");
             assert_eq!(
-                selected.bindings.keys().copied().collect::<BTreeSet<_>>(),
+                selected.selected.keys().copied().collect::<BTreeSet<_>>(),
                 stage
                     .selected_native_binding_rows()
                     .1
@@ -14234,17 +14246,16 @@ pub(crate) fn assert_world_repeated_source_refusals(
                 rows: groups.rows.clone(),
                 view: groups.view.clone(),
                 groups: Arc::clone(&groups.groups),
-                bindings: groups.bindings.clone(),
-                imports: groups.imports.clone(),
+                selected: groups.selected.clone(),
             };
-            let (binding, links) = changed
-                .imports
+            let (binding, entry) = changed
+                .selected
                 .iter_mut()
-                .find(|(_, links)| !links.is_empty())
+                .find(|(_, entry)| !entry.imports.is_empty())
                 .expect("actual mixed target has a selected native import");
             let binding = *binding;
-            *links = Arc::from([]);
-            assert!(changed.bindings.contains_key(&binding));
+            entry.imports = Arc::from([]);
+            assert!(changed.selected.contains_key(&binding));
             let error = certify_artifact_view_groups(
                 &combined,
                 None,
@@ -18778,24 +18789,28 @@ pub(crate) fn validate_artifact_view_groups_with_validation(
         .map_err(compiler_evidence_failure)
 }
 
+/// One selected binding's physical group and exact ordered import destinations.
+#[derive(Clone, PartialEq)]
+struct CertifiedGroupBindingEntry {
+    physical_index: usize,
+    imports: Arc<[crate::certified_products::SelectedNativeImport]>,
+}
+
 /// Certified physical groups stay paired with the exact bindings selected by
 /// the same view. Independent scoped edges may share one physical group row.
 pub(crate) struct CertifiedArtifactGroupBindings {
     view: crate::artifact_inventory::NativeGroupViewStamp,
+    // Custody may include bindings outside this view's selected execution.
     rows: BTreeMap<crate::artifact_inventory::NativeGroupBinding, Arc<IssuedSelectedNativeGroup>>,
     groups: Arc<[PendingCertifiedGroup]>,
-    bindings: BTreeMap<crate::artifact_inventory::NativeGroupBinding, usize>,
-    imports: BTreeMap<
-        crate::artifact_inventory::NativeGroupBinding,
-        Arc<[crate::certified_products::SelectedNativeImport]>,
-    >,
+    selected: BTreeMap<crate::artifact_inventory::NativeGroupBinding, CertifiedGroupBindingEntry>,
 }
 
 impl std::fmt::Debug for CertifiedArtifactGroupBindings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CertifiedArtifactGroupBindings")
             .field("groups", &self.groups.len())
-            .field("bindings", &self.bindings.len())
+            .field("bindings", &self.selected.len())
             .finish_non_exhaustive()
     }
 }
@@ -18809,9 +18824,8 @@ impl std::ops::Deref for CertifiedArtifactGroupBindings {
 
 impl PartialEq for CertifiedArtifactGroupBindings {
     fn eq(&self, other: &Self) -> bool {
-        self.groups == other.groups
-            && self.bindings == other.bindings
-            && self.imports == other.imports
+        // Custody and the issuing view stamp do not change selected semantics.
+        self.groups == other.groups && self.selected == other.selected
     }
 }
 
@@ -18824,12 +18838,11 @@ impl CertifiedArtifactGroupBindings {
             &Arc<IssuedSelectedNativeGroup>,
         >,
     ) -> Result<Self, CompileError> {
-        let (stamp, selected) = view.selected_native_binding_rows();
+        let (stamp, selected_bindings) = view.selected_native_binding_rows();
         let mut groups: Vec<PendingCertifiedGroup> = Vec::new();
         let mut positions = BTreeMap::<NativeGroupKey, usize>::new();
-        let mut bindings = BTreeMap::new();
-        let mut imports = BTreeMap::new();
-        for binding in selected {
+        let mut selected = BTreeMap::new();
+        for binding in selected_bindings {
             let row = rows
                 .get(&binding)
                 .ok_or_else(|| failure("selected binding lacks its issued materialization row"))?;
@@ -18850,8 +18863,13 @@ impl CertifiedArtifactGroupBindings {
                 positions.insert(key, index);
                 index
             };
-            bindings.insert(binding, index);
-            imports.insert(binding, Arc::clone(row.shared_imports()));
+            selected.insert(
+                binding,
+                CertifiedGroupBindingEntry {
+                    physical_index: index,
+                    imports: Arc::clone(row.shared_imports()),
+                },
+            );
         }
         Ok(Self {
             view: stamp,
@@ -18860,8 +18878,7 @@ impl CertifiedArtifactGroupBindings {
                 .map(|(binding, row)| (*binding, Arc::clone(row)))
                 .collect(),
             groups: groups.into(),
-            bindings,
-            imports,
+            selected,
         })
     }
 
@@ -18890,23 +18907,25 @@ impl CertifiedArtifactGroupBindings {
         &self,
         binding: crate::artifact_inventory::NativeGroupBinding,
     ) -> Option<&PendingCertifiedGroup> {
-        self.bindings
+        self.selected
             .get(&binding)
-            .map(|index| &self.groups[*index])
+            .map(|entry| &self.groups[entry.physical_index])
     }
 
     pub(crate) fn imports(
         &self,
         binding: crate::artifact_inventory::NativeGroupBinding,
     ) -> Option<&[crate::certified_products::SelectedNativeImport]> {
-        self.imports.get(&binding).map(AsRef::as_ref)
+        self.selected
+            .get(&binding)
+            .map(|entry| entry.imports.as_ref())
     }
 
     pub(crate) fn shared_imports(
         &self,
         binding: crate::artifact_inventory::NativeGroupBinding,
     ) -> Option<&Arc<[crate::certified_products::SelectedNativeImport]>> {
-        self.imports.get(&binding)
+        self.selected.get(&binding).map(|entry| &entry.imports)
     }
 
     pub(crate) fn matches_view(&self, view: &ArtifactView) -> bool {
@@ -19082,21 +19101,21 @@ fn certify_artifact_view_groups(
             }
         }
         Some(CertifiedNativeGroupBaseline::Target(groups)) => {
-            for (binding, index) in &groups.bindings {
-                inherit_binding(*binding, &groups.groups[*index])?;
+            for (binding, entry) in &groups.selected {
+                inherit_binding(*binding, &groups.groups[entry.physical_index])?;
             }
         }
         Some(CertifiedNativeGroupBaseline::WorldPrefix { stage, prior }) => {
             for (binding, group) in stage.bound_rows() {
                 inherit_binding(binding, group)?;
             }
-            for (binding, index) in &prior.bindings {
-                inherit_binding(*binding, &prior.groups[*index])?;
+            for (binding, entry) in &prior.selected {
+                inherit_binding(*binding, &prior.groups[entry.physical_index])?;
             }
         }
         Some(CertifiedNativeGroupBaseline::InitialRequest(request)) => {
-            for (binding, index) in &request.groups.bindings {
-                inherit_binding(*binding, &request.groups.groups[*index])?;
+            for (binding, entry) in &request.groups.selected {
+                inherit_binding(*binding, &request.groups.groups[entry.physical_index])?;
             }
         }
         Some(CertifiedNativeGroupBaseline::Rows(rows)) => {
@@ -19224,21 +19243,21 @@ fn certify_artifact_view_groups(
             }
         }
         Some(CertifiedNativeGroupBaseline::Target(groups)) => {
-            for (binding, prior) in &groups.imports {
-                check_links(*binding, prior)?;
+            for (binding, entry) in &groups.selected {
+                check_links(*binding, &entry.imports)?;
             }
         }
         Some(CertifiedNativeGroupBaseline::WorldPrefix { stage, prior }) => {
             for (binding, row) in stage.selected_rows() {
                 check_links(*binding, row.imports())?;
             }
-            for (binding, links) in &prior.imports {
-                check_links(*binding, links)?;
+            for (binding, entry) in &prior.selected {
+                check_links(*binding, &entry.imports)?;
             }
         }
         Some(CertifiedNativeGroupBaseline::InitialRequest(request)) => {
-            for (binding, prior) in &request.groups.imports {
-                check_links(*binding, prior)?;
+            for (binding, entry) in &request.groups.selected {
+                check_links(*binding, &entry.imports)?;
             }
         }
         Some(CertifiedNativeGroupBaseline::Rows(rows)) => {
@@ -19270,11 +19289,7 @@ fn certify_artifact_view_groups(
             current.push(group.clone());
         }
     }
-    let imports = rows
-        .iter()
-        .map(|(binding, row)| (*binding, Arc::clone(row.shared_imports())))
-        .collect();
-    let bindings = selected_bindings
+    let selected = selected_bindings
         .into_iter()
         .map(|binding| {
             let key = crate::artifact_inventory::NativeGroupKey {
@@ -19284,15 +19299,23 @@ fn certify_artifact_view_groups(
             let index = current_positions.get(&key).copied().ok_or_else(|| {
                 failure("selected native binding lacks its certified physical group")
             })?;
-            Ok((binding, index))
+            let row = rows
+                .get(&binding)
+                .ok_or_else(|| failure("selected binding lacks its issued materialization row"))?;
+            Ok((
+                binding,
+                CertifiedGroupBindingEntry {
+                    physical_index: index,
+                    imports: Arc::clone(row.shared_imports()),
+                },
+            ))
         })
         .collect::<Result<_, CompileError>>()?;
     Ok(CertifiedArtifactGroupBindings {
         view: view_stamp,
         rows,
         groups: current.into(),
-        bindings,
-        imports,
+        selected,
     })
 }
 
@@ -29230,7 +29253,7 @@ mod tests {
             assert_eq!(
                 request
                     .groups
-                    .bindings
+                    .selected
                     .keys()
                     .copied()
                     .collect::<BTreeSet<_>>(),
@@ -29442,6 +29465,24 @@ mod tests {
             let shared =
                 CertifiedArtifactGroupBindings::from_issued_rows(&joined, &shared_rows).unwrap();
             assert_eq!(shared.groups().len(), 1);
+            // Repackaging a selected subset retains the remaining issued rows
+            // as custody without selecting their physical groups or imports.
+            let subset =
+                CertifiedArtifactGroupBindings::from_issued_rows(&first, &shared_rows).unwrap();
+            let selected_only =
+                CertifiedArtifactGroupBindings::from_issued_rows(&first, &first_rows).unwrap();
+            assert_eq!(
+                subset, selected_only,
+                "custody does not enter selected equality"
+            );
+            assert_eq!(subset.rows.len(), shared_rows.len());
+            assert_eq!(subset.selected.len(), first_bindings.len());
+            for binding in aliases.difference(&first_bindings) {
+                assert!(subset.issued_row(*binding).is_some());
+                assert!(subset.get(*binding).is_none());
+                assert!(subset.imports(*binding).is_none());
+                assert!(subset.shared_imports(*binding).is_none());
+            }
             let rebound = certify_selected_artifact_view_groups_with_validation(
                 &joined,
                 Some(&shared),
@@ -31792,10 +31833,18 @@ mod tests {
                 .unwrap()[4] = Value::Integer(mask.into());
             write_receipt(&receipt, &value);
             let admission = request.validate_receipt(&receipt, None, &empty).unwrap();
+            let observed = admission.source_import_role_rows().next().unwrap();
+            assert_eq!(observed.qualifier, "none");
             assert_eq!(
-                admission.source_import_role_rows().next().unwrap().5,
-                mask & 1 != 0
+                observed.module,
+                SourceModuleNode {
+                    unit: "fixture",
+                    module: "InstanceRelay",
+                    is_boot: false,
+                }
             );
+            assert_eq!(observed.mask, mask);
+            assert_eq!(observed.admits_lexical_edge, mask & 1 != 0);
             let supplied_fixture = support_offer(&[
                 support_product("Target"),
                 support_product("InstanceOwner"),

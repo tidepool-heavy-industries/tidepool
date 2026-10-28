@@ -101,6 +101,21 @@ pub(super) struct RawSourceImportRole {
     pub(super) mask: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SourceModuleNode<'a> {
+    pub(super) unit: &'a str,
+    pub(super) module: &'a str,
+    pub(super) is_boot: bool,
+}
+
+#[cfg(test)]
+pub(crate) struct SourceImportRoleRow<'a> {
+    pub(crate) qualifier: &'a str,
+    pub(crate) module: SourceModuleNode<'a>,
+    pub(crate) mask: u8,
+    pub(crate) admits_lexical_edge: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootImportRole {
     AuthoredCurrent,
@@ -223,17 +238,19 @@ impl RootSourceImportRoles {
     }
 
     #[cfg(test)]
-    pub(super) fn observed_rows(&self) -> impl Iterator<Item = (&str, &str, bool, &str, u8, bool)> {
+    pub(super) fn observed_rows(&self) -> impl Iterator<Item = SourceImportRoleRow<'_>> {
         self.rows.iter().map(|row| {
             let imported = identity(&row.unit, &row.module);
-            (
-                row.qualifier.as_str(),
-                row.module.as_str(),
-                row.boot,
-                row.unit.as_str(),
-                row.mask,
-                self.admits_lexical_edge(&self.root, &imported),
-            )
+            SourceImportRoleRow {
+                qualifier: &row.qualifier,
+                module: SourceModuleNode {
+                    unit: &row.unit,
+                    module: &row.module,
+                    is_boot: row.boot,
+                },
+                mask: row.mask,
+                admits_lexical_edge: self.admits_lexical_edge(&self.root, &imported),
+            }
         })
     }
 
