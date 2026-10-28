@@ -202,10 +202,16 @@ enum PrivateAuthoredProgram {
     },
     Failed,
     ReturnedAfterRetirement {
-        publication_empty: bool,
+        completion: ReturnedProgramCompletion,
         bindings: Vec<DiscardedPrivateBinding>,
     },
     Superseded(PrivateCheckedItemProgress),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReturnedProgramCompletion {
+    Complete,
+    UnrunTrailingItems,
 }
 
 /// A freeze borrows its exact completed private owner. Compiler evidence alone
@@ -247,11 +253,11 @@ impl std::fmt::Debug for PrivateAuthoredProgram {
                 .finish(),
             Self::Failed => formatter.write_str("Failed"),
             Self::ReturnedAfterRetirement {
-                publication_empty,
+                completion,
                 bindings,
             } => formatter
                 .debug_struct("ReturnedAfterRetirement")
-                .field("publication_empty", publication_empty)
+                .field("completion", completion)
                 .field("bindings", bindings)
                 .finish(),
             Self::Superseded(progress) => {
@@ -3911,9 +3917,7 @@ impl CheckedTurnCompletion {
                 .ok_or(SessionError::StaleStagedDeclaration)?;
             let mut lifecycle = private.state.lock();
             let PrivateAuthoredProgram::Active {
-                admission_digest,
-                settled,
-                ..
+                admission_digest, ..
             } = &lifecycle.authored
             else {
                 return Err(super::SessionTransitionReason::WrongPhase.into());
@@ -3934,19 +3938,18 @@ impl CheckedTurnCompletion {
                     name: value.name().to_owned(),
                 })
                 .collect::<Vec<_>>();
-            let publication_empty = bindings.is_empty()
-                && matches!(
-                    settled.publication(),
-                    CompletedPrivateCompilerProgress::Unchanged
-                )
-                && state.snapshot().compiler_prefix.next_item() == 0
-                && self.running.execution.item().index() + 1 == self.prefix.program.items().len();
+            let completion =
+                if self.running.execution.item().index() + 1 == self.prefix.program.items().len() {
+                    ReturnedProgramCompletion::Complete
+                } else {
+                    ReturnedProgramCompletion::UnrunTrailingItems
+                };
             proof.validate_current(self.prefix.admission.original_source()?.source_admission())?;
             // Completion of this native return is not a completed compiler frontier.
             // The staged values retain their custody until dropped below; none are installed.
             state.phase = CellPhase::ReturnedAfterRetirement(state.snapshot().clone());
             lifecycle.authored = PrivateAuthoredProgram::ReturnedAfterRetirement {
-                publication_empty,
+                completion,
                 bindings: bindings.clone(),
             };
             drop(captured);
@@ -6100,18 +6103,13 @@ impl PersistentSession {
             }
             proof.validate_current(original.source_admission())?;
             let completed = execution.completed_values.lock();
-            let empty = completed.is_empty()
-                && state.accepted_visible_revision == 0
-                && (compiler_progress == SupersededCompilerProgress::Unchanged
-                    || matches!(
-                        &state.authored,
-                        PrivateAuthoredProgram::ReturnedAfterRetirement {
-                            publication_empty: true,
-                            ..
-                        }
-                    ));
             let mut bindings = completed
                 .iter()
+                .filter(|(_, value)| {
+                    !matches!(&value.proof, CertifiedPrivateValueProof::Execution(proof)
+                        if proof.item().kind()
+                            == tidepool_toolchain::checked_cell::CheckedItemKind::Expression)
+                })
                 .map(|(id, value)| DiscardedPrivateBinding {
                     id: *id,
                     name: value.name.clone(),
@@ -6131,6 +6129,18 @@ impl PersistentSession {
                 accepted_host_mounts: state.accepted_visible_revision,
                 compiler_progress,
             };
+            let complete = matches!(
+                &state.authored,
+                PrivateAuthoredProgram::Ready(_)
+                    | PrivateAuthoredProgram::ReturnedAfterRetirement {
+                        completion: ReturnedProgramCompletion::Complete,
+                        ..
+                    }
+            );
+            let empty = complete
+                && writes.bindings.is_empty()
+                && !writes.declarations
+                && writes.accepted_host_mounts == 0;
             drop(completed);
             // No fallible work follows this terminal transition. Retiring the
             // private frame uses the existing root/native ownership accounting.
