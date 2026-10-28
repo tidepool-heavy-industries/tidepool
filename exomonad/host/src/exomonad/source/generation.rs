@@ -86,7 +86,7 @@ struct SourceGraphReference {
 }
 
 impl SourceGraphReference {
-    fn configuration_digest(&self) -> Result<[u8; 32]> {
+    fn configuration_digest(&self) -> RestoreResult<[u8; 32]> {
         let files = self
             .roots
             .iter()
@@ -97,7 +97,8 @@ impl SourceGraphReference {
             &self.domain,
             &files,
             &self.prompts.files,
-        ))?;
+        ))
+        .map_err(SourceRestoreError::invalid)?;
         Ok(*blake3::hash(&bytes).as_bytes())
     }
 }
@@ -186,10 +187,12 @@ impl ExomonadSourceReload {
         Ok((captured, reference))
     }
 
-    fn restore_prompts(&self, reference: &PromptReference) -> Result<CapturedPromptFiles> {
-        let identity = blake3::hash(&serde_json::to_vec(&reference.files)?)
-            .to_hex()
-            .to_string();
+    fn restore_prompts(&self, reference: &PromptReference) -> RestoreResult<CapturedPromptFiles> {
+        let identity = blake3::hash(
+            &serde_json::to_vec(&reference.files).map_err(SourceRestoreError::invalid)?,
+        )
+        .to_hex()
+        .to_string();
         if reference.directory
             != self
                 .run_root
@@ -213,7 +216,10 @@ impl ExomonadSourceReload {
                 return Err("captured prompt differs from its exact reference".into());
             }
             if files
-                .insert(name.clone(), String::from_utf8(bytes)?)
+                .insert(
+                    name.clone(),
+                    String::from_utf8(bytes).map_err(SourceRestoreError::invalid)?,
+                )
                 .is_some()
             {
                 return Err("duplicate captured prompt role".into());
@@ -285,8 +291,9 @@ impl ExomonadSourceReload {
     fn restore_graph_owner(
         &self,
         reference: &GenerationArtifactReference,
-    ) -> Result<RetainedSourceGraph> {
-        let graph: SourceGraphReference = serde_json::from_slice(reference.bytes())?;
+    ) -> RestoreResult<RetainedSourceGraph> {
+        let graph: SourceGraphReference =
+            serde_json::from_slice(reference.bytes()).map_err(SourceRestoreError::invalid)?;
         if graph.version != 2 || graph.domain != self.frozen.identity() {
             return Err("source graph reference belongs to another run selection".into());
         }
@@ -294,7 +301,7 @@ impl ExomonadSourceReload {
         self.restore_prompts(&graph.prompts)?;
         let mut include = Vec::new();
         let mut manifests = Vec::new();
-        reference.validate()?;
+        reference.validate().map_err(SourceRestoreError::invalid)?;
         let mut expected_paths = Vec::new();
         let mut expected_identities = Vec::new();
         {
@@ -385,7 +392,8 @@ impl ExomonadSourceReload {
             }
             let actual = source_root_manifest(&root.path)?;
             let expected =
-                tidepool_toolchain::cache::SourceRootManifest::from_file_digests(root.files)?;
+                tidepool_toolchain::cache::SourceRootManifest::from_file_digests(root.files)
+                    .map_err(SourceRestoreError::invalid)?;
             if !same_source_manifest(&actual, &expected) {
                 return Err("immutable source root differs from its generation reference".into());
             }
@@ -441,7 +449,7 @@ impl ExomonadSourceReload {
         reference: &GenerationArtifactReference,
         acquisition: &exomonad_actor::ToolsetAcquisition,
     ) -> std::result::Result<CheckpointSourceLayer, SourceInspectionError> {
-        let restore = || -> Result<CheckpointSourceLayer> {
+        let restore = || -> RestoreResult<CheckpointSourceLayer> {
             let mut source = self.restore_graph_owner(reference)?;
             let (storage, recipe, original) = match acquisition {
                 exomonad_actor::ToolsetAcquisition::BuiltinDeploymentProgram { .. } => {
@@ -468,19 +476,10 @@ impl ExomonadSourceReload {
             };
             Ok(self.source_issuer.issue(Arc::new(source)))
         };
-        restore().map_err(|error| {
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            {
-                SourceInspectionError::Unavailable(error.to_string())
-            } else {
-                SourceInspectionError::Unreadable(error.to_string())
-            }
-        })
+        restore().map_err(SourceRestoreError::into_inspection)
     }
 
-    pub(super) fn shared_roots(&self) -> Result<Vec<PathBuf>> {
+    pub(super) fn shared_roots(&self) -> RestoreResult<Vec<PathBuf>> {
         let effects = tidepool_mcp::ensure_effects_module(
             &crate::actor_host::exomonad_effect_declarations(),
         )?;
@@ -585,14 +584,14 @@ impl ExomonadSourceReload {
             &run.directory,
             self.frozen.captured_source_roots().len(),
         )
-        .map_err(unavailable)?;
+        .map_err(|error| unavailable(error.into()))?;
         let retained_helper = inspect_retained_revision(
             self.frozen.identity(),
             &helper.revision.identity,
             &helper.directory,
             1,
         )
-        .map_err(unavailable)?;
+        .map_err(|error| unavailable(error.into()))?;
         let (prompts, prompt_reference) = self.capture_prompts(false).map_err(unavailable)?;
         let entries = exomonad_actor::SourceEntryStorage::FreshCompilation {
             directory: self.fresh_entry_storage.directory().to_owned(),

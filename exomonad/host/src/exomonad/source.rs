@@ -44,6 +44,45 @@ pub(crate) use prompt_files::CapturedPromptFiles;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Restoration distinguishes a missing directly accessed run resource from
+/// malformed retained evidence. Other owners' errors remain diagnostic causes.
+#[derive(Debug, thiserror::Error)]
+enum SourceRestoreError {
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Invalid(#[source] Box<dyn std::error::Error>),
+}
+
+type RestoreResult<T> = std::result::Result<T, SourceRestoreError>;
+
+impl SourceRestoreError {
+    fn invalid(error: impl Into<Box<dyn std::error::Error>>) -> Self {
+        Self::Invalid(error.into())
+    }
+
+    fn into_inspection(self) -> exomonad_actor::SourceInspectionError {
+        match self {
+            Self::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                exomonad_actor::SourceInspectionError::Unavailable(error.to_string())
+            }
+            error => exomonad_actor::SourceInspectionError::Unreadable(error.to_string()),
+        }
+    }
+}
+
+impl From<&str> for SourceRestoreError {
+    fn from(error: &str) -> Self {
+        Self::invalid(error)
+    }
+}
+
+impl From<String> for SourceRestoreError {
+    fn from(error: String) -> Self {
+        Self::invalid(error)
+    }
+}
+
 /// Separates a source revision's content identity from every other identity
 /// derived from the same per-file manifests.
 const DOMAIN: &[u8] = b"tidepool-exomonad-source-revision-v1";
@@ -579,7 +618,7 @@ fn sync_revision_tree(root: &Path) -> Result<()> {
     sync(root).map_err(Into::into)
 }
 
-fn revision_root_count(directory: &Path) -> Result<usize> {
+fn revision_root_count(directory: &Path) -> RestoreResult<usize> {
     let mut indices = Vec::new();
     for entry in directory.read_dir()? {
         let entry = entry?;
@@ -605,19 +644,29 @@ fn revision_root_count(directory: &Path) -> Result<usize> {
 fn source_manifests(
     directory: &Path,
     roots: usize,
-) -> Result<Vec<tidepool_toolchain::cache::SourceRootManifest>> {
+) -> RestoreResult<Vec<tidepool_toolchain::cache::SourceRootManifest>> {
     revision_include_paths(directory, roots)
         .into_iter()
         .map(|root| {
-            let files = tidepool_toolchain::cache::source_root_manifest(&root)?;
-            Ok(tidepool_toolchain::cache::SourceRootManifest::from_file_digests(files)?)
+            let files = tidepool_toolchain::cache::source_root_manifest(&root)
+                .map_err(SourceRestoreError::invalid)?;
+            Ok(
+                tidepool_toolchain::cache::SourceRootManifest::from_file_digests(files)
+                    .map_err(SourceRestoreError::invalid)?,
+            )
         })
         .collect()
 }
 
-fn source_root_manifest(root: &Path) -> Result<tidepool_toolchain::cache::SourceRootManifest> {
-    let files = tidepool_toolchain::cache::source_root_manifest(root)?;
-    Ok(tidepool_toolchain::cache::SourceRootManifest::from_file_digests(files)?)
+fn source_root_manifest(
+    root: &Path,
+) -> RestoreResult<tidepool_toolchain::cache::SourceRootManifest> {
+    let files = tidepool_toolchain::cache::source_root_manifest(root)
+        .map_err(SourceRestoreError::invalid)?;
+    Ok(
+        tidepool_toolchain::cache::SourceRootManifest::from_file_digests(files)
+            .map_err(SourceRestoreError::invalid)?,
+    )
 }
 
 fn same_source_manifest(
@@ -632,7 +681,7 @@ fn validate_revision_resource(
     roots: usize,
     identity: &str,
     manifests: &[tidepool_toolchain::cache::SourceRootManifest],
-) -> Result<()> {
+) -> RestoreResult<()> {
     let resources = manifests[roots]
         .files()
         .map(|(path, digest)| (path.to_owned(), *digest))
@@ -657,7 +706,7 @@ fn inspect_retained_revision(
     identity: &str,
     directory: &Path,
     roots: usize,
-) -> Result<RetainedRevision> {
+) -> RestoreResult<RetainedRevision> {
     if revision_root_count(directory)? != roots {
         return Err("immutable source revision differs from its selected root count".into());
     }
@@ -1202,8 +1251,12 @@ impl ExomonadSourceReload {
     /// Paths that may represent the completed deployment's original live
     /// source revision in an issued graph. Other deployment paths are never
     /// accepted by toolset projection.
-    fn prepared_run_revision(&self) -> Result<Option<RetainedRevision>> {
-        let Some(directory) = self.frozen.prepared_source_revision()? else {
+    fn prepared_run_revision(&self) -> RestoreResult<Option<RetainedRevision>> {
+        let Some(directory) = self
+            .frozen
+            .prepared_source_revision()
+            .map_err(SourceRestoreError::invalid)?
+        else {
             return Ok(None);
         };
         let initial_source = self
@@ -1232,8 +1285,12 @@ impl ExomonadSourceReload {
         self.compose_graph("run", helper, revision, self.entry_storage.clone(), prompts)
     }
 
-    fn prepared_helper_revision(&self) -> Result<Option<RetainedRevision>> {
-        let Some(directory) = self.frozen.prepared_helper_revision()? else {
+    fn prepared_helper_revision(&self) -> RestoreResult<Option<RetainedRevision>> {
+        let Some(directory) = self
+            .frozen
+            .prepared_helper_revision()
+            .map_err(SourceRestoreError::invalid)?
+        else {
             return Ok(None);
         };
         let initial_source = self
@@ -4349,6 +4406,26 @@ mod tests {
             ));
         }
         std::fs::rename(retained_prompts, prompts).unwrap();
+
+        // A missing descendant is reported by the manifest owner, rather than
+        // as a directly missing retained root or prompt resource.
+        let source_root = selected
+            .include_paths()
+            .iter()
+            .find(|root| root.join("Project/Work.hs").is_file())
+            .unwrap();
+        let missing_source = source_root.join("Missing.hs");
+        std::os::unix::fs::symlink("absent-source", &missing_source).unwrap();
+        for acquisition in [&acquisition, &builtin] {
+            assert!(matches!(
+                reload.restore_source_with_acquisition(reference, acquisition),
+                Err(exomonad_actor::SourceInspectionError::Unreadable(_))
+            ));
+        }
+        std::fs::remove_file(missing_source).unwrap();
+        assert!(reload
+            .restore_source_with_acquisition(reference, &acquisition)
+            .is_ok());
 
         // The selected old graph survives a newer boot publication, including
         // a different prompt capture. Recovery follows its reference directly.
