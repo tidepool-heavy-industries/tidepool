@@ -372,8 +372,8 @@ fn check_history(operations: &[Op], observed: &mut Coverage) -> TestCaseResult {
             context
         );
         for (index, entry) in model.iter().enumerate() {
-            let key = (format!("actor-{index}"), "command-1".into());
-            let directory = root.join(&key.0).join(&key.1);
+            let key = validate_key(&format!("actor-{index}"), "command-1").unwrap();
+            let directory = root.join(&key.producer).join(&key.command);
             let retained = matches!(entry, ModelEntry::Blocked | ModelEntry::ReadyForCleanup);
             prop_assert_eq!(directory.is_dir(), retained, "{}", context);
             prop_assert_eq!(
@@ -383,7 +383,7 @@ fn check_history(operations: &[Op], observed: &mut Coverage) -> TestCaseResult {
                 context
             );
             prop_assert_eq!(
-                state.sealed_producers.contains(&key.0),
+                state.sealed_producers.contains(&key.producer),
                 sealed[index],
                 "{}",
                 context

@@ -1,6 +1,5 @@
+use super::CommandKey;
 use std::collections::{HashMap, VecDeque};
-
-pub(super) type Key = (String, String);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pool {
@@ -11,8 +10,8 @@ pub(super) enum Pool {
 /// One FIFO for general work, with an independent protected path for small jobs.
 /// Protected admission never consumes memory reserved for the general FIFO head.
 pub(super) struct Queue {
-    waiting: VecDeque<(Key, u64)>,
-    active: HashMap<Key, (Pool, u64)>,
+    waiting: VecDeque<(CommandKey, u64)>,
+    active: HashMap<CommandKey, (Pool, u64)>,
     general: u64,
     protected: u64,
     small: u64,
@@ -35,13 +34,13 @@ impl Queue {
         }
     }
 
-    pub(super) fn push(&mut self, key: Key, bytes: u64) {
+    pub(super) fn push(&mut self, key: CommandKey, bytes: u64) {
         self.waiting.push_back((key, bytes));
     }
 
     /// Restore capacity already owned by an allocation found on disk.
     /// Failed recovery leaves any matching waiter available for later admission.
-    pub(super) fn recover_active(&mut self, key: Key, bytes: u64) -> Result<(), String> {
+    pub(super) fn recover_active(&mut self, key: CommandKey, bytes: u64) -> Result<(), String> {
         if self.active.contains_key(&key) {
             return Ok(());
         }
@@ -66,7 +65,7 @@ impl Queue {
         self.retained_custody = bytes;
     }
 
-    pub(super) fn next(&mut self) -> Option<(Key, u64)> {
+    pub(super) fn next(&mut self) -> Option<(CommandKey, u64)> {
         let remaining = (u128::from(self.general) + u128::from(self.protected))
             .saturating_sub(u128::from(self.general_used) + u128::from(self.protected_used))
             .saturating_sub(u128::from(self.retained_custody));
@@ -93,7 +92,7 @@ impl Queue {
         Some((key, bytes))
     }
 
-    pub(super) fn release(&mut self, key: &Key) {
+    pub(super) fn release(&mut self, key: &CommandKey) {
         self.waiting.retain(|(waiting, _)| waiting != key);
         if let Some((pool, bytes)) = self.active.remove(key) {
             match pool {

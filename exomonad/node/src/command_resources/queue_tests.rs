@@ -2,8 +2,8 @@ use super::*;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 
-fn key(name: &str) -> Key {
-    ("run-actor".into(), name.into())
+fn key(name: &str) -> CommandKey {
+    super::super::validate_key("run-actor", name).unwrap()
 }
 
 #[test]
@@ -346,11 +346,11 @@ impl Ledger {
     }
 }
 
-fn queue_key(id: u32) -> Key {
-    ("run-actor".into(), format!("job-{id}"))
+fn queue_key(id: u32) -> CommandKey {
+    key(&format!("job-{id}"))
 }
-fn queue_id(key: &Key) -> u32 {
-    key.1.strip_prefix("job-").unwrap().parse().unwrap()
+fn queue_id(key: &CommandKey) -> u32 {
+    key.command.strip_prefix("job-").unwrap().parse().unwrap()
 }
 
 fn check_queue_case(case: &QueueCase) -> Result<QueueCoverage, TestCaseError> {

@@ -6,7 +6,7 @@ pub use service::CommandResourceClient;
 
 use journal::{EventKind as JournalEvent, Journal};
 use parking_lot::Mutex;
-use queue::{Key, Queue};
+use queue::Queue;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -277,19 +277,19 @@ impl Entry {
 }
 struct State {
     orphan_custody: HashMap<PathBuf, u64>,
-    entries: HashMap<Key, Entry>,
-    active: HashSet<Key>,
-    cleanup_failures: HashSet<Key>,
-    retained_allocations: HashSet<Key>,
+    entries: HashMap<CommandKey, Entry>,
+    active: HashSet<CommandKey>,
+    cleanup_failures: HashSet<CommandKey>,
+    retained_allocations: HashSet<CommandKey>,
     queue: Queue,
     sealed_producers: HashSet<String>,
     run_epochs: HashMap<String, u64>,
     producers: HashMap<String, ProducerRecord>,
-    acknowledged: HashSet<Key>,
+    acknowledged: HashSet<CommandKey>,
 }
 
 impl State {
-    fn refresh_observation_indexes(&mut self, key: &Key) {
+    fn refresh_observation_indexes(&mut self, key: &CommandKey) {
         let Some(entry) = self.entries.get(key) else {
             self.cleanup_failures.remove(key);
             self.retained_allocations.remove(key);
@@ -310,7 +310,7 @@ impl State {
         }
     }
 
-    fn insert_entry(&mut self, key: Key, entry: Entry, active: bool) {
+    fn insert_entry(&mut self, key: CommandKey, entry: Entry, active: bool) {
         self.entries.insert(key.clone(), entry);
         if active {
             self.active.insert(key.clone());
@@ -320,7 +320,7 @@ impl State {
 
     /// Update one command and its observation indexes under the state lock.
     /// These indexes keep periodic observations independent of retained history.
-    fn update_entry(&mut self, key: &Key, update: impl FnOnce(&mut Entry)) {
+    fn update_entry(&mut self, key: &CommandKey, update: impl FnOnce(&mut Entry)) {
         #[expect(
             clippy::expect_used,
             reason = "every state transition retains its command identity"
@@ -333,18 +333,18 @@ impl State {
         self.refresh_observation_indexes(key);
     }
 
-    fn set_status(&mut self, key: &Key, status: CommandResourceStatus) {
+    fn set_status(&mut self, key: &CommandKey, status: CommandResourceStatus) {
         self.update_entry(key, |entry| {
             entry.status.send_replace(status);
         });
     }
 
-    fn acknowledge(&mut self, key: &Key) {
+    fn acknowledge(&mut self, key: &CommandKey) {
         self.set_status(key, CommandResourceStatus::Retired);
         self.acknowledged.insert(key.clone());
     }
 
-    fn retain_unissued(&mut self, key: &Key, directory: PathBuf, failure: String) {
+    fn retain_unissued(&mut self, key: &CommandKey, directory: PathBuf, failure: String) {
         self.release_active(key);
         self.update_entry(key, |entry| {
             entry
@@ -356,7 +356,7 @@ impl State {
         });
     }
 
-    fn release_active(&mut self, key: &Key) {
+    fn release_active(&mut self, key: &CommandKey) {
         self.queue.release(key);
         self.active.remove(key);
     }
@@ -590,11 +590,20 @@ fn valid_key(key: &str) -> bool {
         && key.len() <= 160
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
-fn validate_key(actor: &str, id: &str) -> std::io::Result<Key> {
+/// One admitted command within the exact resource producer that issued it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CommandKey {
+    producer: String,
+    command: String,
+}
+fn validate_key(actor: &str, id: &str) -> std::io::Result<CommandKey> {
     if !valid_key(actor) || !valid_key(id) {
         return Err(io_error("invalid command identity"));
     }
-    Ok((actor.into(), id.into()))
+    Ok(CommandKey {
+        producer: actor.into(),
+        command: id.into(),
+    })
 }
 fn open_cgroup_directory(path: &Path) -> std::io::Result<bool> {
     match std::fs::create_dir(path) {
@@ -951,13 +960,13 @@ impl CommandResources {
                     state.release_active(&key);
                 }
                 JournalEvent::ProducerSealed { producer } => {
-                    if state.active.iter().any(|key| key.0 == producer) {
+                    if state.active.iter().any(|key| key.producer == producer) {
                         return Err(io_error("producer was sealed with active commands"));
                     }
                     let retired = state
                         .entries
                         .keys()
-                        .filter(|key| key.0 == producer)
+                        .filter(|key| key.producer == producer)
                         .cloned()
                         .collect::<Vec<_>>();
                     for key in retired {
@@ -996,7 +1005,7 @@ impl CommandResources {
             })
             .collect::<Vec<_>>();
         for key in incomplete {
-            let directory = self.root.join(&key.0).join(&key.1);
+            let directory = self.root.join(&key.producer).join(&key.command);
             match std::fs::metadata(&directory) {
                 Ok(metadata) if metadata.is_dir() => {
                     state.retain_unissued(
@@ -1050,7 +1059,7 @@ impl CommandResources {
                     },
                 );
             } else {
-                tracing::warn!(actor = %key.0, command = %key.1,
+                tracing::warn!(actor = %key.producer, command = %key.command,
                     "fencing unpublished command launch during recovery");
             }
         }
@@ -1125,9 +1134,9 @@ impl CommandResources {
                 Ok(()) => {
                     let disposition = CommandResourceStatus::CancelledBeforeStart;
                     self.journal.lock().append(JournalEvent::Terminal {
-                        producer: key.0.clone(),
-                        actor: key.0.clone(),
-                        command: key.1.clone(),
+                        producer: key.producer.clone(),
+                        actor: key.producer.clone(),
+                        command: key.command.clone(),
                         disposition: disposition.clone(),
                     })?;
                     if state.entries.contains_key(&key) {
@@ -1161,9 +1170,9 @@ impl CommandResources {
         for key in unfinished {
             let disposition = CommandResourceStatus::CancelledBeforeStart;
             self.journal.lock().append(JournalEvent::Terminal {
-                producer: key.0.clone(),
-                actor: key.0.clone(),
-                command: key.1.clone(),
+                producer: key.producer.clone(),
+                actor: key.producer.clone(),
+                command: key.command.clone(),
                 disposition: disposition.clone(),
             })?;
             state.set_status(&key, disposition);
@@ -1300,13 +1309,13 @@ impl CommandResources {
             let commands = state
                 .entries
                 .keys()
-                .filter(|key| producers.contains(&key.0))
+                .filter(|key| producers.contains(&key.producer))
                 .cloned()
                 .collect::<Vec<_>>();
             (producers, commands)
         };
-        for (producer, command) in commands {
-            self.cancel(&producer, &command)?;
+        for key in commands {
+            self.cancel(&key.producer, &key.command)?;
         }
         self.observe();
         for producer in producers {
@@ -1460,7 +1469,7 @@ impl CommandResources {
             })?;
             state.producers.get_mut(producer).unwrap().state = ProducerState::Retiring;
         }
-        if state.active.iter().any(|key| key.0 == producer) {
+        if state.active.iter().any(|key| key.producer == producer) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "cannot seal a producer with active commands",
@@ -1469,7 +1478,7 @@ impl CommandResources {
         if state
             .entries
             .iter()
-            .any(|(key, entry)| key.0 == producer && entry.allocation.is_some())
+            .any(|(key, entry)| key.producer == producer && entry.allocation.is_some())
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
@@ -1487,8 +1496,10 @@ impl CommandResources {
             .entries
             .iter()
             .filter_map(|(key, entry)| {
-                (key.0 == producer && !state.active.contains(key) && entry.allocation.is_none())
-                    .then_some(key.clone())
+                (key.producer == producer
+                    && !state.active.contains(key)
+                    && entry.allocation.is_none())
+                .then_some(key.clone())
             })
             .collect::<Vec<_>>();
         for key in retired {
@@ -1557,18 +1568,18 @@ impl CommandResources {
                 .fold(0u64, |sum, bytes| sum.saturating_add(*bytes)),
         );
         while let Some((key, bytes)) = state.queue.next() {
-            if self.check_issuance(state, &key.0).is_err() {
+            if self.check_issuance(state, &key.producer).is_err() {
                 // Retired work remains in owner custody until retirement publishes its terminal event.
                 continue;
             }
             let configured = self.configure_command(&key, bytes);
             match configured {
                 Ok(directory) => {
-                    let allocation = format!("{}/{}", key.0, key.1);
+                    let allocation = format!("{}/{}", key.producer, key.command);
                     if let Err(error) = self.journal.lock().append(JournalEvent::Allocation {
-                        producer: key.0.clone(),
-                        actor: key.0.clone(),
-                        command: key.1.clone(),
+                        producer: key.producer.clone(),
+                        actor: key.producer.clone(),
+                        command: key.command.clone(),
                         requested_bytes: bytes,
                         allocation,
                     }) {
@@ -1602,9 +1613,9 @@ impl CommandResources {
                 Err(SetupFailure::Unallocated(error)) => {
                     state.release_active(&key);
                     let terminal = self.journal.lock().append(JournalEvent::Terminal {
-                        producer: key.0.clone(),
-                        actor: key.0.clone(),
-                        command: key.1.clone(),
+                        producer: key.producer.clone(),
+                        actor: key.producer.clone(),
+                        command: key.command.clone(),
                         disposition: CommandResourceStatus::CancelledBeforeStart,
                     });
                     state.set_status(
@@ -1653,9 +1664,9 @@ impl CommandResources {
             };
             let result = removed.and_then(|()| {
                 self.journal.lock().append(JournalEvent::Terminal {
-                    producer: key.0.clone(),
-                    actor: key.0.clone(),
-                    command: key.1.clone(),
+                    producer: key.producer.clone(),
+                    actor: key.producer.clone(),
+                    command: key.command.clone(),
                     disposition: CommandResourceStatus::CancelledBeforeStart,
                 })
             });
@@ -1687,8 +1698,8 @@ impl CommandResources {
         std::fs::remove_dir(directory)
     }
 
-    fn configure_command(&self, key: &Key, bytes: u64) -> Result<PathBuf, SetupFailure> {
-        let dir = self.actor_directory(&key.0)?.join(&key.1);
+    fn configure_command(&self, key: &CommandKey, bytes: u64) -> Result<PathBuf, SetupFailure> {
+        let dir = self.actor_directory(&key.producer)?.join(&key.command);
         std::fs::create_dir(&dir)?;
         #[cfg(test)]
         if let Some(control) = self.fail_next_control_write.lock().take() {
@@ -1912,7 +1923,7 @@ impl CommandResources {
         let active = state.active.iter().cloned().collect::<Vec<_>>();
         for key in &active {
             let Some(entry) = state.entries.get(key) else {
-                tracing::error!(actor = %key.0, command = %key.1,
+                tracing::error!(actor = %key.producer, command = %key.command,
                     "active command has no retained ownership entry");
                 continue;
             };
@@ -1970,9 +1981,9 @@ impl CommandResources {
                     CommandResourceStatus::Completed
                 };
                 self.journal.lock().append(JournalEvent::Terminal {
-                    producer: key.0.clone(),
-                    actor: key.0.clone(),
-                    command: key.1.clone(),
+                    producer: key.producer.clone(),
+                    actor: key.producer.clone(),
+                    command: key.command.clone(),
                     disposition: disposition.clone(),
                 })?;
                 state.set_status(key, disposition);
@@ -2306,7 +2317,7 @@ mod tests {
     fn acknowledgment_compacts_detail_and_sealing_fences_late_submissions() {
         let root = tempfile::tempdir().unwrap();
         let owner = owner(root.path());
-        let key = ("actor-1".into(), "command-1".into());
+        let key = validate_key("actor-1", "command-1").unwrap();
         owner.state.lock().insert_entry(
             key,
             Entry::new(CommandResourceStatus::Completed, Some(MIB)),
@@ -2691,7 +2702,7 @@ mod tests {
         assert_eq!(observation.retained_allocations, 1);
         assert_eq!(observation.cleanup_failures, 1);
         assert!(
-            owner.state.lock().entries[&(String::from("actor-1"), String::from("command-1"))]
+            owner.state.lock().entries[&validate_key("actor-1", "command-1").unwrap()]
                 .directory()
                 .is_some_and(|path| path.is_dir())
         );
@@ -2742,7 +2753,7 @@ mod tests {
             let mut state = owner.state.lock();
             for ordinal in 0..100_000 {
                 state.insert_entry(
-                    ("retired".into(), format!("command-{ordinal}")),
+                    validate_key("retired", &format!("command-{ordinal}")).unwrap(),
                     Entry::new(CommandResourceStatus::Completed, Some(MIB)),
                     false,
                 );
