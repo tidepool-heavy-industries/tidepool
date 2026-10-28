@@ -10,7 +10,7 @@ Earlier checkpoints and superseded handoffs remain in Git and retained evidence.
 
 Integration branch: `integration/g2-domain-runtime-20261023` in
 `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`.
-Latest tested joined source: `f976c9734242650e98d38dbe6a42afacbb5b82f8`.
+Latest tested joined source: `da3cd19cfff24cd7878efbed891a594f06dee750`.
 Bounded phase and cleanup joins pass the checks recorded below. Complete Task 1.3,
 remaining owner migrations and release qualification remain open.
 The original dispatch base `331c7ad23745662803a35000eacf1f0753d9cbdd` committed
@@ -31,6 +31,7 @@ Implementation authorization remains in effect.
 | Overlay command-resource consumer migration | `a534eed2e0285ff0f0bf0d0776dcb91f631b6d50` | Exact ignored OOM/COW case executes and passes through the public typed client; worker whole-node compilation and independent review passed |
 | Typed operator admission and request construction | `cea4f8aaa3457967e7e69df9db58d5eebe62a61b` | Independent source review; worker library/test/CLI compile and seven controls pass; three joined HTTP/input controls pass |
 | Checkpoint custody, retained World admission and mixed Bash receipts | `f976c9734242650e98d38dbe6a42afacbb5b82f8` | Twelve native cases pass: abnormal actor retirement, both actual delayed-child histories, four initial World admission controls, Active-frontier refusal/retirement, HOST counter rollback and three release/cancellation controls. One Haskell mixed-Bash leaf passes all 20 internal scenarios, including fresh QQ/Command with source-less selected Text |
+| Abort frame-owner drain | `da3cd19cfff24cd7878efbed891a594f06dee750` | New raw-scope regression and actual actor armed-hole-drop consumer pass 2/2 on integration; worker new control plus three adjacent refusal/owner controls pass 4/4. The baseline regression fails its intended assertion before the repair |
 
 Counts belong to those exact checkpoints, not a single accumulated release run.
 An earlier campaign retains one failed activation setup invocation using direct
@@ -54,7 +55,7 @@ and [additional acceptance index](/srv/swarm/evidence/inanna/g3-cleanup-20261028
 Five phase direct-consumer cases pass in [their separate record](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/direct-consumers-acceptance.json); these do not close the mixed-Bash failure.
 Two initial cleanup invocations selected zero tests because their full module names
 were wrong; those failures are retained and excluded from passing counts.
-The latest [joined acceptance index](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/retry/acceptance-index.json)
+The `f976c97342` [joined acceptance index](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/retry/acceptance-index.json)
 retains all four commands, twelve native case reports, their executable hashes,
 and the Haskell artifact hash observed during execution on the frozen source.
 Every native case reports confirmed compiler and process cleanup. Bounded physical
@@ -71,6 +72,21 @@ through its actual runtime capture owner and preserve all original assertions.
 The [independent cumulative review](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/runtime-cumulative-5a-review.md)
 records both the repair and the missed consumer; the original failed build remains
 in the evidence directory.
+
+Abort candidate `78108959b634f7196e771d1327a7968e1e503e81` joins at `da3cd19cff`.
+Its authentic baseline parks two frames, gives each a runtime-issued lexical
+lease, and makes each frame its lease's sole owner. Aborting one frame previously
+left that scope live after the frame and lease were gone. The repaired owner runs
+the existing custody reaper after reconciliation, preserving typed missing/double
+abort refusal and the sibling's frame/scope. The test inspects raw state before
+any observer checkout; it does not call a getter that performs cleanup.
+[Independent boundary review](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/prompt-reap/independent-boundary-review.md),
+[worker baseline/fix evidence](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/prompt-reap/artifacts-and-results.json)
+and [joined two-case acceptance](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/prompt-reap/joined/acceptance-index.json)
+retain exact artifacts and commands. Both joined cases report confirmed compiler
+and process cleanup. The actor case's observer checkouts establish narrow hole
+abort, not autonomous full-cell resource cleanup. This repair covers ordinary/error
+return from abort, not observer unwind, reentry or transitive fixed-point draining.
 The phase [merge review](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/merge-review.md),
 `build.log` and `sourceboot.log` retain exact join evidence. The initial failed assertion compared full `pprOriginalBindings` availability with
 optimized Core demand. The test now compares independently traced finalized Core
@@ -130,6 +146,17 @@ Existing uncertain source-custody vectors need an owning count in the final
 post-zero drain proof; carrier pins alone do not qualify session removal. See
 [residency adjudication](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/residency-settlement-adjudication.md).
 
+The [Task 2.3 frontier trace](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/task23-frontier-review.md)
+confirms that an isolated new cell-terminal guard would duplicate ownership:
+the shared Task 2.2 lifecycle, continuation token and ordinary abandonment
+authority are still missing. Its bounded abort lead is now repaired as above.
+Broader reentry retains operation-local owners across different calls; additionally,
+`classify_parked` invokes a retirement observer before installing its successor's
+resident record. A generic reap-on-unwind wrapper is not accepted. That source
+finding needs a genuine panic history and a reviewed custody transfer boundary.
+The next central tranche must join the shared authority to a real task/drop
+consumer, preserving existing checkpoint claims and terminal-operation receipts.
+
 Workers retain separate checkouts and mechanism ownership. The compiler inventory
 writer does not edit phase/HPT functions or ExactHydration; the phase writer owns
 those functions. Active runtime capture and actor cleanup interfaces must join
@@ -182,7 +209,9 @@ carry independent uncertainty.
    phase/runtime joins additionally transport selected phase homes and captured
    binding proofs, distinguish unrelated revision changes from relevant mutations,
    and preserve independent checkpoint token/capsule lifetimes through actual
-   delayed-child completion. Sealed inventory and full cleanup remain unfinished.
+   delayed-child completion. Abort additionally runs the existing custody drain
+   after frame-owner release, before ordinary/error return. Sealed inventory and
+   full cleanup remain unfinished.
 2. **Which competing decision routes disappeared?** Exact Rust Source selectors,
    duplicate terminal lookup, typed-error downcast/control-flow detours and bounded
    tuple/parallel-map routes have been removed in accepted parcels. Compiler standing
@@ -191,7 +220,8 @@ carry independent uncertainty.
    records above, stale/foreign refusal pairs, actual rooted boot receipts, three
    old-order mutants, and the phase worker's genuine separately compiled conflicting
    dependency. The latest frozen source executes twelve native cases and one
-   mixed-Bash leaf with twenty internal scenarios. Worker evidence remains
+   mixed-Bash leaf with twenty internal scenarios; the later abort checkpoint
+   passes two joined cases after a genuine baseline failure. Worker evidence remains
    identified separately from joined execution.
 4. **What remains runtime-checked or unproven?** Authority/epoch/hash/allocation checks
    remain necessary. Foreign-edge fallback, nonempty TYPE enrichment, unlisted-home
