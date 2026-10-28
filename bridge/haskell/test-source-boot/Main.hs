@@ -7,7 +7,7 @@ import CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptId
 import CompilerRequestTest (checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries)
 import BoundedReadTest (boundedReadChecks)
 import RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldCellAdmissionParse, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries)
-import RequestInputsTest (compilerServiceBootBoundaries, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash)
+import RequestInputsTest (compilerServiceBootBoundaries, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws)
 import RequestInputsTest (bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage)
 import RequestInputsTest (worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections)
 import SourceBootFixtureSupport (withTiming, withScratch)
@@ -66,6 +66,8 @@ tests = testGroup "source-boot"
   , testCase "World interface-only canonical body survives source relocation and cold reuse" worldCanonicalOriginalReuse
   , testCase "World carried imports keep exact types and global Names without source" worldCarriedImportTypes
   , testCase "World carried literal Bash keeps its original quoter without source" worldCarriedLiteralBash
+  , testCase "World Bash selected inputs survive mixed disk sources" worldBashMixedInputs
+  , testCase "World physical source provenance is root-order independent" worldImportProvenanceLaws
   , testCase "bounded World rejection diagnostics" worldRejectionDiagnosticBoundaries
   , testCase "bounded artifact reads" boundedReadChecks
   , testCase "resident source summary continuation" sourceSummaryContinuation
@@ -129,6 +131,7 @@ tests = testGroup "source-boot"
   , testCase "package finder history isolation" packageFinderHistoryIsolation
   , testCase "compiler boot state survives END without HOME publication" compilerBootStateIsolation
   , testCase "lazy SOURCE backedge follows the current target after END" lazySourceBackedge
+  , testCase "two-boot warm targets preserve ordinary memo homes" twoBootWarmTarget
   , testCase "candidate deferral preserves selected source memo HOME" candidateDeferredMemoHome
   , testCase "candidate deferral reties selected SOURCE memo backedge" candidateDeferredSourceBackedge
   , testCase "candidate deferral reties acyclic transitive SOURCE memo backedges" candidateDeferredAcyclicSourceBackedge

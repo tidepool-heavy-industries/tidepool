@@ -101,6 +101,7 @@ library tidepool-extract-internal
     Tidepool.FinalizedModuleArtifacts
     Tidepool.FinalizedCore
     Tidepool.GhcPipeline
+    Tidepool.WorldImportBasis
     Tidepool.ExactHydration
     Tidepool.ArtifactBytes
     Tidepool.RequestInputs
@@ -155,7 +156,8 @@ library tidepool-extract-internal
     Tidepool.TurnSource
     Tidepool.ImportSyntax
     Tidepool.ImportAdmission
-  other-modules:   Tidepool.FinalizedModule.Internal
+  other-modules:   Tidepool.ExactHydration.Phase.Internal
+                   Tidepool.FinalizedModule.Internal
                    Tidepool.ImportSyntax.Internal
                    Tidepool.ImportAdmission.Internal
                    Tidepool.CheckedCell.Internal

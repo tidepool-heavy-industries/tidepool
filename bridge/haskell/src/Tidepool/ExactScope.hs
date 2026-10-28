@@ -31,14 +31,13 @@ module Tidepool.ExactScope
   , originalGroupFromProjected, originalGroupFromCandidate
   , WorldInputFacts, CapturedWorldSources, WorldSourceRoot
   , WorldBinding, WorldBindingRow, worldInputsBindingScope, worldInputsBindings
-  , WorldSourceClosureEntry(..)
   , WorldTypeClosureEntry, readWorldTypeInputs, mergeWorldTypeInputs
   , worldTypeEntryArtifact, worldTypeEntryVerifiedInterface, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, worldTypeEntryInterfaceBody, worldTypeCanonicalInterfaceAdmission
   , VerifiedWorldDeclarationSurface, hydrateWorldDeclarationInputs
   , verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, verifiedWorldDeclarationTypeInputs
   , worldBindingSymbol, worldBindingSessionVar, worldBindingScope, worldBindingGeneration, worldBindingRow
   , worldBindingRowInterface, worldBindingCertifiedArtifact, worldBindingCompilerReceipt, worldBindingRowFactCID
-  , worldBindingInterfaceArtifact, readWorldBindingInputs, worldHasSelectedSource, worldHasSelectedPrimary, readWorldSourceInputs
+  , worldBindingInterfaceArtifact, readWorldBindingInputs, worldHasSelectedSource, worldHasSelectedPrimary
   , WorldCellOperandInputs, WorldCellOperandExposure(..), readWorldCellOperandWithOwner
   , worldCellOperandExposure, worldCellOperandBinding, worldCellOperandInterface
   , worldCellOperandBody, worldCellOperandPackages, worldCellOperandTypes, worldCellOperandCapturedInputs
@@ -2333,16 +2332,6 @@ worldDeclarationInterface (WorldDeclarationSurface (ScopeInterfaceInput (artifac
 worldDeclarationExports :: WorldDeclarationSurface -> [DeclarationExport]
 worldDeclarationExports (WorldDeclarationSurface _ exports) = exports
 
--- One demanded Context row carries its sealed interface bytes, canonical proof,
--- decoded interface and package evidence together. Consumers borrow this
--- collection rather than rejoining parallel maps by owner.
-data WorldSourceClosureEntry = WorldSourceClosureEntry
-  { worldSourceEntryArtifact :: ExactIfaceArtifact
-  , worldSourceEntryProof :: CanonicalInterfaceProof
-  , worldSourceEntryInterface :: ModIface
-  , worldSourceEntryPackages :: PackageImportEvidence
-  }
-
 -- Current occurrence selection is distinct from the referenced row's owner.
 -- In particular, a reexport's defining SymbolIdentity need not name that row.
 data WorldBinding = WorldBinding
@@ -2727,28 +2716,6 @@ worldHasSelectedSource facts key = case Map.lookup key (worldPrimarySelected (wo
 
 -- Resolve only demanded selected primary owners and their exact TYPE closure.
 -- This is canonical source/type custody; Original/native execution remains a
--- distinct consumer. No universe inventory or historical base-row scan occurs.
-readWorldSourceInputs :: ExactInputOwner -> HscEnv -> WorldInputFacts -> [InterfaceOwner]
-  -> IO (Either String (Map.Map InterfaceOwner WorldSourceClosureEntry,
-      Map.Map InterfaceOwner WorldTypeClosureEntry))
-readWorldSourceInputs owner env facts roots
-  | any (not . worldHasSelectedSource facts) roots =
-      pure (Left "demanded source lacks its exact source Context association")
-  | otherwise = do
-      closure <- readWorldTypeInputs owner env facts roots
-      pure $ do
-        entries <- closure
-        let sources = Map.mapMaybe sourceEntry entries
-        unless (all (`Map.member` sources) roots)
-          (Left "demanded Context source lost its canonical proof")
-        pure (sources,entries)
-  where
-    sourceEntry entry = case worldTypeEntryEvidence entry of
-      ModuleInterfaceEvidence proof | isSourceOriginal (canonicalOrigin proof) ->
-        Just (WorldSourceClosureEntry (worldTypeEntryArtifact entry) proof
-          (worldTypeEntryInterface entry) (worldTypeEntryPackages entry))
-      _ -> Nothing
-
 -- Conservative backing charge: receiving allowances count every retained
 -- encoded body/path, even when a separate world happens to have equal bytes.
 -- Equal seals alone do not establish physical sharing between acquisitions.

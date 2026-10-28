@@ -68,13 +68,15 @@ import GHC.Core.InstEnv (instEnvElts, is_cls_nm, is_dfun_name)
 import GHC.Core.Predicate (getClassPredTys_maybe)
 import GHC.Tc.Utils.TcType (tcSplitSigmaTy)
 import GHC.Builtin.Types (liftedTypeKind)
-import GHC.Types.Var (mkTyVar, VarBndr(..))
+import GHC.Core (maybeUnfoldingTemplate)
+import GHC.Core.FVs (exprSomeFreeVarsList)
+import GHC.Types.Var (mkTyVar, VarBndr(..), isId)
 import GHC.Types.Name.Occurrence (mkTyVarOcc, mkVarOcc)
 import GHC.Types.SrcLoc (noSrcSpan)
 import Language.Haskell.Syntax.Specificity (ForAllTyFlag(..), Specificity(..))
-import GHC.Types.Id (idName, idType, setIdName)
+import GHC.Types.Id (idName, idType, setIdName, realIdUnfolding, isDataConWorkId_maybe)
 import GHC.Types.Literal (Literal(..), LitNumType(..))
-import GHC.Types.Name (getOccString, nameOccName, nameSrcSpan, nameUnique, mkExternalName, mkInternalName)
+import GHC.Types.Name (nameModule_maybe, getOccString, nameOccName, nameSrcSpan, nameUnique, mkExternalName, mkInternalName)
 import GHC.Types.Avail (availNames)
 import GHC.Types.TypeEnv (typeEnvIds)
 import GHC.Types.Unique.Supply (mkSplitUniqSupply, takeUniqFromSupply)
@@ -201,7 +203,9 @@ import Tidepool.ExactHydration
   , runExactInterfaceOperation, readCheckedValueImportAuthority, readExactIfaceArtifacts, hydrateExactScope
   , readVerifiedExactIfaceClosure, readVerifiedExactIfaceClosureWithCheckedValues
   , selectVerifiedExactInterfaces, selectVerifiedValueInterfaces, checkedValueImportAuthorityFromVerified
-  , selectCapturedInterfaceInputs, hydrateInterfaceInputs, hydratedClosureAsCapturedInputs, hydratedExactInputs, InterfaceInputFailure(..)
+  , selectCapturedInterfaceInputs, hydrateInterfaceInputs, hydratedClosureAsCapturedInputs, hydratedExactInputs, hydratedExactEnvironment, InterfaceInputFailure(..)
+  , captureCompletedInterfaceInputs, emptyHydratedInterfaceClosure, hydratedInterfaceProduct
+  , retainInstalledInterfaceInputs
   , captureProtectedTemplateImports, renderProtectedTemplateImports
   , generatedScaffoldRecipeWithProtectedImports
   , generatedScaffoldRecipeWithImportRendering
@@ -219,7 +223,7 @@ import Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces
   , pprFinalizedModules, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprAcceptedCandidates
   , preparedCandidateOriginal, preparedCandidateProof, prBinds, prHscEnv, prCanonicalInterfaceAdmissions, prResultType, prWarnings
-  , prTargetTcGblEnv, CheckedEnvironmentResult(..)
+  , prTargetTcGblEnv, prInjectedSessionInterfaces, CheckedEnvironmentResult(..)
   , preparedFreshDependencies, preparedExactCompilation, preparedHomeRequirements
   , finalizedTidyGuts, FinalizedExecutionFailure(..)
   , retainedCompilerArtifactClosure, retainedCompilerInterface
@@ -239,7 +243,7 @@ import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..)
   , packageImportRootWithin, validatePackageImportRootWithin)
 import Tidepool.PreparedStg (pmModule, pmCoverage, pmBindings, pmOriginalTopNames, pmYieldSites, pmSiteRejections)
 import Tidepool.FatIface (readPackageInterface)
-import Tidepool.Session (SessionScope(..), emptySessionScope)
+import Tidepool.Session (SessionScope(..), emptySessionScope, capturedSessionCompilerProduct, injectSessionScopeWithCaptures, renderSessionModule)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
 import Tidepool.SessionArtifacts (mkBoundBinders, parseValModule, emitHostBindingInterface)
 import Tidepool.DeclarationJoin (HostBindingInterfaceInput(..), BindingInterfacePurpose(..)
@@ -804,6 +808,10 @@ checkedValueTypeClosure effects = withScratch $ \work -> do
   unless (case hydratedClosureAsCapturedInputs (hydratedExactInputs rawOwner) of
       Left InterfaceUnownedThinHome{} -> True; _ -> False) $
     fail "raw thin TYPE selection acquired a completed checked owner"
+  refusedThin <- try (void (retainInstalledInterfaceInputs
+    (hydratedExactEnvironment rawOwner) (hydratedExactInputs rawOwner))) :: IO (Either InterfaceInputFailure ())
+  unless (refusedThin == Left (InterfaceUnownedThinHome (exactUnit alias,exactModule alias))) $
+    fail "completed retention accepted an unowned thin TYPE row"
   checkedAlias <- admitCheckedInspectionScope base includes [alias]
   ownedClosure <- readScopedInterfaceClosure environment checkedAlias
     [iface | (iface,_,_) <- scopeInterfaces checkedAlias] (scopeValueInterfaces checkedAlias) >>= either fail pure
@@ -867,6 +875,36 @@ checkedValueTypeClosure effects = withScratch $ \work -> do
           (Just scope {ssExactScope=Just (scopeManifestPath capture)}) consumerPath includes Nothing
         unless (fmap renderType (crResultType checked) == Just "Command") $
           fail "dependency-ordered command value injection changed its captured type"
+        -- Force actual retained bodies after the checked Session phase, including
+        -- a constructor representation reached through the dependent unfolding.
+        -- Printing an Id or comparing its Name does not force this lazy knot.
+        commandHome <- maybe (fail "checked phase lost Command TYPE home") pure
+          (lookupHpt (hsc_HPT (crHscEnv checked)) (mkModuleName "Tidepool.Command.Types"))
+        command <- case [identifier | identifier <- typeEnvIds (md_types (hm_details commandHome))
+            , getOccString identifier == "bashCommand"] of
+          [identifier] -> pure identifier
+          _ -> fail "checked phase lost bashCommand's captured Id"
+        let inspect seen [] = pure seen
+            inspect seen (identifier:pending)
+              | idName identifier `Set.member` seen = inspect seen pending
+              | otherwise = do
+                  let reached = Set.insert (idName identifier) seen
+                  case isDataConWorkId_maybe identifier of
+                    Just constructor | getOccString constructor == "CommandSpec" -> do
+                      unless (length (DC.dataConOrigArgTys constructor) == 6) $
+                        fail "dependent command unfolding retained an abstract or stale CommandSpec"
+                      inspect reached pending
+                    _ -> case maybeUnfoldingTemplate (realIdUnfolding identifier) of
+                      Nothing -> inspect reached pending
+                      Just body -> inspect reached
+                        ([dependency | dependency <- exprSomeFreeVarsList isId body
+                          , Just owner <- [nameModule_maybe (idName dependency)]
+                          , moduleUnit owner == stringToUnit "main"] ++ pending)
+        reached <- inspect Set.empty [command]
+        unless (any (\name -> getOccString name == "CommandSpec"
+            && fmap (moduleNameString . moduleName) (nameModule_maybe name) == Just "Tidepool.Effects.Core")
+            (Set.toList reached)) $
+          fail "checked phase did not force the dependent command constructor unfolding"
         after <- receipts
         receiptPath <- case Set.toList (Set.fromList after `Set.difference` Set.fromList before) of
           [directory] -> pure (receiptDirectory </> directory </> "receipt.cbor")
@@ -5975,6 +6013,54 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
               && Map.member (mkModuleName "CheckedValueConsumer") (pprFinalizedModules result)
               && counterValues "transaction_reused_source_products" diagnostics == [0]) $
             fail "legacy isolation did not compile and finalize its real native dependency"
+          let completed = pprPipelineResult result
+              environment = prHscEnv completed
+          captured <- case prInjectedSessionInterfaces completed of
+            [capture] -> pure capture
+            _ -> fail "legacy value did not retain exactly its actual injected allocation"
+          let (_,captureHome) = capturedSessionCompilerProduct captured
+          unless (mi_iface_hash (mi_final_exts (hm_iface captureHome)) /= fingerprint0) $
+            fail "legacy ordinary value control did not produce its nonzero interface hash"
+          closure <- captureCompletedInterfaceInputs environment emptyHydratedInterfaceClosure [(value,captured)] []
+          retained <- retainInstalledInterfaceInputs environment closure
+          let key = (exactUnit value,exactModule value)
+              absent = hscUpdateHPT (filterHpt ((/= mi_module (hm_iface captureHome)) . mi_module . hm_iface)) environment
+              requireFailure label expected action = do
+                outcome <- try (void action) :: IO (Either InterfaceInputFailure ())
+                unless (outcome == Left expected) (fail (label ++ ": " ++ show outcome))
+              requireInt label selected = do
+                (_,selectedHome) <- either fail pure (hydratedInterfaceProduct selected value)
+                unless ([renderType (idType identifier) | identifier <- typeEnvIds (md_types (hm_details selectedHome))
+                    , getOccString identifier == "x"] == ["Int"]) $
+                  fail (label ++ " changed the retained nonzero legacy value's actual type")
+          requireInt "strict retention" retained
+          -- Deliberate raw-HPT corruption is a boundary control, not a claim
+          -- that a production transition publishes this substituted details knot.
+          unrelated <- maybe (fail "details control lost its genuine consumer home") pure
+            (lookupHpt (hsc_HPT environment) (mkModuleName "CheckedValueConsumer"))
+          let substituted = captureHome {hm_details=hm_details unrelated}
+              substitutedEnvironment = hscUpdateHPT
+                (\table -> addToHpt table (renderSessionModule valueOwner) substituted) environment
+          unless (null [identifier | identifier <- typeEnvIds (md_types (hm_details substituted))
+              , getOccString identifier == "x"]) $
+            fail "details corruption control retained the captured value's semantic table"
+          requireFailure "retention accepted deliberately substituted Session details" (InterfacePhaseHomeConflict key)
+            (retainInstalledInterfaceInputs substitutedEnvironment closure)
+          requireFailure "retention installed a missing capture" (InterfaceHydratedHomeMissing key)
+            (retainInstalledInterfaceInputs absent closure)
+          completedInputs <- either throwIO pure (hydratedClosureAsCapturedInputs closure)
+          installed <- hydrateInterfaceInputs absent completedInputs
+          requireInt "generic completed acquisition" installed
+          (replacement,_) <- injectSessionScopeWithCaptures scope absent
+          replacementHome <- maybe (fail "reinjection control lost its actual home") pure
+            (lookupHpt (hsc_HPT replacement) (renderSessionModule valueOwner))
+          unless (mi_iface_hash (mi_final_exts (hm_iface replacementHome))
+              == mi_iface_hash (mi_final_exts (hm_iface captureHome))) $
+            fail "reinjection control changed bytes instead of the compiler allocation"
+          requireFailure "retention accepted another same-hash capture allocation" (InterfacePhaseHomeConflict key)
+            (retainInstalledInterfaceInputs replacement closure)
+          requireFailure "generic acquisition replaced another captured allocation" (InterfacePhaseHomeConflict key)
+            (hydrateInterfaceInputs replacement completedInputs)
         refuse session = sourceFailureDiagnostics (native session) >>= \case
           Left diagnostics | any (\diagnostic -> sourceDiagnosticAt consumer "Bool" diagnostic
               && "Int" `isInfixOf` dMessage diagnostic) diagnostics -> pure ()
@@ -7787,6 +7873,73 @@ lazySourceBackedge = withTiming $ withScratch $ \work -> do
   -- An independently booted compiler supplies the changed-source oracle.
   withResidentCompilerScopes [work] $ \runScope ->
     runScope (pure ()) (\scope -> completed "independent cold SOURCE backedge" 0 scope >>= field "independent cold" boolTy)
+
+-- Two real boot backedges leave an ordinary memo owner visible as a boot
+-- dependency during Make. Each target gets an independently seeded history;
+-- choosing a target from timing output would assume its load order is stable.
+twoBootWarmTarget :: IO ()
+twoBootWarmTarget = withTiming $
+  forM_ [("TwoBootA","TwoBootB",intTy),("TwoBootB","TwoBootA",boolTy)] $
+    \(targetName,dependencyName,resultType) -> withScratch $ \work -> do
+      let files = ["TwoBootA.hs","TwoBootA.hs-boot","TwoBootB.hs","TwoBootB.hs-boot","TwoBootEntry.hs"]
+          fixture file = "test-source-boot/fixtures" </> file
+          compile file scope = scopedCompile scope (PreparedProducts Nothing) Set.empty GeneralCompile
+            Nothing (work </> file) [work] Nothing
+          homes prepared = forM ["TwoBootA","TwoBootB"] $ \name ->
+            maybe (fail ("two-boot completion lost " ++ name)) pure
+              (lookupHpt (hsc_HPT (prHscEnv (pprPipelineResult prepared))) (mkModuleName name))
+          field label exported expected home = do
+            identifier <- case [value | value <- typeEnvIds (md_types (hm_details home))
+                , getOccString value == exported] of
+              [value] -> pure value
+              _ -> fail (label ++ ": two-boot HOME lost exported " ++ exported)
+            actual <- case splitFunTys (idType identifier) of
+              ([argument],_) | Just (owner,[]) <- splitTyConApp_maybe (scaledThing argument)
+                , [constructor] <- tyConDataCons owner
+                , [payload] <- DC.dataConOrigArgTys constructor -> pure (scaledThing payload)
+              _ -> fail (label ++ ": two-boot HOME retained an abstract boot TyCon for " ++ exported)
+            unless (eqType actual expected) $
+              fail (label ++ ": two-boot HOME retained the wrong payload for " ++ exported
+                ++ ": " ++ renderType actual)
+          fields label retained = case retained of
+            [homeA,homeB] -> do
+              field label "fromB" boolTy homeA
+              field label "fromA" intTy homeB
+            _ -> fail (label ++ ": two-boot completion changed its owner count")
+          frontend decision name diagnostics = any (\line -> all (`isInfixOf` line)
+            ["\"stage\":\"source_frontend\"","\"decision\":\"" ++ decision ++ "\""
+            ,"\"module\":\"" ++ name ++ "\""]) (lines diagnostics)
+          complete label expected file scope = do
+            hPutStrLn stderr ("two-boot request starting: " ++ label)
+            (prepared,diagnostics) <- captureDiagnostics (compile file scope)
+            unless (null (pprAcceptedCandidates prepared)
+                && counterValues "transaction_reused_source_products" diagnostics == [expected]
+                && dependencyCacheSafe (preparedFreshDependencies prepared)
+                && dependencySelectionComplete (preparedFreshDependencies prepared)) $
+              fail (label ++ ": two-boot request lost its genuine memo/source premise: " ++ diagnostics)
+            pure (prepared,diagnostics)
+      forM_ files $ \file -> copyFile (fixture file) (work </> file)
+      originalBytes <- mapM (BS.readFile . (work </>)) files
+      withResidentCompilerScopes [work] $ \runScope -> do
+        cold <- runScope (pure ()) $ \scope -> do
+          (prepared,diagnostics) <- complete ("cold Entry for " ++ targetName) 0 "TwoBootEntry.hs" scope
+          unless (all (\name -> frontend "work" name diagnostics) ["TwoBootA","TwoBootB"]) $
+            fail ("two-boot seed did not compile both ordinary owners: " ++ diagnostics)
+          homes prepared
+        -- Observe actual returned HPT details after END, rather than the
+        -- finalized product map or the restoration helper's classification.
+        fields ("cold retained for " ++ targetName) cold
+        currentBytes <- mapM (BS.readFile . (work </>)) files
+        unless (currentBytes == originalBytes) (fail "two-boot fixture changed before warm request")
+        warm <- runScope (pure ()) $ \scope -> do
+          (prepared,diagnostics) <- complete ("warm " ++ targetName) 1 (targetName ++ ".hs") scope
+          unless (frontend "work" targetName diagnostics && frontend "hit" dependencyName diagnostics
+              && not (frontend "work" dependencyName diagnostics)
+              && maybe False (`eqType` resultType) (prResultType (pprPipelineResult prepared))) $
+            fail ("warm " ++ targetName ++ ": two-boot target/memo frontier differs: " ++ diagnostics)
+          homes prepared
+        fields ("warm " ++ targetName) warm
+        fields ("cold after warm " ++ targetName) cold
 
 -- Deferring an accepted candidate also defers its source importers from Make.
 -- A validated importer memo must remain installed when the deferred graph is

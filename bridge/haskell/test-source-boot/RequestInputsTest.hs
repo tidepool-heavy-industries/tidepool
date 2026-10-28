@@ -2,12 +2,15 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (pprNativeInputBasis, pprAcceptedCandidates)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
+import Tidepool.WorldImportBasis
+  ( SourcelessDemandScope(..), PhysicalSourceDemandScope(..), WorldImportCandidate(..), WorldImportPath(..)
+  , classifyWorldImportScopes, reachedWorldImportKeys, mergeWorldImportCandidates )
 import Tidepool.Identity (nameSymbolIdentity)
 
 import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, bracket, bracketOnError, onException, fromException, throwIO, try, finally, mask)
@@ -31,7 +34,7 @@ import qualified Data.Text.Encoding as TE
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getModificationTime, getPermissions, getTemporaryDirectory, listDirectory, makeAbsolute, removeFile, removeDirectory, setPermissions, Permissions(..))
 import System.Posix.Files (createSymbolicLink)
-import System.FilePath ((</>), takeDirectory, makeRelative, takeExtension)
+import System.FilePath ((</>), takeDirectory, makeRelative, takeExtension, dropExtension, pathSeparator)
 import System.IO (hClose, hFlush, hGetLine, hPutStrLn, openTempFile, Handle, stderr, stdin, stdout, utf8, BufferMode(NoBuffering), hGetEncoding, hGetBuffering, hSetEncoding, hSetBuffering, hSetBinaryMode)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Foreign.C.String (CString, withCString)
@@ -47,7 +50,7 @@ import GHC.IO.Encoding.Types (BufferCodec(BufferCodec), TextEncoding(TextEncodin
 import System.Timeout (timeout)
 import Test.QuickCheck
 import Test.QuickCheck.Random (mkQCGen)
-import GHC.Driver.Env (HscEnv(..), hsc_HPT)
+import GHC.Driver.Env (HscEnv(..), hsc_HPT, hscUpdateHPT)
 import GHC (getSession, setSession
   , Ghc, GhcPs, ParsedModule(..), Target(..), guessTarget, setTargets, depanal, parseModule
   , ms_mod_name, ms_hspp_opts, ms_textual_imps, ms_srcimps)
@@ -61,6 +64,7 @@ import GHC.Parser.Annotation (getLocA)
 import GHC.LanguageExtensions.Type (Extension(ImplicitPrelude))
 import GHC.Hs (HsModule(..), ImportDecl(..), ImportDeclQualifiedStyle(..), ImportListInterpretation(..), IE(..), IEWrappedName(..))
 import GHC.Types.Name.Reader (rdrNameOcc)
+import GHC.Types.Name.Cache (NameCache(..))
 import GHC.Types.SrcLoc (GenLocated(..), SrcSpan(..), mkRealSrcLoc, unLoc, getLoc, getBufSpan)
 import GHC.Unit.Module.Graph (ModuleGraphNode(..), mgModSummaries')
 import GHC.Data.ShortText qualified as PackageText
@@ -70,26 +74,35 @@ import GHC.Unit.Finder (FindResult(..), findImportedModule)
 import GHC.Types.PkgQual (PkgQual(..))
 import GHC.Unit.Info (unitImportDirs, unitLibraryDirs, unitLibraryDynDirs, unitIncludeDirs)
 import GHC.Types.Unique.Map (mapUniqMap)
-import GHC.Tc.Types (tcg_mod)
+import GHC.Tc.Types (tcg_mod, tcg_dus)
 import GHC.Types.TypeEnv (typeEnvIds, typeEnvTyCons)
 import GHC.Types.Avail (availNames)
 import GHC.Core.TyCon (tyConName, tyConDataCons)
 import GHC.Core.DataCon (dataConName, dataConOrigArgTys)
 import GHC.Core.Multiplicity (scaledThing)
 import GHC.Core.TyCo.Compare (eqType)
-import GHC.Builtin.Types (intTy)
-import GHC.Types.Var (varName)
+import GHC.Core.Ppr ()
+import GHC.Core (flattenBinds, maybeUnfoldingTemplate)
+import GHC.Core.FVs (exprSomeFreeVars)
+import GHC.Unit.Module.ModGuts (cg_binds)
+import GHC.Unit.Module.Location (ml_hs_file)
+import GHC.Utils.Outputable (ppr, showSDocUnsafe)
+import GHC.Builtin.Types (intTy, boolTy)
+import GHC.Types.Var (varName, isId)
+import GHC.Types.Id (realIdUnfolding, isDataConWorkId_maybe)
+import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Types.Name (nameModule_maybe, nameOccName)
+import GHC.Types.Name.Set (allUses, elemNameSet)
 import GHC.Types.Name.Occurrence (occNameString)
-import GHC.Unit.Home.ModInfo (lookupHpt, hm_details, hm_iface)
-import GHC.Unit.Module.ModIface (mi_exports)
+import GHC.Unit.Home.ModInfo (lookupHpt, addToHpt, hm_details, hm_iface)
+import GHC.Unit.Module.ModIface (mi_exports, mi_module)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Driver.Session (DynFlags, importPaths, xopt)
 import GHC.Driver.Env (hsc_units)
 import Control.Monad.IO.Class (liftIO)
 import GHC.Unit.Finder (initFinderCache, addModuleToFinder)
 import GHC.Unit.Finder.Types (FinderCache(..))
-import GHC.Unit.Module (mkModule, mkModuleName)
+import GHC.Unit.Module (mkModule, mkModuleName, moduleUnit)
 import GHC.Unit.Module.Location (ml_hi_file)
 import GHC.Unit.Types (stringToUnit, GenWithIsBoot(..))
 import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
@@ -101,12 +114,13 @@ import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..) )
 import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifact(..), hydrateExactScope
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
-  , generatedTypedSegmentRecipeWithImportRendering)
+  , generatedTypedSegmentRecipeWithImportRendering, hydratedExactInterfaces, hydratedInterfaceProduct
+  , hydratedExactEnvironment, bindHydratedInterfacePhase, InterfaceInputFailure(..))
 import Tidepool.DeclarationJoin (DeclarationExport(..), ExportIdentity(..), interfaceExports, encodeDeclarationExports, normalizeDeclarationExports)
 import Tidepool.ExactScope
   ( ExactScope, SourceSelectedOriginals(..), scopeManifestPath, scopeRequestSha256
   , scopeInterfaces, scopeModuleInterfaceProofs, scopeProducerSha256, scopeProducts, ExactProduct(..)
-  , canonicalCertificatePath, canonicalCertificateSha256, canonicalCoreArtifact
+  , canonicalCertificatePath, canonicalCertificateSha256, canonicalCoreArtifact, canonicalInterfaceInput, canonicalSourceImports, canonicalSourceSha256
   , CanonicalInterfaceProof, bindCanonicalProofInputs, captureCanonicalProofs, CanonicalInterfaceUse(..)
   , canonicalCorePath, canonicalCoreSha256, readExactScope, revalidateExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
@@ -121,7 +135,7 @@ import Tidepool.ExactScope
   , readWorldSuccessorWithOwner, worldSuccessorFacts, worldSuccessorChangedAliases
   , readWorldBindingInputs, worldBindingSymbol, worldBindingRow, worldBindingRowFactCID, worldBindingRowInterface
   , readWorldCellOperandWithOwner, worldCellOperandInterface, worldCellOperandTypes, worldCellOperandBinding, mergeWorldTypeInputs
-  , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldSourceInputs, WorldSourceClosureEntry(..), readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, WorldInputsFailure(..), WorldInputsFailureCause(..) )
+  , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, ExactInterfaceEvidence(..), canonicalOrigin, isSourceOriginal, hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, WorldInputsFailure(..), WorldInputsFailureCause(..) )
 import Tidepool.FatIface (readPackageInterface)
 import Tidepool.CompilerRequest (withBoundCompilerRequest, runBoundWorldQuery, runBoundWorldCellPlan, boundWorldCellPreparation
   , prepareWorldCell, commitPreparedWorldDependencies
@@ -136,17 +150,18 @@ import Tidepool.ExtractRequest
 import Tidepool.TypedSegment (typedSegmentPlanItems, TypedItemPlan(..), TypedItemBody(..))
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), CompilePurpose(..), pprPipelineResult, prHscEnv, runPipelineSessionSelected
-  , scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
+  , scopedCompile, scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
   , completedCompilerWorldStage, CompilerRecoveryCaches(..), withCompiledWorldStage
   , completedCompilerResult, completedCompilerWorldCompletion, worldCompilerCompletionInputs
-  , worldCellExactImports, worldCellTypeInterfaces, worldCellSourceSelection, pprOriginalBindings, pprOriginalReferences
+  , worldCellExactImports, worldCellTypeInterfaces, worldCellSelectedInterfaces, worldCellSourceSelection, pprOriginalBindings, pprOriginalReferences
   , heldWorldCellStagePath, heldWorldCellStageTypedSource, heldWorldCellStageOriginal
   , heldWorldCellQuestion, heldWorldCellPlan, heldWorldCellSlots
   , WorldCellRefusal(..), CompilerTransactionFailure(..), emitWorldAcquisitionRejection
-  , pprReuseContext, pprModules, pprProductInterfaces, preparedSegmentProducts, prTargetTcGblEnv
+  , pprReuseContext, pprModules, pprProductInterfaces, pprFinalizedModules, preparedSegmentProducts, prTargetTcGblEnv
   , preparedExactCompilation, preparedFreshDependencies
   , withResidentCompilerScopes, scopedRunGhc )
 import Tidepool.ExecutionSchema (SymbolIdentity(..), ProjectedGroup(..))
+import Tidepool.FinalizedModule (finalizedTidyGuts)
 import Tidepool.PlannedDeclaration (plannedModule)
 import Tidepool.ImportSyntax
   ( CapturedImportSyntax, captureImportSyntax, capturedImportOccurrences
@@ -168,7 +183,7 @@ import Tidepool.OwnedInputTransport (OriginalInputKind(..), inputImageDigest, in
 import Tidepool.OwnedInputTransport qualified as Transport
 import Tidepool.Session (SessionScope(..), emptySessionScope, SessionModule(..), SessionModuleKind(..), Generation(..), scaffoldTargetName
   , capturedSessionInterface, capturedSessionInterfaceEvidence)
-import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), writeGenuineMetadataScope, writeGenuineCandidateManifestFor, writeGenuineAuthoredDeclarationScope, writeGenuineExecutionScope, writeGenuineExecutionScopeWithContext, writeGenuineMetadataScopeWithContext, writeGenuinePublishedScopeWithContext)
+import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), capturedPreparedNames, writeGenuineMetadataScope, writeGenuineCandidateManifestFor, writeGenuineAuthoredDeclarationScope, writeGenuineExecutionScope, writeGenuineExecutionScopeWithContext, writeGenuineMetadataScopeWithContext, writeGenuinePublishedScopeWithContext)
 import Tidepool.ModuleCandidates (readModuleCandidates, candidateModule, candidateGroups, candidateExecutionSource)
 import Tidepool.Test.CandidateCodec (CandidateCodecCase(..), writeCandidateCodecFixture)
 import Tidepool.Test.FixturePacket (PacketProducer(..), completedPacketOutput, newPacketDirectory, runPacketProducer, issueCodecFixturePacket)
@@ -189,7 +204,7 @@ import Tidepool.StageNativeInventory (NativeInventoryError(..))
 import Tidepool.ConstructorIdentity (issuedConstructorIdentity)
 import Tidepool.EffectSchema qualified as Effect
 import Tidepool.PreparedStg (newPreparedBodyCache, pmModule, pmIdentityResolver, filterPreparedBindings)
-import Tidepool.DiagJson (InputRejection(..))
+import Tidepool.DiagJson (Diag(..), InputRejection(..))
 import Tidepool.SessionArtifacts (prepareTypedSegmentSessionBindings, typedSegmentSessionEnvironment
   , typedSegmentSessionGlobals, typedSegmentSessionInterfaces, resolveTypedSegmentBindings
   , resolvedTypedItemOrdinal, resolvedTypedItemBinders, resolvedTypedItemInterface)
@@ -1639,13 +1654,16 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
     unless (length (prologueImports (cellPlanPrologue lexicalPlan)) == length orderedImports)
       (liftIO (fail "cell lexical parser lost complete published import statements"))
     owner <- liftIO newExactInputOwner
-    (admitted,types) <- liftIO (readWorldSourceInputs owner environment original selectedOwners) >>= either (liftIO . fail) pure
-    unless (Map.keysSet admitted == Set.fromList selectedOwners
-        && Map.keysSet types == Map.keysSet admitted
-        && all (\(key,entry) -> (exactUnit (worldSourceEntryArtifact entry),exactModule (worldSourceEntryArtifact entry)) == key)
-             (Map.toList admitted))
+    types <- liftIO (readWorldTypeInputs owner environment original selectedOwners) >>= either (liftIO . fail) pure
+    unless (Set.fromList selectedOwners `Set.isSubsetOf` Map.keysSet types
+        && all (\key -> case Map.lookup key types of
+          Just entry | (exactUnit (worldTypeEntryArtifact entry),exactModule (worldTypeEntryArtifact entry)) == key ->
+            case worldTypeEntryEvidence entry of
+              ModuleInterfaceEvidence proof -> isSourceOriginal (canonicalOrigin proof)
+              _ -> False
+          _ -> False) selectedOwners)
       (liftIO (fail "demanded primary source input lost its genuine canonical/interface/package owners"))
-    missing <- liftIO (readWorldSourceInputs owner environment original [("main","NeverSelectedInContext")])
+    missing <- liftIO (readWorldTypeInputs owner environment original [("main","NeverSelectedInContext")])
     case missing of
       Left _ -> pure ()
       Right _ -> liftIO (fail "demanded primary source input invented an unselected association")
@@ -1960,13 +1978,14 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
   withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
     environment <- getSession
     owner <- liftIO newExactInputOwner
-    captured <- liftIO (readWorldSourceInputs owner environment aliased selectedOwners)
+    captured <- liftIO (readWorldTypeInputs owner environment aliased selectedOwners)
     case captured of
       Left reason -> liftIO (fail ("captured package/owning-interface authentication failed for absent receiving aliases: " ++ reason))
-      Right (closure,_) -> unless
-        (Map.keysSet closure == Set.fromList selectedOwners
-          && all (\(key,entry) -> (exactUnit (worldSourceEntryArtifact entry),exactModule (worldSourceEntryArtifact entry)) == key)
-               (Map.toList closure))
+      Right closure -> unless
+        (Set.fromList selectedOwners `Set.isSubsetOf` Map.keysSet closure
+          && all (\key -> case Map.lookup key closure of
+            Just entry -> (exactUnit (worldTypeEntryArtifact entry),exactModule (worldTypeEntryArtifact entry)) == key
+            Nothing -> False) selectedOwners)
         (liftIO (fail "captured package authentication lost a demanded owner after alias relocation"))
   where
     unsigned (TInt value) | value >= 0 = pure (toInteger value)
@@ -2179,6 +2198,36 @@ worldFixtureReachableBlocks roots pairs = do
   pure (Map.toAscList (Map.restrictKeys available selected))
 
 -- Mutation data only: positive content addresses always come from Materializer.
+-- Deliberately malformed decoder DATA: remove one TYPE association from an
+-- already admitted issuer parcel. Remaining binding facts and byte custody are
+-- unchanged; the structural HAMT writer does not issue a compiler selection.
+omitBashTypePrimary :: FilePath -> String -> BS.ByteString -> IO BS.ByteString
+omitBashTypePrimary work omitted parcel = do
+  (context,primary,rows,durable,pairs,lexicalRoot) <- decode parcel >>= \term -> case term of
+    TList [context,TBytes primary,TList rows,durable,TList entries,lexicalRoot] -> do
+      pairs <- forM entries $ \entry -> case entry of
+        TList [TBytes cid,TBytes body] -> pure (cid,body)
+        _ -> fail "Bash TYPE control needs genuine block pairs"
+      pure (context,primary,rows,durable,pairs,lexicalRoot)
+    _ -> fail "Bash TYPE control needs a genuine issuer parcel"
+  original <- worldFixtureHamtRows pairs primary
+  remaining <- fmap concat $ forM original $ \(owner,reference) -> do
+    unit <- worldFixtureField "unit" owner
+    name <- worldFixtureField "module" owner
+    cid <- worldFixtureLink reference
+    pure [TList [unit,name,TBytes cid] | (unit,name) /= (TString "main",TString (T.pack omitted))]
+  unless (length remaining + 1 == length original) (fail "Bash TYPE control omitted another owner count")
+  path <- issueCodecFixturePacket work "world-primary-maps.cbor" (encode
+    (TList [TString "TPCODECFIXTURE1",TString "world-primary-maps",TList [TList [TList remaining]]]))
+  (root,added) <- BS.readFile path >>= decode >>= \term -> case term of
+    TList [TList [TBytes root,TList entries]] -> pure (root,entries)
+    _ -> fail "Bash TYPE control needs one canonical malformed map"
+  let retainedRows = [row | row@(TList [TList (TString unit:TString name:_),_]) <- rows
+        , (unit,name) /= ("main",T.pack omitted)]
+      blockEntries = [TList [TBytes cid,TBytes body] | (cid,body) <- pairs]
+  unless (length retainedRows + 1 == length rows) (fail "Bash TYPE control removed another transport-row count")
+  pure (encode (TList [context,TBytes root,TList retainedRows,durable,TList (added ++ blockEntries),lexicalRoot]))
+
 worldFixtureCID :: BS.ByteString -> IO BS.ByteString
 worldFixtureCID body = do
   digestBytes <- hexBytes (show (Crypto.hash body :: Crypto.Digest Crypto.Blake2b_256))
@@ -2554,20 +2603,130 @@ withCapturedWorldContext use = withTiming $ withScratch $ \work ->
 -- The lower compiler probe intentionally stops before certification; it tests
 -- TYPE/Name preservation, never executable readiness or exchange permissions.
 worldCarriedImportTypes :: IO ()
-worldCarriedImportTypes = worldCarriedImportFixture False
+worldCarriedImportTypes = worldCarriedImportFixture CarriedTypeCase
 
 worldCarriedLiteralBash :: IO ()
-worldCarriedLiteralBash = worldCarriedImportFixture True
+worldCarriedLiteralBash = worldCarriedImportFixture CarriedBashCase
 
-worldCarriedImportFixture :: Bool -> IO ()
-worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
+worldBashMixedInputs :: IO ()
+worldBashMixedInputs = worldCarriedImportFixture MixedBashInputsCase
+
+data CarriedImportFixtureCase = CarriedTypeCase | CarriedBashCase | MixedBashInputsCase
+  deriving (Eq)
+
+worldImportProvenanceLaws :: IO ()
+worldImportProvenanceLaws = do
+  let parent = ("main","P")
+      child = ("main","C")
+      other = ("main","Q")
+      physicalOnly = Map.fromList
+        [(parent,WorldImportPhysical [child]),(child,WorldImportSourceless [])]
+      typeOwners = Set.fromList [parent,child]
+      physicalScopes = Map.singleton parent GraphDemandedSourceCandidate
+      physicalRoots = [(PhysicalParentClosureCandidate,parent)]
+  scopes <- either fail pure (classifyWorldImportScopes physicalRoots physicalOnly)
+  unless (Map.lookup child scopes == Just PhysicalParentClosureCandidate)
+    (fail "physical parent's source-less child acquired independent lexical scope")
+  case reachedWorldImportKeys (Just (Set.singleton child)) typeOwners physicalOnly scopes physicalScopes of
+    Left reason | "unauthorized source-less home import" `isInfixOf` reason -> pure ()
+    _ -> fail "unrooted F -> C source-less import acquired physical parent authority"
+  reached <- either fail pure (reachedWorldImportKeys (Just typeOwners) typeOwners
+    physicalOnly scopes physicalScopes)
+  unless (reached == Set.fromList [parent,child])
+    (fail "F -> P -> C plus F -> C lost admitted physical-parent closure")
+  let shared = Map.insert other (WorldImportSourceless [child]) physicalOnly
+      reasons = [(PhysicalParentClosureCandidate,parent),(RecipeOrLexicalClosureCandidate,other)]
+  first <- either fail pure (classifyWorldImportScopes reasons shared)
+  reversed <- either fail pure (classifyWorldImportScopes (reverse reasons) shared)
+  unless (first == reversed && Map.lookup child first == Just RecipeOrLexicalClosureCandidate)
+    (fail "World source provenance depends on root traversal order")
+
+-- This model uses the fixture's real certificate identities and canonical
+-- adjacency. Its unit source payload never enters production admission.
+worldImportCandidateMergeLaws :: ExactScope -> IO (Map.Map (String,String) (ExactIfaceArtifact,CanonicalInterfaceProof,[(String,String)]))
+worldImportCandidateMergeLaws scope = do
+  let parent = ("main","Tidepool.Effects.Core")
+      child = ("main","Tidepool.Duration")
+      visit known [] = pure known
+      visit known (key:pending)
+        | Map.member key known = visit known pending
+        | otherwise = do
+            proof <- maybe (fail ("merge law lacks genuine proof: " ++ show key)) pure
+              (Map.lookup key (scopeModuleInterfaceProofs scope))
+            imports <- maybe (fail "merge law requires a genuine SourceOriginal") pure (canonicalSourceImports proof)
+            unless (all (\(_,_,boot,_) -> not boot) imports) (fail "merge law unexpectedly reached a boot edge")
+            let (artifact,_,_) = canonicalInterfaceInput proof
+                edges = Set.toAscList (Set.fromList [(unit,name) | (_,name,_,Just unit) <- imports])
+            visit (Map.insert key (artifact,proof,edges) known) (edges ++ pending)
+  rows <- visit Map.empty [parent]
+  unless (Map.member child rows) (fail "merge law lost the real physical-parent child edge")
+  let source key reason = case Map.lookup key rows of
+        Just (artifact,proof,edges) -> AdmittedSourcelessOriginal reason artifact proof edges
+        Nothing -> error "genuine merge model lost its closed owner"
+      physical reason = case Map.lookup parent rows of
+        Just (artifact,proof,edges) -> PhysicalWorldImportCandidate reason artifact proof () edges
+        Nothing -> error "genuine merge model lost its parent"
+      base = Map.insert parent (physical GraphDemandedSourceCandidate)
+        (Map.mapWithKey (\key _ -> source key PhysicalParentClosureCandidate) rows)
+      sourceScopes = Map.fromList [(key,PhysicalParentClosureCandidate) | key <- Map.keys rows,key /= parent]
+      physicalScopes = Map.singleton parent GraphDemandedSourceCandidate
+      graph candidate = case candidate of
+        AdmittedSourcelessOriginal _ _ _ edges -> WorldImportSourceless edges
+        PhysicalWorldImportCandidate _ _ _ _ edges -> WorldImportPhysical edges
+        AdmittedDeclarationFacade _ -> WorldImportFacade
+      scopes candidates = (Map.mapMaybe (\candidate -> case candidate of
+          AdmittedSourcelessOriginal reason _ _ _ -> Just reason; _ -> Nothing) candidates,
+        Map.mapMaybe (\candidate -> case candidate of
+          PhysicalWorldImportCandidate reason _ _ _ _ -> Just reason; _ -> Nothing) candidates)
+      closure roots = close Set.empty roots
+        where
+          close seen [] = seen
+          close seen (key:pending)
+            | key `Set.member` seen = close seen pending
+            | otherwise = case Map.lookup key rows of
+                Just (_,_,edges) -> close (Set.insert key seen) (edges ++ pending)
+                Nothing -> error "genuine merge closure is incomplete"
+      requireOutcome candidates expectedScopes roots expectedReached = do
+        unless (scopes candidates == expectedScopes) (fail "merge changed the complete source/physical authority rosters")
+        reached <- either fail pure (reachedWorldImportKeys (Just roots) (Map.keysSet rows)
+          (Map.map graph candidates) (fst (scopes candidates)) (snd (scopes candidates)))
+        unless (reached == expectedReached) (fail "merge changed the complete reached authority closure")
+      cases = [(Map.singleton child (source child RecipeOrLexicalClosureCandidate)
+                ,(Map.insert child RecipeOrLexicalClosureCandidate sourceScopes,physicalScopes)
+                ,Set.singleton child,closure [child])
+              ,(Map.singleton child (source child DirectLexicalImportRoot)
+                ,(Map.insert child DirectLexicalImportRoot sourceScopes,physicalScopes)
+                ,Set.empty,closure [child])
+              ,(Map.singleton parent (physical DirectHeaderSourceRoot)
+                ,(sourceScopes,Map.singleton parent DirectHeaderSourceRoot)
+                ,Set.singleton child,closure [parent])]
+  forM_ cases $ \(added,expected,roots,reached) ->
+    forM_ [(base,added),(added,base)] $ \(left,right) -> do
+      merged <- either fail pure (mergeWorldImportCandidates left right)
+      requireOutcome merged expected roots reached
+  let parentSourceless = Map.singleton parent (source parent RecipeOrLexicalClosureCandidate)
+  keptPhysical <- either fail pure (mergeWorldImportCandidates base parentSourceless)
+  requireOutcome keptPhysical (sourceScopes,physicalScopes) (Set.singleton parent) (closure [parent])
+  keptSourceless <- either fail pure (mergeWorldImportCandidates parentSourceless base)
+  requireOutcome keptSourceless (Map.insert parent RecipeOrLexicalClosureCandidate sourceScopes,Map.empty)
+    (Set.singleton parent) (closure [parent])
+  putStrLn "World merge laws: both orders preserve complete scope rosters and reached authority"
+  pure rows
+
+data BashInputOutcome = BashInputAccepted | BashInputUnsupported
+  | BashInputNativeRefused String | BashInputTypeRefused String | BashInputSourceRefused String
+  | BashInputUnrootedRefused
+  deriving (Eq)
+
+worldCarriedImportFixture :: CarriedImportFixtureCase -> IO ()
+worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
   bracket (newIORef []) (\owners -> readIORef owners >>= mapM_ hClose) $ \handles -> do
-    let rootA = work </> "producer"
+    let literalBash = fixtureCase /= CarriedTypeCase
+        rootA = work </> "producer"
         rootB = work </> "consumer"
         definingNames = ["CanonicalPartial", "CanonicalPartialConsumer"]
         facadeNames = ["CanonicalPartialFacade", "CanonicalPartialFacadeAgain"]
-        bashOwners = ["Tidepool.Command.Types", "Tidepool.Data.Text"]
-        bashSources = ["Tidepool/QQ/Bash.hs"]
+        bashSources = ["Tidepool/QQ/Bash.hs","Tidepool/Command/Types.hs","Tidepool/Data/Text.hs"]
         names = definingNames ++ facadeNames
         carriedLine = "import qualified CanonicalPartialFacadeAgain"
         observation = unlines
@@ -2595,11 +2754,8 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
     mapM_ (createDirectoryIfMissing True) [rootA,rootB]
     forM_ definingNames $ \name -> copyFile ("test-source-boot/fixtures" </> name ++ ".hs") (rootA </> name ++ ".hs")
     writeFile (rootA </> "CanonicalPartialFacade.hs") $ if literalBash then unlines
-      ["module CanonicalPartialFacade (module CanonicalPartialConsumer, bash, retainedCommand) where"
-      ,"import CanonicalPartialConsumer", "import Tidepool.QQ.Bash (bash)"
-      ,"import qualified Tidepool.Command.Types as Command"
-      ,"import qualified Tidepool.Data.Text as Text"
-      ,"retainedCommand = Command.bashCommand (Text.pack \"literal producer\")"]
+      ["module CanonicalPartialFacade (module CanonicalPartialConsumer, bash) where"
+      ,"import CanonicalPartialConsumer", "import Tidepool.QQ.Bash (bash)"]
       else unlines ["module CanonicalPartialFacade (module CanonicalPartialConsumer) where"
         ,"import CanonicalPartialConsumer"]
     writeFile (rootA </> "CanonicalPartialFacadeAgain.hs") $ unlines
@@ -2609,10 +2765,32 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
       (fail "missing declared literal Bash library source") pure
     effectsRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
       (fail "missing declared effect source") pure
-    original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
-      Nothing (rootA </> "CanonicalPartialFacadeAgain.hs") (if literalBash then [rootA,libraryRoot,effectsRoot] else [rootA]) Nothing
-    fixture <- capturePreparedFixture rootA original
-    (scopePath,parcel) <- writeGenuineExecutionScopeWithContext (names ++ if literalBash then bashOwners else []) names rootA fixture
+    (scopePath,parcel,originalCapture) <- if literalBash then do
+      let target = rootA </> "PublishedBashConsumer.hs"
+          publicationWork = work </> "published-bash"
+      createDirectory publicationWork
+      writeFile target $ unlines
+        ["module PublishedBashConsumer (__prepared) where"
+        ,"import qualified CanonicalPartialFacadeAgain"
+        ,"__prepared :: Int"
+        ,"__prepared = CanonicalPartialFacadeAgain.usePartial 1"]
+      requireUserError "published Bash work/source overlap"
+        "published fixture work must be outside its captured include roots" $
+        writeGenuinePublishedScopeWithContext
+          (FixtureCompilerInput {fixtureWorkRoot=rootA,fixtureSourcePath=target
+            ,fixtureIncludeRoots=[rootA,libraryRoot,effectsRoot]})
+          "PublishedBashConsumer" "__prepared" ["CanonicalPartialFacadeAgain"]
+      (scope,context) <- writeGenuinePublishedScopeWithContext
+        (FixtureCompilerInput {fixtureWorkRoot=publicationWork,fixtureSourcePath=target
+          ,fixtureIncludeRoots=[rootA,libraryRoot,effectsRoot]})
+        "PublishedBashConsumer" "__prepared" ["CanonicalPartialFacadeAgain"]
+      pure (scope,context,Nothing)
+    else do
+      original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+        Nothing (rootA </> "CanonicalPartialFacadeAgain.hs") [rootA] Nothing
+      fixture <- capturePreparedFixture rootA original
+      (scope,context) <- writeGenuineExecutionScopeWithContext names names rootA fixture
+      pure (scope,context,Just (prHscEnv (pprPipelineResult original),fixture))
     scope <- readExactScope scopePath >>= either fail pure
     producer <- rawWorldHex (scopeProducerSha256 scope)
     profile <- rawWorldHex rootedProfileIdentity
@@ -2632,7 +2810,10 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
           | name <- "CanonicalPartialConsumer" : facadeNames]
     unless (all (/= Nothing) selectedReferences && Set.size (Set.fromList selectedReferences) == 3)
       (fail "reexport fixture omitted distinct defining/facade Original associations")
-    sourceBasisConcurrency facts (prHscEnv (pprPipelineResult original))
+    forM_ originalCapture $ \(environment,_) -> sourceBasisConcurrency facts environment
+    when literalBash $ forM_ ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"] $ \name ->
+      unless (isJust (worldOriginalReferenceFor facts (mkModule (stringToUnit "main") (mkModuleName name))))
+        (fail ("genuine Published Bash route omitted its selected Original: " ++ name))
     unless (all (\root -> all (\name -> not (Map.member (name ++ ".hs") (worldSourceFiles root))) names)
         (worldSourceRoots (worldInputsSources facts)))
       (fail "source-less World import fixture accidentally captured producer sources")
@@ -2640,6 +2821,7 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
         (worldSourceRoots (worldInputsSources facts)))
       (fail "literal Bash retained-source control accidentally captured audited provider source")
     operandSelection <- if literalBash then pure Nothing else do
+      environment <- maybe (fail "ordinary operand control lacks its compiler capture") (pure . fst) originalCapture
       operandPacket <- newPacketDirectory work "carried-operand-fixture"
       BS.writeFile (operandPacket </> "request.cbor")
         (encode (TList [TString "TPSOURCEBOOTHISTORICALVALUETYPE1"]))
@@ -2654,7 +2836,7 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
             body = encode sealed
             digest = SHA.hash body
         BS.writeFile operandPath body
-        admitted <- readWorldCellOperandWithOwner owner (prHscEnv (pprPipelineResult original)) facts operandPath digest
+        admitted <- readWorldCellOperandWithOwner owner environment facts operandPath digest
         let artifact = worldCellOperandInterface admitted
             leaf = (exactUnit artifact,exactModule artifact)
             types = worldCellOperandTypes admitted
@@ -2692,7 +2874,38 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
             unless (fmap sum (capturedDiagnosticCounterValues counterEvidence counter) == Just 0)
               (fail ("TYPE-only carried import demanded Core or lacked complete evidence: " ++ counter))
           when literalBash $ forM_ [("literal-bash-cold",119),("literal-bash-warm",120)] $ \(label,generation) -> do
-            quoted <- compileDeclaration compiler facts reference rootB template Nothing label generation
+            quoted <- compileDeclarationWith (\completed -> do
+              let prepared = completedCompilerResult completed
+                  pipeline = pprPipelineResult prepared
+                  environment = prHscEnv pipeline
+                  uses = allUses (tcg_dus (prTargetTcGblEnv pipeline))
+                  bindings = pprOriginalBindings prepared
+                  references = pprOriginalReferences prepared
+                  core = concatMap (cg_binds . finalizedTidyGuts) (Map.elems (pprFinalizedModules prepared))
+              -- Lowering registers the exact recipe Names even when ordinary
+              -- optimization later replaces the calls with helpers or bodies.
+              forM_ [("Tidepool.QQ.Bash","bash"),("Tidepool.Command.Types","bashCommand"),("Tidepool.Data.Text","pack")] $ \(owner,occurrence) -> do
+                home <- maybe (fail "literal Bash type uses lost their selected interface") pure
+                  (lookupHpt (hsc_HPT environment) (mkModuleName owner))
+                case [name | name <- concatMap availNames (mi_exports (hm_iface home))
+                    , nameModule_maybe name == Just (mkModule (stringToUnit "main") (mkModuleName owner))
+                    , occNameString (nameOccName name) == occurrence] of
+                  [name] | name `elemNameSet` uses -> pure ()
+                  _ -> fail ("literal Bash lowering lost its exact recipe type use: " ++ owner ++ "." ++ occurrence)
+              let commandOwner = mkModule (stringToUnit "main") (mkModuleName "Tidepool.Command.Types")
+                  commandNames = Set.fromList [varName identifier | (_,body) <- flattenBinds core
+                    , identifier <- nonDetEltsUniqSet (exprSomeFreeVars isId body)
+                    , nameModule_maybe (varName identifier) == Just commandOwner]
+                  boundCommands = Map.keysSet (Map.filter ((== "Tidepool.Command.Types") . symbolModule) bindings)
+              unless (commandNames == boundCommands)
+                (fail ("literal Bash optimized Core and native command references disagree; actual="
+                  ++ show (take 32 (Map.elems bindings)) ++ "; final-core=" ++ take 8192 (showSDocUnsafe (ppr core))))
+              forM_ (Map.toList bindings) $ \(name,identity) ->
+                case (Map.lookup identity references,nameModule_maybe name >>= worldOriginalReferenceFor facts) of
+                  (Just actual,Just expected) | actual == expected -> pure ()
+                  _ -> fail "literal Bash optimized dependency lost its exact selected Original"
+              putStrLn (label ++ ": exact recipe type uses=3; optimized originals=" ++ show (Map.elems bindings)))
+              compiler facts reference rootB template Nothing label generation
               "retainedLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
             unless (isJust (completedCompilerWorldCompletion quoted))
               (fail "source-less literal Bash lost its completed World owner")
@@ -2810,7 +3023,8 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
                 bytes = encode exposed
                 selectedOperand = WorldCellOperandRequest descriptor (SHA.hash bytes)
             BS.writeFile descriptor bytes
-            selected <- readWorldCellOperandWithOwner owner (prHscEnv (pprPipelineResult original)) facts descriptor (SHA.hash bytes)
+            environment <- maybe (fail "ordinary operand control lacks its compiler capture") (pure . fst) originalCapture
+            selected <- readWorldCellOperandWithOwner owner environment facts descriptor (SHA.hash bytes)
             let aliasTemplate = unlines [if line == "{{CELL_DECLS}}"
                   then "class TidepoolCellExpression value where { __tidepoolCellExpression :: value -> Eff '[] () }\n"
                     ++ "instance TidepoolCellExpression Int where { __tidepoolCellExpression value = value `seq` pure () }\n"
@@ -2818,6 +3032,7 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
                   else line | line <- lines operandTemplate]
             forM_ [("plain",packetPath,facts,""),("source",sourcePath,sourceFacts,"import CanonicalPartialConsumer\n")] $
               \(label,selectedPath,selectedFacts,imports) -> runScope (pure ()) $ \compiler -> do
+                hPutStrLn stderr ("carried operand source control starting: " ++ label ++ "-" ++ alias)
                 reference <- scopedEnsureWorld compiler (ExactInputsRequest (worldInputsIdentity selectedFacts)
                   (CompleteExactInputs selectedPath)) >>= requireReady
                 let directory = sourceRoot </> (label ++ "-" ++ alias)
@@ -2883,45 +3098,132 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
                   mapM_ (commitPreparedWorldDependencies request) completed
           -- Canonical TYPE dependencies remain authenticated inputs while a
           -- fresh source module crosses prologue, declaration and execution.
-          let memoRoot = rootB </> "source-memo"
-              freshSource = BS8.unlines
-                ["module CarriedFreshSource where", "import CanonicalPartialFacadeAgain ()"
-                ,"freshCall :: Int -> Int", "freshCall value = value + 1"]
-          createDirectory memoRoot
-          (_,typeParcel) <- writeGenuineMetadataScopeWithContext
-            [last facadeNames] [last facadeNames] rootA fixture
-          memoParcel <- lexical [carriedLine] typeParcel
-          (memoPath,_) <- writeWorldCellAdmissionPacketWithSources handles memoRoot producer profile memoParcel
-            [("CarriedFreshSource.hs",freshSource)]
-          memoOwner <- newExactInputOwner
-          memoFacts <- readWorldInputsWithOwner memoOwner memoPath
-          runScope (pure ()) $ \compiler -> do
-            memoReference <- scopedEnsureWorld compiler
-              (ExactInputsRequest (worldInputsIdentity memoFacts) (CompleteExactInputs memoPath)) >>= requireReady
-            let source = unlines ["import CarriedFreshSource", "retainedMemo value = freshCall value"
-                  ,"let memoAnswer = retainedMemo 7"]
-                recipe = WorldCellRecipe source template []
-                directory = memoRoot </> "stages"
-            createDirectory directory
-            planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity memoFacts)
-              memoReference recipe Nothing (directory </> "plan.cbor"))]
-            plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
-              >=> finishCompletion) runBoundWorldCellPlan
-            let question = WorldCellPrepareRequest (worldInputsIdentity memoFacts) memoReference recipe Nothing plan
-                  (BS.replicate 32 24) 141 [(0,PlannedPrologue 141),(1,PlannedDeclaration 142),(2,PlannedBind 143)]
-                  directory (directory </> "prepared.cbor")
-            args <- decodeWorldArgs [WorldCellPrepare question]
-            (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
-              (completed,counters,diagnostics) <- captureDiagnosticsWithCounters
-                [("world.cell.source_frontends.main:CarriedFreshSource",32)
-                ,("world.cell.prior_source_preparations",128)] (prepareWorldCell request)
-              completions <- either (fail . (("carried source memo refused: " ++) . show)) pure completed
-                `onException` hPutStrLn stderr diagnostics
-              unless (length completions == 3
-                  && fmap sum (capturedDiagnosticCounterValues counters "world.cell.source_frontends.main:CarriedFreshSource") == Just 1
-                  && maybe False ((> 0) . sum) (capturedDiagnosticCounterValues counters "world.cell.prior_source_preparations"))
-                (fail ("carried source did not retain and reuse its completed source version: " ++ diagnostics))
-              mapM_ (commitPreparedWorldDependencies request) completions
+          forM_ originalCapture $ \(_,fixture) -> do
+            let memoRoot = rootB </> "source-memo"
+                freshSource = BS8.unlines
+                  ["module CarriedFreshSource where", "import CanonicalPartialFacadeAgain ()"
+                  ,"data FreshToken = FreshToken Int"
+                  ,"{-# INLINE freshCall #-}","freshCall :: Int -> FreshToken"
+                  ,"freshCall value = FreshToken (value + 1)"
+                  ,"freshResult :: FreshToken -> Int","freshResult (FreshToken value) = value"]
+            createDirectory memoRoot
+            (_,typeParcel) <- writeGenuineMetadataScopeWithContext
+              [last facadeNames] [last facadeNames] rootA fixture
+            memoParcel <- lexical [carriedLine] typeParcel
+            (memoPath,_) <- writeWorldCellAdmissionPacketWithSources handles memoRoot producer profile memoParcel
+              [("CarriedFreshSource.hs",freshSource)]
+            memoOwner <- newExactInputOwner
+            memoFacts <- readWorldInputsWithOwner memoOwner memoPath
+            runScope (pure ()) $ \compiler -> do
+              hPutStrLn stderr "carried source memo control starting"
+              memoReference <- scopedEnsureWorld compiler
+                (ExactInputsRequest (worldInputsIdentity memoFacts) (CompleteExactInputs memoPath)) >>= requireReady
+              let source = unlines ["import CarriedFreshSource", "{-# INLINE retainedMemo #-}"
+                    ,"retainedMemo value = freshCall value","let memoAnswer = freshResult (retainedMemo 7)"]
+                  recipe = WorldCellRecipe source template []
+                  directory = memoRoot </> "stages"
+              createDirectory directory
+              planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity memoFacts)
+                memoReference recipe Nothing (directory </> "plan.cbor"))]
+              plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
+                >=> finishCompletion) runBoundWorldCellPlan
+              let question = WorldCellPrepareRequest (worldInputsIdentity memoFacts) memoReference recipe Nothing plan
+                    (BS.replicate 32 24) 141 [(0,PlannedPrologue 141),(1,PlannedDeclaration 142),(2,PlannedBind 143)]
+                    directory (directory </> "prepared.cbor")
+              args <- decodeWorldArgs [WorldCellPrepare question]
+              selectedPrefix <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
+                (completed,counters,diagnostics) <- captureDiagnosticsWithCounters
+                  [("world.cell.source_frontends.main:CarriedFreshSource",32)
+                  ,("world.cell.prior_source_preparations",128)
+                  ,("phase_hydration.available_pre_knot_missing.main:CarriedFreshSource",128)] (prepareWorldCell request)
+                completions <- either (fail . (("carried source memo refused: " ++) . show)) pure completed
+                  `onException` hPutStrLn stderr diagnostics
+                unless (length completions == 3
+                    && fmap sum (capturedDiagnosticCounterValues counters "world.cell.source_frontends.main:CarriedFreshSource") == Just 1
+                    && maybe False ((> 0) . sum) (capturedDiagnosticCounterValues counters "world.cell.prior_source_preparations"))
+                  (fail ("carried source did not retain and reuse its completed source version: " ++ diagnostics))
+                missing <- maybe (fail "completed prefix did not report its available ordinary source selection") pure
+                  (capturedDiagnosticCounterValues counters "phase_hydration.available_pre_knot_missing.main:CarriedFreshSource")
+                unless (sum missing > 0) (fail "completed ordinary source was not selected from an absent Available home")
+                selectedInputs <- maybe (fail "completed prefix observation lost its real World inputs") pure
+                  (preparedCompilationWorldInputs (last completions))
+                let selected = worldCellSelectedInterfaces selectedInputs
+                    retainedOwner = mkModule (stringToUnit "main") (mkModuleName "Tidepool.Session.Lib.G142")
+                artifact <- case [artifact | (artifact,home) <- hydratedExactInterfaces selected
+                    , mi_module (hm_iface home) == retainedOwner] of
+                  [actual] -> pure actual
+                  _ -> fail "completed prefix lacks its unique selected main:Tidepool.Session.Lib.G142"
+                (_,home) <- either fail pure (hydratedInterfaceProduct selected artifact)
+                identifier <- case [value | value <- typeEnvIds (md_types (hm_details home))
+                    , occNameString (nameOccName (varName value)) == "retainedMemo"] of
+                  [actual] -> pure actual
+                  _ -> fail "completed prefix main:Tidepool.Session.Lib.G142 lacks retainedMemo"
+                unless (isJust (maybeUnfoldingTemplate (realIdUnfolding identifier)))
+                  (fail "completed prefix main:Tidepool.Session.Lib.G142.retainedMemo lacks its dependent INLINE unfolding")
+                let inspect seen [] = pure seen
+                    inspect seen (value:pending)
+                      | varName value `Set.member` seen = inspect seen pending
+                      | otherwise = do
+                          let reached = Set.insert (varName value) seen
+                          case isDataConWorkId_maybe value of
+                            Just constructor | occNameString (nameOccName (dataConName constructor)) == "FreshToken" -> do
+                              unless (fmap (moduleNameString . moduleName) (nameModule_maybe (dataConName constructor)) == Just "CarriedFreshSource"
+                                && case map scaledThing (dataConOrigArgTys constructor) of
+                                  [field] -> eqType field intTy
+                                  _ -> False)
+                                (fail "completed prefix dependent unfolding has stale main:CarriedFreshSource.FreshToken fields")
+                              inspect reached pending
+                            _ -> case maybeUnfoldingTemplate (realIdUnfolding value) of
+                              Nothing -> inspect reached pending
+                              Just body -> inspect reached
+                                ([dependency | dependency <- nonDetEltsUniqSet (exprSomeFreeVars isId body)
+                                  , Just owner <- [nameModule_maybe (varName dependency)]
+                                  , moduleUnit owner == stringToUnit "main"] ++ pending)
+                reached <- inspect Set.empty [identifier]
+                unless (any (\name -> occNameString (nameOccName name) == "FreshToken"
+                    && fmap (moduleNameString . moduleName) (nameModule_maybe name) == Just "CarriedFreshSource") (Set.toList reached))
+                  (fail "completed prefix main:Tidepool.Session.Lib.G142.retainedMemo did not force FreshToken(Int)")
+                hPutStrLn stderr ("completed prefix unfolding: main:Tidepool.Session.Lib.G142.retainedMemo -> main:CarriedFreshSource.FreshToken(Int); absent Available home selections=" ++ show (sum missing))
+                mapM_ (commitPreparedWorldDependencies request) completions
+                pure selected
+              let changedRoot = memoRoot </> "changed-current-dependency"
+                  changedPath = changedRoot </> "CarriedFreshSource.hs"
+              createDirectory changedRoot
+              writeFile changedPath (unlines
+                ["module CarriedFreshSource where","data FreshToken = FreshToken Bool"
+                ,"freshCall :: Int -> FreshToken","freshCall value = FreshToken (value > 0)"
+                ,"freshResult :: FreshToken -> Int","freshResult (FreshToken value) = if value then 1 else 0"
+                ,"result :: Int","result = freshResult (freshCall 7)"])
+              changed <- scopedCompile compiler (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+                Nothing changedPath [changedRoot] Nothing
+              let originalEnvironment = hydratedExactEnvironment selectedPrefix
+                  changedEnvironment = prHscEnv (pprPipelineResult changed)
+                  issuer environment = (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment))
+              unless (issuer originalEnvironment == issuer changedEnvironment)
+                (fail "crossed CarriedFreshSource dependency was not produced in the same compiler NameCache")
+              actual <- maybe (fail "changed current dependency lacks main:CarriedFreshSource") pure
+                (lookupHpt (hsc_HPT changedEnvironment) (mkModuleName "CarriedFreshSource"))
+              unless (mi_module (hm_iface actual) == mkModule (stringToUnit "main") (mkModuleName "CarriedFreshSource"))
+                (fail "changed current dependency has another full compiler owner")
+              case [constructor | tycon <- typeEnvTyCons (md_types (hm_details actual))
+                  , occNameString (nameOccName (tyConName tycon)) == "FreshToken"
+                  , constructor <- tyConDataCons tycon] of
+                [constructor] -> unless (case map scaledThing (dataConOrigArgTys constructor) of
+                    [field] -> eqType field boolTy
+                    _ -> False)
+                  (fail "genuine changed main:CarriedFreshSource.FreshToken did not expose a Bool field")
+                _ -> fail "genuine changed main:CarriedFreshSource.FreshToken lacks one constructor"
+              -- A controlled crossing of two genuine produced dependencies.
+              -- It does not assert that this environment is issued by SOURCE.
+              _ <- bindHydratedInterfacePhase selectedPrefix originalEnvironment
+              let crossed = hscUpdateHPT (\table -> addToHpt table (mkModuleName "CarriedFreshSource") actual)
+                    originalEnvironment
+              refused <- try (bindHydratedInterfacePhase selectedPrefix crossed)
+              case refused of
+                Left (InterfacePhaseHomeConflict ("main","CarriedFreshSource")) -> pure ()
+                Left failure -> fail ("changed current dependency lost its typed conflict: " ++ show (failure :: InterfaceInputFailure))
+                Right _ -> fail "completed prefix accepted a genuine competing Bool dependency for FreshToken(Int)"
+              hPutStrLn stderr "completed prefix crossed dependency: unchanged selected context accepted; genuine main:CarriedFreshSource.FreshToken(Bool) refused"
           -- The same text is newly authored in this second World. It must not
           -- borrow the carried import's source-less privilege.
           authored <- lexical [] parcel
@@ -2931,18 +3233,207 @@ worldCarriedImportFixture literalBash = withTiming $ withScratch $ \work ->
           authoredOwner <- newExactInputOwner
           authoredFacts <- readWorldInputsWithOwner authoredOwner authoredPath
           runScope (pure ()) $ \compiler -> do
+            hPutStrLn stderr "carried authored-source refusal control starting"
             authoredReference <- scopedEnsureWorld compiler
               (ExactInputsRequest (worldInputsIdentity authoredFacts) (CompleteExactInputs authoredPath)) >>= requireReady
             (refused,sourceDiagnostics) <- captureDiagnostics $ try $ compileDeclaration compiler authoredFacts authoredReference
               authoredRoot template Nothing "current" 131 (carriedLine ++ "\nretainedCall local = CanonicalPartialFacadeAgain.usePartial local")
             case refused of
               Left failure
-                | (case fromException failure of Just WorldCellUnsupported -> True; _ -> False)
-                    || (case sourceFailureDiagnostics failure of Just _ -> True; _ -> False)
-                , "Could not find module" `isInfixOf` sourceDiagnostics
-                , "CanonicalPartialFacadeAgain" `isInfixOf` sourceDiagnostics -> pure ()
-                | otherwise -> throwIO (failure :: SomeException)
+                | Just WorldCellUnavailable <- fromException failure
+                , "world input acquisition rejected: world carried import" `isInfixOf` sourceDiagnostics
+                , "current source import lacks captured source" `isInfixOf` sourceDiagnostics -> pure ()
+                | otherwise -> hPutStrLn stderr sourceDiagnostics >> throwIO (failure :: SomeException)
               Right _ -> fail "newly authored import silently reused the source-less carried interface"
+        when (fixtureCase == MixedBashInputsCase) $ do
+          libraryFiles <- captureWorldSourceFiles libraryRoot libraryRoot
+          effectsFiles <- captureWorldSourceFiles effectsRoot effectsRoot
+          parentClosure <- worldImportCandidateMergeLaws scope
+          let physicalFixtureNames = Set.fromList
+                [("main",map (\character -> if character == pathSeparator then '.' else character)
+                  (dropExtension (BS8.unpack relative)))
+                | (relative,_) <- effectsFiles,takeExtension (BS8.unpack relative) `elem` [".hs",".lhs"]]
+              expectedParentRows = sort
+                [(key,canonicalCertificateSha256 proof,exactSha256 artifact,canonicalSourceSha256 proof)
+                | (key,(artifact,proof,_)) <- Map.toAscList parentClosure,key `Set.member` physicalFixtureNames]
+              inspectParentReceipt completed = do
+                completion <- maybe (fail "reached physical child lost its World completion") pure
+                  (completedCompilerWorldCompletion completed)
+                let inputs = worldCompilerCompletionInputs completion
+                    selectedRows = maybe [] selectedOriginalRows (worldCellSourceSelection inputs)
+                    freshEdges = [(unit,name,boot) | (("main","FreshParent",False),edges) <- worldCellExactImports inputs
+                      ,(_,name,boot,unit) <- edges,unit == "main"]
+                    expectedEdges = [("main","Tidepool.Duration",False),("main","Tidepool.Effects.Core",False)]
+                unless (sort selectedRows == expectedParentRows && sort freshEdges == sort expectedEdges)
+                  (fail ("reached physical child changed its complete resident-invocation receipt: " ++ show (selectedRows,freshEdges,expectedParentRows)))
+                let types = worldCellTypeInterfaces inputs
+                    keys = [(exactUnit artifact,exactModule artifact) | (artifact,_) <- types]
+                unless (length keys == Set.size (Set.fromList keys)
+                    && all (`elem` keys) [("main","Tidepool.Duration"),("main","Tidepool.Effects.Core")])
+                  (fail "reached physical child lost its exact TYPE roster")
+                forM_ types $ \(artifact,body) -> do
+                  proof <- maybe (fail "World TYPE receipt gained an unauthenticated owner") pure
+                    (Map.lookup (exactUnit artifact,exactModule artifact) (scopeModuleInterfaceProofs scope))
+                  let (expected,_,_) = canonicalInterfaceInput proof
+                  unless (exactSha256 artifact == exactSha256 expected && artifactSha256 body == exactSha256 artifact)
+                    (fail "World TYPE receipt changed its authenticated bytes")
+              omittedLibrary = map (BS8.unpack . fst) libraryFiles
+              quoted = "boundaryLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
+              direct = "boundaryLiteral = [bash|$VAR `literal`|]"
+              directImport = "import Tidepool.QQ.Bash (bash)"
+              actualOwner name = mkModule (stringToUnit "main") (mkModuleName name)
+              allSelected selected = forM_ ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"] $ \name ->
+                unless (isJust (worldOriginalReferenceFor selected (actualOwner name)))
+                  (fail ("Bash control lost its selected Original premise: " ++ name))
+              check label context disk replacements extra expression expected inspect = do
+                hPutStrLn stderr ("Bash input control starting: " ++ label)
+                let directory = rootB </> label
+                createDirectory directory
+                (inputPath,_) <- writeWorldCellAdmissionPacketEditingSources handles directory producer profile context
+                  (effectsFiles ++ extra) (if disk then [] else omittedLibrary) replacements
+                selectedOwner <- newExactInputOwner
+                selected <- readWorldInputsWithOwner selectedOwner inputPath
+                inspect selected
+                runScope (pure ()) $ \currentCompiler -> do
+                  selectedReference <- scopedEnsureWorld currentCompiler
+                    (ExactInputsRequest (worldInputsIdentity selected) (CompleteExactInputs inputPath)) >>= requireReady
+                  hPutStrLn stderr ("Bash input control admitted: " ++ label)
+                  -- These compiler-only invocations do not commit pending source
+                  -- completions. Committed source reuse has its separate counted
+                  -- CarriedType history; this pair checks repeated receipt identity.
+                  (outcome,diagnostics) <- captureDiagnostics $ try $
+                    forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
+                      let caseLabel = "attempt-" ++ show iteration
+                      void $ compileDeclarationWith (\completed -> do
+                        when (label == "reached-physical-child") (inspectParentReceipt completed)
+                        when disk $ do
+                          finder <- initFinderCache
+                          let environment = (prHscEnv (pprPipelineResult (completedCompilerResult completed))) {hsc_FC=finder}
+                          forM_ ["Tidepool.Command.Types","Tidepool.Data.Text"] $ \name -> do
+                            found <- findImportedModule environment (mkModuleName name) NoPkgQual
+                            case found of
+                              Found location actual | actual == actualOwner name -> do
+                                source <- maybe (fail "disk Bash control lost its source location") pure (ml_hs_file location)
+                                present <- doesFileExist source
+                                unless present (fail "disk Bash control lost its actual source file")
+                              _ -> fail "disk Bash control did not observe its actual HOME source")
+                        currentCompiler selected selectedReference directory template Nothing
+                          caseLabel (401 + fromIntegral iteration) expression
+                  let rejection required = filter (\entry -> all (`isInfixOf` entry) required) (lines diagnostics)
+                      missingOriginal name = not (null (rejection
+                        ["literal Bash expansion input","literal Bash expansion lacks its selected Original; owner=main:" ++ name]))
+                  case (expected,outcome) of
+                    (BashInputAccepted,Right ()) -> pure ()
+                    (BashInputUnsupported,Left failure)
+                      | (case fromException failure of
+                          Just WorldCellUnsupported -> True
+                          _ -> maybe False (any ((== "WorldCellUnsupported") . dMessage))
+                            (sourceFailureDiagnostics failure))
+                      , not (null (rejection ["world cell demand","unproved literal Bash quoter"])) -> pure ()
+                    (BashInputNativeRefused name,Left failure)
+                      | Just WorldCellUnsupported <- fromException failure
+                      , missingOriginal name -> pure ()
+                    (BashInputTypeRefused name,Left failure)
+                      | Just WorldCellUnsupported <- fromException failure
+                      , missingOriginal name -> pure ()
+                    (BashInputSourceRefused name,Left failure)
+                      | Just WorldCellUnavailable <- fromException failure
+                      , sourceEvent:_ <- rejection ["world source import","ExecutionSourceChangedDuring"
+                          ,"OriginalSourceBytesChanged",name] -> hPutStrLn stderr sourceEvent
+                    (BashInputUnrootedRefused,Left failure)
+                      | Just WorldCellCorrupt <- fromException failure
+                      , "unauthorized source-less home import: main:Tidepool.Duration"
+                          `isInfixOf` (diagnostics ++ show failure) -> pure ()
+                    (_,Left failure) -> do
+                      hPutStrLn stderr diagnostics
+                      throwIO (failure :: SomeException)
+                    (_,Right ()) -> fail ("Bash input control accepted its refused input: " ++ label)
+                  hPutStrLn stderr ("Bash input control passed: " ++ label
+                    ++ if expected == BashInputAccepted then " (first/repeated resident invocation)" else " (refused)")
+          check "carried-and-disk" carried True [] [] quoted BashInputAccepted allSelected
+          -- Ordinary exact selection deliberately omits one native owner;
+          -- lexical/type closure cannot add it back. This capture is solely
+          -- a negative control, not the positive publication's producer.
+          negativeOriginal <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+            Nothing (rootA </> "CanonicalPartialFacadeAgain.hs") [rootA,libraryRoot,effectsRoot] Nothing
+          negativeCapture <- capturePreparedFixture rootA negativeOriginal
+          let nativeNames = capturedPreparedNames negativeCapture
+          forM_ [("command","Tidepool.Command.Types"),("text","Tidepool.Data.Text")] $ \(short,name) -> do
+            unless (name `elem` nativeNames) (fail "negative Bash capture lacks its genuine native owner")
+            (_,negativeParcel) <- writeGenuineExecutionScopeWithContext (filter (/= name) nativeNames)
+              [last facadeNames] rootA negativeCapture
+            negativeLexical <- lexical [carriedLine] negativeParcel
+            forM_ [False,True] $ \disk -> do
+              let suffix = if disk then "-disk" else "-no-disk"
+              check ("missing-native-" ++ short ++ suffix) negativeLexical disk [] [] quoted (BashInputNativeRefused name) $ \selected ->
+                unless (worldHasSelectedPrimary selected ("main",name)
+                    && isNothing (worldOriginalReferenceFor selected (actualOwner name)))
+                  (fail "ordinary exact Bash negative lost its TYPE-only premise")
+              malformed <- omitBashTypePrimary rootB name carried
+              check ("missing-type-" ++ short ++ suffix) malformed disk [] [] quoted (BashInputTypeRefused name) $ \selected ->
+                unless (not (worldHasSelectedPrimary selected ("main",name)))
+                  (fail "malformed TYPE control retained the omitted primary owner")
+          emptyPath <- issueCodecFixturePacket rootB "world-context-blocks.cbor" (encode
+            (TList [TString "TPCODECFIXTURE1",TString "world-context-blocks",TList [TBytes producer]]))
+          emptyParcel <- BS.readFile emptyPath >>= lexical [directImport]
+          check "fresh-direct" emptyParcel True [] [] direct BashInputAccepted $ \selected ->
+            unless (not (any (\name -> worldHasSelectedPrimary selected ("main",name))
+                ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"]))
+              (fail "fresh Bash control borrowed a selected recipe")
+          (_,textParcel) <- writeGenuineExecutionScopeWithContext ["Tidepool.Data.Text"] [] rootA negativeCapture
+          mixedText <- lexical [directImport] textParcel
+          check "fresh-quoter-command-selected-text" mixedText True [] [] direct BashInputAccepted $ \selected ->
+            unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text"))
+                && not (worldHasSelectedPrimary selected ("main","Tidepool.QQ.Bash"))
+                && not (worldHasSelectedPrimary selected ("main","Tidepool.Command.Types")))
+              (fail "mixed fresh/selected Bash control lost its exact provenance premise")
+          (_,textOnlyParcel) <- writeGenuineMetadataScopeWithContext ["Tidepool.Data.Text"] [] rootA negativeCapture
+          mixedTextOnly <- lexical [directImport] textOnlyParcel
+          check "fresh-quoter-command-text-interface-only" mixedTextOnly True [] [] direct
+            (BashInputNativeRefused "Tidepool.Data.Text") $ \selected ->
+              unless (worldHasSelectedPrimary selected ("main","Tidepool.Data.Text")
+                  && isNothing (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text"))
+                  && not (worldHasSelectedPrimary selected ("main","Tidepool.QQ.Bash"))
+                  && not (worldHasSelectedPrimary selected ("main","Tidepool.Command.Types")))
+                (fail "mixed TYPE-only Text control lost its exact provenance premise")
+          originalText <- maybe (fail "mixed Text drift control lacks its declared source") pure
+            (lookup "Tidepool/Data/Text.hs" libraryFiles)
+          check "fresh-quoter-command-selected-text-drift" mixedText True
+            [("Tidepool/Data/Text.hs",originalText <> "\n-- changed selected Text source\n")] [] direct
+            (BashInputSourceRefused "Tidepool.Data.Text") $ \selected ->
+              unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text")))
+                (fail "mixed Text drift control lost its selected Original")
+          directCarried <- lexical [directImport] parcel
+          freshParentContext <- lexical ["import FreshParent"] parcel
+          let freshParentSource imports = BS8.unlines
+                (["module FreshParent where"] ++ imports ++ ["freshParent :: Int","freshParent = 1"])
+              parentUse = "freshParentUse = FreshParent.freshParent"
+              childImport = "import Tidepool.Duration ()"
+              parentImport = "import Tidepool.Effects.Core ()"
+              selectedChild selected = unless
+                (worldHasSelectedPrimary selected ("main","Tidepool.Duration")
+                  && worldHasSelectedPrimary selected ("main","Tidepool.Effects.Core"))
+                (fail "paired World source control lacks selected physical parent and source-less child")
+          check "unrooted-physical-child" freshParentContext False []
+            [("FreshParent.hs",freshParentSource [childImport])]
+            parentUse BashInputUnrootedRefused selectedChild
+          check "reached-physical-child" freshParentContext False []
+            [("FreshParent.hs",freshParentSource [parentImport,childImport])]
+            parentUse BashInputAccepted selectedChild
+          check "local-shadowed-quoter" directCarried False [] []
+            "boundaryLiteral = let bash = undefined in [bash|literal|]" BashInputUnsupported allSelected
+          foreignContext <- lexical [carriedLine,"import qualified Foreign"] parcel
+          let foreignSource = BS8.unlines
+                ["module Foreign (bash) where", "import Language.Haskell.TH.Quote (QuasiQuoter(..))"
+                ,"bash :: QuasiQuoter", "bash = QuasiQuoter deny deny deny deny"
+                ,"  where deny _ = fail \"foreign quoter must not execute\""]
+          check "foreign-quoter" foreignContext False [] [("Foreign.hs",foreignSource)]
+            "boundaryLiteral = [Foreign.bash|literal|]" BashInputUnsupported allSelected
+          forM_ [("command","Tidepool/Command/Types.hs","Tidepool.Command.Types"),("text","Tidepool/Data/Text.hs","Tidepool.Data.Text")] $ \(short,path,name) -> do
+            originalBytes <- maybe (fail "shadow control lacks its declared source") pure
+              (lookup (BS8.pack path) libraryFiles)
+            check ("shadowed-source-" ++ short) carried True
+              [(BS8.pack path,originalBytes <> "\n-- changed captured source\n")] [] quoted (BashInputSourceRefused name) allSelected
   where
     requireReady (ExactInputsReady _ reference _) = pure reference
     requireReady other = fail ("carried-import fixture could not acquire its actual World: " ++ show other)
@@ -4486,7 +4977,13 @@ writeWorldCellAdmissionPacketWithSources handles work producer profile parcelByt
 writeWorldCellAdmissionPacketOmittingSources
   :: IORef [Handle] -> FilePath -> BS.ByteString -> BS.ByteString -> BS.ByteString
   -> [(BS.ByteString,BS.ByteString)] -> [FilePath] -> IO (FilePath,BS.ByteString)
-writeWorldCellAdmissionPacketOmittingSources handles work producer profile parcelBytes extraSources omitted = do
+writeWorldCellAdmissionPacketOmittingSources handles work producer profile parcelBytes extraSources omitted =
+  writeWorldCellAdmissionPacketEditingSources handles work producer profile parcelBytes extraSources omitted []
+
+writeWorldCellAdmissionPacketEditingSources
+  :: IORef [Handle] -> FilePath -> BS.ByteString -> BS.ByteString -> BS.ByteString
+  -> [(BS.ByteString,BS.ByteString)] -> [FilePath] -> [(BS.ByteString,BS.ByteString)] -> IO (FilePath,BS.ByteString)
+writeWorldCellAdmissionPacketEditingSources handles work producer profile parcelBytes extraSources omitted replacements = do
   (primary,association,base,durable,contextBlocks,lexical) <- worldParcel parcelBytes
   acquisition <- sealWorldParcel handles (TList durable)
   (_,emptyBinding,emptyBase,_,emptyBlocks,_) <- fixture "world-context-blocks" [TBytes producer] >>= worldParcel
@@ -4498,8 +4995,12 @@ writeWorldCellAdmissionPacketOmittingSources handles work producer profile parce
   libraryRoot <- lookupEnv "TIDEPOOL_PRELUDE_DIR" >>= maybe
     (fail "missing declared renderer source resource") pure
   library <- captureWorldSourceFiles libraryRoot libraryRoot
-  let capturedFiles = sortOn fst [(name,body) | (name,body) <- captured ++ library ++ extraSources
+  let available = [(name,body) | (name,body) <- captured ++ library ++ extraSources
         , BS8.unpack name `notElem` omitted]
+  forM_ replacements $ \(name,_) -> unless (length (filter ((== name) . fst) available) == 1)
+    (fail "source replacement requires one actual captured file")
+  let changed = Map.fromList replacements
+      capturedFiles = sortOn fst [(name,Map.findWithDefault body name changed) | (name,body) <- available]
       word32 value = BS.pack [fromIntegral (value `div` (256 ^ power)) | power <- [0..3 :: Int]]
       frame bytes = word32 (BS.length bytes) <> bytes
       sources = "TPCSRC01" <> frame "world-stage-source" <> word32 1 <> word32 (length capturedFiles)

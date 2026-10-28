@@ -18,14 +18,16 @@ import Codec.CBOR.Write (toStrictByteString)
 import Control.Monad (unless)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
+import Data.List (isPrefixOf)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import GHC.Tc.Types (tcg_mod)
 import GHC.Unit.Module (moduleName, moduleNameString)
 import System.Environment (lookupEnv)
-import System.FilePath ((</>), isAbsolute)
 import Tidepool.GhcPipeline (pprNativeInputBasis)
+import System.Directory (canonicalizePath)
+import System.FilePath ((</>), isAbsolute, addTrailingPathSeparator)
 import Tidepool.Test.FixturePacket
   ( PacketProducer(..), PacketCompletion, completedPacketOutput, newPacketDirectory, runPacketProducer )
 import Tidepool.ExecutionProjection (projectOriginalHomeModuleProducts)
@@ -146,11 +148,17 @@ writeGenuineMetadataScopeWithContext interfaces lexicalRoots work capture = do
 -- from that sealed output. There is no earlier products-only capture to endorse.
 writeGenuinePublishedScopeWithContext :: FixtureCompilerInput -> String -> String -> [String] -> IO (FilePath,BS.ByteString)
 writeGenuinePublishedScopeWithContext input target binding roots = do
-  unless (isAbsolute (fixtureSourcePath input) && all isAbsolute (fixtureIncludeRoots input)
+  unless (isAbsolute (fixtureWorkRoot input) && isAbsolute (fixtureSourcePath input) && all isAbsolute (fixtureIncludeRoots input)
       && not (null target) && binding == "__prepared"
       && not (null roots) && all (not . null) roots
       && Set.size (Set.fromList roots) == length roots)
     (fail "published fixture requires original source inputs, the prepared entry and unique nonempty publication roots")
+  -- The owned runner stages its package-source closure beneath the generated
+  -- packet. Source capture must not traverse those generated provider inputs.
+  work <- canonicalizePath (fixtureWorkRoot input)
+  includes <- mapM canonicalizePath (fixtureIncludeRoots input)
+  unless (all (\root -> not (addTrailingPathSeparator root `isPrefixOf` addTrailingPathSeparator work)) includes)
+    (fail "published fixture work must be outside its captured include roots")
   output <- writePacket
     (PublishedContextDelivery (fixtureWorkRoot input) input target binding roots)
     Nothing (FixtureSelection [] [] [] [])

@@ -83,7 +83,7 @@ import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, artifactSha2
 import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.PackageWitness (PackageImportEvidence(..), packageImportRoot, encodePackageImports)
 import qualified Data.ByteString as BS
-import GHC.Unit.Home.ModInfo (HomePackageTable, lookupHpt, hm_iface, filterHpt)
+import GHC.Unit.Home.ModInfo (HomePackageTable, lookupHpt, hm_iface, hm_details, filterHpt)
 import Tidepool.Resolve (ExactBodyLookup(..), recoverExactBody)
 import Tidepool.PreparedStg
   (newPreparedBodyCache, prepareRecoveredBodies, pmBindings, pmStableTopSpellings
@@ -97,6 +97,11 @@ import Tidepool.FinalizedModule
 
 assert :: Bool -> String -> IO ()
 assert ok message = unless ok (ioError (userError message))
+
+expectInterfaceFailure :: String -> InterfaceInputFailure -> IO a -> IO ()
+expectInterfaceFailure label expected action = do
+  outcome <- try (action >> pure ())
+  assert (outcome == Left expected) (label ++ ": " ++ show outcome)
 
 main :: IO ()
 main = runTests tests
@@ -215,25 +220,35 @@ verifyHydratedOriginalOwners = do
         _ <- either throwIO pure (mergeCapturedInterfaceInputs [retained,repeatedCaptured])
         selected <- either throwIO pure (selectHydratedInterfaceInputs [alias] closure)
         fresh <- freshExactContext environment
-        installed <- retainInstalledInterfaceInputs fresh selected
+        expectInterfaceFailure "alias retention installed an absent original"
+          (InterfaceHydratedHomeMissing ("main","HydratedOwnerFixture"))
+          (retainInstalledInterfaceInputs fresh selected)
+        selectedInputs <- either throwIO pure (hydratedClosureAsCapturedInputs selected)
+        acquired <- hydrateInterfaceInputs fresh selectedInputs
+        installed <- retainInstalledInterfaceInputs (hydratedExactEnvironment acquired) selected
         firstIdentity <- case hydratedExactInterfaces first of
-          [(_,home)] -> evaluate home >>= makeStableName
+          [(_,home)] -> evaluate (hm_details home) >>= makeStableName
           _ -> fail "original hydration changed its selected owner set"
         case hydratedExactInterfaces installed of
           [(_,home)] -> do
-            identity <- evaluate home >>= makeStableName
-            assert (identity == firstIdentity) "alias retention replaced the actual original HMI"
+            identity <- evaluate (hm_details home) >>= makeStableName
+            assert (identity == firstIdentity) "alias acquisition or retention replaced the actual original details"
           _ -> fail "alias retention changed its selected owner set"
         installedCaptured <- either throwIO pure (hydratedClosureAsCapturedInputs (hydratedExactInputs installed))
         _ <- either fail pure (selectVerifiedExactInterfaceProducts installedCaptured [alias])
         finalized <- pprCompletedModuleInterface prepared name >>= maybe (fail "actual compiler omitted completed interface owner") pure
         completed <- captureCompletedInterfaceInputs environment closure [] [finalized,finalized]
-        completionOwner <- retainInstalledInterfaceInputs fresh completed
-        expectedIdentity <- evaluate (completedModuleInterfaceHome finalized) >>= makeStableName
+        expectInterfaceFailure "finalized retention installed an absent original"
+          (InterfaceHydratedHomeMissing ("main","HydratedOwnerFixture"))
+          (retainInstalledInterfaceInputs fresh completed)
+        completedInputs <- either throwIO pure (hydratedClosureAsCapturedInputs completed)
+        completedAcquired <- hydrateInterfaceInputs fresh completedInputs
+        completionOwner <- retainInstalledInterfaceInputs (hydratedExactEnvironment completedAcquired) completed
+        expectedIdentity <- evaluate (hm_details (completedModuleInterfaceHome finalized)) >>= makeStableName
         case hydratedExactInterfaces completionOwner of
           [(_,home)] -> do
-            identity <- evaluate home >>= makeStableName
-            assert (identity == expectedIdentity) "finalization did not establish its completed allocation"
+            identity <- evaluate (hm_details home) >>= makeStableName
+            assert (identity == expectedIdentity) "finalization did not establish its completed details allocation"
           _ -> fail "finalization changed its selected owner set"
         completedCaptured <- either throwIO pure (hydratedClosureAsCapturedInputs completed)
         _ <- either fail pure (selectVerifiedExactInterfaceProducts completedCaptured [alias])
@@ -306,20 +321,33 @@ verifyCompletedInterfaceMerges libdir work environment = do
   aliasedOwner <- hydrateInterfaceInputs injected aliasedInputs
   selectedAlias <- either throwIO pure (selectHydratedInterfaceInputs [alias] (hydratedExactInputs aliasedOwner))
   aliasPhase <- freshExactContext environment
-  aliasOwner <- retainInstalledInterfaceInputs aliasPhase selectedAlias
+  expectInterfaceFailure "alias retention installed an absent Session capture"
+    (InterfaceHydratedHomeMissing ("main",sessionModuleString selected))
+    (retainInstalledInterfaceInputs aliasPhase selectedAlias)
+  selectedAliasInputs <- either throwIO pure (hydratedClosureAsCapturedInputs selectedAlias)
+  acquiredAlias <- hydrateInterfaceInputs aliasPhase selectedAliasInputs
+  aliasOwner <- retainInstalledInterfaceInputs (hydratedExactEnvironment acquiredAlias) selectedAlias
   aliasCaptured <- either throwIO pure (hydratedClosureAsCapturedInputs (hydratedExactInputs aliasOwner))
   aliasCapture <- either throwIO pure (capturedSessionInterfaceFor aliasCaptured alias body packages)
   assert (maybe False (sameCapturedSessionInterfaceOwner capture) aliasCapture)
     "checked hydration/selection/retention dropped its receiving alias"
-  actualIdentity <- evaluate actualHome >>= makeStableName
+  actualIdentity <- evaluate (hm_iface actualHome) >>= makeStableName
+  actualDetailsIdentity <- evaluate (hm_details actualHome) >>= makeStableName
+  let assertCapturedAllocation retained label = do
+        identity <- evaluate (hm_iface retained) >>= makeStableName
+        details <- evaluate (hm_details retained) >>= makeStableName
+        assert (identity == actualIdentity && details == actualDetailsIdentity) label
   absentCompleted <- freshExactContext injected
-  retainedCompleted <- retainInstalledInterfaceInputs absentCompleted completed
+  expectInterfaceFailure "retention installed an absent Session capture"
+    (InterfaceHydratedHomeMissing ("main",sessionModuleString selected))
+    (retainInstalledInterfaceInputs absentCompleted completed)
+  acquiredCompleted <- hydrateInterfaceInputs absentCompleted completedCaptured
+  retainedCompleted <- retainInstalledInterfaceInputs (hydratedExactEnvironment acquiredCompleted) completed
   case hydratedExactInterfaces retainedCompleted of
     [(selectedArtifact,retainedHome)] -> do
       assert (selectedArtifact == artifact) "retain-only completed selection changed its descriptor"
-      retainedIdentity <- evaluate retainedHome >>= makeStableName
-      assert (retainedIdentity == actualIdentity)
-        "retain-only completion reconstructed its actual HMI when absent from the phase"
+      assertCapturedAllocation retainedHome
+        "explicit acquisition or retention reconstructed the captured Session allocation"
     _ -> fail "retain-only completion changed the selected owner set"
   thinOwner <- hydrateInterfaceInputs injected decoded
   thinRefusal <- try (retainInstalledInterfaceInputs injected (hydratedExactInputs thinOwner) >> pure ())
@@ -341,23 +369,20 @@ verifyCompletedInterfaceMerges libdir work environment = do
     owner <- hydrateInterfaceInputs fresh merged
     retained <- maybe (fail "completed interface merge lost its HMI") pure
       (lookupHpt (hsc_HPT (hydratedExactEnvironment owner)) (mkModuleName (sessionModuleString selected)))
-    retainedIdentity <- evaluate retained >>= makeStableName
-    assert (retainedIdentity == actualIdentity)
-      "captured merge replaced the actual completed HMI with a decoded reconstruction"
+    assertCapturedAllocation retained
+      "captured merge replaced the actual completed Session allocation with a decoded reconstruction"
   fresh <- freshExactContext environment
   decodedOwner <- hydrateInterfaceInputs fresh decoded
   decodedHome <- maybe (fail "raw decoded interface failed hydration") pure
     (lookupHpt (hsc_HPT (hydratedExactEnvironment decodedOwner)) (mkModuleName (sessionModuleString selected)))
-  decodedIdentity <- evaluate decodedHome >>= makeStableName
-  assert (decodedIdentity /= actualIdentity) "raw decoded input silently claimed a completed HMI owner"
-  completedOverDecoded <- retainInstalledInterfaceInputs (hydratedExactEnvironment decodedOwner) completed
-  case hydratedExactInterfaces completedOverDecoded of
-    [(selectedArtifact,retainedHome)] -> do
-      assert (selectedArtifact == artifact) "completed retention changed its selected descriptor"
-      retainedIdentity <- evaluate retainedHome >>= makeStableName
-      assert (retainedIdentity == actualIdentity && retainedIdentity /= decodedIdentity)
-        "equal interface bytes replaced the completed HMI with another allocation"
-    _ -> fail "completed retention over a decoded HMI changed its selected owners"
+  decodedIdentity <- evaluate (hm_iface decodedHome) >>= makeStableName
+  assert (decodedIdentity /= actualIdentity) "raw decoded input silently claimed a completed Session allocation"
+  expectInterfaceFailure "retention replaced an independently decoded Session allocation"
+    (InterfacePhaseHomeConflict ("main",sessionModuleString selected))
+    (retainInstalledInterfaceInputs (hydratedExactEnvironment decodedOwner) completed)
+  expectInterfaceFailure "acquisition replaced an independently decoded Session allocation"
+    (InterfacePhaseHomeConflict ("main",sessionModuleString selected))
+    (hydrateInterfaceInputs (hydratedExactEnvironment decodedOwner) completedCaptured)
   foreignEnvironment <- runGhc (Just libdir) getSession
   foreignRetain <- try (retainInstalledInterfaceInputs foreignEnvironment completed >> pure ())
     :: IO (Either InterfaceInputFailure ())
@@ -687,12 +712,18 @@ verifyRetainedHome (InlineOriginalFixture fixture identifier) = do
         assert (retainedIdentity == actualIdentity) "retain-only TYPE rebuilt its existing HMI"
       _ -> fail "retain-only TYPE included unrelated HPT owners"
     missingPhase <- freshExactContext environment
-    missing <- retainInstalledInterfaceInputs missingPhase (hydratedExactInputs hydrated)
-    case hydratedExactInterfaces missing of
+    expectInterfaceFailure "TYPE retention installed an absent original"
+      (InterfaceHydratedHomeMissing (unitString (moduleUnit (mi_module original)),"MissingFixture"))
+      (retainInstalledInterfaceInputs missingPhase (hydratedExactInputs hydrated))
+    completedInputs <- either throwIO pure (hydratedClosureAsCapturedInputs (hydratedExactInputs hydrated))
+    acquired <- hydrateInterfaceInputs missingPhase completedInputs
+    retained <- retainInstalledInterfaceInputs (hydratedExactEnvironment acquired) (hydratedExactInputs hydrated)
+    case hydratedExactInterfaces retained of
       [(_,home)] -> do
-        identity <- evaluate home >>= makeStableName
-        assert (identity == actualIdentity) "retention into an empty HPT replaced the actual hydrated allocation"
-      _ -> fail "retention into an empty HPT lost the hydrated owner"
+        expectedDetails <- evaluate (hm_details actualHome) >>= makeStableName
+        identity <- evaluate (hm_details home) >>= makeStableName
+        assert (identity == expectedDetails) "explicit TYPE acquisition replaced the captured details allocation"
+      _ -> fail "explicit TYPE acquisition lost the hydrated owner"
     retainedCache <- newFatIfaceCache
     retained <- lookupFatIfaceExact environment retainedCache (varName identifier)
     assert (isFound retained) "unlink invalidated its retained HOME interface owner"

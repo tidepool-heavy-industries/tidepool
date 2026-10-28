@@ -40,6 +40,7 @@ RULES = (
         r"\btype\s+GlobalWitnessFor\s+reference\s*=\s*\(",
         r"\bCertifiedPackageEvidence\s+!Text\s+!Text\s+!Text\b",
         r"\bPackageOwner\s+T\.Text\s+T\.Text\s+T\.Text\b",
+        r"\b(?:readWorldSourceInputs|WorldSourceClosureEntry)\b",
     )),
     Rule("G3-C02", "1.1", "keep native inventory below projection and recovery", (
         "bridge/haskell/src/Tidepool/StageNativeInventory.hs",
