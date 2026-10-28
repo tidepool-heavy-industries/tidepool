@@ -2,6 +2,8 @@
 
 The current [shared-foundation sequencing](shared-foundations.md) specifies the
 compiled owner boundaries required before further parallel forks.
+The [active frontier](frontier-dispatch.md) reserves precise functions and
+mechanisms for concurrent implementation and review.
 
 Status: the coordinator lifted the implementation pause and dispatched Wave 1
 from `331c7ad23745662803a35000eacf1f0753d9cbdd`. The
