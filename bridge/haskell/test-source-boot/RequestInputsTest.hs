@@ -3172,7 +3172,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                       ,(_,name,boot,unit) <- edges,unit == "main"]
                     expectedEdges = [("main","Tidepool.Duration",False),("main","Tidepool.Effects.Core",False)]
                 unless (sort selectedRows == expectedParentRows && sort freshEdges == sort expectedEdges)
-                  (fail ("reached physical child changed its complete cold/warm receipt: " ++ show (selectedRows,freshEdges,expectedParentRows)))
+                  (fail ("reached physical child changed its complete resident-invocation receipt: " ++ show (selectedRows,freshEdges,expectedParentRows)))
                 let types = worldCellTypeInterfaces inputs
                     keys = [(exactUnit artifact,exactModule artifact) | (artifact,_) <- types]
                 unless (length keys == Set.size (Set.fromList keys)
@@ -3205,6 +3205,9 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   selectedReference <- scopedEnsureWorld currentCompiler
                     (ExactInputsRequest (worldInputsIdentity selected) (CompleteExactInputs inputPath)) >>= requireReady
                   hPutStrLn stderr ("Bash input control admitted: " ++ label)
+                  -- These compiler-only invocations do not commit pending source
+                  -- completions. Committed source reuse has its separate counted
+                  -- CarriedType history; this pair checks repeated receipt identity.
                   (outcome,diagnostics) <- captureDiagnostics $ try $
                     forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
                       let caseLabel = "attempt-" ++ show iteration
@@ -3245,14 +3248,15 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                       , sourceEvent:_ <- rejection ["world source import","ExecutionSourceChangedDuring"
                           ,"OriginalSourceBytesChanged",name] -> hPutStrLn stderr sourceEvent
                     (BashInputUnrootedRefused,Left failure)
-                      | "unauthorized source-less home import: main:Tidepool.Duration"
+                      | Just WorldCellCorrupt <- fromException failure
+                      , "unauthorized source-less home import: main:Tidepool.Duration"
                           `isInfixOf` (diagnostics ++ show failure) -> pure ()
                     (_,Left failure) -> do
                       hPutStrLn stderr diagnostics
                       throwIO (failure :: SomeException)
                     (_,Right ()) -> fail ("Bash input control accepted its refused input: " ++ label)
                   hPutStrLn stderr ("Bash input control passed: " ++ label
-                    ++ if expected == BashInputAccepted then " (cold/warm)" else " (refused)")
+                    ++ if expected == BashInputAccepted then " (first/repeated resident invocation)" else " (refused)")
           check "carried-and-disk" carried True [] [] quoted BashInputAccepted allSelected
           -- Ordinary exact selection deliberately omits one native owner;
           -- lexical/type closure cannot add it back. This capture is solely

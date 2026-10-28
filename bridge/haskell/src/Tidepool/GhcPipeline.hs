@@ -1341,7 +1341,7 @@ installLexicalInterfaces views hydrated inputs = do
           pure (environment {hsc_mod_graph=graph},[(artifact,[]) | artifact <- artifacts])
         CompletedPrefixLexicalInputs _ graph artifacts ->
           pure (environment {hsc_mod_graph=graph},[(artifact,[]) | artifact <- artifacts])
-        WorldLexicalInputs _ graph lexical checked -> projectWorldLexicalGraph graph lexical checked environment
+        WorldLexicalInputs observed graph lexical checked -> projectWorldLexicalGraph observed graph lexical checked environment
   case projected of
     Left reason -> pure (Left reason)
     Right (selected,rows) -> do
@@ -1394,7 +1394,7 @@ data PipelineVariant = PipelineVariant
   , pvDownsweepExcludes :: [ModuleName]
     -- ^ Modules @depanal@ must NOT try to summarise (the session path's
     -- source-less @Val.G\<g\>@ ifaces). Empty on the normal path.
-  , pvPlan :: Maybe WorldSourceInputBasis -> CycleInterfaceViews -> Bool -> ModuleName -> SourceGraphObservation -> Maybe ExactScope -> MatchedImportDriver -> Ghc PhaseEnvironmentPlan
+  , pvPlan :: Maybe WorldSourceInputBasis -> CycleInterfaceViews -> Bool -> ModuleName -> SourceGraphObservation -> ModuleGraph -> Maybe ExactScope -> MatchedImportDriver -> Ghc PhaseEnvironmentPlan
     -- ^ @pvPlan compilerViewDirectory timingEnabled targetName downsweepGraph selectedExactScope@.
   , pvGeneratedInstanceCheck :: Maybe GeneratedInstanceRecipe
   , pvTransformParsed :: Maybe WorldSourceInputBasis -> Map.Map (String,String) CanonicalInterfaceAdmission -> ModuleName -> HscEnv -> ModSummary -> NativeParsedModule -> IO NativeParsedModule
@@ -1470,9 +1470,9 @@ worldVirtualImportGraph = worldLexicalImportGraph . filter (\case
 
 -- Reuse exact lexical edge policy, then retain the actual validated physical
 -- nodes. Only source-less rows receive captured interface views in Finder.
-projectWorldLexicalGraph :: ModuleGraph -> [WorldLexicalImport] -> CheckedValueImportAuthority -> HscEnv
+projectWorldLexicalGraph :: SourceGraphObservation -> ModuleGraph -> [WorldLexicalImport] -> CheckedValueImportAuthority -> HscEnv
   -> Either String (HscEnv,[(ExactIfaceArtifact,[(String,String)])])
-projectWorldLexicalGraph sourceGraph lexical checked environment = do
+projectWorldLexicalGraph (SourceGraphObservation observedGraph _) sourceGraph lexical checked environment = do
   let qualified = [value | WorldQualifiedSourceLexicalImports value <- lexical]
       physicalRows = concat [rows | WorldQualifiedSourceImports _ _ rows <- qualified]
       physicalOwners = Set.fromList [mkModule (stringToUnit (exactUnit artifact)) (mkModuleName (exactModule artifact))
@@ -1498,8 +1498,18 @@ projectWorldLexicalGraph sourceGraph lexical checked environment = do
     _ -> Left "World physical lexical source lost its module node"
   let actual = Map.fromList actualRows
   unless (Map.size actual == length actualRows) (Left "World physical lexical source is duplicated")
-  let selectedPhysical = Map.union actual proofs
-      ordinary = mkModuleGraph [node | node <- mgModSummaries' sourceGraph,case node of
+  let observedSources = Map.fromList [(ms_mod summary,node)
+        | node@(ModuleNode _ summary) <- mgModSummaries' observedGraph,ms_hsc_src summary == HsSrcFile]
+  selectedPhysical <- Map.traverseWithKey (\owner proof -> do
+    observed <- maybe (Left "World physical lexical source lacks its issued observation") Right (Map.lookup owner observedSources)
+    case (proof,observed) of
+      (ModuleNode _ expected,ModuleNode _ summary) -> unless
+        (ms_hs_hash summary == ms_hs_hash expected
+          && ml_hs_file (ms_location summary) == ml_hs_file (ms_location expected))
+        (Left "World physical lexical observation differs from its admitted proof")
+      _ -> Left "World physical lexical observation lost its source node"
+    pure observed) proofs
+  let ordinary = mkModuleGraph [node | node <- mgModSummaries' sourceGraph,case node of
         ModuleNode _ summary -> ms_mod summary `Set.notMember` physicalOwners
         _ -> True]
   (selected,_) <- projectExactLexicalGraph ordinary (worldLexicalImportGraph lexical) checked
@@ -1894,6 +1904,11 @@ worldQualifiedSourceGraph basis actual = do
         _ -> throwIO WorldCellCorrupt
   (_,selected) <- foldM insert (initial,[]) additional
   pure (mkModuleGraph (current ++ selected))
+
+observeCompletedWorldSourceGraph :: WorldImportBasis -> HscEnv -> ModuleGraph -> IO SourceGraphObservation
+observeCompletedWorldSourceGraph basis environment schedulingGraph = do
+  reached <- worldQualifiedSourceGraph basis schedulingGraph
+  observeSourceGraph environment reached
 
 accumulateHydratedInterfaces :: IORef HydratedInterfaceClosure -> HydratedInterfaceClosure -> IO ()
 accumulateHydratedInterfaces reference addition = do
@@ -3435,7 +3450,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
               aliased <- transformCompletedValueAliases (worldResolvedAliases resolved) environment declared
               (quoteAdmissions,quoteCaptures) <- quoteInputs admitted
               lowerModuleBashQuotes quoteAdmissions quoteCaptures environment parsedDemand aliased
-        , pvPlan = \sourceBasis directory enabled target observation@(SourceGraphObservation graph _) exact matched -> do
+        , pvPlan = \sourceBasis directory enabled target observation@(SourceGraphObservation graph _) loadGraph exact matched -> do
             completed <- liftIO (requireWorldSourceInputBasis sourceBasis)
             let importBasis = wsibImports completed
                 importHydrated = wsibHydratedImports completed
@@ -3458,7 +3473,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
               imported <- restoreWorldImportBasis directory observation importHydrated operandImports importBasis prefixEnvironment
               restoreWorldCellOperandFor directory observation operandProjection imported
             setSession ready
-            planned <- pvPlan variant (pvWorldSources variant) directory enabled target observation exact matched
+            planned <- pvPlan variant (pvWorldSources variant) directory enabled target observation loadGraph exact matched
             let sourceOwners = Set.fromList
                   [(unitString (moduleUnit (ms_mod summary)),moduleNameString (ms_mod_name summary))
                   | ModuleNode _ summary <- mgModSummaries' graph]
@@ -6095,6 +6110,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       pure inputs {wsibImports=completed,wsibHydratedImports=hydrated}
     let completedVariant = variant {pvWorldSources=completedWorldSources}
     importEnvironment <- getSession
+    sourceObservation <- liftIO $ case completedWorldSources of
+      Nothing -> observeSourceGraph importEnvironment modGraphRaw
+      Just inputs -> observeCompletedWorldSourceGraph (wsibImports inputs) importEnvironment modGraphRaw
     importContext <- case (pvExactScope completedVariant,pvWorldSources completedVariant) of
           (Just scope,Nothing) -> pure (FiniteImportContext scope)
           (Nothing,Just (WorldSourceInputBasis {wsibFacts=facts,wsibImports=imports,wsibPrefix=WorldPrefixLexicalOwners prefix})) -> do
@@ -6107,7 +6125,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           _ -> liftIO (throwIO CheckedPurposeMismatch)
     scopedImports <- scopedImportAdmission completedVariant requestIdentity incarnation targetOwner targetSummary importContext
     matchedImports0 <- liftIO (matchImportAdmission scopedImports driverTarget importEnvironment)
-    sourceObservation <- liftIO (observeSourceGraph importEnvironment modGraphRaw)
     when (checksPublicModule selection || pvWorldOnly completedVariant) $
       forM_ [summary | ModuleNode _ summary <- mgModSummaries' modGraphRaw] $ \summary -> liftIO $ do
         requireWorldHeaderPolicy WorldDownsweepGraph (ms_hspp_file summary) (hsc_dflags previous) (ms_hspp_opts summary)
@@ -6469,9 +6486,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     worldSources <- forM (pvWorldSources completedVariant) $ \(WorldSourceInputBasis {wsibOwner=owner,wsibFacts=facts,wsibAccumulated=privateInputs,wsibImports=imports,wsibPrefix=prefixImports}) -> do
       when (isJust (pvExactScope completedVariant)) (liftIO (throwIO WorldCellCorrupt))
       selected <- withHeldWorldSourceRefusal $ do
-        sourceGraph <- liftIO (worldQualifiedSourceGraph imports modGraphRaw)
+        let SourceGraphObservation completedSourceGraph _ = sourceObservation
         captureHeldWorldSourceSelection owner facts privateInputs imports prefixImports
-          (matchedImportDriver matchedImports0) sourceGraph
+          (matchedImportDriver matchedImports0) completedSourceGraph
       pure selected
     sourceSelection <- case pvExactScope completedVariant of
       Nothing -> pure Nothing
@@ -6864,7 +6881,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     setupT1 <- monotonicTime
     endResourceTiming setupResources "compile" "ghc_setup"
     liftIO (emitPhase timing "ghc_setup" (elapsedMs sessionT0 setupT1))
-    observedPlan <- pvPlan completedVariant (pvWorldSources completedVariant) interfaceViews timing targetName sourceObservation selectedExact matchedImports
+    observedPlan <- pvPlan completedVariant (pvWorldSources completedVariant) interfaceViews timing targetName sourceObservation modGraphRaw selectedExact matchedImports
     -- Returned environments outlive this request's observer, just as the
     -- resident session does. Keep all plan-owned hooks, restoring only ours.
     let originalPlan = observedPlan
@@ -10654,7 +10671,7 @@ normalVariant purpose = do
    , pvGeneratedInstanceCheck = generatedInstanceRecipe purpose
    , pvDownsweepExcludes = []
    , pvTransformParsed = \_ _ -> transformFor purpose
-   , pvPlan = \_worldSources _compilerViewDirectory _timing _targetName (SourceGraphObservation modGraphRaw _) _selectedExact _resolved -> pure PhaseEnvironmentPlan
+   , pvPlan = \_worldSources _compilerViewDirectory _timing _targetName _observation modGraphRaw _selectedExact _resolved -> pure PhaseEnvironmentPlan
       { pepLoadGraph = modGraphRaw
       , pepSummaries =
           [ ms | ModuleNode _ ms <- flattenSCCs (topSortModuleGraph True modGraphRaw Nothing) ]
@@ -11531,7 +11548,7 @@ sessionVariant purpose scope = do
          Just (recipe, signatures) | ms_mod_name summary == targetModName' ->
            rewriteRequestTypes env recipe signatures transformed
          _ -> pure transformed
-   , pvPlan = \_worldSources interfaceViews timing targetModName' observation@(SourceGraphObservation modGraphRaw _) selectedExact resolved -> do
+   , pvPlan = \_worldSources interfaceViews timing targetModName' observation modGraphRaw selectedExact resolved -> do
       compilerViewDirectory <- liftIO (compilerInterfaceDirectory interfaceViews)
       current <- getSession
       let targetKeys = Set.fromList [mkNodeKey node
