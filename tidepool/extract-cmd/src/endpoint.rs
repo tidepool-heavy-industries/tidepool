@@ -5289,9 +5289,11 @@ mod tests {
                                     connection.write_all(&[daemon::TRANSACTION_OUTPUT]).unwrap();
                                     daemon::write_response(
                                         &mut connection,
-                                        0,
-                                        &[request as u8],
-                                        b"",
+                                        &crate::ReceivedCompilerDiagnostic {
+                                            code: 0,
+                                            stdout: vec![request as u8],
+                                            stderr: Vec::new(),
+                                        },
                                     )
                                     .unwrap();
                                 }

@@ -1264,7 +1264,7 @@ fn serve_bound_endpoint() -> Result<u8, FrontendError> {
                         let (cwd, argv) = daemon::read_request(&mut stdin)?;
                         let mut prepared_request = daemon::prepare_worker_request(argv)?;
                         if let Some(exchange) = exchange {
-                            let (code, out, err) = worker.native_request(
+                            let response = worker.native_request(
                                 &cwd,
                                 &mut prepared_request.request,
                                 &exchange,
@@ -1278,12 +1278,11 @@ fn serve_bound_endpoint() -> Result<u8, FrontendError> {
                             writer
                                 .write_all(&[daemon::TRANSACTION_OUTPUT])
                                 .map_err(FrontendError::Io)?;
-                            daemon::write_response(&mut writer, code, &out, &err)?;
+                            daemon::write_response(&mut writer, &response)?;
                             writer.flush().map_err(FrontendError::Io)?;
                         } else {
-                            let (code, out, err) =
-                                worker.request(&cwd, &mut prepared_request.request)?;
-                            daemon::write_response(io::stdout().lock(), code, &out, &err)?;
+                            let response = worker.request(&cwd, &mut prepared_request.request)?;
+                            daemon::write_response(io::stdout().lock(), &response)?;
                             io::stdout().flush().map_err(FrontendError::Io)?;
                         }
                     }
@@ -1321,12 +1320,12 @@ fn serve_bound_endpoint() -> Result<u8, FrontendError> {
     let mut received_before_failed_end = None;
     let result: Result<_, FrontendError> = (|| {
         worker.begin_transaction()?;
-        let (code, stdout, stderr) = worker.request(&cwd, &mut prepared_request.request)?;
+        let response = worker.request(&cwd, &mut prepared_request.request)?;
         if let Err(error) = worker.end_transaction() {
-            received_before_failed_end = Some((code, stdout, stderr));
+            received_before_failed_end = Some(response);
             return Err(error);
         }
-        Ok((code, stdout, stderr))
+        Ok(response)
     })();
     let result = match result {
         Ok(report) => match worker.shutdown_confirmed() {
@@ -1347,19 +1346,15 @@ fn serve_bound_endpoint() -> Result<u8, FrontendError> {
     // immediately terminate this frontend. Reap and retire scratch ownership
     // before publishing that final response.
     drop(worker);
-    if let (Err(error), Some((code, stdout, stderr))) = (&result, received_before_failed_end) {
-        if let Err(delivery_error) = daemon::write_unconfirmed_response(
-            io::stdout().lock(),
-            code,
-            &stdout,
-            &stderr,
-            &error.to_string(),
-        ) {
+    if let (Err(error), Some(response)) = (&result, received_before_failed_end) {
+        if let Err(delivery_error) =
+            daemon::write_unconfirmed_response(io::stdout().lock(), &response, &error.to_string())
+        {
             tracing::warn!(%delivery_error, "could not deliver report with failed END evidence");
         }
     }
-    let (code, stdout, stderr) = result?;
-    daemon::write_response(io::stdout().lock(), code, &stdout, &stderr)?;
+    let response = result?;
+    daemon::write_response(io::stdout().lock(), &response)?;
     Ok(0)
 }
 

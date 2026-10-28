@@ -62,7 +62,7 @@ use tracing_subscriber::Layer;
 use crate::frontend::{DaemonConfig, FrontendError, PreparedWorker};
 use crate::native_demand::{self, Exchange};
 use crate::request::ExecutionGrant;
-use crate::{CompileWorkload, ExtractRequest};
+use crate::{CompileWorkload, ExtractRequest, ReceivedCompilerDiagnostic};
 
 /// Bound on the daemon round-trip's I/O (connect itself is local and
 /// near-instant over a UNIX domain socket, so this bounds the READ side — a
@@ -378,7 +378,6 @@ fn emit_compiler_trace_profile(profile: Option<CompilerTraceProfile>, writer: Op
         filter_contract = 1u64, writer = writer.map(|path| path.to_string_lossy().into_owned()),
         process_id = std::process::id(), "compiler trace profile applied");
 }
-type WorkerResponse = (i32, Vec<u8>, Vec<u8>);
 
 fn pane_filter() -> tracing_subscriber::EnvFilter {
     tracing_subscriber::EnvFilter::new("warn,tidepool_extract_cmd::daemon=info")
@@ -1930,14 +1929,16 @@ fn read_response_frame<R: Read>(r: &mut R, remaining: &mut u32) -> Result<Vec<u8
 /// [`UnixStream`] in production, a plain byte slice in the unit tests below
 /// (pinning the codec's round-trip and truncated-input behavior without a
 /// real socket).
-pub(crate) fn decode_response<R: Read>(r: &mut R) -> Result<(i32, Vec<u8>, Vec<u8>), DaemonError> {
+pub(crate) fn decode_response<R: Read>(
+    r: &mut R,
+) -> Result<ReceivedCompilerDiagnostic, DaemonError> {
     decode_response_with_budget(r, &mut MAX_RESPONSE_PAYLOAD_BYTES)
 }
 
 fn decode_response_with_budget<R: Read>(
     r: &mut R,
     remaining: &mut u32,
-) -> Result<(i32, Vec<u8>, Vec<u8>), DaemonError> {
+) -> Result<ReceivedCompilerDiagnostic, DaemonError> {
     let code_bytes = read_exact_or_crash(r, 4)?;
     if code_bytes.as_slice() == &UNCONFIRMED_RESPONSE[..4] {
         let version = read_exact_or_crash(r, 4)?;
@@ -1974,7 +1975,11 @@ fn decode_response_with_budget<R: Read>(
     let code = i32::from_le_bytes([code_bytes[0], code_bytes[1], code_bytes[2], code_bytes[3]]);
     let stdout = read_response_frame(r, remaining)?;
     let stderr = read_response_frame(r, remaining)?;
-    Ok((code, stdout, stderr))
+    Ok(ReceivedCompilerDiagnostic {
+        code,
+        stdout,
+        stderr,
+    })
 }
 
 /// Encode a plain exit code as the wait(2)-style status
@@ -1988,25 +1993,25 @@ fn encode_wait_status(code: i32) -> i32 {
     ((code as u8) as i32) << 8
 }
 
-fn synthesize_output(code: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> Output {
+fn synthesize_output(response: ReceivedCompilerDiagnostic) -> Output {
     Output {
-        status: ExitStatus::from_raw(encode_wait_status(code)),
-        stdout,
-        stderr,
+        status: ExitStatus::from_raw(encode_wait_status(response.code)),
+        stdout: response.stdout,
+        stderr: response.stderr,
     }
 }
 
 pub(crate) fn decode_output<R: Read>(r: &mut R) -> Result<Output, DaemonError> {
-    let (code, stdout, stderr) = decode_response(r)?;
-    Ok(synthesize_output(code, stdout, stderr))
+    Ok(synthesize_output(decode_response(r)?))
 }
 
 fn decode_output_with_budget(
     r: &mut impl Read,
     remaining: &mut u32,
 ) -> Result<Output, DaemonError> {
-    let (code, stdout, stderr) = decode_response_with_budget(r, remaining)?;
-    Ok(synthesize_output(code, stdout, stderr))
+    Ok(synthesize_output(decode_response_with_budget(
+        r, remaining,
+    )?))
 }
 
 /// One step of a connection's request stream, as `service_transaction`'s
@@ -2183,7 +2188,7 @@ fn service_transaction(
                     ),
                 };
                 match response {
-                    Ok((code, stdout, stderr)) => {
+                    Ok(mut response) => {
                         *served += 1;
                         // Keep worker service separate from host-side parsing
                         // and trace formatting: the first duration stops when
@@ -2197,17 +2202,17 @@ fn service_transaction(
                             elapsed_ms = u64::try_from(service_elapsed_ns / 1_000_000)
                                 .unwrap_or(u64::MAX),
                             phase = "compiler_service",
-                            exit_code = code,
+                            exit_code = response.code,
                             worker_rss_mb,
-                            stdout_bytes = stdout.len() as u64,
-                            stderr_bytes = stderr.len() as u64,
+                            stdout_bytes = response.stdout.len() as u64,
+                            stderr_bytes = response.stderr.len() as u64,
                             transaction,
                             "compiler request finished"
                         );
                         let diagnostic_started = Instant::now();
-                        let stderr_bytes = stderr.len() as u64;
-                        log_compile_timing(run_id, &compile_request, &stderr);
-                        let stderr = diagnostic_stderr(&stderr);
+                        let stderr_bytes = response.stderr.len() as u64;
+                        log_compile_timing(run_id, &compile_request, &response.stderr);
+                        response.stderr = diagnostic_stderr(&response.stderr);
                         let diagnostic_elapsed_ns = diagnostic_started.elapsed().as_nanos();
                         tracing::info!(
                             run_id,
@@ -2216,7 +2221,7 @@ fn service_transaction(
                             elapsed_ms = u64::try_from(diagnostic_elapsed_ns / 1_000_000)
                                 .unwrap_or(u64::MAX),
                             stderr_bytes,
-                            retained_stderr_bytes = stderr.len() as u64,
+                            retained_stderr_bytes = response.stderr.len() as u64,
                             phase = "compiler_diagnostic_processing",
                             "compiler diagnostics processed"
                         );
@@ -2232,9 +2237,7 @@ fn service_transaction(
                                         .map_err(FrontendError::Io)?;
                                     write_response_with_timing(
                                         &mut writer,
-                                        code,
-                                        &stdout,
-                                        &stderr,
+                                        &response,
                                         run_id,
                                         &compile_request,
                                     )
@@ -2246,9 +2249,7 @@ fn service_transaction(
                                     .and_then(|()| {
                                         write_response_with_timing(
                                             &mut connection,
-                                            code,
-                                            &stdout,
-                                            &stderr,
+                                            &response,
                                             run_id,
                                             &compile_request,
                                         )
@@ -2263,13 +2264,8 @@ fn service_transaction(
                             // The client may close and release its request inputs as
                             // soon as it receives this response. Keep it waiting
                             // until the worker finishes transaction cleanup.
-                            one_shot_response = Some((
-                                code,
-                                stdout,
-                                stderr,
-                                compile_request.clone(),
-                                request_span.clone(),
-                            ));
+                            one_shot_response =
+                                Some((response, compile_request.clone(), request_span.clone()));
                         }
                     }
                     Err(error) => {
@@ -2345,14 +2341,9 @@ fn service_transaction(
         ) {
             return Ok(ConnectionOutcome::Quarantine(retirement));
         }
-        if let Some((code, stdout, stderr, _, _)) = &one_shot_response {
-            let delivered = write_unconfirmed_response(
-                &mut connection,
-                *code,
-                stdout,
-                stderr,
-                &error.to_string(),
-            );
+        if let Some((response, _, _)) = &one_shot_response {
+            let delivered =
+                write_unconfirmed_response(&mut connection, response, &error.to_string());
             log_reject_failure(run_id, "report with failed END evidence", delivered);
         }
         drop(connection);
@@ -2372,16 +2363,11 @@ fn service_transaction(
         );
         log_send_failure(run_id, "transaction accepted flush", connection.flush());
     }
-    if let Some((code, stdout, stderr, compile_request, request_span)) = one_shot_response {
+    if let Some((response, compile_request, request_span)) = one_shot_response {
         let _entered = request_span.enter();
-        if let Err(error) = write_response_with_timing(
-            &mut connection,
-            code,
-            &stdout,
-            &stderr,
-            run_id,
-            &compile_request,
-        ) {
+        if let Err(error) =
+            write_response_with_timing(&mut connection, &response, run_id, &compile_request)
+        {
             tracing::debug!(run_id, %error, "compiler response delivery failed after cleanup");
         }
     }
@@ -3840,22 +3826,20 @@ fn diagnostic_stderr(stderr: &[u8]) -> Vec<u8> {
 
 fn write_response_with_timing(
     stream: impl Write,
-    code: i32,
-    stdout: &[u8],
-    stderr: &[u8],
+    response: &ReceivedCompilerDiagnostic,
     run_id: &str,
     compile_request: &str,
 ) -> Result<(), FrontendError> {
     let started = Instant::now();
-    let result = write_response(stream, code, stdout, stderr);
+    let result = write_response(stream, response);
     let elapsed_ns = started.elapsed().as_nanos();
     tracing::info!(
         run_id,
         %compile_request,
         elapsed_ns = u64::try_from(elapsed_ns).unwrap_or(u64::MAX),
         elapsed_ms = u64::try_from(elapsed_ns / 1_000_000).unwrap_or(u64::MAX),
-        stdout_bytes = stdout.len() as u64,
-        stderr_bytes = stderr.len() as u64,
+        stdout_bytes = response.stdout.len() as u64,
+        stderr_bytes = response.stderr.len() as u64,
         delivered = result.is_ok(),
         phase = "compiler_response_handoff",
         "compiler response handoff finished"
@@ -4495,32 +4479,30 @@ fn read_request_frame(
 
 pub(crate) fn write_response(
     mut stream: impl Write,
-    code: i32,
-    stdout: &[u8],
-    stderr: &[u8],
+    response: &ReceivedCompilerDiagnostic,
 ) -> Result<(), FrontendError> {
-    if code.to_le_bytes() == UNCONFIRMED_RESPONSE[..4] {
+    if response.code.to_le_bytes() == UNCONFIRMED_RESPONSE[..4] {
         return Err(FrontendError::Daemon(
             "compiler exit code is a reserved response control word".into(),
         ));
     }
-    check_response_size(stdout.len() as u64 + stderr.len() as u64)?;
-    let mut response = code.to_le_bytes().to_vec();
-    push_frame(&mut response, stdout);
-    push_frame(&mut response, stderr);
-    stream.write_all(&response).map_err(FrontendError::Io)
+    check_response_size(response.stdout.len() as u64 + response.stderr.len() as u64)?;
+    let mut encoded = response.code.to_le_bytes().to_vec();
+    push_frame(&mut encoded, &response.stdout);
+    push_frame(&mut encoded, &response.stderr);
+    stream.write_all(&encoded).map_err(FrontendError::Io)
 }
 
 /// Error-only envelope: a received report cannot confirm END or become Output.
 /// The old decoder rejects its second word as an oversized frame, before allocation.
 pub(crate) fn write_unconfirmed_response(
     mut stream: impl Write,
-    code: i32,
-    stdout: &[u8],
-    stderr: &[u8],
+    response: &ReceivedCompilerDiagnostic,
     end_cause: &str,
 ) -> Result<(), FrontendError> {
-    check_response_size(stdout.len() as u64 + stderr.len() as u64 + end_cause.len() as u64)?;
+    check_response_size(
+        response.stdout.len() as u64 + response.stderr.len() as u64 + end_cause.len() as u64,
+    )?;
     if end_cause.len() as u64 > u64::from(MAX_END_CAUSE_BYTES) {
         return Err(daemon_frontend_error(DaemonError::ResponseTooLarge {
             declared: end_cause.len() as u64,
@@ -4529,9 +4511,13 @@ pub(crate) fn write_unconfirmed_response(
     }
     stream
         .write_all(UNCONFIRMED_RESPONSE)
-        .and_then(|()| stream.write_all(&code.to_le_bytes()))
+        .and_then(|()| stream.write_all(&response.code.to_le_bytes()))
         .map_err(FrontendError::Io)?;
-    for bytes in [stdout, stderr, end_cause.as_bytes()] {
+    for bytes in [
+        response.stdout.as_slice(),
+        response.stderr.as_slice(),
+        end_cause.as_bytes(),
+    ] {
         stream
             .write_all(&(bytes.len() as u32).to_le_bytes())
             .and_then(|()| stream.write_all(bytes))
@@ -4986,7 +4972,7 @@ impl Worker {
         &mut self,
         cwd: &Path,
         request: &mut ExtractRequest,
-    ) -> Result<WorkerResponse, FrontendError> {
+    ) -> Result<ReceivedCompilerDiagnostic, FrontendError> {
         if request.requires_native_demand() {
             return Err(FrontendError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -4999,16 +4985,19 @@ impl Worker {
     }
 
     fn finish_response(
-        (code, stdout, stderr): WorkerResponse,
+        mut response: ReceivedCompilerDiagnostic,
         diagnostics: Vec<u8>,
-    ) -> Result<WorkerResponse, FrontendError> {
+    ) -> Result<ReceivedCompilerDiagnostic, FrontendError> {
         if diagnostics.is_empty() {
-            return Ok((code, stdout, stderr));
+            return Ok(response);
         }
-        check_response_size(stdout.len() as u64 + stderr.len() as u64 + diagnostics.len() as u64)?;
+        check_response_size(
+            response.stdout.len() as u64 + response.stderr.len() as u64 + diagnostics.len() as u64,
+        )?;
         let mut combined = diagnostics;
-        combined.extend_from_slice(&stderr);
-        Ok((code, stdout, combined))
+        combined.extend_from_slice(&response.stderr);
+        response.stderr = combined;
+        Ok(response)
     }
 
     /// Relay only this active request's typed frames. The semantic resolver and
@@ -5020,7 +5009,7 @@ impl Worker {
         exchange: &Exchange,
         client: &mut R,
         output: &mut (impl Write + AsRawFd),
-    ) -> Result<WorkerResponse, FrontendError> {
+    ) -> Result<ReceivedCompilerDiagnostic, FrontendError> {
         let control = exchange.control(None);
         control.checkpoint().map_err(FrontendError::Io)?;
         let diagnostics = self.start_request(cwd, request, Some(exchange))?;
@@ -5040,7 +5029,7 @@ impl Worker {
                             .map_err(daemon_frontend_error)?;
                     control.checkpoint().map_err(FrontendError::Io)?;
                     protocol
-                        .terminal(response.0 == 0)
+                        .terminal(response.code == 0)
                         .map_err(FrontendError::Io)?;
                     return Self::finish_response(response, diagnostics);
                 }
@@ -5106,7 +5095,7 @@ impl Worker {
         request: &mut ExtractRequest,
         deadline: Duration,
         exchange: &mut Exchange,
-    ) -> Result<WorkerResponse, FrontendError> {
+    ) -> Result<ReceivedCompilerDiagnostic, FrontendError> {
         exchange
             .limit_deadline(deadline)
             .map_err(FrontendError::Io)?;
@@ -5148,7 +5137,7 @@ impl Worker {
         cwd: &Path,
         request: &mut ExtractRequest,
         deadline: Duration,
-    ) -> Result<WorkerResponse, FrontendError> {
+    ) -> Result<ReceivedCompilerDiagnostic, FrontendError> {
         let request_span = tracing::Span::current();
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         self.operation_while_connected(connection, deadline, WorkerOperation::Request, |worker| {
@@ -6129,14 +6118,14 @@ mod tests {
 
     fn products_response(worker: &mut Worker, cwd: &Path, argv: &[OsString]) -> Vec<String> {
         worker.begin_transaction().unwrap();
-        let (code, output, stderr) = worker.request(cwd, &mut test_request(argv)).unwrap();
+        let response = worker.request(cwd, &mut test_request(argv)).unwrap();
         worker.end_transaction().unwrap();
-        assert_eq!(code, 0);
-        assert!(String::from_utf8(stderr)
+        assert_eq!(response.code, 0);
+        assert!(String::from_utf8(response.stderr)
             .unwrap()
             .lines()
             .all(crate::diagnostics::is_machine_stderr_line));
-        String::from_utf8(output)
+        String::from_utf8(response.stdout)
             .unwrap()
             .lines()
             .map(str::to_owned)
@@ -8081,9 +8070,19 @@ tidepool-reuse-error: witness failed\n";
         let out = vec![b'o'; half];
         let err = vec![b'e'; half];
         let mut wire = Vec::new();
-        write_response(&mut wire, 0, &out, &err).unwrap();
+        write_response(
+            &mut wire,
+            &crate::ReceivedCompilerDiagnostic {
+                code: 0,
+                stdout: out.clone(),
+                stderr: err.clone(),
+            },
+        )
+        .unwrap();
         let decoded = decode_response(&mut Cursor::new(wire)).unwrap();
-        assert_eq!(decoded, (0, out, err));
+        assert_eq!(decoded.code, 0);
+        assert_eq!(decoded.stdout, out);
+        assert_eq!(decoded.stderr, err);
 
         let mut overflow = 0i32.to_le_bytes().to_vec();
         push_frame(&mut overflow, b"x");
@@ -8097,9 +8096,11 @@ tidepool-reuse-error: witness failed\n";
         let mut output = Vec::new();
         assert!(write_response(
             &mut output,
-            0,
-            &vec![0; MAX_RESPONSE_PAYLOAD_BYTES as usize],
-            b"x"
+            &crate::ReceivedCompilerDiagnostic {
+                code: 0,
+                stdout: vec![0; MAX_RESPONSE_PAYLOAD_BYTES as usize],
+                stderr: b"x".to_vec()
+            }
         )
         .is_err());
         assert!(
@@ -8113,9 +8114,11 @@ tidepool-reuse-error: witness failed\n";
         let mut wire = Vec::new();
         write_unconfirmed_response(
             &mut wire,
-            0,
-            b"primary report",
-            b"original stderr",
+            &crate::ReceivedCompilerDiagnostic {
+                code: 0,
+                stdout: b"primary report".to_vec(),
+                stderr: b"original stderr".to_vec(),
+            },
             "END lost",
         )
         .unwrap();
@@ -8143,7 +8146,15 @@ tidepool-reuse-error: witness failed\n";
         assert_ne!(encode_wait_status(old_code), 0);
         assert!(old_length > MAX_RESPONSE_PAYLOAD_BYTES);
         let mut ordinary = Vec::new();
-        assert!(write_response(&mut ordinary, old_code, b"", b"").is_err());
+        assert!(write_response(
+            &mut ordinary,
+            &crate::ReceivedCompilerDiagnostic {
+                code: old_code,
+                stdout: b"".to_vec(),
+                stderr: b"".to_vec()
+            }
+        )
+        .is_err());
         assert!(ordinary.is_empty());
 
         for end in 0..wire.len() {
@@ -8183,9 +8194,11 @@ tidepool-reuse-error: witness failed\n";
         assert!(
             write_unconfirmed_response(
                 &mut Disconnected,
-                1,
-                b"body report",
-                b"visible diagnostic",
+                &crate::ReceivedCompilerDiagnostic {
+                    code: 1,
+                    stdout: b"body report".to_vec(),
+                    stderr: b"visible diagnostic".to_vec()
+                },
                 "END failed"
             )
             .is_err(),
@@ -8209,9 +8222,9 @@ tidepool-reuse-error: witness failed\n";
             }
         }
         let mut output = FlushLost(Vec::new());
-        assert!(matches!(write_unconfirmed_response(
-            &mut output, 23, b"body report", b"visible diagnostic", "original END failure"
-        ), Err(FrontendError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe));
+        assert!(
+            matches!(write_unconfirmed_response(&mut output, &crate::ReceivedCompilerDiagnostic { code: 23, stdout: b"body report".to_vec(), stderr: b"visible diagnostic".to_vec() }, "original END failure"), Err(FrontendError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe)
+        );
         // Even when all bytes reached the buffer, they issue only diagnostics.
         let error = decode_output(&mut Cursor::new(output.0)).unwrap_err();
         assert_eq!(
@@ -8225,18 +8238,22 @@ tidepool-reuse-error: witness failed\n";
         let mut wire = Vec::new();
         assert!(write_unconfirmed_response(
             &mut wire,
-            1,
-            &vec![0; MAX_RESPONSE_PAYLOAD_BYTES as usize],
-            b"",
+            &crate::ReceivedCompilerDiagnostic {
+                code: 1,
+                stdout: vec![0; MAX_RESPONSE_PAYLOAD_BYTES as usize],
+                stderr: b"".to_vec()
+            },
             "x"
         )
         .is_err());
         assert!(wire.is_empty(), "combined budget refused after encoding");
         assert!(write_unconfirmed_response(
             &mut wire,
-            1,
-            b"",
-            b"",
+            &crate::ReceivedCompilerDiagnostic {
+                code: 1,
+                stdout: b"".to_vec(),
+                stderr: b"".to_vec()
+            },
             &"x".repeat(MAX_END_CAUSE_BYTES as usize + 1)
         )
         .is_err());
@@ -8297,18 +8314,18 @@ tidepool-reuse-error: witness failed\n";
     fn decode_response_round_trips() {
         let bytes = encode_response_bytes(2, b"out text", b"err text");
         let mut cur = Cursor::new(bytes);
-        let (code, out, err) = decode_response(&mut cur).unwrap();
-        assert_eq!(code, 2);
-        assert_eq!(out, b"out text");
-        assert_eq!(err, b"err text");
+        let response = decode_response(&mut cur).unwrap();
+        assert_eq!(response.code, 2);
+        assert_eq!(response.stdout, b"out text");
+        assert_eq!(response.stderr, b"err text");
     }
 
     #[test]
     fn decode_response_negative_exit_code_round_trips() {
         let bytes = encode_response_bytes(-1, b"", b"");
         let mut cur = Cursor::new(bytes);
-        let (code, _, _) = decode_response(&mut cur).unwrap();
-        assert_eq!(code, -1);
+        let response = decode_response(&mut cur).unwrap();
+        assert_eq!(response.code, -1);
     }
 
     #[test]
@@ -8467,7 +8484,15 @@ tidepool-reuse-error: witness failed\n";
                 write_worker_started(&mut server, &[0; 32], 0, &[2; 32]).unwrap();
             }
             server.write_all(&[TRANSACTION_OUTPUT]).unwrap();
-            write_response(&mut server, 0, b"completed", b"").unwrap();
+            write_response(
+                &mut server,
+                &crate::ReceivedCompilerDiagnostic {
+                    code: 0,
+                    stdout: b"completed".to_vec(),
+                    stderr: b"".to_vec(),
+                },
+            )
+            .unwrap();
             let result = transaction.read_event(Instant::now() + Duration::from_secs(1));
             if case == 0 || case == 4 {
                 assert!(
@@ -8548,7 +8573,15 @@ tidepool-reuse-error: witness failed\n";
                         server_cancel.cancel();
                     } else {
                         server.write_all(&[TRANSACTION_OUTPUT]).unwrap();
-                        write_response(&mut server, 0, b"completed output", b"").unwrap();
+                        write_response(
+                            &mut server,
+                            &crate::ReceivedCompilerDiagnostic {
+                                code: 0,
+                                stdout: b"completed output".to_vec(),
+                                stderr: b"".to_vec(),
+                            },
+                        )
+                        .unwrap();
                     }
                 }
                 let mut byte = [0];
@@ -8642,7 +8675,15 @@ tidepool-reuse-error: witness failed\n";
                     [OsString::from(expected)]
                 );
                 connection.write_all(&[TRANSACTION_OUTPUT]).unwrap();
-                write_response(&mut connection, 0, expected.as_bytes(), b"").unwrap();
+                write_response(
+                    &mut connection,
+                    &crate::ReceivedCompilerDiagnostic {
+                        code: 0,
+                        stdout: expected.as_bytes().to_vec(),
+                        stderr: b"".to_vec(),
+                    },
+                )
+                .unwrap();
             }
             let mut command = [0u8; 1];
             connection.read_exact(&mut command).unwrap();
@@ -8961,7 +9002,15 @@ tidepool-reuse-error: witness failed\n";
                 } else {
                     stream.write_all(&[ACCEPTED]).unwrap();
                     stream.write_all(&77u64.to_le_bytes()).unwrap();
-                    write_response(&mut stream, 0, b"", b"").unwrap();
+                    write_response(
+                        &mut stream,
+                        &crate::ReceivedCompilerDiagnostic {
+                            code: 0,
+                            stdout: b"".to_vec(),
+                            stderr: b"".to_vec(),
+                        },
+                    )
+                    .unwrap();
                 }
             }
         });

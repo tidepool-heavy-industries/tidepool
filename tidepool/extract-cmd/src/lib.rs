@@ -417,8 +417,8 @@ impl std::error::Error for SpawnErrorCause {
     }
 }
 
-/// A received compiler report whose transaction cleanup was not acknowledged.
-/// These bytes are diagnostic evidence; they are not a completed `ExtractRun`.
+/// A received compiler report, independent of transaction cleanup confirmation.
+/// These bytes alone do not establish a completed `ExtractRun`.
 pub struct ReceivedCompilerDiagnostic {
     code: i32,
     stdout: Vec<u8>,
