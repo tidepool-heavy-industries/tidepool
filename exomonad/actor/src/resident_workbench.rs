@@ -11184,6 +11184,7 @@ where
                         CellPreparationLease {
                             _bindings: lease,
                             _input: None,
+                            _checked_prefix: None,
                         },
                     )),
                     private_carrier,
@@ -11642,6 +11643,7 @@ where
                 dependencies: CellPreparationLease {
                     _bindings: bindings,
                     _input: leased_input,
+                    _checked_prefix: prefix,
                 },
             },
         ))
@@ -16904,12 +16906,13 @@ pub(crate) struct PreparedCellItem {
     ready: PreparedCellStep,
 }
 
-/// The cell cursor retains the mounted input owner until its final native
-/// item and publication settle. Each compiler capsule retains the exact
-/// source and tool owners separately.
+/// The cell cursor retains its checked prefix and mounted input until native
+/// execution and publication settle. Child callbacks borrow the prefix weakly;
+/// the current drive retains it when the root's terminal item returns first.
 pub(crate) struct CellPreparationLease {
     _bindings: tidepool_runtime::session::resident::BindingLease,
     _input: Option<HostInputRetirement>,
+    _checked_prefix: Option<Arc<tidepool_runtime::session::RuntimeCheckedPrefix>>,
 }
 
 impl CellPreparationLease {
@@ -16928,6 +16931,7 @@ impl From<tidepool_runtime::session::resident::BindingLease> for CellPreparation
         Self {
             _bindings: bindings,
             _input: None,
+            _checked_prefix: None,
         }
     }
 }
