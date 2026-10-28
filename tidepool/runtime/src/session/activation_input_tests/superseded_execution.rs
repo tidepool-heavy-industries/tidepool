@@ -182,85 +182,153 @@ fn retired_source_discards_completed_value_without_publishing() {
 
 #[test]
 fn retired_source_refuses_active_execution_without_mutation() {
-    let (_root, recipe, mut resident) = session(1883);
-    let execution = begin_fixture_execution(&mut resident);
-    resident
-        .set_run_context(SessionRunContext {
-            lexical_scope: execution.private_scope(),
-            ..resident.public_context()
+    #[derive(Clone, Copy, Debug)]
+    enum ActivePhase {
+        Running,
+        Parked,
+        Capturing,
+    }
+
+    for (index, phase) in [
+        ActivePhase::Running,
+        ActivePhase::Parked,
+        ActivePhase::Capturing,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_root, recipe, mut resident) = session(1883 + index as u64);
+        let execution = begin_fixture_execution(&mut resident);
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: execution.private_scope(),
+                ..resident.public_context()
+            })
+            .unwrap();
+        let checked = check_fixture_cell(
+            &mut resident,
+            &recipe,
+            "stillActive <- pure (41 :: Int)",
+            execution.clone(),
+            0,
+        );
+        let (_bound, compiled, _item) = checked.compile_binding(&mut resident, 0);
+        let native = compiled
+            .certification
+            .as_ref()
+            .unwrap()
+            .checked_execution()
+            .unwrap()
+            .clone();
+        let running = source_action(&mut resident, |resident, _| {
+            checked
+                .prefix
+                .start(&resident.state, execution.private_scope(), native)
         })
         .unwrap();
-    let checked = check_fixture_cell(
-        &mut resident,
-        &recipe,
-        "stillActive <- pure (41 :: Int)",
-        execution.clone(),
-        0,
-    );
-    let (_bound, compiled, _item) = checked.compile_binding(&mut resident, 0);
-    let native = compiled
-        .certification
-        .as_ref()
-        .unwrap()
-        .checked_execution()
-        .unwrap()
-        .clone();
-    let running = source_action(&mut resident, |resident, _| {
-        checked
-            .prefix
-            .start(&resident.state, execution.private_scope(), native)
-    })
-    .unwrap();
-    let before = resident.public_visibility_snapshot_in(execution.private_scope());
-    let proof = retire(&resident);
-    assert!(matches!(
-        resident.settle_superseded_private_execution(&execution, &proof),
-        Err(SessionError::WorldCellPublicationIncomplete)
-    ));
-    assert_eq!(
-        resident.public_visibility_snapshot_in(execution.private_scope()),
-        before
-    );
-    assert!(execution.final_intent.get().is_none());
-    assert!(resident
-        .state
-        .scope_tree()
-        .is_live(execution.private_scope()));
-    assert_eq!(
-        execution.checked_progress(),
-        PrivateCheckedItemProgress::Started
-    );
-    running
-        .completion()
-        .park(execution.private_scope())
-        .unwrap();
-    assert!(matches!(
-        resident.settle_superseded_private_execution(&execution, &proof),
-        Err(SessionError::WorldCellPublicationIncomplete)
-    ));
-    running
-        .completion()
-        .begin_reentry(&resident.state, execution.private_scope())
-        .unwrap();
-    let capture = running.completion().capture_ticket().unwrap();
-    assert!(matches!(
-        resident.settle_superseded_private_execution(&execution, &proof),
-        Err(SessionError::WorldCellPublicationIncomplete)
-    ));
-    drop(capture);
-    let settled = resident
-        .settle_superseded_private_execution(&execution, &proof)
-        .unwrap();
-    assert!(
-        matches!(settled, SupersededPrivateExecution::Discarded { writes, .. } if writes.compiler_progress == SupersededCompilerProgress::Incomplete)
-    );
-    assert_eq!(
-        execution.checked_progress(),
-        PrivateCheckedItemProgress::Started
-    );
-    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 0);
-    assert!(running.completion().capture_ticket().is_err());
-    drop(running);
+        let capture = match phase {
+            ActivePhase::Running => None,
+            ActivePhase::Parked => {
+                running
+                    .completion()
+                    .park(execution.private_scope())
+                    .unwrap();
+                None
+            }
+            ActivePhase::Capturing => Some(running.completion().capture_ticket().unwrap()),
+        };
+        let before = resident.public_visibility_snapshot_in(execution.private_scope());
+        let public_before = resident.public_visibility_snapshot_in(resident.public_scope());
+        let snapshot = checked.prefix.snapshot();
+        let proof = retire(&resident);
+        if matches!(phase, ActivePhase::Parked) {
+            let error = running
+                .completion()
+                .begin_reentry(&resident.state, execution.private_scope())
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                SessionError::SourceAdmission(crate::session::SourceAdmissionError::Closed {
+                    phase: crate::session::SourceAdmissionPhase::Retired { .. },
+                    ..
+                })
+            ));
+            // Selection checks Parked before checking open source admission.
+            // Reaching Closed again proves refused reentry preserved that phase.
+            let error = execution
+                .capture_checked_return_owner(&resident.state)
+                .err()
+                .expect("retired source cannot issue a selected return owner");
+            assert!(matches!(
+                error,
+                SessionError::SourceAdmission(crate::session::SourceAdmissionError::Closed {
+                    phase: crate::session::SourceAdmissionPhase::Retired { .. },
+                    ..
+                })
+            ));
+        }
+        assert!(
+            matches!(
+                resident.settle_superseded_private_execution(&execution, &proof),
+                Err(SessionError::WorldCellPublicationIncomplete)
+            ),
+            "{phase:?}"
+        );
+        assert_eq!(
+            resident.public_visibility_snapshot_in(execution.private_scope()),
+            before
+        );
+        assert_eq!(
+            resident.public_visibility_snapshot_in(resident.public_scope()),
+            public_before
+        );
+        assert!(Arc::ptr_eq(&snapshot, &checked.prefix.snapshot()));
+        assert!(execution.final_intent.get().is_none());
+        assert!(resident
+            .state
+            .scope_tree()
+            .is_live(execution.private_scope()));
+        assert_eq!(
+            execution.checked_progress(),
+            PrivateCheckedItemProgress::Started
+        );
+        if let Some(capture) = capture {
+            drop(capture);
+        } else {
+            running.completion().fail();
+        }
+        let settled = resident
+            .settle_superseded_private_execution(&execution, &proof)
+            .unwrap();
+        let SupersededPrivateExecution::Discarded { writes, retirement } = settled else {
+            panic!("{phase:?} claimed an empty completed frontier");
+        };
+        assert_eq!(
+            writes.compiler_progress,
+            SupersededCompilerProgress::Incomplete
+        );
+        assert!(writes.bindings.is_empty());
+        assert!(!writes.declarations);
+        assert_eq!(writes.accepted_host_mounts, 0);
+        assert_eq!(retirement.scopes_retired, 1);
+        assert!(!resident
+            .state
+            .scope_tree()
+            .is_live(execution.private_scope()));
+        assert!(execution.final_intent.get().is_none());
+        assert_eq!(
+            execution.checked_progress(),
+            PrivateCheckedItemProgress::Started
+        );
+        assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 0);
+        assert!(Arc::ptr_eq(&snapshot, &checked.prefix.snapshot()));
+        assert!(running.completion().capture_ticket().is_err());
+        assert_eq!(
+            resident.public_visibility_snapshot_in(resident.public_scope()),
+            public_before
+        );
+        drop(running);
+    }
 }
 
 #[test]
