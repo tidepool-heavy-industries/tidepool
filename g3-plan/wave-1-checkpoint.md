@@ -74,16 +74,33 @@ replacement under cleanup obstruction.
 |---|---|---|
 | Compiler inventory 1.1/1.2 | Input basis/module eligibility is joined; TPMCAN12, strict candidate census and mandatory prior backing/DATA-native split compile at `4f594d6ec9`; six focused cases pass in the worker | The conditional Source-to-World proof gap remains held: ordinary histories are refused by earlier candidate gates, while exhaustive reachability is unproved. No protocol extension or cumulative join yet; fresh unversioned World groups remain valid |
 | World/phase environment 1.3 | Candidate `788d40225f` is joined at `ad3b241213`; independent cumulative and conflict reviews accepted source; five targets compile | Mixed-Bash selected-versus-available oracle is repaired and passes; direct consumers pass. Check complete W1-20 fixture premises; unlisted-reuse mutation sensitivity and Make failure transport remain unqualified |
-| Runtime child/checkpoint custody | `d43c9c04d7`: eight native controls and independent review accept snapshot/epoch contracts | Actual delayed-child actor history still fails; resolve binding cache-witness versus semantic World admission through the existing owner without weakening stale-name/dependency refusals |
+| Runtime child/checkpoint custody | Binding-owner and HOST transport checkpoint `b40945048b` compiles; seven binding-owner cases and one runtime counter-boundary case pass at that exact tip, with earlier actual runtime/actor HOST consumers passing at `ff2cae304f` | Captured World admission-pair production `0c4543605c` is reviewed and compiled, joined into the worker at `5a3fe521a7`; actual delayed-child actor execution and new admission controls remain pending. No cumulative integration join yet |
 | Cleanup-only authority, drop cleanup and dedicated-session teardown | Native drop ordering is joined; broader residency/removal design has source review | Carry counted residency through actual off-checkout compiler work, A/B/C custody and actor placement; prove settlement-before-final-drop and registry removal/waiter exclusion through real histories |
 
 The runtime binding owner checkpoint `db29c52bc` factors a private infallible
-post-mutation snapshot builder behind validated bind/retire operations. Runtime
-host consumers are still migrating; public-visibility counter capacity must be
-checked before irreversible mutation. The three remaining World admission gates
-need an exact issued key/proof pair carried through reservation and begin. A fresh
-key paired with an old snapshot (or the reverse) is not an acceptable semantic
-validation repair. See [consumer-gate review](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/world-semantic-consumer-gates-review.md).
+post-mutation snapshot builder behind validated bind/retire operations. HOST
+transport at `ff2cae304f` carries its actual proof and preflights both public and
+binding counters before mutation; `b40945048b` replaces the rollback tuple with a
+named affine receipt. The counter fixture sets only an unissued scope's budget;
+normal production issuers create its authority. MAX-1 refuses before installation,
+MAX-2 executes installation and rollback, and MAX-3 executes successful mount and
+normal retirement while preserving native custody. It does not force the separate
+immediate postmount failure branch. See [worker evidence and limits](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/host-checkpoint-b409.md).
+
+The three World admission gates now carry the captured association's exact key
+and binding proof through reservation, begin and Ready/HostCarrier checks in the
+compiled candidate `0c4543605c`. Strict compiler-cache equality and the Active
+installed-predecessor route remain distinct. [Independent first-interface review](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/world-admission-pair/first-review.md)
+accepts the source boundary; real unrelated-positive/relevant-negative controls
+and delayed-child execution still own behavioral acceptance.
+
+The W1-20 test-only candidate `6b67cc7f40` adds the missing fresh QQ/Command plus
+source-less selected Text premise. Its first execution failed a new provider-edge
+assertion after compiler completion. The issuer partitions selected physical
+module edges into `SourceSelectedOriginals` evidence and excludes their owners
+from `worldCellExactImports`; the test must respect those receipt domains.
+The failure is retained while the exact output is traced, and the candidate is
+not joined or accepted as passing.
 
 The off-checkout residency review additionally requires overlap from each
 checkout-issued carrier into the compiler ticket through both settlement stages.
