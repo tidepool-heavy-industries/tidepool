@@ -5266,18 +5266,81 @@ impl PersistentSession {
         // An unleased captured scope has custody provenance, but has not yet
         // selected its own executable world. Only initial notebook adoption
         // replaces that inherited admission with the actual issuer's gate.
-        let independent_source = {
-            let mut scopes = self.admission_owner().lexical_leases.lock();
-            let independent = scopes
+        let inherited = {
+            let scopes = self.admission_owner().lexical_leases.lock();
+            scopes
                 .get(&scope)
-                .is_none_or(|record| record.lease.is_none());
-            if scopes
-                .get(&scope)
-                .is_some_and(|record| record.lease.is_none())
-            {
-                scopes.remove(&scope);
-            }
-            independent
+                .filter(|record| record.lease.is_none())
+                .map(|record| {
+                    if record.owner_epoch != self.admission_owner().epoch() || !record.lexical_live
+                    {
+                        return Err(super::SourceAdmissionError::StaleSourceLease);
+                    }
+                    let lexical = record
+                        .prerequisites
+                        .iter()
+                        .map(|lease| {
+                            lease
+                                .upgrade()
+                                .ok_or(super::SourceAdmissionError::StaleSourceLease)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let sources = record
+                        .source_prerequisites
+                        .iter()
+                        .map(|source| {
+                            source
+                                .upgrade()
+                                .ok_or(super::SourceAdmissionError::StaleSourceLease)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok((
+                        record.owner_epoch,
+                        record.source_admission.clone(),
+                        lexical,
+                        sources,
+                    ))
+                })
+                .transpose()?
+        };
+        let independent_source = if let Some((epoch, gate, lexical, sources)) = inherited {
+            // Authenticate the saved unleased record before replacing its source
+            // owner. Adoption must never refresh stale custody to the live epoch.
+            RuntimeOriginalSource::with_sources_and_targets(
+                sources,
+                lexical,
+                |sources, leases| {
+                    super::RuntimeSourceAdmission::with_open_admissions(
+                        sources
+                            .iter()
+                            .map(|source| source.source_admission())
+                            .chain(leases.iter().map(|lease| lease.source_admission()))
+                            .chain(std::iter::once(&gate)),
+                        || {
+                            let mut scopes = self.admission_owner().lexical_leases.lock();
+                            let current = scopes.get(&scope).is_some_and(|record| {
+                                record.owner_epoch == epoch
+                                    && epoch == self.admission_owner().epoch()
+                                    && record.lexical_live
+                                    && record.lease.is_none()
+                                    && record.source_admission.same_owner(&gate)
+                            });
+                            if !current || !self.scope_tree().is_live(scope) {
+                                return Err(super::SourceAdmissionError::StaleSourceLease);
+                            }
+                            scopes.remove(&scope);
+                            Ok(())
+                        },
+                    )
+                },
+            )??;
+            true
+        } else {
+            !self
+                .admission_owner()
+                .lexical_leases
+                .lock()
+                .contains_key(&scope)
         };
         let lease = self.prepared_lexical_scope_lease_with_source(scope, prerequisite.clone())?;
         let expected = prerequisite.into_iter().collect::<Vec<_>>();
@@ -8201,6 +8264,42 @@ mod checkpoint_capture_lock_tests {
         drop(parent);
         drop(external);
         session.reap_admission_leases();
+    }
+
+    #[test]
+    fn initial_notebook_adoption_refuses_stale_unleased_capture_without_refresh() {
+        let mut session = PersistentSession::new(None, 1024);
+        let captured = session.capture_checkpoint_scope(ScopeId::ROOT).unwrap();
+        let capsule = captured.retained_capsule().clone();
+        let child = session.mint_scope_from_lease(&capsule).unwrap();
+        let owner = session.admission_owner().clone();
+        let gate = owner.lexical_leases.lock()[&child].source_admission.clone();
+        session.invalidate_execution_admissions_after_owner_transfer(1);
+        assert!(session.scope_tree().is_live(child));
+        assert!(matches!(
+            session.adopt_initial_notebook_scope_with_source(child, None),
+            Err(SessionError::SourceAdmission(
+                super::super::SourceAdmissionError::StaleSourceLease
+            ))
+        ));
+        {
+            let records = owner.lexical_leases.lock();
+            let record = &records[&child];
+            assert_eq!(record.owner_epoch, 0);
+            assert!(record.lease.is_none());
+            assert!(record.source_admission.same_owner(&gate));
+        }
+        let fresh = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let adopted = session
+            .adopt_initial_notebook_scope_with_source(fresh, None)
+            .unwrap();
+        assert_eq!(adopted.scope(), fresh);
+        adopted.validate_lexical_issuer().unwrap();
+        session.retire_scope(child);
+        session.retire_scope(fresh);
+        // The old disposal remains stale; retirement cannot refresh its stamp.
+        let mut disposal = captured.into_disposal();
+        assert!(session.retire_checkpoint_scope(&mut disposal).is_err());
     }
 
     #[test]
