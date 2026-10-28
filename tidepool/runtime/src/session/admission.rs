@@ -5944,10 +5944,6 @@ impl PersistentSession {
             || !association.base.original_source.matches(&original_source)
             || !association.base.target.matches(&execution.scope_lease)
         {
-            eprintln!("CHECKPOINT-DIAGNOSTIC retained-private scope={:?} association-scope={:?} owner={} epoch={} source={} original={} target={} retained={:?} current={:?}", scope, association.base.scope,
-                Arc::ptr_eq(&association.base.owner, self.admission_owner()), association.base.epoch == self.admission_owner().epoch(),
-                association.base.source.sha256() == execution.compiler_basis.source.sha256(), association.base.original_source.matches(&original_source),
-                association.base.target.matches(&execution.scope_lease), association.base.key, self.compile_view_key_in(scope));
             return Err(SessionError::WorldCellPublicationBaseStale);
         }
         Ok(association)
@@ -5961,12 +5957,6 @@ impl PersistentSession {
         if self.compile_view_key_in(execution.private_scope()).as_ref()
             != Some(&association.base.key)
         {
-            eprintln!(
-                "CHECKPOINT-DIAGNOSTIC current-private scope={:?} retained={:?} current={:?}",
-                execution.private_scope(),
-                association.base.key,
-                self.compile_view_key_in(execution.private_scope())
-            );
             return Err(SessionError::WorldCellPublicationBaseStale);
         }
         Ok(association)
