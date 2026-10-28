@@ -154,20 +154,22 @@ async fn parked_frontier_progress_releases_fifo_checkout_before_native_advance()
     let session = tidepool_repr::SessionId(991);
     let machines = Arc::new(SessionRegistry::<(), u8>::new());
     assert!(machines.insert_idle(session, Box::new(())).is_none());
-    let (machine, held) = machines.checkout_run(session).unwrap().into_parts();
+    let held = machines.checkout_run(session).unwrap().detach();
+
     let pending_machines = machines.clone();
     let acquired = Arc::new(AtomicUsize::new(0));
     let observed = acquired.clone();
     let queued = Pending {
         thread: 1,
         future: maybe_done(Box::pin(async move {
-            let (machine, receipt) = pending_machines
+            let checkout = pending_machines
                 .checkout_queued(session, CheckoutRequest::Run)
                 .await
                 .unwrap()
-                .into_parts();
+                .detach();
+
             observed.fetch_add(1, Ordering::SeqCst);
-            pending_machines.settle_suspended(receipt, machine, Vec::new());
+            checkout.restore_suspended(Vec::new());
             Completion {
                 thread: 1,
                 scopes: Vec::new(),
@@ -190,15 +192,16 @@ async fn parked_frontier_progress_releases_fifo_checkout_before_native_advance()
     );
     assert_eq!(green.next().await.unwrap().thread, 2);
     assert_eq!(acquired.load(Ordering::SeqCst), 0);
-    machines.settle_suspended(held, machine, Vec::new());
+    held.restore_suspended(Vec::new());
     let native = async {
-        let (machine, receipt) = machines
+        let checkout = machines
             .checkout_queued(session, CheckoutRequest::Run)
             .await
             .unwrap()
-            .into_parts();
+            .detach();
+
         assert_eq!(acquired.load(Ordering::SeqCst), 1);
-        machines.settle_suspended(receipt, machine, Vec::new());
+        checkout.restore_suspended(Vec::new());
     };
     tokio::pin!(native);
     assert!(matches!(futures_util::poll!(&mut native), Poll::Pending));
@@ -221,7 +224,8 @@ async fn cancelling_queued_frontier_releases_fifo_position_without_running_it() 
         let session = tidepool_repr::SessionId(992);
         let machines = Arc::new(SessionRegistry::<(), u8>::new());
         assert!(machines.insert_idle(session, Box::new(())).is_none());
-        let (machine, held) = machines.checkout_run(session).unwrap().into_parts();
+        let held = machines.checkout_run(session).unwrap().detach();
+
         let queued_machines = machines.clone();
         let acquired = Arc::new(AtomicUsize::new(0));
         let observed = acquired.clone();
@@ -230,13 +234,14 @@ async fn cancelling_queued_frontier_releases_fifo_position_without_running_it() 
             pending: vec![Pending {
                 thread: 1,
                 future: maybe_done(Box::pin(async move {
-                    let (machine, receipt) = queued_machines
+                    let checkout = queued_machines
                         .checkout_queued(session, CheckoutRequest::Run)
                         .await
                         .unwrap()
-                        .into_parts();
+                        .detach();
+
                     observed.fetch_add(1, Ordering::SeqCst);
-                    queued_machines.settle_suspended(receipt, machine, Vec::new());
+                    checkout.restore_suspended(Vec::new());
                     Completion {
                         thread: 1,
                         scopes: Vec::new(),
@@ -260,14 +265,15 @@ async fn cancelling_queued_frontier_releases_fifo_position_without_running_it() 
         } else {
             green.cancel_parent();
         }
-        machines.settle_suspended(held, machine, Vec::new());
+        held.restore_suspended(Vec::new());
         let checkout = tokio::time::timeout(std::time::Duration::from_secs(2), native)
             .await
             .expect("cancelled waiter releases original FIFO position")
             .unwrap();
         assert_eq!(acquired.load(Ordering::SeqCst), 0);
-        let (machine, receipt) = checkout.into_parts();
-        machines.settle_suspended(receipt, machine, Vec::new());
+        let checkout = checkout.detach();
+
+        checkout.restore_suspended(Vec::new());
         assert!(green.pending.is_empty());
     }
 }
@@ -338,7 +344,8 @@ fn generated_fifo_histories_preserve_cancelled_and_buffered_frontier_ownership()
                     let session = tidepool_repr::SessionId(994);
                     let machines = Arc::new(SessionRegistry::<(), u8>::new());
                     assert!(machines.insert_idle(session, Box::new(())).is_none());
-                    let (machine, held) = machines.checkout_run(session).unwrap().into_parts();
+                    let held = machines.checkout_run(session).unwrap().detach();
+
                     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
                     let dropped = Arc::new(AtomicUsize::new(0));
                     let mut green = GreenInvocation::<Released>::default();
@@ -351,13 +358,14 @@ fn generated_fifo_histories_preserve_cancelled_and_buffered_frontier_ownership()
                         green.pending.push(Pending {
                             thread: id,
                             future: maybe_done(Box::pin(async move {
-                                let (machine, receipt) = queue
+                                let checkout = queue
                                     .checkout_queued(session, CheckoutRequest::Run)
                                     .await
                                     .unwrap()
-                                    .into_parts();
+                                    .detach();
+
                                 observed.lock().unwrap().push(id);
-                                queue.settle_suspended(receipt, machine, Vec::new());
+                                checkout.restore_suspended(Vec::new());
                                 Completion {
                                     thread: id,
                                     scopes: Vec::new(),
@@ -398,7 +406,7 @@ fn generated_fifo_histories_preserve_cancelled_and_buffered_frontier_ownership()
                         .filter(|index| !cancel_parent && !cancelled[*index])
                         .map(|index| index as i64 + 1)
                         .collect();
-                    machines.settle_suspended(held, machine, Vec::new());
+                    held.restore_suspended(Vec::new());
                     let checkout = tokio::time::timeout(
                         std::time::Duration::from_secs(2),
                         execution.drive(&mut native),
@@ -406,8 +414,9 @@ fn generated_fifo_histories_preserve_cancelled_and_buffered_frontier_ownership()
                     .await
                     .expect("original queued survivors precede native advance")
                     .unwrap();
-                    let (machine, receipt) = checkout.into_parts();
-                    machines.settle_suspended(receipt, machine, Vec::new());
+                    let checkout = checkout.detach();
+
+                    checkout.restore_suspended(Vec::new());
                     assert_eq!(*observed.lock().unwrap(), expected);
                     assert_eq!(dropped.load(Ordering::SeqCst), count - expected.len());
                     for _ in 0..buffer_polls {

@@ -8055,7 +8055,6 @@ impl<H, O> ResidentActorRunner<H, O> {
         match self.access.machines.kind(session) {
             None => ResidentSessionState::Gone,
             Some(SlotKind::Running) => ResidentSessionState::Running,
-            Some(SlotKind::Wedged) => ResidentSessionState::Unavailable,
             Some(SlotKind::Idle | SlotKind::Suspended) => self
                 .access
                 .machines
@@ -9301,6 +9300,10 @@ where
         .await
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "operation outcome is retained through post-turn inspection and settlement"
+    )]
     async fn with_host_machine<T: Send + 'static>(
         &self,
         actor: impl Into<String>,
@@ -9342,12 +9345,12 @@ where
                 error,
                 tidepool_runtime::session::registry::CheckoutError::Unknown(_)
                     | tidepool_runtime::session::registry::CheckoutError::Retired { .. }
-                    | tidepool_runtime::session::registry::CheckoutError::Terminal { .. }
             ) {
                 self.finish_child_session_teardown(session_id, None);
             }
             ResidentActorWorkbenchError::Checkout(error)
         })?;
+        let mut checkout = checkout.detach();
         // Every cell holds the run's resident machine exclusively, so the
         // wait for it is a primary per-cell cost. `info`, not `debug`: this
         // needs to reach the run's INFO log, not just the detailed trace.
@@ -9356,101 +9359,107 @@ where
             "resident machine checkout admitted");
         crate::call_timing::add_checkout_wait_ms(admission_started.elapsed().as_millis());
         let held_since = std::time::Instant::now();
-        let (mut session, receipt) = checkout.into_parts();
-        if let Some(registry) = &self.image_registry {
-            // No-op before this session's own first turn bootstraps its
-            // engine; cheap (an `Arc` clone into a `Option` slot) and safe
-            // to repeat on every checkout otherwise — see
-            // `ResidentMachineAccess::image_registry`.
-            session.set_image_registry(Arc::clone(registry));
-        }
+        let image_registry = self.image_registry.clone();
         let source = self.source.config.clone();
-        let machines = Arc::clone(&self.machines);
         let child_cleanup = self.sharing();
 
+        enum Settlement {
+            Restore(Vec<String>),
+            Retire {
+                reason: String,
+                expected_child: Option<Arc<PendingChildTeardown>>,
+            },
+        }
+
         let task = spawn_blocking_in_span(move || {
-            // The blocking task owns the machine and its linear checkout
-            // receipt together. Its async caller may be cooperatively
-            // cancelled while this closure is running; settlement must not
-            // depend on that caller continuing to poll the JoinHandle.
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Some(retirement) = &retirement.1 {
+            // This owner also covers submission/unstarted-closure loss. Once
+            // started, settlement is independent of the async waiter's lifetime.
+            let mut operation_outcome = None;
+            let settlement = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let session = checkout.machine();
+                if let Some(registry) = image_registry {
+                    session.set_image_registry(registry);
+                }
+                let admission = retirement.1.as_ref().map_or(Ok(()), |retirement| {
                     retirement
                         .claim_before_shutdown(|| true)
-                        .map_err(ResidentActorWorkbenchError::RetiredBeforeAdmission)?;
-                }
-                operation(&mut session, &source)
-            }));
-            match outcome {
-                Ok(outcome) => {
-                    if session.compilation_failed() {
-                        let reason = match &outcome {
-                            Err(detail) => format!(
-                                "machine became unavailable after a runtime fault: {detail}"
-                            ),
-                            Ok(_) => "machine became unavailable after a runtime fault \
-                                       (no further detail was reported)"
-                                .to_string(),
-                        };
-                        machines.settle_retire(receipt, reason);
-                        child_cleanup.finish_child_session_teardown(session_id, None);
-                        tracing::info!(actor = %actor, session = ?session_id,
-                            held_ms = held_since.elapsed().as_millis(),
-                            "resident machine checkout released (retired)");
-                        return outcome;
-                    }
-
-                    // A dedicated child session whose actor already retired
-                    // gets another look on every checkout, including the
-                    // cleanup owner's custody-release retry. Once nothing is
-                    // left, the machine is removed outright instead of
-                    // settling back to idle.
-                    let pending_owner = child_cleanup
-                        .pending_child_teardown
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(&session_id)
-                        .cloned();
-                    if let Some(owner) = pending_owner {
-                        let outstanding = session.outstanding_custody();
-                        if outstanding == 0 {
-                            child_cleanup.finish_child_session_teardown(session_id, Some(&owner));
-                            machines.settle_retire(
-                                receipt,
-                                "actor retired, deferred custody now released",
-                            );
-                            tracing::info!(actor = %actor, session = ?session_id,
-                                held_ms = held_since.elapsed().as_millis(),
-                                "dedicated child session released (deferred teardown completed)");
-                            return outcome;
+                        .map(|_| ())
+                        .map_err(ResidentActorWorkbenchError::RetiredBeforeAdmission)
+                });
+                operation_outcome = Some(admission.and_then(|()| operation(session, &source)));
+                #[cfg(test)]
+                request_tests::post_operation_inspection_probe();
+                if session.compilation_failed() {
+                    let reason = match operation_outcome
+                        .as_ref()
+                        .expect("operation outcome retained before inspection")
+                    {
+                        Err(detail) => {
+                            format!("machine became unavailable after a runtime fault: {detail}")
                         }
-                        tracing::info!(actor = %actor, session = ?session_id,
-                            outstanding, "dedicated child session release still deferred");
-                    }
+                        Ok(_) => "machine became unavailable after a runtime fault \
+                                   (no further detail was reported)"
+                            .to_string(),
+                    };
+                    return Settlement::Retire {
+                        reason,
+                        expected_child: None,
+                    };
+                }
 
-                    let holes = session
-                        .parked_holes()
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect();
-                    machines.settle_suspended(receipt, session, holes);
+                // Preserve the dedicated-child eligibility policy. This is
+                // another opportunity to drain its existing deferred custody.
+                let pending_owner = child_cleanup
+                    .pending_child_teardown
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&session_id)
+                    .cloned();
+                if let Some(owner) = pending_owner {
+                    let outstanding = session.outstanding_custody();
+                    if outstanding == 0 {
+                        return Settlement::Retire {
+                            reason: "actor retired, deferred custody now released".into(),
+                            expected_child: Some(owner),
+                        };
+                    }
+                    tracing::info!(actor = %actor, session = ?session_id,
+                        outstanding, "dedicated child session release still deferred");
+                }
+                let holes = session
+                    .parked_holes()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                Settlement::Restore(holes)
+            }));
+            match settlement {
+                Ok(settlement) => {
+                    match settlement {
+                        Settlement::Restore(holes) => checkout.restore_suspended(holes),
+                        Settlement::Retire {
+                            reason,
+                            expected_child,
+                        } => {
+                            checkout.retire(reason);
+                            child_cleanup
+                                .finish_child_session_teardown(session_id, expected_child.as_ref());
+                        }
+                    }
                     tracing::info!(actor = %actor, session = ?session_id,
                         held_ms = held_since.elapsed().as_millis(),
                         "resident machine checkout released");
-                    outcome
+                    operation_outcome.expect("operation outcome retained through settlement")
                 }
                 Err(payload) => {
-                    // Peek at the panic message without consuming the
-                    // payload — `resume_unwind` below still needs it intact.
                     let message = payload
                         .downcast_ref::<&str>()
                         .map(|s| (*s).to_string())
                         .or_else(|| payload.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "unknown panic payload".to_string());
-                    machines.settle_retire(
-                        receipt,
-                        format!("machine became unavailable: a resident turn panicked ({message})"),
-                    );
+                    checkout.retire(format!(
+                        "machine became unavailable: a resident turn panicked ({message})"
+                    ));
                     child_cleanup.finish_child_session_teardown(session_id, None);
                     tracing::info!(actor = %actor, session = ?session_id,
                         held_ms = held_since.elapsed().as_millis(),
@@ -17809,6 +17818,19 @@ mod tool_dispatch_tests;
 pub(crate) mod request_tests {
     use super::*;
 
+    std::thread_local! {
+        static PANIC_POST_OPERATION_INSPECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn post_operation_inspection_probe() {
+        PANIC_POST_OPERATION_INSPECTION.with(|pending| {
+            assert!(
+                !pending.replace(false),
+                "post-operation inspection probe panic"
+            );
+        });
+    }
+
     #[test]
     fn actor_query_observation_keeps_request_row_and_model_type_distinct() {
         let descriptor = crate::ActorDescriptor::new(
@@ -24617,6 +24639,168 @@ pub(crate) mod request_tests {
     }
 
     #[tokio::test]
+    async fn owned_host_machine_ordinary_refusal_restores_and_operation_panic_retires() {
+        with_test_compiler_owner(|client| async move {
+            let (machines, context, source, _root) = actor_registry_fixture();
+            let id = context.placement.session;
+            let workbench = ResidentActorWorkbench::new(machines.clone(), source.bind_preparation(client), None);
+            let refusal = workbench.access.with_host_machine("ordinary-refusal", id, None,
+                |_, _| Err::<(), _>(ResidentActorWorkbenchError::CompilerCleanupOwnerUnavailable)).await;
+            assert!(matches!(refusal, Err(ResidentActorWorkbenchError::CompilerCleanupOwnerUnavailable)));
+            assert_eq!(machines.kind(id), Some(tidepool_runtime::session::SlotKind::Idle));
+            assert_eq!(workbench.access.with_host_machine("next-owner", id, None, |_, _| Ok(7)).await.unwrap(), 7);
+            let panicked = workbench.access.with_host_machine("operation-panic", id, None,
+                |_, _| -> Result<(), ResidentActorWorkbenchError> { panic!("owned operation probe panic") }).await;
+            let Err(ResidentActorWorkbenchError::Join(join)) = panicked else { panic!("operation panic must propagate through Join") };
+            assert!(join.is_panic());
+            assert_eq!(*join.into_panic().downcast::<&'static str>().unwrap(), "owned operation probe panic");
+            assert_eq!(machines.kind(id), None);
+            assert!(matches!(machines.checkout_run(id), Err(tidepool_runtime::session::CheckoutError::Retired { reason, .. }) if reason.contains("owned operation probe panic")));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn owned_host_machine_post_operation_panic_retains_result_until_retirement() {
+        struct ResultDropProbe {
+            machines: Arc<ActorMachineRegistry<frunk::HNil, tidepool_mcp::CapturedOutput>>,
+            id: tidepool_repr::SessionId,
+            observed: Arc<Mutex<Vec<Option<tidepool_runtime::session::SlotKind>>>>,
+        }
+        impl Drop for ResultDropProbe {
+            fn drop(&mut self) {
+                self.observed.lock().push(self.machines.kind(self.id));
+            }
+        }
+        with_test_compiler_owner(|client| async move {
+            let (machines, context, source, _root) = actor_registry_fixture();
+            let id = context.placement.session;
+            let workbench = ResidentActorWorkbench::new(machines.clone(), source.bind_preparation(client), None);
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let probe = ResultDropProbe { machines: machines.clone(), id, observed: observed.clone() };
+            let result = workbench.access.with_host_machine("post-operation-panic", id, None, move |_, _| {
+                PANIC_POST_OPERATION_INSPECTION.with(|pending| pending.set(true));
+                Ok(probe)
+            }).await;
+            assert!(matches!(result, Err(ResidentActorWorkbenchError::Join(ref join)) if join.is_panic()));
+            assert_eq!(&*observed.lock(), &[None], "returned value must survive until retirement commits");
+            assert!(matches!(machines.checkout_run(id), Err(tidepool_runtime::session::CheckoutError::Retired { reason, .. }) if reason.contains("post-operation inspection probe panic")));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn owned_host_machine_pre_dispatch_unwind_retires_without_entering_operation() {
+        struct PanicWriter;
+        impl std::io::Write for PanicWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                panic!("admitted before dispatch probe panic")
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        with_test_compiler_owner(|client| async move {
+            let (machines, context, source, _root) = actor_registry_fixture();
+            let id = context.placement.session;
+            let workbench = ResidentActorWorkbench::new(
+                machines.clone(),
+                source.bind_preparation(client),
+                None,
+            );
+            let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let operation_entered = entered.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(|| PanicWriter)
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                workbench
+                    .access
+                    .with_host_machine("pre-dispatch", id, None, move |_, _| {
+                        operation_entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }),
+            ))
+            .await;
+            drop(guard);
+            assert!(result.is_err());
+            assert!(!entered.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(machines.kind(id), None);
+            assert!(matches!(
+                machines.checkout_run(id),
+                Err(tidepool_runtime::session::CheckoutError::Retired { .. })
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn owned_host_machine_started_blocking_turn_settles_after_async_waiter_cancel() {
+        with_test_compiler_owner(|client| async move {
+            let (machines, context, source, _root) = actor_registry_fixture();
+            let id = context.placement.session;
+            let workbench = ResidentActorWorkbench::new(
+                machines.clone(),
+                source.bind_preparation(client),
+                None,
+            );
+            let access = workbench.access.sharing();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let blocking_entered = entered.clone();
+            let blocking_release = release.clone();
+            let waiter = tokio::spawn(async move {
+                access
+                    .with_host_machine("cancelled-waiter", id, None, move |_, _| {
+                        blocking_entered.notify_one();
+                        let (lock, changed) = &*blocking_release;
+                        let (released, timeout) = changed
+                            .wait_timeout_while(
+                                lock.lock().unwrap(),
+                                Duration::from_secs(5),
+                                |released| !*released,
+                            )
+                            .unwrap();
+                        assert!(
+                            *released && !timeout.timed_out(),
+                            "bounded blocking operation released"
+                        );
+                        Ok(())
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .unwrap();
+            waiter.abort();
+            assert!(waiter.await.unwrap_err().is_cancelled());
+            assert!(matches!(
+                machines.checkout_run(id),
+                Err(tidepool_runtime::session::CheckoutError::Running(_))
+            ));
+            let (lock, changed) = &*release;
+            *lock.lock().unwrap() = true;
+            changed.notify_all();
+            let next = workbench
+                .access
+                .with_host_machine(
+                    "after-lost-waiter",
+                    id,
+                    Some(Duration::from_secs(2)),
+                    |_, _| Ok(9),
+                )
+                .await
+                .unwrap();
+            assert_eq!(next, 9);
+            assert_eq!(
+                machines.kind(id),
+                Some(tidepool_runtime::session::SlotKind::Idle)
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn source_preparation_retains_actual_close_after_waiter_cancel_and_owner_retirement_observation(
     ) {
         with_test_compiler_owner(source_preparation_retains_actual_close_after_waiter_cancel_and_owner_retirement_observation_with_preparation_client).await
@@ -26459,7 +26643,7 @@ pub(crate) mod request_tests {
             .machines
             .checkout_run(prepared.checkout_context.placement.session)
             .unwrap();
-        let (held_session, receipt) = checkout.into_parts();
+        let receipt = checkout.detach();
         let terminal = crate::CompilerPreparationOwner::new();
         let publisher = workbench.generation_publisher(
             state.clone(),
@@ -26492,10 +26676,7 @@ pub(crate) mod request_tests {
         );
         let parent_fence = parent.runtime_admission().fence().unwrap();
         assert_eq!(parent_fence.pending_claims(), 1);
-        workbench.access.machines.settle_retire(
-            receipt,
-            "publication checkout control retired the actual owner",
-        );
+        receipt.retire("publication checkout control retired the actual owner");
         let settlement = match publication.await {
             Ok(settlement) => settlement,
             Err(_) => panic!("the actual reservation matches its publisher"),
@@ -26525,7 +26706,6 @@ pub(crate) mod request_tests {
         assert!(matches!(&state.0.lock().availability,
             InstalledToolsAvailability::PublicationUnavailable(attempt) if attempt.target.same_prepared(&target)));
         assert_eq!(parent_fence.unconfirmed_claims(), 1);
-        drop(held_session);
     }
 
     async fn assert_unstarted_source_settlements(
@@ -29881,7 +30061,7 @@ pub(crate) mod request_tests {
         let (machines, runner, context, _root) =
             child_admission_fixture(preparation_client.clone());
         let id = context.placement.session;
-        let (session, receipt) = machines.checkout_run(id).unwrap().into_parts();
+        let receipt = machines.checkout_run(id).unwrap().detach();
         let retirement = crate::RetainedActorExit::new();
         let task = runner.access.with_machine_wait(
             context,
@@ -29902,7 +30082,7 @@ pub(crate) mod request_tests {
         assert!(
             matches!(result, Err(ResidentActorWorkbenchError::RetiredBeforeAdmission(actual)) if actual == terminal)
         );
-        machines.settle_suspended(receipt, session, Vec::new());
+        receipt.restore_suspended(Vec::new());
         // Cancellation removed its queue position and did not consume custody.
         let checkout = machines.checkout_run(id).unwrap();
         drop(checkout);
@@ -32747,9 +32927,10 @@ pub(crate) mod request_tests {
         let (machines, runner, context, root) = child_admission_fixture(preparation_client.clone());
         let id = context.placement.session;
         runner.access.child_sessions.lock().unwrap().insert(id);
-        let (mut session, receipt) = machines.checkout_run(id).unwrap().into_parts();
+        let mut receipt = machines.checkout_run(id).unwrap().detach();
+        let session = receipt.machine();
         let lease = session.lease_bindings(&[]);
-        machines.settle_suspended(receipt, session, Vec::new());
+        receipt.restore_suspended(Vec::new());
         (runner, machines, id, lease, root)
     }
 
@@ -35064,9 +35245,15 @@ pub(crate) mod request_tests {
     /// Fence histories use fresh fixtures because a fenced run cannot be revived.
     pub(crate) struct ActivationPublicationPhaseFixture {
         prepared: PreparedActivationInput,
-        session: Mutex<Option<Box<ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>>>>,
+        session: Mutex<
+            Option<
+                tidepool_runtime::session::OwnedCheckout<
+                    ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
+                    String,
+                >,
+            >,
+        >,
         context: crate::ActorSessionContext,
-        receipt: Option<tidepool_runtime::session::CheckoutReceipt>,
         _machines: Arc<ActorMachineRegistry<frunk::HNil, tidepool_mcp::CapturedOutput>>,
         _run_root: tempfile::TempDir,
         recovery: crate::recovery::recovery_test_fixture::RecoveryFixture,
@@ -35105,7 +35292,7 @@ pub(crate) mod request_tests {
 
         pub(crate) fn make_pending(&self) {
             let mut held = self.session.lock();
-            let session = held.as_mut().unwrap();
+            let session = held.as_mut().unwrap().machine();
             let owner = self.prepared.execution.owner.durable().unwrap();
             let scope = self.context.placement.lexical_scope;
             let source = self.context.source_dependency().source_lease().unwrap();
@@ -35154,14 +35341,14 @@ pub(crate) mod request_tests {
 
     impl Drop for ActivationPublicationPhaseFixture {
         fn drop(&mut self) {
-            let session = self.session.get_mut().take().unwrap();
+            let mut session = self.session.get_mut().take().unwrap();
             let holes = session
+                .machine()
                 .parked_holes()
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            self._machines
-                .settle_suspended(self.receipt.take().unwrap(), session, holes);
+            session.restore_suspended(holes);
         }
     }
 
@@ -35248,15 +35435,14 @@ pub(crate) mod request_tests {
         drop(inputs);
         drop(workbench);
         drop(runner);
-        let (session, receipt) = machines
+        let session = machines
             .checkout_run(context.placement.session)
             .unwrap()
-            .into_parts();
+            .detach();
         ActivationPublicationPhaseFixture {
             prepared,
             session: Mutex::new(Some(session)),
             context,
-            receipt: Some(receipt),
             _machines: machines,
             _run_root: run_root,
             recovery,
@@ -35919,16 +36105,17 @@ pub(crate) mod request_tests {
                 .unwrap();
             // Real checkout admission succeeds while one native producer is
             // held and another activation awaits its shared result.
-            let (session, receipt) = machines
+            let mut receipt = machines
                 .checkout_run(context.placement.session)
                 .unwrap()
-                .into_parts();
+                .detach();
+            let session = receipt.machine();
             let holes = session
                 .parked_holes()
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            machines.settle_suspended(receipt, session, holes);
+            receipt.restore_suspended(holes);
             let abandoned_task = tokio::spawn(
                 crate::capabilities::CompilerOwnerScope::current()
                     .unwrap()
@@ -36337,10 +36524,11 @@ pub(crate) mod request_tests {
             let session_id = context.placement.session;
             stale.activation_preview_observer = Some(Arc::new(move |event| {
                 if let ActivationPublicationObservation::RendererSelected(admission) = event {
-                    let (mut session, receipt) = machines.checkout_run(session_id).unwrap().into_parts();
+                    let mut receipt = machines.checkout_run(session_id).unwrap().detach();
+        let session = receipt.machine();
                     session.retire_scope(admission.view().lexical_scope());
                     let holes = session.parked_holes().into_iter().map(str::to_owned).collect();
-                    machines.settle_suspended(receipt, session, holes);
+                    receipt.restore_suspended(holes);
                     invalidated.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 Ok(())

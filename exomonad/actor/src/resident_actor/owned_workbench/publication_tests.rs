@@ -345,7 +345,8 @@ async fn sibling_fence_before_preflight(cancel: bool, client: crate::CompilerPre
         )
         .await
         .unwrap();
-    let (mut session, receipt) = machines.checkout_run(session_id).unwrap().into_parts();
+    let mut receipt = machines.checkout_run(session_id).unwrap().detach();
+    let session = receipt.machine();
     let prepared = session
         .freeze_private_execution(&admitted.admission)
         .unwrap();
@@ -453,7 +454,7 @@ async fn sibling_fence_before_preflight(cancel: bool, client: crate::CompilerPre
         .into_iter()
         .map(str::to_owned)
         .collect();
-    machines.settle_suspended(receipt, session, holes);
+    receipt.restore_suspended(holes);
 }
 
 #[test]

@@ -453,10 +453,11 @@ async fn interrupt_during_preview_with_compiler_owner(
         fixture.environment.actors.lock()[&context.actor].interactive_policy_installed,
         already_installed,
     );
-    let (mut resident, receipt) = machines
+    let mut receipt = machines
         .checkout_run(context.placement.session)
         .unwrap()
-        .into_parts();
+        .detach();
+    let resident = receipt.machine();
     resident.value_handle_count();
     assert_visibility_unchanged(
         &resident
@@ -559,7 +560,7 @@ async fn interrupt_during_preview_with_compiler_owner(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    machines.settle_suspended(receipt, resident, holes);
+    receipt.restore_suspended(holes);
     if matches!(interruption, Interruption::Cancellation) {
         let claim = fixture
             .environment
@@ -613,10 +614,11 @@ async fn interrupt_during_preview_with_compiler_owner(
                 .unwrap(),
             InteractivePark::Parked
         ));
-        let (mut resident, receipt) = machines
+        let mut receipt = machines
             .checkout_run(context.placement.session)
             .unwrap()
-            .into_parts();
+            .detach();
+        let resident = receipt.machine();
         let source = context.source_dependency().source_lease().unwrap();
         let settled = resident
             .with_source_compiler_transaction(
@@ -650,7 +652,7 @@ async fn interrupt_during_preview_with_compiler_owner(
             .into_iter()
             .map(str::to_owned)
             .collect();
-        machines.settle_suspended(receipt, resident, holes);
+        receipt.restore_suspended(holes);
     }
     fixture.finish().await;
 }
@@ -1089,10 +1091,11 @@ async fn native_operation_sequence_with_compiler_owner(
             .unwrap();
         drop(private);
     }
-    let (mut resident, receipt) = machines
+    let mut receipt = machines
         .checkout_run(context.placement.session)
         .unwrap()
-        .into_parts();
+        .detach();
+    let resident = receipt.machine();
     resident.value_handle_count();
     let current = resident
         .public_visibility_snapshot_in(context.placement.lexical_scope)
@@ -1137,7 +1140,7 @@ async fn native_operation_sequence_with_compiler_owner(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    machines.settle_suspended(receipt, resident, holes);
+    receipt.restore_suspended(holes);
     fixture.finish().await;
 }
 
@@ -1145,10 +1148,11 @@ fn registered_public_visibility(
     machines: &ActorMachineRegistry<frunk::HNil, tidepool_mcp::CapturedOutput>,
     context: &ActorSessionContext,
 ) -> tidepool_runtime::session::PublicVisibilitySnapshot {
-    let (resident, receipt) = machines
+    let mut receipt = machines
         .checkout_run(context.placement.session)
         .unwrap()
-        .into_parts();
+        .detach();
+    let resident = receipt.machine();
     let snapshot = resident
         .public_visibility_snapshot_in(context.placement.lexical_scope)
         .unwrap();
@@ -1157,7 +1161,7 @@ fn registered_public_visibility(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    machines.settle_suspended(receipt, resident, holes);
+    receipt.restore_suspended(holes);
     snapshot
 }
 

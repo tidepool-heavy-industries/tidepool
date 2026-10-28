@@ -1,7 +1,7 @@
 //! Atomic ownership and lifecycle registry for resident machines.
 //!
 //! A session is idle, checked out and running, suspended with one or more
-//! parked holes, or terminally wedged. Checkout moves the machine out under a
+//! parked holes. Checkout moves the machine out under a
 //! short lock; compilation and execution happen after the lock is released.
 //! Machine ownership stays boxed across slot transitions and detached settlement,
 //! so moving a checkout never copies a large resident machine onto an async stack.
@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tidepool_repr::SessionId;
@@ -74,13 +74,9 @@ pub enum CheckoutError<H> {
         attempted: H,
         parked: Vec<H>,
     },
-    /// The session is in a TERMINAL slot state (`Wedged`) that refuses every
-    /// checkout. `label` is [`Slot::label`]'s string.
-    #[error("session {session}: {label}")]
-    Terminal { session: SessionId, label: String },
     /// This id WAS a session, but it was retired (removed from the registry
     /// with a known cause — [`SessionRegistry::remove`] or
-    /// [`SessionRegistry::settle_retire`]) rather than never having
+    /// [`OwnedCheckout::retire`]) rather than never having
     /// existed. Distinguished from [`Self::Unknown`] so the reader — often a
     /// coding model driving a resident session — can tell a lost machine
     /// from a typo'd id: the reason names what happened instead of leaving
@@ -89,13 +85,7 @@ pub enum CheckoutError<H> {
     Retired { session: SessionId, reason: String },
 }
 
-/// Resident-session registry slot. `Idle`/`Running`/`Suspended` are the
-/// live-machine states every consumer shares; `Wedged` is a terminal
-/// placeholder some consumers (REPL's single implicit session) use to keep a
-/// reason visible for a reaper's TTL window instead of removing the entry
-/// outright — a consumer that never constructs it (the harness, which
-/// retires the whole node via a different mechanism instead) simply never
-/// sees it.
+/// Resident-session registry slot, with one owner of the machine at a time.
 #[derive(Debug)]
 pub enum Slot<M, H> {
     Idle(Box<M>),
@@ -113,13 +103,6 @@ pub enum Slot<M, H> {
         machine: Box<M>,
         holes: Vec<H>,
     },
-    /// The machine is irrecoverably gone (a turn thread that outran its
-    /// abort grace, or crashed off the blocking pool) — nothing to restore,
-    /// but the reason stays visible until an explicit
-    /// [`SessionRegistry::remove`]/reinstall reclaims the slot.
-    Wedged {
-        since: Instant,
-    },
 }
 
 /// A [`Slot`]'s shape, without its payload — enough for a caller's own
@@ -132,7 +115,6 @@ pub enum SlotKind {
     Idle,
     Running,
     Suspended,
-    Wedged,
 }
 
 /// The structural checkout a caller wants notification-driven admission for.
@@ -149,16 +131,13 @@ impl<M, H> Slot<M, H> {
             Slot::Idle(_) => SlotKind::Idle,
             Slot::Running { .. } => SlotKind::Running,
             Slot::Suspended { .. } => SlotKind::Suspended,
-            Slot::Wedged { .. } => SlotKind::Wedged,
         }
     }
 }
 
 impl<M, H: std::fmt::Debug> Slot<M, H> {
     /// Human-facing summary of this slot's state — a busy-guard rejection
-    /// message, a diagnostic log line, or [`CheckoutError::Terminal`]'s
-    /// display all read this one string, so REPL's caller-facing label and
-    /// the registry's own error text cannot drift apart.
+    /// message and diagnostic log lines read the same state description.
     pub fn label(&self) -> String {
         match self {
             Slot::Idle(_) => "idle".to_string(),
@@ -167,7 +146,6 @@ impl<M, H: std::fmt::Debug> Slot<M, H> {
                 Some(h) => format!("suspended (continuation {h:?})"),
                 None => "suspended".to_string(),
             },
-            Slot::Wedged { .. } => "wedged (a turn timed out)".to_string(),
         }
     }
 }
@@ -235,6 +213,7 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRemovalObserver<'_, M, H>
 
                 let current_epoch = self
                     .registry
+                    .inner
                     .slots
                     .lock()
                     .get(&self.id)
@@ -259,6 +238,10 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRemovalObserver<'_, M, H>
 /// The resident-session registry: owns every session's [`Slot`] and gates all
 /// machine access through atomic checkout/settlement transitions.
 pub struct SessionRegistry<M, H> {
+    inner: Arc<SessionRegistryInner<M, H>>,
+}
+
+struct SessionRegistryInner<M, H> {
     slots: Mutex<HashMap<SessionId, Entry<M, H>>>,
     next_epoch: AtomicU64,
     /// Bounded memory of why recently-removed sessions left — see
@@ -269,16 +252,44 @@ pub struct SessionRegistry<M, H> {
 impl<M, H> Default for SessionRegistry<M, H> {
     fn default() -> Self {
         SessionRegistry {
-            slots: Mutex::new(HashMap::new()),
-            next_epoch: AtomicU64::new(1),
-            tombstones: Mutex::new(VecDeque::new()),
+            inner: Arc::new(SessionRegistryInner {
+                slots: Mutex::new(HashMap::new()),
+                next_epoch: AtomicU64::new(1),
+                tombstones: Mutex::new(VecDeque::new()),
+            }),
         }
+    }
+}
+
+impl<M, H> SessionRegistryInner<M, H> {
+    /// Record why `id` left the registry, evicting the oldest tombstone once
+    /// the bound is reached.
+    fn tombstone(&self, id: SessionId, reason: String) {
+        let mut tombstones = self.tombstones.lock();
+        if tombstones.len() >= TOMBSTONE_CAPACITY {
+            tombstones.pop_front();
+        }
+        tombstones.push_back(Tombstone { id, reason });
+    }
+}
+
+#[derive(Clone)]
+struct CheckoutIdentity {
+    id: SessionId,
+    epoch: u64,
+    availability: Arc<SessionAvailability>,
+}
+
+impl CheckoutIdentity {
+    fn matches<M, H>(&self, entry: &Entry<M, H>) -> bool {
+        self.epoch == entry.epoch && Arc::ptr_eq(&self.availability, &entry.availability)
     }
 }
 
 impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
     fn fresh_epoch(&self) -> u64 {
-        self.next_epoch
+        self.inner
+            .next_epoch
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |epoch| {
                 epoch.checked_add(1)
             })
@@ -297,7 +308,7 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
         &self,
         id: SessionId,
     ) -> Result<SessionRemovalObserver<'_, M, H>, SessionObservationError> {
-        let slots = self.slots.lock();
+        let slots = self.inner.slots.lock();
         let entry = slots.get(&id).ok_or(SessionObservationError(id))?;
         Ok(SessionRemovalObserver {
             registry: self,
@@ -307,20 +318,11 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
         })
     }
 
-    /// Record why `id` left the registry, evicting the oldest tombstone once
-    /// the bound is reached.
-    fn tombstone(&self, id: SessionId, reason: String) {
-        let mut tombstones = self.tombstones.lock();
-        if tombstones.len() >= TOMBSTONE_CAPACITY {
-            tombstones.pop_front();
-        }
-        tombstones.push_back(Tombstone { id, reason });
-    }
-
     /// The most recent tombstoned reason for `id`, if it was ever retired
     /// with a known cause and hasn't since aged out of the bound.
     fn retirement_reason(&self, id: SessionId) -> Option<String> {
-        self.tombstones
+        self.inner
+            .tombstones
             .lock()
             .iter()
             .rev()
@@ -351,26 +353,24 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
     /// internal `Box::new` doing it implicitly.
     pub fn insert_idle(&self, id: SessionId, machine: Box<M>) -> Option<Slot<M, H>> {
         let epoch = self.fresh_epoch();
-        let mut slots = self.slots.lock();
+        let mut slots = self.inner.slots.lock();
         // Replacement keeps one FIFO gate. Requests already queued at the old
         // epoch drain as stale before new requests can acquire the replacement.
         let availability = slots
             .get(&id)
             .map(|entry| std::sync::Arc::clone(&entry.availability))
             .unwrap_or_default();
-        let previous = slots
-            .insert(
-                id,
-                Entry {
-                    epoch,
-                    availability: std::sync::Arc::clone(&availability),
-                    slot: Slot::Idle(machine),
-                },
-            )
-            .map(|entry| entry.slot);
+        let previous = slots.insert(
+            id,
+            Entry {
+                epoch,
+                availability: std::sync::Arc::clone(&availability),
+                slot: Slot::Idle(machine),
+            },
+        );
         drop(slots);
         availability.changed.notify_waiters();
-        previous
+        previous.map(|entry| entry.slot)
     }
 
     /// [`Self::insert_idle`], but atomically refusing a collision instead of
@@ -384,7 +384,7 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
     /// first place, never mind a race on one, but silently overwriting a
     /// live session is never safe).
     pub fn try_insert_idle(&self, id: SessionId, machine: Box<M>) -> Result<(), Box<M>> {
-        let mut slots = self.slots.lock();
+        let mut slots = self.inner.slots.lock();
         if slots.contains_key(&id) {
             return Err(machine);
         }
@@ -408,10 +408,11 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
     /// `reason` is recorded in the tombstone ring, so a later checkout against
     /// `id` reports [`CheckoutError::Retired`] naming it.
     pub fn remove(&self, id: SessionId, reason: impl Into<String>) -> Option<Slot<M, H>> {
-        let mut slots = self.slots.lock();
+        let reason = reason.into();
+        let mut slots = self.inner.slots.lock();
         let removed = slots.remove(&id)?;
         // Record retirement before a queued request can observe the absent entry.
-        self.tombstone(id, reason.into());
+        self.inner.tombstone(id, reason);
         drop(slots);
         removed.availability.changed.notify_waiters();
         Some(removed.slot)
@@ -423,7 +424,7 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
     /// checkout discipline or race a real checkout — the lock is held only
     /// for the duration of `f`.
     pub fn peek<R>(&self, id: SessionId, f: impl FnOnce(&M) -> R) -> Option<R> {
-        match self.slots.lock().get(&id) {
+        match self.inner.slots.lock().get(&id) {
             Some(Entry {
                 slot: Slot::Idle(m),
                 ..
@@ -438,38 +439,25 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
 
     /// This session's current [`Slot::label`], if it has an entry at all.
     pub fn label(&self, id: SessionId) -> Option<String> {
-        self.slots.lock().get(&id).map(|e| e.slot.label())
+        self.inner.slots.lock().get(&id).map(|e| e.slot.label())
     }
 
     /// This session's current [`SlotKind`], if it has an entry at all.
     pub fn kind(&self, id: SessionId) -> Option<SlotKind> {
-        self.slots.lock().get(&id).map(|e| e.slot.kind())
-    }
-
-    /// The `since` timestamp of a `Wedged` entry — `None` if the session has
-    /// no entry, or its entry is not `Wedged`.
-    pub fn wedged_since(&self, id: SessionId) -> Option<Instant> {
-        match self.slots.lock().get(&id) {
-            Some(Entry {
-                slot: Slot::Wedged { since },
-                ..
-            }) => Some(*since),
-            _ => None,
-        }
+        self.inner.slots.lock().get(&id).map(|e| e.slot.kind())
     }
 
     /// Check a machine OUT for a new turn: `Idle | Suspended → Running`. A
     /// new turn over PARKED frames is ordinary (the machine's continuation
     /// registry keeps every parked frame rooted while unrelated fragments
-    /// run). Refuses a session already running, one that is `Wedged`, or an
-    /// unknown id.
+    /// run). Refuses a session already running or an unknown id.
     pub fn checkout_run(&self, id: SessionId) -> Result<Checkout<'_, M, H>, CheckoutError<H>> {
         self.checkout_request(id, CheckoutRequest::Run, None)
     }
 
     /// Wait until `id`'s machine can be checked out for a run.
     ///
-    /// Only [`CheckoutError::Running`] waits. Unknown, terminal, and other
+    /// Only [`CheckoutError::Running`] waits. Unknown, retired, and other
     /// structural refusals return immediately. Waiters for this session enter
     /// one FIFO admission gate; settlement wakes that queue head without
     /// disturbing unrelated sessions. No polling interval or
@@ -490,7 +478,7 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
     }
 
     /// Queue for exclusive machine access without imposing an execution deadline
-    /// on another owner. Dropping the future cancels admission; terminal or removed
+    /// on another owner. Dropping the future cancels admission; removed
     /// sessions fail immediately. Callers with an explicit shutdown/deadline policy
     /// can use [`Self::checkout_wait`] over this same FIFO queue.
     pub async fn checkout_queued(
@@ -499,7 +487,7 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
         request: CheckoutRequest<'_, H>,
     ) -> Result<Checkout<'_, M, H>, CheckoutError<H>> {
         let (epoch, availability) = {
-            let slots = self.slots.lock();
+            let slots = self.inner.slots.lock();
             let entry = slots.get(&id).ok_or_else(|| self.unknown_or_retired(id))?;
             (entry.epoch, std::sync::Arc::clone(&entry.availability))
         };
@@ -544,7 +532,7 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
         request: CheckoutRequest<'_, H>,
         admitted_epoch: Option<u64>,
     ) -> Result<Checkout<'_, M, H>, CheckoutError<H>> {
-        let mut slots = self.slots.lock();
+        let mut slots = self.inner.slots.lock();
         let entry = slots
             .get_mut(&id)
             .ok_or_else(|| self.unknown_or_retired(id))?;
@@ -558,23 +546,21 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
         }
         match &entry.slot {
             Slot::Running { .. } => return Err(CheckoutError::Running(id)),
-            Slot::Wedged { .. } => {
-                return Err(CheckoutError::Terminal {
-                    session: id,
-                    label: entry.slot.label(),
-                })
-            }
             Slot::Idle(_) | Slot::Suspended { .. } => {}
         }
         match request {
             CheckoutRequest::Run => {}
             CheckoutRequest::Resume(hole) => {
-                let parked = slot_holes(&entry.slot);
+                let parked = match &entry.slot {
+                    Slot::Suspended { holes, .. } => holes.as_slice(),
+                    Slot::Idle(_) => &[],
+                    Slot::Running { .. } => unreachable!("present-machine slot validated"),
+                };
                 if !parked.contains(hole) {
                     return Err(CheckoutError::WrongHole {
                         session: id,
                         attempted: hole.clone(),
-                        parked,
+                        parked: parked.to_vec(),
                     });
                 }
             }
@@ -584,64 +570,33 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
             CheckoutRequest::Child => {}
         }
         let holes = slot_holes(&entry.slot);
-        let machine = take_machine(&mut entry.slot, holes.clone());
-        Ok(Checkout {
-            registry: self,
+        let running_holes = holes.clone();
+        let identity = CheckoutIdentity {
             id,
             epoch: entry.epoch,
+            availability: Arc::clone(&entry.availability),
+        };
+        let previous = std::mem::replace(
+            &mut entry.slot,
+            Slot::Running {
+                holes: running_holes,
+            },
+        );
+        let (machine, displaced_holes) = match previous {
+            Slot::Idle(machine) => (machine, None),
+            Slot::Suspended { machine, holes } => (machine, Some(holes)),
+            Slot::Running { .. } => unreachable!("present-machine slot validated"),
+        };
+        let checkout = Checkout {
+            registry: self,
+            identity,
             machine: Some(machine),
             holes,
-        })
-    }
-
-    /// Settle a checked-out machine with its post-turn parked hole set under
-    /// the lock. An empty set restores `Idle`. A stale epoch (the entry was
-    /// removed or replaced while this checkout was outstanding) drops the
-    /// machine instead of writing it back.
-    fn restore_suspended(&self, id: SessionId, epoch: u64, machine: Box<M>, holes: Vec<H>) {
-        let mut stale_machine = None;
-        let mut slots = self.slots.lock();
-        let availability = match slots.get_mut(&id) {
-            Some(entry) if entry.epoch == epoch => {
-                entry.slot = if holes.is_empty() {
-                    Slot::Idle(machine)
-                } else {
-                    Slot::Suspended { machine, holes }
-                };
-                Some(std::sync::Arc::clone(&entry.availability))
-            }
-            _ => {
-                stale_machine = Some(machine);
-                None
-            }
         };
         drop(slots);
-        // Machine destruction may reenter the registry through resource cleanup.
-        drop(stale_machine);
-        if let Some(availability) = availability {
-            availability.changed.notify_one();
-        }
-    }
-
-    /// Settle a checked-out machine as `Wedged{since}` — the turn never gave
-    /// the machine back (it was moved onto a blocking task that outran its
-    /// abort grace or crashed), so there is nothing to restore; this keeps
-    /// the reason visible until a reaper/`remove` reclaims the slot. Same
-    /// stale-epoch drop rule as [`Self::restore_suspended`] (there is no
-    /// machine to drop here — a stale mark is simply a no-op on the entry).
-    fn mark_wedged(&self, id: SessionId, epoch: u64, since: Instant) {
-        let mut slots = self.slots.lock();
-        let availability = slots
-            .get_mut(&id)
-            .filter(|entry| entry.epoch == epoch)
-            .map(|entry| {
-                entry.slot = Slot::Wedged { since };
-                std::sync::Arc::clone(&entry.availability)
-            });
-        drop(slots);
-        if let Some(availability) = availability {
-            availability.changed.notify_waiters();
-        }
+        // Arm the checkout before generic payload destruction can unwind.
+        drop(displaced_holes);
+        Ok(checkout)
     }
 }
 
@@ -650,210 +605,156 @@ fn slot_holes<M, H: Clone>(slot: &Slot<M, H>) -> Vec<H> {
     match slot {
         Slot::Idle(_) => Vec::new(),
         Slot::Suspended { holes, .. } => holes.clone(),
-        Slot::Running { .. } | Slot::Wedged { .. } => {
-            unreachable!("caller matched a present-machine slot")
-        }
+        Slot::Running { .. } => unreachable!("caller matched a present-machine slot"),
     }
 }
 
-/// Move the machine out of a present-machine slot, leaving `Running{holes}`.
-fn take_machine<M, H>(slot: &mut Slot<M, H>, holes: Vec<H>) -> Box<M> {
-    match std::mem::replace(slot, Slot::Running { holes }) {
-        Slot::Idle(machine) => machine,
-        Slot::Suspended { machine, .. } => machine,
-        Slot::Running { .. } | Slot::Wedged { .. } => {
-            unreachable!("caller matched a present-machine slot")
-        }
-    }
-}
-
-/// RAII proof that a session's machine is OUT on a turn (`Slot::Running`).
-/// Owns the machine for the turn; explicit restoration consumes this guard
-/// through [`Self::restore_suspended`].
-///
-/// Dropping a checkout restores the machine and its original parked holes
-/// unless an explicit settlement consumes the guard. Detached work consumes
-/// the checkout through [`Self::into_parts`] and settles its owned receipt.
-#[must_use = "a checkout owns machine custody until restored or explicitly settled"]
+/// Borrowed proof of exclusive machine ownership. Dropping it restores the
+/// carried hole set; [`Self::detach`] transfers ownership to an owned checkout.
+#[must_use = "a checkout owns its machine until restored or detached"]
 pub struct Checkout<'r, M, H: Clone + PartialEq + std::fmt::Debug> {
     registry: &'r SessionRegistry<M, H>,
-    id: SessionId,
-    epoch: u64,
+    identity: CheckoutIdentity,
     machine: Option<Box<M>>,
-    /// The parked holes carried OUT with the machine — what the panic-safety
-    /// `Drop` restores (an unwound turn must not lose the session's parked
-    /// frames; they are still rooted in the machine's continuation
-    /// registry).
     holes: Vec<H>,
 }
 
-// Settlement consumes the checkout. Cloning ownership would allow the same
-// epoch to be settled twice; the representative types catch blanket derives.
 static_assertions::assert_not_impl_any!(Checkout<'static, (), ()>: Clone, Copy);
 
 impl<M, H: Clone + PartialEq + std::fmt::Debug> Checkout<'_, M, H> {
-    /// The session id this checkout is for.
     pub fn session_id(&self) -> SessionId {
-        self.id
+        self.identity.id
     }
 
-    /// The parked holes this checkout found when it took the machine out
-    /// (i.e. the slot's state BEFORE this checkout — empty means it was
-    /// `Idle`). Read-only: a caller whose own admission policy is stricter
-    /// than the registry's (e.g. "refuse a fresh run over a suspended
-    /// session", which `checkout_run` itself does not enforce) reads this to
-    /// decide whether to hand the machine straight back via
-    /// [`Self::restore_suspended`] instead of running a turn on it.
+    /// The parked holes present before admission.
     pub fn holes_at_checkout(&self) -> &[H] {
         &self.holes
     }
 
-    /// Borrow the checked-out machine for the turn.
     pub fn machine(&mut self) -> &mut M {
-        #[allow(clippy::expect_used, reason = "machine present until settled")]
         self.machine
             .as_mut()
             .expect("machine present until settled")
     }
 
-    /// Split boxed machine ownership from an owned settlement receipt so a
-    /// detached task can settle the turn through a fresh registry borrow.
-    pub fn into_parts(mut self) -> (Box<M>, CheckoutReceipt) {
-        #[allow(clippy::expect_used, reason = "machine present until settled")]
-        let machine = self.machine.take().expect("machine present until settled");
-        let receipt = CheckoutReceipt {
-            id: self.id,
-            epoch: Some(self.epoch),
-        };
-        (machine, receipt)
+    fn take_owned(&mut self) -> OwnedCheckout<M, H> {
+        OwnedCheckout {
+            machine: self.machine.take(),
+            registry: Arc::clone(&self.registry.inner),
+            identity: self.identity.clone(),
+            armed: true,
+        }
     }
-}
 
-impl<M, H: Clone + PartialEq + std::fmt::Debug> Checkout<'_, M, H> {
-    /// Restore the machine with its post-turn parked hole set — pass the
-    /// session's OWN reported holes, never a guess from the turn's domain
-    /// result. An empty set restores `Idle`.
+    /// Transfer the boxed machine and its exact registry entry to detached work.
+    pub fn detach(mut self) -> OwnedCheckout<M, H> {
+        self.take_owned()
+    }
+
+    /// Restore the machine with its own reported post-turn hole set.
     pub fn restore_suspended(mut self, holes: Vec<H>) {
-        #[allow(clippy::expect_used, reason = "machine present until settled")]
-        let machine = self.machine.take().expect("machine present until settled");
-        self.registry
-            .restore_suspended(self.id, self.epoch, machine, holes);
+        self.take_owned().restore_suspended(holes);
     }
 }
 
-/// Panic safety net: if a `Checkout` is dropped while it still owns the
-/// machine (an explicit settlement never ran — e.g. a panic unwound through
-/// the turn between checkout and settle), restore it with the hole set it
-/// CARRIED OUT rather than leaving the slot `Running` forever — or silently
-/// dropping parked frames to a bare `Idle`.
-///
-/// [`Checkout::into_parts`] consumes this guard and transfers settlement to
-/// an owned [`CheckoutReceipt`]. Its detached owner must settle explicitly;
-/// the consumed checkout has no machine left for this safety net to restore.
 impl<M, H: Clone + PartialEq + std::fmt::Debug> Drop for Checkout<'_, M, H> {
     fn drop(&mut self) {
-        if let Some(machine) = self.machine.take() {
-            self.registry.restore_suspended(
-                self.id,
-                self.epoch,
-                machine,
-                std::mem::take(&mut self.holes),
-            );
+        if self.machine.is_some() {
+            let holes = std::mem::take(&mut self.holes);
+            self.take_owned().restore_suspended(holes);
         }
     }
 }
 
-/// Owned, lifetime-free proof that a session machine is checked out.
-///
-/// [`Checkout::into_parts`] returns this when work must outlive the borrowed
-/// checkout. It must be settled exactly once through the registry. A receipt
-/// cannot restore on drop because it does not own the machine; an unconsumed
-/// receipt is reported loudly in debug builds.
-#[must_use = "a checkout receipt must be settled, or the session is left Running forever"]
-pub struct CheckoutReceipt {
-    id: SessionId,
-    epoch: Option<u64>,
+/// Affine detached machine ownership, retaining its issuing registry and entry.
+/// Dropping an unsettled owner retires that entry; a stale owner only destroys
+/// its carried machine. No caller can separate the machine from settlement.
+#[must_use = "dropping an owned checkout retires its matching registry entry"]
+pub struct OwnedCheckout<M, H: Clone + PartialEq + std::fmt::Debug> {
+    // Drop the machine while the retained registry and identity are still live.
+    machine: Option<Box<M>>,
+    registry: Arc<SessionRegistryInner<M, H>>,
+    identity: CheckoutIdentity,
+    // Stays armed through setup and until the registry transition commits.
+    armed: bool,
 }
 
-impl CheckoutReceipt {
-    /// The session id this receipt is for.
-    pub fn session_id(&self) -> SessionId {
-        self.id
+static_assertions::assert_not_impl_any!(OwnedCheckout<(), ()>: Clone, Copy);
+
+impl<M, H: Clone + PartialEq + std::fmt::Debug> OwnedCheckout<M, H> {
+    pub fn machine(&mut self) -> &mut M {
+        self.machine
+            .as_mut()
+            .expect("machine present until settled")
     }
 
-    /// Consume the receipt and return its fencing epoch.
-    fn into_epoch(mut self) -> u64 {
-        #[allow(
-            clippy::expect_used,
-            reason = "CheckoutReceipt always holds an epoch until into_epoch consumes it"
-        )]
-        self.epoch
-            .take()
-            .expect("CheckoutReceipt always holds an epoch until into_epoch consumes it")
-    }
-}
-
-impl Drop for CheckoutReceipt {
-    fn drop(&mut self) {
-        let Some(epoch) = self.epoch else { return };
-        let detail = format!(
-            "CheckoutReceipt dropped without being consumed — session {}'s epoch {epoch} \
-             checkout was never settled (no settle_suspended/settle_wedged). The registry \
-             entry this checkout came from is left stuck Running: no future checkout can \
-             check the session back out.",
-            self.id
-        );
-        // Preserve the original diagnosis if another failure is unwinding.
-        if std::thread::panicking() {
-            tracing::error!("{detail} (reported during an active unwind, so not raised)");
-            return;
-        }
-        debug_assert!(false, "{}", detail);
-    }
-}
-
-// A clone would permit two settlements for one checkout.
-static_assertions::assert_not_impl_any!(CheckoutReceipt: Clone, Copy);
-
-impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
-    /// Settle an OWNED [`CheckoutReceipt`] (from [`Checkout::into_parts`])
-    /// with its post-turn parked hole set — the SAME settlement as
-    /// [`Checkout::restore_suspended`], reachable without the borrowed
-    /// `Checkout` still in hand.
-    pub fn settle_suspended(&self, receipt: CheckoutReceipt, machine: Box<M>, holes: Vec<H>) {
-        let id = receipt.session_id();
-        self.restore_suspended(id, receipt.into_epoch(), machine, holes);
-    }
-
-    /// Settle an owned [`CheckoutReceipt`] as `Wedged{since}` when detached
-    /// execution cannot return its machine. A stale epoch leaves the current
-    /// entry untouched.
-    pub fn settle_wedged(&self, receipt: CheckoutReceipt, since: Instant) {
-        let id = receipt.session_id();
-        self.mark_wedged(id, receipt.into_epoch(), since);
-    }
-
-    /// Settle an OWNED [`CheckoutReceipt`] by REMOVING the entry outright —
-    /// for a caller with nothing worth restoring and no reason to keep a
-    /// `Wedged` placeholder visible (e.g. an abort that unexpectedly
-    /// re-suspended, with no caller left waiting on that hole). Same epoch
-    /// guard as every other settlement: a stale receipt (the entry was
-    /// already replaced or removed) removes nothing. `reason` is recorded in
-    /// the tombstone ring for later checkouts (see [`Self::remove`]).
-    pub fn settle_retire(&self, receipt: CheckoutReceipt, reason: impl Into<String>) {
-        let id = receipt.session_id();
-        let epoch = receipt.into_epoch();
-        let mut slots = self.slots.lock();
-        let removed = if slots.get(&id).is_some_and(|entry| entry.epoch == epoch) {
-            let removed = slots.remove(&id);
-            self.tombstone(id, reason.into());
-            removed
+    /// Restore with the machine's actual post-turn parked holes. A stale owner
+    /// disposes its old machine without modifying the current entry.
+    #[allow(
+        clippy::expect_used,
+        reason = "machine present until consumed by settlement"
+    )]
+    pub fn restore_suspended(mut self, holes: Vec<H>) {
+        let machine = self.machine.take().expect("machine present until settled");
+        let mut displaced = if holes.is_empty() {
+            Slot::Idle(machine)
         } else {
-            None
+            Slot::Suspended { machine, holes }
         };
-        drop(slots);
-        if let Some(removed) = removed {
-            removed.availability.changed.notify_waiters();
+        let restored = {
+            let mut slots = self.registry.slots.lock();
+            let restored = match slots.get_mut(&self.identity.id) {
+                Some(entry) if self.identity.matches(entry) => {
+                    std::mem::swap(&mut entry.slot, &mut displaced);
+                    true
+                }
+                _ => false,
+            };
+            self.armed = false;
+            restored
+        };
+        if restored {
+            self.identity.availability.changed.notify_one();
+        }
+        // This owns either the old Running holes or the stale machine/holes.
+        drop(displaced);
+    }
+
+    /// Retire this exact entry. Conversion runs while the owner is still armed.
+    pub fn retire(mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.retire_converted(reason);
+    }
+
+    fn retire_converted(&mut self, reason: String) {
+        let removed = {
+            let mut slots = self.registry.slots.lock();
+            let removed = if slots
+                .get(&self.identity.id)
+                .is_some_and(|entry| self.identity.matches(entry))
+            {
+                let removed = slots.remove(&self.identity.id);
+                self.registry.tombstone(self.identity.id, reason);
+                removed
+            } else {
+                None
+            };
+            self.armed = false;
+            removed
+        };
+        if removed.is_some() {
+            // Registry transition observation survives a later destructor panic.
+            self.identity.availability.changed.notify_waiters();
+        }
+        drop(removed);
+        drop(self.machine.take());
+    }
+}
+
+impl<M, H: Clone + PartialEq + std::fmt::Debug> Drop for OwnedCheckout<M, H> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.retire_converted("detached checkout released without explicit settlement".into());
         }
     }
 }
@@ -880,9 +781,10 @@ mod tests {
     struct Hole(&'static str);
 
     struct DropObservedMachine {
-        registry: std::sync::Weak<SessionRegistry<Self, Hole>>,
+        registry: std::sync::Weak<SessionRegistryInner<Self, Hole>>,
         drops: std::sync::Arc<Mutex<Vec<bool>>>,
         turns: u32,
+        panic_on_drop: bool,
     }
 
     impl Drop for DropObservedMachine {
@@ -892,6 +794,7 @@ mod tests {
                 .upgrade()
                 .is_some_and(|registry| registry.slots.try_lock().is_some());
             self.drops.lock().push(unlocked);
+            assert!(!self.panic_on_drop, "machine destructor probe panic");
         }
     }
 
@@ -901,10 +804,347 @@ mod tests {
         turns: u32,
     ) -> Box<DropObservedMachine> {
         Box::new(DropObservedMachine {
-            registry: std::sync::Arc::downgrade(registry),
+            registry: std::sync::Arc::downgrade(&registry.inner),
             drops: std::sync::Arc::clone(drops),
             turns,
+            panic_on_drop: false,
         })
+    }
+
+    #[test]
+    fn detached_drop_and_retirement_destroy_once_without_running_entry() {
+        for explicit in [false, true] {
+            let registry = Arc::new(SessionRegistry::new());
+            let drops = Arc::new(Mutex::new(Vec::new()));
+            let id = SessionId(57);
+            registry.insert_idle(id, drop_observed_machine(&registry, &drops, 1));
+            let owned = registry.checkout_run(id).unwrap().detach();
+            assert_eq!(registry.kind(id), Some(SlotKind::Running));
+            if explicit {
+                owned.retire("explicit retirement");
+            } else {
+                drop(owned);
+            }
+            assert_eq!(registry.kind(id), None);
+            assert_eq!(&*drops.lock(), &[true]);
+            assert!(matches!(
+                err(registry.checkout_run(id)),
+                CheckoutError::Retired { .. }
+            ));
+            drop(registry);
+            assert_eq!(drops.lock().len(), 1);
+        }
+    }
+
+    #[test]
+    fn detached_settlement_preserves_removed_or_replaced_entries_including_running_successor() {
+        #[derive(Clone, Copy, Debug)]
+        enum Completion {
+            Restore,
+            Retire,
+            Drop,
+        }
+        for replacement_running in [None, Some(false), Some(true)] {
+            for completion in [Completion::Restore, Completion::Retire, Completion::Drop] {
+                let registry = Arc::new(SessionRegistry::new());
+                let old_drops = Arc::new(Mutex::new(Vec::new()));
+                let successor_drops = Arc::new(Mutex::new(Vec::new()));
+                let id = SessionId(58);
+                registry.insert_idle(id, drop_observed_machine(&registry, &old_drops, 1));
+                let owned = registry.checkout_run(id).unwrap().detach();
+                if replacement_running.is_some() {
+                    drop(
+                        registry.insert_idle(
+                            id,
+                            drop_observed_machine(&registry, &successor_drops, 99),
+                        ),
+                    );
+                } else {
+                    drop(registry.remove(id, "operator removed").unwrap());
+                }
+                let mut successor = replacement_running
+                    .filter(|running| *running)
+                    .map(|_| registry.checkout_run(id).unwrap());
+                let expected_epoch = registry
+                    .inner
+                    .slots
+                    .lock()
+                    .get(&id)
+                    .map(|entry| entry.epoch);
+                match completion {
+                    Completion::Restore => owned.restore_suspended(vec![Hole("stale")]),
+                    Completion::Retire => owned.retire("stale retirement"),
+                    Completion::Drop => drop(owned),
+                }
+                assert_eq!(
+                    &*old_drops.lock(),
+                    &[true],
+                    "{completion:?} {replacement_running:?}"
+                );
+                assert!(successor_drops.lock().is_empty());
+                assert_eq!(
+                    registry
+                        .inner
+                        .slots
+                        .lock()
+                        .get(&id)
+                        .map(|entry| entry.epoch),
+                    expected_epoch
+                );
+                match replacement_running {
+                    Some(true) => {
+                        assert_eq!(registry.kind(id), Some(SlotKind::Running));
+                        assert_eq!(successor.as_mut().unwrap().machine().turns, 99);
+                    }
+                    Some(false) => assert_eq!(registry.peek(id, |machine| machine.turns), Some(99)),
+                    None => assert_eq!(
+                        err(registry.checkout_run(id)),
+                        CheckoutError::Retired {
+                            session: id,
+                            reason: "operator removed".into(),
+                        }
+                    ),
+                }
+                drop(successor);
+                if replacement_running.is_some() {
+                    drop(registry.remove(id, "successor teardown").unwrap());
+                    assert_eq!(&*successor_drops.lock(), &[true]);
+                }
+                assert_eq!(old_drops.lock().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn detached_owner_keeps_issuing_registry_alive_and_cannot_touch_equal_foreign_identity() {
+        let registry = Arc::new(SessionRegistry::new());
+        let foreign = Arc::new(SessionRegistry::new());
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let foreign_drops = Arc::new(Mutex::new(Vec::new()));
+        let id = SessionId(59);
+        registry.insert_idle(id, drop_observed_machine(&registry, &drops, 1));
+        foreign.insert_idle(id, drop_observed_machine(&foreign, &foreign_drops, 99));
+        assert_eq!(
+            registry.inner.slots.lock()[&id].epoch,
+            foreign.inner.slots.lock()[&id].epoch
+        );
+        let inner = Arc::downgrade(&registry.inner);
+        let owned = registry.checkout_run(id).unwrap().detach();
+        drop(registry);
+        assert!(inner.upgrade().is_some());
+        drop(owned);
+        assert!(inner.upgrade().is_none());
+        assert_eq!(&*drops.lock(), &[true]);
+        assert_eq!(foreign.peek(id, |machine| machine.turns), Some(99));
+        assert!(foreign_drops.lock().is_empty());
+        drop(foreign.remove(id, "foreign teardown"));
+        assert_eq!(&*foreign_drops.lock(), &[true]);
+    }
+
+    #[test]
+    fn detached_owner_lost_before_dispatch_or_in_unstarted_closure_retires() {
+        for in_closure in [false, true] {
+            let registry = Arc::new(SessionRegistry::new());
+            let drops = Arc::new(Mutex::new(Vec::new()));
+            let id = SessionId(60);
+            registry.insert_idle(id, drop_observed_machine(&registry, &drops, 1));
+            let owned = registry.checkout_run(id).unwrap().detach();
+            if in_closure {
+                let unstarted = move || owned.restore_suspended(Vec::new());
+                drop(unstarted);
+            } else {
+                drop(owned);
+            }
+            assert_eq!(registry.kind(id), None);
+            assert_eq!(&*drops.lock(), &[true]);
+        }
+    }
+
+    #[test]
+    fn unstarted_blocking_wrapper_abort_retires_armed_owner() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let registry = Arc::new(SessionRegistry::new());
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let id = SessionId(64);
+        registry.insert_idle(id, drop_observed_machine(&registry, &drops, 1));
+        let owned = registry.checkout_run(id).unwrap().detach();
+        let (started, entered) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let blocker = runtime.spawn_blocking(move || {
+            started.send(()).unwrap();
+            released
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        entered
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closure_ran = ran.clone();
+        let task = {
+            let _runtime = runtime.enter();
+            crate::spawn_blocking_in_span(move || {
+                closure_ran.store(true, Ordering::SeqCst);
+                owned.restore_suspended(Vec::new());
+            })
+        };
+        task.abort();
+        release.send(()).unwrap();
+        runtime.block_on(async move {
+            blocker.await.unwrap();
+            assert!(task.await.unwrap_err().is_cancelled());
+        });
+        assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(registry.kind(id), None);
+        assert_eq!(&*drops.lock(), &[true]);
+        assert!(matches!(
+            err(registry.checkout_run(id)),
+            CheckoutError::Retired { .. }
+        ));
+    }
+
+    #[test]
+    fn retirement_reason_panic_preserves_armed_owner_and_retires_once() {
+        struct PanickingReason;
+        impl From<PanickingReason> for String {
+            fn from(_: PanickingReason) -> Self {
+                panic!("reason conversion probe");
+            }
+        }
+        let registry = Arc::new(SessionRegistry::new());
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let id = SessionId(61);
+        registry.insert_idle(id, drop_observed_machine(&registry, &drops, 1));
+        let owned = registry.checkout_run(id).unwrap().detach();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            owned.retire(PanickingReason)
+        }));
+        assert!(result.is_err());
+        assert_eq!(registry.kind(id), None);
+        assert_eq!(&*drops.lock(), &[true]);
+        assert!(matches!(
+            err(registry.checkout_run(id)),
+            CheckoutError::Retired { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn retirement_wakes_queued_and_removal_waiters_before_machine_destructor_panics() {
+        #[derive(Default)]
+        struct WakeCount(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let registry = Arc::new(SessionRegistry::new());
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let id = SessionId(62);
+        registry.insert_idle(id, drop_observed_machine(&registry, &drops, 1));
+        let mut observer = registry.observe_removal(id).unwrap();
+        let mut owned = registry.checkout_run(id).unwrap().detach();
+        owned.machine().panic_on_drop = true;
+        let mut queued = Box::pin(registry.checkout_queued(id, CheckoutRequest::Run));
+        let mut removed = Box::pin(observer.wait(std::time::Duration::from_secs(30)));
+        let queued_wakes = Arc::new(WakeCount::default());
+        let removed_wakes = Arc::new(WakeCount::default());
+        let waker = std::task::Waker::from(queued_wakes.clone());
+        assert!(std::future::Future::poll(
+            queued.as_mut(),
+            &mut std::task::Context::from_waker(&waker)
+        )
+        .is_pending());
+        let waker = std::task::Waker::from(removed_wakes.clone());
+        assert!(std::future::Future::poll(
+            removed.as_mut(),
+            &mut std::task::Context::from_waker(&waker)
+        )
+        .is_pending());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            owned.retire("destructor panic control")
+        }));
+        assert!(result.is_err());
+        assert_eq!(&*drops.lock(), &[true]);
+        // Observe actual wake delivery before either waiter is polled again.
+        assert!(queued_wakes.0.load(Ordering::SeqCst) > 0);
+        assert!(removed_wakes.0.load(Ordering::SeqCst) > 0);
+        let checkout = tokio::time::timeout(std::time::Duration::from_secs(1), queued)
+            .await
+            .unwrap();
+        assert_eq!(
+            err(checkout),
+            CheckoutError::Retired {
+                session: id,
+                reason: "destructor panic control".into()
+            }
+        );
+        assert_eq!(removed.await, SessionRemovalWait::Removed);
+    }
+
+    #[derive(Clone, Debug)]
+    struct HoleDropProbe {
+        registry: std::sync::Weak<SessionRegistryInner<(), Self>>,
+        drops: Arc<Mutex<Vec<bool>>>,
+        panic_once: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PartialEq for HoleDropProbe {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.drops, &other.drops)
+        }
+    }
+
+    impl Drop for HoleDropProbe {
+        fn drop(&mut self) {
+            let unlocked = self
+                .registry
+                .upgrade()
+                .is_some_and(|registry| registry.slots.try_lock().is_some());
+            self.drops.lock().push(unlocked);
+            assert!(
+                !self.panic_once.swap(false, Ordering::SeqCst),
+                "hole destructor probe panic"
+            );
+        }
+    }
+
+    #[test]
+    fn suspended_hole_destruction_is_unlocked_and_checkout_is_armed_before_unwind() {
+        for panic in [false, true] {
+            let registry = SessionRegistry::<(), HoleDropProbe>::new();
+            let id = SessionId(63);
+            let drops = Arc::new(Mutex::new(Vec::new()));
+            let panic_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hole = HoleDropProbe {
+                registry: Arc::downgrade(&registry.inner),
+                drops: drops.clone(),
+                panic_once: panic_once.clone(),
+            };
+            registry.insert_idle(id, Box::new(()));
+            registry
+                .checkout_run(id)
+                .unwrap()
+                .restore_suspended(vec![hole]);
+            panic_once.store(panic, Ordering::SeqCst);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let checkout = registry.checkout_run(id).unwrap();
+                drop(checkout);
+            }));
+            assert_eq!(result.is_err(), panic);
+            assert_eq!(registry.kind(id), Some(SlotKind::Suspended));
+            assert_eq!(registry.peek(id, |()| true), Some(true));
+            assert!(!drops.lock().is_empty());
+            assert!(drops.lock().iter().all(|unlocked| *unlocked));
+            drop(registry.remove(id, "hole probe teardown"));
+            assert!(drops.lock().iter().all(|unlocked| *unlocked));
+        }
     }
 
     #[test]
@@ -932,10 +1172,10 @@ mod tests {
         let successor_drops = std::sync::Arc::new(Mutex::new(Vec::new()));
         let id = SessionId(55);
         registry.insert_idle(id, drop_observed_machine(&registry, &stale_drops, 1));
-        let (machine, receipt) = registry.checkout_run(id).unwrap().into_parts();
+        let receipt = registry.checkout_run(id).unwrap().detach();
         drop(registry.insert_idle(id, drop_observed_machine(&registry, &successor_drops, 99)));
 
-        registry.settle_suspended(receipt, machine, Vec::new());
+        receipt.restore_suspended(Vec::new());
 
         assert_eq!(&*stale_drops.lock(), &[true]);
         assert!(successor_drops.lock().is_empty());
@@ -984,7 +1224,7 @@ mod tests {
 
     fn is_idle<M, H>(reg: &SessionRegistry<M, H>, id: SessionId) -> bool {
         matches!(
-            reg.slots.lock().get(&id),
+            reg.inner.slots.lock().get(&id),
             Some(Entry {
                 slot: Slot::Idle(_),
                 ..
@@ -1057,14 +1297,14 @@ mod tests {
         let id = SessionId(53);
         reg.insert_idle(id, Box::new(FakeMachine { turns: 1 }));
         let mut observer = reg.observe_removal(id).unwrap();
-        let (stale_machine, stale_receipt) = reg.checkout_run(id).unwrap().into_parts();
+        let stale_receipt = reg.checkout_run(id).unwrap().detach();
         reg.insert_idle(id, Box::new(FakeMachine { turns: 99 }));
         assert!(matches!(
             observer.wait(std::time::Duration::from_secs(1)).await,
             SessionRemovalWait::Replaced { .. }
         ));
 
-        reg.settle_suspended(stale_receipt, stale_machine, Vec::new());
+        stale_receipt.restore_suspended(Vec::new());
         assert_eq!(
             reg.peek(id, |machine| machine.turns),
             Some(99),
@@ -1083,6 +1323,10 @@ mod tests {
             std::mem::size_of::<Checkout<'_, LargeMachine, Hole>>(),
             std::mem::size_of::<Checkout<'_, u8, Hole>>()
         );
+        assert_eq!(
+            std::mem::size_of::<OwnedCheckout<LargeMachine, Hole>>(),
+            std::mem::size_of::<OwnedCheckout<u8, Hole>>()
+        );
         let registry: SessionRegistry<LargeMachine, Hole> = SessionRegistry::new();
         let id = SessionId(99);
         registry.insert_idle(id, Box::new([7; 64 * 1024]));
@@ -1099,12 +1343,13 @@ mod tests {
 
                 let checkout = registry.checkout_resume(id, &Hole("large")).unwrap();
                 assert_eq!(checkout.holes_at_checkout(), &[Hole("large")]);
-                let (mut machine, receipt) = checkout.into_parts();
+                let mut receipt = checkout.detach();
+                let machine = receipt.machine();
                 assert_eq!(machine.as_ptr() as usize, original);
                 assert_eq!(machine[0], 9);
                 assert_eq!(registry.kind(id), Some(SlotKind::Running));
                 machine[1] = 11;
-                registry.settle_suspended(receipt, machine, vec![Hole("large")]);
+                receipt.restore_suspended(vec![Hole("large")]);
                 // RAII settlement also preserves the same allocation and parked holes.
                 let mut checkout = registry.checkout_child(id).unwrap();
                 assert_eq!(checkout.holes_at_checkout(), &[Hole("large")]);
@@ -1241,9 +1486,9 @@ mod tests {
         let id = SessionId(50);
         reg.insert_idle(id, Box::new(FakeMachine { turns: 0 }));
         let co = reg.checkout_run(id).expect("idle -> run");
-        let (machine, receipt) = co.into_parts();
-        drop(machine);
-        reg.settle_retire(receipt, "machine became unavailable after a runtime fault");
+        let receipt = co.detach();
+
+        receipt.retire("machine became unavailable after a runtime fault");
 
         assert_eq!(
             err(reg.checkout_run(id)),
@@ -1390,65 +1635,49 @@ mod tests {
         co.restore_suspended(Vec::new());
     }
 
-    /// A [`CheckoutReceipt`] settles the SAME entry a borrowed `Checkout`
-    /// would, and honors the same epoch guard — the shape a detached
-    /// `tokio::spawn`'d settlement (REPL's `drive`) actually uses.
     #[test]
-    fn receipt_settles_like_a_checkout_and_respects_the_epoch_guard() {
+    fn owned_restore_preserves_holes_and_fences_stale_epoch() {
         let reg: SessionRegistry<FakeMachine, Hole> = SessionRegistry::new();
         let id = SessionId(40);
         reg.insert_idle(id, Box::new(FakeMachine { turns: 0 }));
+        let mut owned = reg.checkout_run(id).unwrap().detach();
+        owned.machine().turns += 1;
+        owned.restore_suspended(vec![Hole("h1")]);
+        let mut checkout = reg.checkout_resume(id, &Hole("h1")).unwrap();
+        assert_eq!(checkout.machine().turns, 1);
+        checkout.restore_suspended(vec![Hole("h1")]);
 
-        let co = reg.checkout_run(id).expect("idle -> run");
-        let (mut machine, receipt) = co.into_parts();
-        assert_eq!(receipt.session_id(), id);
-        machine.turns += 1;
-        reg.settle_suspended(receipt, machine, vec![Hole("h1")]);
-
-        let mut co = reg.checkout_resume(id, &Hole("h1")).expect("resume");
-        assert_eq!(co.machine().turns, 1);
-        let (machine, receipt) = co.into_parts();
-        reg.settle_wedged(receipt, Instant::now());
-
-        assert!(matches!(
-            err(reg.checkout_run(id)),
-            CheckoutError::Terminal { session, .. } if session == id
-        ));
-        let _ = machine;
-
-        // A stale receipt from BEFORE a remove+reinstall must not resurrect
-        // or clobber — same epoch guard as a borrowed `Checkout`.
-        reg.remove(id, "test teardown");
-        reg.insert_idle(id, Box::new(FakeMachine { turns: 9 }));
-        let stale_co = reg.checkout_run(id).expect("fresh entry checkoutable");
-        let (stale_machine, stale_receipt) = stale_co.into_parts();
-        reg.remove(id, "test teardown");
+        let stale = reg.checkout_run(id).unwrap().detach();
+        reg.remove(id, "replace old owner");
         reg.insert_idle(id, Box::new(FakeMachine { turns: 99 }));
-        reg.settle_suspended(stale_receipt, stale_machine, Vec::new());
-        let mut co = reg.checkout_run(id).expect("the fresh entry survives");
-        assert_eq!(co.machine().turns, 99);
-        co.restore_suspended(Vec::new());
+        stale.restore_suspended(Vec::new());
+        assert_eq!(reg.peek(id, |machine| machine.turns), Some(99));
     }
 
     #[test]
-    fn wedged_refuses_every_checkout_until_removed() {
+    fn owned_retirement_refuses_every_checkout_until_reinstalled() {
         let reg: SessionRegistry<FakeMachine, Hole> = SessionRegistry::new();
         let id = SessionId(30);
         reg.insert_idle(id, Box::new(FakeMachine { turns: 0 }));
-        let co = reg.checkout_run(id).expect("idle -> run");
-        let (machine, receipt) = co.into_parts();
-        drop(machine);
-        reg.settle_wedged(receipt, Instant::now());
-
-        assert!(matches!(
+        reg.checkout_run(id)
+            .unwrap()
+            .detach()
+            .retire("machine fault");
+        for refusal in [
             err(reg.checkout_run(id)),
-            CheckoutError::Terminal { session, .. } if session == id
-        ));
-        assert_eq!(reg.label(id), Some("wedged (a turn timed out)".to_string()));
-
-        reg.remove(id, "test teardown");
-        reg.insert_idle(id, Box::new(FakeMachine { turns: 0 }));
-        assert!(is_idle(&reg, id), "reinstalling reclaims the slot");
+            err(reg.checkout_child(id)),
+            err(reg.checkout_resume(id, &Hole("h"))),
+        ] {
+            assert_eq!(
+                refusal,
+                CheckoutError::Retired {
+                    session: id,
+                    reason: "machine fault".into()
+                }
+            );
+        }
+        reg.insert_idle(id, Box::new(FakeMachine { turns: 1 }));
+        assert!(is_idle(&reg, id));
     }
 
     #[tokio::test]
@@ -1624,12 +1853,12 @@ mod tests {
                 CheckoutError::Unknown(id)
             );
             reg.insert_idle(id, Box::new(FakeMachine { turns: 0 }));
-            let availability = std::sync::Arc::downgrade(&reg.slots.lock()[&id].availability);
+            let availability = std::sync::Arc::downgrade(&reg.inner.slots.lock()[&id].availability);
             reg.remove(id, "churn").unwrap();
             assert!(availability.upgrade().is_none());
         }
-        assert!(reg.slots.lock().is_empty());
-        assert_eq!(reg.tombstones.lock().len(), TOMBSTONE_CAPACITY);
+        assert!(reg.inner.slots.lock().is_empty());
+        assert_eq!(reg.inner.tombstones.lock().len(), TOMBSTONE_CAPACITY);
     }
 
     #[tokio::test]
@@ -1637,15 +1866,16 @@ mod tests {
         let reg = SessionRegistry::<FakeMachine, Hole>::new();
         let id = SessionId(40);
         reg.insert_idle(id, Box::new(FakeMachine { turns: 0 }));
-        let availability = std::sync::Arc::downgrade(&reg.slots.lock()[&id].availability);
+        let availability = std::sync::Arc::downgrade(&reg.inner.slots.lock()[&id].availability);
         let running = reg.checkout_run(id).unwrap();
-        let (_machine, receipt) = running.into_parts();
+        let mut receipt = running.detach();
+        let _machine = receipt.machine();
         let first = reg.checkout_queued(id, CheckoutRequest::Run);
         let second = reg.checkout_queued(id, CheckoutRequest::Run);
         tokio::pin!(first, second);
         assert!(poll_pending(first.as_mut()));
         assert!(poll_pending(second.as_mut()));
-        reg.settle_retire(receipt, "retired owner");
+        receipt.retire("retired owner");
         assert!(matches!(err(first.await), CheckoutError::Retired { .. }));
         assert!(matches!(err(second.await), CheckoutError::Retired { .. }));
         // Completed futures no longer retain their admission Arc.
@@ -1675,7 +1905,7 @@ mod tests {
         let reg = SessionRegistry::<FakeMachine, Hole>::new();
         let id = SessionId(42);
         reg.insert_idle(id, Box::new(FakeMachine { turns: 1 }));
-        let availability = std::sync::Arc::clone(&reg.slots.lock()[&id].availability);
+        let availability = std::sync::Arc::clone(&reg.inner.slots.lock()[&id].availability);
         let running = reg.checkout_run(id).unwrap();
         let old_first = reg.checkout_queued(id, CheckoutRequest::Run);
         let old_second = reg.checkout_queued(id, CheckoutRequest::Run);
@@ -1685,7 +1915,7 @@ mod tests {
         reg.insert_idle(id, Box::new(FakeMachine { turns: 99 }));
         assert!(std::sync::Arc::ptr_eq(
             &availability,
-            &reg.slots.lock()[&id].availability
+            &reg.inner.slots.lock()[&id].availability
         ));
         let new_first = reg.checkout_queued(id, CheckoutRequest::Run);
         let new_second = reg.checkout_queued(id, CheckoutRequest::Run);

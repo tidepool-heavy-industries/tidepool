@@ -140,7 +140,7 @@ pub use recovery::{
 };
 
 pub use registry::{
-    fresh_session_id, Checkout, CheckoutError, CheckoutReceipt, SessionObservationError,
+    fresh_session_id, Checkout, CheckoutError, OwnedCheckout, SessionObservationError,
     SessionRegistry, SessionRemovalObserver, SessionRemovalWait, Slot, SlotKind,
 };
 

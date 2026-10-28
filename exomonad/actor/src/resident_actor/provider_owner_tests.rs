@@ -437,7 +437,8 @@ async fn commit_error_fences_provider_and_sibling_owners_with_source() {
     drop(admission);
     let owner = provider.owner.durable().unwrap().clone();
     let machines = forest.environment.runner.machines_for_test().clone();
-    let (mut resident, receipt) = machines.checkout_run(session).unwrap().into_parts();
+    let mut receipt = machines.checkout_run(session).unwrap().detach();
+    let resident = receipt.machine();
     let sibling_scope = resident
         .mint_scope(context.placement.lexical_scope)
         .unwrap();
@@ -469,7 +470,7 @@ async fn commit_error_fences_provider_and_sibling_owners_with_source() {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    machines.settle_suspended(receipt, resident, holes);
+    receipt.restore_suspended(holes);
     let private = forest
         .environment
         .runner
@@ -481,7 +482,8 @@ async fn commit_error_fences_provider_and_sibling_owners_with_source() {
         )
         .await
         .unwrap();
-    let (mut resident, receipt) = machines.checkout_run(session).unwrap().into_parts();
+    let mut receipt = machines.checkout_run(session).unwrap().detach();
+    let resident = receipt.machine();
     let intent = resident
         .freeze_private_execution(&private.admission)
         .unwrap();
@@ -535,7 +537,7 @@ async fn commit_error_fences_provider_and_sibling_owners_with_source() {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    machines.settle_suspended(receipt, resident, holes);
+    receipt.restore_suspended(holes);
     assert!(forest
         .authorize_provider_attachment(actor.identity())
         .await

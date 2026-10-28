@@ -36,9 +36,9 @@ enum Request {
 enum Completion {
     DropRestore,
     Restore,
-    SettleSuspended,
-    SettleWedged,
-    SettleRetire,
+    OwnedRestore,
+    OwnedDrop,
+    OwnedRetire,
 }
 
 #[derive(Debug, Clone)]
@@ -60,9 +60,9 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     let completion = prop_oneof![
         Just(Completion::DropRestore),
         Just(Completion::Restore),
-        Just(Completion::SettleSuspended),
-        Just(Completion::SettleWedged),
-        Just(Completion::SettleRetire),
+        Just(Completion::OwnedRestore),
+        Just(Completion::OwnedDrop),
+        Just(Completion::OwnedRetire),
     ];
     prop_oneof![
         3 => (0_u8..IDS as u8, 0_u8..8, -4_i16..5).prop_map(|(i,m,v)| Op::Insert(i,m,v)),
@@ -80,7 +80,6 @@ enum ModelSlot {
     Idle(u8, i16),
     Running(Vec<Hole>),
     Suspended(u8, i16, Vec<Hole>),
-    Wedged,
 }
 
 #[derive(Default)]
@@ -98,7 +97,7 @@ struct Coverage {
     try_refused: usize,
     removed: usize,
     checkout_succeeded: [usize; 3],
-    checkout_refused: [usize; 6],
+    checkout_refused: [usize; 5],
     completion: [usize; 5],
     stale_suspended: usize,
     tombstone_evictions: usize,
@@ -134,7 +133,6 @@ enum Refusal {
     Unknown(u8),
     Retired(u8, String),
     Running(u8),
-    Terminal(u8),
     NotSuspended(u8),
     WrongHole(u8, Hole, Vec<Hole>),
 }
@@ -166,11 +164,10 @@ fn has_duplicate(holes: &[Hole]) -> bool {
 fn refusal_index(refusal: &Refusal) -> usize {
     match refusal {
         Refusal::Running(_) => 0,
-        Refusal::Terminal(_) => 1,
-        Refusal::Unknown(_) => 2,
-        Refusal::Retired(_, _) => 3,
-        Refusal::NotSuspended(_) => 4,
-        Refusal::WrongHole(_, _, _) => 5,
+        Refusal::Unknown(_) => 1,
+        Refusal::Retired(_, _) => 2,
+        Refusal::NotSuspended(_) => 3,
+        Refusal::WrongHole(_, _, _) => 4,
     }
 }
 
@@ -187,7 +184,6 @@ fn model_checkout(
     };
     let (machine, value, holes) = match slot {
         ModelSlot::Running(_) => return Err(Refusal::Running(id)),
-        ModelSlot::Wedged => return Err(Refusal::Terminal(id)),
         ModelSlot::Idle(m, v) => (*m, *v, Vec::new()),
         ModelSlot::Suspended(m, v, hs) => (*m, *v, hs.clone()),
     };
@@ -216,10 +212,6 @@ fn actual_error(error: CheckoutError<Hole>) -> Refusal {
             reason,
         } => Refusal::Retired(id as u8, reason),
         CheckoutError::Running(SessionId(id)) => Refusal::Running(id as u8),
-        CheckoutError::Terminal {
-            session: SessionId(id),
-            ..
-        } => Refusal::Terminal(id as u8),
         CheckoutError::NotSuspended(SessionId(id)) => Refusal::NotSuspended(id as u8),
         CheckoutError::WrongHole {
             session: SessionId(id),
@@ -238,7 +230,6 @@ fn check_state(reg: &SessionRegistry<FakeMachine, Hole>, model: &Model, drops: &
             ModelSlot::Idle(..) => SlotKind::Idle,
             ModelSlot::Running(..) => SlotKind::Running,
             ModelSlot::Suspended(..) => SlotKind::Suspended,
-            ModelSlot::Wedged => SlotKind::Wedged,
         });
         assert_eq!(actual_kind, expected_kind, "slot kind for id {id}");
         let peeked = reg.peek(SessionId(id as u64), |m| (m.identity, m.value));
@@ -251,14 +242,15 @@ fn check_state(reg: &SessionRegistry<FakeMachine, Hole>, model: &Model, drops: &
             ModelSlot::Suspended(_, _, holes) | ModelSlot::Running(holes) => Some(holes.clone()),
             _ => None,
         });
-        let actual_holes =
-            reg.slots
-                .lock()
-                .get(&SessionId(id as u64))
-                .and_then(|entry| match &entry.slot {
-                    Slot::Running { holes } | Slot::Suspended { holes, .. } => Some(holes.clone()),
-                    Slot::Idle(_) | Slot::Wedged { .. } => None,
-                });
+        let actual_holes = reg
+            .inner
+            .slots
+            .lock()
+            .get(&SessionId(id as u64))
+            .and_then(|entry| match &entry.slot {
+                Slot::Running { holes } | Slot::Suspended { holes, .. } => Some(holes.clone()),
+                Slot::Idle(_) => None,
+            });
         assert_eq!(actual_holes, expected_holes, "ordered holes for id {id}");
     }
     assert_eq!(
@@ -386,12 +378,12 @@ fn replay(ops: &[Op]) -> Coverage {
                                     },
                                 );
                             }
-                            Completion::SettleSuspended => {
+                            Completion::OwnedRestore => {
                                 coverage.completion[2] += 1;
-                                let (m, receipt) = checkout.into_parts();
+                                let checkout = checkout.detach();
                                 let hs = new_holes.iter().copied().map(Hole).collect::<Vec<_>>();
                                 coverage.duplicate_holes += usize::from(has_duplicate(&hs));
-                                reg.settle_suspended(receipt, m, hs.clone());
+                                checkout.restore_suspended(hs.clone());
                                 model.slots.insert(
                                     *id,
                                     if hs.is_empty() {
@@ -401,18 +393,22 @@ fn replay(ops: &[Op]) -> Coverage {
                                     },
                                 );
                             }
-                            Completion::SettleWedged => {
+                            Completion::OwnedDrop => {
                                 coverage.completion[3] += 1;
-                                let (_, receipt) = checkout.into_parts();
-                                reg.settle_wedged(receipt, Instant::now());
+                                drop(checkout.detach());
                                 model.drops += 1;
-                                model.slots.insert(*id, ModelSlot::Wedged);
+                                model.slots.remove(id);
+                                record_retirement(
+                                    &mut model,
+                                    &mut coverage.tombstone_evictions,
+                                    *id,
+                                    "detached checkout released without explicit settlement".into(),
+                                );
                             }
-                            Completion::SettleRetire => {
+                            Completion::OwnedRetire => {
                                 coverage.completion[4] += 1;
-                                let (m, receipt) = checkout.into_parts();
-                                drop(m);
-                                reg.settle_retire(receipt, "settled-retire");
+                                let checkout = checkout.detach();
+                                checkout.retire("settled-retire");
                                 model.drops += 1;
                                 model.slots.remove(id);
                                 record_retirement(
@@ -446,7 +442,7 @@ fn replay(ops: &[Op]) -> Coverage {
                         assert_eq!(actual_error(error), expected);
                         coverage.checkout_refused[refusal_index(&expected)] += 1;
                         checkout.machine().value += *mutation;
-                        let (old_machine, receipt) = checkout.into_parts();
+                        let checkout = checkout.detach();
                         if let Some(old) = model.slots.remove(id) {
                             if matches!(old, ModelSlot::Idle(..) | ModelSlot::Suspended(..)) {
                                 model.drops += 1;
@@ -471,7 +467,7 @@ fn replay(ops: &[Op]) -> Coverage {
                         {
                             model.drops += 1;
                         }
-                        reg.settle_suspended(receipt, old_machine, carried);
+                        checkout.restore_suspended(carried);
                         model.drops += 1;
                         coverage.stale_suspended += 1;
                         let _ = (machine_id, old_value);
@@ -590,14 +586,14 @@ fn replay_removal_history(ops: &[RemovalOp]) {
                     model_epoch = Some(next_epoch);
                 }
                 assert!(model_epoch.is_some(), "the model admitted the session");
-                let (stale_machine, receipt) = reg
+                let checkout = reg
                     .checkout_run(id)
                     .expect("registered idle model session checks out")
-                    .into_parts();
+                    .detach();
                 assert!(reg.insert_idle(id, machine(9, *value, &drops)).is_some());
                 next_epoch += 1;
                 model_epoch = Some(next_epoch);
-                reg.settle_suspended(receipt, stale_machine, Vec::new());
+                checkout.restore_suspended(Vec::new());
                 model_drops += 1;
             }
             RemovalOp::CancelObserver => {
@@ -637,13 +633,13 @@ fn replay_removal_history(ops: &[RemovalOp]) {
 
 #[derive(Debug, Clone, Copy)]
 enum Settlement {
-    Suspended,
-    Wedged,
+    Restore,
+    Drop,
     Retire,
 }
 
 #[derive(Debug, Clone)]
-enum ReceiptOp {
+enum CheckoutOp {
     Insert(u8, i16),
     Detach(u8, Request, u8, i16),
     Observe,
@@ -652,24 +648,21 @@ enum ReceiptOp {
 }
 
 #[derive(Debug)]
-struct HeldReceiptModel {
+struct HeldCheckoutModel {
     identity: u8,
     value: i16,
     holes: Vec<Hole>,
     birth_operation: usize,
 }
 
-struct HeldReceipt {
-    receipt: CheckoutReceipt,
-    machine: Box<FakeMachine>,
-}
+type HeldCheckout = OwnedCheckout<FakeMachine, Hole>;
 
 #[derive(Default, Debug)]
-struct ReceiptCoverage {
+struct CheckoutCoverage {
     detached: usize,
     busy_handle_refusals: usize,
-    missing_receipt_refusals: usize,
-    checkout_refusals: [usize; 6],
+    missing_checkout_refusals: usize,
+    checkout_refusals: [usize; 5],
     live_settlements: [usize; 3],
     stale_settlements: [usize; 3],
     stale_remove_events: usize,
@@ -678,21 +671,21 @@ struct ReceiptCoverage {
     stale_into_running: [usize; 3],
     duplicate_checkout_holes: usize,
     duplicate_settlement_holes: usize,
-    peak_held_receipts: usize,
+    peak_held_checkouts: usize,
     observations: usize,
 }
 
-impl ReceiptCoverage {
+impl CheckoutCoverage {
     fn accumulate(&mut self, other: &Self) {
         self.detached += other.detached;
         self.busy_handle_refusals += other.busy_handle_refusals;
-        self.missing_receipt_refusals += other.missing_receipt_refusals;
+        self.missing_checkout_refusals += other.missing_checkout_refusals;
         self.stale_remove_events += other.stale_remove_events;
         self.tombstone_evictions += other.tombstone_evictions;
         self.replacements_while_running += other.replacements_while_running;
         self.duplicate_checkout_holes += other.duplicate_checkout_holes;
         self.duplicate_settlement_holes += other.duplicate_settlement_holes;
-        self.peak_held_receipts = self.peak_held_receipts.max(other.peak_held_receipts);
+        self.peak_held_checkouts = self.peak_held_checkouts.max(other.peak_held_checkouts);
         self.observations += other.observations;
         for (total, count) in self
             .checkout_refusals
@@ -729,63 +722,63 @@ fn request_strategy() -> impl Strategy<Value = Request> {
     ]
 }
 
-fn receipt_op_strategy() -> impl Strategy<Value = ReceiptOp> {
+fn checkout_op_strategy() -> impl Strategy<Value = CheckoutOp> {
     let holes = prop::collection::vec(0_u8..HOLES as u8, 0..5);
     let settlement = settlement_strategy();
     prop_oneof![
-        3 => (0_u8..8, -4_i16..5).prop_map(|(i,v)| ReceiptOp::Insert(i,v)),
+        3 => (0_u8..8, -4_i16..5).prop_map(|(i,v)| CheckoutOp::Insert(i,v)),
         4 => (0_u8..2, request_strategy(), 0_u8..HOLES as u8, -3_i16..4)
-            .prop_map(|(h,r,hole,v)| ReceiptOp::Detach(h,r,hole,v)),
-        1 => Just(ReceiptOp::Observe),
-        3 => (0_u8..8).prop_map(ReceiptOp::Remove),
-        5 => (0_u8..2, settlement, holes, 0_u8..8).prop_map(|(h,s,hs,r)| ReceiptOp::Settle(h,s,hs,r)),
+            .prop_map(|(h,r,hole,v)| CheckoutOp::Detach(h,r,hole,v)),
+        1 => Just(CheckoutOp::Observe),
+        3 => (0_u8..8).prop_map(CheckoutOp::Remove),
+        5 => (0_u8..2, settlement, holes, 0_u8..8).prop_map(|(h,s,hs,r)| CheckoutOp::Settle(h,s,hs,r)),
     ]
 }
 
 fn settlement_strategy() -> impl Strategy<Value = Settlement> {
     prop_oneof![
-        Just(Settlement::Suspended),
-        Just(Settlement::Wedged),
+        Just(Settlement::Restore),
+        Just(Settlement::Drop),
         Just(Settlement::Retire),
     ]
 }
 
 fn settlement_index(settlement: Settlement) -> usize {
     match settlement {
-        Settlement::Suspended => 0,
-        Settlement::Wedged => 1,
+        Settlement::Restore => 0,
+        Settlement::Drop => 1,
         Settlement::Retire => 2,
     }
 }
 
 fn next_settlement(settlement: Settlement) -> Settlement {
     match settlement {
-        Settlement::Suspended => Settlement::Wedged,
-        Settlement::Wedged => Settlement::Retire,
-        Settlement::Retire => Settlement::Suspended,
+        Settlement::Restore => Settlement::Drop,
+        Settlement::Drop => Settlement::Retire,
+        Settlement::Retire => Settlement::Restore,
     }
 }
 
-fn replay_receipts(ops: &[ReceiptOp]) -> ReceiptCoverage {
-    replay_receipts_with_observation(ops, true)
+fn replay_checkouts(ops: &[CheckoutOp]) -> CheckoutCoverage {
+    replay_checkouts_with_observation(ops, true)
 }
 
-fn replay_receipts_with_observation(ops: &[ReceiptOp], observe_each: bool) -> ReceiptCoverage {
+fn replay_checkouts_with_observation(ops: &[CheckoutOp], observe_each: bool) -> CheckoutCoverage {
     let reg: SessionRegistry<FakeMachine, Hole> = SessionRegistry::new();
     let drops = Arc::new(AtomicUsize::new(0));
     let mut model = Model::default();
     // Incarnation identity is the insert's position in the input history. It
     // does not depend on the registry's epoch counter or allocation results.
     let mut model_births = HashMap::<u8, usize>::new();
-    let mut model_receipts = (0..4)
+    let mut model_checkouts = (0..4)
         .map(|_| None)
-        .collect::<Vec<Option<HeldReceiptModel>>>();
-    let mut receipts = (0..4).map(|_| None).collect::<Vec<Option<HeldReceipt>>>();
-    let mut coverage = ReceiptCoverage::default();
+        .collect::<Vec<Option<HeldCheckoutModel>>>();
+    let mut checkouts = (0..4).map(|_| None).collect::<Vec<Option<HeldCheckout>>>();
+    let mut coverage = CheckoutCoverage::default();
 
     for (operation_index, op) in ops.iter().enumerate() {
         match op {
-            ReceiptOp::Insert(identity, value) => {
+            CheckoutOp::Insert(identity, value) => {
                 coverage.replacements_while_running +=
                     usize::from(matches!(model.slots.get(&0), Some(ModelSlot::Running(_))));
                 if model
@@ -800,30 +793,30 @@ fn replay_receipts_with_observation(ops: &[ReceiptOp], observe_each: bool) -> Re
                 model_births.insert(0, operation_index);
                 drop(reg.insert_idle(SessionId(0), machine(*identity, *value, &drops)));
             }
-            ReceiptOp::Remove(reason) => {
+            CheckoutOp::Remove(reason) => {
                 if let Some(old) = model.slots.remove(&0) {
                     if matches!(old, ModelSlot::Idle(..) | ModelSlot::Suspended(..)) {
                         model.drops += 1;
                     }
-                    if model_receipts.iter().any(Option::is_some) {
+                    if model_checkouts.iter().any(Option::is_some) {
                         coverage.stale_remove_events += 1;
                     }
                     record_retirement(
                         &mut model,
                         &mut coverage.tombstone_evictions,
                         0,
-                        format!("receipt-remove-{reason}"),
+                        format!("checkout-remove-{reason}"),
                     );
                     model_births.remove(&0);
                 }
-                drop(reg.remove(SessionId(0), format!("receipt-remove-{reason}")));
+                drop(reg.remove(SessionId(0), format!("checkout-remove-{reason}")));
             }
-            ReceiptOp::Observe => {
+            CheckoutOp::Observe => {
                 check_state(&reg, &model, &drops);
                 coverage.observations += 1;
             }
-            ReceiptOp::Detach(handle, request, hole, delta) => {
-                if model_receipts[*handle as usize].is_some() {
+            CheckoutOp::Detach(handle, request, hole, delta) => {
+                if model_checkouts[*handle as usize].is_some() {
                     coverage.busy_handle_refusals += 1;
                     if observe_each {
                         check_state(&reg, &model, &drops);
@@ -842,7 +835,7 @@ fn replay_receipts_with_observation(ops: &[ReceiptOp], observe_each: bool) -> Re
                             Err(error) => error,
                             Ok(checkout) => {
                                 drop(checkout);
-                                panic!("receipt model refused checkout but registry admitted it");
+                                panic!("checkout model refused checkout but registry admitted it");
                             }
                         };
                         assert_eq!(actual_error(error), expected);
@@ -861,9 +854,9 @@ fn replay_receipts_with_observation(ops: &[ReceiptOp], observe_each: bool) -> Re
                         );
                         coverage.duplicate_checkout_holes += usize::from(has_duplicate(&holes));
                         checkout.machine().value += *delta;
-                        let (machine, receipt) = checkout.into_parts();
+                        let checkout = checkout.detach();
                         model.slots.insert(0, ModelSlot::Running(holes.clone()));
-                        model_receipts[*handle as usize] = Some(HeldReceiptModel {
+                        model_checkouts[*handle as usize] = Some(HeldCheckoutModel {
                             identity,
                             value: value + *delta,
                             holes,
@@ -871,38 +864,38 @@ fn replay_receipts_with_observation(ops: &[ReceiptOp], observe_each: bool) -> Re
                                 .get(&0)
                                 .expect("live entry has an insertion"),
                         });
-                        receipts[*handle as usize] = Some(HeldReceipt { receipt, machine });
+                        checkouts[*handle as usize] = Some(checkout);
                         coverage.detached += 1;
-                        coverage.peak_held_receipts = coverage
-                            .peak_held_receipts
-                            .max(model_receipts.iter().filter(|held| held.is_some()).count());
+                        coverage.peak_held_checkouts = coverage
+                            .peak_held_checkouts
+                            .max(model_checkouts.iter().filter(|held| held.is_some()).count());
                     }
                 }
             }
-            ReceiptOp::Settle(handle, settlement, new_holes, reason) => {
-                let Some(held_model) = model_receipts[*handle as usize].take() else {
-                    coverage.missing_receipt_refusals += 1;
+            CheckoutOp::Settle(handle, settlement, new_holes, reason) => {
+                let Some(held_model) = model_checkouts[*handle as usize].take() else {
+                    coverage.missing_checkout_refusals += 1;
                     if observe_each {
                         check_state(&reg, &model, &drops);
                     }
                     continue;
                 };
-                let held = receipts[*handle as usize]
+                let mut held = checkouts[*handle as usize]
                     .take()
-                    .expect("model and real receipt handles agree");
+                    .expect("model and real checkout handles agree");
                 let current = model_births.get(&0).copied() == Some(held_model.birth_operation);
                 assert_eq!(
-                    (held.machine.identity, held.machine.value),
+                    (held.machine().identity, held.machine().value),
                     (held_model.identity, held_model.value)
                 );
                 if !current && matches!(model.slots.get(&0), Some(ModelSlot::Running(_))) {
                     coverage.stale_into_running[settlement_index(*settlement)] += 1;
                 }
                 match settlement {
-                    Settlement::Suspended => {
+                    Settlement::Restore => {
                         let holes = new_holes.iter().copied().map(Hole).collect::<Vec<_>>();
                         coverage.duplicate_settlement_holes += usize::from(has_duplicate(&holes));
-                        reg.settle_suspended(held.receipt, held.machine, holes.clone());
+                        held.restore_suspended(holes.clone());
                         if current {
                             model.slots.insert(
                                 0,
@@ -922,20 +915,8 @@ fn replay_receipts_with_observation(ops: &[ReceiptOp], observe_each: bool) -> Re
                             coverage.stale_settlements[0] += 1;
                         }
                     }
-                    Settlement::Wedged => {
-                        drop(held.machine);
-                        reg.settle_wedged(held.receipt, Instant::now());
-                        model.drops += 1;
-                        if current {
-                            model.slots.insert(0, ModelSlot::Wedged);
-                            coverage.live_settlements[1] += 1;
-                        } else {
-                            coverage.stale_settlements[1] += 1;
-                        }
-                    }
-                    Settlement::Retire => {
-                        drop(held.machine);
-                        reg.settle_retire(held.receipt, format!("receipt-retire-{reason}"));
+                    Settlement::Drop => {
+                        drop(held);
                         model.drops += 1;
                         if current {
                             model.slots.remove(&0);
@@ -943,7 +924,24 @@ fn replay_receipts_with_observation(ops: &[ReceiptOp], observe_each: bool) -> Re
                                 &mut model,
                                 &mut coverage.tombstone_evictions,
                                 0,
-                                format!("receipt-retire-{reason}"),
+                                "detached checkout released without explicit settlement".into(),
+                            );
+                            model_births.remove(&0);
+                            coverage.live_settlements[1] += 1;
+                        } else {
+                            coverage.stale_settlements[1] += 1;
+                        }
+                    }
+                    Settlement::Retire => {
+                        held.retire(format!("checkout-retire-{reason}"));
+                        model.drops += 1;
+                        if current {
+                            model.slots.remove(&0);
+                            record_retirement(
+                                &mut model,
+                                &mut coverage.tombstone_evictions,
+                                0,
+                                format!("checkout-retire-{reason}"),
                             );
                             model_births.remove(&0);
                             coverage.live_settlements[2] += 1;
@@ -960,15 +958,14 @@ fn replay_receipts_with_observation(ops: &[ReceiptOp], observe_each: bool) -> Re
     }
     check_state(&reg, &model, &drops);
 
-    // A generated prefix can leave receipts outstanding. Explicitly restore
-    // each remaining one so the debug receipt guard never becomes cleanup.
-    for handle in 0..receipts.len() {
-        if let Some(held) = receipts[handle].take() {
-            let held_model = model_receipts[handle]
+    // Settle the remaining generated owners against the same independent model.
+    for handle in 0..checkouts.len() {
+        if let Some(held) = checkouts[handle].take() {
+            let held_model = model_checkouts[handle]
                 .take()
-                .expect("receipt model survives cleanup");
+                .expect("checkout model survives cleanup");
             let current = model_births.get(&0).copied() == Some(held_model.birth_operation);
-            reg.settle_suspended(held.receipt, held.machine, held_model.holes.clone());
+            held.restore_suspended(held_model.holes.clone());
             if current {
                 model.slots.insert(
                     0,
@@ -1002,19 +999,19 @@ fn replay_receipts_with_observation(ops: &[ReceiptOp], observe_each: bool) -> Re
     coverage
 }
 
-fn delayed_receipt_history(stale: Settlement, suffix: &[ReceiptOp]) -> Vec<ReceiptOp> {
+fn delayed_checkout_history(stale: Settlement, suffix: &[CheckoutOp]) -> Vec<CheckoutOp> {
     let live = next_settlement(stale);
     let mut ops = vec![
-        ReceiptOp::Insert(1, 10),
-        ReceiptOp::Detach(0, Request::Run, 0, 2),
-        ReceiptOp::Detach(0, Request::Run, 0, 1), // explicit occupied logical handle refusal
-        ReceiptOp::Remove(1),
-        ReceiptOp::Insert(2, 20),
-        ReceiptOp::Settle(0, stale, vec![3, 1, 1], 2),
-        ReceiptOp::Insert(3, 30),
-        ReceiptOp::Detach(1, Request::Run, 0, -1),
-        ReceiptOp::Settle(1, live, vec![2, 2, 0], 3),
-        ReceiptOp::Settle(1, live, vec![], 4), // explicit missing logical receipt
+        CheckoutOp::Insert(1, 10),
+        CheckoutOp::Detach(0, Request::Run, 0, 2),
+        CheckoutOp::Detach(0, Request::Run, 0, 1), // explicit occupied logical handle refusal
+        CheckoutOp::Remove(1),
+        CheckoutOp::Insert(2, 20),
+        CheckoutOp::Settle(0, stale, vec![3, 1, 1], 2),
+        CheckoutOp::Insert(3, 30),
+        CheckoutOp::Detach(1, Request::Run, 0, -1),
+        CheckoutOp::Settle(1, live, vec![2, 2, 0], 3),
+        CheckoutOp::Settle(1, live, vec![], 4), // explicit missing logical checkout
     ];
     ops.extend_from_slice(suffix);
     ops
@@ -1059,58 +1056,50 @@ fn replacement_pattern_strategy() -> impl Strategy<Value = ReplacementPattern> {
         )
 }
 
-fn replacement_receipt_history(
-    prefix: &[ReceiptOp],
+fn replacement_checkout_history(
+    prefix: &[CheckoutOp],
     pattern: &ReplacementPattern,
-    suffix: &[ReceiptOp],
-) -> Vec<ReceiptOp> {
+    suffix: &[CheckoutOp],
+) -> Vec<CheckoutOp> {
     // Random surroundings use handles 0 and 1. Reserved handles 2 and 3 keep
     // the causal overlap valid even when shrinking removes prefix operations.
     let holes = vec![pattern.hole, pattern.hole, (pattern.hole + 1) % HOLES as u8];
     let mut ops = prefix.to_vec();
     ops.extend([
-        ReceiptOp::Insert(1, pattern.value),
-        ReceiptOp::Detach(2, Request::Run, pattern.hole, 0),
-        ReceiptOp::Settle(2, Settlement::Suspended, holes.clone(), 0),
-        ReceiptOp::Detach(2, pattern.request, pattern.hole, pattern.delta),
-        ReceiptOp::Detach(2, Request::Run, pattern.hole, 0),
-        ReceiptOp::Detach(3, Request::Run, pattern.hole, 0),
+        CheckoutOp::Insert(1, pattern.value),
+        CheckoutOp::Detach(2, Request::Run, pattern.hole, 0),
+        CheckoutOp::Settle(2, Settlement::Restore, holes.clone(), 0),
+        CheckoutOp::Detach(2, pattern.request, pattern.hole, pattern.delta),
+        CheckoutOp::Detach(2, Request::Run, pattern.hole, 0),
+        CheckoutOp::Detach(3, Request::Run, pattern.hole, 0),
     ]);
     if pattern.remove_first {
-        ops.push(ReceiptOp::Remove(0));
+        ops.push(CheckoutOp::Remove(0));
     }
     // Unequal payloads make stale overwrite observable independently of kind.
     ops.extend([
-        ReceiptOp::Insert(2, pattern.value + 32),
-        ReceiptOp::Detach(3, Request::Run, pattern.hole, -pattern.delta),
+        CheckoutOp::Insert(2, pattern.value + 32),
+        CheckoutOp::Detach(3, Request::Run, pattern.hole, -pattern.delta),
     ]);
-    let stale = ReceiptOp::Settle(2, pattern.stale, holes.clone(), 1);
-    let live = ReceiptOp::Settle(3, pattern.live, holes, 2);
+    let stale = CheckoutOp::Settle(2, pattern.stale, holes.clone(), 1);
+    let live = CheckoutOp::Settle(3, pattern.live, holes, 2);
     if pattern.stale_first {
-        ops.extend([stale, ReceiptOp::Observe, live]);
+        ops.extend([stale, CheckoutOp::Observe, live]);
     } else {
-        ops.extend([live, ReceiptOp::Observe, stale]);
+        ops.extend([live, CheckoutOp::Observe, stale]);
     }
     ops.extend([
-        ReceiptOp::Observe,
-        ReceiptOp::Settle(2, pattern.stale, vec![], 3),
+        CheckoutOp::Observe,
+        CheckoutOp::Settle(2, pattern.stale, vec![], 3),
     ]);
     ops.extend_from_slice(suffix);
     ops
 }
 
 #[test]
-fn deterministic_support_covers_overlapping_replacement_receipts() {
-    for stale in [
-        Settlement::Suspended,
-        Settlement::Wedged,
-        Settlement::Retire,
-    ] {
-        for live in [
-            Settlement::Suspended,
-            Settlement::Wedged,
-            Settlement::Retire,
-        ] {
+fn deterministic_support_covers_overlapping_replacement_checkouts() {
+    for stale in [Settlement::Restore, Settlement::Drop, Settlement::Retire] {
+        for live in [Settlement::Restore, Settlement::Drop, Settlement::Retire] {
             for request in [Request::Run, Request::Resume, Request::Child] {
                 for remove_first in [false, true] {
                     for stale_first in [false, true] {
@@ -1125,8 +1114,8 @@ fn deterministic_support_covers_overlapping_replacement_receipts() {
                                 value: 10,
                                 delta: 2,
                             };
-                            let coverage = replay_receipts_with_observation(
-                                &replacement_receipt_history(&[], &pattern, &[]),
+                            let coverage = replay_checkouts_with_observation(
+                                &replacement_checkout_history(&[], &pattern, &[]),
                                 observe_each,
                             );
                             assert_eq!(
@@ -1148,7 +1137,7 @@ fn deterministic_support_covers_overlapping_replacement_receipts() {
                                 usize::from(!remove_first),
                                 "{pattern:?} {coverage:?}"
                             );
-                            assert_eq!(coverage.peak_held_receipts, 2, "{pattern:?} {coverage:?}");
+                            assert_eq!(coverage.peak_held_checkouts, 2, "{pattern:?} {coverage:?}");
                             assert_eq!(
                                 coverage.duplicate_checkout_holes, 1,
                                 "{pattern:?} {coverage:?}"
@@ -1158,11 +1147,12 @@ fn deterministic_support_covers_overlapping_replacement_receipts() {
                                 "{pattern:?} {coverage:?}"
                             );
                             assert_eq!(
-                                coverage.missing_receipt_refusals, 1,
+                                coverage.missing_checkout_refusals, 1,
                                 "{pattern:?} {coverage:?}"
                             );
                             assert_eq!(
-                                coverage.checkout_refusals[0], 1,
+                                coverage.checkout_refusals[refusal_index(&Refusal::Running(0))],
+                                1,
                                 "{pattern:?} {coverage:?}"
                             );
                         }
@@ -1174,27 +1164,30 @@ fn deterministic_support_covers_overlapping_replacement_receipts() {
 }
 
 #[test]
-fn deterministic_generated_receipt_distribution_reports_observed_coverage() {
+fn deterministic_generated_checkout_distribution_reports_observed_coverage() {
     use proptest::strategy::ValueTree;
     use proptest::test_runner::TestRunner;
 
     let mut runner = TestRunner::deterministic();
     let histories = (
-        prop::collection::vec(receipt_op_strategy(), 0..12),
+        prop::collection::vec(checkout_op_strategy(), 0..12),
         replacement_pattern_strategy(),
-        prop::collection::vec(receipt_op_strategy(), 0..12),
+        prop::collection::vec(checkout_op_strategy(), 0..12),
         any::<bool>(),
     );
-    let mut coverage = ReceiptCoverage::default();
+    let mut coverage = CheckoutCoverage::default();
     for _ in 0..256 {
         let (prefix, pattern, suffix, observe_each) =
             histories.new_tree(&mut runner).unwrap().current();
-        let operations = replacement_receipt_history(&prefix, &pattern, &suffix);
-        coverage.accumulate(&replay_receipts_with_observation(&operations, observe_each));
+        let operations = replacement_checkout_history(&prefix, &pattern, &suffix);
+        coverage.accumulate(&replay_checkouts_with_observation(
+            &operations,
+            observe_each,
+        ));
     }
     // Partition support is proved by the exhaustive test above. These counts
     // describe this fixed sample rather than imposing a random frequency gate.
-    eprintln!("registry deterministic generated receipt coverage: {coverage:?}");
+    eprintln!("registry deterministic generated checkout coverage: {coverage:?}");
 }
 
 #[test]
@@ -1212,12 +1205,12 @@ fn deterministic_support_covers_registry_lifecycle_observations() {
             vec![2, 1, 1],
             -1,
         ),
-        Op::Checkout(0, Request::Resume, Completion::SettleSuspended, vec![], 1),
+        Op::Checkout(0, Request::Resume, Completion::OwnedRestore, vec![], 1),
         Op::StaleReplace(0, 4, 99, 5, 7),
-        Op::Checkout(0, Request::Run, Completion::SettleWedged, vec![], 1),
+        Op::Checkout(0, Request::Run, Completion::OwnedDrop, vec![], 1),
         Op::Checkout(0, Request::Run, Completion::DropRestore, vec![], 0),
         Op::Insert(0, 5, 12),
-        Op::Checkout(0, Request::Run, Completion::SettleRetire, vec![], 2),
+        Op::Checkout(0, Request::Run, Completion::OwnedRetire, vec![], 2),
         Op::Remove(0, 3),
         Op::Checkout(0, Request::Run, Completion::DropRestore, vec![], 0),
         Op::Checkout(2, Request::Run, Completion::DropRestore, vec![], 0),
@@ -1260,13 +1253,9 @@ fn deterministic_support_covers_registry_lifecycle_observations() {
 }
 
 #[test]
-fn deterministic_support_covers_each_delayed_receipt_settlement() {
-    for stale in [
-        Settlement::Suspended,
-        Settlement::Wedged,
-        Settlement::Retire,
-    ] {
-        let coverage = replay_receipts(&delayed_receipt_history(stale, &[]));
+fn deterministic_support_covers_each_delayed_checkout_settlement() {
+    for stale in [Settlement::Restore, Settlement::Drop, Settlement::Retire] {
+        let coverage = replay_checkouts(&delayed_checkout_history(stale, &[]));
         assert!(
             coverage.stale_settlements[settlement_index(stale)] > 0,
             "{coverage:?}"
@@ -1276,7 +1265,7 @@ fn deterministic_support_covers_each_delayed_receipt_settlement() {
             "{coverage:?}"
         );
         assert!(
-            coverage.busy_handle_refusals > 0 && coverage.missing_receipt_refusals > 0,
+            coverage.busy_handle_refusals > 0 && coverage.missing_checkout_refusals > 0,
             "{coverage:?}"
         );
         assert!(coverage.stale_remove_events > 0, "{coverage:?}");
@@ -1330,43 +1319,43 @@ proptest! {
     }
 
     #[test]
-    fn generated_overlapping_replacement_receipts_preserve_current_owner(
-        prefix in prop::collection::vec(receipt_op_strategy(), 0..12),
+    fn generated_overlapping_replacement_checkouts_preserve_current_owner(
+        prefix in prop::collection::vec(checkout_op_strategy(), 0..12),
         pattern in replacement_pattern_strategy(),
-        suffix in prop::collection::vec(receipt_op_strategy(), 0..12),
+        suffix in prop::collection::vec(checkout_op_strategy(), 0..12),
         observe_each in any::<bool>(),
     ) {
-        let operations = replacement_receipt_history(&prefix, &pattern, &suffix);
-        let coverage = replay_receipts_with_observation(&operations, observe_each);
+        let operations = replacement_checkout_history(&prefix, &pattern, &suffix);
+        let coverage = replay_checkouts_with_observation(&operations, observe_each);
         prop_assert!(coverage.stale_settlements[settlement_index(pattern.stale)] >= 1, "{coverage:?}");
         prop_assert!(coverage.live_settlements[settlement_index(pattern.live)] >= 1, "{coverage:?}");
         prop_assert!(coverage.duplicate_checkout_holes >= 1, "{coverage:?}");
-        prop_assert!(coverage.peak_held_receipts >= 2, "{coverage:?}");
+        prop_assert!(coverage.peak_held_checkouts >= 2, "{coverage:?}");
         if pattern.stale_first {
             prop_assert!(coverage.stale_into_running[settlement_index(pattern.stale)] >= 1, "{coverage:?}");
         }
     }
 
     #[test]
-    fn generated_unstructured_receipts_match_logical_owner_history(
-        operations in prop::collection::vec(receipt_op_strategy(), 0..64),
+    fn generated_unstructured_checkouts_match_logical_owner_history(
+        operations in prop::collection::vec(checkout_op_strategy(), 0..64),
         observe_each in any::<bool>(),
     ) {
-        let _coverage = replay_receipts_with_observation(&operations, observe_each);
+        let _coverage = replay_checkouts_with_observation(&operations, observe_each);
     }
 
     #[test]
-    fn generated_delayed_receipt_histories_match_epoch_model(
+    fn generated_delayed_checkout_histories_match_epoch_model(
         stale in settlement_strategy(),
-        suffix in prop::collection::vec(receipt_op_strategy(), 0..12),
+        suffix in prop::collection::vec(checkout_op_strategy(), 0..12),
     ) {
-        let ops = delayed_receipt_history(stale, &suffix);
-        let coverage = replay_receipts(&ops);
+        let ops = delayed_checkout_history(stale, &suffix);
+        let coverage = replay_checkouts(&ops);
         let stale_index = settlement_index(stale);
         let live_index = settlement_index(next_settlement(stale));
         prop_assert!(coverage.detached >= 2, "{coverage:?}");
         prop_assert!(coverage.busy_handle_refusals >= 1, "{coverage:?}");
-        prop_assert!(coverage.missing_receipt_refusals >= 1, "{coverage:?}");
+        prop_assert!(coverage.missing_checkout_refusals >= 1, "{coverage:?}");
         prop_assert!(coverage.stale_settlements[stale_index] >= 1, "{coverage:?}");
         prop_assert!(coverage.live_settlements[live_index] >= 1, "{coverage:?}");
         prop_assert!(coverage.stale_remove_events >= 1, "{coverage:?}");
@@ -1411,7 +1400,10 @@ fn deterministic_tombstone_histories_cover_retirement_event_horizon() {
     ));
     let coverage = replay(&below_boundary);
     assert_eq!(coverage.tombstone_evictions, 0, "{coverage:?}");
-    assert!(coverage.checkout_refused[3] > 0, "{coverage:?}");
+    assert!(
+        coverage.checkout_refused[refusal_index(&Refusal::Retired(0, String::new()))] > 0,
+        "{coverage:?}"
+    );
 
     for extra_events in super::TOMBSTONE_CAPACITY..(super::TOMBSTONE_CAPACITY + 12) {
         let mut ops = vec![Op::Insert(0, 0, 0), Op::Remove(0, 0)];
@@ -1428,6 +1420,9 @@ fn deterministic_tombstone_histories_cover_retirement_event_horizon() {
         ));
         let coverage = replay(&ops);
         assert!(coverage.tombstone_evictions > 0, "{coverage:?}");
-        assert!(coverage.checkout_refused[2] > 0, "{coverage:?}");
+        assert!(
+            coverage.checkout_refused[refusal_index(&Refusal::Unknown(0))] > 0,
+            "{coverage:?}"
+        );
     }
 }

@@ -283,7 +283,8 @@ fn session_registry_drives_prepared_runtime_through_park_resume_cancel_and_retir
     let checkout = slot
         .checkout_run(session_id)
         .expect("turn 2 checks out the idle session");
-    let (mut machine, receipt) = checkout.into_parts();
+    let mut receipt = checkout.detach();
+    let machine = receipt.machine();
 
     let freer_linked = link_program(
         parse_program(
@@ -318,7 +319,7 @@ fn session_registry_drives_prepared_runtime_through_park_resume_cancel_and_retir
     };
     let hole_a = (realm_a, outer_a);
 
-    slot.settle_suspended(receipt, machine, vec![hole_a]);
+    receipt.restore_suspended(vec![hole_a]);
 
     // ==== Turn 3 -- incarnation B: a second, independent realm ============
     // `checkout_run` (not `checkout_resume`) on purpose: incarnation B does
@@ -327,7 +328,8 @@ fn session_registry_drives_prepared_runtime_through_park_resume_cancel_and_retir
     let checkout = slot
         .checkout_run(session_id)
         .expect("checkout_run also admits a turn over a Suspended slot");
-    let (mut machine, receipt) = checkout.into_parts();
+    let mut receipt = checkout.detach();
+    let machine = receipt.machine();
 
     let realm_b = RealmId::fresh();
     let first_b = machine
@@ -347,25 +349,27 @@ fn session_registry_drives_prepared_runtime_through_park_resume_cancel_and_retir
     // A's hole survived B's entirely unrelated turn.
     assert_eq!(machine.handle_realm(outer_a), Some(realm_a));
 
-    slot.settle_suspended(receipt, machine, vec![hole_a, hole_b]);
+    receipt.restore_suspended(vec![hole_a, hole_b]);
 
     // ==== Turn 4 -- resume A's hole out of order, to completion ===========
     let checkout = slot
         .checkout_resume(session_id, &hole_a)
         .expect("hole_a is a member of the suspended slot's parked holes");
-    let (mut machine, receipt) = checkout.into_parts();
+    let mut receipt = checkout.detach();
+    let machine = receipt.machine();
 
-    let value_a = drive_to_val_in(&mut machine, freer_program, &fixture, realm_a, outer_a);
+    let value_a = drive_to_val_in(machine, freer_program, &fixture, realm_a, outer_a);
     assert_eq!(value_a, expected_program_value());
 
-    slot.settle_suspended(receipt, machine, vec![hole_b]);
+    receipt.restore_suspended(vec![hole_b]);
 
     // ==== Turn 5 -- realm-scoped cancellation on B, then resume to
     //      completion =======================================================
     let checkout = slot
         .checkout_run(session_id)
         .expect("checkout_run also admits a turn over hole_b's suspended slot");
-    let (mut machine, receipt) = checkout.into_parts();
+    let mut receipt = checkout.detach();
+    let machine = receipt.machine();
 
     // Split B's parked suspension into Union/continuation (mirrors
     // `two_realms_share_one_machine_cancel_reset_close_independently_of_each_other`).
@@ -457,7 +461,7 @@ fn session_registry_drives_prepared_runtime_through_park_resume_cancel_and_retir
         panic!("resumeInt must return one managed `Eff` outer value");
     };
 
-    let value_b = drive_to_val_in(&mut machine, freer_program, &fixture, realm_b, next_outer_b);
+    let value_b = drive_to_val_in(machine, freer_program, &fixture, realm_b, next_outer_b);
     assert_eq!(
         value_b, value_a,
         "both incarnations run the same deterministic freer-resume computation"
@@ -466,13 +470,14 @@ fn session_registry_drives_prepared_runtime_through_park_resume_cancel_and_retir
 
     // Nothing parked anymore: both incarnations' continuations are fully
     // driven to their settled `Val`.
-    slot.settle_suspended(receipt, machine, Vec::new());
+    receipt.restore_suspended(Vec::new());
 
     // ==== Turn 6 -- retirement: close each realm independently ============
     let checkout = slot
         .checkout_run(session_id)
         .expect("final checkout for realm retirement");
-    let (mut machine, receipt) = checkout.into_parts();
+    let mut receipt = checkout.detach();
+    let machine = receipt.machine();
 
     let (frames_a, handles_a) = machine.close_realm(realm_a);
     assert_eq!(
@@ -498,7 +503,7 @@ fn session_registry_drives_prepared_runtime_through_park_resume_cancel_and_retir
     assert_eq!(machine.disposition(), MachineDisposition::Reusable);
 
     // Tear the session down fully: nothing is left to resume.
-    slot.settle_retire(receipt, "test retirement");
+    receipt.retire("test retirement");
     assert_eq!(
         slot.kind(session_id),
         None,

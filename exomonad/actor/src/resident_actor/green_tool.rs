@@ -401,18 +401,20 @@ mod tests {
         let session = tidepool_repr::SessionId(993);
         let machines = Arc::new(SessionRegistry::<(), u8>::new());
         assert!(machines.insert_idle(session, Box::new(())).is_none());
-        let (machine, held) = machines.checkout_run(session).unwrap().into_parts();
+        let held = machines.checkout_run(session).unwrap().detach();
+
         let queued_machines = machines.clone();
         let mut green = super::green::GreenInvocation::default();
         green.enqueue_frontier(
             Vec::new(),
             Box::pin(async move {
-                let (machine, receipt) = queued_machines
+                let checkout = queued_machines
                     .checkout_queued(session, CheckoutRequest::Run)
                     .await
                     .unwrap()
-                    .into_parts();
-                queued_machines.settle_suspended(receipt, machine, Vec::new());
+                    .detach();
+
+                checkout.restore_suspended(Vec::new());
                 (
                     Err(ResidentActorWorkbenchError::InvocationCancelled),
                     ToolEffectCompletion::default(),
@@ -434,7 +436,7 @@ mod tests {
             futures_util::poll!(&mut resume),
             std::task::Poll::Pending
         ));
-        machines.settle_suspended(held, machine, Vec::new());
+        held.restore_suspended(Vec::new());
         let checkout = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             cursor.execution.test_drive(resume),
@@ -442,8 +444,9 @@ mod tests {
         .await
         .expect("retained frontier releases FIFO before main reply continuation")
         .unwrap();
-        let (machine, receipt) = checkout.into_parts();
-        machines.settle_suspended(receipt, machine, Vec::new());
+        let checkout = checkout.detach();
+
+        checkout.restore_suspended(Vec::new());
         let completion = cursor.execution.next().await.unwrap();
         assert!(matches!(
             completion.result,
