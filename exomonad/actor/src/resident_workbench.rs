@@ -33145,8 +33145,12 @@ pub(crate) mod request_tests {
             ],
             "'[Exomonad.Notifications, Sleep]",
         );
-        let templates =
-            resident_workbench_templates(&source.preamble, &public.haskell_effects_alias, "");
+        let imports = source.template_imports(&public).template_text();
+        let templates = resident_workbench_templates(
+            &source.preamble,
+            public.haskell_effects_alias.expression(),
+            &imports,
+        );
         let include: Vec<_> = source.base_include.iter().map(PathBuf::as_path).collect();
         let bootstrap = tidepool_testing::with_settlement(|settlement| {
             run_turn(
