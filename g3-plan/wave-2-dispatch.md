@@ -20,6 +20,7 @@ subsequent committed reviews. Uncommitted Argon files are not dispatch authority
 | Runtime adversarial review | Astra high, `wave2_runtime_review` | Read-only review of that exact worker source. Root retains acceptance and integration decisions. |
 | [3.3.1 qualification policy](epic-3-verification-and-qualification/task-3.3-hosted-persona-qualification/subtask-3.3.1-frozen-cohort-contract/SUBTASK.md) | Sol high, `wave2_qualification_contract` | `tidepool-g3-w2-qualification-20261027` at dispatch base. Owns `build/package/qualification.py` and `scripts/tests/test_native_bundle_qualification.py`. Existing executable selectors only; new reload-history registration remains dependent on its real test. |
 | R1 fallback audit | Existing reviewer, `wave1_compiler_oracle` | Read-only at dispatch base. Trace `current_module_interface` through issuer and downstream authentication before classifying fallback as a defect. One adjacent path only if it reuses the same context. |
+| [1.3 phase environment](epic-1-compiler-inventory/task-1.3-bash-quasiquote-closure/TASK.md) | Sol high, `wave2_phase_environment` | Reuses clean `tidepool-g3-w1-bash-20261026` at `90d1e84d41b0f089c26bc1b09502a74ede4ea1d5`; merged accepted-contract commit `bf7b201bf67b76d4d7bdb02e19e9bf24fe185977`, producing dispatch base `b6be97900af3718b1850e4623bd14aa1eeb52399`. Sole writer of hydration, phase issuer/consumer, completed import provenance, and associated tests/build inputs. First compiled interface/consumer checkpoint precedes broad migration. |
 
 All checkout names above are beneath `/srv/swarm/checkouts/`. Workers retain
 their own Git/index/output ownership. Parent integration does not change during
@@ -58,22 +59,34 @@ selector remains pending. `model-call-policy` may report no hosted campaign
 (`not_observed`); the stricter policy correctly refuses it. Genuine cleanup
 evidence or a separately reviewed applicability contract is still required.
 
-Runtime first interface `94fac3511583073c050851c4456920c5f2c31645` passed direct
-and independent source review, including repairs to stale parent issuance and
-post-evaluation disposal. Runtime and actor production/unit targets compile
-(build `b5211272-9458-4e7e-84e2-a0d99ca4a469`, zero tests). Green migration and
-production-entry controls are authorized. The first two Scope cases failed in
-fixture setup because their owned-resident compiler registration was missing;
-no child behavior was reached. Registration is repaired and rerun is pending.
-This incomplete runtime candidate remains unmerged.
+Runtime source review is clear through
+`756e37c7f80383975dc7d770165dc1de9f24f871`. The real Green consumer exposed a
+prefix-lifetime gap masked by the runtime fixture retaining its own prefix.
+`CellPreparationLease` now keeps the issued prefix alive through native item
+settlement; child authority retains its weak reference and no second completion
+owner is introduced. The actual Green actor control passed at `2d54072322`,
+and runtime/actor production and unit targets plus host production/unit targets
+compiled there (build `37c7ec4b-38d2-4c6e-96b6-0bb9fce05403`; compilation is not
+host test execution). Earlier Scope and runtime controls passed on their
+recorded candidates, not one consolidated final artifact.
+
+The latest requester-aware capture wrapper checks the exact root/child authority
+against the selected private execution. A crossed-valid-pair control exercises
+that identity comparison. This enforces the API contract; it does not establish
+a reachable hosted stale-retirement race. Final-candidate compilation and the
+consolidated controls remain pending before integration. The separate generic
+rooted-entry input leak remains a bounded follow-up, not an extra active writer.
 
 ## Held work and evidence
 
 Task 1.3's Revision 7 closes the allocation, installation and product-lookup
 corrections; the coordinator adds R7-ASTRA-01 to prevent unlisted decoded-TYPE
 HPT reuse from bypassing phase authority. Its starting source candidate
-remains `90d1e84d41b0f089c26bc1b09502a74ede4ea1d5`, unmerged. No further compiler
-migration or actor cleanup parcel is dispatched here.
+remains `90d1e84d41b0f089c26bc1b09502a74ede4ea1d5`, now joined with the accepted
+contracts in the worker base above. No compiler inventory or actor cleanup
+parcel is dispatched here. The phase worker reports checked Session hydration
+as its first real consumer; any temporary legacy transport is explicitly
+incomplete until the closed phase interpreter and deletion gates land.
 
 Buttressing proposals remain audit leads. Earlier review found that optional
 display unavailability comes from immutable evidence, not failed storage reads,
