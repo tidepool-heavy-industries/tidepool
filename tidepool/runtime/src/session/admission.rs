@@ -2171,6 +2171,34 @@ impl CapturedCheckpointScope {
     }
 }
 
+/// An owning capture seals the parent's environment, rather than borrowing
+/// the parent's retiring canonical node. External prerequisites remain exact.
+struct CheckpointSnapshotSource {
+    parent: Option<Arc<RuntimeLexicalScopeLease>>,
+    parent_source: Option<Arc<RuntimeOriginalSource>>,
+    gate: Option<super::RuntimeSourceAdmission>,
+    lexical: Vec<Arc<RuntimeLexicalScopeLease>>,
+    sources: Vec<Arc<RuntimeOriginalSource>>,
+}
+
+impl CheckpointSnapshotSource {
+    fn validate(&self) -> Result<(), SessionError> {
+        if let Some(parent) = &self.parent {
+            parent.validate_lexical_issuer()?;
+        }
+        if let Some(parent) = &self.parent_source {
+            parent.validate_source_issuer()?;
+        }
+        for lease in &self.lexical {
+            lease.validate_lexical_issuer()?;
+        }
+        for source in &self.sources {
+            source.validate_source_issuer()?;
+        }
+        Ok(())
+    }
+}
+
 /// Issued only with a newly captured token root. A scope id or an installation
 /// lease cannot be converted into disposal authority.
 #[must_use]
@@ -5388,6 +5416,98 @@ impl PersistentSession {
         lease.validate_lexical_issuer()?;
         Ok(())
     }
+    fn checkpoint_snapshot_source(
+        &self,
+        parent: ScopeId,
+        epoch: u64,
+    ) -> Result<CheckpointSnapshotSource, SessionError> {
+        if self.source_transaction.is_some() {
+            return Err(super::SourceAdmissionError::ForeignTransaction.into());
+        }
+        let records = self.admission_owner().lexical_leases.lock();
+        let Some(record) = records.get(&parent) else {
+            return Ok(CheckpointSnapshotSource {
+                parent: None,
+                parent_source: None,
+                gate: None,
+                lexical: Vec::new(),
+                sources: Vec::new(),
+            });
+        };
+        if record.owner_epoch != epoch || !record.lexical_live {
+            return Err(super::SourceAdmissionError::StaleSourceLease.into());
+        }
+        let stale = || super::SourceAdmissionError::StaleSourceLease;
+        let parent = record
+            .lease
+            .as_ref()
+            .map(|lease| lease.upgrade().ok_or_else(stale))
+            .transpose()?;
+        let parent_source = record
+            .original_source
+            .as_ref()
+            .map(|source| source.upgrade().ok_or_else(stale))
+            .transpose()?;
+        let lexical = record
+            .prerequisites
+            .iter()
+            .map(|lease| lease.upgrade().ok_or_else(stale))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sources = match &parent_source {
+            Some(source) => source.prerequisites.clone(),
+            None => record
+                .source_prerequisites
+                .iter()
+                .map(|source| source.upgrade().ok_or_else(stale))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        Ok(CheckpointSnapshotSource {
+            parent,
+            parent_source,
+            gate: Some(record.source_admission.clone()),
+            lexical,
+            sources,
+        })
+    }
+
+    fn prepare_checkpoint_capsule(
+        &self,
+        scope: ScopeId,
+        epoch: u64,
+        source: &CheckpointSnapshotSource,
+    ) -> Result<Arc<RuntimeLexicalScopeLease>, SessionError> {
+        source.validate()?;
+        {
+            let mut records = self.admission_owner().lexical_leases.lock();
+            if records
+                .get(&scope)
+                .is_some_and(|record| record.lease.is_some())
+            {
+                return Err(super::SourceAdmissionError::StaleSourceLease.into());
+            }
+            records.insert(
+                scope,
+                RuntimeLexicalScopeRecord {
+                    owner_epoch: epoch,
+                    lexical_live: true,
+                    lease: None,
+                    original_source: None,
+                    owns_source_admission: true,
+                    prerequisites: source.lexical.iter().map(Arc::downgrade).collect(),
+                    source_prerequisites: source.sources.iter().map(Arc::downgrade).collect(),
+                    source_admission: super::RuntimeSourceAdmission::new(
+                        scope,
+                        source
+                            .lexical
+                            .first()
+                            .map(|lease| lease.source_admission().clone()),
+                    ),
+                },
+            );
+        }
+        self.prepared_lexical_scope_lease(scope)
+    }
+
     pub(super) fn capture_checkpoint_scope(
         &mut self,
         parent: ScopeId,
@@ -5398,6 +5518,7 @@ impl PersistentSession {
         let captured = (|| {
             let issuance = owner.source_issuance.read();
             let epoch = owner.epoch();
+            let source = self.checkpoint_snapshot_source(parent, epoch)?;
             let scope = self
                 .mint_detached_scope(parent)
                 .ok_or(SessionError::DeadScope(parent))?;
@@ -5414,23 +5535,31 @@ impl PersistentSession {
             // acquire this same owner's read lock. Finish that validation before
             // taking the final local issuer guard; a waiting writer must not
             // turn an ordinary second read into a recursive-lock deadlock.
-            let retained_capsule = self.prepared_lexical_scope_lease(capsule)?;
+            let retained_capsule = self.prepare_checkpoint_capsule(capsule, epoch, &source)?;
             let _issuance = owner.source_issuance.read();
             if owner.epoch() != epoch || retained_capsule.owner_epoch != epoch {
                 return Err(SessionError::StaleStagedDeclaration);
             }
             retained_capsule.validate_local_source_issuer()?;
-            Ok(CapturedCheckpointScope {
-                retained_disposal: RuntimeScopeDisposal {
-                    scope,
-                    stamp: super::OwnerStamp {
-                        owner: owner.clone(),
-                        epoch,
+            if let Some(parent) = &source.parent {
+                parent.validate_local_source_issuer()?;
+            }
+            // Snapshot issuance cannot revive a fenced/retired parent. Once
+            // issued, B owns its captured facts independently of P's lifetime.
+            super::RuntimeSourceAdmission::with_open_admissions(source.gate.iter(), || {
+                CapturedCheckpointScope {
+                    retained_disposal: RuntimeScopeDisposal {
+                        scope,
+                        stamp: super::OwnerStamp {
+                            owner: owner.clone(),
+                            epoch,
+                        },
+                        retired: None,
                     },
-                    retired: None,
-                },
-                retained_capsule,
+                    retained_capsule,
+                }
             })
+            .map_err(SessionError::from)
         })();
         if captured.is_err() {
             for scope in capsule_root.into_iter().chain(token_root) {
@@ -8003,6 +8132,68 @@ mod checkpoint_capture_lock_tests {
             assert!(std::time::Instant::now() < limit, "{description}");
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn checkpoint_snapshot_survives_parent_retirement_and_preserves_external_refusal() {
+        let mut session = PersistentSession::new(None, 1024);
+        let external_scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let external = session
+            .prepared_lexical_scope_lease(external_scope)
+            .unwrap();
+        let parent_scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let parent = session
+            .prepared_lexical_scope_lease_with_source(parent_scope, Some(external.clone()))
+            .unwrap();
+        let captured = session.capture_checkpoint_scope(parent_scope).unwrap();
+        let capsule = captured.retained_capsule().clone();
+        assert_eq!(capsule.prerequisites().len(), 1);
+        assert!(Arc::ptr_eq(&capsule.prerequisites()[0], &external));
+        assert!(!capsule
+            .source_admission()
+            .same_owner(parent.source_admission()));
+        assert!(capsule
+            .source_admission()
+            .depends_on(external.source_admission()));
+        session.retire_scope(parent_scope);
+        capsule.validate_lexical_issuer().unwrap();
+        capsule.original_source().validate_source_issuer().unwrap();
+        let child = session.mint_scope_from_lease(&capsule).unwrap();
+        assert!(session.scope_tree().is_live(child));
+        let mut disposal = captured.into_disposal();
+        session.retire_checkpoint_scope(&mut disposal).unwrap();
+        session.retire_scope(external_scope);
+        assert!(capsule.validate_lexical_issuer().is_err());
+        assert!(capsule.original_source().validate_source_issuer().is_err());
+        assert!(session.mint_scope_from_lease(&capsule).is_err());
+        session.retire_scope(child);
+        drop(capsule);
+        drop(parent);
+        drop(external);
+        session.reap_admission_leases();
+    }
+
+    #[test]
+    fn checkpoint_snapshot_refuses_retired_parent_source_without_new_custody() {
+        let mut session = PersistentSession::new(None, 1024);
+        let parent_scope = session.mint_detached_scope(ScopeId::ROOT).unwrap();
+        let parent = session.prepared_lexical_scope_lease(parent_scope).unwrap();
+        let _proof = parent
+            .source_admission()
+            .fence_if_idle()
+            .unwrap()
+            .retire(super::super::NotebookGenerationId::INITIAL.next().unwrap())
+            .unwrap_or_else(|(_, error)| panic!("{error:?}"));
+        let before = session.scope_tree().len();
+        assert!(matches!(
+            session.capture_checkpoint_scope(parent_scope),
+            Err(SessionError::SourceAdmission(
+                super::super::SourceAdmissionError::Closed { .. }
+            ))
+        ));
+        assert_eq!(session.scope_tree().len(), before);
+        assert!(session.scope_tree().is_live(parent_scope));
+        session.retire_scope(parent_scope);
     }
 
     #[test]
