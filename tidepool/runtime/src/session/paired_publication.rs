@@ -553,7 +553,10 @@ impl PersistentSession {
         }
         let transition = admission.begin_freeze()?;
         if transition.is_some() {
-            self.reconcile_private_visible_hosts(admission, true)?;
+            self.reconcile_private_visible_hosts(
+                admission,
+                super::admission::PrivateHostMountWindow::FreezingForPublication,
+            )?;
         }
         let world = self
             .lib()

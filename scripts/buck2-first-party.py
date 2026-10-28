@@ -1387,6 +1387,16 @@ RUNTIME_SUPERSEDED_EXECUTION_CASES = ["session::resident::activation_input_tests
     "source_retirement_without_selected_return_does_not_authorize_capture",
     "selected_return_survives_same_item_reparking_without_authorizing_tail",
     "refused_source_retirement_cannot_seal_selected_return",
+    "completed_selected_item_cannot_retire_source_or_grant_another_item",
+    "source_retirement_contender_wins_before_reentry_without_consuming_hole",
+    "scope_child_reentry_preserves_root_and_resuspends_after_retirement",
+    "stale_scope_callback_refuses_before_body_and_disposes_custody",
+    "green_child_runs_in_completed_parent_window_but_cannot_capture_reload",
+    "green_spawn_await_retired_return_keeps_root_parked_through_child_completion",
+    "nested_scope_and_green_callbacks_preserve_effective_root_ancestry",
+    "stale_child_cannot_resume_or_issue_a_descendant_after_immediate_parent_retirement",
+    "child_post_native_refusal_releases_result_and_unclassified_frame_custody",
+    "stale_green_requester_cannot_capture_a_later_parked_root",
 
 )]
 
@@ -2203,6 +2213,8 @@ tidepool_buildscript_run(
                         "resident_workbench::display_callback_tests::retained_display_runs_after_private_admission_settles_and_current_scope_changes",
                         "resident_workbench::display_callback_tests::expansion_fences_immediate_handler_before_callback_input",
                         "resident_workbench::display_callback_tests::filesystem_errors_retain_expandable_display",
+                        "resident_workbench::request_tests::scope_live_closure_survives_body_realm_retirement",
+                        "resident_workbench::request_tests::green_callback_uses_issued_parent_item_after_parent_return",
                     ]) + "},"] if package_name == "exomonad-actor" else []),
                 '    visibility = ["PUBLIC"],', ")", ""]))
             if package_name == "tidepool-runtime":

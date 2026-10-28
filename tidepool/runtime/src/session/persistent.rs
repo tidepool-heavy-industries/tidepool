@@ -5223,21 +5223,33 @@ impl PersistentSession {
     /// registrations; it is not a byte-reclamation receipt.
     pub fn retire_scope(&mut self, scope: ScopeId) -> ScopeRetirement {
         let owner = self.admission_owner().clone();
-        owner.with_source_transition(|_| self.retire_scope_exclusive(scope, true))
+        owner.with_source_transition(|_| {
+            self.retire_scope_exclusive(
+                scope,
+                super::admission::ScopeSourceRetirement::RetireSourceAdmission,
+            )
+        })
     }
 
     /// Automatic lexical abandonment releases resources without cutting off a
     /// source token still held by installed provenance or an admitted operation.
     pub(super) fn release_lexical_scope_resources(&mut self, scope: ScopeId) -> ScopeRetirement {
         let owner = self.admission_owner().clone();
-        owner.with_source_transition(|_| self.retire_scope_exclusive(scope, false))
+        owner.with_source_transition(|_| {
+            self.retire_scope_exclusive(
+                scope,
+                super::admission::ScopeSourceRetirement::PreserveHeldSourceAdmission,
+            )
+        })
     }
 
     pub(super) fn retire_scope_exclusive(
         &mut self,
         scope: ScopeId,
-        retire_source: bool,
+        retirement: super::admission::ScopeSourceRetirement,
     ) -> ScopeRetirement {
+        let retire_source =
+            retirement == super::admission::ScopeSourceRetirement::RetireSourceAdmission;
         let roots_before = self.persistent_roots_count();
         let doomed = self.scopes.retire(scope);
         // Lexical abandonment may already have released the scope while actual

@@ -13,13 +13,24 @@ fn session_with_effects(
     id: u64,
     declarations: &[tidepool_mcp::EffectDecl],
 ) -> (tempfile::TempDir, Arc<InputRecipe>, TestSession) {
+    session_with_effects_and_imports(id, declarations, "")
+}
+
+fn session_with_effects_and_imports(
+    id: u64,
+    declarations: &[tidepool_mcp::EffectDecl],
+    imports: &str,
+) -> (tempfile::TempDir, Arc<InputRecipe>, TestSession) {
     tidepool_testing::eval_harness::require_extract();
     let effects = TestEffectSurface::minimal(declarations).unwrap();
     let recipe = Arc::new(InputRecipe::capture(
         if declarations.is_empty() {
             effects.preamble().to_owned()
         } else {
-            insert_preamble_imports(effects.preamble(), "Tidepool.Duration (milliseconds)")
+            insert_preamble_imports(
+                &insert_preamble_imports(effects.preamble(), "Tidepool.Duration (milliseconds)"),
+                imports,
+            )
         },
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
@@ -675,17 +686,14 @@ fn retired_checked_returns_preserve_results_and_discard_unpublished_captures() {
         let successor = resident.mint_notebook_scope_with_lease(None).unwrap();
         let before = resident.public_visibility_snapshot_in(resident.public_scope());
         let successor_before = resident.public_visibility_snapshot_in(successor.scope());
-        let owner = resident
-            .capture_checked_return_owner(&execution, &hole)
-            .unwrap()
+        let owner = execution
+            .capture_checked_return_owner(&resident.state)
             .unwrap();
         let proof = retire_return(&resident, owner);
-        assert!(resident
-            .capture_checked_return_owner(&execution, &hole)
+        assert!(execution
+            .capture_checked_return_owner(&resident.state)
             .is_err());
-        let outcome = resident
-            .resume_superseded_classified(hole, (), &proof, &mut |_| {})
-            .unwrap();
+        let outcome = resident.resume_classified(hole, (), &mut |_| {}).unwrap();
         let ResidentOutcome::SupersededReturn {
             bindings, result, ..
         } = outcome
@@ -779,10 +787,7 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
         first.clone(),
         "sleep (milliseconds 1)",
     );
-    let owner = resident
-        .capture_checked_return_owner(&first, &first_hole)
-        .unwrap()
-        .unwrap();
+    let owner = first.capture_checked_return_owner(&resident.state).unwrap();
     let sibling = begin_fixture_execution(&mut resident);
     let (_, sibling_hole) = start_parked_return(
         &mut resident,
@@ -790,9 +795,33 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
         sibling.clone(),
         "sleep (milliseconds 1)",
     );
-    assert!(resident
-        .capture_checked_return_owner(&sibling, &first_hole)
-        .is_err());
+    let parked = resident.state.parked_ids();
+    resident
+        .capture_checked_return_owner(&first, &first_hole)
+        .unwrap();
+    resident
+        .capture_checked_return_owner(&sibling, &sibling_hole)
+        .unwrap();
+    for (execution, hole) in [(&first, &sibling_hole), (&sibling, &first_hole)] {
+        let error = resident
+            .capture_checked_return_owner(execution, hole)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ResidentError::Session(SessionError::TransitionRefused(
+                    crate::session::SessionTransitionReason::OwnerChanged
+                ))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(resident.state.parked_ids(), parked);
+        assert!(resident
+            .public_source
+            .original_source()
+            .admit_source()
+            .is_ok());
+    }
     let proof = retire_return(&resident, owner);
     let before = resident
         .parked_holes()
@@ -804,7 +833,7 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
         ResidentHole::plain("not-an-issued-hole".to_owned()),
     ] {
         assert!(matches!(
-            resident.resume_superseded_classified(hole, (), &proof, &mut |_| {}),
+            resident.resume_classified(hole, (), &mut |_| {}),
             Err(ResidentResumeError::Rejected(_))
         ));
         assert_eq!(
@@ -814,16 +843,25 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
     }
     assert!(matches!(
         resident
-            .resume_superseded_classified(first_hole, (), &proof, &mut |_| {})
+            .resume_classified(first_hole, (), &mut |_| {})
             .unwrap(),
         ResidentOutcome::SupersededReturn { .. }
     ));
+    assert!(matches!(
+        resident.resume_classified(sibling_hole.clone(), (), &mut |_| {}),
+        Err(ResidentResumeError::Rejected(_))
+    ));
+    assert_eq!(resident.parked_holes(), vec![sibling_hole.cont_id()]);
     assert!(
         resident
-            .resume_classified(sibling_hole, (), &mut |_| {})
+            .settle_superseded_private_execution(&sibling, &proof)
             .is_err(),
-        "ordinary sibling capture still needs open source"
+        "a rejected return still owns its affine completion"
     );
+    assert!(resident
+        .abort(sibling_hole.cont_id(), "retired sibling".into())
+        .is_err());
+    assert!(resident.parked_holes().is_empty());
     resident
         .settle_superseded_private_execution(&first, &proof)
         .unwrap();
@@ -847,11 +885,24 @@ fn source_retirement_without_selected_return_does_not_authorize_capture() {
     );
     let proof = retire(&resident);
     assert!(matches!(
-        resident.resume_superseded_classified(hole.clone(), (), &proof, &mut |_| {}),
+        resident.resume_classified(hole.clone(), (), &mut |_| {}),
         Err(ResidentResumeError::Rejected(_))
     ));
     assert_eq!(resident.parked_holes(), vec![hole.cont_id()]);
-    assert!(resident.resume_classified(hole, (), &mut |_| {}).is_err());
+    assert!(matches!(
+        resident.resume_classified(hole.clone(), (), &mut |_| {}),
+        Err(ResidentResumeError::Rejected(_))
+    ));
+    assert!(
+        resident
+            .settle_superseded_private_execution(&execution, &proof)
+            .is_err(),
+        "a rejected return must be aborted before private retirement"
+    );
+    assert!(resident
+        .abort(hole.cont_id(), "no selected return".into())
+        .is_err());
+    assert!(resident.parked_holes().is_empty());
     assert!(matches!(
         resident
             .settle_superseded_private_execution(&execution, &proof)
@@ -870,16 +921,11 @@ fn selected_return_survives_same_item_reparking_without_authorizing_tail() {
         execution.clone(),
         "sleep (milliseconds 1) >> sleep (milliseconds 2)\nlet forbiddenTail = 9 :: Int",
     );
-    let owner = resident
-        .capture_checked_return_owner(&execution, &hole)
-        .unwrap()
+    let owner = execution
+        .capture_checked_return_owner(&resident.state)
         .unwrap();
     let proof = retire_return(&resident, owner);
-    let second = suspended(
-        resident
-            .resume_superseded_classified(hole, (), &proof, &mut |_| {})
-            .unwrap(),
-    );
+    let second = suspended(resident.resume_classified(hole, (), &mut |_| {}).unwrap());
     assert!(
         matches!(resident.resume_classified(second, (), &mut |_| {}).unwrap(), ResidentOutcome::SupersededReturn { bindings, .. } if bindings.is_empty())
     );
@@ -909,9 +955,8 @@ fn refused_source_retirement_cannot_seal_selected_return() {
         execution.clone(),
         "sleep (milliseconds 1)",
     );
-    let selected = resident
-        .capture_checked_return_owner(&execution, &hole)
-        .unwrap()
+    let selected = execution
+        .capture_checked_return_owner(&resident.state)
         .unwrap();
     let original = resident.public_source.original_source().clone();
     let claim = original.admit_source().unwrap();
@@ -934,4 +979,718 @@ fn refused_source_retirement_cannot_seal_selected_return() {
         execution.checked_progress(),
         PrivateCheckedItemProgress::Completed
     );
+}
+
+#[test]
+fn completed_selected_item_cannot_retire_source_or_grant_another_item() {
+    let (_root, recipe, mut resident) = session_with_effects(1909, &[tidepool_mcp::sleep_decl()]);
+    let execution = begin_fixture_execution(&mut resident);
+    let (checked, hole) = start_parked_return(
+        &mut resident,
+        &recipe,
+        execution.clone(),
+        "sleep (milliseconds 1)",
+    );
+    let selected = execution
+        .capture_checked_return_owner(&resident.state)
+        .unwrap();
+    source_action(&mut resident, |resident, settlement| {
+        resident.resume_classified(hole, (), settlement)
+    })
+    .unwrap();
+    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
+    let original = resident.public_source.original_source().clone();
+    let fence = original.source_admission().fence().unwrap();
+    let (fence, _) = fence
+        .retire_with_checked_return(
+            NotebookGenerationId::INITIAL.next().unwrap(),
+            Some(selected),
+        )
+        .expect_err("completed item cannot authorize source retirement");
+    assert!(
+        original.admit_source().is_err(),
+        "refusal keeps the source fenced"
+    );
+    fence.reopen(&original).unwrap();
+    assert!(original.admit_source().is_ok());
+    assert_eq!(
+        execution.checked_progress(),
+        PrivateCheckedItemProgress::Completed
+    );
+}
+
+#[test]
+fn source_retirement_contender_wins_before_reentry_without_consuming_hole() {
+    let (_root, recipe, mut resident) = session_with_effects(1910, &[tidepool_mcp::sleep_decl()]);
+    let execution = begin_fixture_execution(&mut resident);
+    let (checked, hole) = start_parked_return(
+        &mut resident,
+        &recipe,
+        execution.clone(),
+        "sleep (milliseconds 1)",
+    );
+    let before = checked.prefix.snapshot();
+    let admission = checked.prefix.pause_next_reentry();
+    let original = resident.public_source.original_source().clone();
+    let contender = std::thread::spawn(move || {
+        admission.wait_until_reentry();
+        let proof = original
+            .source_admission()
+            .fence()
+            .unwrap()
+            .retire(NotebookGenerationId::INITIAL.next().unwrap())
+            .unwrap_or_else(|(_, error)| panic!("{error:?}"));
+        admission.release();
+        proof
+    });
+    let outcome = resident.resume_classified(hole.clone(), (), &mut |_| {});
+    let proof = contender.join().unwrap();
+    assert!(
+        matches!(outcome, Err(ResidentResumeError::Rejected(_))),
+        "retirement before admission must reject before consuming the native frame: {outcome:?}"
+    );
+    assert_eq!(resident.parked_holes(), vec![hole.cont_id()]);
+    assert!(Arc::ptr_eq(&before, &checked.prefix.snapshot()));
+    assert!(matches!(
+        resident.settle_superseded_private_execution(&execution, &proof),
+        Err(SessionError::WorldCellPublicationIncomplete)
+    ));
+    assert!(matches!(
+        resident.abort(hole.cont_id(), "retirement won reentry admission".into()),
+        Err(ResidentError::Run(crate::RuntimeError::Jit(
+            EffectError::Handler(_)
+        )))
+    ));
+    assert!(resident.parked_holes().is_empty());
+    resident
+        .settle_superseded_private_execution(&execution, &proof)
+        .unwrap();
+}
+
+fn child_session(id: u64) -> (tempfile::TempDir, Arc<InputRecipe>, TestSession) {
+    session_with_effects_and_imports(
+        id,
+        &[
+            tidepool_mcp::resource_scopes_decl(),
+            tidepool_mcp::green_decl(),
+            tidepool_mcp::sleep_decl(),
+        ],
+        "qualified Tidepool.Scope as Scope",
+    )
+}
+
+fn child_hole(resident: &TestSession, outcome: ResidentOutcome, constructor: &str) -> ResidentHole {
+    let ResidentOutcome::Suspended { hole, request, .. } = outcome else {
+        panic!("expected {constructor}, got {outcome:?}");
+    };
+    assert_eq!(
+        request_constructor(&request, resident.data_con_table())
+            .rsplit('.')
+            .next()
+            .unwrap(),
+        constructor
+    );
+    hole
+}
+
+#[test]
+fn scope_child_reentry_preserves_root_and_resuspends_after_retirement() {
+    let (_root, recipe, mut resident) = child_session(1940);
+    let execution = begin_fixture_execution(&mut resident);
+    let (checked, parent) = start_parked_return(
+        &mut resident,
+        &recipe,
+        execution.clone(),
+        include_str!("../fixtures/checked-child-scope.hs"),
+    );
+    let parent_realm = resident.parked_realm(&parent).unwrap();
+    let callback = resident
+        .capture_child_callback(&parent, parent_realm, ChildBorrowKind::SynchronousScope)
+        .unwrap()
+        .unwrap();
+    let before = resident.state.parked_ids();
+    assert!(matches!(
+        resident.run_rooted_entry_borrowed(
+            "wrong generic route",
+            &callback,
+            17,
+            RealmId::fresh(),
+            None,
+            &mut |_| {}
+        ),
+        Err(ResidentError::UnauthenticatedChildCallback)
+    ));
+    assert_eq!(resident.state.parked_ids(), before);
+    let realm = RealmId::fresh();
+    let outcome = resident
+        .run_scoped_child_entry(callback, 17, realm, &mut |_| {})
+        .unwrap();
+    let first = child_hole(&resident, outcome, "SleepWith");
+    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 0);
+    assert!(resident.parked_realm(&parent).is_some());
+    let owner = resident
+        .capture_checked_return_owner(&execution, &first)
+        .unwrap();
+    let proof = retire_return(&resident, owner);
+    let outcome = resident.resume_classified(first, (), &mut |_| {}).unwrap();
+    let second = child_hole(&resident, outcome, "SleepWith");
+    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 0);
+    let outcome = resident.resume_classified(second, (), &mut |_| {}).unwrap();
+    let done = child_hole(&resident, outcome, "ScopeDoneWith");
+    assert!(matches!(
+        resident.resume_classified(done, (), &mut |_| {}).unwrap(),
+        ResidentOutcome::Completed { .. }
+    ));
+    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 0);
+    assert!(resident.parked_realm(&parent).is_some());
+    let result = resident
+        .resume_classified(
+            parent,
+            (Ok::<(), String>(()), Ok::<(), String>(())),
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(matches!(result, ResidentOutcome::SupersededReturn { .. }));
+    assert!(execution
+        .capture_checked_return_owner(&resident.state)
+        .is_err());
+    resident.close_realm(realm);
+    resident
+        .settle_superseded_private_execution(&execution, &proof)
+        .unwrap();
+}
+
+#[test]
+fn stale_scope_callback_refuses_before_body_and_disposes_custody() {
+    let (_root, recipe, mut resident) = child_session(1941);
+    let execution = begin_fixture_execution(&mut resident);
+    let (_checked, parent) = start_parked_return(
+        &mut resident,
+        &recipe,
+        execution.clone(),
+        include_str!("../fixtures/checked-child-scope.hs"),
+    );
+    let parent_realm = resident.parked_realm(&parent).unwrap();
+    let callback = resident
+        .capture_child_callback(&parent, parent_realm, ChildBorrowKind::SynchronousScope)
+        .unwrap()
+        .unwrap();
+    let retained = resident.outstanding_custody();
+    assert!(resident
+        .abort(parent.cont_id(), "invalidate immediate parent".into())
+        .is_err());
+    let before = resident.state.parked_ids();
+    let error = resident
+        .run_scoped_child_entry(callback, 17, RealmId::fresh(), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ResidentError::Session(SessionError::TransitionRefused(
+                crate::session::SessionTransitionReason::WrongPhase
+            ))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        resident.state.parked_ids(),
+        before,
+        "no child body ran or parked"
+    );
+    assert_eq!(
+        resident.outstanding_custody(),
+        retained - 1,
+        "refused callback custody is disposed"
+    );
+}
+
+#[test]
+fn green_child_runs_in_completed_parent_window_but_cannot_capture_reload() {
+    for trailing in [false, true] {
+        let (_root, recipe, mut resident) = child_session(1942 + u64::from(trailing));
+        let execution = begin_fixture_execution(&mut resident);
+        let source = format!(
+            "{}{}",
+            include_str!("../fixtures/checked-child-green.hs"),
+            if trailing {
+                "sleep (milliseconds 1)"
+            } else {
+                ""
+            }
+        );
+        let (checked, parent) =
+            start_parked_return(&mut resident, &recipe, execution.clone(), &source);
+        let parent_realm = resident.parked_realm(&parent).unwrap();
+        let callback = resident
+            .capture_child_callback(&parent, parent_realm, ChildBorrowKind::GreenThread)
+            .unwrap()
+            .unwrap();
+        let selected = resident
+            .capture_checked_return_owner(&execution, &parent)
+            .unwrap();
+        assert!(matches!(
+            source_action(&mut resident, |resident, settlement| resident
+                .resume_classified(parent, 73_i64, settlement))
+            .unwrap(),
+            ResidentOutcome::Completed { .. }
+        ));
+        assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
+        assert!(
+            execution
+                .capture_checked_return_owner(&resident.state)
+                .is_err(),
+            "completed item cannot authorize reload"
+        );
+        let original = resident.public_source.original_source().clone();
+        let fence = original.source_admission().fence().unwrap();
+        let (fence, _) = fence
+            .retire_with_checked_return(
+                NotebookGenerationId::INITIAL.next().unwrap(),
+                Some(selected),
+            )
+            .expect_err("live child item identity does not preserve root completion authority");
+        assert!(
+            original.admit_source().is_err(),
+            "refusal preserves the same fenced source"
+        );
+        fence.reopen(&original).unwrap();
+        let realm = RealmId::fresh();
+        let outcome = resident
+            .run_scoped_child_entry(callback, 73, realm, &mut |_| {})
+            .unwrap();
+        let first = child_hole(&resident, outcome, "SleepWith");
+        assert!(resident
+            .capture_checked_return_owner(&execution, &first)
+            .is_err());
+        let outcome = resident
+            .resume_classified(first.clone(), (), &mut |_| {})
+            .unwrap();
+        let second = child_hole(&resident, outcome, "SleepWith");
+        if trailing {
+            let next = checked.checked.checked_item(1).unwrap();
+            source_action(&mut resident, |resident, _| {
+                resident.admit_checked_item(checked.prefix.clone(), next)
+            })
+            .unwrap();
+            let before = resident.state.parked_ids();
+            assert!(matches!(
+                resident.resume_classified(second.clone(), (), &mut |_| {}),
+                Err(ResidentResumeError::Rejected(_))
+            ));
+            assert_eq!(resident.state.parked_ids(), before);
+            assert!(execution
+                .capture_checked_return_owner(&resident.state)
+                .is_err());
+            assert!(resident
+                .abort(
+                    second.cont_id(),
+                    "later reservation rejects stale child".into()
+                )
+                .is_err());
+        } else {
+            let outcome = resident.resume_classified(second, (), &mut |_| {}).unwrap();
+            let done = child_hole(&resident, outcome, "AsyncDoneWith");
+            assert!(matches!(
+                resident.resume_classified(done, (), &mut |_| {}).unwrap(),
+                ResidentOutcome::Completed { .. }
+            ));
+            assert!(execution
+                .capture_checked_return_owner(&resident.state)
+                .is_err());
+        }
+        resident.close_realm(realm);
+    }
+}
+
+#[test]
+fn green_spawn_await_retired_return_keeps_root_parked_through_child_completion() {
+    let (_root, recipe, mut resident) = child_session(1944);
+    let execution = begin_fixture_execution(&mut resident);
+    let (checked, parent) = start_parked_return(
+        &mut resident,
+        &recipe,
+        execution.clone(),
+        include_str!("../fixtures/checked-child-green-await.hs"),
+    );
+    let parent_realm = resident.parked_realm(&parent).unwrap();
+    let callback = resident
+        .capture_child_callback(&parent, parent_realm, ChildBorrowKind::GreenThread)
+        .unwrap()
+        .unwrap();
+    let outcome = source_action(&mut resident, |resident, settlement| {
+        resident.resume_classified(parent, 73_i64, settlement)
+    })
+    .unwrap();
+    let awaiting = child_hole(&resident, outcome, "AsyncJoinAnyWith");
+    let realm = RealmId::fresh();
+    let outcome = resident
+        .run_scoped_child_entry(callback, 73, realm, &mut |_| {})
+        .unwrap();
+    let first = child_hole(&resident, outcome, "SleepWith");
+    let owner = resident
+        .capture_checked_return_owner(&execution, &first)
+        .unwrap();
+    let proof = retire_return(&resident, owner);
+    let outcome = resident.resume_classified(first, (), &mut |_| {}).unwrap();
+    let second = child_hole(&resident, outcome, "SleepWith");
+    let outcome = resident.resume_classified(second, (), &mut |_| {}).unwrap();
+    let done = child_hole(&resident, outcome, "AsyncDoneWith");
+    assert!(matches!(
+        resident.resume_classified(done, (), &mut |_| {}).unwrap(),
+        ResidentOutcome::Completed { .. }
+    ));
+    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 0);
+    assert!(resident.parked_realm(&awaiting).is_some());
+    assert!(matches!(
+        resident
+            .resume_classified(awaiting, 73_i64, &mut |_| {})
+            .unwrap(),
+        ResidentOutcome::SupersededReturn { .. }
+    ));
+    resident.close_realm(realm);
+    resident
+        .settle_superseded_private_execution(&execution, &proof)
+        .unwrap();
+}
+
+#[test]
+fn nested_scope_and_green_callbacks_preserve_effective_root_ancestry() {
+    for green_first in [false, true] {
+        let (_root, recipe, mut resident) = child_session(1945 + u64::from(green_first));
+        let execution = begin_fixture_execution(&mut resident);
+        let source = if green_first {
+            include_str!("../fixtures/checked-child-green-scope.hs")
+        } else {
+            include_str!("../fixtures/checked-child-scope-green.hs")
+        };
+        let (checked, parent) =
+            start_parked_return(&mut resident, &recipe, execution.clone(), source);
+        let parent_realm = resident.parked_realm(&parent).unwrap();
+        let first_kind = if green_first {
+            ChildBorrowKind::GreenThread
+        } else {
+            ChildBorrowKind::SynchronousScope
+        };
+        let callback = resident
+            .capture_child_callback(&parent, parent_realm, first_kind)
+            .unwrap()
+            .unwrap();
+        if green_first {
+            assert!(matches!(
+                source_action(&mut resident, |resident, settlement| resident
+                    .resume_classified(parent.clone(), 73_i64, settlement))
+                .unwrap(),
+                ResidentOutcome::Completed { .. }
+            ));
+        }
+        let first_realm = RealmId::fresh();
+        let outcome = resident
+            .run_scoped_child_entry(callback, 73, first_realm, &mut |_| {})
+            .unwrap();
+        let middle = child_hole(
+            &resident,
+            outcome,
+            if green_first {
+                "ScopeRunWith"
+            } else {
+                "AsyncSpawnWith"
+            },
+        );
+        let second_kind = if green_first {
+            ChildBorrowKind::SynchronousScope
+        } else {
+            ChildBorrowKind::GreenThread
+        };
+        let callback = resident
+            .capture_child_callback(&middle, first_realm, second_kind)
+            .unwrap()
+            .unwrap();
+        let scope_done = if !green_first {
+            let outcome = resident
+                .resume_classified(middle, 74_i64, &mut |_| {})
+                .unwrap();
+            Some(child_hole(&resident, outcome, "ScopeDoneWith"))
+        } else {
+            None
+        };
+        let second_realm = RealmId::fresh();
+        let outcome = resident
+            .run_scoped_child_entry(callback, 74, second_realm, &mut |_| {})
+            .unwrap();
+        let sleeping = child_hole(&resident, outcome, "SleepWith");
+        if let Some(done) = scope_done {
+            resident.close_realm(first_realm);
+            assert!(resident.parked_realm(&done).is_none());
+            assert!(matches!(
+                source_action(&mut resident, |resident, settlement| resident
+                    .resume_classified(
+                        parent,
+                        (Ok::<(), String>(()), Ok::<(), String>(())),
+                        settlement
+                    ))
+                .unwrap(),
+                ResidentOutcome::Completed { .. }
+            ));
+        }
+        assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
+        assert!(execution
+            .capture_checked_return_owner(&resident.state)
+            .is_err());
+        let outcome = resident
+            .resume_classified(sleeping, (), &mut |_| {})
+            .unwrap();
+        let done = child_hole(
+            &resident,
+            outcome,
+            if green_first {
+                "ScopeDoneWith"
+            } else {
+                "AsyncDoneWith"
+            },
+        );
+        assert!(matches!(
+            resident.resume_classified(done, (), &mut |_| {}).unwrap(),
+            ResidentOutcome::Completed { .. }
+        ));
+        resident.close_realm(second_realm);
+        resident.close_realm(first_realm);
+    }
+}
+
+#[test]
+fn stale_child_cannot_resume_or_issue_a_descendant_after_immediate_parent_retirement() {
+    let (_root, recipe, mut resident) = child_session(1947);
+    let execution = begin_fixture_execution(&mut resident);
+    let (_checked, parent) = start_parked_return(
+        &mut resident,
+        &recipe,
+        execution,
+        include_str!("../fixtures/checked-child-green-nested-scopes.hs"),
+    );
+    let parent_realm = resident.parked_realm(&parent).unwrap();
+    let callback = resident
+        .capture_child_callback(&parent, parent_realm, ChildBorrowKind::GreenThread)
+        .unwrap()
+        .unwrap();
+    source_action(&mut resident, |resident, settlement| {
+        resident.resume_classified(parent, 73_i64, settlement)
+    })
+    .unwrap();
+    let first_realm = RealmId::fresh();
+    let outcome = resident
+        .run_scoped_child_entry(callback, 73, first_realm, &mut |_| {})
+        .unwrap();
+    let middle = child_hole(&resident, outcome, "ScopeRunWith");
+    let callback = resident
+        .capture_child_callback(&middle, first_realm, ChildBorrowKind::SynchronousScope)
+        .unwrap()
+        .unwrap();
+    let second_realm = RealmId::fresh();
+    let outcome = resident
+        .run_scoped_child_entry(callback, 74, second_realm, &mut |_| {})
+        .unwrap();
+    let nested = child_hole(&resident, outcome, "ScopeRunWith");
+    assert!(resident
+        .abort(middle.cont_id(), "invalidate immediate parent".into())
+        .is_err());
+    let before = resident.state.parked_ids();
+    let custody = resident.outstanding_custody();
+    assert!(
+        resident
+            .capture_child_callback(&nested, second_realm, ChildBorrowKind::SynchronousScope)
+            .is_err(),
+        "stale issuing custody must not be replaced by new parent coordinates"
+    );
+    assert_eq!(resident.outstanding_custody(), custody);
+    assert!(matches!(
+        resident.resume_classified(
+            nested.clone(),
+            (Ok::<(), String>(()), Ok::<(), String>(())),
+            &mut |_| {}
+        ),
+        Err(ResidentResumeError::Rejected(_))
+    ));
+    assert_eq!(resident.state.parked_ids(), before);
+    let payload = resident
+        .live_payload_handle_owned_by(nested.cont_id(), second_realm)
+        .unwrap()
+        .expect("refused descendant capture left its payload untaken");
+    drop(payload);
+    resident.close_realm(second_realm);
+    resident.close_realm(first_realm);
+}
+
+#[test]
+fn child_post_native_refusal_releases_result_and_unclassified_frame_custody() {
+    for completed in [false, true] {
+        let (_root, recipe, mut resident) = child_session(1948 + u64::from(completed));
+        let execution = begin_fixture_execution(&mut resident);
+        let (checked, parent) = start_parked_return(
+            &mut resident,
+            &recipe,
+            execution.clone(),
+            include_str!("../fixtures/checked-child-scope.hs"),
+        );
+        let parent_realm = resident.parked_realm(&parent).unwrap();
+        let parent_roots = resident.state.persistent_roots_count();
+        let parent_handles = resident.state.value_handle_count();
+        let callback = resident
+            .capture_child_callback(&parent, parent_realm, ChildBorrowKind::SynchronousScope)
+            .unwrap()
+            .unwrap();
+        let realm = RealmId::fresh();
+        let mut callback = Some(callback);
+        let done = if completed {
+            let outcome = resident
+                .run_scoped_child_entry(callback.take().unwrap(), 73, realm, &mut |_| {})
+                .unwrap();
+            let first = child_hole(&resident, outcome, "SleepWith");
+            let outcome = resident.resume_classified(first, (), &mut |_| {}).unwrap();
+            let second = child_hole(&resident, outcome, "SleepWith");
+            let outcome = resident.resume_classified(second, (), &mut |_| {}).unwrap();
+            Some(child_hole(&resident, outcome, "ScopeDoneWith"))
+        } else {
+            None
+        };
+        let admission = checked.prefix.pause_next_child_completion();
+        let original = resident.public_source.original_source().clone();
+        let contender = std::thread::spawn(move || {
+            admission.wait_until_completion();
+            let proof = original
+                .source_admission()
+                .fence()
+                .unwrap()
+                .retire(NotebookGenerationId::INITIAL.next().unwrap())
+                .unwrap_or_else(|(_, error)| panic!("{error:?}"));
+            admission.release();
+            proof
+        });
+        if let Some(done) = done {
+            let result = resident.resume_classified(done, (), &mut |_| {});
+            assert!(
+                matches!(result, Err(ResidentResumeError::Consumed(_))),
+                "{result:?}"
+            );
+        } else {
+            let result =
+                resident.run_scoped_child_entry(callback.take().unwrap(), 73, realm, &mut |_| {});
+            assert!(
+                matches!(
+                    result,
+                    Err(ResidentError::Session(SessionError::SourceAdmission(_)))
+                ),
+                "{result:?}"
+            );
+        }
+        let proof = contender.join().unwrap();
+        resident.outstanding_custody();
+        assert_eq!(
+            resident.parked_holes(),
+            vec![parent.cont_id()],
+            "new native frame was aborted and consumed old child hole retired"
+        );
+        assert_eq!(resident.state.parked_count(), 1);
+        assert_eq!(
+            resident.state.value_handle_count(),
+            parent_handles,
+            "post-native result/callback handles were released"
+        );
+        assert_eq!(
+            resident.state.persistent_roots_count(),
+            parent_roots - 1,
+            "the taken parent payload and post-native result/frame roots were released"
+        );
+        assert!(execution
+            .capture_checked_return_owner(&resident.state)
+            .is_err());
+        assert!(resident
+            .abort(parent.cont_id(), "retired root cleanup".into())
+            .is_err());
+        resident.close_realm(realm);
+        resident
+            .settle_superseded_private_execution(&execution, &proof)
+            .unwrap();
+    }
+}
+
+#[test]
+fn stale_green_requester_cannot_capture_a_later_parked_root() {
+    let (_root, recipe, mut resident) = child_session(1950);
+    let execution = begin_fixture_execution(&mut resident);
+    let source = format!(
+        "{}later <- sleep (milliseconds 1) >> pure (42 :: Int)",
+        include_str!("../fixtures/checked-child-green.hs")
+    );
+    let (checked, parent) = start_parked_return(&mut resident, &recipe, execution.clone(), &source);
+    let realm = resident.parked_realm(&parent).unwrap();
+    let callback = resident
+        .capture_child_callback(&parent, realm, ChildBorrowKind::GreenThread)
+        .unwrap()
+        .unwrap();
+    source_action(&mut resident, |resident, settlement| {
+        resident.resume_classified(parent, 73_i64, settlement)
+    })
+    .unwrap();
+    let child_realm = RealmId::fresh();
+    let outcome = resident
+        .run_scoped_child_entry(callback, 73, child_realm, &mut |_| {})
+        .unwrap();
+    let child = child_hole(&resident, outcome, "SleepWith");
+    let (bound, compiled, admission) = checked.compile_binding(&mut resident, 1);
+    let outcome = source_action(&mut resident, |resident, settlement| {
+        resident.run_bind_with_sites(
+            "later",
+            compiled.code(),
+            &bound[0],
+            admission.generation(),
+            settlement,
+        )
+    })
+    .unwrap();
+    let later = child_hole(&resident, outcome, "SleepWith");
+    let before = resident.state.parked_ids();
+    let snapshot = checked.prefix.snapshot();
+    let error = resident
+        .capture_checked_return_owner(&execution, &child)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ResidentError::Session(SessionError::TransitionRefused(
+                crate::session::SessionTransitionReason::WrongPhase
+            ))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(resident.state.parked_ids(), before);
+    assert!(Arc::ptr_eq(&snapshot, &checked.prefix.snapshot()));
+    assert!(
+        resident
+            .public_source
+            .original_source()
+            .admit_source()
+            .is_ok(),
+        "refusal did not fence the source"
+    );
+    let _current = resident
+        .capture_checked_return_owner(&execution, &later)
+        .expect("the exact later root remains capturable");
+    source_action(&mut resident, |resident, settlement| {
+        resident.resume_classified(later, (), settlement)
+    })
+    .unwrap();
+    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 2);
+    assert!(resident
+        .capture_checked_return_owner(&execution, &child)
+        .is_err());
+    let before = resident.state.parked_ids();
+    assert!(matches!(
+        resident.resume_classified(child.clone(), (), &mut |_| {}),
+        Err(ResidentResumeError::Rejected(_))
+    ));
+    assert_eq!(resident.state.parked_ids(), before);
+    assert!(resident
+        .abort(child.cont_id(), "stale child cleanup".into())
+        .is_err());
+    resident.close_realm(child_realm);
 }

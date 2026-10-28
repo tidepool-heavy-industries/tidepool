@@ -327,9 +327,9 @@ where
                     let checked_return = runner
                         .capture_checked_return_owner(
                             context.clone(),
+                            continuation.clone(),
                             private,
                             return_control.clone(),
-                            continuation.clone(),
                         )
                         .await;
                     match checked_return {
@@ -351,20 +351,18 @@ where
             let mut resolution = resume_source_answer(answer, disposition, |answer| {
                 let supersession = supersession.clone();
                 async move {
-                    match supersession {
-                        Some(supersession) => {
-                            runner
-                                .resume_superseded_value(
-                                    context,
-                                    continuation,
-                                    answer,
-                                    supersession,
-                                    return_control,
-                                )
-                                .await
-                        }
-                        None => runner.resume_value(context, continuation, answer).await,
+                    if supersession.as_ref().is_some_and(|supersession| {
+                        !return_control
+                            .as_ref()
+                            .is_some_and(|control| supersession.matches(context.actor, control))
+                    }) {
+                        return Err(
+                            crate::resident_workbench::ResidentActorWorkbenchError::ActorProtocol(
+                                "superseded return requires its original execution".into(),
+                            ),
+                        );
                     }
+                    runner.resume_value(context, continuation, answer).await
                 }
             })
             .await;

@@ -11184,6 +11184,7 @@ where
                         CellPreparationLease {
                             _bindings: lease,
                             _input: None,
+                            _checked_prefix: None,
                         },
                     )),
                     private_carrier,
@@ -11642,6 +11643,7 @@ where
                 dependencies: CellPreparationLease {
                     _bindings: bindings,
                     _input: leased_input,
+                    _checked_prefix: prefix,
                 },
             },
         ))
@@ -14103,7 +14105,7 @@ where
                             AsyncSpawnWith(_, _) => {
                                 let realm = session.parked_realm(&hole).ok_or_else(|| ResidentActorWorkbenchError::ActorProtocol("green spawn continuation is no longer parked".into()))?;
                                 if realm != actor_realm { return Err(ResidentActorWorkbenchError::ActorProtocol("green spawn differs from executing continuation scope".into())); }
-                                let callback = session.live_payload_handle_owned_by(hole.cont_id(), realm)?.ok_or_else(|| ResidentActorWorkbenchError::ActorProtocol("green spawn has no retained callback".into()))?;
+                                let callback = session.capture_child_callback(&hole, realm, tidepool_runtime::session::resident::ChildBorrowKind::GreenThread)?.ok_or_else(|| ResidentActorWorkbenchError::ActorProtocol("green spawn has no retained callback".into()))?;
                                 GreenBoundary::Spawn { continuation: hole, callback }
                             }
                             AsyncDoneWith(token) => GreenBoundary::Done { continuation: hole, token },
@@ -14719,14 +14721,7 @@ where
             .with_compiler_machine(context, move |session, _, _, settlement| {
                 work.with_admission(|| {
                     session
-                        .run_rooted_entry(
-                            "scope_callback",
-                            callback,
-                            token,
-                            realm,
-                            None,
-                            settlement,
-                        )
+                        .run_scoped_child_entry(callback, token, realm, settlement)
                         .map_err(ResidentActorWorkbenchError::Resident)
                 })
                 .map_err(ResidentActorWorkbenchError::ActorProtocol)?
@@ -15437,9 +15432,9 @@ where
     pub(crate) async fn capture_checked_return_owner(
         &self,
         context: crate::ActorSessionContext,
+        hole: ResidentHole,
         execution: Option<Arc<ExecutionPrivateScope>>,
         control: Option<Arc<crate::WorkbenchExecutionControl>>,
-        hole: ResidentHole,
     ) -> Result<
         Option<tidepool_runtime::session::RuntimeCheckedReturnOwner>,
         ResidentActorWorkbenchError,
@@ -15463,37 +15458,8 @@ where
             .with_machine(context, move |session, _, _| {
                 session
                     .capture_checked_return_owner(&execution.admission, &hole)
+                    .map(Some)
                     .map_err(ResidentActorWorkbenchError::Resident)
-            })
-            .await
-    }
-
-    pub(crate) async fn resume_superseded_value<T: ToHaskell + Send + 'static>(
-        &self,
-        context: crate::ActorSessionContext,
-        hole: ResidentHole,
-        outcome: T,
-        supersession: Arc<crate::local_actor::run_control::CommittedGenerationSupersession>,
-        control: Option<Arc<crate::WorkbenchExecutionControl>>,
-    ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
-        if !control
-            .as_ref()
-            .is_some_and(|control| supersession.matches(context.actor, control))
-        {
-            return Err(ResidentActorWorkbenchError::ActorProtocol(
-                "superseded return requires its original execution".into(),
-            ));
-        }
-        self.access
-            .with_continuation_machine(context, move |session, _, _, settlement| {
-                session
-                    .resume_superseded_classified(
-                        hole,
-                        outcome,
-                        supersession.retirement(),
-                        settlement,
-                    )
-                    .map_err(classify_resumption)
             })
             .await
     }
@@ -16870,7 +16836,11 @@ where
         ));
     }
     let callback = session
-        .live_payload_handle_owned_by(hole.cont_id(), actor_realm)?
+        .capture_child_callback(
+            &hole,
+            actor_realm,
+            tidepool_runtime::session::resident::ChildBorrowKind::SynchronousScope,
+        )?
         .ok_or_else(|| {
             ResidentActorWorkbenchError::ActorProtocol(
                 "scope callback has no retained payload".into(),
@@ -16937,12 +16907,13 @@ pub(crate) struct PreparedCellItem {
     ready: PreparedCellStep,
 }
 
-/// The cell cursor retains the mounted input owner until its final native
-/// item and publication settle. Each compiler capsule retains the exact
-/// source and tool owners separately.
+/// The cell cursor retains its checked prefix and mounted input until native
+/// execution and publication settle. Child callbacks borrow the prefix weakly;
+/// the current drive retains it when the root's terminal item returns first.
 pub(crate) struct CellPreparationLease {
     _bindings: tidepool_runtime::session::resident::BindingLease,
     _input: Option<HostInputRetirement>,
+    _checked_prefix: Option<Arc<tidepool_runtime::session::RuntimeCheckedPrefix>>,
 }
 
 impl CellPreparationLease {
@@ -16961,6 +16932,7 @@ impl From<tidepool_runtime::session::resident::BindingLease> for CellPreparation
         Self {
             _bindings: bindings,
             _input: None,
+            _checked_prefix: None,
         }
     }
 }
@@ -33370,7 +33342,12 @@ pub(crate) mod request_tests {
         };
         let body_realm = RealmId::fresh();
         let body = runner
-            .run_rooted_entry(context.clone(), callback, body_realm)
+            .access
+            .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
+                session
+                    .run_scoped_child_entry(callback, 0, body_realm, settlement)
+                    .map_err(ResidentActorWorkbenchError::Resident)
+            })
             .await
             .unwrap();
         let boundary = runner
@@ -33410,6 +33387,121 @@ pub(crate) mod request_tests {
         let ResidentWorkbenchStep::Committed { .. } = settled else {
             panic!("parent applies the returned live closure and commits after scope retirement")
         };
+    }
+
+    #[tokio::test]
+    async fn green_callback_uses_issued_parent_item_after_parent_return() {
+        with_test_compiler_owner(|preparation_client| async move {
+            let (session, context, mut source, _root) = host_mount_fixture_with_effects(
+                |_| {},
+                &[tidepool_mcp::green_decl(), tidepool_mcp::sleep_decl()],
+                "'[Green, Sleep]",
+            );
+            source
+                .workbench_imports
+                .extend_text("Tidepool.Duration (milliseconds)");
+            let machines = Arc::new(ActorMachineRegistry::new());
+            machines.insert_idle(context.placement.session, Box::new(session));
+            let workbench = ResidentActorWorkbench::new(
+                machines,
+                source.bind_preparation(preparation_client),
+                None,
+            );
+            let (workbench, context) = workbench
+                .admit_private_cell_for_test(context)
+                .await
+                .unwrap();
+            let runner = workbench_runner_for_test(&workbench);
+            let code = include_str!("fixtures/green-child-parent-return.hs");
+            let (_, prepared) = workbench
+                .prepare_cell(context.clone(), code.into())
+                .await
+                .unwrap();
+            let PreparedCell {
+                mut items,
+                dependencies: _dependencies,
+            } = prepared;
+            assert_eq!(items.len(), 1);
+            let step = workbench
+                .begin_prepared_cell_item(
+                    context.clone(),
+                    ParsedBlock {
+                        ordinal: 1,
+                        total: 1,
+                        source: code.into(),
+                    },
+                    items.remove(0),
+                )
+                .await
+                .unwrap();
+            let ResidentWorkbenchStep::Running { fragment, outcome } = step else {
+                panic!("spawn must suspend");
+            };
+            let boundary = runner
+                .capture_boundary(
+                    context.clone(),
+                    (*outcome).into(),
+                    context.placement.resource_scope,
+                )
+                .await
+                .unwrap();
+            let ResidentActorBoundary::Green(crate::resident_actor::green::GreenBoundary::Spawn {
+                continuation,
+                callback,
+            }) = boundary
+            else {
+                panic!("actual AsyncSpawn issuer must capture its callback");
+            };
+            let parent = runner
+                .resume_value(context.clone(), continuation, 73_i64)
+                .await
+                .unwrap();
+            assert!(matches!(parent, ResidentOutcome::Completed { .. }));
+            let body_realm = RealmId::fresh();
+            let child = runner
+                .access
+                .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
+                    session
+                        .run_scoped_child_entry(callback, 73, body_realm, settlement)
+                        .map_err(ResidentActorWorkbenchError::Resident)
+                })
+                .await
+                .unwrap();
+            let boundary = runner
+                .capture_boundary(context.clone(), child, body_realm)
+                .await
+                .unwrap();
+            let ResidentActorBoundary::Sleep { continuation, .. } = boundary else {
+                panic!("child runs after its parent completed");
+            };
+            let child = runner
+                .resume_value(context.clone(), continuation, ())
+                .await
+                .unwrap();
+            let boundary = runner
+                .capture_boundary(context.clone(), child, body_realm)
+                .await
+                .unwrap();
+            assert!(matches!(
+                boundary,
+                ResidentActorBoundary::Green(crate::resident_actor::green::GreenBoundary::Done {
+                    token: 73,
+                    ..
+                })
+            ));
+            runner
+                .close_realm(context.clone(), body_realm)
+                .await
+                .unwrap();
+            assert!(matches!(
+                workbench
+                    .settle_item(context, *fragment, parent)
+                    .await
+                    .unwrap(),
+                ResidentWorkbenchStep::Committed { .. }
+            ));
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -37128,7 +37220,12 @@ pub(crate) mod request_tests {
                 };
                 let other_id = continuation.cont_id().to_owned();
                 let successor = runner
-                    .run_rooted_entry(context.clone(), callback, RealmId::fresh())
+                    .access
+                    .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
+                        session
+                            .run_scoped_child_entry(callback, 0, RealmId::fresh(), settlement)
+                            .map_err(ResidentActorWorkbenchError::Resident)
+                    })
                     .await
                     .expect("the actual callback parks while its parent remains suspended");
                 (successor, other_id)
