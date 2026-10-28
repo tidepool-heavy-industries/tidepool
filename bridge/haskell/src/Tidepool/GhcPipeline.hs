@@ -4828,16 +4828,19 @@ afterLoadPhaseEnvironment plan admitted authority = case pepRegime plan of
         >>= either (liftIO . fail) pure
       setSession (phaEnvironment settled)
   WorldPhaseEnvironment world -> do
+    let observation@(SourceGraphObservation graph _) = wmpObservation world
+    liftIO (requireSourceObservation observation graph)
+    sourceAuthority <- liftIO (advancePhaseAuthorityEnvironment authority
+      ((phaEnvironment authority) {hsc_mod_graph=graph}))
     prefixAuthority <- case wmpOperation world of
       WorldCellSource _ _ prefix _ _ _ -> do
-        let SourceGraphObservation graph _ = wmpObservation world
         summary <- case [current | ModuleNode _ current <- mgModSummaries' graph
             ,ms_mod_name current == wmpTarget world,ms_hsc_src current == HsSrcFile] of
           [current] -> pure current
           _ -> liftIO (throwIO WorldCellCorrupt)
-        fst <$> liftIO (restoreWorldCellPrefixForPhase (wmpViews world) (wmpObservation world) (wmpImportBasis world) summary prefix authority)
-      WorldObservationSource {} -> pure authority
-      WorldCellNameSource {} -> pure authority
+        fst <$> liftIO (restoreWorldCellPrefixForPhase (wmpViews world) (wmpObservation world) (wmpImportBasis world) summary prefix sourceAuthority)
+      WorldObservationSource {} -> pure sourceAuthority
+      WorldCellNameSource {} -> pure sourceAuthority
     (importAuthority,_) <- liftIO (restoreWorldImportBasisForPhase (wmpViews world) (wmpObservation world)
       (wmpImportHydrated world) (wmpOperandImports world) (wmpImportBasis world) prefixAuthority)
     (operandAuthority,_) <- liftIO (restoreWorldCellOperandForPhase
