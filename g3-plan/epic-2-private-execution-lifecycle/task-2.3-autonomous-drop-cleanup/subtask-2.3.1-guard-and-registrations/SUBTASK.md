@@ -17,7 +17,17 @@ unless this parcel explicitly owns their migration.
 
 ## Replacement and deletion gate
 
-A5-04 + ARGON-R6-03: migrate continuation-resource deduplication along with the combined custody/token slot, and register `HostInputCustody::Private { lease, lifecycle }` on `HostInputRetirement` without dummy callbacks. Preserve MountedHostInput/BindingLease and call the actual fallible lease acceptance before disarming; failure or lost lifecycle access retains exact cleanup custody. Keep checkpoint disposal tokens in retained obligation slots through refusal/unwind, sharing the existing release/confirm registry owner rather than adding another retirement record. See [Astra round 5](../../../reviews/astra/round-5-handover.md), [Argon round 6](../../../reviews/argon/round-6-type-hygiene-and-anti-jank.md), and the parent contract.
+Migrate continuation-resource deduplication with the combined custody/token slot.
+Replace HostInputRetirement's actual background_retire/retire_private/private_lease/
+write alternatives with public/private custody variants. Preserve MountedHostInput,
+BindingLease, the public binding-retirement action and the private exact write in
+PrivateHostBindingLease. The private branch uses the same lifecycle obligation;
+CustodyLease accounting is not a substitute for either branch's resources.
+Current keep_binding already calls fallible lease.accept before clearing custody.
+Preserve this order and refusal retention while deleting contradictory alternatives
+and no-op callbacks; there is no current accept callback field to remove.
+Keep checkpoint disposal tokens in retained obligation slots through refusal/unwind,
+using the existing release/confirm registry owner rather than another record.
 
 Create the affine guard at OwnedExecution birth with its checkpoint boundary.
 At the current source, dispatch constructs OwnedExecution with `private: None`
@@ -42,12 +52,22 @@ proposed control or cleanup types must be identified as new, not cited as source
 ### Replace handoff-by-convention with an owning carrier
 
 One non-Clone field on OwnedExecution travels through the actual worker,
-completion envelope, fenced application and finalization. It retains the original
-InvocationWork and publication decision and accepts the runtime stage obligation
-inside issuance. Adding separate step/finalization guards would preserve the
-handoff gap; adding a guard inside shared resource Arcs would preserve the wrong
-lifetime. Remove the old cell guard and duplicate private-owner routes as the new
-carrier reaches its first production consumer.
+completion envelope, fenced application and finalization. Current run_owned_step
+moves OwnedExecution into its future and captures the whole owner in the returned
+OwnedWorkbenchCompletion closure. Carry the guard through that path; do not invent
+a StepOutcome protocol to describe existing source. Current private ownership is
+`Option<Arc<ExecutionPrivateScope>>`, workbench is `Option<ResidentActorWorkbench>`,
+and resource enrollment is retain_private. Make workbench nonoptional together
+with deleting consuming with_private_execution and its duplicate private view.
+
+The carrier retains the original InvocationWork and publication decision and
+accepts the stage obligation inside the registered actor issuing operation. The
+runtime begin_private_execution_with_world helper exists; the actor enrollment
+fence belongs in begin_private_execution's with_compiler_world/on_installed path.
+Preserve current invocation/model cancellation and real checkpoint/hole obligations.
+Separate step/finalization guards preserve the handoff gap; a guard inside shared
+resource Arcs preserves the wrong lifetime. Remove the old cell guard and duplicate
+private-owner routes as this carrier reaches its first production consumer.
 
 Mailbox send acceptance is not application. The envelope retains its obligation
 until the fenced recipient owns it; destruction transfers that same obligation to
@@ -63,16 +83,19 @@ custody must still reach an admitted cleanup consumer after early actor terminal
 publication. A once callback plus a retained observation handle does not by itself
 provide that consumer.
 
-Fallible retirement borrows the capability through its claim. Refusal/unwind
-retains the exact payload and partial-effect receipts. Once the outer machine
-owner reports a fault, retain terminal uncertainty without a mutation retry.
-Disarm only after settlement or an accepted transfer, including all obligations
-that survive publication. Keep the existing notification delivery owner; do not
-add a parallel notification journal.
+Fallible retirement borrows the capability through its claim. Recoverable refusal
+restores the exact payload under irreversible cleanup-only authority. Unwind or
+native fault retains the taken stage, HOST debt and partial-effect evidence through
+the outer checkout settlement or a confirmed transfer to a retained recipient.
+A Faulted summary or source-custody retention alone cannot replace that owner;
+never retry mutation on the faulted machine. Disarm only after settlement or an
+accepted transfer, including obligations surviving publication. Keep the existing
+notification delivery owner rather than adding a parallel journal.
 
-The [replacement review](../../../reviews/astra/runtime-replacement-contract-c2.md)
-records source evidence and the remaining release boundaries. Its first vertical
-consumer includes ordinary failing-cell finalization, not a fixture-only guard.
+The [replacement review](../../../reviews/astra/runtime-replacement-review-1a95.md)
+records source evidence and release boundaries. This stage/carrier consumer remains
+held independently of the owned-checkout foundation. Its first vertical consumer
+includes ordinary failing-cell finalization, not a fixture-only guard.
 
 Delete cell-terminal ParkedHoleAbortGuard/state. Enumerate non-cell sub-operation and cross-turn handoff callers; retain only narrow hole custody there, with no duplicate owner or normal-return cell cleanup. Do not add another global job registry or last-Arc trigger.
 Use the parent's exact deletion searches plus manual production-caller review.

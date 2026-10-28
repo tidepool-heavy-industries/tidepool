@@ -1,5 +1,9 @@
 # Runtime replacement contract after the c2 review
 
+Current release decision: [1a95 replacement review](runtime-replacement-review-1a95.md).
+The architectural directions below stand; its owned-checkout foundation is now
+released with the narrower API and deletion contract in Subtask 2.3.2.
+
 Source reviewed: `fe31f3cd6fe3b53405009120ab18dfd65b4e85bf`.
 This responds to [Argon's revised first-consumer specification](/home/inanna/.gemini/antigravity-cli/brain/9bc29193-195c-4f0d-9905-dc913b8a6eb4/argon_review_c2e991e3a5.md)
 and supersedes the open design directions in the [4f17 review](runtime-bounded-adjudication-4f17.md).

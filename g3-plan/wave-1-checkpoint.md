@@ -120,25 +120,17 @@ replacement under cleanup obstruction.
 | Compiler inventory 1.1/1.2 | Sealed census and certification join at `4ef241d103`; four joined compiler cases pass | Target-demand candidate `2562391714` has bounded independent acceptance and local execution, but is unjoined. Preserve full versioned backing and legitimate same-source readmission; declaration roots, recovery filters and standing reconstruction remain open |
 | World/phase environment 1.3 | Closed phase/provenance foundation and corrected W1-20 receipt fixture are joined; twenty internal mixed-input scenarios pass at `f976c97342` | Unlisted-reuse mutation sensitivity and typed Make failure transport remain unqualified. Repeated resident calls are not successor-publication replay; full Task 1.3 remains open |
 | Runtime child/checkpoint custody | Cumulative candidate `9a7b176e50` is joined; actual delayed-child actor 2/2 and runtime admission/release 9/9 pass at `f976c97342` | Runtime foreign-observation-edge fallback with unchanged local frame and nonempty TYPE enrichment remain unqualified; dedicated-session teardown is separate |
-| Cleanup-only authority, drop cleanup and dedicated-session teardown | Checkpoint/HOST cleanup, successor custody, superseded completion and C1 compiler-work residency are joined; C1 passes 11 joined cases and five target compilations | Shared lifecycle/abandonment and scheduler remain held by the owning replacement contracts. Activation renderer work, source-claim accounting and final removal proof are separate |
+| Cleanup-only authority, drop cleanup and dedicated-session teardown | Checkpoint/HOST cleanup, successor custody, superseded completion and C1 compiler-work residency are joined; C1 passes 11 joined cases and five target compilations | Owned-checkout foundation released after the `1a95f9761c` source review; implementation/execution pending. Shared lifecycle/abandonment, scheduler and shutdown retain specific contract gates. Renderer, source-action accounting and final removal remain separate |
 
-The [runtime contract revision](reviews/astra/runtime-contract-revision-350790.md)
-updates the owning Epic 2, Tasks 2.2/2.3, their subtasks and 3.2 acceptance histories
-for paired review. C1's reproduced retained-facts residency regression is addressed
-by the bounded worker repair; its focused gates and final join are not full
-lifecycle acceptance. Ordinary abandonment and scheduler implementation remain
-held pending exact capability, transfer and retained-debt protocols. No plan
-percentage or historical scan count is a release forecast. The
-[fcefec3b60 adjudication](reviews/astra/runtime-release-adjudication-fcefec.md)
-rejects a blanket release and defines three bounded next review inputs. C1's
-[candidate receipt](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/host-operation-residency/acceptance.json)
-is local evidence, not an additional joined checkpoint.
-
-The [bounded follow-up](reviews/astra/runtime-bounded-adjudication-4f17.md) retains
-the shared lifecycle/removal holds. It releases only stale-machine destruction
-outside the registry lock in `tidepool-g3-registry-stale-drop-20261028`, based on
-`4f17abf252`, with baseline and exact-candidate execution/review pending. No
-scheduler API or broader shutdown machinery is released by that repair.
+The [current replacement review](reviews/astra/runtime-replacement-review-1a95.md)
+releases the bounded OwnedCheckout/with_host_machine replacement and complete
+receipt deletion. Four Astra-high peers reviewed actual source and consumers.
+The owning Epic/Task/Subtask files carry the corrected stage, source-action and
+shutdown contracts; these remain held at their named interfaces, independently
+of the checkout parcel. C1 and the stale-destructor repair are already joined
+and independently accepted above. No plan percentage or historical scan count
+is a release forecast, and no generic settlement callback or removal protocol
+is released by the checkout foundation.
 
 The runtime binding owner checkpoint `db29c52bc` factors a private infallible
 post-mutation snapshot builder behind validated bind/retire operations. HOST

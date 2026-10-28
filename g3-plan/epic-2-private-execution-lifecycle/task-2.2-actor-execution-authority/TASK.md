@@ -3,7 +3,7 @@
 Status: partial implementation joined at `35079040ef`; shared lifecycle and
 ordinary-abandonment interface held for paired design review. The finite compiler
 work repair in 2.2.1 is joined and independently accepted at `bdc05191fc`.
-See the [replacement contract](../../reviews/astra/runtime-replacement-contract-c2.md)
+See the [replacement review](../../reviews/astra/runtime-replacement-review-1a95.md)
 and [live evidence](../../wave-1-checkpoint.md). Older source anchors below are
 planning context, not evidence that a proposed API exists.
 Parent: [Epic 2](../EPIC.md).
@@ -52,11 +52,11 @@ publication phase alone cannot discharge it. Migrating PrivateHostMount's whole-
 admission hold must preserve its exact per-write backing; a weak reference alone
 cannot replace that custody.
 
-### Disposal contract after the fcefec3b60 peer review
+### Stage transfer and disposal contract
 
-The proposed `PrivateExecutionDisposal` does not yet satisfy this gate. Review
-the [release adjudication](../../reviews/astra/runtime-release-adjudication-fcefec.md)
-before implementation. Resolve these concrete boundaries in the owning API:
+The stage replacement and affine carrier remain held. The independent owned-
+checkout foundation does not release them. Resolve these boundaries in the owning
+API before implementation:
 
 - At the reviewed base the private phases are Open/Freezing/Frozen/Superseded and
   final_intent is a OnceLock of Arc<FrozenWorldExecution>. Replace that split
@@ -64,25 +64,29 @@ before implementation. Resolve these concrete boundaries in the owning API:
   commitment: `publish_private_execution` can freeze and then return Cancelled.
   Trace freeze failure, cancellation before claim, claimed/unconfirmed commit,
   committed result and subsequent private cleanup against the same decision.
-- Authenticate the exact issued execution, scope and recorded epoch. An epoch
-  inequality alone does not replace the required record association. Keep the
-  capability in its retained claim while the fallible runtime operation borrows
-  it; returning a moved token only on Result::Err does not preserve it on unwind.
-  Record partial effects before a retry can re-enter them.
+- Authenticate the exact issued execution, scope, recorded epoch and original
+  PublicationDecision association. An epoch inequality or caller-supplied
+  Terminated/Published decision cannot replace that authority. Keep the capability
+  in its retained claim while the fallible runtime operation borrows it; returning
+  a moved token only on Result::Err does not preserve it on unwind. Record partial
+  effects before a retry can re-enter them.
 - Account for all execution-owned lexical holds, including the frozen intent's
   `_private_scope_lease`. A surviving Weak upgrade proves held custody, not a
   callback transfer: uncertain-source targets and ordinary consumers retain the
   same Arc too. Identify the surviving owner and its obligation before issuing a
   transfer receipt. Preserve compiler uncertainty and active-work settlement.
 - Separate queued HOST debt, in-flight cleanup claims and live external leases.
-  Preserve the exact write identity and validate the queue/claim snapshot under
-  the reviewed lock order. `settle_retired_scope` currently requires an actually
-  dead scope; a new live-scope staging cleanup needs its own validated operation.
-  Do not classify accepted writes solely from `unapplied_visible_hosts`, which
-  omits already-applied private progress.
-  Public binding retirement itself drains custody; a locked staging operation
-  must use a reviewed settled primitive without recursive queue/state entry,
-  preserving metadata and visibility updates.
+  Authenticate each original PendingHostValueWrite by runtime owner, epoch,
+  execution, scope, binder, physical id and write proof under the reviewed lock
+  order. durable_owner is an optional RecoveryPublicOwner shared across cells,
+  not a private-execution identity. The pending-host index is not the queue of
+  abandoned writes or the inventory of externally held leases.
+  Define exact live-scope staging retirement using the existing
+  `retire_binding_owner_settled` machinery, preserving World association, metadata,
+  visibility and independently leased backing. The public retirement wrapper drains custody; do not reenter it
+  under queue/claim locks. Keep `settle_retired_scope`'s dead-scope precondition for
+  its actual callers. Do not classify accepted writes solely from
+  `unapplied_visible_hosts`, which omits already-applied private progress.
 - Preserve callback dependencies as well as scope liveness. Binding retirement
   already preserves leased roots, so neither blanket retention nor blanket
   deletion follows from a category name. Test a real published display capturing
@@ -90,8 +94,6 @@ before implementation. Resolve these concrete boundaries in the owning API:
   disposal, collection and registry-selected expansion. A literal-only callback
   cannot discriminate this dependency boundary.
 
-The [next bounded review](../../reviews/astra/runtime-bounded-adjudication-4f17.md)
-accepts take-and-restore claim custody, not Table 1A's source-retirement rules.
 Ordinary staging cleanup must preserve held source admission and uncertain
 original/target custody. `RetireSourceAdmission` removes both the canonical record
 and that uncertainty; preserving a heap frame alone does not preserve callback
@@ -99,13 +101,21 @@ compiler admission. Keep callback commitment in ActorDisplays rather than passin
 a new display-specific witness into runtime cleanup. Callback custody and compiler
 uncertainty may coexist and require independent accounting.
 
-Mutable frozen-intent storage is only a candidate for terminal custody extraction:
-preserve the same frozen selection on eligible retry, synchronize extraction with
-the real decision/private lifecycle, and account for all other intent aliases.
-Do not clear it as an ordinary cache. A restored claim after panic retains debt
-and partial-effect evidence; it does not authorize retry on the faulted machine
-that `with_host_machine` retires. Prefix abortion must obey the real checked-item
-phase predicate, not infer permission from cancellation or unconfirmed compiler END.
+Preserve the same frozen selection on eligible publication retry and account for
+all other intent aliases. Terminal cutoff is irreversible: recoverable cleanup
+refusal restores the exact stage payload under cleanup-only authority, never
+reopens Open/Frozen work admission. Taking the stage must not invalidate a live
+checked return or continuation owner; settle that owner first under the existing
+checked-prefix/private/source lock order. Cancellation or an unconfirmed compiler
+END does not authorize abortion of Running/Parked/Capturing work.
+
+On native fault, retain the taken stage, exact HOST debt and partial-effect evidence
+through the outer checkout settlement or transfer them to a named retained owner.
+A Faulted summary or `retain_unconfirmed_source_custody` alone cannot discharge
+that payload: source uncertainty does not represent every native write obligation.
+Do not invoke source-custody retention under its own issuer writer lock or retry
+mutation on the faulted machine. Settled requires actual discharge or a confirmed
+transfer, including after publication.
 
 ## Private issuance versus terminal close
 
@@ -126,9 +136,14 @@ Disarming the private obligation requires its actual retirement or transfer
 receipt, including after publication; preserve the existing notification-delivery
 owner rather than introducing a parallel notification journal.
 
-C1 machine residency is separate from this enrollment fence. Test cancellation
-before ticket admission, during native issuance and after issuance but before
-async delivery, with zero parked holes. The blocking owner survives waiter loss.
+C1 machine residency is separate from this enrollment fence. Preserve actual
+PrivatePreparationWork/CellAdmissionWork and their retained source/target/operand
+custody; preparation may exist before an active checked prefix. A prefix-phase
+check alone therefore cannot authorize stage taking. Map issued borrowers to their
+existing facts and closed-stage refusal without making them retain whole staging
+again. Test cancellation before ticket admission, during native issuance and after
+issuance but before async delivery, with zero parked holes. The blocking owner
+survives waiter loss.
 
 ## Owned paths at c07fc9f467
 
@@ -168,6 +183,16 @@ admission reference must not silently keep already-settled staging alive.
 This is the selected replacement direction; the exact payload and terminal API
 remain subject to the release gate above.
 
+Move the actual proof payloads intact: PrivateAuthoredProgram, SessionVarId-keyed
+CertifiedPrivateValueWrite and PendingHostKind inventories, unapplied SessionVarIds,
+accepted/applied revisions and `Option<Arc<PrivateHostBindingProgress>>`. That progress
+contains compiler-issued exact binding rows; a counter cannot replace it. The first
+ownership migration does not also replace physical ids with strings or redesign
+these proof schemas. Type retained admitted-view metadata explicitly: the existing
+PublicVisibilitySnapshot/PublicationViewWitness contains identity/selection facts;
+compiler_basis or InspectionWorldAssociation cannot be declared custody-free by
+renaming it. Preserve the issued selection rather than rebuilding it from inventory.
+
 Compare the alternatives explicitly:
 
 - Making the entire admission affine would rewrite legitimate concurrent
@@ -195,12 +220,16 @@ pending-operation registry is needed.
 | Cell-level ParkedHoleAbortGuard and private HostInputRetirement decision path | The same affine execution obligation owns cell cleanup, including zero holes. Preserve narrow non-cell hole custody and independent public binding retirement. |
 | Dead-scope HOST receipt used as a proposed live-scope cleanup shortcut | Exact terminal staging retirement with original write/admission identity. Use reviewed non-draining binding primitives and preserve World, visibility and metadata updates. Keep settle_retired_scope only for actual dead-scope callers. |
 
-A new HostInputCustody sum is useful only if its production constructors remove
-contradictory cleanup alternatives and no-op callbacks. Accept the actual
-PrivateHostBindingLease before disarming; refusal retains the same write.
-Replace PrivateHostMount's retention of the whole staging owner with shared
-admission identity plus the exact per-write backing it needs. That is an explicit
-custody migration; a Weak substitution to force a reference count to zero is invalid.
+A HostInputCustody sum must remove the actual HostInputRetirement alternatives:
+background_retire, retire_private, private_lease and write, including no-op callbacks.
+Its variants preserve MountedHostInput, BindingLease and the exact public retirement
+action or private PendingHostValueWrite/PrivateHostBindingLease custody. CustodyLease
+is external-ownership accounting, not a public binding retirement capability.
+Current keep_binding already accepts the private lease before clearing custody;
+preserve that ordering and refusal behavior. There is no existing accept callback
+field to delete. Replace PrivateHostMount's whole-stage retention with shared
+admission identity plus exact per-write backing; a Weak substitution to force a
+reference count to zero is invalid.
 
 ### First coherent consumer
 

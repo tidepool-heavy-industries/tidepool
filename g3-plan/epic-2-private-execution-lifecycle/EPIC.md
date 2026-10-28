@@ -1,13 +1,14 @@
 # Epic 2 — Private execution lifecycle and terminal cleanup
 
-Status: partial implementation joined; remaining lifecycle design under review.
+Status: partial implementation joined; owned-checkout foundation released.
+Remaining lifecycle first-consumer contracts stay under review.
 Exact source checkpoints and executed evidence are in the
 [live checkpoint](../wave-1-checkpoint.md). This epic is not accepted as a whole.
 Parent: [overall plan](../README.md).
 
 Checkpoint A/B custody, bounded HOST cleanup, continuation successor custody,
 superseded completion accounting and inspection compiler residency have joined.
-The remaining work is governed by the [replacement contract](../reviews/astra/runtime-replacement-contract-c2.md):
+The remaining work is governed by the [replacement review](../reviews/astra/runtime-replacement-review-1a95.md):
 
 | Boundary | Dispatch state | Owner |
 |---|---|---|

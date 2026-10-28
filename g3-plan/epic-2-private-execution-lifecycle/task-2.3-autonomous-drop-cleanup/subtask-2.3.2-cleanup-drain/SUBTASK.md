@@ -1,9 +1,10 @@
 # Subtask 2.3.2 — Own checkout settlement, cleanup scheduling and shutdown
 
-Status: replacement architecture under review at `fe31f3cd6f`; new scheduler,
-ordinary-disposal integration and dedicated-session removal remain held.
+Status: bounded owned-checkout foundation released after source review of
+`1a95f9761c` (production `fe31f3cd6f`). New scheduler, ordinary-disposal integration,
+shutdown ownership and dedicated-session removal retain the gates below.
 Parent: [task contract](../TASK.md). Coordinate shared mechanisms with 2.2/2.3.1.
-The [current replacement review](../../../reviews/astra/runtime-replacement-contract-c2.md)
+The [current replacement review](../../../reviews/astra/runtime-replacement-review-1a95.md)
 separates accepted directions, source findings and implementation release.
 
 ## Systems to replace
@@ -34,21 +35,60 @@ probes expose removed/replaced destructor lock retention. See the
 [joined receipt](/srv/swarm/evidence/inanna/g3-registry-stale-drop-20261028/joined/acceptance-index.json).
 This parcel is complete and does not qualify the replacement scheduler or removal.
 
-## First foundation: owned detached checkout
+## Released foundation: owned detached checkout
 
-Start with with_host_machine's actual production consumer. The new owner must
-acquire machine plus exact receipt immediately on detachment and survive blocking
-dispatch, async waiter loss and every normal/fault return. Cover operation,
-post-operation custody draining and hole inspection in the same settlement
-boundary. Destroy the machine outside registry/source locks. A fault settles the
-exact entry once and retains uncertain obligations; registry removal is not a
-physical-cleanup receipt. Ordinary refusal must preserve the usable machine.
+The bounded parcel replaces the split receipt through its sole production
+consumer, ResidentMachineAccess::with_host_machine. The
+[exact caller and acceptance review](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/plan-pair-review/argon-1a95-checkout.md)
+records the source census. This is implementation release, not test acceptance.
 
-Before releasing this foundation, specify the constructor-to-dispatch failure
-path, which owner settles after a post-operation panic, and how callbacks receive
-the exact result without taking the machine/receipt apart again. Compile one real
-consumer and delete its old manual branch choreography. This foundation may be
-reviewed separately from new disposal authority and final session removal.
+- Put registry storage behind private Arc<SessionRegistryInner<M,H>>. A consuming
+  zero-argument Checkout::detach issues non-Clone OwnedCheckout<M,H>, retaining
+  the issuing registry, exact entry identity and boxed machine together. Expose
+  borrowed machine access and consuming restore/retire; no extraction API.
+- Capture id, epoch and availability from the issuer. Keep ticket construction
+  internal; public ticket lookup/admission APIs wait for their scheduling consumer.
+  Preserve borrowed Checkout's pre-detachment Drop/restore semantics and existing
+  FIFO, replacement, tombstone and administrative removal contracts.
+- Detach before mutable setup, and carry that owner into the blocking closure.
+  Submission unwind or an unstarted closure's destruction drops an armed owner;
+  cancelling the async waiter does not release started blocking work's owner.
+  Catch the entire mutable turn: image setup, retirement admission, operation,
+  fault inspection, existing child drain and hole capture. Ordinary refusal
+  restores a healthy machine; panic/fault retires the exact entry. Keep returned
+  values alive through settlement.
+- Keep the owner armed until its registry mutation commits. Convert fallible or
+  user-defined inputs such as reason.into() before taking its only machine and
+  before locking slots. Move displaced slots/entries out of the lock, including
+  generic hole payloads, then destroy them. Stale restore/retire/Drop destroys only
+  the carried old machine and cannot change its successor.
+- Detached Drop retires the matching entry. Notify registry waiters outside the
+  lock even if the machine destructor panics: wake before destruction or use an
+  unwind-safe notification owner. That wake observes the registry transition;
+  physical teardown can be reported only after destruction completes.
+
+Delete CheckoutReceipt and its export, Checkout::into_parts, all receipt-consuming
+SessionRegistry::settle_* methods including settle_wedged, and the otherwise-dead
+mark_wedged/Slot::Wedged/SlotKind::Wedged/CheckoutError::Terminal route if the full
+caller census confirms no additional production issuer. Migrate property models
+and fixtures, including HeldReceipt and ActivationPublicationPhaseFixture, to the
+same owner. Do not preserve a test-only receipt or machine extraction API.
+
+No generic on_settled/claim framework is released here. If a current consumer
+needs a transition result, its registry owner must issue the actual observation:
+calling restore on a stale entry destroys the old machine, so the caller cannot
+infer Restored. Placement receipts and surviving partial-effect claims belong to
+the later shutdown consumer. Preserve current child eligibility/removal policy
+mechanically; it remains unqualified by this foundation.
+
+Acceptance requires runtime unit/property, actor and host test compilation plus
+the runtime session integration consumer. Execute real restore, detached Drop,
+explicit retire, stale/removed/replaced-entry and destructor reentrancy histories;
+preserve the large-machine stack control. Cover panicking destruction with a
+queued waiter, pre-dispatch owner loss, operation and post-operation panic, ordinary
+refusal and async waiter cancellation through with_host_machine. The next real
+checkout must restore or refuse, never remain stranded Running. Verify exact
+candidate and joined results; linking or zero selected tests do not pass this gate.
 
 ## Canonical coordination and source action ownership
 
@@ -70,6 +110,13 @@ Unknown and faulted are retained outcomes, never capability discharge. Specify
 who retains exact debt after actor metadata/entry loss and what prevents that
 owner from being forgotten before transfer.
 
+Replacement must atomically retain the predecessor's exact debt before replacing
+the current SessionId entry; waiting for an old worker to discover mismatch can
+lose debt before that worker starts. Failed insertion leaves no admitted driver
+or current incarnation. Preserve ResidentMachineAccess::sharing's non-cleanup
+roles (source, capabilities, handler support, child factory, bootstrap and image
+registry); delete its cleanup-map sharing responsibility, not those useful roles.
+
 Source action accounting is a runtime ownership migration. Direct source lease
 claims and compiler transactions already acquire canonical issuer read locks,
 but duplicate gate/source/target collection and settlement. A gate can be shared
@@ -80,12 +127,20 @@ same constructor, and own partial-refusal, ordinary and uncertain settlement.
 Retain canonical uncertainty before releasing the active action. Portable source
 facts do not identify a future installation's recipient machine.
 
-Prefer that single action owner over two independently updated active/unconfirmed
-AtomicUsizes or a permanent inventory of historical gates. Its exact synchronized
-owner-local observation and acyclic retention contract are still held for review.
+One owner mutex for active-to-unconfirmed accounting is acceptable when only the
+affine action maintains it; an additional action-ID registry is not required for
+style. The action still needs exact source/target sets, deduplicated gates and
+unique issuer membership, ordered by immutable RuntimeAdmissionOwner::identity().
+Stage late-admission deltas failure-atomically so refusal/unwind preserves the
+old action. Preserve publication prerequisite transfer, transaction origin/closed
+checks and SourceCompilerHolds.hook_admitted semantics when deleting the old holds.
+Its synchronized owner-local observation and acyclic retention contract remain held.
 Do not obtain zero by dropping uncertainty or imposing unrelated shared-gate work
 on every session. Cover initial compiler setup through context settlement and
 close-sink unwind, including entrypoints without C1 resident-work carriers.
+Ordinary action settlement must wake the canonical cleanup driver after releasing
+ledger locks. It can make removal eligible while factual source/lease Arcs remain
+alive, so last-Drop notifications alone cannot supply progress.
 
 ## Dedicated-session removal remains a separate consumer
 
@@ -96,11 +151,19 @@ The final cut needs all of the following at the actual owning runtime boundary:
    public validators, seal_session's locking wrapper or transaction.holds there.
 2. Observe exact external work, pending HOST/continuation obligations, uncertain
    originals/targets and previously admitted source actions. Two independent
-   counters are not an atomic active-to-uncertain transition.
+   counters are not an atomic active-to-uncertain transition. Recheck canonical
+   uncertainty under the issuer writer: actual source/lease retention methods
+   can append it under a read lock without a new action charge. An earlier drain
+   observing empty is insufficient. Alternatively migrate every such producer to
+   an enforced action boundary before deleting that final check.
 3. Specify the queue-to-close handoff. Admission Drops can enqueue without the
    issuer lock; a second empty-queue snapshot alone does not settle a later drop.
    Choose an authenticated close/queue protocol or prove what immediate sealed
    machine destruction discharges. Neither permits erasing native uncertainty.
+   A retired-queue closed bit is valid only if the same queue guard spans the
+   empty check and close; reaping preserves the bit. Late no-op events must be
+   limited to lexical/original releases actually discharged by immediate machine
+   destruction, never unresolved compiler, HOST, publication or actor debt.
 4. Keep the sealed machine, close result and receipt in the detached checkout
    owner until retirement/destruction. A sealed machine cannot return as usable.
    drop(session) completion witnesses local destruction, not compiler END.
@@ -123,6 +186,13 @@ metadata has retired. An exit-held queue alone does not establish progress.
 The first consumer migrates retained handlers and staged boot intake together
 with their behavior-loss handoff and placement receipt consumer:
 
+- Issue the live-custody owner before handing Box<B> to a serial task. The actual
+  run(behavior, context) can panic and destroy B before ActorTaskOutcome::Lost or
+  any completion envelope exists. An envelope guard cannot recover those fields.
+  Normal Rejoined completion must instead retain its usable behavior resources;
+  do not extract shutdown custody on every successful turn. Name the surviving
+  admitted recipient, normal acceptance point and loss transfer before release.
+
 - Before the first actual await (currently invocation cleanup), transfer complete
   retained handlers and staged boot responsibilities. Preserve original staged
   placement versus realm-only policy even after taking boot.
@@ -134,6 +204,9 @@ with their behavior-loss handoff and placement receipt consumer:
   through retire_root_placement_wait. Current PlacementRetirement and
   ScopeRetirement contain counts only; the wrapper discards them and returns Ok.
   Define remaining debt/uncertainty and idempotence before calling it confirmed.
+  Absent lookup, zero counts and stale entry are not an already-disposed receipt.
+  The runtime-issued outcome must refer to the enrolled placement's own remaining
+  responsibility; unrelated session debt cannot become its substitute.
 - Keep the placement attempt with the outer detached checkout/receipt owner.
   Capturing it only in operation drops it before machine settlement. Async timeout
   must not enable a second attempt while native work still owns the first.
@@ -141,6 +214,13 @@ with their behavior-loss handoff and placement receipt consumer:
   fenced application and state. A stale completion disposes only its own custody;
   it cannot retire a live actor. During completion.finish().await the receiving
   owner already holds the obligation.
+
+The actual first await is cleanup of workbench_executions.invocation_work();
+actual retained payloads live in retained_replacements and ReplacementCustody.
+release_session_state also consumes normal shutdown resources. Account for that
+overlap before claiming whole-shutdown replacement. A queue on RetainedActorExit
+without an admitted surviving consumer does not establish progress; its current
+retain_cleanup records outcomes/compiler custody, not a shutdown payload driver.
 
 Preserve the committed host workspace transfer and its existing successor exit
 observer. A predecessor holding an alias cannot rebind that observer or project

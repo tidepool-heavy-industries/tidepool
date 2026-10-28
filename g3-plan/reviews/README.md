@@ -2,11 +2,11 @@
 
 The [live checkpoint](../wave-1-checkpoint.md) owns current implementation and
 executed evidence. The owning Epic/Task/Subtask files define current contracts
-and release gates. The [replacement contract](astra/runtime-replacement-contract-c2.md)
-is the current paired-review entry point. It names the ownership systems to
-replace, obsolete routes to delete and first production consumers. C1 is joined
-and independently accepted; ordinary abandonment, canonical scheduling, shutdown
-ownership and removal retain explicit release gates. Earlier adjudications remain
+and release gates. The [replacement review](astra/runtime-replacement-review-1a95.md)
+is the current paired-review entry point. It releases the owned-checkout foundation
+with complete receipt deletion and corrects the other first-consumer contracts.
+C1 is joined and independently accepted; ordinary abandonment, canonical
+scheduling, shutdown ownership and removal retain explicit release gates. Earlier adjudications remain
 source-specific review history.
 The [shared foundations](../shared-foundations.md) define dependency boundaries.
 Older frontier/dispatch notes retain their exact-source context and do not
