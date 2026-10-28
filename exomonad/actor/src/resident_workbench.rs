@@ -33156,8 +33156,8 @@ pub(crate) mod request_tests {
             run_turn(
                 TurnRequest {
                     exact_context: None,
-                    session_id: Some(public.placement.session),
-                    turn_text: "registryBootstrap <- pure (0 :: Int)",
+                    session_id: None,
+                    turn_text: "pure ()",
                     templates: &templates,
                     include: &include,
                     session_root: root.path(),
@@ -33170,9 +33170,13 @@ pub(crate) mod request_tests {
             )
         })
         .expect("genuine bootstrap compiles against the host fixture surface");
-        let TurnResult::Bind { compiled, .. } = bootstrap else {
-            panic!("the genuine bootstrap is a bind turn");
+        let TurnResult::Expr { compiled, .. } = bootstrap else {
+            panic!("the standalone bootstrap is an expression");
         };
+        assert!(
+            compiled.ordinary_original_compile_input().is_some(),
+            "standalone bootstrap retains its issuing compiler input"
+        );
         let machines = Arc::new(ActorMachineRegistry::new());
         let expected_id = public.placement.session;
         let session = std::sync::Mutex::new(Some(session));
