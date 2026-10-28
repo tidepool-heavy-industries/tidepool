@@ -1,7 +1,7 @@
 # Subtask 2.2.1 — Exact cleanup access and finite compiler-work residency
 
 Status: checkpoint/HOST cleanup and inspection residency joined; finite cell-work
-repair (C1) implementing, acceptance pending. Ordinary abandonment is held by the
+repair (C1) independently accepted at `fd6eafec2e`, unjoined. Ordinary abandonment is held by the
 [parent release gate](../TASK.md#release-gate-for-the-shared-lifecycle).
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Current review base: `35079040ef`. The C1 worker is based on `6ddf21924f`;
@@ -97,6 +97,11 @@ runtime convenience path, and preserve the real host-branch cancellation,
 wrong-owner-before-effects and paired-ticket histories. Compile runtime, actor,
 session binary and affected host test consumers; inspect the final cumulative
 patch before integration.
+
+The [candidate receipt](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/host-operation-residency/acceptance.json)
+records 11 executed/passing focused cases and five compiled targets. Independent
+review verified the exact candidate source and retained artifacts. Joined checks
+remain required; these counts do not qualify the separate follow-ups below.
 
 ## Separate follow-ups
 

@@ -5,12 +5,14 @@ The owning Epic/Task/Subtask files are the proposed contract for the next Argon
 review. This note records decisions and remaining questions; the
 [live checkpoint](../../wave-1-checkpoint.md) remains the implementation/evidence ledger.
 No lifecycle or scheduler implementation is released by approval of prose alone.
+The [fcefec3b60 release adjudication](runtime-release-adjudication-fcefec.md)
+records the response to Argon's four answers and the remaining bounded gates.
 
 ## Disposition
 
 | Boundary | Decision | Owning contract |
 |---|---|---|
-| Finite cell compiler work (C1) | Concrete worker split released; compilation and focused evidence are in progress, integration still required | [2.2.1](../../epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/subtask-2.2.1-cleanup-access-authority/SUBTASK.md#released-c1-repair-finite-work-retained-facts) |
+| Finite cell compiler work (C1) | Candidate `fd6eafec2e` independently accepted; integration still required | [2.2.1](../../epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/subtask-2.2.1-cleanup-access-authority/SUBTASK.md#released-c1-repair-finite-work-retained-facts) |
 | Activation preview/renderer (original C2) | Separate finite-carrier follow-up; not replaced by removal accounting | [2.2.1 follow-ups](../../epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/subtask-2.2.1-cleanup-access-authority/SUBTASK.md#separate-follow-ups) |
 | Private abandonment | Direction agreed, capability and settlement algorithm held | [2.2 release gate](../../epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/TASK.md#release-gate-for-the-shared-lifecycle) |
 | Affine task-loss trigger | Required; exact transfer stays outside shared resource Arcs | [2.3.1](../../epic-2-private-execution-lifecycle/task-2.3-autonomous-drop-cleanup/subtask-2.3.1-guard-and-registrations/SUBTASK.md) |

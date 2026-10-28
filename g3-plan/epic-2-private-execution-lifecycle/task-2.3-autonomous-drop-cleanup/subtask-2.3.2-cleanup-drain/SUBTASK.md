@@ -67,6 +67,50 @@ source review has not established a lost-wake counterexample to the combination,
 but its worker admission, blocked-debt wait and epoch-removal behavior are not yet
 specified or tested. Do not promote partial pseudocode to implementation authority.
 
+### Required corrections to the proposed nine-row scheduler
+
+The [fcefec3b60 adjudication](../../../reviews/astra/runtime-release-adjudication-fcefec.md)
+does not release EntryCleanupCoordinator. Complete these specific transitions:
+
+- `BlockedOnHolder + request_drain` must claim exactly one driver or preserve a
+  wake for its existing driver. Linearize Busy observation and parking against
+  actual registry settlement, including a check-in between those steps. The base
+  has no CheckInGuard; name the real `settle_suspended`/restoration owner.
+- Distinguish checkout contention from retained-resource debt. For each blocked
+  reason name the real unblock event, notifier and retained claim. Dirty updates
+  must not cause a no-progress loop, and a removed/replaced epoch cannot consume
+  its successor's wake or cleanup authority.
+- Name and implement the retained capability owner before using it in the
+  protocol. WorkbenchExecutions currently stores invocation/replay records;
+  RetainedActorExit stores terminal/cleanup evidence and compiler registrations;
+  PendingChildTeardown belongs to ResidentMachineAccess, not ActorAdmissionRegistry.
+  Extending these is a migration, not an existing custody guarantee. Cover
+  AgentForget, which removes actor metadata, and terminal registry removal: either
+  refuse while exact debt is retained or transfer it to a surviving owner first.
+- Generic `SessionRegistry::settle_retire(receipt, reason)` removes/tombstones an
+  entry. It does not receive the checked-out machine or physically settle scopes,
+  native resources or actor obligations. Keep actual disposal receipts and
+  uncertainty with their owner across that removal. Never interpret a successful
+  registry removal as a cleanup receipt.
+
+### Shutdown claims must preserve actual owners
+
+Map the real ResidentKernelBehavior fields and owning operations before defining
+shared claims. Preserve the complete RetainedHandler payload (standing, committed
+state, sources and shutdown hook as well as placement), prepared successor and
+failed-send restoration. Workspace ownership transfer and replacement-channel
+delivery have distinct commit points; do not mark all custody transferred at
+function entry. Preserve AcceptedRequestSettlement's actual publication and
+cancellation states rather than replacing it with an unqualified Option::take.
+
+The proposed retained-exit anchor must account for the existing strong edge
+`WorkspaceCustodyOwner -> RetainedActorExit`. Storing that workspace owner in
+claims retained by the same exit would create a cycle. Also preserve publication
+of terminal identity before `WorkspaceCustodyOwner::observe_terminal`; cleanup
+confirmation may follow later. Unknown is not permission to mark a lost affine
+claim Settled. Normal shutdown cancellation, serial behavior loss and rejected
+completion delivery must arbitrate the same claim and retain uncertain outcomes.
+
 ## Dedicated-session removal gate
 
 At `35079040ef`, `ResidentSession::outstanding_custody` drains once and counts
@@ -87,6 +131,13 @@ under exclusive checkout, then inspect exact pending and uncertain custody.
 Prove no new counted issuer can race zero/removal, including a waiter admitted
 before removal and an epoch-replaced entry. Do not treat Weak::strong_count()==0
 as physical retirement or erase uncertainty to make the predicate true.
+
+A proposed Retiring registry state is not an existing gate or a proof by itself.
+Prefer the existing exclusive checkout where it supplies the needed exclusion;
+if a new state is necessary, specify refusal/retry restoration and waiter epochs.
+Retained source aliases can enqueue uncertainty under the source-issuance lock
+without another registry checkout. Prove that every such producer is covered by
+finite counted work or a synchronized cutoff before accepting the final-zero cut.
 
 This is separate from finite compiler-work residency and from activation renderer
 coverage. Preserve token A disposal versus retained capsule B and adopted child C

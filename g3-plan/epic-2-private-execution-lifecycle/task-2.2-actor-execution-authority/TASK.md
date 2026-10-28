@@ -2,7 +2,7 @@
 
 Status: partial implementation joined at `35079040ef`; shared lifecycle and
 ordinary-abandonment interface held for paired design review. The finite compiler
-work repair in 2.2.1 is separately released, with acceptance still pending.
+work repair in 2.2.1 is independently accepted at `fd6eafec2e`, still unjoined.
 See the [current disposition](../../reviews/astra/runtime-contract-revision-350790.md)
 and [live evidence](../../wave-1-checkpoint.md). Older source anchors below are
 planning context, not evidence that a proposed API exists.
@@ -51,6 +51,44 @@ approved implementation signature. Missing scope/record, enqueue success and a
 publication phase alone cannot discharge it. Do not weaken `PrivateHostMount`'s
 strong admission custody to make a reference count reach zero.
 
+### Disposal contract after the fcefec3b60 peer review
+
+The proposed `PrivateExecutionDisposal` does not yet satisfy this gate. Review
+the [release adjudication](../../reviews/astra/runtime-release-adjudication-fcefec.md)
+before implementation. Resolve these concrete boundaries in the owning API:
+
+- Use the actual private phases Open/Freezing/Frozen/Superseded and
+  `final_intent: OnceLock<Arc<FrozenWorldExecution>>`. Any new terminal state needs
+  an explicit migration of those transitions. A frozen intent is not a publication
+  commitment: `publish_private_execution` can freeze and then return Cancelled.
+  Trace freeze failure, cancellation before claim, claimed/unconfirmed commit,
+  committed result and subsequent private cleanup against the same decision.
+- Authenticate the exact issued execution, scope and recorded epoch. An epoch
+  inequality alone does not replace the required record association. Keep the
+  capability in its retained claim while the fallible runtime operation borrows
+  it; returning a moved token only on Result::Err does not preserve it on unwind.
+  Record partial effects before a retry can re-enter them.
+- Account for all execution-owned lexical holds, including the frozen intent's
+  `_private_scope_lease`. A surviving Weak upgrade proves held custody, not a
+  callback transfer: uncertain-source targets and ordinary consumers retain the
+  same Arc too. Identify the surviving owner and its obligation before issuing a
+  transfer receipt. Preserve compiler uncertainty and active-work settlement.
+- Separate queued HOST debt, in-flight cleanup claims and live external leases.
+  Preserve the exact write identity and validate the queue/claim snapshot under
+  the reviewed lock order. `settle_retired_scope` currently requires an actually
+  dead scope; a new live-scope staging cleanup needs its own validated operation.
+  Do not classify accepted writes solely from `unapplied_visible_hosts`, which
+  omits already-applied private progress.
+  Public binding retirement itself drains custody; a locked staging operation
+  must use a reviewed settled primitive without recursive queue/state entry,
+  preserving metadata and visibility updates.
+- Preserve callback dependencies as well as scope liveness. Binding retirement
+  already preserves leased roots, so neither blanket retention nor blanket
+  deletion follows from a category name. Test a real published display capturing
+  hidden private input and accepted visible HOST values, then suffix failure,
+  disposal, collection and registry-selected expansion. A literal-only callback
+  cannot discriminate this dependency boundary.
+
 ## Private issuance versus terminal close
 
 Reuse the existing InvocationWork compiler registration enclosing private
@@ -62,6 +100,13 @@ fails or transfers its obligation to the same terminal owner. Cleanup cannot
 confirm before those registrations settle, and late enrollment cannot restore
 Active. This is an overlap/linearization requirement for the migration, not an
 established current defect. Do not add a pending-operation registry.
+
+`InvocationWork::close()` synchronously closes admission/requests cancellation;
+it is not an awaitable settlement barrier. The retained cleanup owner must wait
+for admitted compiler registrations and enrollment to settle before confirmation.
+Disarming the private obligation requires its actual retirement or transfer
+receipt, including after publication; preserve the existing notification-delivery
+owner rather than introducing a parallel notification journal.
 
 C1 machine residency is separate from this enrollment fence. Test cancellation
 before ticket admission, during native issuance and after issuance but before

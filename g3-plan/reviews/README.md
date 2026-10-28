@@ -2,8 +2,10 @@
 
 The [live checkpoint](../wave-1-checkpoint.md) owns current implementation and
 executed evidence. The owning Epic/Task/Subtask files define current contracts
-and release gates. The [runtime contract revision](astra/runtime-contract-revision-350790.md)
-is the next paired-review entry point: C1 finite-work repair is released;
+and release gates. The [release adjudication](astra/runtime-release-adjudication-fcefec.md)
+is the current paired-review entry point after the
+[runtime contract revision](astra/runtime-contract-revision-350790.md): C1 is
+independently accepted but unjoined;
 ordinary abandonment, canonical scheduling and removal still have explicit gates.
 The [shared foundations](../shared-foundations.md) define dependency boundaries.
 Older frontier/dispatch notes retain their exact-source context and do not

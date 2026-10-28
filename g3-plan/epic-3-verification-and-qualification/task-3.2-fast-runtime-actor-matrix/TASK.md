@@ -111,6 +111,28 @@ Observer inspection must not perform the claimed autonomous cleanup. Generated
 histories model available retry authority and legitimate transfers, not merely
 whether a scope or queue is empty.
 
+The [fcefec3b60 release review](../../reviews/astra/runtime-release-adjudication-fcefec.md)
+adds the following discriminators to these same owning rows, without claiming
+new passing tests or releasing the held lifecycle:
+
+- Freeze private publication, then cancel before commit claim; separately lose
+  the caller with an unresolved claim. Frozen intent is not a committed result.
+- Keep a callback lexical share, a frozen-intent share and uncertain-source custody
+  in separate histories; surviving Arc counts must not classify them all as
+  transferred callbacks. Publish an actual display depending on hidden private
+  input and accepted visible HOST values, then fail the suffix, dispose staging,
+  collect and expand through the registry.
+- Fail or unwind retirement with the capability already claimed; retain it and
+  any partial-effect receipt. Exercise queue debt versus a genuine external HOST
+  holder, including already-applied accepted progress and a changed owner epoch.
+- Drop a blocked holder and request drain while its driver is parked; separately
+  check the machine in between Busy observation and parking. Test no-progress
+  termination and AgentForget/entry replacement with unresolved debt.
+- Cancel retained-predecessor cleanup after roots drop but before placement
+  receipt. Exercise both orders of the existing abnormal callback and rejected
+  serial completion; retain once-only claims, exact successor ownership and
+  terminal publication before workspace projection.
+
 ## Executable gates
 
 In addition to the fixed regression rows, 3.2.1 generates short histories and

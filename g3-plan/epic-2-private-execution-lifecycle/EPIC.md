@@ -11,7 +11,7 @@ The remaining work is governed by the [current paired review disposition](../rev
 
 | Boundary | Dispatch state | Owner |
 |---|---|---|
-| Finite cell compiler work versus retained facts | Bounded C1 repair released; regression and joined acceptance pending | 2.2.1 |
+| Finite cell compiler work versus retained facts | Bounded C1 candidate `fd6eafec2e` independently accepted; joined checks pending | 2.2.1 |
 | Activation renderer residency | Separate follow-up; first concrete carrier/consumer review required | 2.2.1 |
 | Shared execution lifecycle and affine abandonment | Design hold on issuer, task-loss transfer and source settlement | 2.2 / 2.3.1 |
 | Autonomous drain/wakeup | Design hold on canonical epoch owner, no-lost-wake protocol and failure retention | 2.3.2 |

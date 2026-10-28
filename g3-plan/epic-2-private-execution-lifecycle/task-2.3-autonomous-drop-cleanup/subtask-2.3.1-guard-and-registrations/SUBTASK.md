@@ -39,6 +39,22 @@ Registrations refer to the same lifecycle and exact PublicationDecision allocati
 Before choosing guard fields, trace the real task/finalization/completion structs;
 proposed control or cleanup types must be identified as new, not cited as source.
 
+The fcefec3b60 review's eleven-step table identifies useful handoff cuts, but is
+not yet an approved carrier migration. Tie each row to its actual containing
+struct and completion owner. In particular, close is synchronous; wait through
+InvocationWork's retained cleanup/registration path. Publication must transfer
+any unfinished private retirement before its disposal slot is disarmed. Preserve
+the existing detached `publish_request_notifications` owner and retained notices
+instead of adding a competing `ExecutionNotifications` journal. On a rejected
+completion message, dropping recovered task custody and invoking abnormal cleanup
+must share one claim with the LocalActorState drop path, which can run first.
+
+Any fallible/unwinding retirement borrows the affine capability from its claim.
+An Err carrying a consumed capability covers refusal only; it cannot restore
+that capability after unwinding. Define receipt/partial-effect retention before
+moving the capability through a consuming call. See the
+[release adjudication](../../../reviews/astra/runtime-release-adjudication-fcefec.md).
+
 Delete cell-terminal ParkedHoleAbortGuard/state. Enumerate non-cell sub-operation and cross-turn handoff callers; retain only narrow hole custody there, with no duplicate owner or normal-return cell cleanup. Do not add another global job registry or last-Arc trigger.
 Use the parent's exact deletion searches plus manual production-caller review.
 No stub, fallback to a competing classifier, or test-only authority bridge counts
