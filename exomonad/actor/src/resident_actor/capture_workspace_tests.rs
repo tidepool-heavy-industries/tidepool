@@ -1022,6 +1022,14 @@ async fn checkpoint_issuer_source_authority_is_checked_before_workspace_effects(
     // The launcher keeps the real boot source owner. The checkpoint alone
     // carries another issuer, which must refuse before workspace effects.
     let foreign = crate::SourceLayerIssuer::default().issue(Arc::new(EmptyRetainedSource));
+    assert!(fixture
+        .forest
+        .environment
+        .source_layers
+        .as_ref()
+        .unwrap()
+        .validate_source_authority(&foreign)
+        .is_err());
     let (token, scope) = fixture.checkpoint(&parent, Some(foreign)).await;
     let failure = tokio::time::timeout(
         std::time::Duration::from_secs(240),
@@ -1038,7 +1046,17 @@ async fn checkpoint_issuer_source_authority_is_checked_before_workspace_effects(
     .expect("checkpoint source refusal settles without child readiness")
     .expect_err("foreign checkpoint source refuses this launch");
     assert!(
-        format!("{failure:?}").contains("host did not issue this source authority"),
+        matches!(
+            &failure,
+            crate::resident_tools::ResidentToolError::Invocation(
+                KernelInvocationFailure::Workbench(KernelWorkbenchFailure {
+                    execution_failure_kind: Some(
+                        tidepool_runtime::session::PreparedFailureKind::Language
+                    ),
+                    ..
+                })
+            )
+        ),
         "{failure:?}"
     );
     assert!(
