@@ -4038,6 +4038,26 @@ pub(crate) struct BuildProductsNamespace {
     empty_namespaces: std::collections::BTreeSet<std::path::PathBuf>,
 }
 
+/// Scratch still owned after a pre-child failure and failed checked cleanup.
+/// There is no child that can write these paths; dropping retries only this
+/// exact retained owner's cleanup, while the error keeps its prior failures.
+pub struct RetainedCompilerScratch(BuildProductsNamespace);
+
+impl std::fmt::Debug for RetainedCompilerScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetainedCompilerScratch")
+            .field("directories", &self.0.directories)
+            .field("empty_namespaces", &self.0.empty_namespaces)
+            .finish()
+    }
+}
+
+impl Drop for RetainedCompilerScratch {
+    fn drop(&mut self) {
+        self.0.cleanup();
+    }
+}
+
 impl BuildProductsNamespace {
     fn new(path: std::path::PathBuf, transport: BuildProductsTransport) -> Self {
         Self {
@@ -4073,15 +4093,11 @@ impl BuildProductsNamespace {
         diagnostics
     }
 
-    /// Transfer the reaped child's slot custody after replacement startup.
-    /// New startup paths already belong to this owner and must remain tracked.
-    fn inherit_reaped(&mut self, previous: &mut Self) {
-        assert_eq!(
-            self.path, previous.path,
-            "rotation keeps the same slot namespace"
-        );
-        self.directories.append(&mut previous.directories);
-        self.empty_namespaces.append(&mut previous.empty_namespaces);
+    /// Move the whole slot owner into its newly spawned child before boot IO.
+    /// The previous, reaped Worker must retain no overlapping cleanup paths.
+    fn take(&mut self) -> Self {
+        let empty = Self::new(self.path.clone(), self.transport);
+        std::mem::replace(self, empty)
     }
 
     /// Called only after the last owning child was reaped. Failed paths stay
@@ -4631,7 +4647,6 @@ pub(crate) struct Worker {
     instance: [u8; 32],
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
     build_products_namespace: BuildProductsNamespace,
     package_boot: Option<crate::package_source::WorkerPackageBootReceipt>,
     _package_source: Option<std::sync::Arc<crate::package_source::ServicePackageSource>>,
@@ -4640,7 +4655,31 @@ pub(crate) struct Worker {
 
 impl Worker {
     pub(crate) fn spawn(prepared: &PreparedWorker) -> Result<Self, FrontendError> {
-        Self::spawn_in_namespace(prepared, BuildProductsNamespace::direct()?, None, None)
+        Self::spawn_in_owned_namespace(prepared, BuildProductsNamespace::direct()?, None, None)
+    }
+
+    fn spawn_in_owned_namespace(
+        prepared: &PreparedWorker,
+        mut namespace: BuildProductsNamespace,
+        service_retirement: Option<SlotRetirementOwner>,
+        startup_deadline: Option<Instant>,
+    ) -> Result<Self, FrontendError> {
+        match Self::spawn_in_namespace(
+            prepared,
+            &mut namespace,
+            service_retirement,
+            startup_deadline,
+        ) {
+            Ok(worker) => Ok(worker),
+            Err(primary) => match namespace.cleanup_checked() {
+                Ok(()) => Err(primary),
+                Err(failures) => Err(FrontendError::UnstartedWorker {
+                    primary: Box::new(primary),
+                    failures,
+                    retained: RetainedCompilerScratch(namespace),
+                }),
+            },
+        }
     }
 
     fn spawn_in_slot(
@@ -4652,7 +4691,7 @@ impl Worker {
     ) -> Result<Self, FrontendError> {
         let namespace =
             std::path::PathBuf::from(format!("daemon-{}", hex(epoch))).join(slot.to_string());
-        Self::spawn_in_namespace(
+        Self::spawn_in_owned_namespace(
             prepared,
             BuildProductsNamespace::new(namespace, BuildProductsTransport::Daemon),
             retirement,
@@ -4662,7 +4701,7 @@ impl Worker {
 
     fn spawn_in_namespace(
         prepared: &PreparedWorker,
-        mut build_products_namespace: BuildProductsNamespace,
+        build_products_namespace: &mut BuildProductsNamespace,
         service_retirement: Option<SlotRetirementOwner>,
         startup_deadline: Option<Instant>,
     ) -> Result<Self, FrontendError> {
@@ -4717,33 +4756,27 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         let mut child = command.spawn().map_err(FrontendError::Io)?;
-        if let Some(owner) = &service_retirement {
-            owner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .register(worker_instance, child.id());
-        }
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| FrontendError::Daemon("worker stdin was not piped".to_owned()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| FrontendError::Daemon("worker stdout was not piped".to_owned()))?;
+        // No fallible work or pipe extraction separates spawn from this owner.
+        // Child retains its piped stdout; every later check unwinds through
+        // Worker's bounded retirement and scratch-retention policy.
         let mut worker = Self {
             instance: worker_instance,
+            stdin: child.stdin.take(),
             child,
-            stdin: Some(stdin),
-            stdout,
-            build_products_namespace,
+            build_products_namespace: build_products_namespace.take(),
             package_boot: None,
             _package_source: prepared.service_source.clone(),
             service_retirement,
         };
+        if let Some(owner) = &worker.service_retirement {
+            owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .register(worker_instance, worker.child.id());
+        }
         if let Some(source) = &prepared.service_source {
             match read_package_boot(
-                &mut worker.stdout,
+                worker.stdout(),
                 startup_deadline.unwrap_or_else(|| Instant::now() + IO_TIMEOUT),
             )
             .and_then(|bytes| source.check_boot(&bytes, &worker_instance))
@@ -4781,22 +4814,25 @@ impl Worker {
                 "cannot reuse compiler build products before worker is reaped".to_owned(),
             ));
         }
-        let mut replacement = Self::spawn_in_namespace(
+        // Pre-spawn failure leaves all paths with this reaped owner. Once
+        // a child exists, even an unconfirmed boot carries the complete slot
+        // namespace in that child; this old Worker then owns no cleanup paths.
+        let replacement = Self::spawn_in_namespace(
             prepared,
-            BuildProductsNamespace::new(
-                self.build_products_namespace.path.clone(),
-                self.build_products_namespace.transport,
-            ),
+            &mut self.build_products_namespace,
             self.service_retirement.clone(),
             None,
         )?;
-        // The slot keeps both warm products and replacement startup paths
-        // until its final child has retired. The old child is already reaped.
-        replacement
-            .build_products_namespace
-            .inherit_reaped(&mut self.build_products_namespace);
         *self = replacement;
         Ok(())
+    }
+
+    #[allow(
+        clippy::expect_used,
+        reason = "the owning constructor configures Stdio::piped and retains stdout in Child"
+    )]
+    fn stdout(&mut self) -> &mut ChildStdout {
+        self.child.stdout.as_mut().expect("worker stdout is piped")
     }
 
     pub(crate) fn begin_transaction(&mut self) -> Result<(), FrontendError> {
@@ -4807,7 +4843,7 @@ impl Worker {
         stdin.write_all(&[1]).map_err(FrontendError::Io)?;
         stdin.flush().map_err(FrontendError::Io)?;
         let acknowledgement =
-            read_exact_or_crash(&mut self.stdout, 1).map_err(daemon_frontend_error)?;
+            read_exact_or_crash(self.stdout(), 1).map_err(daemon_frontend_error)?;
         if acknowledgement != [1] {
             return Err(FrontendError::Daemon(
                 "worker rejected transaction protocol".to_owned(),
@@ -4875,7 +4911,7 @@ impl Worker {
             )));
         }
         let diagnostics = self.start_request(cwd, request, None)?;
-        let response = decode_response(&mut self.stdout).map_err(daemon_frontend_error)?;
+        let response = decode_response(self.stdout()).map_err(daemon_frontend_error)?;
         Self::finish_response(response, diagnostics)
     }
 
@@ -4911,7 +4947,7 @@ impl Worker {
             .charge(diagnostics.len())
             .map_err(FrontendError::Io)?;
         loop {
-            let mut reader = control.read(&mut self.stdout).map_err(FrontendError::Io)?;
+            let mut reader = control.read(self.stdout()).map_err(FrontendError::Io)?;
             let mut tag = [0];
             reader.read_exact(&mut tag).map_err(FrontendError::Io)?;
             match tag[0] {
@@ -4950,7 +4986,7 @@ impl Worker {
                         )
                         .map_err(FrontendError::Io)?;
                     }
-                    let mut client = control.read_reply(client, self.stdout.as_raw_fd());
+                    let mut client = control.read_reply(client, self.stdout().as_raw_fd());
                     let reply = native_demand::read_reply(
                         &mut client,
                         exchange,
@@ -4960,7 +4996,7 @@ impl Worker {
                     )
                     .map_err(FrontendError::Io)?;
                     protocol.reply(&reply);
-                    native_demand::ensure_worker_quiet(self.stdout.as_raw_fd())
+                    native_demand::ensure_worker_quiet(self.stdout().as_raw_fd())
                         .map_err(FrontendError::Io)?;
                     let stdin = self
                         .stdin
@@ -5148,7 +5184,7 @@ impl Worker {
             .map_err(FrontendError::Io)?;
         stdin.flush().map_err(FrontendError::Io)?;
         let acknowledgement =
-            read_exact_or_crash(&mut self.stdout, 1).map_err(daemon_frontend_error)?;
+            read_exact_or_crash(self.stdout(), 1).map_err(daemon_frontend_error)?;
         if acknowledgement != [1] {
             return Err(FrontendError::Daemon(
                 "worker did not close transaction".to_owned(),
@@ -6102,40 +6138,132 @@ mod tests {
     }
 
     #[test]
-    fn rotated_namespace_retains_old_and_new_products_through_terminal_cleanup() {
+    fn replacement_owns_ancestor_products_before_uncertain_settlement() {
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("Expr.hs");
-        let namespace = PathBuf::from("daemon-retained").join("0");
-        let mut previous =
-            BuildProductsNamespace::new(namespace.clone(), BuildProductsTransport::Daemon);
-        let mut products = Vec::new();
-        for generation in 0..3 {
-            let root = directory.path().join(format!("root-{generation}"));
-            let mut current =
-                BuildProductsNamespace::new(namespace.clone(), BuildProductsTransport::Daemon);
-            let mut request = test_request(&products_request(&root, &input));
-            current.place(directory.path(), &mut request);
-            let physical = root.join(&namespace);
-            fs::create_dir_all(&physical).unwrap();
-            let product = physical.join("owned");
-            fs::write(&product, format!("body-{generation}")).unwrap();
-            products.push(product);
-            current.inherit_reaped(&mut previous);
-            previous = current;
-        }
-        for (generation, product) in products.iter().enumerate() {
-            assert_eq!(
-                fs::read_to_string(product).unwrap(),
-                format!("body-{generation}")
-            );
-        }
-        previous.cleanup_checked().unwrap();
-        for product in products {
-            assert!(
-                !product.parent().unwrap().exists(),
-                "all transferred owners must settle"
-            );
-        }
+        fs::write(&input, "original").unwrap();
+        let prepared = PreparedWorker::for_test(build_products_fixture().to_owned()).unwrap();
+        let mut previous = Worker::spawn_in_slot(&prepared, &[0; 32], 0, None, None).unwrap();
+        let original = products_response(
+            &mut previous,
+            directory.path(),
+            &products_request(&directory.path().join("products"), &input),
+        );
+        previous.shutdown_for_rotation().unwrap();
+        // Enter the same constructor respawn uses. Boot failure must already
+        // belong to this child owner, before the old reaped owner can drop.
+        let mut replacement = Worker::spawn_in_namespace(
+            &prepared,
+            &mut previous.build_products_namespace,
+            None,
+            None,
+        )
+        .unwrap();
+        fs::write(&input, "replacement").unwrap();
+        let nested = products_response(
+            &mut replacement,
+            directory.path(),
+            &products_request(&Path::new(&original[0]).join("replacement"), &input),
+        );
+        let product = Path::new(&nested[0]).join("Expr.hi");
+        drop(previous);
+        assert!(replacement.child.try_wait().unwrap().is_none());
+        assert_eq!(fs::read_to_string(&product).unwrap(), "replacement");
+
+        replacement.child.kill().unwrap();
+        let pid = replacement.child.id();
+        let mut status = 0;
+        // Deliberate observation corruption: reap the actual child outside
+        // Child to force ECHILD, without inventing a live-child observation.
+        // SAFETY: waitpid targets only this exact owned, unreaped child.
+        assert_eq!(
+            unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) },
+            pid as libc::pid_t
+        );
+        let retirement = replacement.abort();
+        assert!(matches!(retirement.worker,
+            crate::CompilerWorkerRetirement::WaitUnconfirmed(ref cause)
+                if cause.raw_os_error == Some(libc::ECHILD)));
+        drop(replacement);
+        assert_eq!(fs::read_to_string(&product).unwrap(), "replacement");
+        assert!(Path::new(&original[0]).join("Expr.hi").is_file());
+    }
+
+    #[test]
+    fn respawn_prechild_failure_preserves_namespace_until_terminal_retirement() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("Expr.hs");
+        fs::write(&input, "warm").unwrap();
+        let prepared = PreparedWorker::for_test(build_products_fixture().to_owned()).unwrap();
+        let mut worker = Worker::spawn_in_slot(&prepared, &[0; 32], 0, None, None).unwrap();
+        let output = products_response(
+            &mut worker,
+            directory.path(),
+            &products_request(&directory.path().join("products"), &input),
+        );
+        worker.shutdown_for_rotation().unwrap();
+        let pid = worker.child.id();
+        let denied = directory.path().join("not-executable");
+        fs::write(&denied, "cannot execute").unwrap();
+        let denied = PreparedWorker::for_test(denied).unwrap();
+        let error = worker.respawn(&denied).unwrap_err();
+        assert!(
+            matches!(error, FrontendError::Io(ref cause) if cause.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(worker.child.id(), pid);
+        assert_eq!(
+            fs::read_to_string(Path::new(&output[0]).join("Expr.hi")).unwrap(),
+            "warm"
+        );
+        worker.shutdown_confirmed().unwrap();
+        assert!(!Path::new(&output[0]).exists());
+    }
+
+    #[test]
+    fn unstarted_worker_retains_primary_and_cleanup_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("Expr.hs");
+        fs::write(&input, "valid control").unwrap();
+        let prepared = PreparedWorker::for_test(build_products_fixture().to_owned()).unwrap();
+        let mut control = Worker::spawn(&prepared).unwrap();
+        products_response(
+            &mut control,
+            directory.path(),
+            &products_request(&directory.path().join("control"), &input),
+        );
+        control.shutdown_confirmed().unwrap();
+
+        let mut namespace = BuildProductsNamespace::direct().unwrap();
+        let root = directory.path().join("products");
+        namespace.place(
+            directory.path(),
+            &mut test_request(&products_request(&root, &input)),
+        );
+        let owned = root.join(&namespace.path);
+        fs::create_dir_all(owned.parent().unwrap()).unwrap();
+        // A real obstruction at the owner's placed path makes checked cleanup
+        // fail independently of the real EACCES child-spawn failure.
+        fs::write(&owned, "cleanup obstruction").unwrap();
+        let denied = directory.path().join("not-executable");
+        fs::write(&denied, "cannot execute").unwrap();
+        let denied = PreparedWorker::for_test(denied).unwrap();
+        let Err(FrontendError::UnstartedWorker {
+            primary,
+            failures,
+            mut retained,
+        }) = Worker::spawn_in_owned_namespace(&denied, namespace, None, None)
+        else {
+            panic!("both pre-child action and cleanup must remain observable")
+        };
+        assert!(
+            matches!(*primary, FrontendError::Io(ref cause) if cause.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].path, owned);
+        assert_eq!(fs::read_to_string(&owned).unwrap(), "cleanup obstruction");
+        fs::remove_file(&owned).unwrap();
+        retained.0.cleanup_checked().unwrap();
+        assert!(!owned.exists());
     }
 
     #[test]
@@ -8744,12 +8872,10 @@ tidepool-reuse-error: witness failed\n";
             .spawn()
             .unwrap();
         let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
         let mut worker = Worker {
             instance: boot_epoch().unwrap(),
             child,
             stdin: Some(stdin),
-            stdout,
             build_products_namespace: BuildProductsNamespace::direct().unwrap(),
             package_boot: None,
             _package_source: None,
@@ -8799,7 +8925,6 @@ tidepool-reuse-error: witness failed\n";
                 let mut worker = Worker {
                     instance: boot_epoch().unwrap(),
                     stdin: child.stdin.take(),
-                    stdout: child.stdout.take().unwrap(),
                     child,
                     build_products_namespace: BuildProductsNamespace::direct().unwrap(),
                     package_boot: None,
@@ -8877,7 +9002,6 @@ tidepool-reuse-error: witness failed\n";
         let mut worker = Worker {
             instance: boot_epoch().unwrap(),
             stdin: child.stdin.take(),
-            stdout: child.stdout.take().unwrap(),
             child,
             build_products_namespace: BuildProductsNamespace::direct().unwrap(),
             package_boot: None,

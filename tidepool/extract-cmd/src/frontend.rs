@@ -1509,6 +1509,11 @@ pub enum FrontendError {
         failures: Vec<ScratchCleanupFailure>,
     },
     WorkerWait(io::Error),
+    UnstartedWorker {
+        primary: Box<FrontendError>,
+        failures: Vec<ScratchCleanupFailure>,
+        retained: crate::daemon::RetainedCompilerScratch,
+    },
     UnconfirmedWorkers {
         retained: crate::daemon::RetainedDaemonWorkers,
         prior: Option<Box<FrontendError>>,
@@ -1591,6 +1596,8 @@ impl std::fmt::Display for FrontendError {
             Self::Usage(message) | Self::Daemon(message) => f.write_str(message),
             Self::ScratchCleanup { status, failures } => write!(f, "compiler worker reaped with status {status}; scratch cleanup unconfirmed: {failures:?}"),
             Self::WorkerWait(error) => write!(f, "compiler worker wait unconfirmed: {error}"),
+            Self::UnstartedWorker { primary, failures, retained } => write!(f,
+                "compiler worker did not start: {primary}; scratch cleanup unconfirmed: {failures:?}; retained: {retained:?}"),
             Self::UnconfirmedWorkers { retained, prior } => write!(f,
                 "compiler daemon retains unconfirmed worker retirement: {retained:?}; earlier: {prior:?}"),
             Self::WorkerClose { status, scratch } => write!(f, "compiler worker reaped with status {status}; scratch cleanup failures: {scratch:?}"),
