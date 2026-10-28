@@ -123,13 +123,21 @@ impl<H, O> ResidentSession<H, O> {
      - **Single-slot `ContinuationResourceOwner` carrying `ContinuationOwnerToken`**:
        `with_continuation_resource_owner` (`resident.rs:5071–5082`) replaces a single slot already used by `ExecutionResourceOwners` (`resident_workbench.rs:9196–9217`). Attach `cleanup_token: Option<ContinuationOwnerToken>` directly to `ContinuationResourceOwner` (`ContinuationResourceOwner::new_with_token(custody, token)`) and embed `ContinuationOwnerToken` inside `ExecutionResourceOwners` so the single `session.with_continuation_resource_owner(resource_owners.continuation_owner(), ...)` call at `resident_workbench.rs:9212` installs both `ExecutionResourceOwners` custody and the runtime-verifiable `ContinuationOwnerToken` without nesting or slot displacement. Also migrate `retain_continuation_resource_owner` and `classify_parked` resource deduplication (`resident.rs:5087–5108,10392–10410`), preserving custody allocation identity and token on resuspension. A token is privately issued with the lifecycle; a UUID parsed or minted by an arbitrary caller is not cleanup authority. `abort_owned_continuation` verifies `entry.resource_owners.iter().any(|o| o.cleanup_token() == Some(owner_token))`.
      - **Retry-preserving affine checkpoint disposal and parse-at-the-edge `CheckpointToken` (`A5-04` in [Astra round 5](../../reviews/astra/round-5-handover.md), `ARGON-R6-03` in [Argon round 6](../../reviews/argon/round-6-type-hygiene-and-anti-jank.md))**:
-       - `capture_retained_context_scope` (`resident_workbench.rs:13673–13700`)
-         returns a scope and lease for the **same detached snapshot**, not original
-         versus captured scopes. Replace the tuple with opaque
-         `CapturedCheckpointScope { retained_disposal, retained_capsule }` and a
-         derived `captured_scope()` accessor. Both retained fields must identify
-         the same issued snapshot. Preserve its bindings/source custody; do not
-         substitute an empty isolated scope or store an unrelated original scope.
+       - **Source-audited lifetime correction (2026-10-27):**
+         `capture_retained_context_scope` creates token root A, then
+         `retain_lexical_scope(A)` creates independently retained capsule scope B.
+         They capture the same environment but have distinct lifetimes: releasing
+         the token retires A while already admitted children may still remint from
+         B. The earlier same-ScopeId prescription was incorrect. Replace the tuple
+         with an opaque `CapturedCheckpointScope` coupling affine disposal of A
+         and the retained capsule B; do not derive A's disposal target from B.
+         The owning runtime entry point must mint A, retain A to mint B, and only
+         then issue A's canonical disposal lease. Issuing that lease before B
+         would make B depend recursively on A and break release-before-child-use.
+         Preserve real captured bindings and source prerequisites, not an empty
+         isolated substitute. Confirming disposal of A does not claim release of
+         B while admitted shares remain. See the
+         [review correction](../../reviews/astra/frontier-lifetime-corrections.md).
        - Parse external checkpoint text once into `CheckpointToken`/`CheckpointId`
          at ingress, preserving namespace evidence through the registry boundary.
          Preserve the current canonical emitted spelling; a general UUID parser
@@ -161,6 +169,11 @@ impl<H, O> ResidentSession<H, O> {
          retirement stays Unconfirmed; dead-scope observation alone is not a receipt.
          Same-session scope IDs/leases without the issued capability cannot authorize
          disposal, and the lifecycle cannot claim another execution's registry entry.
+         Preserve both existing controls:
+         `released_capture_preserves_two_admissions_until_last_lexical_share` and
+         `captured_haskell_binding_outlives_failed_parent_and_released_token_for_two_delayed_children`.
+         Verify sensitivity to both single-scope unification and lease-A-before-B
+         issuance; neither may pass the delayed-child lifetime contract.
      - `abandon_private_execution` and `settle_superseded_private_execution`
        take `&PrivateExecutionAdmission` and verify `execution.owner_stamp() == self.stamp`.
 2. **Actor (`exomonad/actor/src/resident_workbench.rs`)**:

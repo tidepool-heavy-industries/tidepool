@@ -4,6 +4,9 @@ The [concurrent frontier](../frontier-dispatch.md) and
 [current audit disposition](astra/frontier-audit-disposition.md) own current
 dispatch and review status. The older [checkpoint ledger](../wave-1-checkpoint.md)
 retains Wave-1 source and design context.
+The [latest lifetime corrections](astra/frontier-lifetime-corrections.md) clarify
+slot versus World custody, checkpoint token versus admitted-child custody, and
+the current compiler/actor review holds.
 Astra owns `reviews/astra/`; Argon owns `reviews/argon/`. Either may propose
 edits to EPIC/TASK after reading the latest file. Avoid concurrent writes to the
 same file; a reviewer-owned note is the safe default.

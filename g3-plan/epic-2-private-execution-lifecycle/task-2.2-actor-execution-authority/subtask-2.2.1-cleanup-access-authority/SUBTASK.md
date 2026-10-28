@@ -1,6 +1,6 @@
 # Subtask 2.2.1 — Restrict cleanup to this execution's resources
 
-Status: Draft; implementation paused. Parent: [task contract](../TASK.md).
+Status: Implementing; exact acceptance remains pending. Parent: [task contract](../TASK.md).
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Source anchors: c07fc9f467; use named functions after migration.
 
@@ -14,8 +14,13 @@ unless this parcel explicitly owns their migration.
 
 ## Replacement and deletion gate
 
-A5-04 + corrected R6: mint disposal at the actual detached snapshot and return
-`CapturedCheckpointScope` whose scope is derived from the retained capsule.
+Corrected capture lifetime: mint token root A, retain A to mint independently
+retained capsule B, then issue A's affine disposal authority, all inside the
+owning runtime capture operation. Return opaque `CapturedCheckpointScope` coupling
+both resources; A's disposal target is not derived from capsule B. Token release
+retires A while admitted children retain and remint from B. Lease-A-before-B
+issuance would make B depend on A and is forbidden by the lifetime contract.
+See the [source-audited correction](../../../reviews/astra/frontier-lifetime-corrections.md).
 Parse external checkpoint tokens once, preserving spelling/refusal semantics and
 registry-owned namespace/session/phase checks. Migrate the existing release/confirm
 retry owner. The HostInputCustody sum preserves mounted input, binding lease and
@@ -43,5 +48,6 @@ parent's other affected controls and compile changed test consumers. Record exac
 base/tip, commands, nonzero execution, deleted routes, logs and remaining scope
 in this directory. Review the first interface with one actual consumer before
 expanding migration. A parcel checkpoint does not accept its parent task while
-other legacy decision-makers remain. No tests are run during this planning pause.
+other legacy decision-makers remain. Preserve the parent's real delayed-child
+and capture-lifetime controls through this migration.
 
