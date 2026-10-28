@@ -3165,6 +3165,21 @@ impl PersistentSession {
         &self.scopes
     }
 
+    #[cfg(test)]
+    pub(super) fn exhaust_next_scope_public_visibility_budget(
+        &mut self,
+        remaining: u64,
+    ) -> ScopeId {
+        // Predict only an unissued numeric ID. The real issuer must mint this
+        // exact scope next; no live key or authority may be refreshed here.
+        let anticipated = self.scopes.clone().mint_isolated();
+        assert!(!self.scopes.is_live(anticipated));
+        assert!(!self.public_visibility_epochs.contains_key(&anticipated));
+        self.public_visibility_epochs
+            .insert(anticipated, u64::MAX.checked_sub(remaining).unwrap());
+        anticipated
+    }
+
     pub(super) fn advance_public_visibility(&mut self, scope: ScopeId) {
         let next = self
             .prepare_public_visibility_advance(scope)

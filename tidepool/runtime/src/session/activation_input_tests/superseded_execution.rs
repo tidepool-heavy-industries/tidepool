@@ -1780,3 +1780,102 @@ fn retired_source_host_cleanup_requires_exact_execution_and_reaps_unwind_drops()
         .with_open_source_admission(|| ())
         .is_err());
 }
+
+#[test]
+fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
+    for remaining in [1, 2, 3] {
+        let (_root, recipe, mut resident) = session(1900 + remaining);
+        let anticipated = resident
+            .state
+            .exhaust_next_scope_public_visibility_budget(remaining);
+        let execution = begin_fixture_execution(&mut resident);
+        let scope = execution.private_scope();
+        assert_eq!(
+            scope, anticipated,
+            "budget premise must precede real issuance"
+        );
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: scope,
+                ..resident.public_context()
+            })
+            .unwrap();
+        let carrier =
+            checked_text_host_carrier(&mut resident, &recipe, &execution, "epochBudgetInput");
+        let binding = SessionVarId::from_extract(carrier.binding().unwrap().var_id);
+        let before = resident.public_visibility_snapshot_in(scope).unwrap();
+        assert_eq!(before.epoch, u64::MAX - remaining);
+        let selected = |resident: &TestSession| {
+            resident
+                .state
+                .bindings()
+                .selected_source_instances_in(resident.state.scope_tree(), scope)
+                .into_iter()
+                .map(|lease| (lease.instance(), lease.value()))
+                .collect::<Vec<_>>()
+        };
+        let selected_before = selected(&resident);
+        let handles = resident.value_handle_count();
+        let result = source_action(&mut resident, |resident, settlement| {
+            resident.mount_private_visible_host_input(
+                &execution,
+                &carrier,
+                HostPayload::Text("epoch-boundary input"),
+                settlement,
+            )
+        });
+        if remaining < 3 {
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!("exhausted budget unexpectedly admitted a host binding"),
+            };
+            assert!(
+                matches!(
+                    error,
+                    ResidentError::Session(SessionError::RecoveryManifest { .. })
+                ),
+                "expected an owning budget refusal, got {error:?}"
+            );
+            let after = resident.public_visibility_snapshot_in(scope).unwrap();
+            assert_eq!(
+                after.epoch,
+                if remaining == 1 {
+                    before.epoch
+                } else {
+                    u64::MAX
+                }
+            );
+            assert_eq!(after.source_instances, before.source_instances);
+            assert_eq!(after.source_selection, before.source_selection);
+            assert_eq!(selected(&resident), selected_before);
+            assert!(resident.state.bindings().get(binding).is_none());
+            assert_eq!(execution.pending_host_count(), 0);
+            assert_eq!(resident.value_handle_count(), handles);
+        } else {
+            let mut lease = result.unwrap();
+            let installed = resident.public_visibility_snapshot_in(scope).unwrap();
+            assert_eq!(installed.epoch, u64::MAX - 1);
+            assert_ne!(installed.source_instances, before.source_instances);
+            assert_ne!(selected(&resident), selected_before);
+            assert!(resident.state.bindings().get(binding).is_some());
+            assert_eq!(execution.pending_host_count(), 1);
+            let selected_installed = selected(&resident);
+            let mounted_handles = resident.value_handle_count();
+            assert!(
+                mounted_handles > handles,
+                "native installation must own fresh roots"
+            );
+            resident
+                .retire_private_host_binding_lease(&mut lease)
+                .unwrap();
+            assert!(lease.write().is_none());
+            assert!(resident.state.bindings().get(binding).is_none());
+            assert_eq!(execution.pending_host_count(), 0);
+            let retired = resident.public_visibility_snapshot_in(scope).unwrap();
+            assert_eq!(retired.epoch, u64::MAX);
+            assert_eq!(retired.source_instances, installed.source_instances);
+            assert_eq!(selected(&resident), selected_installed);
+            assert_eq!(resident.value_handle_count(), mounted_handles - 1);
+        }
+    }
+}
