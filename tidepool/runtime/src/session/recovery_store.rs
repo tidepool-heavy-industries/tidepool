@@ -199,11 +199,17 @@ struct StoreConnection {
 struct NativeStorage {
     path: Arc<PathBuf>,
     database_id: [u8; 16],
-    physical_identity: (u64, u64),
+    physical_identity: PhysicalFileIdentity,
     connection: RefCell<StoreConnection>,
     transactions: Cell<u64>,
     block_writes: Cell<u64>,
     block_bytes: Cell<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PhysicalFileIdentity {
+    dev: u64,
+    ino: u64,
 }
 
 mod owner;
@@ -237,7 +243,10 @@ impl NativeStorage {
             .map_err(|error| store_error(path, StoreErrorKind::Storage, error))?;
         let physical_identity = file
             .metadata()
-            .map(|metadata| (metadata.dev(), metadata.ino()))
+            .map(|metadata| PhysicalFileIdentity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            })
             .map_err(|error| store_error(path, StoreErrorKind::Storage, error))?;
         drop(file);
         let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
@@ -306,7 +315,7 @@ impl NativeStorage {
     fn from_connection(
         path: &Path,
         database_id: [u8; 16],
-        physical_identity: (u64, u64),
+        physical_identity: PhysicalFileIdentity,
         connection: Connection,
     ) -> Result<Self, StoreError> {
         if self::physical_identity(path)? != physical_identity {
@@ -1069,7 +1078,7 @@ fn read_contract(path: &Path, connection: &Connection) -> Result<[u8; 16], Store
         .try_into()
         .map_err(|_| store_error(path, StoreErrorKind::Integrity, "invalid database identity"))
 }
-fn physical_identity(path: &Path) -> Result<(u64, u64), StoreError> {
+fn physical_identity(path: &Path) -> Result<PhysicalFileIdentity, StoreError> {
     let metadata = std::fs::metadata(path).map_err(|error| {
         store_error(
             path,
@@ -1088,7 +1097,10 @@ fn physical_identity(path: &Path) -> Result<(u64, u64), StoreError> {
             "run store pathname is not a regular file",
         ));
     }
-    Ok((metadata.dev(), metadata.ino()))
+    Ok(PhysicalFileIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
 }
 
 fn writer_configuration(path: &Path, connection: &Connection) -> Result<(), StoreError> {
