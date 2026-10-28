@@ -7021,20 +7021,31 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
         })
         .unwrap();
     let observation = tidepool_toolchain::timing::HostWorkObservation::new();
-    let (bound, compiled, reservation) = observation.scope(|| {
-        compile_checked_binding(
-            &mut resident,
-            &recipe,
-            "pendingPrivate <- pure (41 :: Int)",
-            execution.clone(),
-        )
+    let admitted = observation.scope(|| {
+        resident
+            .state
+            .capture_inspection_world_in(
+                execution.private_scope(),
+                &borrowed.base.source,
+                &execution.original_source().unwrap(),
+                |_| false,
+            )
+            .unwrap()
     });
+    assert!(!admitted.needs_source_capture());
+    drop(admitted);
     assert!(
         observation
             .snapshot()
             .get(tidepool_toolchain::timing::HostWorkCounter::WorldBorrowHit)
             > 0,
-        "private compilation reuses the actual published World"
+        "private inspection borrows the actual published World"
+    );
+    let (bound, compiled, reservation) = compile_checked_binding(
+        &mut resident,
+        &recipe,
+        "pendingPrivate <- pure (41 :: Int)",
+        execution.clone(),
     );
     let public_before = resident
         .public_visibility_snapshot_in(execution.public_scope())

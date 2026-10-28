@@ -623,15 +623,18 @@ async fn two_checkpoint_children_remint_after_workspace_wait_token_release_and_i
     let mut fixture = CaptureFixture::new(184, 0).await;
     let issuer = fixture.parent("checkpoint-issuer").await;
     let (token, scope) = fixture.checkpoint(&issuer, None).await;
-    let launcher = fixture.parent("shared-launcher").await;
-    // This binding belongs to the launcher and must not replace the issuer snapshot.
-    assert_committed(
-        &run_host_cell(launcher.clone(), "let capturedValue = 900 :: Int".into()).await,
-    );
+    let first_launcher = fixture.parent("first-launcher").await;
+    let second_launcher = fixture.parent("second-launcher").await;
+    let observer = fixture.parent("checkout-observer").await;
     let mut calls = FuturesUnordered::new();
-    for label in ["first", "second"] {
+    for (label, launcher) in [("first", first_launcher), ("second", second_launcher)] {
+        // Each caller has one pending cell, so their publication bases remain
+        // independent while both children wait on workspace preparation.
+        assert_committed(
+            &run_host_cell(launcher.clone(), "let capturedValue = 900 :: Int".into()).await,
+        );
         calls.push(tokio::spawn(run_host_cell_with_context(
-            launcher.clone(),
+            launcher,
             reader_source(&token, label, "Core.ActorOwned"),
             Some(exomonad_tool::ToolInvocationContext::external(
                 "capture-fixture".into(),
@@ -656,7 +659,7 @@ async fn two_checkpoint_children_remint_after_workspace_wait_token_release_and_i
     .await;
     assert_ne!(first_workspace, second_workspace);
     assert!(calls.iter().all(|call| !call.is_finished()));
-    assert_committed(&run_host_cell(launcher.clone(), "pure (42 :: Int)".into()).await);
+    assert_committed(&run_host_cell(observer, "pure (42 :: Int)".into()).await);
     assert!(calls.iter().all(|call| !call.is_finished()));
     fixture.release_checkpoint(&token, scope).await;
     let stopped = issuer
