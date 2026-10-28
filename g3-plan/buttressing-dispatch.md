@@ -17,8 +17,31 @@ Five worker controls passed and owning/direct consumer targets compiled. Broader
 custody remains distinct; only the selected index/import relation is consolidated.
 Exact review and evidence are in `p01/independent-review.md` and `p01/handoff.json`
 beneath the evidence root above. Joined runtime verification is being prepared;
-worker passes are not relabelled as joined execution. P02 source review and a
-separate correction to its pre-existing boxed-error test remain in progress.
+worker passes are not relabelled as joined execution.
+
+P02 candidate `37fc19a93b567d8abf7e8cfa75793fb3453543fb` passed direct and
+independent review: eight relevant worker controls passed. Its separate
+test-only fix `78f3120c669952626651f9f50d7f42de3f38f893` passed the formerly
+failing boxed-source control (1/1); the earlier failure remains retained. Both
+are joined at `29ba315d04b23e96d8974a6bd7b7f801b349aaf0`, with P01 and checked
+child transport. The existing P01 checkout owns joined compilation and the
+produced-prefix, settled-output demand, Green child and source-chain controls.
+Independent joined source review runs concurrently. No joined execution pass
+is claimed yet.
+
+P05 production proposals remain bounded review candidates. The two actor items
+belong to Foundation 3's single writer. The explicit `Error::source()` regression
+assertion currently checks the pinned boxed concrete source; it does not change
+production error APIs or establish a preferred downcast pattern. The note's
+claim that the original test was never executed has not been established.
+
+Resource admission correction: the installed `swarm-build` was read directly
+and is cgroup-only; current `docs/swarm-builds.md` requires measured headroom.
+The 100 GiB floor belongs to the staged prospective reservation policy, not
+this installed launcher. At 106809090048 free bytes and roughly 34 GB in
+build.slice, the coordinator released one warm phase build, with joined Rust
+checks sequenced afterward. No admission refusal, override or cache deletion
+occurred; before/after growth is retained by the executing workers.
 
 P01 owns only `tidepool/toolchain/src/checked_cell.rs`,
 `tidepool/toolchain/src/declaration_context/source_admission.rs`, and
