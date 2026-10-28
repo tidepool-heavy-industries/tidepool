@@ -1749,12 +1749,13 @@ struct RuntimeCellDeclarations {
 
 struct RuntimeWorldCellInputs {
     reservation: Arc<tidepool_toolchain::cell_plan::CompilerWorldCellReservation>,
-    _operand: Option<Arc<RuntimeWorldCellOperand>>,
     preparation: Option<Arc<PrivatePreparationSnapshot>>,
     private_key: super::persistent::CompileViewKey,
     source: Arc<super::GenerationArtifactReference>,
     /// Original A is independent of the separately captured receiving target B.
     original_source: Arc<RuntimeOriginalSource>,
+    // The operand's binding custody outlives source and private preparation release.
+    _operand: Option<Arc<RuntimeWorldCellOperand>>,
 }
 
 /// The purpose retained by an actual World cell reservation.
@@ -6765,11 +6766,11 @@ impl PersistentSession {
             },
             compiler_basis: RuntimeWorldCellInputs {
                 reservation,
-                _operand: operand,
                 preparation,
                 private_key,
                 source,
                 original_source,
+                _operand: operand,
             },
             digest,
         }))

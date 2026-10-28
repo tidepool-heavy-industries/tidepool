@@ -1650,9 +1650,10 @@ impl Default for SessionRunContext {
 #[derive(Debug)]
 pub struct RootCustody {
     handle: Option<ValueHandle>,
-    cleanup: CustodyLease,
     provenance: Arc<ProgramProvenance>,
     child_borrow: Option<ChildCallbackCustody>,
+    // Native release-producing fields must drop before the final custody notification.
+    cleanup: CustodyLease,
 }
 
 // Custody must remain exclusive.
@@ -1674,7 +1675,6 @@ static_assertions::assert_not_impl_any!(RequestReceiverEntry: Clone, Copy);
 /// arbitrary type string and an unrelated value handle.
 #[derive(Debug)]
 pub struct RuntimeActivationInput {
-    custody: RootCustody,
     original_source: Arc<super::RuntimeOriginalSource>,
     site: u64,
     input_type: String,
@@ -1684,6 +1684,8 @@ pub struct RuntimeActivationInput {
     original_execution: Arc<tidepool_toolchain::declaration_join::OriginalExecutionEvidence>,
     renderer_owner: Arc<OriginalDisplayOwner>,
     progress_type_witness: Option<Arc<tidepool_toolchain::checked_cell::CanonicalInputTypeWitness>>,
+    // Retain machine custody through source and renderer release.
+    custody: RootCustody,
 }
 
 static_assertions::assert_not_impl_any!(RuntimeActivationInput: Clone, Copy);
@@ -1777,13 +1779,14 @@ static_assertions::assert_not_impl_any!(RuntimeResultParcel: Clone, Copy);
 
 /// One affine original input paired with a fresh type-interface reservation.
 pub struct RuntimeActivationInputAdmission {
-    input: RuntimeActivationInput,
     reservation: Arc<super::RuntimeBindingInterfaceReservation>,
     run_context: SessionRunContext,
     private: Option<(
         Arc<super::PrivateExecutionAdmission>,
         Arc<super::PrivatePreparationSnapshot>,
     )>,
+    // Private preparation can release native source work before the input drops.
+    input: RuntimeActivationInput,
 }
 
 impl RuntimeActivationInputAdmission {
@@ -2358,9 +2361,9 @@ impl RootCustody {
     ) -> Self {
         RootCustody {
             handle: Some(handle),
-            cleanup: CustodyLease::new(cleanup),
             provenance,
             child_borrow: None,
+            cleanup: CustodyLease::new(cleanup),
         }
     }
 
@@ -2395,9 +2398,9 @@ impl RootCustody {
         };
         CustodyTransfer {
             handle,
-            cleanup: self.cleanup.clone(),
             provenance: Arc::clone(&self.provenance),
             committed: false,
+            cleanup: self.cleanup.clone(),
         }
     }
 }
@@ -2475,8 +2478,9 @@ pub struct PreparedStartupEntry {
     admitted: super::PublicVisibilitySnapshot,
     realm: RealmId,
     cleanup: Arc<CustodyCleanup>,
-    _lease: BindingLease,
     compile_identity: StartupCompileIdentity,
+    // Drop queues the program, then provenance releases, before custody signals.
+    _lease: BindingLease,
 }
 
 #[derive(Debug)]
@@ -2513,9 +2517,10 @@ enum StartupInput<'a> {
 /// Neither a scope description nor a raw TurnCode can construct this capsule.
 #[must_use]
 pub struct PreparedSourceStartupEntry {
-    entry: PreparedStartupEntry,
     installation_scope: Arc<super::RuntimeLexicalScopeLease>,
     original_source: Arc<super::RuntimeOriginalSource>,
+    // Source and installation release must precede the entry's final custody drop.
+    entry: PreparedStartupEntry,
 }
 
 impl PreparedSourceStartupEntry {
@@ -2674,9 +2679,10 @@ impl std::fmt::Debug for CustodyCleanup {
 
 struct CustodyTransfer {
     handle: ValueHandle,
-    cleanup: CustodyLease,
     provenance: Arc<ProgramProvenance>,
     committed: bool,
+    // Both rollback and commit release provenance before notifying zero custody.
+    cleanup: CustodyLease,
 }
 
 impl CustodyTransfer {
@@ -4803,10 +4809,10 @@ where
             ),
         }?;
         Ok(RuntimeActivationInputAdmission {
-            input,
             reservation,
             run_context: self.run_context,
             private: private.map(|(execution, snapshot)| (execution.clone(), snapshot.clone())),
+            input,
         })
     }
 
@@ -6116,7 +6122,6 @@ where
             .live_payload_handle_owned_by(hole.cont_id(), realm)?
             .ok_or_else(invalid)?;
         Ok(RuntimeActivationInput {
-            custody,
             original_source,
             site,
             input_type,
@@ -6126,6 +6131,7 @@ where
             original_execution,
             renderer_owner,
             progress_type_witness,
+            custody,
         })
     }
 
@@ -8992,9 +8998,9 @@ where
             installation_scope.scope(),
         )?;
         Ok(PreparedSourceStartupEntry {
-            entry,
             installation_scope,
             original_source: origin.0,
+            entry,
         })
     }
 
@@ -9053,8 +9059,8 @@ where
             admitted,
             realm: self.run_context.resource_scope,
             cleanup: Arc::clone(&self.custody_cleanup),
-            _lease: self.lease_bindings(&[]),
             compile_identity,
+            _lease: self.lease_bindings(&[]),
         })
     }
 
@@ -11041,10 +11047,18 @@ mod custody_release_tests {
 
     #[test]
     fn final_external_lease_is_released_before_its_cleanup_notification() {
-        for mode in 0..4 {
+        for mode in 0..5 {
             let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
             let cleanup = Arc::clone(&session.custody_cleanup);
-            let provenance = Arc::new(ProgramProvenance::default());
+            let lexical = session.mint_isolated_scope_with_lease().unwrap();
+            let source = lexical.original_source().clone();
+            let released_source = Arc::downgrade(&source);
+            let mut provenance = ProgramProvenance::default();
+            Arc::make_mut(&mut provenance.original_sources.sites)
+                .insert(17, RuntimeSourceOrigin::Known(source));
+            let provenance = Arc::new(provenance);
+            drop(lexical);
+            session.state.reap_admission_leases();
             let action: Box<dyn FnOnce() + Send> = match mode {
                 0 => {
                     let token = RootCustody::new(ValueHandle(1), cleanup.clone(), provenance);
@@ -11059,13 +11073,20 @@ mod custody_release_tests {
                         Box::new(move || drop(transfer))
                     }
                 }
-                _ => {
+                3 => {
+                    drop(provenance);
                     let token = session.lease_bindings(&[]);
+                    Box::new(move || drop(token))
+                }
+                _ => {
+                    let token = RootCustody::new(ValueHandle(1), cleanup.clone(), provenance);
+                    let token = token.into_transfer().into_custody();
                     Box::new(move || drop(token))
                 }
             };
             drop(cleanup);
             assert_eq!(session.outstanding_custody(), 1);
+            assert_eq!(released_source.strong_count(), usize::from(mode != 3));
             let (notification, observing) = std::sync::mpsc::sync_channel(0);
             let (checked, after_check) = std::sync::mpsc::sync_channel(0);
             let after_check = Mutex::new(after_check);
@@ -11083,11 +11104,16 @@ mod custody_release_tests {
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .unwrap();
             let outstanding = session.outstanding_custody();
+            let source_released = released_source.upgrade().is_none();
             let queued_roots = session.custody_cleanup.abandoned.lock().len();
             let queued_bindings = session.custody_cleanup.binding_leases.lock().len();
             checked.send(()).unwrap();
             dropping.join().unwrap();
             assert_eq!(outstanding, 0, "release mode {mode}");
+            assert!(
+                source_released,
+                "source release precedes notification, mode {mode}"
+            );
             assert_eq!(
                 queued_roots, 0,
                 "notification permits draining queued roots"
@@ -13993,6 +14019,83 @@ mod authored_publication_tests {
     }
 
     #[test]
+    fn startup_source_release_precedes_final_custody_notification() {
+        for mode in 0..3 {
+            let (_root, mut session) = startup_session();
+            let mut entry = session
+                .prepare_startup_entry_installed(
+                    startup_code(false),
+                    StartupCompileIdentity::Fixture,
+                )
+                .unwrap();
+            let program = entry.program.unwrap();
+            let lexical = session.mint_isolated_scope_with_lease().unwrap();
+            let source = lexical.original_source().clone();
+            let released_source = Arc::downgrade(&source);
+            let action: Box<dyn FnOnce() + Send> = if mode == 0 {
+                Arc::make_mut(&mut Arc::make_mut(&mut entry.provenance).original_sources.sites)
+                    .insert(17, RuntimeSourceOrigin::Known(source));
+                drop(lexical);
+                Box::new(move || drop(entry))
+            } else {
+                let entry = PreparedSourceStartupEntry {
+                    installation_scope: lexical,
+                    original_source: source,
+                    entry,
+                };
+                if mode == 1 {
+                    Box::new(move || drop(entry))
+                } else {
+                    Box::new(move || {
+                        let mut destination =
+                            TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
+                        assert!(matches!(
+                            tidepool_testing::with_settlement(|settlement| {
+                                destination.run_source_startup_entry(entry, settlement)
+                            }),
+                            Err(ResidentError::StaleStartupEntry)
+                        ));
+                    })
+                }
+            };
+            assert_eq!(session.outstanding_custody(), 1);
+            assert!(released_source.upgrade().is_some());
+            let (notification, observing) = std::sync::mpsc::sync_channel(0);
+            let (checked, after_check) = std::sync::mpsc::sync_channel(0);
+            let after_check = Mutex::new(after_check);
+            session.set_custody_cleanup_notifier(Arc::new(move || {
+                notification.send(()).unwrap();
+                after_check
+                    .lock()
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+            }));
+            let dropping = std::thread::spawn(action);
+            observing
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let source_released = released_source.upgrade().is_none();
+            let queued_programs = session.custody_cleanup.startup_entries.lock().len();
+            let outstanding = session.outstanding_custody();
+            checked.send(()).unwrap();
+            dropping.join().unwrap();
+            assert!(
+                source_released,
+                "source release precedes notification, mode {mode}"
+            );
+            assert_eq!(
+                queued_programs, 1,
+                "native release is already queued, mode {mode}"
+            );
+            assert_eq!(outstanding, 0);
+            assert!(
+                !session.state.require_prepared().unwrap().unpin(program),
+                "notification permits draining the original native install pin"
+            );
+        }
+    }
+
+    #[test]
     fn startup_clone_unwind_releases_only_its_original_install_and_source_admission() {
         struct PanicCloneOutput;
         impl Clone for PanicCloneOutput {
@@ -14043,8 +14146,8 @@ mod authored_publication_tests {
                 .unwrap(),
             realm: RealmId::ROOT,
             cleanup: Arc::clone(&session.custody_cleanup),
-            _lease: session.lease_bindings(&[]),
             compile_identity: StartupCompileIdentity::Fixture,
+            _lease: session.lease_bindings(&[]),
         };
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tidepool_testing::with_settlement(|settlement| {
