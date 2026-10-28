@@ -30133,6 +30133,83 @@ pub(crate) mod request_tests {
     }
 
     #[test]
+    fn pure_continuation_keeps_world_and_runtime_source_gates_lazy() {
+        use super::generation_admission::{BootstrapWorld, GenerationDependency, SourceDependency};
+        for kind in 0..3 {
+            let (mut session, _root) = bare_session_at(tidepool_repr::SessionId(880 + kind));
+            let parent_scope = session.mint_notebook_scope_with_lease(None).unwrap();
+            let parent = GenerationDependency::new(
+                crate::ActorRef::first(crate::ActorId(880)),
+                tidepool_runtime::session::NotebookGenerationId::INITIAL,
+                crate::CheckpointSourceLayer::default(),
+                &parent_scope,
+                None,
+            );
+            let scope = session
+                .mint_notebook_scope_with_lease((kind == 2).then(|| parent.runtime_lease().clone()))
+                .unwrap();
+            let target = GenerationDependency::new(
+                crate::ActorRef::first(crate::ActorId(881)),
+                tidepool_runtime::session::NotebookGenerationId::INITIAL,
+                crate::CheckpointSourceLayer::default(),
+                &scope,
+                (kind == 2).then(|| parent.clone()),
+            );
+            let dependency = match kind {
+                0 => SourceDependency::Generation(target.clone()),
+                1 => SourceDependency::World(BootstrapWorld::new(None)),
+                _ => SourceDependency::World(BootstrapWorld::new(Some(parent))),
+            };
+            session
+                .set_run_context(tidepool_runtime::session::SessionRunContext {
+                    lexical_scope: scope.scope(),
+                    ..tidepool_runtime::session::SessionRunContext::ROOT
+                })
+                .unwrap();
+            dependency
+                .adopt_final_scope(&mut session, scope.scope())
+                .unwrap();
+            let observe_idle = || {
+                for lease in [&parent_scope, &scope] {
+                    let fence = lease.source_admission().fence_if_idle().unwrap();
+                    assert_eq!(fence.pending_claims(), 0);
+                    assert_eq!(fence.unconfirmed_claims(), 0);
+                    fence
+                        .reopen_with(lease.original_source(), |reopen| {
+                            reopen.commit();
+                            Ok::<_, ()>(())
+                        })
+                        .unwrap()
+                        .unwrap();
+                }
+                match &dependency {
+                    SourceDependency::Generation(generation) => {
+                        let fence = generation.fence().unwrap();
+                        assert_eq!(fence.pending_claims(), 0);
+                        fence.reopen().unwrap();
+                    }
+                    SourceDependency::World(world) => {
+                        world.begin_publication(&target).unwrap().refused()
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            let services = crate::capabilities::WorkbenchServices::new();
+            let owner = services.with_compiler_owner(CompilerCloseOwner::ActorLifecycle(
+                crate::RetainedActorExit::new(),
+            ));
+            crate::termination::CompilerWorkTicket::run_source_transaction(
+                &mut session,
+                owner.admit_continuation().unwrap(),
+                &dependency,
+                |_, _| observe_idle(),
+            )
+            .unwrap();
+            observe_idle();
+        }
+    }
+
+    #[test]
     fn joined_continuation_binding_keeps_all_source_worlds_uncertain_at_end() {
         use super::generation_admission::{
             BootstrapWorld, GenerationAdmissionError, GenerationDependency, SourceDependency,

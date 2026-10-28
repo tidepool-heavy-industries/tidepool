@@ -357,44 +357,89 @@ impl Drop for RuntimeSourceClaim {
     }
 }
 
+/// Affine custody for one source action. Gate identity does not replace the
+/// exact original and lexical-target facts retained by that action.
+#[derive(Default)]
+struct AdmittedSourceAction {
+    claims: Vec<RuntimeSourceClaim>,
+    sources: Vec<Arc<super::RuntimeOriginalSource>>,
+    targets: Vec<Arc<super::RuntimeLexicalScopeLease>>,
+}
+
+impl AdmittedSourceAction {
+    /// Called under the canonical issuer reads. Refusal or unwind drops only
+    /// this delta; an existing admitted action remains unchanged.
+    fn stage_extension(
+        &self,
+        sources: &[Arc<super::RuntimeOriginalSource>],
+        targets: &[Arc<super::RuntimeLexicalScopeLease>],
+    ) -> Result<Self, SourceAdmissionError> {
+        let mut delta = Self::default();
+        for source in sources {
+            let gate = source.source_admission();
+            if !self
+                .claims
+                .iter()
+                .chain(&delta.claims)
+                .any(|claim| claim.owner.same_owner(gate))
+            {
+                delta.claims.push(gate.admit_local()?);
+            }
+            if !self.sources.iter().any(|held| Arc::ptr_eq(held, source)) {
+                delta.sources.push(source.clone());
+            }
+        }
+        for target in targets {
+            if !self.targets.iter().any(|held| Arc::ptr_eq(held, target)) {
+                delta.targets.push(target.clone());
+            }
+        }
+        Ok(delta)
+    }
+
+    /// Commit only after the caller's final canonical validation. Prepare all
+    /// allocation before moving any claim or fact into the existing action.
+    fn commit_extension(&mut self, mut delta: Self) {
+        self.claims.reserve(delta.claims.len());
+        self.sources.reserve(delta.sources.len());
+        self.targets.reserve(delta.targets.len());
+        #[cfg(test)]
+        tests::source_action_before_commit();
+        self.claims.append(&mut delta.claims);
+        self.sources.append(&mut delta.sources);
+        self.targets.append(&mut delta.targets);
+    }
+
+    fn retain_unconfirmed(self) {
+        for source in &self.sources {
+            source.retain_unconfirmed_source_custody();
+        }
+        for target in &self.targets {
+            target.retain_unconfirmed_source_custody();
+        }
+        for claim in self.claims {
+            claim.retain_unconfirmed();
+        }
+    }
+}
+
 /// One actual source action retains every exact ancestor even when scopes
 /// share a gate. Issued only by a validated canonical lexical lease.
 pub struct RuntimeSourceLeaseClaim {
-    claims: Vec<RuntimeSourceClaim>,
-    sources: Vec<Arc<super::RuntimeOriginalSource>>,
-    leases: Vec<Arc<super::RuntimeLexicalScopeLease>>,
+    action: AdmittedSourceAction,
 }
 impl RuntimeSourceLeaseClaim {
     pub(super) fn admit(
         sources: &[Arc<super::RuntimeOriginalSource>],
         leases: &[Arc<super::RuntimeLexicalScopeLease>],
     ) -> Result<Self, SourceAdmissionError> {
-        let mut gates: Vec<RuntimeSourceAdmission> = Vec::new();
-        let mut claims = Vec::new();
-        for source in sources {
-            let gate = source.source_admission();
-            if !gates.iter().any(|held| held.same_owner(gate)) {
-                claims.push(gate.admit_local()?);
-                gates.push(gate.clone());
-            }
-        }
         Ok(Self {
-            claims,
-            sources: sources.to_vec(),
-            leases: leases.to_vec(),
+            action: AdmittedSourceAction::default().stage_extension(sources, leases)?,
         })
     }
 
     pub fn retain_unconfirmed(self) {
-        for source in &self.sources {
-            source.retain_unconfirmed_source_custody();
-        }
-        for lease in &self.leases {
-            lease.retain_unconfirmed_source_custody();
-        }
-        for claim in self.claims {
-            claim.retain_unconfirmed();
-        }
+        self.action.retain_unconfirmed();
     }
 
     /// Transfer this actual admitted action into publication custody. A
@@ -403,13 +448,14 @@ impl RuntimeSourceLeaseClaim {
         let witness = Arc::new(PublicationClaimWitness {
             active: std::sync::atomic::AtomicBool::new(true),
             gates: self
+                .action
                 .claims
                 .iter()
                 .map(|claim| claim.owner.clone())
                 .collect(),
         });
         RuntimeSourcePublicationPrerequisite {
-            claim: Some(self),
+            action: Some(self.action),
             witness,
         }
     }
@@ -418,7 +464,7 @@ impl RuntimeSourceLeaseClaim {
 /// Publication retains its exact admitted prerequisite action until settlement.
 /// A weak observation of this owner cannot retain or recreate the action.
 pub struct RuntimeSourcePublicationPrerequisite {
-    claim: Option<RuntimeSourceLeaseClaim>,
+    action: Option<AdmittedSourceAction>,
     witness: Arc<PublicationClaimWitness>,
 }
 
@@ -430,8 +476,8 @@ struct PublicationClaimWitness {
 impl RuntimeSourcePublicationPrerequisite {
     pub fn retain_unconfirmed(mut self) {
         self.revoke();
-        if let Some(claim) = self.claim.take() {
-            claim.retain_unconfirmed();
+        if let Some(action) = self.action.take() {
+            action.retain_unconfirmed();
         }
     }
 
@@ -956,6 +1002,16 @@ mod tests {
     use crate::session::{PersistentSession, SessionError};
     use proptest::prelude::*;
 
+    thread_local! {
+        static PANIC_BEFORE_SOURCE_ACTION_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn source_action_before_commit() {
+        PANIC_BEFORE_SOURCE_ACTION_COMMIT.with(|fault| {
+            assert!(!fault.replace(false), "source action delta commit fault");
+        });
+    }
+
     #[test]
     fn unpublished_notebook_abandonment_closes_source_before_first_installer() {
         let mut session = PersistentSession::new(None, 1024);
@@ -1060,6 +1116,384 @@ mod tests {
             .unwrap();
         drop(reopened);
         assert!(first_lease.admit_source().is_ok());
+    }
+
+    #[test]
+    fn transaction_extension_refusal_preserves_prior_action_and_hook() {
+        for refuse_first_hook in [false, true] {
+            let mut session = PersistentSession::new(None, 1024);
+            let original_lease = session.mint_notebook_scope_with_lease(None).unwrap();
+            let original = original_lease.original_source().clone();
+            let target = session.mint_notebook_scope_with_lease(None).unwrap();
+            let target_gate = target.source_admission().clone();
+            let target_observation = Arc::downgrade(&target);
+            let delta_parent = session.mint_notebook_scope_with_lease(None).unwrap();
+            let delta_target = session
+                .mint_notebook_scope_with_lease(Some(delta_parent.clone()))
+                .unwrap();
+            let late_fence = delta_target.source_admission().fence().unwrap();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hook_calls = calls.clone();
+            let hook: SourceAdmissionHook = Arc::new(move || {
+                let call = hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if refuse_first_hook && call == 0 {
+                    Err(SourceAdmissionError::BootstrapUnavailable)
+                } else {
+                    Ok(())
+                }
+            });
+            let expected_calls = if refuse_first_hook { 2 } else { 1 };
+            let sink_observation = std::cell::RefCell::new(None);
+            let settled = original
+                .with_source_compiler_transaction(
+                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                    crate::CompilerTransactionCancellation::new(),
+                    Some(hook),
+                    |close| {
+                        let released = target_observation.upgrade().is_none();
+                        let pending = target_gate
+                            .fence_if_idle()
+                            .map(|fence| fence.pending_claims());
+                        *sink_observation.borrow_mut() = Some((close, released, pending));
+                    },
+                    |transaction, _| {
+                        let first = transaction.admit(Some(target.clone()));
+                        if refuse_first_hook {
+                            assert_eq!(first, Err(SourceAdmissionError::BootstrapUnavailable));
+                            let idle = target.source_admission().fence_if_idle().unwrap();
+                            idle.reopen(target.original_source()).unwrap();
+                            transaction.admit(Some(target.clone())).unwrap();
+                        } else {
+                            first.unwrap();
+                        }
+                        drop(target);
+                        assert!(matches!(
+                            original.source_admission().fence_if_idle(),
+                            Err(SourceAdmissionError::BootstrapBusy {
+                                claims: 1,
+                                unconfirmed: 0
+                            })
+                        ));
+                        assert!(matches!(
+                            transaction.admit(Some(delta_target.clone())),
+                            Err(SourceAdmissionError::Closed { scope, .. })
+                                if scope == delta_target.scope()
+                        ));
+                        // The independent gate/fence owner observes the whole
+                        // refused delta released, while the prior action stays busy.
+                        let idle = delta_parent.source_admission().fence_if_idle().unwrap();
+                        assert_eq!(idle.pending_claims(), 0);
+                        idle.reopen(delta_parent.original_source()).unwrap();
+                        assert_eq!(late_fence.pending_claims(), 0);
+                        assert!(matches!(
+                            target_gate.fence_if_idle(),
+                            Err(SourceAdmissionError::BootstrapBusy {
+                                claims: 1,
+                                unconfirmed: 0
+                            })
+                        ));
+                        assert!(target_observation.upgrade().is_some());
+                        assert_eq!(
+                            calls.load(std::sync::atomic::Ordering::SeqCst),
+                            expected_calls
+                        );
+                        late_fence.reopen(delta_target.original_source()).unwrap();
+                        transaction.admit(Some(delta_target.clone())).unwrap();
+                        transaction.admit(None).unwrap();
+                        assert_eq!(
+                            calls.load(std::sync::atomic::Ordering::SeqCst),
+                            expected_calls
+                        );
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                settled.close(),
+                &crate::CompilerTransactionClose::NotStarted
+            );
+            let (close, released, pending) = sink_observation.into_inner().unwrap();
+            assert_eq!(close, crate::CompilerTransactionClose::NotStarted);
+            assert!(released);
+            assert_eq!(pending, Ok(0));
+        }
+    }
+
+    #[test]
+    fn transaction_extension_unwind_drops_only_staged_delta_custody() {
+        let mut session = PersistentSession::new(None, 1024);
+        let original_lease = session.mint_notebook_scope_with_lease(None).unwrap();
+        let original = original_lease.original_source().clone();
+        let prior = session.mint_notebook_scope_with_lease(None).unwrap();
+        let prior_gate = prior.source_admission().clone();
+        let prior_observation = Arc::downgrade(&prior);
+        let delta_parent = session.mint_notebook_scope_with_lease(None).unwrap();
+        let delta_target = session
+            .mint_notebook_scope_with_lease(Some(delta_parent.clone()))
+            .unwrap();
+        let delta_observation = Arc::downgrade(&delta_target);
+        let sink_observation = std::cell::RefCell::new(None);
+        let settled = original
+            .with_source_compiler_transaction(
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                crate::CompilerTransactionCancellation::new(),
+                None,
+                |close| {
+                    *sink_observation.borrow_mut() = Some((
+                        close,
+                        prior_observation.upgrade().is_none(),
+                        delta_observation.upgrade().is_none(),
+                    ));
+                },
+                |transaction, _| {
+                    transaction.admit(Some(prior)).unwrap();
+                    PANIC_BEFORE_SOURCE_ACTION_COMMIT.with(|fault| fault.set(true));
+                    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        transaction.admit(Some(delta_target.clone()))
+                    }));
+                    assert!(unwind.is_err());
+                    for lease in [&delta_parent, &delta_target] {
+                        let idle = lease.source_admission().fence_if_idle().unwrap();
+                        assert_eq!(idle.pending_claims(), 0);
+                        idle.reopen(lease.original_source()).unwrap();
+                    }
+                    drop(delta_target);
+                    assert!(delta_observation.upgrade().is_none());
+                    assert!(matches!(
+                        prior_gate.fence_if_idle(),
+                        Err(SourceAdmissionError::BootstrapBusy {
+                            claims: 1,
+                            unconfirmed: 0
+                        })
+                    ));
+                    assert!(prior_observation.upgrade().is_some());
+                    transaction.admit(None).unwrap();
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            settled.close(),
+            &crate::CompilerTransactionClose::NotStarted
+        );
+        let (close, prior_released, delta_released) = sink_observation.into_inner().unwrap();
+        assert_eq!(close, crate::CompilerTransactionClose::NotStarted);
+        assert!(prior_released && delta_released);
+    }
+
+    #[test]
+    fn shared_gate_actions_retain_distinct_originals_and_targets() {
+        for compiler in [false, true] {
+            let mut session = PersistentSession::new(None, 1024);
+            let parent = session.mint_notebook_scope_with_lease(None).unwrap();
+            let first_scope = session.mint_scope(parent.scope()).unwrap();
+            let first = session.adopt_initial_notebook_scope(first_scope).unwrap();
+            let second_scope = session.mint_scope(parent.scope()).unwrap();
+            let second = session.adopt_initial_notebook_scope(second_scope).unwrap();
+            assert!(!Arc::ptr_eq(
+                first.original_source(),
+                second.original_source()
+            ));
+            assert!(first
+                .source_admission()
+                .same_owner(second.source_admission()));
+            let first_source = Arc::downgrade(first.original_source());
+            let second_source = Arc::downgrade(second.original_source());
+            let first_target = Arc::downgrade(&first);
+            let second_target = Arc::downgrade(&second);
+            if compiler {
+                let original = parent.original_source().clone();
+                let close_observation = std::cell::Cell::new(None);
+                let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = original.with_source_compiler_transaction(
+                        tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                        crate::CompilerTransactionCancellation::new(),
+                        None,
+                        |close| {
+                            close_observation.set(Some((
+                                close,
+                                parent.source_admission().0.state.lock().unconfirmed,
+                            )));
+                        },
+                        |transaction, _| -> () {
+                            transaction.admit(Some(first)).unwrap();
+                            transaction.admit(Some(second)).unwrap();
+                            panic!("admitted shared-gate targets unwind");
+                        },
+                    );
+                }));
+                assert!(unwind.is_err());
+                assert_eq!(
+                    close_observation.take(),
+                    Some((crate::CompilerTransactionClose::NotStarted, 1))
+                );
+            } else {
+                // Source-only issuance isolates original custody from target
+                // custody: no lexical target can accidentally keep either alive.
+                let claim = super::super::RuntimeOriginalSource::with_sources_and_targets(
+                    [
+                        first.original_source().clone(),
+                        second.original_source().clone(),
+                    ],
+                    [],
+                    RuntimeSourceLeaseClaim::admit,
+                )
+                .unwrap();
+                drop(first);
+                drop(second);
+                assert!(first_target.upgrade().is_none());
+                assert!(second_target.upgrade().is_none());
+                claim.retain_unconfirmed();
+            }
+            session.reap_admission_leases();
+            let fence = parent.source_admission().fence().unwrap();
+            assert_eq!(fence.unconfirmed_claims(), 1);
+            assert!(first_source.upgrade().is_some());
+            assert!(second_source.upgrade().is_some());
+            if compiler {
+                assert!(first_target.upgrade().is_some());
+                assert!(second_target.upgrade().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_origin_refuses_without_waiting_for_inflight_hook() {
+        let mut session = PersistentSession::new(None, 1024);
+        let source = session.mint_notebook_scope_with_lease(None).unwrap();
+        let target = session.mint_notebook_scope_with_lease(None).unwrap();
+        let alias = Arc::new(Mutex::new(
+            None::<std::sync::Weak<RuntimeSourceCompilerTransaction>>,
+        ));
+        let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_alias = alias.clone();
+        let hook_observed = observed.clone();
+        let hook: SourceAdmissionHook = Arc::new(move || {
+            let transaction = hook_alias.lock().as_ref().unwrap().upgrade().unwrap();
+            let (sent, received) = std::sync::mpsc::sync_channel(1);
+            let foreign = std::thread::spawn(move || {
+                let _ = sent.send(transaction.admit(None));
+            });
+            let result = received.recv_timeout(std::time::Duration::from_secs(3));
+            hook_observed.store(
+                matches!(&result, Ok(Err(SourceAdmissionError::ForeignTransaction))),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            // A failed timing oracle must release this hook's state lock,
+            // allowing the foreign caller to finish instead of deadlocking.
+            if result.is_ok() {
+                foreign.join().unwrap();
+            }
+            Ok(())
+        });
+        let settled = run_source_compiler_transaction(
+            source.original_source().clone(),
+            None,
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            Some(hook),
+            |_| {},
+            |transaction, _| {
+                *alias.lock() = Some(Arc::downgrade(&transaction));
+                transaction.admit(Some(target)).unwrap();
+                assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            settled.close(),
+            &crate::CompilerTransactionClose::NotStarted
+        );
+    }
+
+    #[test]
+    fn transaction_settlement_releases_before_sink_and_closes_live_origin_alias() {
+        for settle_while_origin_is_live in [false, true] {
+            let mut session = PersistentSession::new(None, 1024);
+            let source_lease = session.mint_notebook_scope_with_lease(None).unwrap();
+            let original = source_lease.original_source().clone();
+            let target = session.mint_notebook_scope_with_lease(None).unwrap();
+            let target_gate = target.source_admission().clone();
+            let target_observation = Arc::downgrade(&target);
+            let escaped = std::cell::RefCell::new(None::<Arc<RuntimeSourceCompilerTransaction>>);
+            let sink_observation = std::cell::RefCell::new(None);
+            let settled = run_source_compiler_transaction(
+                original.clone(),
+                None,
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                crate::CompilerTransactionCancellation::new(),
+                None,
+                |close| {
+                    let pending = target_gate
+                        .fence_if_idle()
+                        .map(|idle| (idle.pending_claims(), idle.unconfirmed_claims()));
+                    let late_admission = escaped
+                        .borrow()
+                        .as_ref()
+                        .map(|transaction| transaction.admit(None));
+                    *sink_observation.borrow_mut() = Some((
+                        close,
+                        target_observation.upgrade().is_none(),
+                        pending,
+                        late_admission,
+                    ));
+                },
+                |transaction, _| {
+                    *escaped.borrow_mut() = Some(transaction.clone());
+                    let nested_observation = std::cell::RefCell::new(None);
+                    let nested = original.with_source_compiler_transaction(
+                        tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                        crate::CompilerTransactionCancellation::new(),
+                        None,
+                        |close| {
+                            let pending =
+                                original
+                                    .source_admission()
+                                    .fence_if_idle()
+                                    .and_then(|idle| {
+                                        let count = idle.pending_claims();
+                                        idle.reopen(&original).map(|_| count)
+                                    });
+                            *nested_observation.borrow_mut() = Some((close, pending));
+                        },
+                        |_, _| panic!("nested source work cannot enter"),
+                    );
+                    assert!(matches!(
+                        nested,
+                        Err(SourceAdmissionError::ForeignTransaction)
+                    ));
+                    let (nested_close, nested_pending) = nested_observation.into_inner().unwrap();
+                    assert_eq!(nested_close, crate::CompilerTransactionClose::NotStarted);
+                    assert_eq!(nested_pending, Ok(0));
+                    transaction.admit(Some(target)).unwrap();
+                    if settle_while_origin_is_live {
+                        assert_eq!(
+                            crate::CompilerTransactionOrigin::current(),
+                            Some(transaction.origin().clone())
+                        );
+                        transaction.settle(true);
+                        assert_eq!(
+                            transaction.admit(None),
+                            Err(SourceAdmissionError::ForeignTransaction)
+                        );
+                        // A second settlement cannot convert already-released claims.
+                        transaction.settle(false);
+                    }
+                    Err::<(), _>(SourceAdmissionError::BootstrapUnavailable)
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                settled.into_outcome().action,
+                Err(SourceAdmissionError::BootstrapUnavailable)
+            );
+            let (close, released, pending, late_admission) = sink_observation.into_inner().unwrap();
+            assert_eq!(close, crate::CompilerTransactionClose::NotStarted);
+            assert!(released);
+            assert_eq!(pending, Ok((0, 0)));
+            assert_eq!(
+                late_admission,
+                Some(Err(SourceAdmissionError::ForeignTransaction))
+            );
+        }
     }
 
     #[test]
@@ -1870,15 +2304,13 @@ pub struct RuntimeSourceCompilerTransaction {
     operation_target: Option<Arc<super::RuntimeLexicalScopeLease>>,
     origin: crate::CompilerTransactionOrigin,
     hook: Option<SourceAdmissionHook>,
-    holds: Mutex<SourceCompilerHolds>,
-    closed: std::sync::atomic::AtomicBool,
+    state: Mutex<SourceCompilerState>,
 }
 #[derive(Default)]
-struct SourceCompilerHolds {
+struct SourceCompilerState {
+    closed: bool,
     hook_admitted: bool,
-    claims: Vec<(RuntimeSourceAdmission, RuntimeSourceClaim)>,
-    sources: Vec<Arc<super::RuntimeOriginalSource>>,
-    leases: Vec<Arc<super::RuntimeLexicalScopeLease>>,
+    action: AdmittedSourceAction,
 }
 impl RuntimeSourceCompilerTransaction {
     pub(super) fn origin(&self) -> &crate::CompilerTransactionOrigin {
@@ -1900,46 +2332,27 @@ impl RuntimeSourceCompilerTransaction {
         &self,
         target: Option<Arc<super::RuntimeLexicalScopeLease>>,
     ) -> Result<(), SourceAdmissionError> {
-        if self.closed.load(std::sync::atomic::Ordering::Acquire)
-            || crate::CompilerTransactionOrigin::current().as_ref() != Some(&self.origin)
-        {
+        if crate::CompilerTransactionOrigin::current().as_ref() != Some(&self.origin) {
+            return Err(SourceAdmissionError::ForeignTransaction);
+        }
+        let mut state = self.state.lock();
+        if state.closed {
             return Err(SourceAdmissionError::ForeignTransaction);
         }
         self.source.validate_source_issuer()?;
-        let mut holds = self.holds.lock();
-        if !holds.hook_admitted {
+        if !state.hook_admitted {
             if let Some(hook) = &self.hook {
                 hook()?;
             }
-            holds.hook_admitted = true;
+            state.hook_admitted = true;
         }
-        super::RuntimeOriginalSource::with_sources_and_targets(
+        let delta = super::RuntimeOriginalSource::with_sources_and_targets(
             [self.source.clone()],
             self.operation_target.iter().cloned().chain(target),
-            |sources, leases| {
-                for source in sources {
-                    let admission = source.source_admission();
-                    if !holds
-                        .claims
-                        .iter()
-                        .any(|(held, _)| held.same_owner(admission))
-                    {
-                        holds
-                            .claims
-                            .push((admission.clone(), admission.admit_local()?));
-                    }
-                    if !holds.sources.iter().any(|held| Arc::ptr_eq(held, source)) {
-                        holds.sources.push(source.clone());
-                    }
-                }
-                for lease in leases {
-                    if !holds.leases.iter().any(|held| Arc::ptr_eq(held, lease)) {
-                        holds.leases.push(lease.clone());
-                    }
-                }
-                Ok(())
-            },
-        )
+            |sources, targets| state.action.stage_extension(sources, targets),
+        )?;
+        state.action.commit_extension(delta);
+        Ok(())
     }
     pub(crate) fn admitted_original_source(
         &self,
@@ -1949,24 +2362,14 @@ impl RuntimeSourceCompilerTransaction {
     }
 
     fn settle(&self, confirmed: bool) {
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
-        let mut holds = self.holds.lock();
+        let action = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            std::mem::take(&mut state.action)
+        };
         if !confirmed {
-            for source in &holds.sources {
-                source.retain_unconfirmed_source_custody();
-            }
-            for lease in &holds.leases {
-                lease.retain_unconfirmed_source_custody();
-            }
+            action.retain_unconfirmed();
         }
-        for (_, claim) in holds.claims.drain(..) {
-            if !confirmed {
-                claim.retain_unconfirmed();
-            }
-        }
-        holds.sources.clear();
-        holds.leases.clear();
     }
 }
 
@@ -2007,8 +2410,7 @@ pub(super) fn run_source_compiler_transaction<T>(
                 operation_target,
                 origin: crate::CompilerTransactionOrigin::current().expect("actual compiler owner"),
                 hook: supplemental_hook,
-                holds: Mutex::new(SourceCompilerHolds::default()),
-                closed: std::sync::atomic::AtomicBool::new(false),
+                state: Mutex::new(SourceCompilerState::default()),
             });
             *context.borrow_mut() = Some(issued.clone());
             let value = action(issued, report);
