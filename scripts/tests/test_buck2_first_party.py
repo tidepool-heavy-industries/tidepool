@@ -301,6 +301,25 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.groups("exomonad/host")[1]["exomonad_host_unit_tests_sources"], before)
 
+    def test_new_runtime_path_is_issued_as_a_resource_without_a_name_table(self):
+        generator = self.root / "scripts/buck2-first-party.py"
+        source = generator.read_text()
+        insertion = '    fixture_names = []\n'
+        self.assertIn(insertion, source)
+        generator.write_text(source.replace(
+            insertion,
+            '    resource_env["TIDEPOOL_FRESH_DECLARED_PATH"] = "$(location :fresh_fixture)"\n'
+            '    resources.append(":fresh_fixture")\n' + insertion,
+            1,
+        ))
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = self.rule("tidepool/extract-cmd", "tidepool_extract_cmd_unit_tests")
+        self.assertEqual(target["resource_env"]["TIDEPOOL_FRESH_DECLARED_PATH"],
+                         "$(location :fresh_fixture)")
+        self.assertNotIn("TIDEPOOL_FRESH_DECLARED_PATH", target.get("env", {}))
+        self.assertIn(":fresh_fixture", target["resources"])
+
     def test_complete_fixture_projection_preserves_paths_and_owners(self):
         tree = ast.parse(GENERATOR.read_text())
         definition = next(node for node in tree.body
@@ -1152,6 +1171,8 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
                 'resident_workbench::display_callback_tests::retained_display_runs_after_private_admission_settles_and_current_scope_changes',
                 'resident_workbench::display_callback_tests::expansion_fences_immediate_handler_before_callback_input',
                 'resident_workbench::display_callback_tests::filesystem_errors_retain_expandable_display',
+                'resident_workbench::request_tests::scope_live_closure_survives_body_realm_retirement',
+                'resident_workbench::request_tests::green_callback_uses_issued_parent_item_after_parent_return',
             ]
         })
         self.assertEqual(group['resource_env']['TIDEPOOL_COMPILER_DEPLOYMENT'],

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from dataclasses import dataclass, field
 
 from buck2_cargo_features import (
     CRATES_IO_SOURCE,
@@ -795,27 +796,38 @@ PREPARED_FIXTURE_RESOURCES = {
 }
 
 
+@dataclass
+class RuntimeInputs:
+    env: dict[str, str] = field(default_factory=dict)
+    resource_env: dict[str, str] = field(default_factory=dict)
+    resources: list[str] = field(default_factory=list)
+    haskell_worker: bool = False
+
+
 def test_runtime_inputs(package_name, target_name, unit=False):
-    env, resources, worker = {}, [], False
+    inputs = RuntimeInputs()
+    env = inputs.env
+    resource_env = inputs.resource_env
+    resources = inputs.resources
     fixture_names = []
     if package_name == "tidepool-extract-cmd" and (unit or target_name == "build_products_frontend"):
-        env["TIDEPOOL_TEST_BASH"] = "$(exe toolchains//:bash)"
-        env["TIDEPOOL_TEST_PYTHON"] = "$(exe toolchains//:python)"
-        env["TIDEPOOL_TEST_WORKER_FIXTURE"] = "$(exe :build_products_worker_fixture)"
+        resource_env["TIDEPOOL_TEST_BASH"] = "$(exe toolchains//:bash)"
+        resource_env["TIDEPOOL_TEST_PYTHON"] = "$(exe toolchains//:python)"
+        resource_env["TIDEPOOL_TEST_WORKER_FIXTURE"] = "$(exe :build_products_worker_fixture)"
         resources.extend(["toolchains//:bash", "toolchains//:python", ":build_products_worker_fixture"])
     if package_name == "tidepool-extract-cmd" and target_name == "no_open_coded_extract_spawns":
-        env["TIDEPOOL_WORKSPACE_SOURCE_ROOT"] = "$(location //build/rust:native_qualification_sources)"
+        resource_env["TIDEPOOL_WORKSPACE_SOURCE_ROOT"] = "$(location //build/rust:native_qualification_sources)"
         resources.append("//build/rust:native_qualification_sources")
     if package_name == "tidepool-extract-cmd" and target_name == "retained_fingerprint":
-        env["TIDEPOOL_FINGERPRINT_FIXTURE_ROOT"] = "$(location :retained_fingerprint_fixtures)"
+        resource_env["TIDEPOOL_FINGERPRINT_FIXTURE_ROOT"] = "$(location :retained_fingerprint_fixtures)"
         env["TIDEPOOL_TIMING"] = "1"
         resources.append(":retained_fingerprint_fixtures")
     if package_name == "tidepool-bignum" and target_name == "show_double_oracle":
-        env["TIDEPOOL_GHC"] = "$(exe toolchains//:ghc)"
-        env["TIDEPOOL_DOUBLE_ORACLE_SOURCE"] = "$(location :show_double_oracle_source)"
+        resource_env["TIDEPOOL_GHC"] = "$(exe toolchains//:ghc)"
+        resource_env["TIDEPOOL_DOUBLE_ORACLE_SOURCE"] = "$(location :show_double_oracle_source)"
         resources.extend(["toolchains//:ghc", ":show_double_oracle_source"])
     if package_name in {"exomonad-host", "exomonad-actor"}:
-        env["TIDEPOOL_TEST_FIXTURE_ROOT"] = "$(location //bridge/testing:haskell_test_fixtures)"
+        resource_env["TIDEPOOL_TEST_FIXTURE_ROOT"] = "$(location //bridge/testing:haskell_test_fixtures)"
         resources.append("//bridge/testing:haskell_test_fixtures")
     if package_name == "tidepool-codegen" and unit:
         fixture_names = ["Resume", "Retention"]
@@ -828,7 +840,7 @@ def test_runtime_inputs(package_name, target_name, unit=False):
             fixture_names = ["Resume"]
     for name in fixture_names:
         variable, label = PREPARED_FIXTURE_RESOURCES[name]
-        env[variable] = "$(location " + label + ")"
+        resource_env[variable] = "$(location " + label + ")"
         resources.append(label)
     if (
         package_name in {"tidepool-toolchain", "tidepool-runtime", "tidepool-testing", "tidepool-handlers", "exomonad-actor"}
@@ -840,52 +852,52 @@ def test_runtime_inputs(package_name, target_name, unit=False):
         })
         or (package_name == "tidepool-mcp" and not unit and target_name == "mcp")
     ):
-        worker = True
-        env.update({
+        inputs.haskell_worker = True
+        resource_env.update({
             "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_deployment)",
             "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
             "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
             "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
             "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES": "$(location //build/package:tidepool_extract_runtime_libraries)",
             "LD_LIBRARY_PATH": "$(location //build/package:tidepool_extract_runtime_libraries)",
-            "TIDEPOOL_KEEP_TEST_LOGS": "1",
         })
+        env["TIDEPOOL_KEEP_TEST_LOGS"] = "1"
         resources.extend(["//build/package:compiler_deployment", "//bridge/haskell:facade_embedded_sources", "//build/package:tidepool_extract_runtime_libraries"])
     if package_name == "tidepool-runtime" and not unit and target_name in {"session", "prepared_execution"}:
-        env["TIDEPOOL_NATIVE_JSON_SOURCE_DIR"] = "$(location //bridge/haskell:native_json_test_sources)"
+        resource_env["TIDEPOOL_NATIVE_JSON_SOURCE_DIR"] = "$(location //bridge/haskell:native_json_test_sources)"
         resources.append("//bridge/haskell:native_json_test_sources")
     if package_name == "tidepool-runtime" and unit:
-        env["TIDEPOOL_HASKELL_ACTORS_DIR"] = "$(location //bridge/haskell:facade_embedded_sources)/actors"
-        env["TIDEPOOL_GHC"] = "$(exe toolchains//:ghc)"
+        resource_env["TIDEPOOL_HASKELL_ACTORS_DIR"] = "$(location //bridge/haskell:facade_embedded_sources)/actors"
+        resource_env["TIDEPOOL_GHC"] = "$(exe toolchains//:ghc)"
         resources.append("toolchains//:ghc")
     if package_name == "tidepool-extract-cmd" and target_name == "daemon_integration":
-        env["TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR"] = "$(location //bridge/haskell:retained_import_test_sources)"
+        resource_env["TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR"] = "$(location //bridge/haskell:retained_import_test_sources)"
         resources.append("//bridge/haskell:retained_import_test_sources")
     if package_name == "exomonad-host" and target_name in {
         "facade_prepared_recipe_contract_test", "facade_recipe_source_capture_test",
     }:
-        env["TIDEPOOL_HASKELL_ACTORS_DIR"] = "$(location //bridge/haskell:facade_embedded_sources)/actors"
-        env["TIDEPOOL_EFFECTS_SOURCE_ROOT"] = "$(location //bridge/mcp:effects_generated)"
+        resource_env["TIDEPOOL_HASKELL_ACTORS_DIR"] = "$(location //bridge/haskell:facade_embedded_sources)/actors"
+        resource_env["TIDEPOOL_EFFECTS_SOURCE_ROOT"] = "$(location //bridge/mcp:effects_generated)"
         resources.append("//bridge/mcp:effects_generated")
         if target_name == "facade_recipe_source_capture_test":
-            env["TIDEPOOL_RECIPE_WORKSPACE"] = "$(location //exomonad/examples/workspace:facade_test_sources)/.exomonad"
+            resource_env["TIDEPOOL_RECIPE_WORKSPACE"] = "$(location //exomonad/examples/workspace:facade_test_sources)/.exomonad"
             resources.append("//exomonad/examples/workspace:facade_test_sources")
     if package_name == "tidepool-toolchain" and target_name == "declaration_join_worker":
-        env["TIDEPOOL_GHC"] = "$(exe toolchains//:ghc)"
-        env["TIDEPOOL_JOIN_PROOF_BIN"] = "$(exe //bridge/haskell:declaration_join_consumer)"
+        resource_env["TIDEPOOL_GHC"] = "$(exe toolchains//:ghc)"
+        resource_env["TIDEPOOL_JOIN_PROOF_BIN"] = "$(exe //bridge/haskell:declaration_join_consumer)"
         resources.extend(["toolchains//:ghc", "//bridge/haskell:declaration_join_consumer"])
     if package_name == "tidepool-toolchain" and target_name == "prepared_fixture":
-        env["TIDEPOOL_PREPARED_FIXTURE_COMPILER"] = "$(exe //tidepool/toolchain:prepared-fixture)"
+        resource_env["TIDEPOOL_PREPARED_FIXTURE_COMPILER"] = "$(exe //tidepool/toolchain:prepared-fixture)"
         resources.append("//tidepool/toolchain:prepared-fixture")
     if package_name == "tidepool-toolchain" and unit:
-        env["TIDEPOOL_CATALOG_TEST_PYTHON"] = "$(exe toolchains//:python)"
-        env["TIDEPOOL_CATALOG_QUALIFICATION_SCRIPT"] = "$(location //build/package:qualification_script)"
+        resource_env["TIDEPOOL_CATALOG_TEST_PYTHON"] = "$(exe toolchains//:python)"
+        resource_env["TIDEPOOL_CATALOG_QUALIFICATION_SCRIPT"] = "$(location //build/package:qualification_script)"
         resources.extend(["toolchains//:python", "//build/package:qualification_script"])
     if package_name == "exomonad-host" and target_name == "exomonad_action_surface":
-        env["TIDEPOOL_HASKELL_ACTORS_DIR"] = "$(location //bridge/haskell:facade_embedded_sources)/actors"
+        resource_env["TIDEPOOL_HASKELL_ACTORS_DIR"] = "$(location //bridge/haskell:facade_embedded_sources)/actors"
     if package_name == "tidepool-mcp" and not unit and target_name == "mcp":
-        worker = True
-        env.update({
+        inputs.haskell_worker = True
+        resource_env.update({
             "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location :effects_generated)",
             "TIDEPOOL_PROTOCOL_HASKELL_ROOT": "$(location //bridge/protocol:generated)/bridge/haskell/lib",
             "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
@@ -895,128 +907,73 @@ def test_runtime_inputs(package_name, target_name, unit=False):
         })
         resources.extend([":effects_generated", "//bridge/protocol:generated", "//bridge/haskell:facade_embedded_sources", ":generated_surface_fixtures"])
     if package_name == "exomonad-node" and unit:
-        env["EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY"] = "$(location :inbox_directory_fault_shared)"
+        resource_env["EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY"] = "$(location :inbox_directory_fault_shared)"
         resources.append(":inbox_directory_fault_shared")
     if package_name == "exomonad-actor":
-        env["TIDEPOOL_HASKELL_ACTORS_DIR"] = "$(location //bridge/haskell:facade_embedded_sources)/actors"
+        resource_env["TIDEPOOL_HASKELL_ACTORS_DIR"] = "$(location //bridge/haskell:facade_embedded_sources)/actors"
     if package_name == "exomonad-actor" and unit:
-        env["TIDEPOOL_JEV_SOURCE_DIR"] = "$(location toolchains//:jev_sources)"
+        resource_env["TIDEPOOL_JEV_SOURCE_DIR"] = "$(location toolchains//:jev_sources)"
         resources.append("toolchains//:jev_sources")
-        env["TIDEPOOL_JEV_WORKSPACE_DIR"] = "$(location //exomonad/examples/workspace:facade_test_sources)/.exomonad"
+        resource_env["TIDEPOOL_JEV_WORKSPACE_DIR"] = "$(location //exomonad/examples/workspace:facade_test_sources)/.exomonad"
         resources.append("//exomonad/examples/workspace:facade_test_sources")
-        env["EXOMONAD_WORKSPACE_GITLINK"] = "$(location //build/rust:workspace_gitlink)"
-        env["EXOMONAD_WORKSPACE_GIT_BUNDLE"] = "$(location //build/rust:workspace_git_bundle)"
-        env["TIDEPOOL_WORKSPACE_TEST_GIT"] = "$(location toolchains//:exomonad_runtime_tools)/bin/git"
+        resource_env["EXOMONAD_WORKSPACE_GITLINK"] = "$(location //build/rust:workspace_gitlink)"
+        resource_env["EXOMONAD_WORKSPACE_GIT_BUNDLE"] = "$(location //build/rust:workspace_git_bundle)"
+        resource_env["TIDEPOOL_WORKSPACE_TEST_GIT"] = "$(location toolchains//:exomonad_runtime_tools)/bin/git"
         resources.extend(["//build/rust:workspace_gitlink", "//build/rust:workspace_git_bundle", "toolchains//:exomonad_runtime_tools"])
     if package_name == "exomonad-worktree" and not unit and target_name == "worktree":
         for variable, name in (
             ("EXOMONAD_BINDING_DIRECTORY_FAULT_LIBRARY", "binding_directory_fault"),
             ("EXOMONAD_JOURNAL_FAULT_LIBRARY", "journal_fault"),
         ):
-            env[variable] = "$(location :" + name + "_shared)"
+            resource_env[variable] = "$(location :" + name + "_shared)"
             resources.append(":" + name + "_shared")
     if package_name == "tidepool-protocol":
-        env["RUSTFMT"] = "$(exe toolchains//:rustfmt)"
+        resource_env["RUSTFMT"] = "$(exe toolchains//:rustfmt)"
         resources.append("toolchains//:rustfmt")
     if package_name == "exomonad-host":
-        env["EXOMONAD_WORKSPACE_GITLINK"] = "$(location //build/rust:workspace_gitlink)"
-        env["EXOMONAD_WORKSPACE_GIT_BUNDLE"] = "$(location //build/rust:workspace_git_bundle)"
-        env["PATH"] = "$(location toolchains//:exomonad_runtime_tools)/bin"
-        env["EXOMONAD_NIX_BIN"] = "$(location toolchains//:exomonad_runtime_tools)/bin/nix"
+        resource_env["EXOMONAD_WORKSPACE_GITLINK"] = "$(location //build/rust:workspace_gitlink)"
+        resource_env["EXOMONAD_WORKSPACE_GIT_BUNDLE"] = "$(location //build/rust:workspace_git_bundle)"
+        resource_env["PATH"] = "$(location toolchains//:exomonad_runtime_tools)/bin"
+        resource_env["EXOMONAD_NIX_BIN"] = "$(location toolchains//:exomonad_runtime_tools)/bin/nix"
         env["EXOMONAD_NIX_OFFLINE"] = "1"
         resources.append("//build/rust:workspace_gitlink")
         resources.append("//build/rust:workspace_git_bundle")
         resources.append("toolchains//:exomonad_runtime_tools")
-    return env, sorted(set(resources)), worker
+    inputs.resources = sorted(set(resources))
+    return inputs
 
 
 def compiler_service_test_inputs(package_name, target_name, *, mixed=False, unit=True):
-    env, resources, worker = test_runtime_inputs(package_name, target_name, unit=unit)
+    inputs = test_runtime_inputs(package_name, target_name, unit=unit)
+    resource_env = inputs.resource_env
     # The Rooted service owns its Nix library closure. Generic finite test
     # loader paths must not enter that service's environment.
-    env.pop("LD_LIBRARY_PATH", None)
-    env.pop("TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES", None)
+    resource_env.pop("LD_LIBRARY_PATH", None)
+    resource_env.pop("TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES", None)
     deployment = "//build/package:compiler_service_deployment"
     manifest_key = "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT" if mixed else "TIDEPOOL_COMPILER_DEPLOYMENT"
-    env[manifest_key] = "$(location " + deployment + ")/compiler-deployment.json"
-    env["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"] = "$(location " + deployment + ")/compiler-service-source.bin"
-    resources = [resource for resource in resources
-                 if resource != "//build/package:tidepool_extract_runtime_libraries"
-                 and (mixed or resource != "//build/package:compiler_deployment")]
-    return env, resources + [deployment], worker
+    resource_env[manifest_key] = "$(location " + deployment + ")/compiler-deployment.json"
+    resource_env["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"] = "$(location " + deployment + ")/compiler-service-source.bin"
+    inputs.resources = [resource for resource in inputs.resources
+                        if resource != "//build/package:tidepool_extract_runtime_libraries"
+                        and (mixed or resource != "//build/package:compiler_deployment")]
+    inputs.resources.append(deployment)
+    return inputs
 
 
-# Single-path execution inputs must be resolved and forwarded by the native
-# runner as declared resources. LD_LIBRARY_PATH here names one declared
-# runtime-libraries directory; scalar controls stay in ordinary env.
-NATIVE_RESOURCE_ENV_KEYS = (
-    "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
-    "EXOMONAD_OFFLINE_RUSTC",
-    "EXOMONAD_OFFLINE_CC",
-    "TIDEPOOL_WORKSPACE_SOURCE_ROOT",
-    "PATH",
-    "EXOMONAD_BINDING_DIRECTORY_FAULT_LIBRARY",
-    "EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY",
-    "EXOMONAD_JOURNAL_FAULT_LIBRARY",
-    "EXOMONAD_NIX_BIN",
-    "EXOMONAD_WORKSPACE_GITLINK",
-    "EXOMONAD_WORKSPACE_GIT_BUNDLE",
-    "LD_LIBRARY_PATH",
-    "RUSTFMT",
-    "TIDEPOOL_CATALOG_TEST_PYTHON",
-    "TIDEPOOL_CATALOG_QUALIFICATION_SCRIPT",
-    "TIDEPOOL_COMPILER_DEPLOYMENT",
-    "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
-    "TIDEPOOL_COMPILER_MODULES",
-    "TIDEPOOL_DOUBLE_ORACLE_SOURCE",
-    "TIDEPOOL_EFFECTS_SOURCE_ROOT",
-    "TIDEPOOL_EXTRACT",
-    "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES",
-    "TIDEPOOL_EXTRACT_WORKER",
-    "TIDEPOOL_FINGERPRINT_FIXTURE_ROOT",
-    "TIDEPOOL_FREER_RESUME_FIXTURE_DIR",
-    "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR",
-    "TIDEPOOL_GENERATED_SURFACE_FIXTURES",
-    "TIDEPOOL_GHC",
-    "TIDEPOOL_HASKELL_ACTORS_DIR",
-    "TIDEPOOL_INTROSPECTION_FRONT_DOOR_FIXTURE_DIR",
-    "TIDEPOOL_JEV_SOURCE_DIR",
-    "TIDEPOOL_JEV_WORKSPACE_DIR",
-    "TIDEPOOL_JOIN_PROOF_BIN",
-    "TIDEPOOL_M3_FIXTURE_DIR",
-    "TIDEPOOL_NATIVE_JSON_SOURCE_DIR",
-    "TIDEPOOL_PREPARED_FIXTURE_COMPILER",
-    "TIDEPOOL_PRELUDE_DIR",
-    "TIDEPOOL_PROTOCOL_HASKELL_ROOT",
-    "TIDEPOOL_RECIPE_WORKSPACE",
-    "TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR",
-    "TIDEPOOL_WORKSPACE_TEST_GIT",
-    "TIDEPOOL_TYPED_RECEIVE_FIXTURE_DIR",
-    "TIDEPOOL_TEST_FIXTURE_ROOT",
-    "TIDEPOOL_TEST_BASH",
-    "TIDEPOOL_TEST_PYTHON",
-    "TIDEPOOL_TEST_WORKER_FIXTURE",
-)
-
-
-def runtime_arguments(env, resources, worker, resource_env=None):
-    env = dict(env)
-    resource_env = dict(resource_env or {})
-    for key in NATIVE_RESOURCE_ENV_KEYS:
-        if key in env:
-            resource_env[key] = env.pop(key)
+def runtime_arguments(inputs: RuntimeInputs):
     lines = []
-    if env:
+    if inputs.env:
         lines.append("    env = {")
-        lines.extend(f"        {json.dumps(key)}: {json.dumps(value)}," for key, value in sorted(env.items()))
+        lines.extend(f"        {json.dumps(key)}: {json.dumps(value)}," for key, value in sorted(inputs.env.items()))
         lines.append("    },")
-    if resources:
-        lines.extend(["    resources = [", render_strings(resources, 8), "    ],"])
-    if resource_env:
+    if inputs.resources:
+        lines.extend(["    resources = [", render_strings(inputs.resources, 8), "    ],"])
+    if inputs.resource_env:
         lines.append("    resource_env = {")
-        lines.extend(f"        {json.dumps(key)}: {json.dumps(value)}," for key, value in sorted(resource_env.items()))
+        lines.extend(f"        {json.dumps(key)}: {json.dumps(value)}," for key, value in sorted(inputs.resource_env.items()))
         lines.append("    },")
-    if worker:
+    if inputs.haskell_worker:
         lines.append("    haskell_worker = True,")
     return "\n".join(lines)
 
@@ -1221,7 +1178,7 @@ def toolchain_package_occurrence_test_cases(binary):
         "real_world_package_item_keeps_exact_roots_for_a_later_cell",
         "real_cached_home_world_item_admits_its_package_roots",
     )]
-    env, resources, worker = compiler_service_test_inputs(
+    inputs = compiler_service_test_inputs(
         "tidepool-toolchain", "toolchain_package_occurrence_linkage_tests"
     )
     return "\n".join([
@@ -1234,7 +1191,7 @@ def toolchain_package_occurrence_test_cases(binary):
         '    case_compiler_modes = {' + ", ".join(
             json.dumps(test) + ': "owned-resident"' for test in tests
         ) + "},",
-        runtime_arguments(env, resources, worker),
+        runtime_arguments(inputs),
         '    visibility = ["PUBLIC"],', ")", "",
     ])
 
@@ -1320,7 +1277,7 @@ def actor_private_publication_test_cases(binary):
         "unchanged_private_world_preserves_later_public_source_selection",
         "disjoint_private_world_edit_preserves_later_public_source_selection",
     )]
-    env, resources, worker = compiler_service_test_inputs(
+    inputs = compiler_service_test_inputs(
         "exomonad-actor", "actor_n2_publication_tests", mixed=True
     )
     return "\n".join([
@@ -1333,7 +1290,7 @@ def actor_private_publication_test_cases(binary):
         '    case_compiler_modes = {' + ", ".join(
             json.dumps(test) + ': "owned-resident"' for test in tests
         ) + "},",
-        runtime_arguments(env, resources, worker),
+        runtime_arguments(inputs),
         '    visibility = ["PUBLIC"],', ")", "",
     ])
 
@@ -1347,8 +1304,8 @@ def actor_notebook_contract_test_cases(binary):
         "reload_progress::unavailable_reload_leaves_parked_cells_and_control_independent",
         "reload_uncertainty::unavailable_generation_does_not_recapture_source_or_discard_bindings",
     )] + [retained_job]
-    env, resources, worker = compiler_service_test_inputs("exomonad-actor", "actor_notebook_contract_tests")
-    env["TIDEPOOL_ACTOR_TEST_TRACE"] = "1"
+    inputs = compiler_service_test_inputs("exomonad-actor", "actor_notebook_contract_tests")
+    inputs.env["TIDEPOOL_ACTOR_TEST_TRACE"] = "1"
     rules = []
     for target, selected in [
         ("actor_notebook_contract_tests", tests),
@@ -1365,7 +1322,7 @@ def actor_notebook_contract_test_cases(binary):
             '    case_compiler_modes = {' + ", ".join(
                 json.dumps(test) + ': "owned-resident"' for test in selected
             ) + "},",
-            runtime_arguments(env, resources, worker),
+            runtime_arguments(inputs),
             '    visibility = ["PUBLIC"],', ")", "",
         ]))
     return "\n".join(rules)
@@ -1484,7 +1441,7 @@ def runtime_world_publication_test_cases(binary):
         "bounded_interference_then_fair_drain_preserves_public_owners",
     ))
     tests.extend(RUNTIME_CHECKED_CAPTURE_CASES)
-    env, resources, worker = compiler_service_test_inputs(
+    inputs = compiler_service_test_inputs(
         "tidepool-runtime", "runtime_world_publication_histories"
     )
     return "\n".join([
@@ -1497,7 +1454,7 @@ def runtime_world_publication_test_cases(binary):
         '    case_compiler_modes = {' + ", ".join(
             json.dumps(test) + ': "owned-resident"' for test in tests
         ) + "},",
-        runtime_arguments(env, resources, worker),
+        runtime_arguments(inputs),
         '    visibility = ["PUBLIC"],', ")", "",
     ])
 
@@ -1524,7 +1481,7 @@ RUNTIME_LITERAL_BASH_CASES = [
 
 def runtime_prepared_residency_test_cases(binary):
     tests = RUNTIME_PREPARED_RESIDENCY_ADMISSION_CASES
-    env, resources, worker = compiler_service_test_inputs("tidepool-runtime", "session", unit=False)
+    inputs = compiler_service_test_inputs("tidepool-runtime", "session", unit=False)
     return "\n".join([
         "tidepool_rust_test_cases(",
         '    name = "runtime_prepared_residency_admission_tests",',
@@ -1535,7 +1492,7 @@ def runtime_prepared_residency_test_cases(binary):
         '    case_compiler_modes = {' + ", ".join(
             json.dumps(test) + ': "owned-resident"' for test in tests
         ) + "},",
-        runtime_arguments(env, resources, worker),
+        runtime_arguments(inputs),
         '    visibility = ["PUBLIC"],', ")", "",
     ])
 
@@ -1552,10 +1509,8 @@ def runtime_test_cases(binary):
     )]
     tests.append("session::resident::custody_release_tests::actor_checkout_settles_dropped_custody_before_scope_validation")
     tests.append("session::persistent::package_runtime_tests::refused_install_retains_primary_and_uncertain_abort_separately")
-    compiler_env, compiler_resources, worker = test_runtime_inputs("tidepool-runtime", "")
-    compiler_arguments = runtime_arguments(
-        compiler_env, compiler_resources, worker,
-    )
+    compiler_inputs = test_runtime_inputs("tidepool-runtime", "")
+    compiler_arguments = runtime_arguments(compiler_inputs)
     rules = ["\n".join([
         "tidepool_rust_test_cases(",
         '    name = "runtime_admission_tests",',
@@ -1565,7 +1520,7 @@ def runtime_test_cases(binary):
         f"    test_rule_timeout_ms = {(len(tests) * 30 + 60) * 1000},", '    visibility = ["PUBLIC"],', ")", "",
     ])]
     package_race = "session::persistent::package_runtime_tests::sibling_native_slot_install_refuses_recorded_vacancy_then_reuses_live_group"
-    package_env, package_resources, package_worker = compiler_service_test_inputs(
+    package_inputs = compiler_service_test_inputs(
         "tidepool-runtime", "runtime_package_slot_race_test"
     )
     rules.append("\n".join([
@@ -1575,22 +1530,22 @@ def runtime_test_cases(binary):
         "    expected_count = 1,", "    jobs = 1,", "    timeout = 600,",
         "    test_rule_timeout_ms = 660000,",
         '    case_compiler_modes = {' + json.dumps(package_race) + ': "owned-resident"},',
-        runtime_arguments(package_env, package_resources, package_worker),
+        runtime_arguments(package_inputs),
         '    visibility = ["PUBLIC"],', ")", "",
     ]))
-    lifetime_env, lifetime_resources, lifetime_worker = compiler_service_test_inputs("tidepool-runtime", "runtime_world_lifetime_tests")
+    lifetime_inputs = compiler_service_test_inputs("tidepool-runtime", "runtime_world_lifetime_tests")
     lifetime_test = "session::persistent::checkpoint_scope_tests::completed_world_holds_exact_source_custody_until_install_and_abandonment"
     rules.append("\n".join([
         "tidepool_rust_test_cases(", '    name = "runtime_world_lifetime_tests",',
         f"    binary = {json.dumps(':' + binary)},",
         f"    exact_tests = [{json.dumps(lifetime_test)}],",
         "    expected_count = 1,", "    ignored = True,", "    jobs = 1,", "    timeout = 180,",
-        "    test_rule_timeout_ms = 240000,", runtime_arguments(lifetime_env, lifetime_resources, lifetime_worker),
+        "    test_rule_timeout_ms = 240000,", runtime_arguments(lifetime_inputs),
         "    case_compiler_modes = {" + json.dumps(lifetime_test) + ': "owned-resident"},',
         '    visibility = ["PUBLIC"],', ")", "",
     ]))
     semantic_tests = RUNTIME_TYPED_SEGMENT_SEMANTIC_CASES
-    semantic_env, semantic_resources, semantic_worker = compiler_service_test_inputs(
+    semantic_inputs = compiler_service_test_inputs(
         "tidepool-runtime", "runtime_typed_segment_semantic_tests"
     )
     rules.append("\n".join([
@@ -1603,11 +1558,11 @@ def runtime_test_cases(binary):
         '    case_compiler_modes = {' + ", ".join(
             json.dumps(test) + ': "owned-resident"' for test in semantic_tests
         ) + "},",
-        runtime_arguments(semantic_env, semantic_resources, semantic_worker),
+        runtime_arguments(semantic_inputs),
         '    visibility = ["PUBLIC"],', ")", "",
     ]))
     staged_history = "session::turn::scaling_tests::typed_segment_tests::staged_world_acceptance::declarations_precede_first_native_demands_and_display_without_replaying_effects"
-    staged_env, staged_resources, staged_worker = compiler_service_test_inputs(
+    staged_inputs = compiler_service_test_inputs(
         "tidepool-runtime", "runtime_staged_world_first_demands_test"
     )
     rules.append("\n".join([
@@ -1618,7 +1573,7 @@ def runtime_test_cases(binary):
         "    expected_count = 1,", "    jobs = 1,", "    timeout = 600,",
         "    test_rule_timeout_ms = 660000,",
         '    case_compiler_modes = {' + json.dumps(staged_history) + ': "owned-resident"},',
-        runtime_arguments(staged_env, staged_resources, staged_worker),
+        runtime_arguments(staged_inputs),
         '    visibility = ["PUBLIC"],', ")", "",
     ]))
     world_tests = ["session::turn::scaling_tests::typed_segment_tests::world_component_controls::" + name for name in (
@@ -1626,7 +1581,7 @@ def runtime_test_cases(binary):
         "world_inference_ledgers_record_single_pass_segments",
         "world_warm_emission_excludes_previously_issued_owners",
     )]
-    world_env, world_resources, world_worker = test_runtime_inputs("tidepool-runtime", "", unit=True)
+    world_inputs = test_runtime_inputs("tidepool-runtime", "", unit=True)
     rules.append("\n".join([
         "tidepool_rust_test_cases(",
         '    name = "runtime_world_segment_component_tests",',
@@ -1634,7 +1589,7 @@ def runtime_test_cases(binary):
         "    exact_tests = [", render_strings(world_tests, 8), "    ],",
         f"    expected_count = {len(world_tests)},", "    jobs = 1,", "    timeout = 1200,",
         f"    test_rule_timeout_ms = {(len(world_tests) * 1200 + 60) * 1000},",
-        runtime_arguments(world_env, world_resources, world_worker),
+        runtime_arguments(world_inputs),
         '    visibility = ["PUBLIC"],', ")", "",
     ]))
     for name, test in (
@@ -1702,14 +1657,14 @@ def facade_test_cases(binary):
         "toolchains//:browser_test_closure",
         "toolchains//:playwright_browsers",
     ]
-    prepared_recipe_env, prepared_recipe_resources, _ = test_runtime_inputs("exomonad-host", "facade_prepared_recipe_contract_test")
-    capture_recipe_env, capture_recipe_resources, _ = test_runtime_inputs("exomonad-host", "facade_recipe_source_capture_test")
-    all_env = {**host_env, **prepared_recipe_env, **capture_recipe_env}
-    all_paths = {**browser_paths,
+    prepared_recipe_inputs = test_runtime_inputs("exomonad-host", "facade_prepared_recipe_contract_test")
+    capture_recipe_inputs = test_runtime_inputs("exomonad-host", "facade_recipe_source_capture_test")
+    all_env = {**host_env, **prepared_recipe_inputs.env, **capture_recipe_inputs.env}
+    all_paths = {**browser_paths, **prepared_recipe_inputs.resource_env, **capture_recipe_inputs.resource_env,
                  "EXOMONAD_OFFLINE_RUSTC": "$(exe toolchains//:rustc)",
                  "EXOMONAD_OFFLINE_CC": "$(exe toolchains//:cc)",
                  "TIDEPOOL_DIRECTORY_FAULT_LIBRARY": "$(location //bridge/atomic-write:directory_fault_shared)"}
-    all_resources = sorted(set(browser_resources + prepared_recipe_resources + capture_recipe_resources
+    all_resources = sorted(set(browser_resources + prepared_recipe_inputs.resources + capture_recipe_inputs.resources
                                + ["//bridge/atomic-write:directory_fault_shared", "toolchains//:rustc", "toolchains//:cc"]))
     prefix = "actor_host::m1_host_tests::"
     groups = [
@@ -1820,10 +1775,10 @@ def facade_test_cases(binary):
         )], host_env, host_paths, host_resources, True, False, 600),
         ("facade_prepared_recipe_contract_test", [
             "actor_host::recipe_checks::prepared_contract_tests::prepared_recipe_receipts_and_assertions_execute_all_eight_cases",
-        ], prepared_recipe_env, {}, prepared_recipe_resources, True, False, 600),
+        ], prepared_recipe_inputs.env, prepared_recipe_inputs.resource_env, prepared_recipe_inputs.resources, True, False, 600),
         ("facade_recipe_source_capture_test", [
             "exomonad::workspace::source_capture_tests::background_command_recipe_capture_records_seven_cells_without_validating_assertions",
-        ], capture_recipe_env, {}, capture_recipe_resources, True, False, 600),
+        ], capture_recipe_inputs.env, capture_recipe_inputs.resource_env, capture_recipe_inputs.resources, True, False, 600),
         ("facade_inherited_counter_test", [
             "actor_host::tests::stateful_replacement_preserves_owned_children",
         ], host_env, host_paths, host_resources, True, False, 600),
@@ -1921,7 +1876,10 @@ def facade_test_cases(binary):
         lines.extend([f"    ignored = {ignored},", "    jobs = 1,",
                       f"    timeout = {timeout},",
                       f"    test_rule_timeout_ms = {(len(tests) * timeout + 60) * 1000 if tests else 7_200_000},",
-                      runtime_arguments(env, resources, worker, resource_env),
+                      runtime_arguments(RuntimeInputs(
+                          env=env, resource_env=resource_env, resources=resources,
+                          haskell_worker=worker,
+                      )),
                       '    visibility = ["PUBLIC"],', ")", ""])
         rules.append("\n".join(lines))
     return "\n".join(rules)
@@ -2078,8 +2036,8 @@ tidepool_buildscript_run(
             continue
         binary_name = target["name"] + "_bin" if libraries and target["name"] == libraries[0]["name"] else GENERATED_BIN_NAMES.get(target["name"], target["name"])
         deps = dev_deps + ([":" + libraries[0]["name"]] if libraries else [])
-        env, resources, worker = test_runtime_inputs(package_name, target["name"])
-        extra = runtime_arguments(env, resources, worker)
+        inputs = test_runtime_inputs(package_name, target["name"])
+        extra = runtime_arguments(inputs)
         if package_name in {"tidepool", "exomonad-host"}:
             extra += '\n    compile_env = {"OUT_DIR": "$(location :tidepool_build_script_run[out_dir])"},'
         rules.append(render_rule("tidepool_rust_isolated_test", binary_name + "_unit_tests", target, package, deps, dev_named, extra, features=package_features, test_target=True))
@@ -2091,10 +2049,10 @@ tidepool_buildscript_run(
         unit_target["name"] = library["name"] + "_unit_tests"
         unit_rule = "tidepool_rust_isolated_test"
         unit_extra = ""
-        env, resources, worker = test_runtime_inputs(package_name, unit_target["name"], unit=True)
+        inputs = test_runtime_inputs(package_name, unit_target["name"], unit=True)
         if package_name == "tidepool-toolchain":
-            env, resources, worker = compiler_service_test_inputs(package_name, unit_target["name"], mixed=True)
-        unit_extra = runtime_arguments(env, resources, worker)
+            inputs = compiler_service_test_inputs(package_name, unit_target["name"], mixed=True)
+        unit_extra = runtime_arguments(inputs)
         if package_name == "tidepool-toolchain":
             toolchain_output_context_cases = [
                 'declaration_context::tests::context_role_observations_are_compact_and_bind_publication_policy',
@@ -2176,8 +2134,8 @@ tidepool_buildscript_run(
             rules.append(testing_fixture_test_cases(unit_target["name"]))
         shared = package_name in {"exomonad-host", "tidepool-runtime", "exomonad-actor"}
         if package_name in {"tidepool-runtime", "exomonad-actor"}:
-            env, resources, worker = compiler_service_test_inputs(package_name, unit_target["name"], mixed=True)
-            rules.append("\n".join(["tidepool_rust_test_cases(", f"    name = {json.dumps(unit_target['name'] + '_all')},", f"    binary = {json.dumps(':' + unit_target['name'])},", "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 14400000,", runtime_arguments(env, resources, worker),
+            inputs = compiler_service_test_inputs(package_name, unit_target["name"], mixed=True)
+            rules.append("\n".join(["tidepool_rust_test_cases(", f"    name = {json.dumps(unit_target['name'] + '_all')},", f"    binary = {json.dumps(':' + unit_target['name'])},", "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 14400000,", runtime_arguments(inputs),
                 *(['    case_compiler_modes = {' + ", ".join(
                     json.dumps(name) + ': "owned-resident"'
                     for name in [
@@ -2230,7 +2188,7 @@ tidepool_buildscript_run(
                     "session::resident::activation_input_tests::checked_declaration_cancellation_after_reservation_preserves_prefix",
                     "session::resident::activation_input_tests::crossed_world_declarations_refuse_foreign_checked_prefixes_then_both_publish",
                 ]
-                world_env, world_resources, world_worker = compiler_service_test_inputs(
+                world_inputs = compiler_service_test_inputs(
                     package_name, "runtime_world_owner_controls"
                 )
                 rules.append("\n".join([
@@ -2243,7 +2201,7 @@ tidepool_buildscript_run(
                     '    case_compiler_modes = {' + ", ".join(
                         json.dumps(test) + ': "owned-resident"' for test in world_tests
                     ) + "},",
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 host_binding_tests = ["session::resident::activation_input_tests::" + name for name in (
@@ -2251,7 +2209,7 @@ tidepool_buildscript_run(
                     "activation_input_committed_binding_owns_interface_and_scope_releases_root_once",
                     "activation_input_mount_fences_owner_epoch_visibility_and_consumed_reservations",
                 )]
-                host_env, host_resources, host_worker = compiler_service_test_inputs(
+                host_inputs = compiler_service_test_inputs(
                     package_name, "runtime_host_binding_tests"
                 )
                 rules.append("\n".join([
@@ -2265,11 +2223,11 @@ tidepool_buildscript_run(
                     '    case_compiler_modes = {' + ", ".join(
                         json.dumps(test) + ': "owned-resident"' for test in host_binding_tests
                     ) + "},",
-                    runtime_arguments(host_env, host_resources, host_worker),
+                    runtime_arguments(host_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 end_history = "session::resident::activation_input_tests::compiler_end_history::physical_cell_response_without_end_ack_refuses_publication"
-                end_env, end_resources, end_worker = compiler_service_test_inputs(
+                end_inputs = compiler_service_test_inputs(
                     package_name, "runtime_compiler_end_history_test"
                 )
                 rules.append("\n".join([
@@ -2280,15 +2238,15 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                     '    case_compiler_modes = {' + json.dumps(end_history) + ': "owned-resident"},',
-                    runtime_arguments(end_env, end_resources, end_worker),
+                    runtime_arguments(end_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 disposal_history = "session::resident::activation_input_tests::world_disposal_history::released_compiler_world_restores_while_retained_native_custody_executes"
-                disposal_env, disposal_resources, disposal_worker = compiler_service_test_inputs(
+                disposal_inputs = compiler_service_test_inputs(
                     package_name, "runtime_world_disposal_history_test"
                 )
-                disposal_env["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"] = "0"
-                disposal_env["TIDEPOOL_TEST_TRACE_PROFILE"] = "full"
+                disposal_inputs.env["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"] = "0"
+                disposal_inputs.env["TIDEPOOL_TEST_TRACE_PROFILE"] = "full"
                 rules.append("\n".join([
                     "tidepool_rust_test_cases(",
                     '    name = "runtime_world_disposal_history_test",',
@@ -2297,11 +2255,11 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                     '    case_compiler_modes = {' + json.dumps(disposal_history) + ': "owned-resident"},',
-                    runtime_arguments(disposal_env, disposal_resources, disposal_worker),
+                    runtime_arguments(disposal_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 package_history = "session::resident::activation_input_tests::finite_source_world_history::finite_source_original_feeds_public_world_cells_after_prior_cutoff"
-                package_env, package_resources, package_worker = compiler_service_test_inputs(
+                package_inputs = compiler_service_test_inputs(
                     package_name, "runtime_package_source_history_test"
                 )
                 rules.append("\n".join([
@@ -2312,11 +2270,11 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 900,", "    test_rule_timeout_ms = 960000,",
                     '    case_compiler_modes = {' + json.dumps(package_history) + ': "owned-resident"},',
-                    runtime_arguments(package_env, package_resources, package_worker),
+                    runtime_arguments(package_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 cold_history = "session::turn::scaling_tests::historical_original_executes_old_child_beside_current_same_interface_source"
-                cold_env, cold_resources, cold_worker = compiler_service_test_inputs(
+                cold_inputs = compiler_service_test_inputs(
                     package_name, "runtime_historical_original_recovery_test"
                 )
                 rules.append("\n".join([
@@ -2327,7 +2285,7 @@ tidepool_buildscript_run(
                     "    expected_count = 1,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                     '    case_compiler_modes = {' + json.dumps(cold_history) + ': "owned-resident"},',
-                    runtime_arguments(cold_env, cold_resources, cold_worker),
+                    runtime_arguments(cold_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
             if package_name == "exomonad-actor":
@@ -2362,7 +2320,7 @@ tidepool_buildscript_run(
                         "resident_workbench::request_tests::abandoned_private_world_birth_reaps_scope_after_lost_delivery",
                     ]),
                 ]:
-                    world_env, world_resources, world_worker = compiler_service_test_inputs(
+                    world_inputs = compiler_service_test_inputs(
                         package_name, world_target
                     )
                     rules.append("\n".join([
@@ -2375,10 +2333,10 @@ tidepool_buildscript_run(
                         '    case_compiler_modes = {' + ", ".join(
                             json.dumps(test) + ': "owned-resident"' for test in world_tests
                         ) + "},",
-                        runtime_arguments(world_env, world_resources, world_worker),
+                        runtime_arguments(world_inputs),
                         '    visibility = ["PUBLIC"],', ")", "",
                     ]))
-                renderer_env, renderer_resources, renderer_worker = compiler_service_test_inputs(
+                renderer_inputs = compiler_service_test_inputs(
                     package_name, "activation_renderer_terminal_tests"
                 )
                 retirement_tests = [
@@ -2406,7 +2364,7 @@ tidepool_buildscript_run(
                     '    case_compiler_modes = {' + ", ".join(
                         json.dumps(test) + ': "owned-resident"' for test in retirement_tests
                     ) + "},",
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 # The full retirement roster is fixed in the runner's arguments;
@@ -2420,7 +2378,7 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                     '    case_compiler_modes = {' + json.dumps(publication_refusal) + ': "owned-resident"},',
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 unstarted_control = "resident_workbench::request_tests::actual_unstarted_retirement_settlement_rejects_crossed_receipts_and_partial_reopen"
@@ -2432,7 +2390,7 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                     '    case_compiler_modes = {' + json.dumps(unstarted_control) + ': "owned-resident"},',
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 capture_control = "resident_workbench::request_tests::actual_retirement_owner_loss_after_capture_retains_guarded_membership"
@@ -2444,7 +2402,7 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                     '    case_compiler_modes = {' + json.dumps(capture_control) + ': "owned-resident"},',
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 reservation_control = "resident_workbench::request_tests::actual_retirement_reservation_refuses_foreign_target_before_cutoff"
@@ -2456,7 +2414,7 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                     '    case_compiler_modes = {' + json.dumps(reservation_control) + ': "owned-resident"},',
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 delivery_loss_control = "resident_workbench::request_tests::captured_a_publication_refusal_survives_lost_body_delivery"
@@ -2468,7 +2426,7 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                     '    case_compiler_modes = {' + json.dumps(delivery_loss_control) + ': "owned-resident"},',
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 publication_protocol_control = "resident_workbench::request_tests::actual_publication_transport_return_controls_source_restoration"
@@ -2480,7 +2438,7 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                     '    case_compiler_modes = {' + json.dumps(publication_protocol_control) + ': "owned-resident"},',
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 initial_publication_control = "resident_workbench::request_tests::actual_initial_cancelled_body_preserves_its_owned_obligations"
@@ -2492,7 +2450,7 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                     '    case_compiler_modes = {' + json.dumps(initial_publication_control) + ': "owned-resident"},',
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 source_registration_control = "resident_actor::replacement::tests::source_registration_slots_preserve_independent_callbacks_and_deferred_input"
@@ -2504,7 +2462,7 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = False,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                     '    case_compiler_modes = {' + json.dumps(source_registration_control) + ': "owned-resident"},',
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 publication_workers = [
@@ -2521,7 +2479,7 @@ tidepool_buildscript_run(
                     '    case_compiler_modes = {' + ", ".join(
                         json.dumps(test) + ': "owned-resident"' for test in publication_workers
                     ) + "},",
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
                 renderer_controls = ["resident_workbench::request_tests::" + name for name in (
@@ -2547,7 +2505,7 @@ tidepool_buildscript_run(
                     '    case_compiler_modes = {' + ", ".join(
                         json.dumps(test) + ': "owned-resident"' for test in renderer_controls
                     ) + "},",
-                    runtime_arguments(renderer_env, renderer_resources, renderer_worker),
+                    runtime_arguments(renderer_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
         NATIVE_TARGETS[package_name]["libraries"][library["name"]].update({"test_build": "//" + CURRENT_DIR + ":" + unit_target["name"] + ("" if shared else "_binary"), "test": "//" + CURRENT_DIR + ":" + unit_target["name"] + ("_all" if shared else "")})
@@ -2560,7 +2518,7 @@ tidepool_buildscript_run(
                 "admitted_turn_uses_inline_sites_and_keeps_declarations_without_programs",
             )]
             finite_tests.append("artifacts::module_product_tests::real_worker_ordinary_package_interface_relocation_reuses_retained_token")
-            finite_env, finite_resources, finite_worker = compiler_service_test_inputs(
+            finite_inputs = compiler_service_test_inputs(
                 package_name, "toolchain_finite_output_tests"
             )
             rules.append("\n".join([
@@ -2574,14 +2532,14 @@ tidepool_buildscript_run(
                 "    case_compiler_modes = {" + ", ".join(
                     json.dumps(test) + ': "owned-resident"' for test in finite_tests
                 ) + "},",
-                runtime_arguments(finite_env, finite_resources, finite_worker),
+                runtime_arguments(finite_inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
             checked_value_tests = [
                 "checked_cell::tests::checked_baseline_borrows_issued_rows_and_releases_actual_backing",
                 "checked_cell::tests::checked_baseline_keeps_distinct_equal_byte_issuers_and_refuses_mismatch",
             ]
-            checked_value_env, checked_value_resources, checked_value_worker = compiler_service_test_inputs(
+            checked_value_inputs = compiler_service_test_inputs(
                 package_name, "toolchain_checked_value_authority_tests"
             )
             rules.append("\n".join([
@@ -2594,7 +2552,7 @@ tidepool_buildscript_run(
                 "    case_compiler_modes = {" + ", ".join(
                     json.dumps(test) + ': "owned-resident"' for test in checked_value_tests
                 ) + "},",
-                runtime_arguments(checked_value_env, checked_value_resources, checked_value_worker),
+                runtime_arguments(checked_value_inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
             for world_target, world_case in [
@@ -2610,11 +2568,11 @@ tidepool_buildscript_run(
                 ("toolchain_world_reference_history_test", "artifacts::world_value_selection_tests::real_world_reference_history_restores_same_owner_and_rejects_crossed_ready"),
                 ("toolchain_staged_world_first_demands_test", "artifacts::world_value_selection_tests::prior_source_home_links_bind_first_packagefree_and_packageful_targets"),
             ]:
-                world_env, world_resources, world_worker = compiler_service_test_inputs(
+                world_inputs = compiler_service_test_inputs(
                     package_name, world_target
                 )
                 if world_target == "toolchain_world_reference_history_test":
-                    world_env["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"] = "0"
+                    world_inputs.env["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"] = "0"
                 rules.append("\n".join([
                     "tidepool_rust_test_cases(",
                     f'    name = {json.dumps(world_target)},',
@@ -2623,7 +2581,7 @@ tidepool_buildscript_run(
                     "    expected_count = 1,", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 1260000,",
                     "    case_compiler_modes = {" + json.dumps(world_case) + ': "owned-resident"},',
-                    runtime_arguments(world_env, world_resources, world_worker),
+                    runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
             output_publication_cohorts = [
@@ -2632,7 +2590,7 @@ tidepool_buildscript_run(
                 ("toolchain_retained_output_proof_test", toolchain_retained_proof_cases),
             ]
             for cohort_target, cohort_cases in output_publication_cohorts:
-                cohort_env, cohort_resources, cohort_worker = compiler_service_test_inputs(package_name, cohort_target)
+                cohort_inputs = compiler_service_test_inputs(package_name, cohort_target)
                 rules.append("\n".join([
                     "tidepool_rust_test_cases(",
                     f'    name = {json.dumps(cohort_target)},',
@@ -2644,10 +2602,10 @@ tidepool_buildscript_run(
                     '    case_compiler_modes = {' + ", ".join(
                         json.dumps(case) + ': "owned-resident"' for case in cohort_cases
                     ) + "},",
-                    runtime_arguments(cohort_env, cohort_resources, cohort_worker),
+                    runtime_arguments(cohort_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
-            env, resources, worker = compiler_service_test_inputs(package_name, "toolchain_source_proof_pairing_test")
+            inputs = compiler_service_test_inputs(package_name, "toolchain_source_proof_pairing_test")
             source_proof_cases = [
                 "artifacts::source_proof_pairing_tests::source_selected_receipt_pairs_prior_program_support_with_actual_original_proof",
                 "declaration_context::native_availability_tests::complete_snapshot_recovery_keeps_proof_only_native_offer_scopes",
@@ -2667,11 +2625,11 @@ tidepool_buildscript_run(
                 render_strings(source_proof_cases, 8),
                 "    ],", f"    expected_count = {len(source_proof_cases)},", "    ignored = True,",
                 "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 3660000,",
-                runtime_arguments(env, resources, worker),
+                runtime_arguments(inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
             retained_case = "artifacts::module_product_tests::retained_entry_known_preparation_refusal_allows_same_original_foreground"
-            env, resources, worker = compiler_service_test_inputs(package_name, "toolchain_retained_entry_refusal_test")
+            inputs = compiler_service_test_inputs(package_name, "toolchain_retained_entry_refusal_test")
             rules.append("\n".join([
                 "tidepool_rust_test_cases(",
                 '    name = "toolchain_retained_entry_refusal_test",',
@@ -2680,10 +2638,10 @@ tidepool_buildscript_run(
                 "    expected_count = 1,",
                 "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
                 '    case_compiler_modes = {' + json.dumps(retained_case) + ': "owned-resident"},',
-                runtime_arguments(env, resources, worker),
+                runtime_arguments(inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
-            env, resources, worker = compiler_service_test_inputs(package_name, "toolchain_accepted_join_custody_test")
+            inputs = compiler_service_test_inputs(package_name, "toolchain_accepted_join_custody_test")
             rules.append("\n".join([
                 "tidepool_rust_test_cases(",
                 '    name = "toolchain_accepted_join_custody_test",',
@@ -2693,12 +2651,12 @@ tidepool_buildscript_run(
                 '        "declaration_join::authored_tests::accepted_join_preserves_selected_dependencies_with_historical_interface_custody",',
                 "    ],", "    expected_count = 1,", "    ignored = True,",
                 "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                runtime_arguments(env, resources, worker),
+                runtime_arguments(inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
-            env, resources, worker = compiler_service_test_inputs(package_name, "toolchain_catalog_captured_inputs_test")
-            env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
-            resources.append("//build/package:native_catalog")
+            inputs = compiler_service_test_inputs(package_name, "toolchain_catalog_captured_inputs_test")
+            inputs.resource_env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
+            inputs.resources.append("//build/package:native_catalog")
             rules.append("\n".join([
                 "tidepool_rust_test_cases(",
                 '    name = "toolchain_catalog_captured_inputs_test",',
@@ -2708,12 +2666,12 @@ tidepool_buildscript_run(
                 '        "artifacts::module_product_tests::real_deployment_package_reuses_cohort_and_invalidates_source_shadow",',
                 "    ],", "    expected_count = 1,", "    ignored = True,",
                 "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                runtime_arguments(env, resources, worker),
+                runtime_arguments(inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
-            env, resources, worker = test_runtime_inputs(package_name, "toolchain_borrowed_native_recapture_test", unit=True)
-            env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
-            resources.append("//build/package:native_catalog")
+            inputs = test_runtime_inputs(package_name, "toolchain_borrowed_native_recapture_test", unit=True)
+            inputs.resource_env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
+            inputs.resources.append("//build/package:native_catalog")
             rules.append("\n".join([
                 "tidepool_rust_test_cases(",
                 '    name = "toolchain_borrowed_native_recapture_test",',
@@ -2722,12 +2680,12 @@ tidepool_buildscript_run(
                 '        "artifact_inventory::tests::borrowed_native_original_late_recapture_preserves_issued_descendants",',
                 "    ],", "    expected_count = 1,", "    ignored = True,",
                 "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                runtime_arguments(env, resources, worker),
+                runtime_arguments(inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
-            env, resources, worker = compiler_service_test_inputs(package_name, "toolchain_linked_entry_reopen_test")
-            env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
-            resources.append("//build/package:native_catalog")
+            inputs = compiler_service_test_inputs(package_name, "toolchain_linked_entry_reopen_test")
+            inputs.resource_env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
+            inputs.resources.append("//build/package:native_catalog")
             rules.append("\n".join([
                 "tidepool_rust_test_cases(",
                 '    name = "toolchain_linked_entry_reopen_test",',
@@ -2737,12 +2695,12 @@ tidepool_buildscript_run(
                 '        "artifacts::production_entry::source_selection_tests::linked_entry_reopens_exact_selection_in_new_process_without_source_replay",',
                 "    ],", "    expected_count = 1,", "    ignored = True,",
                 "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                runtime_arguments(env, resources, worker),
+                runtime_arguments(inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
-            env, resources, worker = test_runtime_inputs(package_name, "toolchain_native_original_recapture_test", unit=True)
-            env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
-            resources.append("//build/package:native_catalog")
+            inputs = test_runtime_inputs(package_name, "toolchain_native_original_recapture_test", unit=True)
+            inputs.resource_env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
+            inputs.resources.append("//build/package:native_catalog")
             rules.append("\n".join([
                 "tidepool_rust_test_cases(",
                 '    name = "toolchain_native_original_recapture_test",',
@@ -2751,7 +2709,7 @@ tidepool_buildscript_run(
                 '        "artifact_inventory::tests::borrowed_native_original_late_recapture_preserves_issued_descendants",',
                 "    ],", "    expected_count = 1,", "    ignored = True,",
                 "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                runtime_arguments(env, resources, worker),
+                runtime_arguments(inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
             rules.append(toolchain_compiler_free_test_cases(":" + unit_target["name"] + "_binary"))
@@ -2779,10 +2737,10 @@ tidepool_buildscript_run(
         rules.append(compile_fail_cases(package, libraries[0]))
     for target in selected_tests:
         deps = dev_deps + ([":" + libraries[0]["name"]] if libraries else [])
-        env, resources, worker = test_runtime_inputs(package_name, target["name"])
+        inputs = test_runtime_inputs(package_name, target["name"])
         if package_name == "tidepool-runtime" and target["name"] == "session":
-            env, resources, worker = compiler_service_test_inputs(package_name, target["name"], mixed=True, unit=False)
-        extra = runtime_arguments(env, resources, worker)
+            inputs = compiler_service_test_inputs(package_name, target["name"], mixed=True, unit=False)
+        extra = runtime_arguments(inputs)
         if package_name == "tidepool-runtime" and target["name"] == "session":
             extra += '\n    case_compiler_modes = {' + ", ".join(
                 json.dumps(test) + ': "owned-resident"' for test in RUNTIME_PREPARED_RESIDENCY_ADMISSION_CASES + [RUNTIME_CHECKED_QUOTER_CASE] + RUNTIME_LITERAL_BASH_CASES
@@ -2811,7 +2769,7 @@ tidepool_buildscript_run(
         )
         NATIVE_TARGETS[package_name]["integration"][target["name"]] = {"test_build": "//" + CURRENT_DIR + ":" + target["name"] + "_binary", "test": "//" + CURRENT_DIR + ":" + target["name"]}
         if package_name == "tidepool-extract-cmd" and target["name"] == "daemon_integration":
-            service_env, service_resources, service_worker = compiler_service_test_inputs(
+            service_inputs = compiler_service_test_inputs(
                 package_name, target["name"], unit=False
             )
             rules.append("\n".join([
@@ -2821,7 +2779,7 @@ tidepool_buildscript_run(
                 '    exact_tests = ["owned_compiler_case_preserves_isolation_and_confirms_cleanup"],',
                 "    expected_count = 1,", "    ignored = True,",
                 "    jobs = 1,", "    timeout = 900,", "    test_rule_timeout_ms = 960000,",
-                runtime_arguments(service_env, service_resources, service_worker),
+                runtime_arguments(service_inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
         if package_name == "tidepool-extract-cmd" and target["name"] == "retained_fingerprint":
