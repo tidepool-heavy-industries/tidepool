@@ -9,7 +9,8 @@ Parent: [overall plan](../README.md).
 
 Checkpoint A/B custody, bounded HOST cleanup, continuation successor custody,
 superseded completion accounting and inspection compiler residency have joined.
-The remaining work is governed by the [interface review](../reviews/astra/runtime-interface-review-96a53.md):
+The remaining work is governed by the [stage/shutdown review](../reviews/astra/runtime-stage-shutdown-review-40.md)
+and the unchanged [bounded releases](../reviews/astra/runtime-interface-review-96a53.md):
 
 | Boundary | Dispatch state | Owner |
 |---|---|---|
@@ -35,7 +36,7 @@ by the old mechanism it replaces and the invariant its constructor enforces.
 | Cell cleanup follows holes while private ownership is copied into several task/workbench views | One affine task/completion obligation over the existing execution lifecycle; runtime enrollment before handoff | 2.3.1 with 2.2 |
 | Machine and receipt split across blocking control flow; cleanup state allocated by access wrappers | Owned detached checkout, then canonical per-incarnation coordination using existing runtime inventories | 2.3.2 |
 | Source lease claims and compiler transactions collect/settle the same graph independently | One admitted-action owner with exact participating issuers; no mirrored active/uncertain counter pair | 2.3.2 source/removal boundary |
-| Normal shutdown walks affine fields across awaits; abnormal loss uses separate consumption paths | One resident-owned shutdown payload and operation, carried through worker/envelope/application | 2.3.2 |
+| Normal shutdown walks affine fields across awaits; abnormal loss uses separate consumption paths | One armed owned payload traveling with the existing behavior box and its explicit shutdown/replacement transfers | 2.3.2 |
 
 Keep PublicationDecision, BindingTable, source gates, InvocationWork registrations,
 ActorDisplays and registry FIFO admission as their current mechanism owners.

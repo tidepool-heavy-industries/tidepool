@@ -1,5 +1,8 @@
 # Interface review and three bounded implementation parcels
 
+The bounded releases below remain in effect. The [current stage/shutdown review](runtime-stage-shutdown-review-40.md)
+supersedes the remaining interface questions after Argon's next source trace.
+
 Reviewed plan `96a53dfc47e633ce5b9af604bec6de096f008789`, production
 `fe31f3cd6fe3b53405009120ab18dfd65b4e85bf`, and
 [Argon's three traces](/home/inanna/.gemini/antigravity-cli/brain/9bc29193-195c-4f0d-9905-dc913b8a6eb4/argon_review_96a53dfc47.md).

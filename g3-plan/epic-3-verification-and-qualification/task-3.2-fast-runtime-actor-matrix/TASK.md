@@ -60,7 +60,9 @@ from the implementation's flags. Keep explicit coverage counts for every row.
    extra drop cleanup.
 7. Same execution retry returns its terminal result and committed reload receipt;
    no second reload effect or successor generation is produced.
-8. Cleanup rejects a stale stored owner epoch and another execution's scope/hole
+8. Forward admission rejects a stale stored epoch; exact cleanup separately
+   authenticates the issued capability and canonical recorded epoch under its
+   reviewed transition. Another execution's scope/hole never grants that authority,
    even in the same live session. Test ordinary pre-reload abandonment separately
    from proof-validated supersession. Panic during cleanup must run the specified
    unwind teardown or retain observable Unconfirmed; it cannot silently skip reap.
@@ -99,10 +101,12 @@ implementation may proceed.
 | Finite compiler work / retained facts | Keep completed snapshot, admission, CellCheck and prefix facts alive after a genuine zero-capture program; new work residency must be gone. Separately retain real captured values and check their legitimate binding custody. Preserve the unchanged superseded-return 2-versus-0 regression. |
 | Detached compiler settlement | Cancel/error/unwind reused, cold-private and cold-ordinary host operations and the standalone runtime convenience compiler. Keep counted residency through transaction context settlement and close sink; preserve uncertain source debt after unconfirmed END. |
 | Activation renderer | Cover Wait and Produce with caller cancellation before final preview validation, plus actual compiler END. No standing token in cached/retained preview facts. |
-| Affine abandonment | Zero-hole loss before first park and after last resume, with dropped HOST debt and with a real live holder. Queued pending HOST entries must not be mistaken for live external leases. Test old-epoch refusal/retry without reissuing a stamp. |
+| Affine abandonment | Zero-hole loss before first park and after last resume, with dropped HOST debt and with a real live holder. A queued or already-claimed pending write is not a live external lease. Cross CleanupOnly during actual capture/declaration completion, including epoch change: settle the exact issued result once while refusing new items, HOST acceptance and publication. |
+| Stage claim and fault | Claim a pending write, refuse and retry without removing pending accounting early. Retire completed v1 before v2 defers; retry must not query v1's deleted binding. Fault after partial effects, destroy the actor journal and native session, and inspect the actual survivor's unresolved payload. Drop all genuine holders and detect admission/write or cleanup/payload cycles. |
 | Publication cuts | Lose the async caller after actual commit claim, and after visible publication before cleanup. The surviving claim owner resolves the commit; retain Unknown while unresolved. Preserve committed receipts and durability obligations. Keep the direct callback lexical-lifetime control, and add actual ActorDisplays publication→cell suffix failure/task loss→registry expansion, plus refused/unconfirmed display cases. |
 | Scheduler | Enqueue around last drain/settlement/final recheck; cancel the async waiter; block/release a holder; replace the entry epoch; panic in drain/inspection. Observe single-driver and single-receipt behavior, no spin and no lost obligations. |
-| Behavior loss | Exercise actual serial-task behavior loss and rejected completion delivery. InvocationWork and runtime cleanup survive independently of the missing behavior and cannot retire the same affine resource twice. |
+| Behavior loss | Exercise serial panic, rejected/accepted-then-dropped completion and independent stale Rejoined. The existing B owns its armed packet; ordinary invocation Err leaves it usable. Cross the actual completion-future cancellation cut after B restoration, plus normal pre-await extraction and both replacement-channel close/send orders; one actual recipient retains each abandoned payload. |
+| Placement settlement | Preserve every Some(boot) discriminator, including Workbench. Defer with a callback/shared source gate and then expand the callback; debt alone cannot fence admission. Distinguish unrelated realms, independent descendant gates, ROOT/dead scopes, exact retry, stale incarnation and partial effects. Queue lexical release before the writer-held transition and detect public-drain reentry. Receipt covers both enrolled realm and lexical responsibility. |
 | Removal | Count originals and targets in uncertain source custody; release-before-count ordering and post-zero second drain; old waiter/new epoch refusal. Preserve A/B/C checkpoint and predecessor/successor session lifetimes. |
 
 For each controlled schedule, establish the cut using a real owner event/barrier.

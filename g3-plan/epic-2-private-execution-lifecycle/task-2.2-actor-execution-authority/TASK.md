@@ -4,7 +4,7 @@ Status: partial implementation joined at `35079040ef`; shared lifecycle and
 ordinary-abandonment interface held for paired design review. The finite compiler
 work repair in 2.2.1 is joined and independently accepted at `bdc05191fc`.
 The bounded HostInputCustody representation parcel is released separately below.
-See the [interface review](../../reviews/astra/runtime-interface-review-96a53.md)
+See the [stage/shutdown review](../../reviews/astra/runtime-stage-shutdown-review-40.md)
 and [live evidence](../../wave-1-checkpoint.md). Older source anchors below are
 planning context, not evidence that a proposed API exists.
 Parent: [Epic 2](../EPIC.md).
@@ -82,29 +82,44 @@ API before implementation:
   order. durable_owner is an optional RecoveryPublicOwner shared across cells,
   not a private-execution identity. The pending-host index is not the queue of
   abandoned writes or the inventory of externally held leases.
+  Claim a queued write into the single externally retained affine cleanup claim,
+  leaving its pending id/kind until successful settlement. Do not put whole
+  AbandonedPrivateHostBinding values inside the admission-owned stage:
+  PrivateHostMount.execution strongly owns that same admission and would form a
+  self-cycle. Retain each exact write once through refusal and fault; moving its
+  authentication to separate identity/backing would require an explicit migration,
+  not a Weak substitution. Synchronize claiming with the existing batch cleanup
+  consumer. A pending id absent from this claim may belong to another claimed
+  batch or a newly queued drop; it does not prove a live external lease.
   Define exact live-scope staging retirement using the existing
   `retire_binding_owner_settled` machinery, preserving World association, metadata,
-  visibility and independently leased backing. The public retirement wrapper
-  drains custody; do not reenter it under queue/claim locks. Claiming a queued
-  write transfers its exact custody to the attempt but leaves its pending id/kind
-  until successful settlement. Keep `settle_retired_scope`'s dead-scope contract,
-  including that pending accounting, for its actual callers. Completed values are
-  CertifiedPrivateValueWrite records, including authored captures, not pending
-  mounts; give completed-owner retirement its own authenticated operation.
-  Preserve confirmed per-write progress and unsettled claimed writes across
-  recoverable refusal as well as fault. A retry must neither repeat a retired
-  effect nor require its deleted binding entry. A remaining pending id may belong
-  to an in-flight cleanup claim, not an external lease. Do not classify accepted
-  writes solely from `unapplied_visible_hosts`, which omits applied progress.
+  visibility and independently leased backing. Its cleanup authorization remains
+  a release gate: under the reviewed source transition, authenticate the original
+  runtime owner/admission, recorded scope/epoch and canonical record, exact write
+  and binding/root/generation/association. Current `retire_private_host_binding_owner`
+  requires Open and uses `with_sources_and_targets`, whose issuer checks require
+  the current epoch; it cannot supply old-record cleanup authority. Do not weaken
+  forward admission or reacquire its source read lock under the issuer writer.
+  The public retirement wrapper drains custody; do not reenter it under claim
+  locks. Keep `settle_retired_scope`'s dead-scope contract and pending accounting
+  for its actual callers. Completed values are CertifiedPrivateValueWrite records,
+  including authored captures, not pending mounts; retire them through their own
+  authenticated operation. Consume each row only after success and preserve that
+  progress on later refusal, so retry neither repeats an effect nor requires its
+  deleted binding entry. Do not classify accepted writes solely from
+  `unapplied_visible_hosts`, which omits applied progress.
 - Preserve callback dependencies as well as scope liveness. DisplaySlot owns
   CallbackExecution and RootCustody with ProgramProvenance; it does not store an
-  explicit BindingLease for every captured value. Binding retirement preserves
-  actual dependency leases, but blanket completed-values retirement needs proof
-  through the real capture and public-transfer owners. Test a published display
-  capturing hidden private input and accepted visible HOST values, then suffix
-  failure, disposal, collection and registry-selected expansion. A literal-only
+  explicit BindingLease for every captured value. Actual retained imports become
+  BatchImport::Existing entries in installed RootWords; live-program marking and
+  compaction follow those roots. Binding retirement also preserves actual leases.
+  Verify that dependency backing through a published display capturing hidden
+  private input and accepted visible HOST values, then suffix failure, disposal,
+  collection and registry-selected expansion. Include refused/unconfirmed display
+  controls and callback custody coexisting with source uncertainty. A literal-only
   callback cannot discriminate this boundary; no root-corruption claim follows
-  from the source layout alone.
+  from the source layout alone. Release execution-owned lexical shares and use the
+  exact-record reaper; Arc counts do not identify a callback or a transfer receipt.
 
 Ordinary staging cleanup must preserve held source admission and uncertain
 original/target custody. `RetireSourceAdmission` removes both the canonical record
@@ -116,31 +131,44 @@ uncertainty may coexist and require independent accounting.
 Preserve the same frozen selection on eligible publication retry and account for
 all other intent aliases. Terminal cutoff is irreversible: recoverable cleanup
 refusal restores the exact stage payload under cleanup-only authority, never
-reopens Open/Frozen work admission. CleanupOnly must still admit settlement by the
-exact already-issued checked owner while rejecting new starts, preparations and
-HOST acceptance. Current settle_captured, active_terminal and reentry checks use
-Open; explicitly migrate their settlement/admission distinction. Define whether
-that selected completion records private cleanup inventory or discards captures,
-without admitting another item or publication. Keep failure settlement once-only;
-do not blanket-enable ordinary reentry. Settle the real owner before taking its
-stage under the existing checked-prefix/private/source lock order. Cancellation
-or unconfirmed compiler END does not authorize abortion of Running/Parked/Capturing.
+reopens Open/Frozen work admission. CleanupOnly rejects new starts, preparations,
+HOST acceptance and ordinary reentry, but settles the exact already-issued checked
+owner by discarding captures or recording failure without another item/publication.
+Migrate the actual `CheckedTurnCompletion::settle_captured` and
+`adopt_checked_declaration` entrypoints, including their prechecks: replacing only
+ensure_open/active_terminal leaves lexical/source-issuer and current-predecessor
+checks before terminal settlement. Authenticate the selected ticket/prefix,
+reservation, admission and recorded identity under the reviewed lock order;
+retain current forward checks for Open work. The issued declaration's terminal
+path must install nothing and carry its terminal observation through the actual
+caller. Preserve stronger RuntimeSourceRetirementProof validation and the existing
+RunningCheckedTicket/CheckedCaptureTicket failure fallbacks; refusal does not
+necessarily strand current Active state. This split is a migration requirement,
+not a claimed existing deadlock. Settle the real owner before taking its stage
+under the checked-prefix/private/source lock order. Cancellation or unconfirmed
+compiler END does not authorize abortion of Running/Parked/Capturing.
 
-On native fault, retain the taken stage, exact HOST debt and partial-effect evidence
-through the outer checkout settlement or transfer them to a named retained owner.
-A Faulted summary or `retain_unconfirmed_source_custody` alone cannot discharge
-that payload: source uncertainty does not represent every native write obligation.
-Do not invoke source-custody retention under its own issuer writer lock or retry
-mutation on the faulted machine. Settled requires actual discharge or a confirmed
-transfer, including after publication.
+One externally retained typed claim must own unresolved stage/write custody and
+partial-effect evidence before dispatch, while claimed and after fault. Native
+cleanup borrows it; recoverable refusal restores cleanup-only stage state and the
+same claim's exact custody. Retain that payload through outer checkout settlement,
+including destruction of a faulted session, or transfer it to the named surviving
+recipient before disarming. A Faulted summary, session-local fault queue or source
+uncertainty alone cannot supply that recipient. Do not invoke source-custody
+retention under its own issuer writer lock or retry mutation on the faulted machine.
+A native operation's return is not the outer checkout's settlement receipt.
 
-Before dispatch, name one typed surviving-attempt slot on the canonical incarnation
-owner, its issuer and the transfer that succeeds before the actor future can be
-lost. A proposed StageRetirementAttempt captured only by that future is not a
-surviving owner. Native cleanup borrows the enrolled claim; replacement/removal
-retains the predecessor incarnation's unresolved payload. The current registry
-alias and RetainedActorExit observation API do not already provide this slot.
-Its concrete interface remains part of the stage release gate, not a new registry.
+The concrete slot/issuer on the selected surviving terminal owner, bound to the
+exact incarnation, remains a release gate. Proving this transfer does not require
+the complete future registry/scheduler implementation.
+It must survive loss before cleanup dispatch, actor-future/behavior loss and
+replacement/removal with the original incarnation's payload. WorkbenchExecutions
+currently retains InvocationWork; RetainedActorExit retains compiler registrations
+and cleanup outcomes, not InvocationWork or stage debt. An InvocationWork field
+therefore does not already prove this lifetime. Extend the selected terminal owner
+rather than adding a second queue or retaining the payload only in the actor
+future. Settled requires actual discharge or a confirmed transfer, including
+obligations surviving publication.
 
 ## Private issuance versus terminal close
 

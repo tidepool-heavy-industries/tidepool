@@ -128,26 +128,38 @@ custody must still reach an admitted cleanup consumer after early actor terminal
 publication. A once callback plus a retained observation handle does not by itself
 provide that consumer.
 
-Fallible retirement borrows the capability through its claim. Recoverable refusal
-restores the exact payload under irreversible cleanup-only authority. Unwind or
-native fault retains the taken stage, HOST debt and partial-effect evidence through
-the outer checkout settlement or a confirmed transfer to a retained recipient.
-A Faulted summary or source-custody retention alone cannot replace that owner;
-never retry mutation on the faulted machine. The retained attempt requires one
-concrete typed slot and issuer on the canonical incarnation owner before dispatch,
-with the same unresolved payload retained after actor loss or registry replacement.
-An actor-future-local claim or an unnamed registry/lifecycle slot is insufficient.
-Disarm only after settlement or an accepted transfer, including obligations surviving
-publication. Keep the existing notification delivery owner rather than another journal.
+Fallible retirement borrows the capability through one externally retained claim.
+That claim owns exact unsettled HOST writes once, outside the admission-owned stage:
+PrivateHostMount.execution strongly retains the admission, so storing its pending
+write back inside that stage would form a self-cycle. Preserve pending id/kind
+until successful retirement and preserve committed progress on later refusal.
+Restore cleanup-only stage state and the claim's custody coherently; do not mirror
+whole writes in a second inventory or substitute Weak for their actual backing.
 
-Task 2.2 owns the runtime completion distinction: CleanupOnly rejects new work but
-must settle the exact already-issued checked owner. Native write retirement retains
-pending identity until success and exact claimed-write/progress custody across
-recoverable refusal. Completed-value retirement is not pending-mount settlement.
-The carrier transfers these real obligations rather than reconstructing them from
-counts, missing queue entries or a Faulted summary.
+Before dispatch, provide the concrete typed slot/issuer on the selected surviving
+terminal owner, bound to the exact incarnation. It retains unresolved payload
+before claiming, while native work runs and after fault; a complete future
+registry/scheduler is not required to prove that transfer. It must survive loss
+before dispatch, actor-future/behavior loss and
+registry replacement. WorkbenchExecutions retains InvocationWork today;
+RetainedActorExit retains compiler registrations/outcomes, not InvocationWork or
+stage debt. Replacing a slot with a Faulted summary while moving payload into a
+session-local CustodyCleanup queue does not establish survival when the checkout
+destroys that session. Keep the same full claim through outer checkout settlement
+or transfer it to the named surviving recipient before disarming. Never retry
+mutation on a faulted machine. Source uncertainty or an operation return alone
+cannot discharge it. This extends the selected terminal owner; do not add another
+registry, fault queue or notification journal. Obligations surviving publication
+still require settlement or accepted transfer.
 
-The [interface review](../../../reviews/astra/runtime-interface-review-96a53.md)
+Task 2.2 owns exact issued discard/failure in CleanupOnly, including the real
+settle_captured/adopt_checked_declaration prechecks; new work remains refused.
+Its recorded cleanup authorization is distinct from current-epoch forward admission.
+Completed-value retirement is not pending-mount settlement. The carrier transfers
+these real obligations rather than reconstructing them from counts, missing queue
+entries or summaries; a pending id outside this claim does not prove a live holder.
+
+The [stage/shutdown review](../../../reviews/astra/runtime-stage-shutdown-review-40.md)
 records source evidence and release boundaries. This stage/carrier consumer remains
 held independently of both the owned-checkout foundation and the HostInputCustody
 representation parcel. Its first vertical consumer includes ordinary failing-cell
@@ -161,7 +173,14 @@ to the epic owner to join parcels; do not add an adapter to hide it.
 
 ## Acceptance and handoff
 
-Task loss before first park, with N holes, after last resume, and completion-mailbox loss; normal completion schedules no extra cleanup. Production task transfer is the oracle, not a manually toggled cancellation flag.
+Exercise task loss before private issuance/cleanup dispatch, with zero or many
+holes, after last resume and after successful completion-mailbox send. On native
+fault after partial write retirement, destroy the actor/behavior and session;
+the retained recipient must still own exact unresolved payload and progress.
+On recoverable refusal, retry without repeating a retired write or losing pending
+identity. Drop the remaining real owners and check that no admission/stage cycle
+survives. Normal completion schedules no extra cleanup. Production task transfer
+is the oracle, not a manually toggled cancellation flag.
 
 ```sh
 swarm-build just test-lib exomonad-actor --exact resident_actor::owned_workbench::model_tests::g3_execution_drop_cleanup_without_observer_checkout --expected-count 1
@@ -172,6 +191,6 @@ parent's other affected controls and compile changed test consumers. Record exac
 base/tip, commands, nonzero execution, deleted routes, logs and remaining scope
 in this directory. Review the first interface with one actual consumer before
 expanding migration. A parcel checkpoint does not accept its parent task while
-other legacy decision-makers remain. The next review must include the concrete transfer table for every success,
-refusal, unwind and failed-send path before implementation is released.
+other legacy decision-makers remain. Review the concrete issuing and receiving
+owners for success, refusal, unwind and mailbox loss before implementation release.
 

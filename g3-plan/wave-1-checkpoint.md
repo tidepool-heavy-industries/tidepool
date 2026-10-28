@@ -10,7 +10,7 @@ Earlier checkpoints and superseded handoffs remain in Git and retained evidence.
 
 Integration branch: `integration/g2-domain-runtime-20261023` in
 `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`.
-Latest tested joined source: `fe31f3cd6fe3b53405009120ab18dfd65b4e85bf`.
+Latest tested joined source: `34b0eb17b3ce3231576cfefb0ce3ced87dd135d3`.
 Bounded phase and cleanup joins pass the checks recorded below. Complete Task 1.3,
 remaining owner migrations and release qualification remain open.
 The original dispatch base `331c7ad23745662803a35000eacf1f0753d9cbdd` committed
@@ -39,6 +39,7 @@ Implementation authorization remains in effect.
 | Registry stale-machine destruction | `1d0dbb168389c4998875cb242d6d6ce0f2f5aa7e` | Stale removed/replaced machines drop outside the registry lock; 45 joined controls pass. Baseline destructor probe exposes the defect. No scheduler/removal acceptance |
 | Finite cell work and host-operation residency (C1) | `bdc05191fced27fe1a4925e811383f99a947bf96` | Five targets compile; 11 joined cases pass, including 25 operation histories. Ten retained products and 81 bounded source/evidence checks independently verified. Renderer, ordinary abandonment, scheduler and final removal remain separate |
 | Dead ENTER emitter cleanup and disposition-test registration | `fe31f3cd6fe3b53405009120ab18dfd65b4e85bf` | Codegen production/test targets compile and three joined controls pass. Actual workflow target executes 530 tests, including all 22 newly registered disposition cases exactly once. Both exact candidate and joined evidence independently accepted |
+| Named lazy DisplayState and preview owner | `34b0eb17b3ce3231576cfefb0ce3ced87dd135d3` | Reviewed candidate `4942bf12` joins; owning display_tree_test wrapper executes 65/65 passing cases. Both new laziness controls pass the original/candidate and kill their intended compiled mutants. Exact joined patch, artifact, 114 resources and cleanup independently verified |
 
 Counts belong to those exact checkpoints, not a single accumulated release run.
 An earlier campaign retains one failed activation setup invocation using direct
@@ -54,6 +55,7 @@ Exact commands, exit codes, reports, executable hashes and copied evidence:
 - [C1 joined acceptance](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/host-operation-residency/joined-bdc05191/acceptance.json).
 - [Codegen joined verification](/srv/swarm/evidence/inanna/g3-cleanup-scouts-20261028/enter-cleanup/joined-fe31/independent-joined-verification.json).
 - [Workflow registration joined verification](/srv/swarm/evidence/inanna/g3-cleanup-scouts-20261028/disposition-registration/joined-fe31/independent-joined-review.md).
+- [DisplayState joined wrapper receipt](/srv/swarm/evidence/inanna/g3-display-state-20261028/joined-34b0/README.md) and [independent acceptance](/srv/swarm/evidence/inanna/g3-display-state-20261028/review/04-joined-34b0-acceptance.md).
 - [Supplemental join record](reviews/astra/supplemental-review-join.md).
 - [Daemon/host campaign](/srv/swarm/evidence/inanna/g3-joined-boundaries-20261027/checks.json).
 - [Compiler/actor campaign](/srv/swarm/evidence/inanna/g3-joined-foundations-20261027/checks.json).
@@ -120,16 +122,25 @@ replacement under cleanup obstruction.
 | Compiler inventory 1.1/1.2 | Sealed census and certification join at `4ef241d103`; four joined compiler cases pass | Target-demand candidate `2562391714` has bounded independent acceptance and local execution, but is unjoined. Preserve full versioned backing and legitimate same-source readmission; declaration roots, recovery filters and standing reconstruction remain open |
 | World/phase environment 1.3 | Closed phase/provenance foundation and corrected W1-20 receipt fixture are joined; twenty internal mixed-input scenarios pass at `f976c97342` | Unlisted-reuse mutation sensitivity and typed Make failure transport remain unqualified. Repeated resident calls are not successor-publication replay; full Task 1.3 remains open |
 | Runtime child/checkpoint custody | Cumulative candidate `9a7b176e50` is joined; actual delayed-child actor 2/2 and runtime admission/release 9/9 pass at `f976c97342` | Runtime foreign-observation-edge fallback with unchanged local frame and nonempty TYPE enrichment remain unqualified; dedicated-session teardown is separate |
-| Cleanup-only authority, drop cleanup and dedicated-session teardown | Checkpoint/HOST cleanup, successor custody, superseded completion and C1 compiler-work residency are joined; C1 passes 11 joined cases and five target compilations | Owned-checkout foundation released after the `1a95f9761c` source review; implementation/execution pending. Shared lifecycle/abandonment, scheduler and shutdown retain specific contract gates. Renderer, source-action accounting and final removal remain separate |
+| Cleanup-only authority, drop cleanup and dedicated-session teardown | Checkpoint/HOST cleanup, successor custody, superseded completion and C1 compiler-work residency are joined; C1 passes 11 joined cases and five target compilations | OwnedCheckout candidate `236a22fe` is source-clear; 53 final registry controls and one runtime integration case pass, with four intended mutant failures. Required actor/notebook/host gates and joining remain pending. Stage claim, shutdown payload and placement retain the concrete contracts below; renderer, source-action accounting and final removal remain separate |
 
-The [current interface review](reviews/astra/runtime-interface-review-96a53.md)
-keeps OwnedCheckout/with_host_machine implementation active and releases common
-source-action ownership, HOST custody sum and display preview cleanup as bounded
-parcels. Four Astra-high peers reviewed the runtime/actor contracts. The source
-parcel preserves lazy admission and settlement-before-close-sink; ledger, wake
-and removal work remain separate. Stage/shutdown retain their named interface
-gates. C1 and the stale-destructor repair are already joined
-and independently accepted above. No plan percentage or historical scan count
+The [current stage/shutdown review](reviews/astra/runtime-stage-shutdown-review-40.md)
+records four Astra peer reviews and the coordinator's source checks. The
+[bounded interface releases](reviews/astra/runtime-interface-review-96a53.md)
+remain active: OwnedCheckout is under final execution review; common source-action
+ownership has completed two source-review rounds and awaits final consumer tests;
+HOST custody candidate `47152885` compiles actor/host consumers and passes the
+genuine public case plus three private controls, with remaining gates pending.
+DisplayState is joined and accepted above. The source parcel preserves lazy
+admission and settlement-before-close-sink; ledger, wake and removal remain separate.
+
+The next stage consumer needs one externally retained full attempt, exact issued
+terminal validation and cleanup authorization without admission/write self-cycles.
+The bounded shutdown consumer should use the existing behavior box's owned packet
+and its actual pre-await/channel transfers; its surviving recipient and placement
+outcome remain held. Deferral cannot revoke a retained callback's source admission.
+These gates do not require completion of a generic cleanup framework. C1 and the
+stale-destructor repair are already joined and accepted above. No plan percentage or historical scan count
 is a release forecast, and no generic settlement callback or removal protocol
 is released by the checkout foundation.
 

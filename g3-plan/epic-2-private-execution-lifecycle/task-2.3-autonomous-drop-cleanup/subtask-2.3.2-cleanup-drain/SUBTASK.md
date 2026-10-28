@@ -5,7 +5,7 @@ released after the `1a95f9761c` / `96a53dfc47` reviews (production `fe31f3cd6f`)
 New scheduler, ordinary-disposal integration, shutdown ownership and dedicated-
 session removal retain the gates below.
 Parent: [task contract](../TASK.md). Coordinate shared mechanisms with 2.2/2.3.1.
-The [current interface review](../../../reviews/astra/runtime-interface-review-96a53.md)
+The [current stage/shutdown review](../../../reviews/astra/runtime-stage-shutdown-review-40.md)
 separates accepted directions, source findings and implementation release.
 
 ## Systems to replace
@@ -21,7 +21,7 @@ Repairing each missed branch leaves those ownership dependencies intact.
 | Replaceable custody notifier plus separate Drop/teardown tasks | One per-incarnation wake/drain driver over existing runtime queues and actor obligations | Competing notifier installation, one-shot log-and-discard cleanup, independent child retry loop |
 | Checkout::into_parts followed by manual machine/receipt branches | One owned detached checkout through dispatch, operation, drain, inspection and settlement | Naked tuple choreography and operation-only panic coverage |
 | Separate source/gate collection and settlement in lease claims and compiler transactions | One runtime-issued action owning exact source/target and issuer membership | Duplicate admission/settlement loops; no new mirrored pair of aggregate counters |
-| shutdown_components consumes fields across awaits; abnormal retirement follows another path | One resident shutdown payload and settlement operation | mem::take-and-forget retained-handler loop, boot=None loss, synthetic placement success and separate abnormal resource-consumption algorithm |
+| shutdown_components consumes predecessor/staged fields across awaits; loss drops them through another path | One armed owned packet traveling with the existing Box<B> and its extracted custody | mem::take-and-forget retained-handler loop, boot=None loss and discarded placement receipts in the migrated consumer |
 
 These are concrete replacement targets, not permission for a generic cleanup
 framework. Runtime queues remain the resource inventories. Actor coordination
@@ -210,75 +210,125 @@ migrates; diagnostics may retain a pure or clearly documented observation API.
 Keep token A disposal, capsule B and admitted child C lifetimes, live siblings and
 predecessor sessions. No removal release follows from the C1 or registry tests.
 
-## One owned resident shutdown operation
+## Bounded predecessor and staged shutdown ownership
 
-Group the actual affine shutdown payload and transfer it from live behavior to
-one teardown owner. Normal shutdown and serial-task loss use that same operation.
-Do not blanket-wrap behavior in Arc/Mutex or create twelve parallel claim states.
-RetainedActorExit remains terminal/cleanup evidence and existing compiler custody;
-any retained cleanup handle must avoid the workspace-to-exit back edge. Identify
-the surviving drain consumer, including late serial completion after actor
-metadata has retired. An exit-held queue alone does not establish progress.
+This consumer remains held pending its concrete retained recipient and typed
+ownership-transfer outcome. A foundation may transfer Retained(full exact obligation)
+without implementing placement disposal, provided normal and loss paths use that
+same owner and delete duplicate consumption. Such transfer is not Confirmed cleanup
+or autonomous shutdown; the physical placement operation stays separately held.
+Prefer one armed owned packet on ResidentKernelBehavior over a new
+Arc<Mutex> state, generic serial-turn guard or KernelBehavior issuance hook.
+Box<B> already moves intact from actor state through the serial worker and
+Rejoined envelope back to state. Serial panic, failed delivery and stale-envelope
+destruction drop that box; ordinary completion and invocation Err can keep it
+live. A stale outcome owns only its own B, never the current actor's custody.
+Completion panic occurs after B is restored: retain custody with its actual owner
+until state retirement, rather than starting cleanup while live B still uses it.
+Preserve existing Park/Complete and invocation-abandonment semantics.
 
-The first consumer migrates retained handlers and staged boot intake together
-with their behavior-loss handoff and placement receipt consumer:
+The packet owns complete existing objects: retained_replacements with each
+RetainedHandler's roots and placement; ResidentBoot including the complete
+PreparedSuccessor/StagedHandler; accepted ReplacementCustody's source connections,
+worktree and retained handlers; ReplacementTransfer's successor and sender; and
+child_session_startup/child_placement_custody already moved out of staging.
+Do not reduce these objects to realm IDs or add a second authoritative accepted-
+custody inventory. Current actor/cast retirement is outside this first parcel:
+standing, committed state, sources, shutdown_hook, pending_program, accepted
+settlement and full SuspendedCast retain their existing owners and obligations.
 
-- Issue the live-custody owner before handing Box<B> to a serial task. The actual
-  run(behavior, context) can panic and destroy B before ActorTaskOutcome::Lost or
-  any completion envelope exists. An envelope guard cannot recover those fields.
-  Normal Rejoined completion must instead retain its usable behavior resources;
-  do not extract shutdown custody on every successful turn. Name the surviving
-  admitted recipient, normal acceptance point and loss transfer before release.
-  Ordinary completion.finish invocation errors can leave B live too; success of
-  the authored operation cannot be the guard's sole disarm criterion. Stale
-  completion still owns its local B/payload and must dispose that custody without
-  extracting another live actor's shared state.
+The missing handoffs are extraction from B, not its serial transport:
 
-- Before the first actual await (currently invocation cleanup), transfer complete
-  retained handlers and staged boot responsibilities. Preserve original staged
-  placement versus realm-only policy even after taking boot.
-- Close the oneshot receiver before draining it. Buffered-before-close custody
-  has a recipient; send-after-close restores the same committed custody at the
-  predecessor. Move startup/placement owners to a survivor, not other fields of
-  a behavior that is being destroyed.
-- Return an actual typed placement outcome from ActorRunTarget and preserve it
-  through retire_root_placement_wait. Current PlacementRetirement and
-  ScopeRetirement contain counts only; the wrapper discards them and returns Ok.
-  Define remaining debt/uncertainty and idempotence before calling it confirmed.
-  Absent lookup, zero counts and stale entry are not an already-disposed receipt.
-  The runtime-issued outcome must refer to the enrolled placement's own remaining
-  responsibility; unrelated session debt cannot become its substitute.
-  PreserveHeldSourceAdmission still retires lexical resources. Its automatic
-  reaper first proves the canonical lease has no live holder; observing placement
-  debt is not that proof. Retain the placement untouched until eligible, or issue
-  an authenticated cutoff for the exact active holders before resource release.
-- Keep the placement attempt with the outer detached checkout/receipt owner.
-  Capturing it only in operation drops it before machine settlement. Async timeout
-  must not enable a second attempt while native work still owns the first.
-- Transfer the live shutdown claim through worker, accepted completion envelope,
-  fenced application and state. A stale completion disposes only its own custody;
-  it cannot retire a live actor. During completion.finish().await the receiving
-  owner already holds the obligation.
+- Take the armed packet before shutdown_components' first actual await over
+  workbench_executions.invocation_work(). Cancellation must retain the packet and
+  unprocessed tail. InvocationWork remains the external-work owner.
+- Preserve the original pre-extraction policy: every Some(boot), including
+  Workbench, Prepared, Startup, Entry and Replacement, selects whole-placement
+  retirement; independent spawn also selects that path. Only the existing
+  non-staged shared-actor case selects realm-only cleanup. Extraction cannot
+  silently change those discriminators.
+- Carry ownership through transfer_replacement's local ReplacementCustody,
+  oneshot send and failed-send restoration. Close the receiver before try_recv;
+  a buffered accepted payload gets a recipient, and send-after-close restores
+  the same committed custody at the predecessor. Normal extraction and loss use
+  the same bounded settlement operation.
+- Preserve the committed successor relationship when dropping an unsent sender.
+  abort_prepared_replacement is fallible: active actors refuse, and a prepared
+  actor confirms only against its retained cleanup outcome. Keep responsibility
+  through timeout, lost reply or unconfirmed cleanup; do not invent rollback.
 
-The actual first await is cleanup of workbench_executions.invocation_work();
-actual retained payloads live in retained_replacements and ReplacementCustody.
-release_session_state also consumes normal shutdown resources. Account for that
-overlap before claiming whole-shutdown replacement. A queue on RetainedActorExit
-without an admitted surviving consumer does not establish progress; its current
-retain_cleanup records outcomes/compiler custody, not a shutdown payload driver.
-For a bounded predecessor/staged parcel, move complete RetainedHandler,
-PreparedSuccessor/ReplacementCustody and their startup/placement owners; do not
-claim current actor/cast retirement while its other roots and continuation owners
-remain on B. SuspendedCast owns more than its realm id. Check the actual owner
-graph: ChildSessionStartupLease's discard closure retains a runner and its machine
-registry, so retaining that payload on the same registry through a coordinator
-creates a strong cycle unless that edge is explicitly migrated.
+Name and construct the concrete admitted survivor that accepts the affine packet synchronously
+or returns it intact. It must retain responsibility when async dispatch cannot
+start and after actor metadata loss. An armed field's Drop hands off to that
+owner; a one-shot spawned job is insufficient. Order root release and receipt
+handling so the async consumer cannot race unfinished prerequisite destruction.
+RetainedActorExit remains terminal/cleanup evidence and compiler custody, not an
+already implemented payload driver. Do not add a second actor-wide debt registry.
 
-Preserve the committed host workspace transfer and its existing successor exit
-observer. A predecessor holding an alias cannot rebind that observer or project
-another actor's terminal. Publish terminal identity before workspace observation;
-host retirement delivery also runs for unconfirmed cleanup. Physical cleanup,
-terminal identity and notification delivery retain their distinct contracts.
+ChildSessionStartupLease's discard closure currently captures a runner and its
+machine registry. Retaining that lease through a registry-owned coordinator can
+create a cycle. Prove the selected recipient's actual ownership graph; an outside
+recipient with no back edge can retain the existing startup owner. If a back edge
+remains, narrow the capture to downward, exact-incarnation disposal authority while
+preserving once-only admission/discard across startup aliases. Do not require a
+complete future child service solely to remove a hypothetical edge. Do not restore
+ActorMachineRegistry to a bare SessionRegistry or
+copy child_sessions/pending_child_teardown maps into another owner. Moving a
+coordinator to ResidentEnvironment requires its actual back edges and surviving
+consumer to be checked. Weak failure or premature startup-lease consumption cannot
+silently discharge custody.
+
+Delete overlapping boot/retained-handler consumption in release_session_state and
+the local mem::take-and-forget loop as this packet replaces them; preserve its
+other root-release work. Keep committed workspace transfer and the existing
+successor exit observer. A predecessor alias cannot project another actor's
+terminal. Publish terminal identity before workspace observation; host retirement
+delivery remains available for Unconfirmed cleanup. Packet completion does not
+establish whole-actor shutdown, session removal or bundle qualification.
+
+## Exact placement retirement remains held
+
+Replace ActorRunTarget::retire_placement and retire_root_placement_wait together
+with their real predecessor-placement consumer. Current PlacementRetirement and
+ScopeRetirement report counts; the wrapper discards them and manufactures Ok.
+Authenticate the enrolled resource realm, lexical selection and session
+incarnation before mutation. Public ActorPlacement numbers, absent lookup, zero
+counts and stale registry state are not an already-disposed receipt.
+
+Eligibility must preserve actual holders. PreserveHeldSourceAdmission still
+retires lexical resources; the automatic reaper checks the event scope's canonical
+lease before using it. Placement debt alone does not supply that premise or a
+whole-subtree proof. Inspect the exact realm ledger and canonical lexical/source
+custody, including the root record after lexical resources are gone. The current
+ScopeTree descendant traversal excludes its root; unrelated realm work and
+shared-gate counts cannot substitute for placement-local obligations.
+
+Deferral leaves source gates intact unless their issuing owner has authorized the
+exact cutoff. A placement can inherit a gate, and descendants can own independent
+gates. A retained callback may need fresh source admission for later expansion;
+observing its lease is not authority to fence that admission. Keep the placement
+and its responsibility intact until eligible rather than obtaining zero by
+revoking legitimate holders or deleting uncertainty.
+
+Use one non-reentrant runtime operation for observation, mutation and receipt.
+Drain outside source_issuance.write; synchronize the exact eligibility observation
+and authorized transition so late uncertainty cannot be erased. Do not call
+ResidentSession::close_realm under that writer: it drains custody and can reenter
+with_source_transition through lexical reaping. A leaf realm operation must retain
+the resident wrapper's parked-hole reconciliation and observer notifications;
+simply bypassing the wrapper loses those effects. Likewise, issuer-locking
+validators/fence helpers cannot run beneath the writer.
+
+The runtime outcome must account for both realm and lexical settlement, exact
+remaining debt and partial effects. ScopeRetirement alone cannot confirm the
+whole placement. Bind the result to its enrolled incarnation and carry the claim
+through the outer detached checkout and accepted receipt delivery. Capturing it
+only in operation drops it before settlement. The registry owner must witness
+restore, legitimate retirement or stale/replaced disposal; the caller cannot
+predict the result from its chosen branch. Retain the claim on refusal, dispatch
+failure, timeout or unwind; async waiter loss cannot permit a duplicate attempt
+while native work runs. Fault-retired machines retain uncertainty without a
+mutation retry. Dedicated-session removal retains its separate gate above.
 
 ## Acceptance and deletion evidence
 
@@ -298,10 +348,18 @@ owns these discriminating histories:
   each cut; exact one settlement and retained fault debt.
 - HOST-backed published display plus suffix loss, callback expansion and mixed
   compiler uncertainty; no leaked producer staging or revoked callback authority.
-- Buffered replacement send before close, failed send after close, staged placement
-  policy, accepted-mailbox destruction, harmless stale completion and late B loss.
-- Placement refusal/timeout/cancellation through physical settlement; committed
-  workspace transfer followed by uncertain ingress or failed channel delivery.
+- Normal Rejoined success, ordinary invocation Err and Park retain usable B;
+  serial panic, SendErr, accepted-mailbox loss and independent stale B transfer
+  only their own packet. Cover finish panic/cancellation after B restoration.
+- Cancel normal shutdown after pre-await extraction; preserve the full packet
+  and tail. Exercise every Some(boot) variant, buffered-before-close delivery,
+  send-after-close restoration and uncertain prepared-successor abort.
+- Preserve committed workspace transfer through uncertain ingress/delivery;
+  startup aliases before/after admission and dispatch refusal retain exact custody.
+- Placement refusal/timeout/cancellation through outer settlement; inherited and
+  independent descendant gates, callback expansion during deferral, unrelated
+  sibling realm, ROOT/dead scope and repeated exact placement. Queue lexical Drop
+  before writer-held mutation; prove no reentry, lost uncertainty or false receipt.
 
 For every migrated first consumer, review a before/after owner graph and the exact
 removed fields, APIs, workers and fallback routes. New wrappers with the old
