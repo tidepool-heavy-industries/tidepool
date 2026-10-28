@@ -200,6 +200,7 @@ import Tidepool.ExactHydration
   , readVerifiedExactIfaceClosure, readVerifiedExactIfaceClosureWithCheckedValues
   , selectVerifiedExactInterfaces, selectVerifiedValueInterfaces, checkedValueImportAuthorityFromVerified
   , selectCapturedInterfaceInputs, hydrateInterfaceInputs, hydratedClosureAsCapturedInputs, hydratedExactInputs, InterfaceInputFailure(..)
+  , captureCompletedInterfaceInputs, emptyHydratedInterfaceClosure, hydratedInterfaceProduct
   , captureProtectedTemplateImports, renderProtectedTemplateImports
   , generatedScaffoldRecipeWithProtectedImports
   , generatedScaffoldRecipeWithImportRendering
@@ -217,7 +218,7 @@ import Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces
   , pprFinalizedModules, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprAcceptedCandidates
   , preparedCandidateOriginal, preparedCandidateProof, prBinds, prHscEnv, prCanonicalInterfaceAdmissions, prResultType, prWarnings
-  , prTargetTcGblEnv, CheckedEnvironmentResult(..)
+  , prTargetTcGblEnv, prInjectedSessionInterfaces, CheckedEnvironmentResult(..)
   , preparedFreshDependencies, preparedExactCompilation, preparedHomeRequirements
   , finalizedTidyGuts, FinalizedExecutionFailure(..)
   , retainedCompilerArtifactClosure, retainedCompilerInterface
@@ -237,7 +238,7 @@ import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..)
   , packageImportRootWithin, validatePackageImportRootWithin)
 import Tidepool.PreparedStg (pmModule, pmCoverage, pmBindings, pmOriginalTopNames, pmYieldSites, pmSiteRejections)
 import Tidepool.FatIface (readPackageInterface)
-import Tidepool.Session (SessionScope(..), emptySessionScope)
+import Tidepool.Session (SessionScope(..), emptySessionScope, capturedSessionCompilerProduct)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
 import Tidepool.SessionArtifacts (mkBoundBinders, parseValModule, emitHostBindingInterface)
 import Tidepool.DeclarationJoin (HostBindingInterfaceInput(..), BindingInterfacePurpose(..)
@@ -5887,6 +5888,21 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
               && Map.member (mkModuleName "CheckedValueConsumer") (pprFinalizedModules result)
               && counterValues "transaction_reused_source_products" diagnostics == [0]) $
             fail "legacy isolation did not compile and finalize its real native dependency"
+          let completed = pprPipelineResult result
+              environment = prHscEnv completed
+          captured <- case prInjectedSessionInterfaces completed of
+            [capture] -> pure capture
+            _ -> fail "legacy value did not retain exactly its actual injected allocation"
+          let (_,captureHome) = capturedSessionCompilerProduct captured
+          unless (mi_iface_hash (mi_final_exts (hm_iface captureHome)) /= fingerprint0) $
+            fail "legacy ordinary value control did not produce its nonzero interface hash"
+          closure <- captureCompletedInterfaceInputs environment emptyHydratedInterfaceClosure [(value,captured)] []
+          inputs <- either throwIO pure (hydratedClosureAsCapturedInputs closure)
+          selected <- hydrateInterfaceInputs environment inputs
+          (_,selectedHome) <- either fail pure (hydratedInterfaceProduct selected value)
+          unless ([renderType (idType identifier) | identifier <- typeEnvIds (md_types (hm_details selectedHome))
+              , getOccString identifier == "x"] == ["Int"]) $
+            fail "shared hydration changed the retained nonzero legacy value's actual type"
         refuse session = sourceFailureDiagnostics (native session) >>= \case
           Left diagnostics | any (\diagnostic -> sourceDiagnosticAt consumer "Bool" diagnostic
               && "Int" `isInfixOf` dMessage diagnostic) diagnostics -> pure ()

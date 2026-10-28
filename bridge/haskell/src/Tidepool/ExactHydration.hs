@@ -1722,7 +1722,7 @@ selectPreKnotHome authority environment selected@(VerifiedExactInterface artifac
       clean home = home { hm_linkable = emptyHomeModInfoLinkable }
       admitted = authority >>= Map.lookup (moduleName owner) . phaModuleHomes
       selectAdmitted home = do
-        unless (matches home && wantedHash /= fingerprint0 && not (checkedValueOwner artifact)) refuse
+        unless (matches home && wantedHash /= fingerprint0) refuse
         install home
   unless (mi_hsc_src iface == HsSrcFile) refuse
   case product' of
@@ -1733,28 +1733,29 @@ selectPreKnotHome authority environment selected@(VerifiedExactInterface artifac
           let (_,captured) = capturedSessionCompilerProduct capture
           expected <- evaluate (hm_iface captured) >>= makeStableName
           actual <- evaluate (hm_iface home) >>= makeStableName
-          unless (checkedValueOwner artifact && wantedHash == fingerprint0 && expected == actual) refuse
+          unless (checkedValueOwner artifact && expected == actual) refuse
           forM_ (lookupHpt (hsc_HPT environment) (moduleName owner)) $ \present -> do
             checkExisting
             presentIdentity <- evaluate (hm_iface present) >>= makeStableName
             unless (presentIdentity == expected) refuse
           install (clean home)
         _ -> do
-          unless (not (checkedValueOwner artifact) && wantedHash /= fingerprint0) refuse
+          unless (wantedHash /= fingerprint0) refuse
           case admitted of
             Just (PhaseBootHome _) -> refuse
             Just (PhaseInstalledOrdinaryHome present) -> selectAdmitted present
             Just (PhaseAvailableOrdinaryHome present) -> selectAdmitted (clean present)
             Nothing -> checkExisting >> install (clean home)
     DecodedCheckedValueInterface {} -> do
-      unless (checkedValueOwner artifact && wantedHash == fingerprint0) refuse
+      unless (checkedValueOwner artifact) refuse
       case admitted of
         Just _ -> refuse
         Nothing -> do
           checkExisting
           pure (hscUpdateHPT (\table -> delFromHpt table (moduleName owner)) environment)
     DecodedTypeInterface _ -> do
-      unless (wantedHash == fingerprint0 || not (checkedValueOwner artifact)) refuse
+      -- Ordinary Originals can have Session-shaped names. Their typed product
+      -- owns ordinary hydration; spelling does not confer checked-value status.
       case admitted of
         Just (PhaseBootHome _) -> refuse
         Just (PhaseInstalledOrdinaryHome present) -> selectAdmitted present
