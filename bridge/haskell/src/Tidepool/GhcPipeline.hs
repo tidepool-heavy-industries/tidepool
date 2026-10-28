@@ -61,7 +61,8 @@ import Tidepool.RequestCompletion
   , attemptReleases, appendCleanupFailures, asCleanupFailures, finishCompletion, completionResult, BodyOutcome(..) )
 import Tidepool.WorldImportBasis
   ( SourcelessDemandScope(..), PhysicalSourceDemandScope(..)
-  , PendingWorldPhysicalSource(..), WorldImportCandidate(..), mergeWorldImportCandidates )
+  , PendingWorldPhysicalSource(..), WorldImportCandidate(..), WorldImportPath(..)
+  , classifyWorldImportScopes, reachedWorldImportKeys, mergeWorldImportCandidates )
 
 import GHC hiding (typeKind)
 import GHC.Driver.Main (hscDesugar, hscDesugar', hscSimplify, hscMaybeWriteIface, batchMsg, hscTidy, hscCompileCoreExpr', loadIfaceByteCode, generateFreshByteCode, mkCgInteractiveGuts)
@@ -1576,29 +1577,42 @@ readWorldImportBasisWithRoots graphDemandedRoots owner environment facts declara
                 ++ "; authored=" ++ show (any snd requests)
                 ++ "; selected-import-root=" ++ show (key `Set.member` roots)))
           pure candidates) Map.empty (Map.toAscList entries)
-    let discover _ seen candidates [] = pure (seen,candidates)
-        discover scope seen candidates (key:rest)
-          | key `Set.member` seen = discover scope seen candidates rest
+    let discover seen candidates [] = pure candidates
+        discover seen candidates (key:rest)
+          | key `Set.member` seen = discover seen candidates rest
           | otherwise = do
               let next = Set.insert key seen
               case Map.lookup key candidates of
-                Just (AdmittedDeclarationFacade _) -> discover scope next candidates rest
-                Just (AdmittedSourcelessOriginal _ _ _ edges) -> discover scope next candidates (edges ++ rest)
-                Just (PhysicalWorldImportCandidate _ _ _ _ edges) -> discover scope next candidates (edges ++ rest)
+                Just (AdmittedDeclarationFacade _) -> discover next candidates rest
+                Just (AdmittedSourcelessOriginal _ _ _ edges) -> discover next candidates (edges ++ rest)
+                Just (PhysicalWorldImportCandidate _ _ _ _ edges) -> discover next candidates (edges ++ rest)
                 Nothing -> do
                   entry <- maybe (throwIO (WorldInputsFailure WorldInputsCorrupt
                     "World import candidate lost its selected TYPE owner")) pure (Map.lookup key entries)
                   case verifiedJoin entry of
-                    Just facade -> discover scope next (Map.insert key (AdmittedDeclarationFacade facade) candidates) rest
+                    Just facade -> discover next (Map.insert key (AdmittedDeclarationFacade facade) candidates) rest
                     Nothing -> do
                       (proof,edges) <- sourceImports key entry
-                      let eligibility | key `Set.member` lexicalRoots = DirectLexicalImportRoot
-                                      | key `Set.member` graphDemandedRoots = PhysicalParentClosureCandidate
-                                      | otherwise = scope
-                          candidate = AdmittedSourcelessOriginal eligibility (worldTypeEntryArtifact entry) proof edges
-                      discover scope next (Map.insert key candidate candidates) (edges ++ rest)
-    (visited,admitted) <- discover RecipeOrLexicalClosureCandidate Set.empty physical (Set.toAscList roots)
-    (_,candidates) <- discover PhysicalParentClosureCandidate visited admitted (Map.keys physical)
+                      let candidate = AdmittedSourcelessOriginal PhysicalParentClosureCandidate
+                            (worldTypeEntryArtifact entry) proof edges
+                      discover next (Map.insert key candidate candidates) (edges ++ rest)
+    discovered <- discover Set.empty physical (Set.toAscList roots ++ Map.keys physical)
+    let path = \case
+          AdmittedDeclarationFacade _ -> WorldImportFacade
+          AdmittedSourcelessOriginal _ _ _ edges -> WorldImportSourceless edges
+          PhysicalWorldImportCandidate _ _ _ _ edges -> WorldImportPhysical edges
+        reasons = [(DirectLexicalImportRoot,key) | key <- Set.toAscList lexicalRoots]
+          ++ [(RecipeOrLexicalClosureCandidate,key) | key <- Set.toAscList quoteRoots]
+          ++ [(PhysicalParentClosureCandidate,key) | key <- Set.toAscList graphDemandedRoots]
+          ++ [(PhysicalParentClosureCandidate,key) | key <- Map.keys physical]
+    scopes <- either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure
+      (classifyWorldImportScopes reasons (Map.map path discovered))
+    candidates <- Map.traverseWithKey (\key candidate -> case candidate of
+      AdmittedSourcelessOriginal _ artifact proof edges -> do
+        scope <- maybe (throwIO (WorldInputsFailure WorldInputsCorrupt
+          "World source-less import lost its provenance path")) pure (Map.lookup key scopes)
+        pure (AdmittedSourcelessOriginal scope artifact proof edges)
+      other -> pure other) discovered
     pure (WorldImportStageInputs entries candidates)
   where
     verifiedJoin entry = case declaration of
@@ -1724,34 +1738,27 @@ projectWorldImportBasis actual basis = do
             NoPkgQual -> True
             ThisPkg unit -> unit == toUnitId (moduleUnit (ms_mod summary))
             OtherPkg _ -> False ]
-      seed key = \case
-        AdmittedDeclarationFacade _ -> True
-        AdmittedSourcelessOriginal DirectLexicalImportRoot _ _ _ -> True
-        AdmittedSourcelessOriginal RecipeOrLexicalClosureCandidate _ _ _ -> key `Set.member` graphRoots
-        AdmittedSourcelessOriginal PhysicalParentClosureCandidate _ _ _ -> False
-        PhysicalWorldImportCandidate DirectHeaderSourceRoot _ _ _ _ -> True
-        PhysicalWorldImportCandidate GraphDemandedSourceCandidate _ _ _ _ -> key `Set.member` graphRoots
       artifactFor = \case
         AdmittedDeclarationFacade facade -> verifiedWorldDeclarationInterface facade
         AdmittedSourcelessOriginal _ artifact _ _ -> artifact
         PhysicalWorldImportCandidate _ artifact _ _ _ -> artifact
       key artifact = (exactUnit artifact,exactModule artifact)
-      visit seen [] = Right seen
-      visit seen (owner:rest)
-        | owner `Set.member` seen = visit seen rest
-        | otherwise = do
-            candidate <- maybe (Left "World lexical import lacks its admitted candidate") Right (Map.lookup owner candidates)
-            unless (key (artifactFor candidate) == owner) (Left "World import candidate has a conflicting full owner")
-            let children = case candidate of
-                  AdmittedDeclarationFacade _ -> []
-                  AdmittedSourcelessOriginal _ _ _ edges -> edges
-                  PhysicalWorldImportCandidate _ _ _ _ edges -> edges
-            unless (all (`Map.member` candidates) children) (Left "qualified source imports an unvalidated home owner")
-            visit (Set.insert owner seen) (children ++ rest)
-  reached <- visit Set.empty [owner | (owner,candidate) <- Map.toAscList candidates,seed owner candidate]
-  forM_ (Set.toAscList graphRoots) $ \owner ->
-    when (owner `Map.member` worldImportTypeInputs basis && owner `Set.notMember` reached)
-      (Left ("unauthorized source-less home import: " ++ fst owner ++ ":" ++ snd owner))
+      path = \case
+        AdmittedDeclarationFacade _ -> WorldImportFacade
+        AdmittedSourcelessOriginal _ _ _ edges -> WorldImportSourceless edges
+        PhysicalWorldImportCandidate _ _ _ _ edges -> WorldImportPhysical edges
+      sourcelessScopes = Map.mapMaybe (\case
+        AdmittedSourcelessOriginal scope _ _ _ -> Just scope
+        _ -> Nothing) candidates
+      physicalScopes = Map.mapMaybe (\case
+        PhysicalWorldImportCandidate scope _ _ _ _ -> Just scope
+        _ -> Nothing) candidates
+  reached <- reachedWorldImportKeys (graphRoots <$ actual) (Map.keysSet (worldImportTypeInputs basis))
+    (Map.map path candidates) sourcelessScopes physicalScopes
+  forM_ (Set.toAscList reached) $ \owner -> do
+    candidate <- maybe (Left "World lexical import lacks its admitted candidate") Right (Map.lookup owner candidates)
+    unless (key (artifactFor candidate) == owner)
+      (Left "World import candidate has a conflicting full owner")
   let selected = Map.restrictKeys candidates reached
       declarations = [WorldDeclarationLexicalImport facade | AdmittedDeclarationFacade facade <- Map.elems selected]
       sourceless = [WorldSourceLexicalImport artifact edges

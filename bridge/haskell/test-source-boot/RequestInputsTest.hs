@@ -2,11 +2,14 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
+import Tidepool.WorldImportBasis
+  ( SourcelessDemandScope(..), PhysicalSourceDemandScope(..), WorldImportPath(..)
+  , classifyWorldImportScopes, reachedWorldImportKeys )
 import Tidepool.Identity (nameSymbolIdentity)
 
 import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, bracket, bracketOnError, onException, fromException, throwIO, try, finally, mask)
@@ -2605,8 +2608,36 @@ worldBashMixedInputs = worldCarriedImportFixture MixedBashInputsCase
 data CarriedImportFixtureCase = CarriedTypeCase | CarriedBashCase | MixedBashInputsCase
   deriving (Eq)
 
+worldImportProvenanceLaws :: IO ()
+worldImportProvenanceLaws = do
+  let parent = ("main","P")
+      child = ("main","C")
+      other = ("main","Q")
+      physicalOnly = Map.fromList
+        [(parent,WorldImportPhysical [child]),(child,WorldImportSourceless [])]
+      typeOwners = Set.fromList [parent,child]
+      physicalScopes = Map.singleton parent GraphDemandedSourceCandidate
+      physicalRoots = [(PhysicalParentClosureCandidate,parent)]
+  scopes <- either fail pure (classifyWorldImportScopes physicalRoots physicalOnly)
+  unless (Map.lookup child scopes == Just PhysicalParentClosureCandidate)
+    (fail "physical parent's source-less child acquired independent lexical scope")
+  case reachedWorldImportKeys (Just (Set.singleton child)) typeOwners physicalOnly scopes physicalScopes of
+    Left reason | "unauthorized source-less home import" `isInfixOf` reason -> pure ()
+    _ -> fail "unrooted F -> C source-less import acquired physical parent authority"
+  reached <- either fail pure (reachedWorldImportKeys (Just typeOwners) typeOwners
+    physicalOnly scopes physicalScopes)
+  unless (reached == Set.fromList [parent,child])
+    (fail "F -> P -> C plus F -> C lost admitted physical-parent closure")
+  let shared = Map.insert other (WorldImportSourceless [child]) physicalOnly
+      reasons = [(PhysicalParentClosureCandidate,parent),(RecipeOrLexicalClosureCandidate,other)]
+  first <- either fail pure (classifyWorldImportScopes reasons shared)
+  reversed <- either fail pure (classifyWorldImportScopes (reverse reasons) shared)
+  unless (first == reversed && Map.lookup child first == Just RecipeOrLexicalClosureCandidate)
+    (fail "World source provenance depends on root traversal order")
+
 data BashInputOutcome = BashInputAccepted | BashInputUnsupported
   | BashInputNativeRefused String | BashInputTypeRefused String | BashInputSourceRefused String
+  | BashInputUnrootedRefused
   deriving (Eq)
 
 worldCarriedImportFixture :: CarriedImportFixtureCase -> IO ()
@@ -3110,6 +3141,9 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                       | Just WorldCellUnavailable <- fromException failure
                       , sourceEvent:_ <- rejection ["world source import","ExecutionSourceChangedDuring"
                           ,"OriginalSourceBytesChanged",name] -> hPutStrLn stderr sourceEvent
+                    (BashInputUnrootedRefused,Left failure)
+                      | "unauthorized source-less home import: main:Tidepool.Acceptor"
+                          `isInfixOf` (diagnostics ++ show failure) -> pure ()
                     (_,Left failure) -> do
                       hPutStrLn stderr diagnostics
                       throwIO (failure :: SomeException)
@@ -3170,6 +3204,21 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text")))
                 (fail "mixed Text drift control lost its selected Original")
           directCarried <- lexical [directImport] parcel
+          freshParentContext <- lexical [directImport,"import FreshParent"] parcel
+          let freshParentSource imports = BS8.unlines
+                (["module FreshParent where"] ++ imports ++ ["freshParent :: Int","freshParent = 1"])
+              childImport = "import Tidepool.Acceptor ()"
+              parentImport = "import Tidepool.Effects.Core ()"
+              selectedChild selected = unless
+                (worldHasSelectedPrimary selected ("main","Tidepool.Acceptor")
+                  && worldHasSelectedPrimary selected ("main","Tidepool.Effects.Core"))
+                (fail "paired World source control lacks selected physical parent and source-less child")
+          check "unrooted-physical-child" freshParentContext False []
+            [("FreshParent.hs",freshParentSource [childImport])]
+            direct BashInputUnrootedRefused selectedChild
+          check "reached-physical-child" freshParentContext False []
+            [("FreshParent.hs",freshParentSource [parentImport,childImport])]
+            direct BashInputAccepted selectedChild
           check "local-shadowed-quoter" directCarried False [] []
             "boundaryLiteral = let bash = undefined in [bash|literal|]" BashInputUnsupported allSelected
           foreignContext <- lexical [carriedLine,"import qualified Foreign"] parcel
