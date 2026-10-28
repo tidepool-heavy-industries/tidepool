@@ -108,3 +108,42 @@
   - As Astra noted ([`wave-1-phase-environment-revision-6-review.md`](../astra/wave-1-phase-environment-revision-6-review.md#buttressing-audit-disposition)), `duplicate_done` (`prepared.rs:5422–5425`) fabricates private `DefinitionFacts` directly and cannot be produced by `PreparedProgram` validation (`validate_constructor_tags_and_families` at `tidepool/repr/src/serial/read.rs:527–554` rejects duplicate constructor names in the same family), and joining `self.programs.values()` globally inside `admit_program_facts` / `plan_batch_evidence` would impose global uniqueness across all retained programs in engine custody even when alternative nominal owners coexist across unrelated turns.
 - **Unresolved Question & Discriminating Check**:
   - Before proposing any change to `ProgramFacts::from_definitions` (`prepared.rs:1370`) or `admit_program_facts` (`3067`), construct a **valid** `PreparedProgram` counterexample that passes `PreparedProgram` validation (`read.rs:527–554`) and `admit_program_facts` (`prepared.rs:3067`) while triggering a single-program `ConflictingSettledConstructors` failure (for example, wrong namespace or split units across two valid `DataCon` entries in one `PreparedProgram`), and verify that any cross-program `SettledIds` join is scoped strictly to the selected execution closure rather than all retained programs in `self.programs`.
+
+---
+
+## 4. Write-Disjoint Positional-Argument, Tuple-Indexing, and Parallel-Map Hygiene Parcels (`ARGON-BA-P01`–`ARGON-BA-P04`)
+
+To avoid colliding with the two active writers (`wave2_phase_environment` on `ExactHydration.hs`/`GhcPipeline.hs` and `wave2_child_transport` on `resident.rs`/`admission.rs`/`resident_workbench.rs`), structural positional-argument and tuple-indexing cleanups are partitioned by write-ownership boundary:
+
+### Group A — Write-Disjoint Now (Zero File Overlap with Active `1.3` and `2.1.2` Writers)
+
+1. **`ARGON-BA-P01` — `tidepool-toolchain` Positional Tuple & Parallel-Map Cleanup**:
+   - **Owned files**: `tidepool/toolchain/src/checked_cell.rs`, `tidepool/toolchain/src/declaration_context/source_admission.rs`, `tidepool/toolchain/src/declaration_context.rs`.
+   - **Concrete replacements**:
+     - **`SettledNativeBinding` 4-tuple (`checked_cell.rs:2568–2573, 2628–2634, 3074–3076, 3109–3110`)**: Replace `type SettledNativeBinding = (String, SymbolIdentity, u64, u64)` (where `.0` is unread in `EarlierItemRuntimeInput` and `.2`/`.3` are adjacent `u64`s for `generation` vs. `session_var`) with `struct SettledNativeBinding { binder: String, symbol: SymbolIdentity, generation: u64, session_var: SessionVarId }` (converting `SessionVarId::from_extract` once at construction).
+     - **6-tuple `source_import_role_rows` (`(&str, &str, bool, &str, u8, bool)`) and 3-tuple `owner` (`(unit, module, boot)`) (`declaration_context/source_admission.rs:226`, `declaration_context.rs:11077, 12611–12711`)**: Replace `.0`/`.1`/`.2` indexing and the 6-element tuple with named structs `SourceImportRoleRow<'a>` and `SourceModuleNode<'a> { unit, module, is_boot }`.
+     - **3-map lockstep in `CertifiedArtifactGroupBindings` (`declaration_context.rs:18724`)**: Unify the 3 parallel `BTreeMap<NativeGroupBinding, ...>` maps into a single `BTreeMap<NativeGroupBinding, CertifiedGroupBindingEntry>`.
+2. **`ARGON-BA-P02` — `tidepool-runtime` Leaf Tuple & Lockstep-Map Cleanup**:
+   - **Owned files**: `tidepool/runtime/src/session/recovery_store.rs`, `tidepool/runtime/src/session/prepared/closed.rs`.
+   - **Concrete replacements**:
+     - **`PhysicalFileIdentity` (`recovery_store.rs:1072–1092`)**: Replace `physical_identity(path: &Path) -> Result<(u64, u64), StoreError>` (`(dev, ino)` both `u64`) with `struct PhysicalFileIdentity { dev: u64, ino: u64 }`.
+     - **`NativeInstantiation` 4-map lockstep (`prepared/closed.rs:506–516`)**: Unify the 4 parallel `BTreeMap<NativeOccurrence, ...>` maps into a single `BTreeMap<NativeOccurrence, NativeOccurrenceInstantiation>`.
+
+### Group B — Sequence Immediately After `2.1.2` (`wave2_child_transport`) Merges
+
+3. **`ARGON-BA-P03` (Joined with `ARGON-BA-04` & `ARGON-BA-05`) — `tidepool-runtime` / `exomonad-actor` Session & Lifecycle Signature Hygiene**:
+   - **Owned files**: `tidepool/runtime/src/session/{prepared,persistent,resident,admission}.rs`, `exomonad/actor/src/resident_workbench.rs`.
+   - **Concrete replacements**:
+     - Land `ARGON-BA-04` (`next_lib_module` / `next_declaration_module` -> `Result<Option<SessionModule>, SessionError>`) and `ARGON-BA-05` (`public_visibility_snapshot_in` / `public_visibility_snapshot` -> `Result<Option<PublicVisibilitySnapshot>, BindingPromotionError>`).
+     - Replace `close_realm(&mut self, realm: RealmId) -> (usize, usize)` (`prepared.rs:4639`, `persistent.rs:1447`, `resident.rs:5733`) with `ClosedRealmCounts { pub frames: usize, pub handles_released: usize }` and `codegen_totals(&self) -> (u64, u64)` (`prepared.rs:4699`, `persistent.rs:1462`, `resident.rs:5802`) with `CodegenTotals { pub compiled_functions: u64, pub compiled_code_bytes: u64 }`.
+     - Delete the dead `effectful: bool` parameter on `ResidentSession::run_observation_with_sites` (`resident.rs:9556`) and replace `continuing: bool` (`persistent.rs:10128, 10183`) with `GenerationCommitDisposition`.
+
+### Group C — Sequence Immediately After `1.3` (`wave2_phase_environment`) Merges
+
+4. **`ARGON-BA-P04` — Haskell `tidepool-extract` Positional Record, Anonymous Import-Tuple, and Same-Type Parameter Cleanup**:
+   - **Owned files**: `bridge/haskell/src/Tidepool/{GhcPipeline,ExactScope,ExactHydration,CompilerProducts,CompilerRequest,CertifiedProducts,ExecutionProjection,ImportAdmission}.hs`, `ImportAdmission/Internal.hs`.
+   - **Concrete replacements**:
+     - **Positional `data` constructors -> Named records (strictly preserving per-field strictness `!` vs. lazy thunks)**: Convert multi-field positional handoff records (`WorldSourceSelection`, `WorldCellPrefix`, `WorldCellOperandProjection`, `WorldStagedValue`, `WorldObservationStage`, `WorldPrivateCompletion`, `MatchedImportDriver`, `WorldCellOperandInputs`, `WorldTypeClosureEntry`, `OfferedWorldInputs`, `WorldRestoration`, `BoundCompilerRequest`, `CheckedCompilation`) to named fields without adding `!` to lazy memo/thunk fields (e.g., `RawModuleSemantics` at `ExecutionProjection.hs:371`, `OriginalProjectionEntry` at `403`).
+     - **Anonymous import-graph tuples**: Replace `[((String, String, Bool), [(DependencyQualifier, String, Bool, String)])]` (where `unitId` is 1st in the outer 3-tuple `(unitId, moduleName, isBoot)` and 4th in the inner 4-tuple `(qualifier, moduleName, isBoot, unitId)`) and `[(String, String, Bool, String, Int)]` (`ImportAdmission/Internal.hs:105–116`, `ExactScope.hs:1717, 1766`, `GhcPipeline.hs:8476, 8492, 8858, 8878`, `CompilerRequest.hs:1542–1557`) with named domain records.
+     - **Value-binding 5-tuples `(SymbolIdentity, Word64, Word64, Word64, BS.ByteString)` (`ExactScope.hs:2240–3943`)**: Replace the raw 5-tuple (3 adjacent `Word64`s for `variable`, `scope`, `generation`) with a named struct (`WorldBindingIdentity`).
+     - **Same-type multi-argument functions (`CompilerProducts.hs:1756–1776`)**: Replace the 3-`String` + 3-`ByteString` parameter list on `exactProgramProductVersionFromDigest` with a named input record.
