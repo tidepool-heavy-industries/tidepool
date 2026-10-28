@@ -5437,10 +5437,8 @@ pub(crate) fn assert_actual_world_reference_pairing(
         panic!("typed protocol refusal")
     };
     assert_eq!(
-        error.source.get_ref().and_then(|cause| cause
-            .downcast_ref::<tidepool_extract_cmd::CompilerResponseRejection>(
-        )),
-        Some(&tidepool_extract_cmd::CompilerResponseRejection::ProvenanceMismatch)
+        error.response_rejection(),
+        Some(tidepool_extract_cmd::CompilerResponseRejection::ProvenanceMismatch)
     );
     let after = world.realization.lock().unwrap();
     assert_eq!(after.as_ref().unwrap().reference, before.reference);
@@ -8560,13 +8558,7 @@ mod answer_tests {
                 panic!("response refusal must retain endpoint cause");
             };
             assert_eq!(error.source.kind(), std::io::ErrorKind::InvalidData);
-            assert_eq!(
-                error
-                    .source
-                    .get_ref()
-                    .and_then(|cause| cause.downcast_ref::<R>()),
-                Some(&expected),
-            );
+            assert_eq!(error.response_rejection(), Some(expected),);
             assert!(!error.definitely_unsubmitted());
             assert!(!error.permits_rebind());
         }
@@ -8579,9 +8571,7 @@ mod answer_tests {
             panic!("decoder refusal must preserve endpoint settlement");
         };
         let failure = rejection
-            .source
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<tidepool_extract_cmd::CompilerResponseFailure>())
+            .response_failure()
             .expect("response boundary reason");
         assert_eq!(failure.reason(), CompilerResponseRejection::Malformed);
         assert!(failure
@@ -8604,11 +8594,7 @@ mod answer_tests {
             };
             assert_eq!(rejection.source.kind(), kind);
             let failure = rejection
-                .source
-                .get_ref()
-                .and_then(|cause| {
-                    cause.downcast_ref::<tidepool_extract_cmd::CompilerResponseFailure>()
-                })
+                .response_failure()
                 .expect("response boundary reason");
             assert_eq!(
                 failure.reason(),
@@ -9109,11 +9095,7 @@ mod answer_tests {
             WorldInputRef::decode(&world_array(as_base)),
             CompilerResponseRejection::Malformed,
         );
-        let failure = error
-            .source
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<tidepool_extract_cmd::CompilerResponseFailure>())
-            .unwrap();
+        let failure = error.response_failure().unwrap();
         assert!(failure
             .cause()
             .get_ref()
@@ -10175,11 +10157,7 @@ mod identity_tests {
                 panic!("accepted response rejection must retain endpoint settlement");
             };
             let failure = rejection
-                .source
-                .get_ref()
-                .and_then(|error| {
-                    error.downcast_ref::<tidepool_extract_cmd::CompilerResponseFailure>()
-                })
+                .response_failure()
                 .expect("the response boundary reason");
             let retained = failure
                 .cause()

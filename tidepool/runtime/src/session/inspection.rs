@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use ciborium::value::Value as CborValue;
 use tempfile::TempDir;
-use tidepool_extract_cmd::{ExtractCmd, SpawnError};
+use tidepool_extract_cmd::ExtractCmd;
 
 use crate::{timing, CompileError};
 
@@ -753,7 +753,7 @@ fn acquire_compiler_world(
             )?;
             let command = ExtractCmd::new().map_err(|error| CompileError::Io(error.into()))?;
             let endpoint = tidepool_toolchain::toolchain::AdmittedCompilerEndpoint::from_bound(
-                command.bind().map_err(map_spawn)?,
+                command.bind().map_err(CompileError::CompilerEndpoint)?,
             )
             .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
             Ok(tidepool_toolchain::compiler_world::open_world(
@@ -977,7 +977,7 @@ fn world_observation_endpoint(
 ) -> Result<tidepool_toolchain::toolchain::AdmittedCompilerEndpoint, CompileError> {
     let command = ExtractCmd::new().map_err(|error| CompileError::Io(error.into()))?;
     tidepool_toolchain::toolchain::AdmittedCompilerEndpoint::from_bound(
-        command.bind().map_err(map_spawn)?,
+        command.bind().map_err(CompileError::CompilerEndpoint)?,
     )
     .map_err(|error| CompileError::ExtractFailed(error.to_string()))
 }
@@ -1308,7 +1308,7 @@ fn run_inspection_batch(
     }
 
     let endpoint = tidepool_toolchain::toolchain::AdmittedCompilerEndpoint::from_bound(
-        command.bind().map_err(map_spawn)?,
+        command.bind().map_err(CompileError::CompilerEndpoint)?,
     )
     .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
     let include = request
@@ -1572,10 +1572,6 @@ fn request_scope(scope: &NameScope) -> tidepool_extract_cmd::InspectionScope {
             tidepool_extract_cmd::InspectionScope::PublicModule(module.clone())
         }
     }
-}
-
-fn map_spawn(error: SpawnError) -> CompileError {
-    CompileError::Io(crate::extract_spawn_error(error.source))
 }
 
 fn decode_inspections(bytes: &[u8]) -> Result<Vec<InspectionResult>, CompileError> {

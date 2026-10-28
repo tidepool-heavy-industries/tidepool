@@ -15,7 +15,7 @@ use std::sync::Arc;
 use ciborium::value::Value as CborValue;
 #[cfg(test)]
 use tempfile::TempDir;
-use tidepool_extract_cmd::{ExtractCmd, SpawnError};
+use tidepool_extract_cmd::ExtractCmd;
 #[cfg(test)]
 use tidepool_toolchain::artifacts::SelectedModuleCandidateOffer;
 use tidepool_toolchain::artifacts::{
@@ -2704,16 +2704,12 @@ fn extract_cmd() -> Result<ExtractCmd, CompileError> {
     ExtractCmd::new().map_err(|e| CompileError::Io(e.into()))
 }
 
-fn map_notfound(e: SpawnError) -> CompileError {
-    CompileError::Io(crate::extract_spawn_error(e.source))
-}
-
 /// Admit the configured deployment before any compiler offer, candidate read,
 /// build-product selection, or worker body execution can use this endpoint.
 fn bind_extract_cmd(
     command: &ExtractCmd,
 ) -> Result<tidepool_toolchain::toolchain::AdmittedCompilerEndpoint, CompileError> {
-    let endpoint = command.bind().map_err(map_notfound)?;
+    let endpoint = command.bind().map_err(CompileError::CompilerEndpoint)?;
     tidepool_toolchain::toolchain::AdmittedCompilerEndpoint::from_bound(endpoint)
         .map_err(|error| CompileError::ExtractFailed(error.to_string()))
 }

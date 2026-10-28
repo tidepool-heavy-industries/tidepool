@@ -7634,7 +7634,7 @@ tidepool-reuse-error: witness failed\n";
         let failure = DaemonError::AfterAcceptance(Box::new(failure));
         assert!(failure.was_accepted());
         assert!(!failure.permits_rebind());
-        let exposed = crate::SpawnError::indeterminate("bound compiler", io::Error::other(failure));
+        let exposed = crate::SpawnError::indeterminate_daemon("bound compiler", failure);
         assert!(!exposed.definitely_unsubmitted());
         assert!(!exposed.permits_rebind());
         assert_eq!(

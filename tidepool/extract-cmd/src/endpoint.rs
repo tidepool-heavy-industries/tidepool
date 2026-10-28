@@ -1526,7 +1526,7 @@ impl CompilerEndpoint {
             .stderr(Stdio::inherit());
         let mut child = command
             .spawn()
-            .map_err(|source| SpawnError::not_submitted(spec.program.clone(), source))?;
+            .map_err(|source| SpawnError::executable_launch(spec.program.clone(), source))?;
         // Own and arm the child before any identity IO can block. The
         // cancellation target is the same unreaped child retained by this
         // endpoint, including during an abandoned async caller's binding.
@@ -1676,13 +1676,12 @@ impl CompilerEndpoint {
                         return SpawnError::capacity_refusal(socket.as_os_str(), error.to_string());
                     }
                     let permits_rebind = error.permits_rebind();
-                    let source = io::Error::other(error);
                     if permits_rebind {
-                        SpawnError::not_submitted(socket.as_os_str(), source)
+                        SpawnError::not_submitted_daemon(socket.as_os_str(), error)
                     } else {
                         let failure = CompilerTransactionCloseFailure::new(
                             CompilerTransactionClosePhase::BeginHandshake,
-                            source,
+                            io::Error::other(error),
                         );
                         TRANSACTION_SCOPE.with(|scope| {
                             if let Some(scope) = scope.borrow_mut().as_mut() {
@@ -1960,7 +1959,7 @@ impl CompilerEndpoint {
                 drop(stdin);
                 crate::EXTRACT_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 daemon::decode_output(endpoint.stdout_mut()?).map_err(|error| {
-                    SpawnError::indeterminate(endpoint.program.clone(), io::Error::other(error))
+                    SpawnError::indeterminate_daemon(endpoint.program.clone(), error)
                 })?
             }
             Transport::Daemon { socket, epoch } => {
@@ -1983,11 +1982,16 @@ impl CompilerEndpoint {
                             ));
                         }
                         let permits_rebind = error.permits_rebind();
-                        let source = io::Error::other(error);
                         if permits_rebind {
-                            return Err(SpawnError::not_submitted(socket.as_os_str(), source));
+                            return Err(SpawnError::not_submitted_daemon(
+                                socket.as_os_str(),
+                                error,
+                            ));
                         } else {
-                            return Err(SpawnError::indeterminate(socket.as_os_str(), source));
+                            return Err(SpawnError::indeterminate_daemon(
+                                socket.as_os_str(),
+                                error,
+                            ));
                         }
                     }
                 }
@@ -2198,9 +2202,10 @@ pub fn reject_compiler_response(reason: CompilerResponseRejection) -> SpawnError
             }
         }
     });
-    SpawnError::indeterminate(
+    SpawnError::with_cause(
         "compiler response",
-        io::Error::new(io::ErrorKind::InvalidData, reason),
+        crate::SpawnErrorCauseKind::ResponseRejection(reason),
+        crate::Settlement::Submitted,
     )
 }
 
@@ -2241,7 +2246,12 @@ pub fn reject_compiler_response_with_cause(
     cause: io::Error,
 ) -> SpawnError {
     let mut rejection = reject_compiler_response(reason);
-    rejection.source = io::Error::new(cause.kind(), CompilerResponseFailure { reason, cause });
+    rejection.source = crate::SpawnErrorCause {
+        inner: crate::SpawnErrorCauseKind::ResponseFailure(CompilerResponseFailure {
+            reason,
+            cause,
+        }),
+    };
     rejection
 }
 
@@ -2882,7 +2892,7 @@ impl CompilerTransaction {
                     daemon::decode_output(endpoint.stdout_mut()?)
                 };
                 output.map_err(|error| {
-                    SpawnError::indeterminate(endpoint.program.clone(), io::Error::other(error))
+                    SpawnError::indeterminate_daemon(endpoint.program.clone(), error)
                 })?
             }
             TransactionTransport::Daemon {
@@ -2899,9 +2909,7 @@ impl CompilerTransaction {
                     ),
                     None => daemon::execute_transaction_request(transaction, &cwd, &cmd.request),
                 }
-                .map_err(|error| {
-                    SpawnError::indeterminate(socket.as_os_str(), io::Error::other(error))
-                })?;
+                .map_err(|error| SpawnError::indeterminate_daemon(socket.as_os_str(), error))?;
                 worker_location = transaction.worker_location().cloned();
                 output
             }
@@ -3167,15 +3175,19 @@ mod tests {
         );
         assert_eq!(rejection.source.kind(), io::ErrorKind::PermissionDenied);
         let failure = rejection
-            .source
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<CompilerResponseFailure>())
+            .response_failure()
             .expect("response refusal retains its boundary reason");
         assert_eq!(
             failure.reason(),
             CompilerResponseRejection::UnreadableOutput
         );
         assert_eq!(failure.cause().kind(), io::ErrorKind::PermissionDenied);
+        let source = std::error::Error::source(&rejection).unwrap();
+        assert_eq!(source.to_string(), failure.to_string());
+        assert_eq!(
+            source.source().unwrap().to_string(),
+            failure.cause().to_string()
+        );
         assert!(failure
             .cause()
             .get_ref()
@@ -3839,7 +3851,7 @@ mod tests {
             .unwrap_err();
         assert!(!error.permits_rebind());
         assert!(
-            matches!(error.source.get_ref().and_then(|cause| cause.downcast_ref::<daemon::DaemonError>()), Some(daemon::DaemonError::Io(cause)) if cause.kind() == io::ErrorKind::TimedOut)
+            matches!(&error.source.inner, crate::SpawnErrorCauseKind::Daemon(daemon::DaemonError::Io(cause)) if cause.kind() == io::ErrorKind::TimedOut)
         );
         assert!(
             directory.path().join("stalled").exists(),

@@ -802,9 +802,7 @@ pub(crate) fn parse(
         std::fs::write(&path, source)?;
         command.turn_template(kind, &path);
     }
-    let endpoint = command
-        .bind()
-        .map_err(|error| CompileError::Io(crate::extract_spawn_error(error.source)))?;
+    let endpoint = command.bind().map_err(CompileError::CompilerEndpoint)?;
     let endpoint = crate::toolchain::AdmittedCompilerEndpoint::from_bound(endpoint)
         .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
     let producer = *endpoint.identity().producer_bytes();

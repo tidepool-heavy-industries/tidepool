@@ -809,6 +809,7 @@ mod tests {
             "/nonexistent/compiler-input-custody-control",
         ));
         let failure = command.bind_direct().unwrap_err();
+        let original_source = std::error::Error::source(&failure).unwrap().to_string();
         let result = CompileError::compiler_invocation_result(CompilerTransactionOutcome {
             action: Err(failure),
             close: CompilerTransactionClose::NotStarted,
@@ -819,11 +820,35 @@ mod tests {
         assert!(failure.permits_rebind());
         assert!(failure.definitely_unsubmitted());
         assert!(failure.is_not_found());
-        assert_eq!(
-            failure.source.to_string(),
-            crate::extract_spawn_error(std::io::Error::from(std::io::ErrorKind::NotFound))
-                .to_string()
+        assert!(failure.to_string().contains("set TIDEPOOL_EXTRACT"));
+        let original = std::error::Error::source(&failure).unwrap();
+        assert_eq!(original.to_string(), original_source);
+
+        let output_directory = tempfile::tempdir().unwrap();
+        let cause = std::fs::read(output_directory.path().join("missing-output.cbor")).unwrap_err();
+        let original_output_failure = cause.to_string();
+        let rejection = tidepool_extract_cmd::reject_compiler_response_with_cause(
+            tidepool_extract_cmd::CompilerResponseRejection::UnreadableOutput,
+            cause,
         );
+        let result = CompileError::compiler_invocation_result(CompilerTransactionOutcome {
+            action: Err(rejection),
+            close: CompilerTransactionClose::Clean,
+        });
+        let Err(CompileError::CompilerEndpoint(rejection)) = result else {
+            panic!("accepted output absence must retain endpoint settlement");
+        };
+        assert_eq!(rejection.source.kind(), std::io::ErrorKind::NotFound);
+        assert!(!rejection.is_not_found());
+        assert!(!rejection.permits_rebind());
+        assert!(!rejection.definitely_unsubmitted());
+        let failure = rejection.response_failure().expect("typed output refusal");
+        assert_eq!(
+            failure.reason(),
+            tidepool_extract_cmd::CompilerResponseRejection::UnreadableOutput
+        );
+        assert_eq!(failure.cause().to_string(), original_output_failure);
+        assert!(!rejection.to_string().contains("set TIDEPOOL_EXTRACT"));
 
         let completed = ExtractRun {
             worker_location: None,

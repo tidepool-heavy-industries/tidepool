@@ -40,10 +40,10 @@ pub use native_demand::{
     NativeDemandSession, NativeReply,
 };
 mod package_source;
-mod service;
 mod process;
 mod request;
 mod resources;
+mod service;
 pub use endpoint::{
     compiler_host_checkpoint, reject_compiler_response, reject_compiler_response_with_cause,
     retain_compiler_input_directory, retain_compiler_input_file,
@@ -355,8 +355,66 @@ pub fn resolve_bin() -> Result<ResolvedBin, BinError> {
 pub struct SpawnError {
     /// The frontend, Nix launcher, or daemon socket involved.
     pub bin: OsString,
-    pub source: std::io::Error,
+    pub source: SpawnErrorCause,
     settlement: Settlement,
+}
+
+/// The compiler boundary's cause, retaining domain failures without I/O erasure.
+#[derive(Debug)]
+pub struct SpawnErrorCause {
+    inner: SpawnErrorCauseKind,
+}
+
+#[derive(Debug)]
+enum SpawnErrorCauseKind {
+    Io(std::io::Error),
+    ExecutableLaunch(std::io::Error),
+    Daemon(daemon::DaemonError),
+    ResponseRejection(CompilerResponseRejection),
+    ResponseFailure(CompilerResponseFailure),
+}
+
+impl SpawnErrorCause {
+    /// The effective I/O kind used by endpoint cancellation and diagnostics.
+    pub fn kind(&self) -> std::io::ErrorKind {
+        match &self.inner {
+            SpawnErrorCauseKind::Io(cause) | SpawnErrorCauseKind::ExecutableLaunch(cause) => {
+                cause.kind()
+            }
+            SpawnErrorCauseKind::Daemon(_) => std::io::ErrorKind::Other,
+            SpawnErrorCauseKind::ResponseRejection(_) => std::io::ErrorKind::InvalidData,
+            SpawnErrorCauseKind::ResponseFailure(failure) => failure.cause().kind(),
+        }
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + 'static) {
+        match &self.inner {
+            SpawnErrorCauseKind::Io(cause) | SpawnErrorCauseKind::ExecutableLaunch(cause) => cause,
+            SpawnErrorCauseKind::Daemon(cause) => cause,
+            SpawnErrorCauseKind::ResponseRejection(cause) => cause,
+            SpawnErrorCauseKind::ResponseFailure(cause) => cause,
+        }
+    }
+}
+
+impl std::fmt::Display for SpawnErrorCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let SpawnErrorCauseKind::ExecutableLaunch(cause) = &self.inner {
+            if cause.kind() == std::io::ErrorKind::NotFound {
+                return write!(
+                    f,
+                    "compiler executable not found (set TIDEPOOL_EXTRACT or install the Tidepool compiler tooling): {cause}"
+                );
+            }
+        }
+        std::fmt::Display::fmt(self.as_error(), f)
+    }
+}
+
+impl std::error::Error for SpawnErrorCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.as_error())
+    }
 }
 
 /// A received compiler report whose transaction cleanup was not acknowledged.
@@ -419,29 +477,34 @@ enum Settlement {
 impl SpawnError {
     /// Inspect a received report without confirming completion or permitting replay.
     pub fn completion_failure(&self) -> Option<&CompilerCompletionFailure> {
-        self.source
-            .get_ref()?
-            .downcast_ref::<daemon::DaemonError>()?
-            .completion_failure()
+        match &self.source.inner {
+            SpawnErrorCauseKind::Daemon(cause) => cause.completion_failure(),
+            _ => None,
+        }
     }
 
     /// Assess an accepted-response refusal without discarding its original cause
     /// or changing the submission and settlement facts held by this error.
     pub fn response_rejection(&self) -> Option<CompilerResponseRejection> {
-        let cause = self.source.get_ref()?;
-        cause
-            .downcast_ref::<CompilerResponseRejection>()
-            .copied()
-            .or_else(|| {
-                cause
-                    .downcast_ref::<CompilerResponseFailure>()
-                    .map(CompilerResponseFailure::reason)
-            })
+        match &self.source.inner {
+            SpawnErrorCauseKind::ResponseRejection(reason) => Some(*reason),
+            SpawnErrorCauseKind::ResponseFailure(failure) => Some(failure.reason()),
+            _ => None,
+        }
+    }
+
+    /// Inspect the original decoder or output-reader cause of a response refusal.
+    pub fn response_failure(&self) -> Option<&CompilerResponseFailure> {
+        match &self.source.inner {
+            SpawnErrorCauseKind::ResponseFailure(failure) => Some(failure),
+            _ => None,
+        }
     }
 
     /// The binary genuinely wasn't there.
     pub fn is_not_found(&self) -> bool {
-        self.source.kind() == std::io::ErrorKind::NotFound
+        matches!(&self.source.inner, SpawnErrorCauseKind::ExecutableLaunch(cause)
+            if cause.kind() == std::io::ErrorKind::NotFound)
     }
 
     /// True only when the endpoint proved the request was not accepted.
@@ -460,38 +523,70 @@ impl SpawnError {
     }
 
     fn not_submitted(bin: impl AsRef<OsStr>, source: std::io::Error) -> Self {
+        Self::with_cause(
+            bin,
+            SpawnErrorCauseKind::Io(source),
+            Settlement::NotSubmitted,
+        )
+    }
+
+    fn executable_launch(bin: impl AsRef<OsStr>, source: std::io::Error) -> Self {
+        Self::with_cause(
+            bin,
+            SpawnErrorCauseKind::ExecutableLaunch(source),
+            Settlement::NotSubmitted,
+        )
+    }
+
+    fn not_submitted_daemon(bin: impl AsRef<OsStr>, source: daemon::DaemonError) -> Self {
+        Self::with_cause(
+            bin,
+            SpawnErrorCauseKind::Daemon(source),
+            Settlement::NotSubmitted,
+        )
+    }
+
+    fn with_cause(
+        bin: impl AsRef<OsStr>,
+        cause: SpawnErrorCauseKind,
+        settlement: Settlement,
+    ) -> Self {
         Self {
             bin: bin.as_ref().to_owned(),
-            source,
-            settlement: Settlement::NotSubmitted,
+            source: SpawnErrorCause { inner: cause },
+            settlement,
         }
     }
 
     fn capacity(bin: impl AsRef<OsStr>) -> Self {
-        Self {
-            bin: bin.as_ref().to_owned(),
-            source: std::io::Error::new(
+        Self::with_cause(
+            bin,
+            SpawnErrorCauseKind::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "compiler daemon remained busy until admission deadline",
-            ),
-            settlement: Settlement::Capacity,
-        }
+            )),
+            Settlement::Capacity,
+        )
     }
 
     fn capacity_refusal(bin: impl AsRef<OsStr>, message: String) -> Self {
-        Self {
-            bin: bin.as_ref().to_owned(),
-            source: std::io::Error::new(std::io::ErrorKind::WouldBlock, message),
-            settlement: Settlement::Capacity,
-        }
+        Self::with_cause(
+            bin,
+            SpawnErrorCauseKind::Io(std::io::Error::new(std::io::ErrorKind::WouldBlock, message)),
+            Settlement::Capacity,
+        )
     }
 
     fn indeterminate(bin: impl AsRef<OsStr>, source: std::io::Error) -> Self {
-        Self {
-            bin: bin.as_ref().to_owned(),
-            source,
-            settlement: Settlement::Submitted,
-        }
+        Self::with_cause(bin, SpawnErrorCauseKind::Io(source), Settlement::Submitted)
+    }
+
+    fn indeterminate_daemon(bin: impl AsRef<OsStr>, source: daemon::DaemonError) -> Self {
+        Self::with_cause(
+            bin,
+            SpawnErrorCauseKind::Daemon(source),
+            Settlement::Submitted,
+        )
     }
 }
 
@@ -508,7 +603,7 @@ impl std::fmt::Display for SpawnError {
 
 impl std::error::Error for SpawnError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
+        Some(self.source.as_error())
     }
 }
 

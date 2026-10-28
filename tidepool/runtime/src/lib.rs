@@ -35,7 +35,6 @@ pub use tidepool_extract_cmd::{
 use tidepool_repr::serial::MetaWarnings;
 use tidepool_repr::DataConTable;
 
-pub(crate) use tidepool_toolchain::extract_spawn_error;
 pub use tidepool_toolchain::prepared_artifact::PreparedArtifact;
 pub use tidepool_toolchain::CompileError;
 pub(crate) use tidepool_toolchain::{artifacts, diag, paths, timing, toolchain};

@@ -30,8 +30,7 @@ use tidepool_repr::DataConTable;
 
 use crate::prepared_artifact::{prepared_artifact_name, PreparedArtifact};
 use crate::{
-    cache, certified_products, diag, extract_module_name, extract_spawn_error, module_candidates,
-    timing, CompileError,
+    cache, certified_products, diag, extract_module_name, module_candidates, timing, CompileError,
 };
 
 mod catalog_inventory;
@@ -73,9 +72,7 @@ pub fn issue_host_binding_interface(
 ) -> Result<Arc<crate::checked_cell::ExactHostBindingInterface>, CompileError> {
     let _span = tracing::debug_span!("host_binding_interface", generation, binding).entered();
     let mut command = ExtractCmd::new().map_err(|error| CompileError::Io(error.into()))?;
-    let bound = command
-        .bind()
-        .map_err(|error| CompileError::Io(extract_spawn_error(error.source)))?;
+    let bound = command.bind().map_err(CompileError::CompilerEndpoint)?;
     let endpoint = crate::toolchain::AdmittedCompilerEndpoint::from_bound(bound)
         .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
     let offer = prototype.prepare_interface_offer(
@@ -153,9 +150,7 @@ pub fn check_source(
         .input(&input)
         .check_source()
         .includes(request.include);
-    let bound = command
-        .bind()
-        .map_err(|error| CompileError::Io(extract_spawn_error(error.source)))?;
+    let bound = command.bind().map_err(CompileError::CompilerEndpoint)?;
     let endpoint = crate::toolchain::AdmittedCompilerEndpoint::from_bound(bound)
         .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
     crate::paths::apply_admitted_build_products_dir(&mut command, &endpoint);
@@ -4283,9 +4278,7 @@ fn compile_invocation_inner(
     }
     invocation_timing.advance("exact_input_preparation");
     let exact_request = if let Some(ref context) = exact_context {
-        let endpoint = cmd
-            .bind()
-            .map_err(|error| CompileError::Io(extract_spawn_error(error.source)))?;
+        let endpoint = cmd.bind().map_err(CompileError::CompilerEndpoint)?;
         crate::toolchain::admit_bound_endpoint(&endpoint)
             .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
         let producer = endpoint.identity().producer_bytes();
@@ -11712,10 +11705,10 @@ pub(crate) mod test_support {
     use tidepool_extract_cmd::CompilerTransactionClose;
 
     pub(crate) use super::exact_source_fixture::ExactSourceFixture;
+    pub(crate) use super::world_value_selection_tests::prepare_checked_value_captured_type_pair_fixture;
+    pub(crate) use super::world_value_selection_tests::prepare_checked_value_dependency_pair_fixture;
     pub(crate) use super::world_value_selection_tests::prepare_checked_value_fixture;
     pub(crate) use super::world_value_selection_tests::prepare_checked_value_historical_pair_fixture;
-    pub(crate) use super::world_value_selection_tests::prepare_checked_value_dependency_pair_fixture;
-    pub(crate) use super::world_value_selection_tests::prepare_checked_value_captured_type_pair_fixture;
 
     /// These callers declare an owned-resident compiler, so the isolated runner
     /// owns the input tree through case settlement, independently of automatic
@@ -11794,7 +11787,7 @@ pub(crate) mod test_support {
         let endpoint = ExtractCmd::new()
             .map_err(|error| CompileError::Io(error.into()))?
             .bind()
-            .map_err(|error| CompileError::Io(extract_spawn_error(error.source)))?;
+            .map_err(CompileError::CompilerEndpoint)?;
         let producer_bytes = endpoint.identity().producer_bytes().to_vec();
         let entry = prepare_frozen_production_entry(
             &frozen,

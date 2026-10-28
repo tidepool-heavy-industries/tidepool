@@ -2568,9 +2568,7 @@ fn execute_declaration_operation(
     for module in inject_modules {
         command.inject_val(module);
     }
-    let endpoint = command
-        .bind()
-        .map_err(|error| CompileError::Io(crate::extract_spawn_error(error.source)))?;
+    let endpoint = command.bind().map_err(CompileError::CompilerEndpoint)?;
     let endpoint = crate::toolchain::AdmittedCompilerEndpoint::from_bound(endpoint)
         .map_err(|error| contract(error.to_string()))?;
     let producer =

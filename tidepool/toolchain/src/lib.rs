@@ -231,26 +231,7 @@ impl CompileError {
                 return Err(Self::CompilerActionRetired(Box::new(outcome)));
             }
         }
-        outcome.action.map_err(|mut error| {
-            error.source = extract_spawn_error(error.source);
-            Self::CompilerEndpoint(error)
-        })
-    }
-}
-
-/// Rewrite an extractor spawn failure into a self-explaining `io::Error`:
-/// `NotFound` means the `tidepool-extract` binary is missing or misconfigured —
-/// an environment problem ([`FailureClass::Infra`]), never the user's Haskell.
-/// Every extractor spawn site maps through here so the message and
-/// classification stay uniform.
-pub fn extract_spawn_error(e: io::Error) -> io::Error {
-    if e.kind() == io::ErrorKind::NotFound {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "tidepool-extract not found on PATH (set TIDEPOOL_EXTRACT or install the Tidepool compiler tooling).",
-        )
-    } else {
-        e
+        outcome.action.map_err(Self::CompilerEndpoint)
     }
 }
 
