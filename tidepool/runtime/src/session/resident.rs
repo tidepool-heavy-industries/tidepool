@@ -2652,6 +2652,11 @@ impl PersistentSession {
 #[derive(Debug)]
 struct CustodyLease(Arc<CustodyCleanup>);
 
+/// Finite work retained outside the exclusive machine checkout. Only the real
+/// resident owner issues its first lease; clones extend already-counted work.
+#[derive(Clone, Debug)]
+pub struct ResidentSessionResidency(CustodyLease);
+
 impl CustodyLease {
     fn new(cleanup: Arc<CustodyCleanup>) -> Self {
         cleanup.external_leases.fetch_add(1, Ordering::Relaxed);
@@ -4685,12 +4690,13 @@ where
             .prepare_notebook_generation(scope, actor, expected, references, source)
     }
     pub fn capture_notebook_generation_world(
-        &self,
+        &mut self,
         prepared: &super::PreparedNotebookGeneration,
         source: &Arc<super::RuntimeOriginalSource>,
     ) -> Result<super::AdmittedInspectionWorld, SessionError> {
+        let residency = self.acquire_session_residency();
         self.state
-            .capture_notebook_generation_world(prepared, source, |id| {
+            .capture_notebook_generation_world(prepared, source, residency, |id| {
                 self.hidden_host_bindings.contains_key(&id)
             })
     }
@@ -5652,15 +5658,21 @@ where
 
     /// Capture a logical-world observation before constructing a compile view.
     pub fn capture_inspection_world_in(
-        &self,
+        &mut self,
         scope: ScopeId,
         source: &super::GenerationArtifactReference,
         original_source: &Arc<super::RuntimeOriginalSource>,
     ) -> Result<super::AdmittedInspectionWorld, SessionError> {
+        let residency = self.acquire_session_residency();
         self.state
-            .capture_inspection_world_in(scope, source, original_source, |id| {
+            .capture_inspection_world_in(scope, source, original_source, residency, |id| {
                 self.hidden_host_bindings.contains_key(&id)
             })
+    }
+
+    /// Issue finite work custody while holding the actual resident machine.
+    pub fn acquire_session_residency(&mut self) -> ResidentSessionResidency {
+        ResidentSessionResidency(CustodyLease::new(Arc::clone(&self.custody_cleanup)))
     }
 
     /// Attach only the world returned by the runner for this unchanged base.
@@ -17331,3 +17343,7 @@ mod checkpoint_scope_cleanup_tests {
         session.retire_scope(a);
     }
 }
+
+#[cfg(test)]
+#[path = "inspection_residency_tests.rs"]
+mod inspection_residency_tests;

@@ -163,9 +163,9 @@ pub use resident::{
     HostBindingPrototype, HostBindingType, HostCarrier, HostPayload, MountedActivationInput,
     PreparedSourceStartupEntry, PreparedStartupEntry, ProgramProvenance, ProgramProvenanceError,
     RequestReceiverEntry, ResidentContinuationEvent, ResidentError, ResidentHole, ResidentOutcome,
-    ResidentParcel, ResidentResumeError, ResidentSession, RootCustody, RuntimeActivationInput,
-    RuntimeActivationInputAdmission, RuntimeActivationPreviewAdmission, RuntimeProgressPublication,
-    RuntimeResultParcel, RuntimeResultPublication, SessionRunContext,
+    ResidentParcel, ResidentResumeError, ResidentSession, ResidentSessionResidency, RootCustody,
+    RuntimeActivationInput, RuntimeActivationInputAdmission, RuntimeActivationPreviewAdmission,
+    RuntimeProgressPublication, RuntimeResultParcel, RuntimeResultPublication, SessionRunContext,
 };
 
 pub use view::{hide_preamble_exports, HaskellTypeSource, SessionCompileView, SourceImports};

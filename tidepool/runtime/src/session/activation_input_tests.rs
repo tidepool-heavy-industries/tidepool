@@ -7131,12 +7131,10 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
     let observation = tidepool_toolchain::timing::HostWorkObservation::new();
     let admitted = observation.scope(|| {
         resident
-            .state
             .capture_inspection_world_in(
                 execution.private_scope(),
                 &borrowed.base.source,
                 &execution.original_source().unwrap(),
-                |_| false,
             )
             .unwrap()
     });

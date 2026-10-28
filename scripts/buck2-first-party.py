@@ -1562,7 +1562,7 @@ def runtime_test_cases(binary):
         '    visibility = ["PUBLIC"],', ")", "",
     ]))
     lifetime_inputs = compiler_service_test_inputs("tidepool-runtime", "runtime_world_lifetime_tests")
-    lifetime_test = "session::persistent::checkpoint_scope_tests::completed_world_holds_exact_source_custody_until_install_and_abandonment"
+    lifetime_test = "session::resident::inspection_residency_tests::completed_world_holds_exact_source_custody_until_install_and_abandonment"
     rules.append("\n".join([
         "tidepool_rust_test_cases(", '    name = "runtime_world_lifetime_tests",',
         f"    binary = {json.dumps(':' + binary)},",

@@ -160,33 +160,24 @@ pub(in crate::session) fn bootstrap_state_world_for(
     recipe: &InputRecipe,
     source: &Arc<RuntimeLexicalScopeLease>,
 ) -> Arc<tidepool_toolchain::compiler_world::CompilerWorld> {
-    let original = source.original_source().clone();
-    let admitted = state
-        .capture_inspection_world_in(source.scope(), &recipe.reference, &original, |_| false)
-        .unwrap();
-    let settled = original
-        .with_source_compiler_transaction(
-            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-            crate::CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            |owner, _| {
-                crate::session::run_admitted_compiler_world(owner, admitted, || {
-                    Ok(Some(recipe.sources.clone()))
-                })
-            },
-        )
-        .unwrap();
-    assert!(settled.close().resources_retired());
-    let completed = crate::session::finish_admitted_compiler_world(settled).unwrap();
-    assert!(state.install_compiler_world_association_if_current(
-        &completed.association,
-        &completed.custody,
-        &completed.cancellation,
-        &recipe.reference,
-        &original
-    ));
-    completed.world().clone()
+    #[derive(Clone)]
+    struct FixtureOutput;
+    impl OutputSink for FixtureOutput {
+        fn drain(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn snapshot(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+    let mut resident = ResidentSession::from_persistent_for_test(
+        frunk::HNil,
+        FixtureOutput,
+        std::mem::replace(state, PersistentSession::new(None, 1024)),
+    );
+    let world = bootstrap_world_for(&mut resident, recipe, source);
+    *state = resident.state;
+    world
 }
 
 pub(in crate::session) fn plan_state_fixture_specification_for(
