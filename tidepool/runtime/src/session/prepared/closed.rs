@@ -508,11 +508,17 @@ pub(in crate::session) struct NativeInstantiation {
     anchors: BTreeMap<NativeOccurrence, NativeInstanceLease>,
     native_anchors: BTreeMap<NativeOccurrence, WorldNativeInstanceWitness>,
     native_permits: BTreeMap<(NativeOccurrence, ValueId), WorldNativeSlotPermit>,
-    programs: BTreeMap<NativeOccurrence, Vec<ScopedNativeSlot>>,
-    fresh_acquisitions: BTreeMap<NativeOccurrence, BTreeSet<NativeOccurrenceId>>,
+    fresh: BTreeMap<NativeOccurrence, FreshNativeOccurrence>,
     target_imports: Vec<ScopedNativeSlot>,
     retained_obligations: Vec<AuthorizedRetainedValue>,
     expected_execution: Option<(ExactCheckedItem, [u8; 32])>,
+}
+
+/// Fresh physical code retains both its resolved imports and every acquisition
+/// whose source grant must be checked before installation.
+struct FreshNativeOccurrence {
+    imports: Vec<ScopedNativeSlot>,
+    acquisitions: BTreeSet<NativeOccurrenceId>,
 }
 
 /// Runtime source evidence selected from the current admitted output. Fresh
@@ -782,9 +788,7 @@ impl NativeInstantiationPlan {
         let mut anchors = BTreeMap::new();
         let mut native_anchors = BTreeMap::new();
         let mut native_permits = BTreeMap::new();
-        let mut programs = BTreeMap::new();
-        let mut fresh_acquisitions =
-            BTreeMap::<NativeOccurrence, BTreeSet<NativeOccurrenceId>>::new();
+        let mut fresh = BTreeMap::<NativeOccurrence, FreshNativeOccurrence>::new();
         while let Some((occurrence, acquired, value)) = pending.pop() {
             if !visited.insert((acquired.occurrence(), occurrence.domain)) {
                 continue;
@@ -842,16 +846,16 @@ impl NativeInstantiationPlan {
                 } => Some((*occurrence, acquired.clone(), *value)),
                 ScopedNativeSlot::Retained(_) => None,
             }));
-            fresh_acquisitions
-                .entry(occurrence)
-                .or_default()
-                .insert(acquired.occurrence());
-            match programs.entry(occurrence) {
+            match fresh.entry(occurrence) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(imports);
+                    entry.insert(FreshNativeOccurrence {
+                        imports,
+                        acquisitions: BTreeSet::from([acquired.occurrence()]),
+                    });
                 }
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    if !same_import_destinations(entry.get(), &imports) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().acquisitions.insert(acquired.occurrence());
+                    if !same_import_destinations(&entry.get().imports, &imports) {
                         return Err(PreparedRuntimeError::certified_target_owners());
                     }
                 }
@@ -861,9 +865,9 @@ impl NativeInstantiationPlan {
         // Authorizing another acquisition must not instantiate those children
         // again. The actual linked owner still supplies every retained import
         // obligation, including descendants behind an anchored parent.
-        let mut bound = fresh_acquisitions
+        let mut bound = fresh
             .values()
-            .flatten()
+            .flat_map(|occurrence| &occurrence.acquisitions)
             .copied()
             .collect::<BTreeSet<_>>();
         if let Some((entry_occurrence, entry_owner)) = self
@@ -901,9 +905,9 @@ impl NativeInstantiationPlan {
                 &mut retained,
             )?);
         }
-        let requested = programs
+        let requested = fresh
             .values()
-            .flatten()
+            .flat_map(|occurrence| &occurrence.imports)
             .chain(&target_imports)
             .filter_map(|slot| match slot {
                 ScopedNativeSlot::Local {
@@ -933,8 +937,7 @@ impl NativeInstantiationPlan {
             anchors,
             native_anchors,
             native_permits,
-            programs,
-            fresh_acquisitions,
+            fresh,
             target_imports,
             retained_obligations,
             expected_execution: expected_execution.map(|(item, digest)| (item.clone(), digest)),
@@ -977,9 +980,9 @@ impl NativeInstantiation {
     pub(in crate::session) fn retained_values(
         &self,
     ) -> impl Iterator<Item = &AuthorizedRetainedValue> {
-        self.programs
+        self.fresh
             .values()
-            .flatten()
+            .flat_map(|occurrence| &occurrence.imports)
             .chain(&self.target_imports)
             .filter_map(|slot| match slot {
                 ScopedNativeSlot::Retained(authorized) => Some(authorized),
@@ -1057,16 +1060,16 @@ impl PreparedEngine {
                     .map_err(PreparedRuntimeError::Install)?;
             }
         }
-        let fresh = instantiation.programs.keys().copied().collect::<Vec<_>>();
+        let fresh = instantiation.fresh.keys().copied().collect::<Vec<_>>();
         let remapped = fresh
             .iter()
             .enumerate()
             .map(|(index, occurrence)| (*occurrence, index))
             .collect::<BTreeMap<_, _>>();
         let requested = instantiation
-            .programs
+            .fresh
             .values()
-            .flatten()
+            .flat_map(|occurrence| &occurrence.imports)
             .chain(&instantiation.target_imports)
             .filter_map(|slot| match slot {
                 ScopedNativeSlot::Local {
@@ -1085,7 +1088,7 @@ impl PreparedEngine {
             .map(|occurrence| {
                 let program = &plan.programs[&occurrence.program];
                 let mut merged = NativeSourceCustody::default();
-                for acquired in &instantiation.fresh_acquisitions[occurrence] {
+                for acquired in &instantiation.fresh[occurrence].acquisitions {
                     match &sources.programs[acquired] {
                         Some(current) => merged.merge(current),
                         None if program.code().body().definitions().sites().is_empty() => {}
@@ -1199,7 +1202,7 @@ impl PreparedEngine {
                 .map(|occurrence| {
                     Ok(BatchProgram {
                         image: Arc::clone(plan.programs[&occurrence.program].image()),
-                        imports: imports(&instantiation.programs[occurrence])?,
+                        imports: imports(&instantiation.fresh[occurrence].imports)?,
                     })
                 })
                 .collect::<Result<Vec<_>, PreparedRuntimeError>>()?;
@@ -1236,7 +1239,7 @@ impl PreparedEngine {
                         let mut facts = ProgramFacts::from_image(program.image(), None);
                         facts.native_sources = program_sources[&occurrence].clone();
                         facts.code_owner = Some(NativeProgramCode::Dependency { code: Arc::clone(program) });
-                        (facts, &instantiation.programs[&occurrence])
+                        (facts, &instantiation.fresh[&occurrence].imports)
                     }
                     None => {
                         let mut facts = ProgramFacts::from_image(&plan.target, Some(plan.linked.entry()));
