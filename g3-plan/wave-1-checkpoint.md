@@ -10,7 +10,7 @@ Earlier checkpoints and superseded handoffs remain in Git and retained evidence.
 
 Integration branch: `integration/g2-domain-runtime-20261023` in
 `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`.
-Latest tested joined source: `2b886dc0d64636919d818166039434ff9e3fc757`.
+Latest tested joined source: `35079040ef7bd1b35a4e67203a1a829a0445763a`.
 Bounded phase and cleanup joins pass the checks recorded below. Complete Task 1.3,
 remaining owner migrations and release qualification remain open.
 The original dispatch base `331c7ad23745662803a35000eacf1f0753d9cbdd` committed
@@ -34,6 +34,8 @@ Implementation authorization remains in effect.
 | Abort frame-owner drain | `da3cd19cfff24cd7878efbed891a594f06dee750` | New raw-scope regression and actual actor armed-hole-drop consumer pass 2/2 on integration; worker new control plus three adjacent refusal/owner controls pass 4/4. The baseline regression fails its intended assertion before the repair |
 | World candidate entry exclusion | `4e136c2a8c` | Existing admission recipe leaf passes 1/1 in 97.38s, including three candidate-bearing selection refusals followed by successful preparation on the same admission. Baseline enters a deeper purpose check and fails; it does not establish candidate manifest IO or native coexistence. Independent exact-diff review accepted |
 | Observer-safe successor custody | `2b886dc0d64636919d818166039434ff9e3fc757` | Baseline reproduces native successor without resident custody after Retired callback panic. Worker repaired regression plus two adjacent controls pass 3/3; joined runtime regression and actor panic consumer pass 2/2 with compiler/process cleanup confirmed. Runtime custody is installed before callbacks; explicit abort recovery is qualified, Deferred replay and full autonomous lifecycle are not |
+| Sealed candidate inventory and certification | `4ef241d103202c4a902a978c94fb5dbda87a6a04` | Reviewed `7b60737049` joins TPMCAN12 transport, full Source backing checks and both census certification consumers. Joined candidate transport, candidate-to-exact-Original, mixed Bash and World admission recipe pass 4/4; worker eight focused/corpus cases pass. Full fixture qualification remains open |
+| Inspection compiler residency and superseded completion | `35079040ef7bd1b35a4e67203a1a829a0445763a` | Reviewed `6ddf21924f` and `a5184b38de` join. Six joined cases pass: three runtime return/refusal/frozen controls, deterministic ticket lifetime, physical World lifetime and actor scoped query. Five physical cases confirm compiler/process cleanup; synthetic ticket control observes no physical compiler. Host-operation residency and full lifecycle/removal remain incomplete |
 
 Counts belong to those exact checkpoints, not a single accumulated release run.
 An earlier campaign retains one failed activation setup invocation using direct
@@ -108,10 +110,10 @@ replacement under cleanup obstruction.
 
 | Owner lane | Reviewed frontier | Remaining condition |
 |---|---|---|
-| Compiler inventory 1.1/1.2 | Input basis/module eligibility is joined; TPMCAN12, strict candidate census and mandatory prior backing/DATA-native split compile at `4f594d6ec9`; six focused cases pass in the worker | The conditional Source-to-World proof gap remains held: ordinary histories are refused by earlier candidate gates, while exhaustive reachability is unproved. No protocol extension or cumulative join yet; fresh unversioned World groups remain valid |
+| Compiler inventory 1.1/1.2 | Sealed census and certification join at `4ef241d103`; four joined compiler cases pass | TargetNativeSelection and actual executable demand/package attachment are in review. Preserve full versioned backing and legitimate independently admitted same-source products; declaration roots, recovery filters and standing-map deletions remain open |
 | World/phase environment 1.3 | Closed phase/provenance foundation and corrected W1-20 receipt fixture are joined; twenty internal mixed-input scenarios pass at `f976c97342` | Unlisted-reuse mutation sensitivity and typed Make failure transport remain unqualified. Repeated resident calls are not successor-publication replay; full Task 1.3 remains open |
 | Runtime child/checkpoint custody | Cumulative candidate `9a7b176e50` is joined; actual delayed-child actor 2/2 and runtime admission/release 9/9 pass at `f976c97342` | Runtime foreign-observation-edge fallback with unchanged local frame and nonempty TYPE enrichment remain unqualified; dedicated-session teardown is separate |
-| Cleanup-only authority, drop cleanup and dedicated-session teardown | Restricted checkpoint/HOST cleanup and native drop ordering are joined; broader residency/removal design has source review | The shared Task 2.2 execution lifecycle and continuation token are not implemented. Task 2.3 must migrate the same owner, not add another terminal guard. Counted off-checkout residency, A/B/C and placement transport, final settlement/drain and registry removal still need implementation and real-history acceptance |
+| Cleanup-only authority, drop cleanup and dedicated-session teardown | Checkpoint/HOST cleanup, successor custody, superseded completion and inspection compiler residency are joined; latest combined six cases pass | Host/private preparation residency is compiling/testing under review. Shared ExecutionLifecycle/token, retained zero-hole cleanup ownership, activation work, uncertainty counting, post-zero drain and removal qualification remain open |
 
 The runtime binding owner checkpoint `db29c52bc` factors a private infallible
 post-mutation snapshot builder behind validated bind/retire operations. HOST
@@ -152,10 +154,10 @@ The [Task 2.3 frontier trace](/srv/swarm/evidence/inanna/g3-runtime-phase-joined
 confirms that an isolated new cell-terminal guard would duplicate ownership:
 the shared Task 2.2 lifecycle, continuation token and ordinary abandonment
 authority are still missing. Its bounded abort lead is now repaired as above.
-Broader reentry retains operation-local owners across different calls; additionally,
-`classify_parked` invokes a retirement observer before installing its successor's
-resident record. A generic reap-on-unwind wrapper is not accepted. That source
-finding needs a genuine panic history and a reviewed custody transfer boundary.
+Broader reentry retains operation-local owners across different calls. The
+`classify_parked` observer ordering defect is now repaired and tested as recorded
+above; a generic reap-on-unwind wrapper and autonomous whole-cell cleanup are not
+qualified by that bounded repair.
 The next central tranche must join the shared authority to a real task/drop
 consumer, preserving existing checkpoint claims and terminal-operation receipts.
 
@@ -173,11 +175,18 @@ Token root A's receipted disposal, capsule B's delayed-child lifetime and final
 session removal remain separate. The first two are exercised here; the third is
 not implied by them.
 
-The unjoined inventory candidate carries native census evidence and mandatory
-prior backing, but its Source-to-World authority contract remains under review.
-Passing the first target consumer does not establish sealed inventory acceptance.
-The ordered package view must reach its downstream consumers before the old scans
-disappear.
+The sealed inventory is joined. Candidate DependencyKind::Original uses existing
+TPEXACTSCOPE field6 CertifiedRecoveryProduct backing, not WorldOriginalReference.
+The World entry guard enforces the disjoint candidate lane before compiler entry;
+strict missing-group refusal remains. Target demand/package attachment must still
+consume one issued selection before competing scans are deleted. Allocation
+identity alone cannot reject legitimate independent admission of the same products.
+
+Latest evidence: [inventory four-case join](/srv/swarm/evidence/inanna/g3-foundations-20261027/inventory/join-7b60737049/acceptance.json)
+and [combined six-case join](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/join-35079040/acceptance.json).
+The latter retains commands, counts, reports, stream checksums and executable
+hashes. Incomplete diagnostics remain explicitly recorded; these are behavioral
+checks, not complete timing or release qualification.
 
 ## Deletions and verification still required
 
