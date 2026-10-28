@@ -585,9 +585,14 @@ impl WorkbenchExecutions {
 
     pub(super) fn hosted_operation_references(
         &self,
-        after: Option<(bool, &exomonad_tool::OriginalOperation)>,
+        after: Option<&crate::status_tool::OperationReferenceCursor>,
         limit: usize,
-    ) -> (Vec<(bool, exomonad_tool::OriginalOperation)>, usize, bool) {
+    ) -> (
+        Vec<crate::status_tool::OperationReferenceCursor>,
+        usize,
+        bool,
+    ) {
+        use crate::status_tool::{OperationReferenceCursor, OperationReferenceStage};
         let operations: std::collections::BTreeSet<_> = self
             .0
             .iter()
@@ -596,14 +601,17 @@ impl WorkbenchExecutions {
                     .invocation()
                     .model_operation()
                     .cloned()
-                    .map(|operation| {
-                        (
-                            record
-                                .provider_finalization
-                                .as_ref()
-                                .is_some_and(|owner| owner.successfully_settled()),
-                            operation,
-                        )
+                    .map(|operation| OperationReferenceCursor {
+                        stage: if record
+                            .provider_finalization
+                            .as_ref()
+                            .is_some_and(|owner| owner.successfully_settled())
+                        {
+                            OperationReferenceStage::Retained
+                        } else {
+                            OperationReferenceStage::Unfinalized
+                        },
+                        operation,
                     }),
                 _ => None,
             })
@@ -611,7 +619,7 @@ impl WorkbenchExecutions {
         let total = operations.len();
         let page: Vec<_> = operations
             .into_iter()
-            .filter(|(stage, operation)| after.is_none_or(|after| (*stage, operation) > after))
+            .filter(|entry| after.is_none_or(|after| entry > after))
             .take(limit + 1)
             .collect();
         let more = page.len() > limit;
@@ -1755,6 +1763,7 @@ mod tests {
 
     #[test]
     fn operation_discovery_pages_pending_and_finalized_refs_without_losing_pre_receipt_work() {
+        use crate::status_tool::{OperationReferenceCursor, OperationReferenceStage};
         let actor = ActorRef {
             id: crate::ActorId(1),
             incarnation: crate::Incarnation::FIRST,
@@ -1793,27 +1802,74 @@ mod tests {
                     .finish(Err("unconfirmed".into()));
             }
             drop(owner);
-            expected.insert((finalized, operation));
+            expected.insert(OperationReferenceCursor {
+                stage: if finalized {
+                    OperationReferenceStage::Retained
+                } else {
+                    OperationReferenceStage::Unfinalized
+                },
+                operation,
+            });
         }
         let (first, total, more) = journal.hosted_operation_references(None, 32);
         assert_eq!(total, 81);
         assert!(more);
         assert!(
-            first.iter().all(|(finalized, _)| !finalized),
+            first
+                .iter()
+                .all(|entry| entry.stage == OperationReferenceStage::Unfinalized),
             "pending refs precede older successful finalization"
         );
-        let mut found = first;
+        let mut page = first;
+        let mut more = more;
+        let mut found = Vec::new();
         loop {
-            let (stage, operation) = found.last().unwrap();
-            let (page, observed_total, more) =
-                journal.hosted_operation_references(Some((*stage, operation)), 32);
-            assert_eq!(observed_total, total);
+            let rendered =
+                crate::status_tool::render_operation_references(page.clone(), total, more);
+            let rendered: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+            assert_eq!(rendered["source"], "actor_native_journal");
+            assert_eq!(rendered["total"], total);
+            assert_eq!(rendered["limit"], crate::status_tool::OPERATION_PAGE_LIMIT);
+            assert_eq!(rendered["state"], "not_queried");
+            assert_eq!(
+                rendered["operations"],
+                serde_json::to_value(
+                    page.iter()
+                        .map(|entry| &entry.operation)
+                        .collect::<Vec<_>>()
+                )
+                .unwrap()
+            );
             assert!(page.len() <= 32);
+            let cursor = if more {
+                assert_eq!(page.len(), 32);
+                let query = crate::status_tool::parse(serde_json::json!({
+                    "view": "operation",
+                    "after": rendered["next_after"],
+                }))
+                .unwrap();
+                let cursor = query.after().unwrap().clone();
+                assert_eq!(Some(&cursor), page.last());
+                Some(cursor)
+            } else {
+                assert!(rendered["next_after"].is_null());
+                None
+            };
             found.extend(page);
-            if !more {
+            let Some(cursor) = cursor else {
                 break;
-            }
+            };
+            let (next, observed_total, has_more) =
+                journal.hosted_operation_references(Some(&cursor), 32);
+            assert_eq!(observed_total, total);
+            page = next;
+            more = has_more;
         }
+        assert_eq!(
+            found.len(),
+            total,
+            "an exclusive cursor visits each row once"
+        );
         assert_eq!(
             found.into_iter().collect::<std::collections::BTreeSet<_>>(),
             expected

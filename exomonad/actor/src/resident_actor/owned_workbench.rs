@@ -933,18 +933,7 @@ where
                 .expect("issued status request")
                 .arguments
                 .clone();
-            crate::status_tool::parse(arguments.clone()).and_then(|view| {
-                let operation = if view == crate::status_tool::StatusView::Operation {
-                    crate::status_tool::operation(arguments.clone())?
-                } else {
-                    None
-                };
-                Ok((
-                    view,
-                    operation,
-                    crate::status_tool::operation_after(arguments)?,
-                ))
-            })
+            crate::status_tool::parse(arguments)
         });
         if inspection.is_none() && compilation_authority.is_none() {
             return terminal_task(Err(KernelInvocationFailure::Rejected {
@@ -1117,9 +1106,7 @@ where
         };
         if let Some(inspection) = inspection {
             return WorkbenchDispatch::Owned(match inspection {
-                Ok((view, operation, after)) => {
-                    self.owned_inspection_task(kernel, owned, view, operation, after)
-                }
+                Ok(query) => self.owned_inspection_task(kernel, owned, query),
                 Err(error) => Self::finish_owned_task(
                     owned,
                     Err(workbench_failure(
@@ -1239,12 +1226,13 @@ where
         &self,
         kernel: &KernelContext,
         owned: OwnedExecution<H, O>,
-        view: crate::status_tool::StatusView,
-        operation: Option<exomonad_tool::OriginalOperation>,
-        after: Option<crate::status_tool::OperationReferenceCursor>,
+        query: crate::status_tool::StatusQuery,
     ) -> OwnedWorkbenchTask<Self> {
         use crate::status_tool::StatusView as View;
         use inspection_wait::{InspectionRequest, InspectionResult};
+        let view = query.view();
+        let after = query.after().cloned();
+        let operation = query.into_operation();
         let actor = owned.state.effects.context.actor;
         let operation_reader = self.environment.operation_reader.clone();
         let source_inspection = self.environment.source_inspection.clone();

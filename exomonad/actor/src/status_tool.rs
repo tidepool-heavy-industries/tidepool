@@ -76,27 +76,53 @@ struct StatusArguments {
     after: Option<OperationReferenceCursor>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+/// One validated status query. Only `parse` can issue a combination of view,
+/// operation and cursor accepted by the status tool contract.
+#[derive(Debug)]
+pub(crate) struct StatusQuery {
+    view: StatusView,
+    operation: Option<exomonad_tool::OriginalOperation>,
+    after: Option<OperationReferenceCursor>,
+}
+
+impl StatusQuery {
+    pub(crate) fn view(&self) -> StatusView {
+        self.view
+    }
+
+    pub(crate) fn into_operation(self) -> Option<exomonad_tool::OriginalOperation> {
+        self.operation
+    }
+
+    pub(crate) fn after(&self) -> Option<&OperationReferenceCursor> {
+        self.after.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OperationReferenceStage {
     Unfinalized,
     Retained,
 }
 
-#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OperationReferenceCursor {
     pub stage: OperationReferenceStage,
     pub operation: exomonad_tool::OriginalOperation,
 }
 
-impl OperationReferenceCursor {
-    pub(crate) fn key(&self) -> (bool, &exomonad_tool::OriginalOperation) {
-        (
-            self.stage == OperationReferenceStage::Retained,
-            &self.operation,
-        )
-    }
+pub(crate) const OPERATION_PAGE_LIMIT: usize = 32;
+
+pub(crate) fn render_operation_references(
+    page: Vec<OperationReferenceCursor>,
+    total: usize,
+    more: bool,
+) -> String {
+    let next_after = if more { page.last().cloned() } else { None };
+    let operations: Vec<_> = page.into_iter().map(|entry| entry.operation).collect();
+    serde_json::json!({"source":"actor_native_journal","operations":operations,"total":total,"limit":OPERATION_PAGE_LIMIT,"next_after":next_after,"state":"not_queried"}).to_string()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -147,12 +173,7 @@ pub(crate) fn declaration() -> HostedTool {
     })
 }
 
-pub(crate) fn parse(arguments: serde_json::Value) -> Result<StatusView, StatusInputError> {
-    let arguments = parse_arguments(arguments)?;
-    Ok(arguments.view)
-}
-
-fn parse_arguments(arguments: serde_json::Value) -> Result<StatusArguments, StatusInputError> {
+pub(crate) fn parse(arguments: serde_json::Value) -> Result<StatusQuery, StatusInputError> {
     let arguments: StatusArguments =
         serde_json::from_value(arguments).map_err(|error| StatusInputError(error.to_string()))?;
     match (&arguments.view, &arguments.operation) {
@@ -190,19 +211,11 @@ fn parse_arguments(arguments: serde_json::Value) -> Result<StatusArguments, Stat
             ));
         }
     }
-    Ok(arguments)
-}
-
-pub(crate) fn operation(
-    arguments: serde_json::Value,
-) -> Result<Option<exomonad_tool::OriginalOperation>, StatusInputError> {
-    Ok(parse_arguments(arguments)?.operation)
-}
-
-pub(crate) fn operation_after(
-    arguments: serde_json::Value,
-) -> Result<Option<OperationReferenceCursor>, StatusInputError> {
-    Ok(parse_arguments(arguments)?.after)
+    Ok(StatusQuery {
+        view: arguments.view,
+        operation: arguments.operation,
+        after: arguments.after,
+    })
 }
 
 #[cfg(test)]
@@ -213,16 +226,20 @@ mod tests {
     fn operation_view_requires_full_identity_and_cannot_select_an_observer() {
         let identity = serde_json::json!({"origin":{"kind":"embedded","run":"run","actor":"/root","incarnation":"1"},"request_id":"request","call_id":"call"});
         let input = serde_json::json!({"view":"operation","operation":identity});
-        assert_eq!(parse(input.clone()).unwrap(), StatusView::Operation);
-        assert!(operation(input).unwrap().unwrap().is_complete());
+        let parsed = parse(input).unwrap();
+        assert_eq!(parsed.view, StatusView::Operation);
+        assert!(parsed.operation.unwrap().is_complete());
         assert_eq!(
-            operation(serde_json::json!({"view":"operation"})).unwrap(),
+            parse(serde_json::json!({"view":"operation"}))
+                .unwrap()
+                .operation,
             None
         );
         let cursor = serde_json::json!({"stage":"retained","operation":identity});
         assert!(
-            operation_after(serde_json::json!({"view":"operation","after":cursor}))
+            parse(serde_json::json!({"view":"operation","after":cursor}))
                 .unwrap()
+                .after
                 .is_some()
         );
         for invalid in [
@@ -284,18 +301,20 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(decoded, serde_json::json!({}));
-        assert_eq!(parse(decoded.clone()).unwrap(), StatusView::Changed);
-        assert_eq!(operation(decoded.clone()).unwrap(), None);
-        assert!(operation_after(decoded).unwrap().is_none());
+        let parsed = parse(decoded).unwrap();
+        assert_eq!(parsed.view, StatusView::Changed);
+        assert_eq!(parsed.operation, None);
+        assert!(parsed.after.is_none());
         let identity = serde_json::json!({"origin":{"kind":"embedded","run":"run","actor":"/root","incarnation":"1"},"request_id":"request","call_id":"call"});
         let decoded = schema
             .decode_arguments(serde_json::json!({
                 "view":"operation","operation":identity,"after":null
             }))
             .unwrap();
-        assert_eq!(parse(decoded.clone()).unwrap(), StatusView::Operation);
+        let parsed = parse(decoded).unwrap();
+        assert_eq!(parsed.view, StatusView::Operation);
         assert_eq!(
-            serde_json::to_value(operation(decoded).unwrap().unwrap()).unwrap(),
+            serde_json::to_value(parsed.operation.unwrap()).unwrap(),
             identity
         );
         assert!(
@@ -306,7 +325,10 @@ mod tests {
 
     #[test]
     fn parser_defaults_and_rejects_invalid_arguments() {
-        assert_eq!(parse(serde_json::json!({})).unwrap(), StatusView::Changed);
+        assert_eq!(
+            parse(serde_json::json!({})).unwrap().view,
+            StatusView::Changed
+        );
         for (name, expected) in [
             ("changed", StatusView::Changed),
             ("summary", StatusView::Summary),
@@ -320,7 +342,10 @@ mod tests {
             ("live", StatusView::Live),
             ("watches", StatusView::Watches),
         ] {
-            assert_eq!(parse(serde_json::json!({"view": name})).unwrap(), expected);
+            assert_eq!(
+                parse(serde_json::json!({"view": name})).unwrap().view,
+                expected
+            );
         }
         for value in [
             serde_json::json!("summary"),

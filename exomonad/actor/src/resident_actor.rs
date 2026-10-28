@@ -5367,26 +5367,8 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         let (page, total, more) = self
             .workbench_executions
             .lock()
-            .hosted_operation_references(
-                after.map(crate::status_tool::OperationReferenceCursor::key),
-                32,
-            );
-        let next_after = more
-            .then(|| {
-                page.last().map(|(finalized, operation)| {
-                    crate::status_tool::OperationReferenceCursor {
-                        stage: if *finalized {
-                            crate::status_tool::OperationReferenceStage::Retained
-                        } else {
-                            crate::status_tool::OperationReferenceStage::Unfinalized
-                        },
-                        operation: operation.clone(),
-                    }
-                })
-            })
-            .flatten();
-        let operations: Vec<_> = page.into_iter().map(|(_, operation)| operation).collect();
-        serde_json::json!({"source":"actor_native_journal","operations":operations,"total":total,"limit":32,"next_after":next_after,"state":"not_queried"}).to_string()
+            .hosted_operation_references(after, crate::status_tool::OPERATION_PAGE_LIMIT);
+        crate::status_tool::render_operation_references(page, total, more)
     }
 
     /// The what-is-live status view: collectors and the command jobs they
@@ -11028,7 +11010,7 @@ where
                 .or(default_workbench.as_ref())
                 .expect("selected workbench");
             if let Some(call) = status_call {
-                let view = crate::status_tool::parse(call.arguments.clone()).map_err(|error| {
+                let query = crate::status_tool::parse(call.arguments).map_err(|error| {
                     workbench_failure(
                         &[],
                         0,
@@ -11036,18 +11018,10 @@ where
                         ResidentActorWorkbenchError::ActorProtocol(error.to_string()),
                     )
                 })?;
-                let output = match view {
+                let output = match query.view() {
                     crate::status_tool::StatusView::Operation => {
-                        let operation = crate::status_tool::operation(call.arguments.clone())
-                            .map_err(|error| {
-                                workbench_failure(
-                                    &[],
-                                    0,
-                                    1,
-                                    ResidentActorWorkbenchError::ActorProtocol(error.to_string()),
-                                )
-                            })?;
-                        match operation {
+                        let after = query.after().cloned();
+                        match query.into_operation() {
                             Some(operation) => {
                                 let reader = self
                                     .environment
@@ -11077,20 +11051,7 @@ where
                                     })?
                                     .to_string()
                             }
-                            None => self.operation_references_text(
-                                crate::status_tool::operation_after(call.arguments)
-                                    .map_err(|error| {
-                                        workbench_failure(
-                                            &[],
-                                            0,
-                                            1,
-                                            ResidentActorWorkbenchError::ActorProtocol(
-                                                error.to_string(),
-                                            ),
-                                        )
-                                    })?
-                                    .as_ref(),
-                            ),
+                            None => self.operation_references_text(after.as_ref()),
                         }
                     }
                     crate::status_tool::StatusView::Changed => {
