@@ -405,6 +405,16 @@ pub(crate) struct CompilerWorkTicket {
     lazy_source_claims:
         Arc<Mutex<Vec<crate::resident_workbench::generation_admission::SourceClaim>>>,
     source: Arc<OnceLock<ExecutionSourceOrigin>>,
+    // Source claims and close publication settle before the final work lease.
+    residency: Option<tidepool_runtime::session::ResidentSessionResidency>,
+}
+
+/// One admitted inspection and its independently retained compiler obligation.
+/// Unused work drops the captured leases before the ticket publishes abandonment.
+#[must_use]
+pub(crate) struct InspectionCompilerWorkTicket {
+    admitted: tidepool_runtime::session::AdmittedInspectionWorld,
+    ticket: CompilerWorkTicket,
 }
 
 #[derive(Clone, Copy)]
@@ -495,6 +505,7 @@ impl CompilerWorkTicket {
             source_claim: None,
             lazy_source_claims: Arc::new(Mutex::new(Vec::new())),
             source,
+            residency: None,
         };
         if ticket.owner.register_receipt(registration, admission) {
             return Ok(ticket);
@@ -628,6 +639,19 @@ impl CompilerWorkTicket {
         )
     }
 
+    /// Pair inspection work before blocking-task handoff. The action can drop
+    /// its captured world before END without releasing the ticket's work lease.
+    pub(crate) fn for_inspection(
+        mut self,
+        admitted: tidepool_runtime::session::AdmittedInspectionWorld,
+    ) -> InspectionCompilerWorkTicket {
+        self.residency = Some(admitted.residency().clone());
+        InspectionCompilerWorkTicket {
+            admitted,
+            ticket: self,
+        }
+    }
+
     pub(crate) fn source_admission_hook(
         &self,
         dependency: crate::resident_workbench::generation_admission::SourceDependency,
@@ -709,6 +733,35 @@ impl CompilerWorkTicket {
         *self.control.observation.close.lock() = CompilerWorkClose::Settled(close);
         self.settled = true;
         self.owner.close_settled();
+    }
+}
+
+impl InspectionCompilerWorkTicket {
+    pub(crate) fn control(&self) -> CompilerWorkControl {
+        self.ticket.control()
+    }
+
+    pub(crate) fn run_source_compiler_phase<T>(
+        self,
+        dependency: &crate::resident_workbench::generation_admission::SourceDependency,
+        workload: tidepool_toolchain::artifacts::CompileWorkload,
+        action: impl FnOnce(
+            &tidepool_runtime::session::RuntimeSourceCompilerTransaction,
+            tidepool_runtime::session::AdmittedInspectionWorld,
+            &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
+        ) -> T,
+    ) -> Result<
+        tidepool_runtime::CompilerTransactionSettled<T>,
+        crate::resident_workbench::generation_admission::GenerationAdmissionError,
+    > {
+        // The close sink consumes the ticket before the source transaction's
+        // own context and hook drop. Retain work through that entire return or
+        // unwind, independently of portable source references held by callers.
+        let _residency = self.admitted.residency().clone();
+        let Self { admitted, ticket } = self;
+        ticket.run_source_compiler_phase(dependency, workload, |owner, close| {
+            action(owner, admitted, close)
+        })
     }
 }
 
@@ -2206,6 +2259,168 @@ mod tests {
             .for_preparation()
             .admit_work()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn inspection_ticket_keeps_residency_until_cancelled_or_unused_close_publication() {
+        use crate::resident_workbench::generation_admission::{BootstrapWorld, SourceDependency};
+        use tidepool_runtime::session::{
+            GenerationArtifactReference, ModuleEnv, ResidentSession, SessionLib,
+            WorldInspectionError,
+        };
+
+        for unused in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let lib = SessionLib::open(
+                tidepool_repr::SessionId(8101),
+                root.path(),
+                ModuleEnv::standalone_default(),
+            )
+            .unwrap();
+            let mut session = ResidentSession::unbootstrapped(
+                frunk::HNil,
+                tidepool_mcp::CapturedOutput::new(),
+                1024,
+                Some(lib),
+            );
+            let scope = session.mint_notebook_scope_with_lease(None).unwrap();
+            let original = scope.original_source().clone();
+            let world = BootstrapWorld::new(None);
+            world.adopt_scope(scope.clone()).unwrap();
+            let dependency = SourceDependency::World(world);
+            let reference =
+                GenerationArtifactReference::capture(b"inspection close control".to_vec());
+            let admitted = session
+                .capture_inspection_world_in(scope.scope(), &reference, &original)
+                .unwrap();
+            assert_eq!(session.outstanding_custody(), 1);
+            let services = crate::capabilities::WorkbenchServices::new();
+            let owner = RetainedActorExit::new();
+            let ticket = admitted_compiler(&services, &owner);
+            let ticket = if unused {
+                ticket.with_source_claim(dependency.claim_actor_world().unwrap())
+            } else {
+                ticket
+            };
+            let ticket = ticket.for_inspection(admitted);
+            let observation = ticket.control().observation();
+            assert_eq!(session.outstanding_custody(), 2);
+
+            let (notified, notifications) = std::sync::mpsc::channel();
+            let (resume_drop, dropped) = std::sync::mpsc::channel();
+            let dropped = Mutex::new(dropped);
+            let observe_original = original.clone();
+            let observe_dependency = dependency.clone();
+            session.set_custody_cleanup_notifier(Arc::new(move || {
+                notified
+                    .send((
+                        observation.observation(),
+                        observe_original.with_open_source_admission(|| ()).is_ok(),
+                        observe_dependency.claim_actor_world().is_ok(),
+                    ))
+                    .unwrap();
+                dropped
+                    .lock()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }));
+
+            let (entered, entering) = std::sync::mpsc::channel();
+            let (continue_action, continued) = std::sync::mpsc::channel();
+            let (finished, finishing) = std::sync::mpsc::channel();
+            let worker = tidepool_runtime::spawn_blocking_in_span(move || {
+                if unused {
+                    drop(ticket);
+                } else {
+                    let settled = ticket
+                        .run_source_compiler_phase(
+                            &dependency,
+                            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                            |source_owner, admitted, report| {
+                                let result = tidepool_runtime::session::run_admitted_compiler_world(
+                                    source_owner,
+                                    admitted,
+                                    || {
+                                        entered.send(()).unwrap();
+                                        continued.recv_timeout(Duration::from_secs(10)).unwrap();
+                                        Err(WorldInspectionError::UnsupportedSource)
+                                    },
+                                );
+                                // Exercise the real source owner's uncertain END path;
+                                // this control does not claim a physical compiler request.
+                                report(uncertain_close());
+                                result
+                            },
+                        )
+                        .unwrap();
+                    assert!(!settled.close().resources_retired());
+                }
+                finished.send(()).unwrap();
+            });
+            if !unused {
+                entering.recv_timeout(Duration::from_secs(10)).unwrap();
+                owner.request_shutdown(ActorTerminal::new(
+                    ActorExitKind::Cancelled,
+                    "inspection waiter lost",
+                ));
+                // A lost async waiter does not destroy the blocking compiler owner.
+                drop(worker);
+                assert_eq!(session.outstanding_custody(), 3);
+                continue_action.send(()).unwrap();
+            } else {
+                drop(worker);
+            }
+
+            let (close, source_open, actor_open) =
+                notifications.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(close, CompilerWorkClose::Pending);
+            assert!(source_open && actor_open);
+            assert_eq!(
+                session.outstanding_custody(),
+                if unused { 1 } else { 2 },
+                "ticket and transaction outlive consumed carrier"
+            );
+            resume_drop.send(()).unwrap();
+
+            let (close, source_open, actor_open) =
+                notifications.recv_timeout(Duration::from_secs(10)).unwrap();
+            if unused {
+                assert_eq!(close, CompilerWorkClose::Abandoned);
+                assert!(
+                    source_open,
+                    "unused work never entered a source transaction"
+                );
+            } else {
+                assert!(
+                    matches!(close, CompilerWorkClose::Settled(ref close) if !close.resources_retired())
+                );
+                assert!(
+                    !source_open,
+                    "source uncertainty precedes final work release"
+                );
+            }
+            assert!(
+                !actor_open,
+                "ticket claim uncertainty precedes final work release"
+            );
+            assert_eq!(session.outstanding_custody(), usize::from(!unused));
+            resume_drop.send(()).unwrap();
+            if !unused {
+                let (close, source_open, actor_open) =
+                    notifications.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert!(
+                    matches!(close, CompilerWorkClose::Settled(ref close) if !close.resources_retired())
+                );
+                assert!(!source_open && !actor_open);
+                assert_eq!(
+                    session.outstanding_custody(),
+                    0,
+                    "transaction context drops before its final work guard"
+                );
+                resume_drop.send(()).unwrap();
+            }
+            finishing.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
     }
 
     #[test]

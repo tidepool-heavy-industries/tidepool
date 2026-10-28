@@ -947,15 +947,16 @@ fn checked_declaration_refusal_preserves_prefix_then_installs_prepared_successor
         .certified_authored_at(Generation(1))
         .is_some());
     let projection = prefix.snapshot();
-    let current = session
-        .capture_inspection_world_in(private, &recipe.reference, &source_owner, |_| false)
-        .unwrap();
-    let crate::session::inspection::InspectionWorldInputs::Published(current_world) =
-        current.inputs
-    else {
-        panic!("declaration adoption must publish its actual successor World");
-    };
-    assert!(Arc::ptr_eq(projection.world(), &current_world));
+    let current = session.lib().tips[&private]
+        .inspection_world
+        .as_ref()
+        .expect("declaration adoption must publish its actual successor World");
+    assert!(session.inspection_world_base_is_current(
+        &current.base,
+        &recipe.reference,
+        &source_owner,
+    ));
+    assert!(Arc::ptr_eq(projection.world(), &current.world));
     assert_ne!(
         projection.world().logical_id(),
         original.world().logical_id()

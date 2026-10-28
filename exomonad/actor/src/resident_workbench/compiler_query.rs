@@ -1023,11 +1023,12 @@ where
                 .admit_work()
         })?;
         let dependency = context.source_dependency().clone();
+        let work = work.for_inspection(admitted);
         let mut cancel_on_drop = CancelCompilerTransactionOnDrop(Some(work.control()));
         let inspected = crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
             let settled = work.run_source_compiler_phase(
                 &dependency, tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                |owner, _| tidepool_runtime::session::run_admitted_world_scope_inspection(
+                |owner, admitted, _| tidepool_runtime::session::run_admitted_world_scope_inspection(
                     owner, admitted,
                     || source.capture_compiler_sources().map_err(|error| match error {
                         crate::SourceInspectionError::Unavailable(detail) => tidepool_runtime::session::WorldInspectionError::SourceUnavailable(detail),

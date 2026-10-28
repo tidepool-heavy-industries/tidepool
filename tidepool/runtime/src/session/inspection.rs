@@ -448,6 +448,12 @@ pub struct AdmittedInspectionWorld {
         Option<std::sync::Arc<tidepool_toolchain::compiler_world::WorldObservationScaffold>>,
 }
 
+impl AdmittedInspectionWorld {
+    pub fn residency(&self) -> &super::ResidentSessionResidency {
+        &self.custody.residency
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct InspectionWorldBase {
     pub(super) scope: tidepool_codegen::scope::ScopeId,
@@ -503,14 +509,22 @@ impl InspectionWorldLeaseObservation {
 pub(super) struct InspectionWorldCustody {
     pub(super) original_source: std::sync::Arc<super::RuntimeOriginalSource>,
     pub(super) target: std::sync::Arc<super::RuntimeLexicalScopeLease>,
+    // Exact source and target release before the final work count.
+    pub(super) residency: super::ResidentSessionResidency,
+}
+
+/// Synchronous owner validation observes exact leases without issuing work.
+pub(super) struct InspectionWorldLeases {
+    pub(super) original_source: std::sync::Arc<super::RuntimeOriginalSource>,
+    pub(super) target: std::sync::Arc<super::RuntimeLexicalScopeLease>,
 }
 
 impl InspectionWorldBase {
     /// Upgrade exact observations for an existing owner to validate. This
     /// retains lifetime only; the caller still owns admission/settlement gates.
-    pub(super) fn observed_custody(
+    pub(super) fn observed_leases(
         &self,
-    ) -> Result<InspectionWorldCustody, super::SourceAdmissionError> {
+    ) -> Result<InspectionWorldLeases, super::SourceAdmissionError> {
         let original_source = self
             .original_source
             .0
@@ -525,7 +539,7 @@ impl InspectionWorldBase {
             [original_source.clone()],
             [target.clone()],
             |_, _| {
-                Ok(InspectionWorldCustody {
+                Ok(InspectionWorldLeases {
                     original_source,
                     target,
                 })
@@ -534,10 +548,10 @@ impl InspectionWorldBase {
     }
 
     /// New work must acquire actual Open admission for both exact leases.
-    pub(super) fn acquire_custody(
+    pub(super) fn acquire_leases(
         &self,
-    ) -> Result<InspectionWorldCustody, super::SourceAdmissionError> {
-        let custody = self.observed_custody()?;
+    ) -> Result<InspectionWorldLeases, super::SourceAdmissionError> {
+        let custody = self.observed_leases()?;
         super::RuntimeOriginalSource::with_sources_and_targets(
             [custody.original_source.clone()],
             [custody.target.clone()],
@@ -548,6 +562,18 @@ impl InspectionWorldBase {
                 )
             },
         )
+    }
+
+    pub(super) fn acquire_custody(
+        &self,
+        residency: super::ResidentSessionResidency,
+    ) -> Result<InspectionWorldCustody, super::SourceAdmissionError> {
+        let leases = self.acquire_leases()?;
+        Ok(InspectionWorldCustody {
+            original_source: leases.original_source,
+            target: leases.target,
+            residency,
+        })
     }
 }
 

@@ -6530,7 +6530,7 @@ impl PersistentSession {
             })
             .cloned()
             .ok_or(SessionError::MissingPublishedCompilerWorld(public_scope))?;
-        let custody = published.base.acquire_custody()?;
+        let custody = published.base.acquire_leases()?;
         let admitted = self
             .public_visibility_snapshot_in(public_scope)
             .ok_or(SessionError::DeadScope(public_scope))?;

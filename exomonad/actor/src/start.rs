@@ -1291,6 +1291,7 @@ mod tests {
         let admitted = grandchild
             .capture_inspection_world_in(public_scope, &reference, source_owner.original_source())
             .unwrap();
+        let residency = admitted.residency().clone();
         let settled = source_owner.with_source_compiler_transaction(
             tidepool_toolchain::artifacts::CompileWorkload::Foreground,
             tidepool_runtime::CompilerTransactionCancellation::new(), None, |_| {},
@@ -1301,6 +1302,7 @@ mod tests {
                 })
             }),
         ).unwrap();
+        drop(residency);
         let completed = tidepool_runtime::session::finish_admitted_compiler_world(settled).unwrap();
         assert!(grandchild.install_compiler_world_if_current(
             &completed,
