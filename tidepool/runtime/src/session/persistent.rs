@@ -1205,15 +1205,7 @@ impl PersistentSession {
     /// Keep eight automatic observations per scope. Explicit persistent code
     /// and fork tips retain their dependencies under the normal binding rules.
     pub fn save_observation(&mut self, id: SessionVarId, dependencies: &[VarId]) {
-        let scope = self.bindings.get(id).map(|entry| entry.scope);
         let expired = self.bindings.save_observation(id, dependencies, 8);
-        eprintln!(
-            "CHECKPOINT-DIAGNOSTIC observation id={:?} scope={:?} dependencies={:?} witness={:?}",
-            id,
-            scope,
-            dependencies,
-            scope.and_then(|scope| self.bindings.scope_witness(&self.scopes, scope))
-        );
         self.release_binding_roots(expired);
     }
 
