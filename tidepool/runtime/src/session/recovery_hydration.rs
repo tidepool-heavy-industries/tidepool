@@ -224,17 +224,19 @@ impl SessionLib {
             .as_ref()
             .ok_or(SessionError::WrongPublicManifestTicket)?
             .validate_owner()?;
-        Ok(if !state.attached_existing_domain {
-            RecoveredDomainPresence::Absent
-        } else if state
-            .store
-            .has_public_owners(state.domain_id)
-            .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?
-        {
-            RecoveredDomainPresence::Published
-        } else {
-            RecoveredDomainPresence::Empty
-        })
+        Ok(
+            if state.attach_origin == recovery::DomainAttachOrigin::Created {
+                RecoveredDomainPresence::Absent
+            } else if state
+                .store
+                .has_public_owners(state.domain_id)
+                .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?
+            {
+                RecoveredDomainPresence::Published
+            } else {
+                RecoveredDomainPresence::Empty
+            },
+        )
     }
 
     pub fn has_recovered_domain(&self) -> Result<bool, SessionError> {
@@ -372,13 +374,16 @@ impl SessionLib {
         store
             .ensure_ready()
             .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
-        let (graph, domain_state, attached_existing_domain) =
-            recovery::load_or_create_domain_graph(
-                Arc::clone(&store),
-                domain,
-                self.id.0,
-                self.log.generation(),
-            )?;
+        let recovery::LoadedDomainGraph {
+            graph,
+            state: domain_state,
+            origin: attach_origin,
+        } = recovery::load_or_create_domain_graph(
+            Arc::clone(&store),
+            domain,
+            self.id.0,
+            self.log.generation(),
+        )?;
         let recovered_log = self.hydrate_recovery_graph(
             &graph,
             &store,
@@ -408,7 +413,7 @@ impl SessionLib {
             store_revision: domain_state.revision,
             allocation_ceiling: domain_state.allocation_ceiling,
             artifact_root,
-            attached_existing_domain,
+            attach_origin,
             graph,
         });
         Ok(())
@@ -704,6 +709,58 @@ pub(super) fn stage_public_compiler_context(
 }
 
 #[cfg(test)]
+mod origin_tests {
+    use super::*;
+    use crate::session::recovery_test_fixture::RecoveryFixture;
+
+    #[test]
+    fn attachment_origin_preserves_created_empty_and_published_presence() {
+        let run = tempfile::tempdir().unwrap();
+        let fixture = RecoveryFixture::create(run.path());
+        let id = fresh_session_id();
+        let session_root = run.path().join("session");
+        let open = || SessionLib::open(id, &session_root, ModuleEnv::standalone_default()).unwrap();
+
+        let mut created = open();
+        tidepool_testing::with_settlement(|settlement| {
+            fixture.attach_root(&mut created, settlement)
+        })
+        .unwrap();
+        assert_eq!(
+            created.recovered_domain_presence().unwrap(),
+            RecoveredDomainPresence::Absent
+        );
+        drop(created);
+
+        let mut empty = open();
+        tidepool_testing::with_settlement(|settlement| fixture.attach_root(&mut empty, settlement))
+            .unwrap();
+        assert_eq!(
+            empty.recovered_domain_presence().unwrap(),
+            RecoveredDomainPresence::Empty
+        );
+        let owner =
+            RecoveryPublicOwner::new(&tidepool_repr::ActorPath::parse("root").unwrap(), 1).unwrap();
+        let mut session = PersistentSession::new(Some(empty), 1024);
+        let public = session.mint_isolated_scope();
+        session
+            .initialize_durable_public_scope(owner, public)
+            .unwrap();
+        drop(session);
+
+        let mut published = open();
+        tidepool_testing::with_settlement(|settlement| {
+            fixture.attach_root(&mut published, settlement)
+        })
+        .unwrap();
+        assert_eq!(
+            published.recovered_domain_presence().unwrap(),
+            RecoveredDomainPresence::Published
+        );
+    }
+}
+
+#[cfg(test)]
 mod lazy_tests {
     use super::*;
     use crate::session::recovery_test_fixture::RecoveryFixture;
@@ -812,13 +869,14 @@ mod lazy_tests {
         let artifact_root = run.path().join("artifacts");
         std::fs::create_dir(&artifact_root).unwrap();
         let artifact_root = artifact_root.canonicalize().unwrap();
-        let (graph, _, _) = recovery::load_or_create_domain_graph(
+        let graph = recovery::load_or_create_domain_graph(
             fixture.store.clone(),
             RecoveryDomainId::Root,
             fresh_session_id().0,
             Generation(0),
         )
-        .unwrap();
+        .unwrap()
+        .graph;
         let context = tidepool_toolchain::declaration_join::ExactDeclarationContext::empty();
         let (candidate, context) = graph
             .stage_compiler_context(

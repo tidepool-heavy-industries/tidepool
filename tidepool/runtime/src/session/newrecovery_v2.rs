@@ -509,12 +509,24 @@ pub(crate) fn materialize_missing_context_artifacts(
         .collect())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DomainAttachOrigin {
+    Created,
+    Existing,
+}
+
+pub(crate) struct LoadedDomainGraph {
+    pub(crate) graph: RecoveryGraph,
+    pub(crate) state: RecoveryDomainState,
+    pub(crate) origin: DomainAttachOrigin,
+}
+
 pub(crate) fn load_or_create_domain_graph(
     store: Arc<RunRecoveryStore>,
     domain: RecoveryDomainId,
     source_session: u64,
     initial_ceiling: Generation,
-) -> Result<(RecoveryGraph, RecoveryDomainState, bool), crate::session::SessionError> {
+) -> Result<LoadedDomainGraph, crate::session::SessionError> {
     let convert = |error| crate::session::recovery::graph_error(store.path(), error);
     if let Some(state) = store
         .read_domain(domain)
@@ -525,7 +537,11 @@ pub(crate) fn load_or_create_domain_graph(
         }
         let graph =
             RecoveryGraph::hydrate_domain(store.clone(), domain, &state).map_err(convert)?;
-        return Ok((graph, state, true));
+        return Ok(LoadedDomainGraph {
+            graph,
+            state,
+            origin: DomainAttachOrigin::Existing,
+        });
     }
     if matches!(domain,RecoveryDomainId::Session(session) if session.0!=source_session) {
         return Err(convert(error(
@@ -546,7 +562,11 @@ pub(crate) fn load_or_create_domain_graph(
         }
     };
     graph.install_store_state(&state);
-    Ok((graph, state, false))
+    Ok(LoadedDomainGraph {
+        graph,
+        state,
+        origin: DomainAttachOrigin::Created,
+    })
 }
 
 impl RecoveryGraph {

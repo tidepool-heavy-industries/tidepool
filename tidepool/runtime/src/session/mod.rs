@@ -1132,7 +1132,7 @@ struct DurableDeclarationGraph {
     store_revision: StoreRevision,
     allocation_ceiling: Generation,
     artifact_root: PathBuf,
-    attached_existing_domain: bool,
+    attach_origin: recovery::DomainAttachOrigin,
     path: PathBuf,
     graph: recovery::RecoveryGraph,
 }

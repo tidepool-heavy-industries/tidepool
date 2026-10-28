@@ -1224,9 +1224,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store =
             Arc::new(RunRecoveryStore::create(&directory.path().join("recovery.sqlite")).unwrap());
-        let (graph, _, _) =
+        let graph =
             load_or_create_domain_graph(store, RecoveryDomainId::Root, 7, Generation(u64::MAX))
-                .unwrap();
+                .unwrap()
+                .graph;
         (directory, graph)
     }
     #[test]
@@ -1719,13 +1720,14 @@ mod tests {
     fn binding_tombstones_and_source_removal_preserve_sibling_roots_and_u64() {
         let (_directory, mut graph) = fixture();
         let sibling_domain = RecoveryDomainId::Session(SessionId(u64::MAX));
-        let (_, sibling, _) = load_or_create_domain_graph(
+        let sibling = load_or_create_domain_graph(
             graph.store().clone(),
             sibling_domain,
             u64::MAX,
             Generation(u64::MAX),
         )
-        .unwrap();
+        .unwrap()
+        .state;
         let mut candidate = graph.candidate();
         let a = owner(1);
         let b = owner(2);
@@ -2066,7 +2068,7 @@ mod tests {
         #[test]
         fn persistent_graph_histories_match_independent_maps(operations in prop::collection::vec((0u8..10, 0u8..4, any::<u64>()), 1..64)) {
             let (_directory, mut graph) = fixture();
-            let (_, sibling, _) = load_or_create_domain_graph(graph.store().clone(), RecoveryDomainId::Session(SessionId(99)), 99, Generation(64)).unwrap();
+            let sibling = load_or_create_domain_graph(graph.store().clone(), RecoveryDomainId::Session(SessionId(99)), 99, Generation(64)).unwrap().state;
             let mut model = Model::default();
             for (operation, selector, variable) in operations {
                 if operation == 5 { graph = reopened(&graph); }
