@@ -36634,17 +36634,21 @@ pub(crate) mod request_tests {
                 )
                 .await
                 .expect("parent failing continuation starts");
-            let ResidentWorkbenchStep::Running { outcome, .. } = failed else {
+            let ResidentWorkbenchStep::Running { outcome, fragment } = failed else {
                 panic!("parent failing continuation runs");
             };
-            let ResidentWorkbenchSuspension::Ask { hole, .. } = *outcome else {
+            let ResidentWorkbenchSuspension::Ask { hole, request } = *outcome else {
                 panic!("parent suspends before failure");
             };
+            drop(request);
             assert!(matches!(
                 runner.resume_unit(failing_context.clone(), hole).await,
                 Err(ResidentActorWorkbenchError::Delivered(_))
             ));
+            drop(fragment);
             drop(dependencies);
+            drop(items);
+            drop(checked);
             assert!(failing_workbench
                 .private_execution
                 .as_ref()
