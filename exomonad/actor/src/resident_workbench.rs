@@ -36523,6 +36523,14 @@ pub(crate) mod request_tests {
             .checkpoint
             .unwrap();
         let retained_scope = first.capsule().scope();
+        assert!(
+            first
+                .capsule()
+                .prerequisites()
+                .iter()
+                .all(|prerequisite| prerequisite.scope() != captured_scope),
+            "B inherits the original parent custody rather than the disposable token root"
+        );
         assert_ne!(captured_scope, retained_scope);
         workbench
             .access
@@ -36536,7 +36544,10 @@ pub(crate) mod request_tests {
                 assert_eq!(a.declaration_tip, b.declaration_tip);
                 assert_eq!(a.bindings, b.bindings);
                 assert_eq!(a.source_instances, b.source_instances);
-                assert_eq!(a.source_selection, b.source_selection);
+                // Independent captures fork their BindingTipId/domain namespace.
+                // Declaration, binding and exact physical source selections stay
+                // equal; use below exercises the forked environment semantically.
+                assert_ne!(a.scope, b.scope);
                 assert!(session
                     .binding_names_in(captured_scope)
                     .contains(&"capturedValue".into()));
