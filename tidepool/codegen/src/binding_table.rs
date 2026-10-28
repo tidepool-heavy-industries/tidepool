@@ -75,19 +75,22 @@ impl BindingScopeWitness {
     /// Revalidate an observation-dependency cache change against exact owner
     /// snapshots. Local binding frames and inherited names remain unchanged;
     /// both witnesses must actually track mutable observation dependencies.
-    pub fn matches_revalidated_dependency_snapshot(
+    pub fn matches_revalidated_dependency_snapshot<E>(
         &self,
         current: &Self,
         issued_scope: &BindingScopeSnapshot,
-        observed_scope: &BindingScopeSnapshot,
-    ) -> bool {
-        self.inherited == current.inherited
-            && self.frames == current.frames
-            && matches!(
+        observe_scope: impl FnOnce() -> Result<BindingScopeSnapshot, E>,
+    ) -> Result<bool, E> {
+        if self.inherited != current.inherited
+            || self.frames != current.frames
+            || !matches!(
                 (self.dependency_revision, current.dependency_revision),
                 (Some(_), Some(_))
             )
-            && issued_scope == observed_scope
+        {
+            return Ok(false);
+        }
+        Ok(*issued_scope == observe_scope()?)
     }
 }
 
@@ -203,6 +206,19 @@ impl<'a> PreparedPromotionProjection<'a> {
                 .get(id)
                 .ok_or(BindingPromotionError::MissingOrForeignBinding)
         })
+    }
+
+    /// Exact post-commit scope facts for this prepared promotion. Newly added
+    /// custody is frozen; only the target's own mutable observations are followed.
+    pub fn scope_snapshot(&self) -> Result<BindingScopeSnapshot, BindingPromotionError> {
+        let mut snapshot = self.table.scope_snapshot(self.tree, self.target_scope())?;
+        snapshot
+            .dependencies
+            .extend(self.prepared.custody.added.iter().map(|(id, _)| *id));
+        snapshot.dependencies.sort_by_key(|id| id.raw());
+        snapshot.dependencies.dedup();
+        snapshot.selection = self.prepared.selection.clone();
+        Ok(snapshot)
     }
 }
 

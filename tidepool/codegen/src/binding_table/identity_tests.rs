@@ -690,7 +690,13 @@ fn dependency_revalidation_requires_exact_edges_even_when_root_union_is_unchange
     let observed = table.scope_snapshot(&tree, a).unwrap();
     assert_ne!(cache, current);
     assert_eq!(issued, observed);
-    assert!(cache.matches_revalidated_dependency_snapshot(&current, &issued, &observed));
+    assert!(cache
+        .matches_revalidated_dependency_snapshot(
+            &current,
+            &issued,
+            || Ok::<_, BindingPromotionError>(observed.clone())
+        )
+        .unwrap());
 
     table.save_observation(bid, &[], 10);
     let current = table.scope_witness(&tree, a).unwrap();
@@ -698,7 +704,13 @@ fn dependency_revalidation_requires_exact_edges_even_when_root_union_is_unchange
     assert_eq!(cache.frames, current.frames);
     assert_eq!(issued.dependencies, observed.dependencies);
     assert_ne!(issued, observed);
-    assert!(!cache.matches_revalidated_dependency_snapshot(&current, &issued, &observed));
+    assert!(!cache
+        .matches_revalidated_dependency_snapshot(
+            &current,
+            &issued,
+            || Ok::<_, BindingPromotionError>(observed.clone())
+        )
+        .unwrap());
 }
 
 #[test]
@@ -728,10 +740,12 @@ fn dependency_revalidation_refuses_removed_and_hidden_names_with_retained_roots(
             issued, observed,
             "name visibility is separate from retained roots"
         );
-        assert!(!cache.matches_revalidated_dependency_snapshot(
-            &table.scope_witness(&tree, scope).unwrap(),
-            &issued,
-            &observed,
-        ));
+        assert!(!cache
+            .matches_revalidated_dependency_snapshot(
+                &table.scope_witness(&tree, scope).unwrap(),
+                &issued,
+                || Ok::<_, BindingPromotionError>(observed.clone()),
+            )
+            .unwrap());
     }
 }
