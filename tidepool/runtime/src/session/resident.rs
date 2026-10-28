@@ -10523,6 +10523,9 @@ where
             Ok(engine.abort_parked(frame_id))
         });
         self.reconcile_failed_reentry(cont_id, frame_id);
+        // Reconciliation can drop the frame's final resource owner after
+        // the eval entry's drain. Reap that queued custody before returning.
+        self.settle_dropped_custody();
         aborted??;
         Err(ResidentError::Run(RuntimeError::Jit(EffectError::Handler(
             format!("ask aborted by caller: {reason}"),
