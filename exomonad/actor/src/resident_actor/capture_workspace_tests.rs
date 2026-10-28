@@ -1049,7 +1049,7 @@ async fn checkpoint_issuer_source_authority_is_checked_before_workspace_effects(
         matches!(
             &failure,
             crate::resident_tools::ResidentToolError::Invocation(
-                KernelInvocationFailure::Workbench(KernelWorkbenchFailure {
+                KernelInvocationFailure::Workbench(crate::KernelWorkbenchFailure {
                     execution_failure_kind: Some(
                         tidepool_runtime::session::PreparedFailureKind::Language
                     ),
