@@ -17,6 +17,7 @@ module Tidepool.ExactHydration
   , readCapturedExactIfaceClosureWithCheckedValues
   , hydrateExactScope, hydrateOriginalInterfaces, exactInterfaceSummary
   , HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, selectHydratedInterfaceInputs, hydratedInterfaceProducts, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, admitCheckedValueInterface, admitCheckedValueInputs, closureSelectionInputs
+  , PhaseHomeAuthority, hydrateInterfaceInputsForPhase
   , HydratedExactInterfaces, hydrateInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct
   , exactHomeInstancesFor, withExactHomeInstances
   , CheckedValueImportAuthority
@@ -55,6 +56,7 @@ module Tidepool.ExactHydration
   , projectExactLexicalGraph
   ) where
 
+import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, artifactBytes, artifactSha256)
 import Tidepool.Timing (readTimingEnabled, emitCount, timeDetailPhase)
 import Tidepool.TypedSegment.Types (GeneratedSegmentOperations, generatedSegmentQualifier)
@@ -87,7 +89,7 @@ import GHC.Unit.Finder.Types (FinderCache(..))
 import GHC.Driver.Env.KnotVars (emptyKnotVars)
 import GHC.Unit.Home.ModInfo
   ( HomeModInfo(..), emptyHomeModInfoLinkable, emptyHomePackageTable, addToHpt
-  , lookupHpt, eltsHpt, filterHpt )
+  , lookupHpt, eltsHpt, filterHpt, delFromHpt )
 import GHC.Iface.Load (readIface, loadInterface, WhereFrom(..))
 import GHC.Driver.Session (DynFlags, importPaths, ghcMode, GhcMode(CompManager), xopt)
 import GHC.Driver.Config.Parser (initParserOpts)
@@ -1637,10 +1639,6 @@ newtype HydratedInterfaceClosure = HydratedInterfaceClosure
 emptyHydratedInterfaceClosure :: HydratedInterfaceClosure
 emptyHydratedInterfaceClosure = HydratedInterfaceClosure Map.empty
 
-hydratedCompilerHome :: HydratedCompilerInterface -> HomeModInfo
-hydratedCompilerHome (OwnedHomeInterface owner) = completedInterfaceHome owner
-hydratedCompilerHome (UnownedThinHomeInterface home) = home
-
 -- Non-authorizing selection may inspect a thin interface, but cannot issue a
 -- completed owner for it. Only the explicit owned conversion below can do so.
 closureSelectionInputs :: HydratedInterfaceClosure -> CapturedInterfaceInputs
@@ -1686,17 +1684,86 @@ mergeHydratedInterfaceClosures closures = do
   selected <- mergeCapturedInterfaceInputs captured
   capturedInputsAsOwnedClosure selected
 
-data HydratedExactInterfaces = HydratedExactInterfaces !HscEnv !HydratedInterfaceClosure
+-- Immutable product custody and the selected frontend allocation have separate
+-- lifetimes: Make can retie details without replacing the captured product.
+data HydratedExactInterfaces = HydratedExactInterfaces
+  { heiEnvironment :: !HscEnv
+  , heiClosure :: !HydratedInterfaceClosure
+  , heiPhaseHomes :: !(Map.Map (String,String) HomeModInfo)
+  }
 
 hydratedExactEnvironment :: HydratedExactInterfaces -> HscEnv
-hydratedExactEnvironment (HydratedExactInterfaces environment _) = environment
+hydratedExactEnvironment = heiEnvironment
 
 hydratedExactInputs :: HydratedExactInterfaces -> HydratedInterfaceClosure
-hydratedExactInputs (HydratedExactInterfaces _ inputs) = inputs
+hydratedExactInputs = heiClosure
 
 hydratedExactInterfaces :: HydratedExactInterfaces -> [(ExactIfaceArtifact,HomeModInfo)]
-hydratedExactInterfaces (HydratedExactInterfaces _ (HydratedInterfaceClosure rows)) =
-  [(artifact,hydratedCompilerHome compiler) | (VerifiedHydratedInterface artifact compiler _ _,_) <- Map.elems rows]
+hydratedExactInterfaces HydratedExactInterfaces {heiClosure=HydratedInterfaceClosure rows,heiPhaseHomes=homes} =
+  [(artifact,homes Map.! key)
+    | (key,(VerifiedHydratedInterface artifact _ _ _,_)) <- Map.toAscList rows]
+
+-- Selection happens before the shared hydrator ties lazy ModDetails knots.
+-- Bare HPT membership authenticates neither a phase allocation nor its knot.
+selectPreKnotHome :: Maybe PhaseHomeAuthority -> HscEnv -> VerifiedExactInterface -> IO HscEnv
+selectPreKnotHome authority environment selected@(VerifiedExactInterface artifact product' _ _) = do
+  let (_,iface) = verifiedExactInterface selected
+      owner = mi_module iface
+      key = (exactUnit artifact,exactModule artifact)
+      wantedHash = mi_iface_hash (mi_final_exts iface)
+      matches home = mi_module (hm_iface home) == owner
+        && mi_hsc_src (hm_iface home) == HsSrcFile
+        && mi_iface_hash (mi_final_exts (hm_iface home)) == wantedHash
+      refuse :: IO result
+      refuse = throwIO (InterfacePhaseHomeConflict key)
+      install home = pure (hscUpdateHPT (\table -> addToHpt table (moduleName owner) home) environment)
+      checkExisting = forM_ (lookupHpt (hsc_HPT environment) (moduleName owner)) $ \home ->
+        unless (matches home) refuse
+      clean home = home { hm_linkable = emptyHomeModInfoLinkable }
+      admitted = authority >>= Map.lookup (moduleName owner) . phaModuleHomes
+      selectAdmitted home = do
+        unless (matches home && wantedHash /= fingerprint0 && not (checkedValueOwner artifact)) refuse
+        install home
+  unless (mi_hsc_src iface == HsSrcFile) refuse
+  case product' of
+    CompletedHomeInterface completed -> do
+      let home = completedInterfaceHome completed
+      case completed of
+        SessionHomeInterface capture -> do
+          let (_,captured) = capturedSessionCompilerProduct capture
+          expected <- evaluate (hm_iface captured) >>= makeStableName
+          actual <- evaluate (hm_iface home) >>= makeStableName
+          unless (checkedValueOwner artifact && wantedHash == fingerprint0 && expected == actual) refuse
+          forM_ (lookupHpt (hsc_HPT environment) (moduleName owner)) $ \present -> do
+            checkExisting
+            presentIdentity <- evaluate (hm_iface present) >>= makeStableName
+            unless (presentIdentity == expected) refuse
+          install (clean home)
+        _ -> do
+          unless (not (checkedValueOwner artifact) && wantedHash /= fingerprint0) refuse
+          case admitted of
+            Just (PhaseBootHome _) -> refuse
+            Just (PhaseInstalledOrdinaryHome present) -> selectAdmitted present
+            Just (PhaseAvailableOrdinaryHome present) -> selectAdmitted (clean present)
+            Nothing -> checkExisting >> install (clean home)
+    DecodedCheckedValueInterface {} -> do
+      unless (checkedValueOwner artifact && wantedHash == fingerprint0) refuse
+      case admitted of
+        Just _ -> refuse
+        Nothing -> do
+          checkExisting
+          pure (hscUpdateHPT (\table -> delFromHpt table (moduleName owner)) environment)
+    DecodedTypeInterface _ -> do
+      unless (wantedHash == fingerprint0 || not (checkedValueOwner artifact)) refuse
+      case admitted of
+        Just (PhaseBootHome _) -> refuse
+        Just (PhaseInstalledOrdinaryHome present) -> selectAdmitted present
+        Just (PhaseAvailableOrdinaryHome present) -> selectAdmitted (clean present)
+        Nothing -> case authority of
+          Nothing | wantedHash /= fingerprint0 -> pure environment
+          _ -> do
+            checkExisting
+            pure (hscUpdateHPT (\table -> delFromHpt table (moduleName owner)) environment)
 
 -- Custody may be broad, but each hydration borrows only the closure selected
 -- by this consumer. Unrelated accumulated homes cannot widen its query HPT.
@@ -1713,15 +1780,19 @@ hydrateInterfaceInputsWithPrior environment prior incoming = do
   hydrateInterfaceInputs environment selected
 
 hydrateInterfaceInputs :: HscEnv -> CapturedInterfaceInputs -> IO HydratedExactInterfaces
-hydrateInterfaceInputs env inputs@(CapturedInterfaceInputs rows) = do
+hydrateInterfaceInputs = hydrateInterfaceInputsMaybe Nothing
+
+hydrateInterfaceInputsForPhase :: PhaseHomeAuthority -> CapturedInterfaceInputs -> IO HydratedExactInterfaces
+hydrateInterfaceInputsForPhase authority = hydrateInterfaceInputsMaybe (Just authority) (phaEnvironment authority)
+
+hydrateInterfaceInputsMaybe :: Maybe PhaseHomeAuthority -> HscEnv -> CapturedInterfaceInputs -> IO HydratedExactInterfaces
+hydrateInterfaceInputsMaybe authority env inputs@(CapturedInterfaceInputs rows) = do
   let verified = verifiedInterfaceProducts inputs
   forM_ verified $ \(VerifiedExactInterface _ _ _ issuer) ->
     unless (issuer == (nsUniqChar (hsc_NC env),nsNames (hsc_NC env)))
       (throwIO InterfaceNameCacheMismatch)
-  let actualHomes = [completedInterfaceHome owner | VerifiedExactInterface _ (CompletedHomeInterface owner) _ _ <- verified]
-      initial = hscUpdateHPT_lazy (\table -> foldr
-        (\home current -> addToHpt current (moduleName (mi_module (hm_iface home))) home) table actualHomes) env
-      pending = [iface | VerifiedExactInterface _ product' _ _ <- verified,iface <- case product' of
+  initial <- foldM (selectPreKnotHome authority) env verified
+  let pending = [iface | VerifiedExactInterface _ product' _ _ <- verified,iface <- case product' of
         DecodedTypeInterface decoded -> [decoded]
         DecodedCheckedValueInterface _ decoded _ -> [decoded]
         _ -> []]
@@ -1731,7 +1802,7 @@ hydrateInterfaceInputs env inputs@(CapturedInterfaceInputs rows) = do
       capture <- captureHydratedSessionInterface session iface body packages (exactRequirements artifact) current
       pure (current,Map.insert (exactUnit artifact,exactModule artifact) capture captures)
     _ -> pure (current,captures)) (ordinary,Map.empty) verified
-  hydratedRows <- Map.traverseWithKey (\key (selected@(VerifiedExactInterface artifact product' body issuer),aliases) -> do
+  hydrated <- Map.traverseWithKey (\key (selected@(VerifiedExactInterface artifact product' body issuer),aliases) -> do
     let (_,iface) = verifiedExactInterface selected
     home <- maybe (throwIO (InterfaceHydratedHomeMissing key)) pure
       (lookupHpt (hsc_HPT completed) (moduleName (mi_module iface)))
@@ -1746,8 +1817,12 @@ hydrateInterfaceInputs env inputs@(CapturedInterfaceInputs rows) = do
         Nothing -> throwIO (InterfaceUnownedThinHome key)
       DecodedTypeInterface _ | mi_iface_hash (mi_final_exts iface) == fingerprint0 -> pure (UnownedThinHomeInterface home)
       DecodedTypeInterface _ -> OwnedHomeInterface <$> makeHydratedOriginalInterface home
-    pure (VerifiedHydratedInterface artifact compiler body issuer,aliases)) rows
-  pure (HydratedExactInterfaces completed (HydratedInterfaceClosure hydratedRows))
+    pure ((VerifiedHydratedInterface artifact compiler body issuer,aliases),home)) rows
+  pure HydratedExactInterfaces
+    { heiEnvironment = completed
+    , heiClosure = HydratedInterfaceClosure (Map.map fst hydrated)
+    , heiPhaseHomes = Map.map snd hydrated
+    }
 
 -- Completion assembly is retain-only: no decoded product may enter this route.
 completedInputsAsHydratedClosure :: HscEnv -> CapturedInterfaceInputs -> IO HydratedInterfaceClosure
@@ -1777,13 +1852,17 @@ retainInstalledInterfaceInputs environment closure@(HydratedInterfaceClosure row
   let retained = hscUpdateHPT_lazy (\table -> foldr
         (\(_,home) current -> addToHpt current (moduleName (mi_module (hm_iface home))) home)
         table homes) environment
-  pure (HydratedExactInterfaces retained closure)
+  pure HydratedExactInterfaces
+    { heiEnvironment = retained
+    , heiClosure = closure
+    , heiPhaseHomes = Map.fromList [((exactUnit artifact,exactModule artifact),home) | (artifact,home) <- homes]
+    }
 
 -- Make constructs a phase environment. Borrowing the same selected owner
 -- restores its actual HMI knots after checking the phase's issuer and any
 -- existing same-owner entries; equal fingerprints cannot replace those knots.
 restoreHydratedInterfaceEnvironment :: HydratedExactInterfaces -> HscEnv -> IO HydratedExactInterfaces
-restoreHydratedInterfaceEnvironment previous@(HydratedExactInterfaces original inputs) phase = do
+restoreHydratedInterfaceEnvironment previous@HydratedExactInterfaces {heiEnvironment=original,heiClosure=inputs,heiPhaseHomes=selectedHomes} phase = do
   let homes = hydratedExactInterfaces previous
   unless ((nsUniqChar (hsc_NC original),nsNames (hsc_NC original))
       == (nsUniqChar (hsc_NC phase),nsNames (hsc_NC phase)))
@@ -1796,11 +1875,11 @@ restoreHydratedInterfaceEnvironment previous@(HydratedExactInterfaces original i
         (unitString (moduleUnit (mi_module (hm_iface home))),moduleNameString (moduleName (mi_module (hm_iface home))))))
   let restored = hscUpdateHPT_lazy (\table -> foldr
         (\(_,home) current -> addToHpt current (moduleName (mi_module (hm_iface home))) home) table homes) phase
-  pure (HydratedExactInterfaces restored inputs)
+  pure HydratedExactInterfaces {heiEnvironment=restored,heiClosure=inputs,heiPhaseHomes=selectedHomes}
 
 hydratedInterfaceProduct :: HydratedExactInterfaces -> ExactIfaceArtifact
   -> Either String (VerifiedExactInterface,HomeModInfo)
-hydratedInterfaceProduct owner@(HydratedExactInterfaces _ closure) artifact = do
+hydratedInterfaceProduct owner@HydratedExactInterfaces {heiClosure=closure} artifact = do
   let inputs@(CapturedInterfaceInputs captured) = closureSelectionInputs closure
       homes = hydratedExactInterfaces owner
   if checkedValueOwner artifact

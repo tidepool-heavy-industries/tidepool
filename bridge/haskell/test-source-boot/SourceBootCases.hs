@@ -64,13 +64,15 @@ import GHC.Core.InstEnv (instEnvElts, is_cls_nm, is_dfun_name)
 import GHC.Core.Predicate (getClassPredTys_maybe)
 import GHC.Tc.Utils.TcType (tcSplitSigmaTy)
 import GHC.Builtin.Types (liftedTypeKind)
-import GHC.Types.Var (mkTyVar, VarBndr(..))
+import GHC.Core (maybeUnfoldingTemplate)
+import GHC.Core.FVs (exprSomeFreeVarsList)
+import GHC.Types.Var (mkTyVar, VarBndr(..), isId)
 import GHC.Types.Name.Occurrence (mkTyVarOcc, mkVarOcc)
 import GHC.Types.SrcLoc (noSrcSpan)
 import Language.Haskell.Syntax.Specificity (ForAllTyFlag(..), Specificity(..))
-import GHC.Types.Id (idName, idType, setIdName)
+import GHC.Types.Id (idName, idType, setIdName, realIdUnfolding, isDataConWorkId_maybe)
 import GHC.Types.Literal (Literal(..), LitNumType(..))
-import GHC.Types.Name (getOccString, nameOccName, nameSrcSpan, nameUnique, mkExternalName, mkInternalName)
+import GHC.Types.Name (nameModule_maybe, getOccString, nameOccName, nameSrcSpan, nameUnique, mkExternalName, mkInternalName)
 import GHC.Types.Avail (availNames)
 import GHC.Types.TypeEnv (typeEnvIds)
 import GHC.Types.Unique.Supply (mkSplitUniqSupply, takeUniqFromSupply)
@@ -863,6 +865,36 @@ checkedValueTypeClosure effects = withScratch $ \work -> do
           (Just scope {ssExactScope=Just (scopeManifestPath capture)}) consumerPath includes Nothing
         unless (fmap renderType (crResultType checked) == Just "Command") $
           fail "dependency-ordered command value injection changed its captured type"
+        -- Force actual retained bodies after the checked Session phase, including
+        -- a constructor representation reached through the dependent unfolding.
+        -- Printing an Id or comparing its Name does not force this lazy knot.
+        commandHome <- maybe (fail "checked phase lost Command TYPE home") pure
+          (lookupHpt (hsc_HPT (crHscEnv checked)) (mkModuleName "Tidepool.Command.Types"))
+        command <- case [identifier | identifier <- typeEnvIds (md_types (hm_details commandHome))
+            , getOccString identifier == "bashCommand"] of
+          [identifier] -> pure identifier
+          _ -> fail "checked phase lost bashCommand's captured Id"
+        let inspect seen [] = pure seen
+            inspect seen (identifier:pending)
+              | idName identifier `Set.member` seen = inspect seen pending
+              | otherwise = do
+                  let reached = Set.insert (idName identifier) seen
+                  case isDataConWorkId_maybe identifier of
+                    Just constructor | getOccString constructor == "CommandSpec" -> do
+                      unless (length (DC.dataConOrigArgTys constructor) == 6) $
+                        fail "dependent command unfolding retained an abstract or stale CommandSpec"
+                      inspect reached pending
+                    _ -> case maybeUnfoldingTemplate (realIdUnfolding identifier) of
+                      Nothing -> inspect reached pending
+                      Just body -> inspect reached
+                        ([dependency | dependency <- exprSomeFreeVarsList isId body
+                          , Just owner <- [nameModule_maybe (idName dependency)]
+                          , moduleUnit owner == stringToUnit "main"] ++ pending)
+        reached <- inspect Set.empty [command]
+        unless (any (\name -> getOccString name == "CommandSpec"
+            && fmap (moduleNameString . moduleName) (nameModule_maybe name) == Just "Tidepool.Effects.Core")
+            (Set.toList reached)) $
+          fail "checked phase did not force the dependent command constructor unfolding"
         after <- receipts
         receiptPath <- case Set.toList (Set.fromList after `Set.difference` Set.fromList before) of
           [directory] -> pure (receiptDirectory </> directory </> "receipt.cbor")

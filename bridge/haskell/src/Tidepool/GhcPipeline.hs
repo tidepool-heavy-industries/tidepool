@@ -315,8 +315,9 @@ import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..)
   , DependencyModule(..), DependencyImport(..), DependencyQualifier(..), ProductAvailability(..)
   , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencyEvidence )
+import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
-  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
+  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
   , ExactInterfaceOperations, exactInterfaceOperations
   , readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaces, selectVerifiedValueInterfaces
   , CheckedValueImportAuthority, noCheckedValueImports, checkedValueImportAuthorityFromVerified
@@ -3396,6 +3397,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                     imported <- restoreWorldImportBasis directory observation importHydrated operandImports importBasis environment `catch` importFailure
                     restoreWorldCellOperandFor directory observation operandProjection imported
                   setSession ready
+              , cpExecutionOwners = cpExecutionOwners planned
               , cpBeforeModule = \phaseInputs summary -> do
                   cpBeforeModule planned phaseInputs summary
                   case operation of
@@ -4571,9 +4573,10 @@ data ResultBoundary = NativeMergeBoundary | CheckedReceiptBoundary
 data ModulePhaseInputs = ModulePhaseInputs
   (Module -> Maybe (FinalizedModule,HomeModInfo))
   (Map.Map (String,String) CanonicalInterfaceAdmission)
+  !PhaseHomeAuthority
 
 phaseCanonicalAdmissions :: ModulePhaseInputs -> Map.Map (String,String) CanonicalInterfaceAdmission
-phaseCanonicalAdmissions (ModulePhaseInputs _ admitted) = admitted
+phaseCanonicalAdmissions (ModulePhaseInputs _ admitted _) = admitted
 
 sessionInterfaceRow :: CapturedSessionInterface -> (ExactIfaceArtifact,CapturedSessionInterface)
 sessionInterfaceRow capture =
@@ -4585,7 +4588,7 @@ sessionInterfaceRow capture =
 selectPhaseInterfaceInputs :: HscEnv -> ModulePhaseInputs -> [CapturedSessionInterface]
   -> [CapturedSessionInterface] -> Either InterfaceInputFailure
        ([(ExactIfaceArtifact,CapturedSessionInterface)],[(FinalizedModule,HomeModInfo)])
-selectPhaseInterfaceInputs environment (ModulePhaseInputs finalized _) available roots =
+selectPhaseInterfaceInputs environment (ModulePhaseInputs finalized _ _) available roots =
   close Set.empty [] [] (map (key . fst . sessionInterfaceRow) roots)
   where
     key artifact = (exactUnit artifact,exactModule artifact)
@@ -4623,6 +4626,7 @@ data CompilePlan = CompilePlan
   , cpResultBinders :: [String]
     -- ^ OccNames to try, in order, for 'ownedPrResultType' — the @result@ vs
     -- @__result@ convention, which differs by wrapper.
+  , cpExecutionOwners :: [Module]
   , cpBeforeModule :: ModulePhaseInputs -> ModSummary -> Ghc ()
     -- ^ Runs immediately before one summary is reused or compiled. The
     -- session path injects value ifaces here, after their declaration-module
@@ -6514,6 +6518,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             when (freshSource summary) $ liftIO $
               modifyIORef' requiredLoadedOwnersRef (Set.insert (ms_mod summary))
             pure (Right (canonicalizeLoadSummary summary))
+    admittedExecutionHomesRef <- liftIO (newIORef Map.empty)
     let memoPhaseProducts = Map.fromList
           [(moduleName owner,payloadFinalized (gmePayload entry))
           | (owner,entry) <- Map.toAscList validatedMemo]
@@ -6547,53 +6552,108 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               && boot `Set.member` observedBootNodes
           CheckedModuleFrontend _ -> False
           AfterLoadBarrier -> False
-        restoreAuthoritativeHome phase environment (name,home) = do
+        authoritativeHomesFor completed =
+          let finalizedByName = Map.withoutKeys (Map.map finalizedHomeModInfo completed) acceptedNames
+              memoByName = Map.fromList
+                [(moduleName owner,home) | (owner,home) <- Map.toAscList selectedLoadHomes
+                  , moduleName owner `Map.notMember` acceptedCandidates]
+          in Map.union finalizedByName memoByName
+        restoreAuthoritativeHomeAndClassify phase (environment,homes) (name,home) = do
           let iface = hm_iface home
               owner = mi_module iface
               summaries = Map.findWithDefault [] owner ordinarySourceSummaries
-              install selected = pure (hscUpdateHPT
-                (\table -> addToHpt table name selected) environment)
+              install selected = hscUpdateHPT
+                (\table -> addToHpt table name selected) environment
+              installed selected = pure (install selected, Map.insert name (PhaseInstalledOrdinaryHome selected) homes)
           unless (name == moduleName owner && mi_hsc_src iface == HsSrcFile
               && moduleUnit owner == homeUnitAsUnit (hsc_home_unit environment)
               && (not (pvWorldOnly variant) || length summaries == 1)) (refuseHome owner)
           case lookupHpt (hsc_HPT environment) name of
             Nothing -> case phase of
-              AfterLoadBarrier -> install home
-              MakeModuleFrontend _ -> pure environment
-              CheckedModuleFrontend _ -> pure environment
+              AfterLoadBarrier -> installed home
+              _ | owner `Set.member` sourceDependentOwners -> pure (environment,homes)
+                | otherwise -> pure (environment,Map.insert name
+                    (PhaseAvailableOrdinaryHome home {hm_linkable=emptyHomeModInfoLinkable}) homes)
             Just previous -> do
               unless (mi_module (hm_iface previous) == owner) (refuseHome owner)
               case mi_hsc_src (hm_iface previous) of
-                -- Make may expose a boot HMI before the ordinary member of a
-                -- SOURCE cycle. Its interface cannot equal the retained
-                -- ordinary interface; this actual planned phase owns it.
                 HsBootFile
                   | makeBootOwned phase owner
-                  , mi_iface_hash (mi_final_exts (hm_iface previous)) /= fingerprint0 -> pure environment
+                  , mi_iface_hash (mi_final_exts (hm_iface previous)) /= fingerprint0 ->
+                      pure (environment,Map.insert name (PhaseBootHome previous) homes)
                 HsSrcFile -> do
                   unless (sameWorldCellHome previous home) (refuseHome owner)
-                  if owner `Set.member` sourceDependentOwners
-                    then pure environment
-                    else install home {hm_linkable=hm_linkable previous}
+                  installed (if owner `Set.member` sourceDependentOwners then previous
+                    else home {hm_linkable=hm_linkable previous})
                 _ -> refuseHome owner
-        restoreAuthoritativeLoadHomes completed phase environment = do
-          let finalizedByName = Map.withoutKeys (Map.map finalizedHomeModInfo completed) acceptedNames
-              memoByName = Map.fromList
-                [(moduleName owner,home) | (owner,home) <- Map.toAscList selectedLoadHomes
-                  , moduleName owner `Map.notMember` acceptedCandidates]
-              authoritative = Map.union finalizedByName memoByName
-          foldM (restoreAuthoritativeHome phase) environment (Map.toAscList authoritative)
+        restoreAuthoritativeLoadHomes completed phase environment = fmap fst $
+          foldM (restoreAuthoritativeHomeAndClassify phase) (environment,Map.empty)
+            (Map.toAscList (authoritativeHomesFor completed))
+        issuePhaseHomeAuthority completed phase environment = do
+          let authoritative = authoritativeHomesFor completed
+          (restored,homes) <- foldM (restoreAuthoritativeHomeAndClassify phase)
+            (environment,Map.empty) (Map.toAscList authoritative)
+          let classifySourceDependent known owner
+                | Map.member (moduleName owner) authoritative = pure known
+                | otherwise = case lookupHpt (hsc_HPT restored) (moduleName owner) of
+                    Nothing -> pure known
+                    Just previous -> do
+                      let iface = hm_iface previous
+                          name = moduleName owner
+                      unless (mi_module iface == owner
+                          && moduleUnit owner == homeUnitAsUnit (hsc_home_unit restored)) (refuseHome owner)
+                      case mi_hsc_src iface of
+                        HsBootFile
+                          | makeBootOwned phase owner
+                          , mi_iface_hash (mi_final_exts iface) /= fingerprint0 ->
+                              pure (Map.insert name (PhaseBootHome previous) known)
+                        HsSrcFile
+                          | name `Map.notMember` acceptedCandidates
+                          , mi_iface_hash (mi_final_exts iface) /= fingerprint0
+                          , MakeModuleFrontend _ <- phase ->
+                              pure (Map.insert name (PhaseInstalledOrdinaryHome previous) known)
+                        _ -> refuseHome owner
+          sourceHomes <- foldM classifySourceDependent homes (Set.toAscList sourceDependentOwners)
+          executionHomes <- readIORef admittedExecutionHomesRef
+          let restoreExecution (current,known) (name,home) = do
+                let iface = hm_iface home
+                    owner = mi_module iface
+                unless (name == moduleName owner && mi_hsc_src iface == HsSrcFile
+                    && moduleUnit owner == homeUnitAsUnit (hsc_home_unit current)
+                    && mi_iface_hash (mi_final_exts iface) /= fingerprint0) (refuseHome owner)
+                selected <- case lookupHpt (hsc_HPT current) name of
+                  Nothing -> pure home
+                  Just previous -> do
+                    unless (sameWorldCellHome previous home) (refuseHome owner)
+                    pure home {hm_linkable=hm_linkable previous}
+                pure (hscUpdateHPT (\table -> addToHpt table name selected) current,
+                  Map.insert name (PhaseInstalledOrdinaryHome selected) known)
+          (validated,selectedHomes) <- case phase of
+            CheckedModuleFrontend _ -> foldM restoreExecution (restored,sourceHomes) (Map.toAscList executionHomes)
+            _ -> pure (restored,sourceHomes)
+          forM_ (eltsHpt (hsc_HPT validated)) $ \home ->
+            when (moduleName (mi_module (hm_iface home)) `Map.notMember` selectedHomes
+                && mi_hsc_src (hm_iface home) /= HsSrcFile) (refuseHome (mi_module (hm_iface home)))
+          let directOrdinary summary = Set.fromList
+                [mkModule (homeUnitAsUnit (hsc_home_unit validated)) (unLoc imp)
+                  | (_,imp) <- ms_textual_imps summary]
+              imports = case phase of
+                MakeModuleFrontend summary -> directOrdinary summary
+                CheckedModuleFrontend summary -> directOrdinary summary
+                AfterLoadBarrier -> Set.empty
+          pure (PhaseHomeAuthority validated selectedHomes imports)
         beforeModule phase summary = do
           completed <- liftIO (readIORef finalizedModulesRef)
           let restorationPhase = phase summary
-          currentPhase <- getSession >>= liftIO . restoreAuthoritativeLoadHomes completed restorationPhase
+          authority <- getSession >>= liftIO . issuePhaseHomeAuthority completed restorationPhase
+          let currentPhase = phaEnvironment authority
           setSession currentPhase
           let selected owner = do
                 product' <- Map.lookup (moduleName owner) completed <|> Map.lookup (moduleName owner) memoPhaseProducts
                 home <- lookupHpt (hsc_HPT currentPhase) (moduleName owner)
                 guard (mi_module (hm_iface home) == owner)
                 pure (product',home)
-          cpBeforeModule plan (ModulePhaseInputs selected selectedCanonicalInterfaces) summary
+          cpBeforeModule plan (ModulePhaseInputs selected selectedCanonicalInterfaces authority) summary
           -- Phase-owned hydration can reinstall same-identity support homes.
           -- Seal the actual frontend environment with this same source snapshot.
           settled <- getSession >>= liftIO . restoreAuthoritativeLoadHomes completed restorationPhase
@@ -6935,6 +6995,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           -- same owner after that transition before completion observes them.
           completedAfterPlan <- liftIO (readIORef finalizedModulesRef)
           afterPlan <- getSession
+          let executionNames = Map.keysSet acceptedCandidates `Set.union`
+                Set.fromList (map moduleName (cpExecutionOwners plan))
+              executionHomes = Map.fromList
+                [(name,home) | name <- Set.toAscList executionNames
+                  , Just home <- [lookupHpt (hsc_HPT afterPlan) name]]
+          liftIO (writeIORef admittedExecutionHomesRef executionHomes)
           settled <- liftIO (restoreAuthoritativeLoadHomes completedAfterPlan AfterLoadBarrier afterPlan)
           setSession settled
           pending <- liftIO (readIORef pendingFinalizationsRef)
@@ -10079,6 +10145,7 @@ normalVariant purpose = do
         -- order.
       , cpKeepPrivateResult = effectivePurpose == OriginalDeclarationCompile
       , cpResultBinders = [scaffoldOutputBase, scaffoldTargetName]
+      , cpExecutionOwners = []
       , cpBeforeModule = \_ _ -> pure ()
       , cpBeforeMerge = \_ -> pure ()
       , cpInjectedSessionInterfaces = pure []
@@ -11097,6 +11164,7 @@ sessionVariant purpose scope = do
           -- @result@).
         , cpKeepPrivateResult = effectivePurpose == OriginalDeclarationCompile
         , cpResultBinders = [scaffoldTargetName, scaffoldOutputBase]
+        , cpExecutionOwners = map (ms_mod . retainedCompilerSummary) executionModules
         , cpBeforeModule = \phaseInputs modSum ->
             when (mkNodeKey (ModuleNode [] modSum) `Set.member` deferredMods) $ do
               injected <- liftIO (readIORef injectedRef)
@@ -11126,7 +11194,8 @@ sessionVariant purpose scope = do
                       closure' <- liftIO (readIORef verifiedClosureRef) >>= maybe
                         (liftIO $ ioError $ userError "checked value injection lacks its verified closure") pure
                       selected <- either (liftIO . throwIO) pure (selectCapturedInterfaceInputs closure' artifacts)
-                      hydrated <- liftIO (hydrateInterfaceInputs hsc0 selected)
+                      let ModulePhaseInputs _ _ authority = phaseInputs
+                      hydrated <- liftIO (hydrateInterfaceInputsForPhase authority selected)
                       installed <- liftIO (installLexicalInterfaces interfaceViews hydrated
                         (CheckedValueLexicalInputs observation modGraphRaw artifacts))
                         >>= either (liftIO . fail) pure
