@@ -168,9 +168,26 @@ struct ScopedIdentity {
     owner: Arc<()>,
     requested: PathBuf,
     backing: GitBacking,
-    worktree: (u64, u64),
-    git_dir: (u64, u64),
+    worktree: DirectoryIdentity,
+    git_dir: DirectoryIdentity,
     view: GitExecutionView,
+}
+
+/// Physical identity of an opened directory, independent of its path spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectoryIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl DirectoryIdentity {
+    fn of(directory: &File) -> io::Result<Self> {
+        let metadata = directory.metadata()?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
 }
 
 pub struct GitScopeGuard {
@@ -233,9 +250,8 @@ impl GitExecutionView {
         }
     }
 
-    fn worktree_identity(&self) -> io::Result<(u64, u64)> {
-        let metadata = self.open_directory(self.directory())?.metadata()?;
-        Ok((metadata.dev(), metadata.ino()))
+    fn worktree_identity(&self) -> io::Result<DirectoryIdentity> {
+        DirectoryIdentity::of(&self.open_directory(self.directory())?)
     }
 
     fn same_view_as(&self, other: &Self) -> io::Result<bool> {
@@ -451,11 +467,12 @@ impl GitCli {
             let candidate = GitCandidate::open(&common)
                 .map_err(|error| crate::storage::storage_failure(cwd, error))?;
             let backing = candidate.backing;
-            let git_dir = self
-                .git_directory(cwd, &view)
-                .map_err(WorktreeError::GitFailure)?
-                .metadata()
-                .map_err(|error| crate::storage::storage_failure(cwd, error))?;
+            let git_dir = DirectoryIdentity::of(
+                &self
+                    .git_directory(cwd, &view)
+                    .map_err(WorktreeError::GitFailure)?,
+            )
+            .map_err(|error| crate::storage::storage_failure(cwd, error))?;
             scoped.push(ScopedIdentity {
                 owner: owner.clone(),
                 requested: cwd.to_path_buf(),
@@ -463,7 +480,7 @@ impl GitCli {
                 worktree: view
                     .worktree_identity()
                     .map_err(|error| crate::storage::storage_failure(cwd, error))?,
-                git_dir: (git_dir.dev(), git_dir.ino()),
+                git_dir,
                 view,
             });
             common_by_backing
@@ -571,15 +588,16 @@ impl GitCli {
             let backing = GitCandidate::open(&common)
                 .map_err(|error| crate::storage::storage_failure(cwd, error))?
                 .backing;
-            let git_dir = self
-                .git_directory(cwd, &view)
-                .map_err(WorktreeError::GitFailure)?
-                .metadata()
-                .map_err(|error| crate::storage::storage_failure(cwd, error))?;
+            let git_dir = DirectoryIdentity::of(
+                &self
+                    .git_directory(cwd, &view)
+                    .map_err(WorktreeError::GitFailure)?,
+            )
+            .map_err(|error| crate::storage::storage_failure(cwd, error))?;
             if !same_view
                 || expected.worktree != worktree
                 || expected.backing != backing
-                || expected.git_dir != (git_dir.dev(), git_dir.ino())
+                || expected.git_dir != git_dir
             {
                 return Err(crate::storage::storage_failure(
                     cwd,
