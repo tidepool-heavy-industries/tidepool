@@ -2389,8 +2389,8 @@ fn service_transaction(
     let worker_rss = worker_rss_mb_logged(run_id, worker.child.id());
     let rss_replacement = worker_rss > rss_ceiling_mb;
     if *served >= rotate_after || rss_replacement {
-        // Replacing the worker discards its module memo; the next request
-        // recompiles every library module.
+        // Replacing the worker discards its module memo. The slot retains
+        // its disk products across the reaped child replacement.
         tracing::info!(
             run_id,
             served = *served,
@@ -2417,7 +2417,7 @@ fn service_transaction(
             // while bounding GHC state. The worker executable is boot-pinned
             // by `PreparedWorker`, so replacing only this child does not
             // change the endpoint's producer.
-            worker.shutdown_confirmed()?;
+            worker.shutdown_for_rotation()?;
             worker.respawn(prepared)?;
             *served = 0;
             *followed_rotation = true;
@@ -4073,6 +4073,17 @@ impl BuildProductsNamespace {
         diagnostics
     }
 
+    /// Transfer the reaped child's slot custody after replacement startup.
+    /// New startup paths already belong to this owner and must remain tracked.
+    fn inherit_reaped(&mut self, previous: &mut Self) {
+        assert_eq!(
+            self.path, previous.path,
+            "rotation keeps the same slot namespace"
+        );
+        self.directories.append(&mut previous.directories);
+        self.empty_namespaces.append(&mut previous.empty_namespaces);
+    }
+
     /// Called only after the last owning child was reaped. Failed paths stay
     /// with this owner; retries never remove another slot's live products.
     pub(crate) fn cleanup_checked(
@@ -4779,10 +4790,11 @@ impl Worker {
             self.service_retirement.clone(),
             None,
         )?;
-        replacement.build_products_namespace.directories =
-            std::mem::take(&mut self.build_products_namespace.directories);
-        replacement.build_products_namespace.empty_namespaces =
-            std::mem::take(&mut self.build_products_namespace.empty_namespaces);
+        // The slot keeps both warm products and replacement startup paths
+        // until its final child has retired. The old child is already reaped.
+        replacement
+            .build_products_namespace
+            .inherit_reaped(&mut self.build_products_namespace);
         *self = replacement;
         Ok(())
     }
@@ -5177,9 +5189,8 @@ impl Worker {
         retirement
     }
 
-    /// Direct frontend success must prove both bracket acknowledgement and
-    /// retirement of its exact worker, rather than merely requesting shutdown.
-    pub(crate) fn shutdown_confirmed(&mut self) -> Result<(), FrontendError> {
+    /// Close and reap this exact child without ending the slot's scratch owner.
+    fn reap_confirmed(&mut self) -> Result<ExitStatus, FrontendError> {
         drop(self.stdin.take());
         match observe_aborted_worker(
             || self.child.try_wait(),
@@ -5187,15 +5198,7 @@ impl Worker {
         ) {
             crate::CompilerWorkerRetirement::Reaped(status) => {
                 self.record_reaped();
-                let scratch = self.build_products_namespace.cleanup_checked();
-                if status.success() {
-                    scratch.map_err(|failures| FrontendError::ScratchCleanup { status, failures })
-                } else {
-                    Err(FrontendError::WorkerClose {
-                        status,
-                        scratch: scratch.err().unwrap_or_default(),
-                    })
-                }
+                Ok(status)
             }
             crate::CompilerWorkerRetirement::WaitUnconfirmed(cause) => {
                 Err(FrontendError::WorkerWait(match cause.raw_os_error {
@@ -5206,17 +5209,34 @@ impl Worker {
         }
     }
 
-    #[cfg(test)]
-    fn shutdown(&mut self) {
-        drop(self.stdin.take());
-        if self.child.wait().is_err() {
-            if let Err(error) = self.child.kill() {
-                tracing::warn!(%error, "failed to kill compiler worker during shutdown");
-            }
-            if let Err(error) = self.child.wait() {
-                tracing::warn!(%error, "failed to reap compiler worker during shutdown");
-            }
+    /// Successful rotation retains the same slot's products. A failed child
+    /// ends this owner and reports terminal scratch cleanup independently.
+    fn shutdown_for_rotation(&mut self) -> Result<(), FrontendError> {
+        let status = self.reap_confirmed()?;
+        if status.success() {
+            Ok(())
+        } else {
+            self.retire_reaped(status)
         }
+    }
+
+    fn retire_reaped(&mut self, status: ExitStatus) -> Result<(), FrontendError> {
+        let scratch = self.build_products_namespace.cleanup_checked();
+        if status.success() {
+            scratch.map_err(|failures| FrontendError::ScratchCleanup { status, failures })
+        } else {
+            Err(FrontendError::WorkerClose {
+                status,
+                scratch: scratch.err().unwrap_or_default(),
+            })
+        }
+    }
+
+    /// Direct frontend success and final slot shutdown prove both retirement
+    /// of the exact worker and checked cleanup of this owner's scratch.
+    pub(crate) fn shutdown_confirmed(&mut self) -> Result<(), FrontendError> {
+        let status = self.reap_confirmed()?;
+        self.retire_reaped(status)
     }
 }
 
@@ -6057,22 +6077,65 @@ mod tests {
 
     #[test]
     fn unsuccessful_worker_retirement_keeps_secondary_scratch_failure() {
-        let (_directory, mut worker, owned, response) = scratch_failure_fixture();
-        worker.child.kill().unwrap();
-        let result = worker.shutdown_confirmed();
-        assert!(
-            !response.is_empty(),
-            "completed action is independent of worker retirement"
-        );
-        let Err(FrontendError::WorkerClose { status, scratch }) = result else {
-            panic!("worker and scratch failures must both be retained");
-        };
-        assert!(!status.success());
-        assert_eq!(scratch.len(), 1);
-        assert_eq!(scratch[0].path, owned);
-        assert!(worker.build_products_namespace.directories.contains(&owned));
-        fs::remove_file(&owned).unwrap();
-        worker.build_products_namespace.cleanup_checked().unwrap();
+        for rotation in [false, true] {
+            let (_directory, mut worker, owned, response) = scratch_failure_fixture();
+            worker.child.kill().unwrap();
+            let result = if rotation {
+                worker.shutdown_for_rotation()
+            } else {
+                worker.shutdown_confirmed()
+            };
+            assert!(
+                !response.is_empty(),
+                "completed action is independent of worker retirement"
+            );
+            let Err(FrontendError::WorkerClose { status, scratch }) = result else {
+                panic!("worker and scratch failures must both be retained");
+            };
+            assert!(!status.success());
+            assert_eq!(scratch.len(), 1);
+            assert_eq!(scratch[0].path, owned);
+            assert!(worker.build_products_namespace.directories.contains(&owned));
+            fs::remove_file(&owned).unwrap();
+            worker.build_products_namespace.cleanup_checked().unwrap();
+        }
+    }
+
+    #[test]
+    fn rotated_namespace_retains_old_and_new_products_through_terminal_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("Expr.hs");
+        let namespace = PathBuf::from("daemon-retained").join("0");
+        let mut previous =
+            BuildProductsNamespace::new(namespace.clone(), BuildProductsTransport::Daemon);
+        let mut products = Vec::new();
+        for generation in 0..3 {
+            let root = directory.path().join(format!("root-{generation}"));
+            let mut current =
+                BuildProductsNamespace::new(namespace.clone(), BuildProductsTransport::Daemon);
+            let mut request = test_request(&products_request(&root, &input));
+            current.place(directory.path(), &mut request);
+            let physical = root.join(&namespace);
+            fs::create_dir_all(&physical).unwrap();
+            let product = physical.join("owned");
+            fs::write(&product, format!("body-{generation}")).unwrap();
+            products.push(product);
+            current.inherit_reaped(&mut previous);
+            previous = current;
+        }
+        for (generation, product) in products.iter().enumerate() {
+            assert_eq!(
+                fs::read_to_string(product).unwrap(),
+                format!("body-{generation}")
+            );
+        }
+        previous.cleanup_checked().unwrap();
+        for product in products {
+            assert!(
+                !product.parent().unwrap().exists(),
+                "all transferred owners must settle"
+            );
+        }
     }
 
     #[test]
@@ -6105,9 +6168,9 @@ mod tests {
         assert_ne!(out[0], out_a[0]);
         assert_ne!(out[0], out_b[0]);
         assert_eq!(out[1], "", "independent daemon must start cold");
-        first.shutdown();
-        second.shutdown();
-        independent.shutdown();
+        first.shutdown_confirmed().unwrap();
+        second.shutdown_confirmed().unwrap();
+        independent.shutdown_confirmed().unwrap();
     }
 
     #[test]
@@ -6115,6 +6178,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let prepared = PreparedWorker::for_test(build_products_fixture().to_owned()).unwrap();
         let mut worker = Worker::spawn_in_slot(&prepared, &[0; 32], 0, None, None).unwrap();
+        let input = dir.path().join("Expr.hs");
+        fs::write(&input, "retained after uncertain reap").unwrap();
+        let products = products_response(
+            &mut worker,
+            dir.path(),
+            &products_request(&dir.path().join("products"), &input),
+        );
+        let retained_product = Path::new(&products[0]).join("Expr.hi");
         let pid = worker.child.id();
         worker.child.kill().unwrap();
         let mut status = 0;
@@ -6179,6 +6250,11 @@ mod tests {
         );
         assert!(!rotated);
         assert_eq!(replacements, 0);
+        assert_eq!(
+            fs::read_to_string(retained_product).unwrap(),
+            "retained after uncertain reap",
+            "unconfirmed retirement must not remove the owner's products"
+        );
         let TransactionEvent::Retired(terminal) = read_transaction_event(&mut client).unwrap()
         else {
             panic!("negative retirement event required")
@@ -6303,24 +6379,89 @@ mod tests {
     fn build_products_stay_warm_only_after_reaped_slot_rotation() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("Expr.hs");
+        let root = dir.path().join("products");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("caller-owned"), "retain").unwrap();
         fs::write(&input, "alpha").unwrap();
         let prepared = PreparedWorker::for_test(build_products_fixture().to_owned()).unwrap();
         let mut worker = Worker::spawn_in_slot(&prepared, &[0; 32], 0, None, None).unwrap();
-        let argv = products_request(&dir.path().join("products"), &input);
-        let first = products_response(&mut worker, dir.path(), &argv);
-        let second = products_response(&mut worker, dir.path(), &argv);
-        assert_eq!(first[0], second[0]);
-        assert_eq!(second[1], "alpha");
+        let argv = products_request(&root, &input);
+        let config = DaemonConfig {
+            socket: dir.path().join("unused.sock"),
+            rotate_after: Some(1),
+            rss_ceiling_mb: None,
+            request_deadline_secs: None,
+            watch_stamp: None,
+            persistent: true,
+            run_id: None,
+            log_path: None,
+            workers: Some(1),
+            foreground_jobs: None,
+            preparation_jobs: None,
+        };
+        let service_response = |worker: &mut Worker| {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let mut request = Some(prepare_worker_request(argv.clone()).unwrap());
+            let mut served = 0;
+            let mut rotated = false;
+            let mut replacements = 0;
+            let outcome = service_transaction(
+                server,
+                worker,
+                0,
+                &prepared,
+                &config,
+                "products-rotation",
+                &[0; 32],
+                Duration::ZERO,
+                AdmissionId(1),
+                CompileWorkload::Foreground,
+                ExecutionGrant {
+                    jobs: 1,
+                    capabilities: 1,
+                },
+                Duration::from_secs(5),
+                1,
+                u64::MAX,
+                false,
+                &mut served,
+                &mut rotated,
+                &mut replacements,
+                |_| match request.take() {
+                    Some(request) => RequestStep::Request(dir.path().to_owned(), request),
+                    None => RequestStep::End,
+                },
+            )
+            .unwrap();
+            assert!(matches!(outcome, ConnectionOutcome::Continue));
+            assert!(
+                rotated,
+                "the production service must complete periodic rotation"
+            );
+            let output = decode_output(&mut client).unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let first = service_response(&mut worker);
+        assert_eq!(first[1], "");
+        assert_eq!(first[2], "alpha");
+        assert!(Path::new(&first[0]).join("Expr.hi").is_file());
         assert!(
             worker.respawn(&prepared).is_err(),
             "live worker must prohibit directory reuse"
         );
-        worker.shutdown();
-        assert!(worker.child.try_wait().unwrap().is_some());
-        worker.respawn(&prepared).unwrap();
-        let rotated = products_response(&mut worker, dir.path(), &argv);
+        fs::write(&input, "beta").unwrap();
+        let rotated = service_response(&mut worker);
         assert_eq!(first[0], rotated[0]);
-        assert_eq!(rotated[1], "alpha");
+        assert_eq!(
+            rotated[1], "alpha",
+            "the next worker must consume the previous worker's disk product"
+        );
+        assert_eq!(rotated[2], "beta");
         assert_ne!(first[3], rotated[3]);
         let retired = worker.abort();
         assert!(matches!(
@@ -6328,11 +6469,14 @@ mod tests {
             crate::endpoint::CompilerWorkerRetirement::Reaped(_)
         ));
         worker.respawn(&prepared).unwrap();
+        assert_eq!(service_response(&mut worker)[1], "beta");
+        worker.shutdown_confirmed().unwrap();
+        assert!(!Path::new(&first[0]).exists());
         assert_eq!(
-            products_response(&mut worker, dir.path(), &argv)[1],
-            "alpha"
+            fs::read_to_string(root.join("caller-owned")).unwrap(),
+            "retain"
         );
-        worker.shutdown();
+        assert!(root.exists());
     }
 
     #[test]
@@ -6357,8 +6501,8 @@ mod tests {
             .starts_with("tidepool-build-products "));
         assert_ne!(cli_namespace.path, first.build_products_namespace.path);
         assert_ne!(cli_namespace.path, second.build_products_namespace.path);
-        first.shutdown();
-        second.shutdown();
+        first.shutdown_confirmed().unwrap();
+        second.shutdown_confirmed().unwrap();
     }
 
     #[test]
@@ -6398,7 +6542,7 @@ mod tests {
             dir.path(),
             &products_request(&other_root, &input),
         );
-        direct.shutdown();
+        direct.shutdown_confirmed().unwrap();
         drop(direct);
         assert!(!Path::new(&other_out[0]).exists());
         assert!(!dir.path().join(&direct_out[0]).exists());
@@ -8294,7 +8438,7 @@ tidepool-reuse-error: witness failed\n";
                 );
             }
         });
-        worker.shutdown();
+        worker.shutdown_confirmed().unwrap();
         let events: Vec<serde_json::Value> = trace
             .text()
             .lines()
