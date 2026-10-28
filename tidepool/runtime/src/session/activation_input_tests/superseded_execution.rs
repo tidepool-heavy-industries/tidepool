@@ -795,6 +795,33 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
         sibling.clone(),
         "sleep (milliseconds 1)",
     );
+    let parked = resident.state.parked_ids();
+    resident
+        .capture_checked_return_owner(&first, &first_hole)
+        .unwrap();
+    resident
+        .capture_checked_return_owner(&sibling, &sibling_hole)
+        .unwrap();
+    for (execution, hole) in [(&first, &sibling_hole), (&sibling, &first_hole)] {
+        let error = resident
+            .capture_checked_return_owner(execution, hole)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ResidentError::Session(SessionError::TransitionRefused(
+                    crate::session::SessionTransitionReason::OwnerChanged
+                ))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(resident.state.parked_ids(), parked);
+        assert!(resident
+            .public_source
+            .original_source()
+            .admit_source()
+            .is_ok());
+    }
     let proof = retire_return(&resident, owner);
     let before = resident
         .parked_holes()
