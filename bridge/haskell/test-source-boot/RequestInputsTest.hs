@@ -8,8 +8,8 @@ import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completi
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
 import Tidepool.WorldImportBasis
-  ( SourcelessDemandScope(..), PhysicalSourceDemandScope(..), WorldImportPath(..)
-  , classifyWorldImportScopes, reachedWorldImportKeys )
+  ( SourcelessDemandScope(..), PhysicalSourceDemandScope(..), WorldImportCandidate(..), WorldImportPath(..)
+  , classifyWorldImportScopes, reachedWorldImportKeys, mergeWorldImportCandidates )
 import Tidepool.Identity (nameSymbolIdentity)
 
 import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, bracket, bracketOnError, onException, fromException, throwIO, try, finally, mask)
@@ -33,7 +33,7 @@ import qualified Data.Text.Encoding as TE
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getModificationTime, getPermissions, getTemporaryDirectory, listDirectory, makeAbsolute, removeFile, removeDirectory, setPermissions, Permissions(..))
 import System.Posix.Files (createSymbolicLink)
-import System.FilePath ((</>), takeDirectory, makeRelative, takeExtension)
+import System.FilePath ((</>), takeDirectory, makeRelative, takeExtension, dropExtension, pathSeparator)
 import System.IO (hClose, hFlush, hGetLine, hPutStrLn, openTempFile, Handle, stderr, stdin, stdout, utf8, BufferMode(NoBuffering), hGetEncoding, hGetBuffering, hSetEncoding, hSetBuffering, hSetBinaryMode)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Foreign.C.String (CString, withCString)
@@ -116,7 +116,7 @@ import Tidepool.DeclarationJoin (DeclarationExport(..), ExportIdentity(..), inte
 import Tidepool.ExactScope
   ( ExactScope, SourceSelectedOriginals(..), scopeManifestPath, scopeRequestSha256
   , scopeInterfaces, scopeModuleInterfaceProofs, scopeProducerSha256, scopeProducts, ExactProduct(..)
-  , canonicalCertificatePath, canonicalCertificateSha256, canonicalCoreArtifact
+  , canonicalCertificatePath, canonicalCertificateSha256, canonicalCoreArtifact, canonicalInterfaceInput, canonicalSourceImports, canonicalSourceSha256
   , CanonicalInterfaceProof, bindCanonicalProofInputs, captureCanonicalProofs, CanonicalInterfaceUse(..)
   , canonicalCorePath, canonicalCoreSha256, readExactScope, revalidateExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
@@ -2635,6 +2635,78 @@ worldImportProvenanceLaws = do
   unless (first == reversed && Map.lookup child first == Just RecipeOrLexicalClosureCandidate)
     (fail "World source provenance depends on root traversal order")
 
+-- This model uses the fixture's real certificate identities and canonical
+-- adjacency. Its unit source payload never enters production admission.
+worldImportCandidateMergeLaws :: ExactScope -> IO (Map.Map (String,String) (ExactIfaceArtifact,CanonicalInterfaceProof,[(String,String)]))
+worldImportCandidateMergeLaws scope = do
+  let parent = ("main","Tidepool.Effects.Core")
+      child = ("main","Tidepool.Acceptor")
+      visit known [] = pure known
+      visit known (key:pending)
+        | Map.member key known = visit known pending
+        | otherwise = do
+            proof <- maybe (fail ("merge law lacks genuine proof: " ++ show key)) pure
+              (Map.lookup key (scopeModuleInterfaceProofs scope))
+            imports <- maybe (fail "merge law requires a genuine SourceOriginal") pure (canonicalSourceImports proof)
+            unless (all (\(_,_,boot,_) -> not boot) imports) (fail "merge law unexpectedly reached a boot edge")
+            let (artifact,_,_) = canonicalInterfaceInput proof
+                edges = Set.toAscList (Set.fromList [(unit,name) | (_,name,_,Just unit) <- imports])
+            visit (Map.insert key (artifact,proof,edges) known) (edges ++ pending)
+  rows <- visit Map.empty [parent]
+  unless (Map.member child rows) (fail "merge law lost the real physical-parent child edge")
+  let source key reason = case Map.lookup key rows of
+        Just (artifact,proof,edges) -> AdmittedSourcelessOriginal reason artifact proof edges
+        Nothing -> error "genuine merge model lost its closed owner"
+      physical reason = case Map.lookup parent rows of
+        Just (artifact,proof,edges) -> PhysicalWorldImportCandidate reason artifact proof () edges
+        Nothing -> error "genuine merge model lost its parent"
+      base = Map.insert parent (physical GraphDemandedSourceCandidate)
+        (Map.mapWithKey (\key _ -> source key PhysicalParentClosureCandidate) rows)
+      sourceScopes = Map.fromList [(key,PhysicalParentClosureCandidate) | key <- Map.keys rows,key /= parent]
+      physicalScopes = Map.singleton parent GraphDemandedSourceCandidate
+      graph candidate = case candidate of
+        AdmittedSourcelessOriginal _ _ _ edges -> WorldImportSourceless edges
+        PhysicalWorldImportCandidate _ _ _ _ edges -> WorldImportPhysical edges
+        AdmittedDeclarationFacade _ -> WorldImportFacade
+      scopes candidates = (Map.mapMaybe (\candidate -> case candidate of
+          AdmittedSourcelessOriginal reason _ _ _ -> Just reason; _ -> Nothing) candidates,
+        Map.mapMaybe (\candidate -> case candidate of
+          PhysicalWorldImportCandidate reason _ _ _ _ -> Just reason; _ -> Nothing) candidates)
+      closure roots = close Set.empty roots
+        where
+          close seen [] = seen
+          close seen (key:pending)
+            | key `Set.member` seen = close seen pending
+            | otherwise = case Map.lookup key rows of
+                Just (_,_,edges) -> close (Set.insert key seen) (edges ++ pending)
+                Nothing -> error "genuine merge closure is incomplete"
+      requireOutcome candidates expectedScopes roots expectedReached = do
+        unless (scopes candidates == expectedScopes) (fail "merge changed the complete source/physical authority rosters")
+        reached <- either fail pure (reachedWorldImportKeys (Just roots) (Map.keysSet rows)
+          (Map.map graph candidates) (fst (scopes candidates)) (snd (scopes candidates)))
+        unless (reached == expectedReached) (fail "merge changed the complete reached authority closure")
+      cases = [(Map.singleton child (source child RecipeOrLexicalClosureCandidate)
+                ,(Map.insert child RecipeOrLexicalClosureCandidate sourceScopes,physicalScopes)
+                ,Set.singleton child,closure [child])
+              ,(Map.singleton child (source child DirectLexicalImportRoot)
+                ,(Map.insert child DirectLexicalImportRoot sourceScopes,physicalScopes)
+                ,Set.empty,closure [child])
+              ,(Map.singleton parent (physical DirectHeaderSourceRoot)
+                ,(sourceScopes,Map.singleton parent DirectHeaderSourceRoot)
+                ,Set.singleton child,closure [parent])]
+  forM_ cases $ \(added,expected,roots,reached) ->
+    forM_ [(base,added),(added,base)] $ \(left,right) -> do
+      merged <- either fail pure (mergeWorldImportCandidates left right)
+      requireOutcome merged expected roots reached
+  let parentSourceless = Map.singleton parent (source parent RecipeOrLexicalClosureCandidate)
+  keptPhysical <- either fail pure (mergeWorldImportCandidates base parentSourceless)
+  requireOutcome keptPhysical (sourceScopes,physicalScopes) (Set.singleton parent) (closure [parent])
+  keptSourceless <- either fail pure (mergeWorldImportCandidates parentSourceless base)
+  requireOutcome keptSourceless (Map.insert parent RecipeOrLexicalClosureCandidate sourceScopes,Map.empty)
+    (Set.singleton parent) (closure [parent])
+  putStrLn "World merge laws: both orders preserve complete scope rosters and reached authority"
+  pure rows
+
 data BashInputOutcome = BashInputAccepted | BashInputUnsupported
   | BashInputNativeRefused String | BashInputTypeRefused String | BashInputSourceRefused String
   | BashInputUnrootedRefused
@@ -3083,7 +3155,36 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
         when (fixtureCase == MixedBashInputsCase) $ do
           libraryFiles <- captureWorldSourceFiles libraryRoot libraryRoot
           effectsFiles <- captureWorldSourceFiles effectsRoot effectsRoot
-          let omittedLibrary = map (BS8.unpack . fst) libraryFiles
+          parentClosure <- worldImportCandidateMergeLaws scope
+          let physicalFixtureNames = Set.fromList
+                [("main",map (\character -> if character == pathSeparator then '.' else character)
+                  (dropExtension (BS8.unpack relative)))
+                | (relative,_) <- effectsFiles,takeExtension (BS8.unpack relative) `elem` [".hs",".lhs"]]
+              expectedParentRows = sort
+                [(key,canonicalCertificateSha256 proof,exactSha256 artifact,canonicalSourceSha256 proof)
+                | (key,(artifact,proof,_)) <- Map.toAscList parentClosure,key `Set.member` physicalFixtureNames]
+              inspectParentReceipt completed = do
+                completion <- maybe (fail "reached physical child lost its World completion") pure
+                  (completedCompilerWorldCompletion completed)
+                let inputs = worldCompilerCompletionInputs completion
+                    selectedRows = maybe [] selectedOriginalRows (worldCellSourceSelection inputs)
+                    freshEdges = [(unit,name,boot) | (("main","FreshParent",False),edges) <- worldCellExactImports inputs
+                      ,(_,name,boot,unit) <- edges,unit == "main"]
+                    expectedEdges = [("main","Tidepool.Acceptor",False),("main","Tidepool.Effects.Core",False)]
+                unless (sort selectedRows == expectedParentRows && sort freshEdges == sort expectedEdges)
+                  (fail ("reached physical child changed its complete cold/warm receipt: " ++ show (selectedRows,freshEdges,expectedParentRows)))
+                let types = worldCellTypeInterfaces inputs
+                    keys = [(exactUnit artifact,exactModule artifact) | (artifact,_) <- types]
+                unless (length keys == Set.size (Set.fromList keys)
+                    && all (`elem` keys) [("main","Tidepool.Acceptor"),("main","Tidepool.Effects.Core")])
+                  (fail "reached physical child lost its exact TYPE roster")
+                forM_ types $ \(artifact,body) -> do
+                  proof <- maybe (fail "World TYPE receipt gained an unauthenticated owner") pure
+                    (Map.lookup (exactUnit artifact,exactModule artifact) (scopeModuleInterfaceProofs scope))
+                  let (expected,_,_) = canonicalInterfaceInput proof
+                  unless (exactSha256 artifact == exactSha256 expected && artifactSha256 body == exactSha256 artifact)
+                    (fail "World TYPE receipt changed its authenticated bytes")
+              omittedLibrary = map (BS8.unpack . fst) libraryFiles
               quoted = "boundaryLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
               direct = "boundaryLiteral = [bash|$VAR `literal`|]"
               directImport = "import Tidepool.QQ.Bash (bash)"
@@ -3107,17 +3208,19 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   (outcome,diagnostics) <- captureDiagnostics $ try $
                     forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
                       let caseLabel = "attempt-" ++ show iteration
-                      void $ compileDeclarationWith (\completed -> when disk $ do
-                        finder <- initFinderCache
-                        let environment = (prHscEnv (pprPipelineResult (completedCompilerResult completed))) {hsc_FC=finder}
-                        forM_ ["Tidepool.Command.Types","Tidepool.Data.Text"] $ \name -> do
-                          found <- findImportedModule environment (mkModuleName name) NoPkgQual
-                          case found of
-                            Found location actual | actual == actualOwner name -> do
-                              source <- maybe (fail "disk Bash control lost its source location") pure (ml_hs_file location)
-                              present <- doesFileExist source
-                              unless present (fail "disk Bash control lost its actual source file")
-                            _ -> fail "disk Bash control did not observe its actual HOME source")
+                      void $ compileDeclarationWith (\completed -> do
+                        when (label == "reached-physical-child") (inspectParentReceipt completed)
+                        when disk $ do
+                          finder <- initFinderCache
+                          let environment = (prHscEnv (pprPipelineResult (completedCompilerResult completed))) {hsc_FC=finder}
+                          forM_ ["Tidepool.Command.Types","Tidepool.Data.Text"] $ \name -> do
+                            found <- findImportedModule environment (mkModuleName name) NoPkgQual
+                            case found of
+                              Found location actual | actual == actualOwner name -> do
+                                source <- maybe (fail "disk Bash control lost its source location") pure (ml_hs_file location)
+                                present <- doesFileExist source
+                                unless present (fail "disk Bash control lost its actual source file")
+                              _ -> fail "disk Bash control did not observe its actual HOME source")
                         currentCompiler selected selectedReference directory template Nothing
                           caseLabel (401 + fromIntegral iteration) expression
                   let rejection required = filter (\entry -> all (`isInfixOf` entry) required) (lines diagnostics)
