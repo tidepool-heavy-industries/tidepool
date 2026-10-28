@@ -20,7 +20,7 @@ module Tidepool.ExactHydration
   , PhaseHomeAuthority, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase
   , installCompletedInterfaceInputsForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase
   , advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase
-  , HydratedExactInterfaces, hydrateInterfaceInputs, installCompletedInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct
+  , HydratedExactInterfaces, hydrateInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct
   , exactHomeInstancesFor, withExactHomeInstances
   , CheckedValueImportAuthority
   , checkedValueOwner, noCheckedValueImports
@@ -1866,14 +1866,6 @@ completedInputsAsHydratedClosure environment inputs@(CapturedInterfaceInputs row
     unless (issuer == (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment)))
       (throwIO InterfaceNameCacheMismatch)
   either throwIO pure (capturedInputsAsOwnedClosure inputs)
-
--- Completed installation consumes actual retained allocations, never decoded
--- interface metadata. Conversion refuses an unowned thin row before the shared
--- acquisition owner runs, so this operation cannot allocate another details knot.
-installCompletedInterfaceInputs :: HscEnv -> HydratedInterfaceClosure -> IO HydratedExactInterfaces
-installCompletedInterfaceInputs environment closure = do
-  inputs <- either throwIO pure (hydratedClosureAsCapturedInputs closure)
-  hydrateInterfaceInputs environment inputs
 
 -- Phase installation selects completed custody using the issued home roster.
 -- There are no pending decoded interfaces, so this transition ties no new knot.

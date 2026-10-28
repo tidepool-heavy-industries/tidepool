@@ -201,7 +201,7 @@ import Tidepool.ExactHydration
   , selectVerifiedExactInterfaces, selectVerifiedValueInterfaces, checkedValueImportAuthorityFromVerified
   , selectCapturedInterfaceInputs, hydrateInterfaceInputs, hydratedClosureAsCapturedInputs, hydratedExactInputs, hydratedExactEnvironment, InterfaceInputFailure(..)
   , captureCompletedInterfaceInputs, emptyHydratedInterfaceClosure, hydratedInterfaceProduct
-  , installCompletedInterfaceInputs, retainInstalledInterfaceInputs
+  , retainInstalledInterfaceInputs
   , captureProtectedTemplateImports, renderProtectedTemplateImports
   , generatedScaffoldRecipeWithProtectedImports
   , generatedScaffoldRecipeWithImportRendering
@@ -804,11 +804,10 @@ checkedValueTypeClosure effects = withScratch $ \work -> do
   unless (case hydratedClosureAsCapturedInputs (hydratedExactInputs rawOwner) of
       Left InterfaceUnownedThinHome{} -> True; _ -> False) $
     fail "raw thin TYPE selection acquired a completed checked owner"
-  forM_ [retainInstalledInterfaceInputs,installCompletedInterfaceInputs] $ \operation -> do
-    refusedThin <- try (void (operation (hydratedExactEnvironment rawOwner) (hydratedExactInputs rawOwner)))
-      :: IO (Either InterfaceInputFailure ())
-    unless (refusedThin == Left (InterfaceUnownedThinHome (exactUnit alias,exactModule alias))) $
-      fail "completed retention/installation accepted an unowned thin TYPE row"
+  refusedThin <- try (void (retainInstalledInterfaceInputs
+    (hydratedExactEnvironment rawOwner) (hydratedExactInputs rawOwner))) :: IO (Either InterfaceInputFailure ())
+  unless (refusedThin == Left (InterfaceUnownedThinHome (exactUnit alias,exactModule alias))) $
+    fail "completed retention accepted an unowned thin TYPE row"
   checkedAlias <- admitCheckedInspectionScope base includes [alias]
   ownedClosure <- readScopedInterfaceClosure environment checkedAlias
     [iface | (iface,_,_) <- scopeInterfaces checkedAlias] (scopeValueInterfaces checkedAlias) >>= either fail pure
@@ -5929,8 +5928,9 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
             (retainInstalledInterfaceInputs substitutedEnvironment closure)
           requireFailure "retention installed a missing capture" (InterfaceHydratedHomeMissing key)
             (retainInstalledInterfaceInputs absent closure)
-          installed <- installCompletedInterfaceInputs absent closure
-          requireInt "completed installation" installed
+          completedInputs <- either throwIO pure (hydratedClosureAsCapturedInputs closure)
+          installed <- hydrateInterfaceInputs absent completedInputs
+          requireInt "generic completed acquisition" installed
           (replacement,_) <- injectSessionScopeWithCaptures scope absent
           replacementHome <- maybe (fail "reinjection control lost its actual home") pure
             (lookupHpt (hsc_HPT replacement) (renderSessionModule valueOwner))
@@ -5939,8 +5939,8 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
             fail "reinjection control changed bytes instead of the compiler allocation"
           requireFailure "retention accepted another same-hash capture allocation" (InterfacePhaseHomeConflict key)
             (retainInstalledInterfaceInputs replacement closure)
-          requireFailure "completed installation replaced another captured allocation" (InterfacePhaseHomeConflict key)
-            (installCompletedInterfaceInputs replacement closure)
+          requireFailure "generic acquisition replaced another captured allocation" (InterfacePhaseHomeConflict key)
+            (hydrateInterfaceInputs replacement completedInputs)
         refuse session = sourceFailureDiagnostics (native session) >>= \case
           Left diagnostics | any (\diagnostic -> sourceDiagnosticAt consumer "Bool" diagnostic
               && "Int" `isInfixOf` dMessage diagnostic) diagnostics -> pure ()
