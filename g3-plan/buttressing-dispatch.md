@@ -11,6 +11,15 @@ Dispatch base: `008938207f604a5d8c556643dc738634cc1712e1`.
 `g3/p02-20261027`. Both are Sol high. Evidence is retained beneath
 `/srv/swarm/evidence/inanna/g3-buttressing-20261027/{p01,p02}`.
 
+P01 candidate `cf9ca492aaa9ff9dd83b111d7b6025c6cd17b6fa` passed direct and
+independent review and is joined as `80af26089425ba0f7cf342ef189e285e009d966c`.
+Five worker controls passed and owning/direct consumer targets compiled. Broader
+custody remains distinct; only the selected index/import relation is consolidated.
+Exact review and evidence are in `p01/independent-review.md` and `p01/handoff.json`
+beneath the evidence root above. Joined runtime verification is being prepared;
+worker passes are not relabelled as joined execution. P02 source review and a
+separate correction to its pre-existing boxed-error test remain in progress.
+
 P01 owns only `tidepool/toolchain/src/checked_cell.rs`,
 `tidepool/toolchain/src/declaration_context/source_admission.rs`, and
 `tidepool/toolchain/src/declaration_context.rs`. P02 owns only
