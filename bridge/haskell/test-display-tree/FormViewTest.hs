@@ -41,6 +41,8 @@ formViewTests = testGroup "form-view"
   , testCase "many returns original values in offered order" manyOriginalOrder
   , testCase "many rejects unknown and duplicate identities" manyInvalidIdentities
   , testCase "inactive alternative validators are never run" inactiveAlternative
+  , testCase "selected alternative owns rendering and refinement locality" selectedAlternative
+  , testCase "selected branches retain offered order and exact identities" selectedBranchesMany
   , testCase "field and form refinement errors retain locality" refinementLocality
   , testCase "independent invalid controls accumulate errors" independentErrors
   , testCase "integer lexemes preserve machine bounds and browser precision" integerBounds
@@ -265,6 +267,11 @@ generatedFormPartitions = mapM_ check
 duplicatePreviews :: IO ()
 duplicatePreviews = do
   let p = prepareForm (choice "Action" (option (text "same") (+1) :| [option (text "same") (*2)]))
+      issued = case nodeValue "root" (formDescriptor p) >>= nodeValue "options" of
+        Just (Array options) -> map (nodeValue "id") options
+        _ -> []
+  assertEqual "duplicate previews retain distinct issued IDs in offered order"
+    [Just (String "o0"),Just (String "o1")] issued
   case decodeSubmission p (draft [("f0",String "o1")]) of
     Right action -> assertEqual "second original function survives" (20::Int) (action 10)
     Left es -> fail (show es)
@@ -286,6 +293,52 @@ inactiveAlternative = do
       p = prepareForm (branches "Mode" (option (text "mode") active :| [option (text "mode") inactive]))
   assertEqual "only selected branch decodes" (Right (7::Int))
     (decodeSubmission p (draft [("f0",String "o0"),("f1",integer (7::Int)),("f2",String "not an integer")]))
+
+selectedAlternative :: IO ()
+selectedAlternative = do
+  let first = validate (\_ -> error "inactive validation ran") (intInput "First" Nothing)
+      second = validate (\n -> ["second must be eight" | n /= (8::Int)]) (intInput "Second" Nothing)
+      p = prepareForm (branches "Mode" (option (text "same") first :| [option (text "same") second]))
+      accepted = draft [("f0",String "o1"),("f2",integer (8::Int))]
+  assertEqual "selected branch decodes its original value" (Right (8::Int))
+    (decodeSubmission p accepted)
+  assertEqual "selected branch supplies the committed answer view"
+    (encodeView 8192 (column [caption (text "same") "Mode", caption (text "8") "Second"]))
+    (encodeView 8192 (answerView p accepted))
+  assertEqual "selected branch refinement points to its own field"
+    (Left [ValidationError (Just "f2") "second must be eight"])
+    (decodeSubmission p (draft [("f0",String "o1"),("f2",integer (7::Int))]))
+  assertEqual "noncanonical identity is unknown rather than parsed as an index"
+    (Left [ValidationError (Just "f0") "Unknown option identity"])
+    (decodeSubmission p (draft [("f0",String "o01")]))
+
+selectedBranchesMany :: IO ()
+selectedBranchesMany = do
+  let p = prepareForm (branchesMany "Routes"
+        [option (text "same") (intInput "First" Nothing)
+        ,option (text "same") (intInput "Second" Nothing)])
+      selected = draft [("f0",Array [String "o1",String "o0"])
+        ,("f1",integer (3::Int)),("f2",integer (4::Int))]
+      issued = case nodeValue "root" (formDescriptor p) >>= nodeValue "options" of
+        Just (Array options) ->
+          [(nodeValue "id" option, nodeValue "form" option >>= nodeValue "id") | option <- options]
+        _ -> []
+  assertEqual "branch IDs and child field IDs preserve mounted order"
+    [(Just (String "o0"),Just (String "f1")),(Just (String "o1"),Just (String "f2"))] issued
+  assertEqual "answers follow offered order despite reversed selected IDs"
+    (Right [3,4::Int]) (decodeSubmission p selected)
+  assertEqual "rendered branches follow offered order"
+    (encodeView 8192 (caption (column
+      [column [text "same",caption (text "3") "First"]
+      ,column [text "same",caption (text "4") "Second"]]) "Routes"))
+    (encodeView 8192 (answerView p selected))
+  assertEqual "duplicate selected branch is rejected at its field"
+    (Left [ValidationError (Just "f0") "An option was selected more than once"])
+    (decodeSubmission p (draft [("f0",Array [String "o0",String "o0"])]))
+  assertEqual "unknown selected branch is rejected at its field"
+    (Left [ValidationError (Just "f0") "Unknown option identity"])
+    (decodeSubmission p (draft [("f0",Array [String "o00"])]))
+
 refinementLocality :: IO ()
 refinementLocality = do
   let a = validate (\n -> ["Must be positive" | n <= 0]) (intInput "A" Nothing)

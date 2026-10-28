@@ -19,6 +19,31 @@ import Tidepool.Inspection.Tree (renderTree)
 
 data PreparedForm a = PreparedForm Value (Value -> Either [ValidationError] a)
   (Value -> View) (Value -> [Text])
+
+data Offered a = Offered { offeredId :: Text, offeredValue :: a }
+data CompiledBranch a = CompiledBranch { branchOption :: Option (Form a), branchForm :: PreparedForm a }
+
+offer :: [a] -> [Offered a]
+offer = zipWith (Offered . optionId) [0..]
+
+selectOption :: Text -> [Offered a] -> Value -> Either [ValidationError] (Offered a)
+selectOption field offered (String key) = case [entry | entry <- offered, offeredId entry == key] of
+  [entry] -> Right entry
+  _ -> Left [ValidationError (Just field) "Unknown option identity"]
+selectOption field _ _ = Left [ValidationError (Just field) "Expected an option identity"]
+
+selectMany :: Text -> [Offered a] -> Value -> Either [ValidationError] [Offered a]
+selectMany field offered (Array values) = do
+  selected <- traverse (selectOption field offered) values
+  if length selected == length (unique (map offeredId selected)) then Right selected
+  else Left [ValidationError (Just field) "An option was selected more than once"]
+selectMany field _ _ = Left [ValidationError (Just field) "Expected a list of option identities"]
+
+inOfferedOrder :: [Offered a] -> [Offered a] -> [Offered a]
+inOfferedOrder offered selected =
+  let selectedIds = map offeredId selected
+  in [entry | entry <- offered, offeredId entry `elem` selectedIds]
+
 formDescriptor :: PreparedForm a -> Value
 formDescriptor (PreparedForm v _ _ _) = object ["version" .= (1::Int), "root" .= v]
 decodeSubmission :: PreparedForm a -> Value -> Either [ValidationError] a
@@ -50,65 +75,57 @@ compile n (Input label control) =
   in (result,n+1)
 compile n (Choice label options initial) =
   let key = fieldId n
-      os = NE.toList options
-      decode v = do value <- readField key v; i <- optionIndex key (length os) value; pure (optionValue (os !! i))
-      render v = case readField key v >>= optionIndex key (length os) of
-        Right i -> Caption (optionView (os !! i)) label
+      offered = offer (NE.toList options)
+      selected v = readField key v >>= selectOption key offered
+      decode v = optionValue . offeredValue <$> selected v
+      render v = case selected v of
+        Right entry -> Caption (optionView (offeredValue entry)) label
         Left _ -> Column []
-  in (PreparedForm (selection "choice" key label os (fmap optionId initial)) decode render (const [key]),n+1)
+  in (PreparedForm (selection "choice" key label offered (fmap optionId initial)) decode render (const [key]),n+1)
 compile n (Many label options initial) =
   let key = fieldId n
-      decodeIndices v = do
-        value <- readField key v
-        case value of
-          Array xs -> do
-            indices <- traverse (optionIndex key (length options)) xs
-            if length indices == length (unique indices) then Right indices
-            else Left [ValidationError (Just key) "An option was selected more than once"]
-          _ -> Left [ValidationError (Just key) "Expected a list of option identities"]
-      decode v = do indices <- decodeIndices v; pure [optionValue o | (i,o) <- zip [0..] options, i `elem` indices]
-      render v = case decodeIndices v of
-        Right indices -> Caption (Column [optionView o | (i,o) <- zip [0..] options, i `elem` indices]) label
+      offered = offer options
+      active v = inOfferedOrder offered <$> (readField key v >>= selectMany key offered)
+      decode v = map (optionValue . offeredValue) <$> active v
+      render v = case active v of
+        Right selected -> Caption (Column [optionView (offeredValue entry) | entry <- selected]) label
         Left _ -> Column []
-  in (PreparedForm (selection "many" key label options (map optionId initial)) decode render (const [key]),n+1)
+  in (PreparedForm (selection "many" key label offered (map optionId initial)) decode render (const [key]),n+1)
 compile n (Alternatives label options initial) =
   let key = fieldId n
       (compiled,next) = compileBranches (n+1) (NE.toList options)
       descriptor = object ["kind" .= ("alternatives"::Text), "id" .= key, "label" .= label,
-        "initial" .= fmap optionId initial, "options" .= [object ["id" .= optionId i, "label" .= optionLabel o,
-        "presentation" .= encodeView 8192 (optionView o), "form" .= v] | (i,(o,PreparedForm v _ _ _)) <- zip [0..] compiled]]
-      selected v = readField key v >>= optionIndex key (length compiled)
+        "initial" .= fmap optionId initial, "options" .= map branchOptionDescriptor compiled]
+      selected v = offeredValue <$> (readField key v >>= selectOption key compiled)
       decode v = do
-        i <- selected v
-        let (_,PreparedForm _ d _ _) = compiled !! i
+        branch <- selected v
+        let PreparedForm _ d _ _ = branchForm branch
         d v
       render v = case selected v of
-        Right i -> let (o,PreparedForm _ _ r _) = compiled !! i in Column [Caption (optionView o) label,r v]
+        Right branch -> let PreparedForm _ _ r _ = branchForm branch
+          in Column [Caption (optionView (branchOption branch)) label,r v]
         Left _ -> Column []
-      keys v = key : case selected v of Right i -> let (_,PreparedForm _ _ _ k) = compiled !! i in k v; Left _ -> []
+      keys v = key : case selected v of
+        Right branch -> let PreparedForm _ _ _ k = branchForm branch in k v
+        Left _ -> []
   in (PreparedForm descriptor decode render keys,next)
 compile n (AlternativesMany label options) =
   let key = fieldId n
       (compiled,next) = compileBranches (n+1) options
       descriptor = object ["kind" .= ("alternatives_many"::Text), "id" .= key, "label" .= label,
-        "initial" .= ([] :: [Text]), "options" .= [object ["id" .= optionId i, "label" .= optionLabel o,
-        "presentation" .= encodeView 8192 (optionView o), "form" .= v] | (i,(o,PreparedForm v _ _ _)) <- zip [0..] compiled]]
-      selected v = do
-        value <- readField key v
-        case value of
-          Array xs -> do
-            indices <- traverse (optionIndex key (length compiled)) xs
-            if length indices == length (unique indices) then Right indices
-            else Left [ValidationError (Just key) "An option was selected more than once"]
-          _ -> Left [ValidationError (Just key) "Expected a list of option identities"]
-      active v = do indices <- selected v; pure [p | (i,p) <- zip [0..] compiled, i `elem` indices]
+        "initial" .= ([] :: [Text]), "options" .= map branchOptionDescriptor compiled]
+      active v = inOfferedOrder compiled <$> (readField key v >>= selectMany key compiled)
       decode v = do
         ps <- active v
-        foldr (applyResults . fmap (:)) (Right []) [d v | (_,PreparedForm _ d _ _) <- ps]
+        foldr (applyResults . fmap (:)) (Right [])
+          [d v | entry <- ps, let PreparedForm _ d _ _ = branchForm (offeredValue entry)]
       render v = case active v of
-        Right ps -> Caption (Column [Column [optionView o,r v] | (o,PreparedForm _ _ r _) <- ps]) label
+        Right ps -> Caption (Column [Column [optionView o,r v]
+          | entry <- ps, let branch = offeredValue entry
+          , let o = branchOption branch, let PreparedForm _ _ r _ = branchForm branch]) label
         Left _ -> Column []
-      keys v = key : either (const []) (concatMap (\(_,PreparedForm _ _ _ k) -> k v)) (active v)
+      keys v = key : either (const []) (concatMap (\entry ->
+        let PreparedForm _ _ _ k = branchForm (offeredValue entry) in k v)) (active v)
   in (PreparedForm descriptor decode render keys,next)
 compile n (Present view) = (PreparedForm (object ["kind" .= ("view"::Text),"presentation" .= encodeView 8192 view]) (const (Right ())) (const view) (const []),n)
 compile n (Section label child) =
@@ -124,9 +141,22 @@ compile n (Refine global check child) =
       localField x = if global then Nothing else case k x of [key] -> Just key; _ -> Nothing
   in (PreparedForm v decode r k,next)
 
-compileBranches :: Int -> [Option (Form a)] -> ([(Option (Form a),PreparedForm a)],Int)
-compileBranches n [] = ([],n)
-compileBranches n (o:os) = let (p,n') = compile n (optionValue o); (ps,n'') = compileBranches n' os in ((o,p):ps,n'')
+compileBranches :: Int -> [Option (Form a)] -> ([Offered (CompiledBranch a)],Int)
+compileBranches n = go n 0
+  where
+    go current _ [] = ([],current)
+    go current ordinal (o:os) =
+      let (p,next) = compile current (optionValue o)
+          (ps,final) = go next (ordinal+1) os
+      in (Offered (optionId ordinal) (CompiledBranch o p):ps,final)
+
+branchOptionDescriptor :: Offered (CompiledBranch a) -> Value
+branchOptionDescriptor entry =
+  let branch = offeredValue entry
+      o = branchOption branch
+      PreparedForm v _ _ _ = branchForm branch
+  in object ["id" .= offeredId entry, "label" .= optionLabel o,
+    "presentation" .= encodeView 8192 (optionView o), "form" .= v]
 
 applyResults :: Either [ValidationError] (a->b) -> Either [ValidationError] a -> Either [ValidationError] b
 applyResults (Right f) (Right a) = Right (f a)
@@ -139,14 +169,10 @@ readField _ _ = Left [ValidationError Nothing "Expected an object of control val
 fieldId, optionId :: Int -> Text
 fieldId n = "f" <> T.pack (show n)
 optionId n = "o" <> T.pack (show n)
-optionIndex :: Text -> Int -> Value -> Either [ValidationError] Int
-optionIndex field count (String key) = case [i | i <- [0..count-1], optionId i == key] of
-  [i] -> Right i
-  _ -> Left [ValidationError (Just field) "Unknown option identity"]
-optionIndex field _ _ = Left [ValidationError (Just field) "Expected an option identity"]
-selection :: ToJSON initial => Text -> Text -> Text -> [Option a] -> initial -> Value
+selection :: ToJSON initial => Text -> Text -> Text -> [Offered (Option a)] -> initial -> Value
 selection kind key label options initial = object ["kind" .= kind, "id" .= key, "label" .= label, "initial" .= initial,
-  "options" .= [object ["id" .= optionId i,"label" .= optionLabel o,"presentation" .= encodeView 8192 (optionView o)] | (i,o) <- zip [0..] options]]
+  "options" .= [object ["id" .= offeredId entry,"label" .= optionLabel o,"presentation" .= encodeView 8192 (optionView o)]
+    | entry <- options, let o = offeredValue entry]]
 optionLabel :: Option a -> Text
 optionLabel o = let (rendered,_,_) = renderTree 512 (viewTree (optionView o)) in rendered
 scalarText :: Value -> Text
