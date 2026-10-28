@@ -59,7 +59,7 @@ pub(super) struct RetainedHandler {
 
 pub(super) struct ReplacementCustody {
     sources: source_slots::SourceSlots,
-    worktree: Option<Arc<dyn crate::WorkspaceCustody>>,
+    worktree: Option<OwnedWorkspaceCustody>,
     retained: Vec<RetainedHandler>,
 }
 
@@ -115,6 +115,10 @@ where
         behavior.child_session_startup = session_startup;
         behavior.child_placement_custody = Some(placement_custody.clone());
         behavior.typed_exit = exit_destination.map(AdmittedTypedExit::new);
+        #[cfg(test)]
+        {
+            behavior.stopped_gate = self.stopped_gate.clone();
+        }
         let successor = match kernel
             .spawn_reserved_successor(None, behavior, reservation)
             .await
@@ -144,7 +148,10 @@ where
         // Directory insertion committed this successor's membership. Admission
         // guards protect preparation, not the later custody transfer.
         drop(session_startup_custody);
-        if let Err(error) = self.transfer_worktree(successor.identity()).await {
+        if let Err(error) = self
+            .transfer_worktree(kernel.identity(), successor.identity())
+            .await
+        {
             successor
                 .abort_prepared_replacement()
                 .await
@@ -184,18 +191,33 @@ where
 
     async fn transfer_worktree(
         &mut self,
-        owner: ActorRef,
+        predecessor: ActorRef,
+        successor: ActorRef,
     ) -> Result<(), ResidentActorWorkbenchError> {
-        if let Some(custody) = self.worktree_custody.clone() {
-            let transferred =
-                tidepool_runtime::spawn_blocking_in_span(move || custody.transfer_to(owner))
-                    .await
-                    .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(error.to_string()))?
-                    .map_err(|error| {
-                        ResidentActorWorkbenchError::ActorProtocol(error.to_string())
-                    })?;
-            self.worktree_custody = Some(transferred);
+        let Some(current_actor) = self.worktree_custody.actor() else {
+            return Ok(());
+        };
+        if current_actor != predecessor {
+            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                "workspace custody belongs to another actor".into(),
+            ));
         }
+        let custody = self
+            .worktree_custody
+            .for_actor(predecessor)
+            .expect("workspace owner remains available after identity observation");
+        let owner = self.worktree_custody.clone();
+        tidepool_runtime::spawn_blocking_in_span(move || {
+            let transferred = custody.transfer_to(successor)?;
+            owner.replace(Some(OwnedWorkspaceCustody {
+                actor: successor,
+                custody: transferred,
+            }));
+            Ok::<(), crate::WorkspaceAdmissionError>(())
+        })
+        .await
+        .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(error.to_string()))?
+        .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(error.to_string()))?;
         Ok(())
     }
 
@@ -216,6 +238,16 @@ where
                 "replacement successor differs from admitted relationship".into(),
             ));
         }
+        if self
+            .worktree_custody
+            .actor()
+            .is_some_and(|actor| actor != successor.identity())
+        {
+            self.replacement_transfer = Some(transfer);
+            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                "workspace custody differs from admitted successor".into(),
+            ));
+        }
         let retained = RetainedHandler {
             placement: self.descriptor.placement(),
             _standing: std::mem::replace(&mut self.standing, ResidentStanding::Terminal),
@@ -231,7 +263,7 @@ where
         };
         if let Err(custody) = transfer.send.send(custody) {
             self.sources = custody.sources;
-            self.worktree_custody = custody.worktree;
+            self.worktree_custody.replace(custody.worktree);
             self.retained_replacements = custody.retained;
             return Err(ResidentActorWorkbenchError::ActorProtocol(
                 "prepared successor lost its custody receiver; predecessor retains resources"
@@ -257,6 +289,7 @@ where
 
     pub(super) fn activate_successor(
         &mut self,
+        actor: ActorRef,
     ) -> Result<KernelStep<()>, ResidentActorWorkbenchError> {
         let Some(ResidentBoot::Replacement(prepared)) = self.boot.take() else {
             return Err(ResidentActorWorkbenchError::ActorProtocol(
@@ -272,12 +305,21 @@ where
                 "replacement custody was not transferred: {error}"
             ))
         })?;
+        if custody
+            .worktree
+            .as_ref()
+            .is_some_and(|owned| owned.actor != actor)
+        {
+            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                "transferred workspace custody belongs to another successor".into(),
+            ));
+        }
         let mut bindings: Vec<_> = staged.sources.iter().cloned().map(Some).collect();
         bindings.extend(staged.dynamic_sources.iter().cloned());
         self.sources
             .adopt_replacement(&custody.sources, bindings)
             .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
-        self.worktree_custody = custody.worktree;
+        self.worktree_custody.replace(custody.worktree);
         self.retained_replacements = custody.retained;
         self.standing = ResidentStanding::Receiving(staged.receiver);
         self.committed = Some(CommittedActorState {

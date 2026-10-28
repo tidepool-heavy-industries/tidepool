@@ -1263,6 +1263,9 @@ def actor_terminal_retirement_test_cases(binary):
     tests = (
         "resident_actor::forest_shutdown_tests::resident_root_serial_owner_panic_retires_requests_without_shutdown",
         "resident_actor::provider_owner_tests::published_exit_is_visible_before_resident_metadata_retirement",
+        "resident_actor::replacement::tests::replacement_workspace_terminal_reaches_successor_after_stopped_loss",
+        "resident_actor::replacement::tests::refused_workspace_transfer_retains_predecessor_terminal_owner",
+        "resident_actor::replacement::tests::lost_successor_receiver_restores_transferred_workspace_without_predecessor_terminal",
     )
     env, resources, worker = compiler_service_test_inputs("exomonad-actor", "actor_terminal_retirement_tests")
     env["TIDEPOOL_KEEP_TEST_LOGS"] = "1"
@@ -1272,7 +1275,7 @@ def actor_terminal_retirement_test_cases(binary):
         f"    binary = {json.dumps(':' + binary)},",
         "    exact_tests = [", render_strings(tests, 8), "    ],",
         f"    expected_count = {len(tests)},",
-        "    jobs = 1,", "    timeout = 120,", "    test_rule_timeout_ms = 360000,",
+        "    jobs = 1,", "    timeout = 240,", "    test_rule_timeout_ms = 720000,",
         '    case_compiler_modes = {' + ", ".join(
             json.dumps(test) + ': "owned-resident"' for test in tests
         ) + "},",

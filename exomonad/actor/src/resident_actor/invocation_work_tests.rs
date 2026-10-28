@@ -1080,6 +1080,13 @@ pub(in crate::resident_actor) struct Fixture {
 }
 
 impl Fixture {
+    pub(in crate::resident_actor) async fn context_for(
+        &self,
+        actor: ActorRef,
+    ) -> Arc<KernelContext> {
+        self.directory.context(actor).await.unwrap().unwrap()
+    }
+
     pub(in crate::resident_actor) async fn assert_generation_compilers(
         &self,
         fence: &crate::resident_workbench::generation_admission::GenerationFence,

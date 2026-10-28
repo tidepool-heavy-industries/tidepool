@@ -1,8 +1,12 @@
 //! Refusal and cancellation preserve issued candidate custody.
 
 use super::*;
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tidepool_bridge_effects::{
+    WtBranchName, WtGitOid, WtWorktreeHandle, WtWorktreeId, WtWorktreeReceipt,
+};
 use tidepool_codegen::scope::ScopeId;
 use tidepool_repr::{Generation, SessionId};
 use tidepool_runtime::session::turn::{run_turn, BoundBinder, TurnRequest, TurnResult};
@@ -13,6 +17,304 @@ use tidepool_testing::effect_surface::TestEffectSurface;
 
 type Behavior = ResidentKernelBehavior<frunk::HNil, tidepool_mcp::CapturedOutput>;
 type Session = ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>;
+
+#[derive(Default)]
+struct TransferObservation {
+    binding_owner: Mutex<Option<ActorRef>>,
+    terminals: Mutex<Vec<(ActorRef, ActorTerminal)>>,
+    settlements: Mutex<Vec<(ActorRef, bool)>>,
+    transfer_calls: AtomicUsize,
+    refuse_transfer: AtomicBool,
+}
+
+struct ObservedWorkspaceCustody {
+    actor: ActorRef,
+    observation: Arc<TransferObservation>,
+    terminal: Mutex<Option<ActorTerminal>>,
+}
+
+impl crate::WorkspaceCustody for ObservedWorkspaceCustody {
+    fn transfer_to(
+        &self,
+        successor: ActorRef,
+    ) -> Result<Arc<dyn crate::WorkspaceCustody>, crate::WorkspaceAdmissionError> {
+        self.observation
+            .transfer_calls
+            .fetch_add(1, Ordering::Relaxed);
+        if self.observation.refuse_transfer.load(Ordering::Relaxed) {
+            return Err(crate::WorkspaceAdmissionError {
+                detail: "controlled workspace transfer refusal".into(),
+            });
+        }
+        let mut owner = self.observation.binding_owner.lock();
+        if *owner != Some(self.actor) {
+            return Err(crate::WorkspaceAdmissionError {
+                detail: "workspace binding has another owner".into(),
+            });
+        }
+        *owner = Some(successor);
+        Ok(Arc::new(Self {
+            actor: successor,
+            observation: self.observation.clone(),
+            terminal: Mutex::new(None),
+        }))
+    }
+
+    fn actor_stopped(&self, terminal: &ActorTerminal) {
+        let mut observed = self.terminal.lock();
+        if observed.is_none() {
+            *observed = Some(terminal.clone());
+            self.observation
+                .terminals
+                .lock()
+                .push((self.actor, terminal.clone()));
+        }
+    }
+
+    fn process_may_exist(&self) {
+        panic!("replacement workspace fixture has no native process");
+    }
+}
+
+impl Drop for ObservedWorkspaceCustody {
+    fn drop(&mut self) {
+        let mut owner = self.observation.binding_owner.lock();
+        if *owner == Some(self.actor) {
+            let completed = self
+                .terminal
+                .lock()
+                .as_ref()
+                .is_some_and(|terminal| terminal.kind == ActorExitKind::Completed);
+            self.observation
+                .settlements
+                .lock()
+                .push((self.actor, completed));
+            *owner = None;
+        }
+    }
+}
+
+async fn issue_workspace(
+    behavior: &mut Behavior,
+    actor: ActorRef,
+    refuse_transfer: bool,
+) -> Arc<TransferObservation> {
+    let observation = Arc::new(TransferObservation {
+        refuse_transfer: AtomicBool::new(refuse_transfer),
+        ..Default::default()
+    });
+    let installed = observation.clone();
+    behavior.prepared_workspace = Some(crate::PreparedWorkspaceAttachment::new(
+        WtWorktreeHandle {
+            handle_receipt: WtWorktreeReceipt {
+                tree_id: WtWorktreeId {
+                    raw: "replacement-workspace".into(),
+                },
+                cwd: "/fixture-replacement-workspace".into(),
+                branch: Some(WtBranchName {
+                    raw: "replacement-owner".into(),
+                }),
+                source_head: WtGitOid {
+                    raw: "0123456789012345678901234567890123456789".into(),
+                },
+                snapshot_ref: None,
+                created_at: 0,
+            },
+        },
+        move |owner| {
+            *installed.binding_owner.lock() = Some(owner);
+            Ok(Arc::new(ObservedWorkspaceCustody {
+                actor: owner,
+                observation: installed.clone(),
+                terminal: Mutex::new(None),
+            }))
+        },
+    ));
+    behavior
+        .install_prepared_workspace(actor)
+        .await
+        .expect("issued workspace uses ordinary resident installation owner");
+    observation
+}
+
+#[tokio::test]
+async fn replacement_workspace_terminal_reaches_successor_after_stopped_loss() {
+    let fixture = Fixture::compile_mode(true);
+    for lose_stopped in [false, true] {
+        let (mut behavior, owner) = fixture.behavior().await;
+        fixture.with_factory(&mut behavior, false);
+        let predecessor = owner.actor.identity();
+        let observation = issue_workspace(&mut behavior, predecessor, false).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        behavior.stopped_gate = Some((entered.clone(), release.clone()));
+        let (definition, _) = fixture
+            .definition(&behavior, behavior.descriptor.placement().session)
+            .await;
+        let successor = behavior
+            .environment
+            .compiler_lifecycle_scope(&owner.kernel)
+            .scope(behavior.prepare_successor(&owner.kernel, definition))
+            .await
+            .expect("real replacement preparation and workspace transfer");
+        let successor_context = owner.context_for(successor.identity()).await;
+        behavior
+            .transfer_replacement(&owner.kernel, &successor_context)
+            .expect("actual replacement custody delivery");
+        assert!(behavior.worktree_custody.is_empty());
+        let grant = owner
+            .kernel
+            .replacement_ingress_grant(successor.identity())
+            .await
+            .unwrap();
+        owner
+            .kernel
+            .lifecycle()
+            .transfer_backlog(VecDeque::new(), grant.clone())
+            .await
+            .unwrap();
+        successor
+            .lifecycle()
+            .activate_transferred_replacement(grant, false)
+            .await
+            .expect("real successor activation adopts workspace custody");
+        assert_eq!(observation.transfer_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *observation.binding_owner.lock(),
+            Some(successor.identity())
+        );
+        let shutdown = tokio::spawn({
+            let successor = successor.clone();
+            async move {
+                successor
+                    .shutdown(ActorTerminal::new(
+                        ActorExitKind::Completed,
+                        "successor done",
+                    ))
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("successor publishes terminal before stopped projection");
+        assert_eq!(
+            successor.terminal().get().unwrap().kind,
+            ActorExitKind::Completed
+        );
+        assert!(observation.terminals.lock().is_empty());
+        if lose_stopped {
+            successor.address().get_cell().kill();
+        } else {
+            release.notify_one();
+        }
+        let terminal = shutdown.await.unwrap().unwrap();
+        assert_eq!(terminal.kind, ActorExitKind::Completed);
+        successor
+            .address()
+            .get_cell()
+            .wait(Some(std::time::Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            observation.terminals.lock().as_slice(),
+            [(actor, observed)] if *actor == successor.identity() && observed.kind == ActorExitKind::Completed
+        ));
+        assert_eq!(
+            observation.settlements.lock().as_slice(),
+            &[(successor.identity(), true)]
+        );
+        drop(behavior);
+        owner.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn refused_workspace_transfer_retains_predecessor_terminal_owner() {
+    let fixture = Fixture::compile_mode(true);
+    let (mut behavior, owner) = fixture.behavior().await;
+    fixture.with_factory(&mut behavior, false);
+    let predecessor = owner.actor.identity();
+    let observation = issue_workspace(&mut behavior, predecessor, true).await;
+    let (definition, _) = fixture
+        .definition(&behavior, behavior.descriptor.placement().session)
+        .await;
+    let error = behavior
+        .environment
+        .compiler_lifecycle_scope(&owner.kernel)
+        .scope(behavior.prepare_successor(&owner.kernel, definition))
+        .await
+        .expect_err("controlled workspace transfer refuses before replacement commit");
+    assert!(error
+        .to_string()
+        .contains("controlled workspace transfer refusal"));
+    assert_eq!(observation.transfer_calls.load(Ordering::Relaxed), 1);
+    assert!(behavior.worktree_custody.for_actor(predecessor).is_some());
+    assert_eq!(*observation.binding_owner.lock(), Some(predecessor));
+    behavior.worktree_custody.observe_terminal(
+        predecessor,
+        &ActorTerminal::new(ActorExitKind::Completed, "predecessor retained"),
+    );
+    drop(behavior);
+    assert!(matches!(
+        observation.terminals.lock().as_slice(),
+        [(actor, observed)] if *actor == predecessor && observed.kind == ActorExitKind::Completed
+    ));
+    assert_eq!(
+        observation.settlements.lock().as_slice(),
+        &[(predecessor, true)]
+    );
+    owner.finish().await;
+}
+
+#[tokio::test]
+async fn lost_successor_receiver_restores_transferred_workspace_without_predecessor_terminal() {
+    let fixture = Fixture::compile_mode(true);
+    let (mut behavior, owner) = fixture.behavior().await;
+    fixture.with_factory(&mut behavior, false);
+    let predecessor = owner.actor.identity();
+    let observation = issue_workspace(&mut behavior, predecessor, false).await;
+    let (definition, _) = fixture
+        .definition(&behavior, behavior.descriptor.placement().session)
+        .await;
+    let successor = behavior
+        .environment
+        .compiler_lifecycle_scope(&owner.kernel)
+        .scope(behavior.prepare_successor(&owner.kernel, definition))
+        .await
+        .expect("real workspace transfer precedes custody delivery");
+    let successor_context = owner.context_for(successor.identity()).await;
+    assert!(behavior.worktree_custody.for_actor(predecessor).is_none());
+    assert!(behavior
+        .worktree_custody
+        .for_actor(successor.identity())
+        .is_some());
+    successor.address().get_cell().kill();
+    successor
+        .address()
+        .get_cell()
+        .wait(Some(std::time::Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let error = behavior
+        .transfer_replacement(&owner.kernel, &successor_context)
+        .expect_err("lost receiver refuses custody delivery");
+    assert!(error.to_string().contains("predecessor retains resources"));
+    assert!(behavior
+        .worktree_custody
+        .for_actor(successor.identity())
+        .is_some());
+    behavior.worktree_custody.observe_terminal(
+        predecessor,
+        &ActorTerminal::new(ActorExitKind::Completed, "predecessor stopped"),
+    );
+    assert!(observation.terminals.lock().is_empty());
+    drop(behavior);
+    assert_eq!(
+        observation.settlements.lock().as_slice(),
+        &[(successor.identity(), false)]
+    );
+    owner.finish().await;
+}
 
 struct Fixture {
     _root: tempfile::TempDir,

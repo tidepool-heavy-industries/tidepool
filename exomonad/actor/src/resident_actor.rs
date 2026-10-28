@@ -3138,6 +3138,47 @@ impl AdmittedTypedExit {
     }
 }
 
+#[derive(Clone, Default)]
+struct WorkspaceCustodyOwner(Arc<Mutex<Option<OwnedWorkspaceCustody>>>);
+
+struct OwnedWorkspaceCustody {
+    actor: ActorRef,
+    custody: Arc<dyn crate::WorkspaceCustody>,
+}
+
+impl WorkspaceCustodyOwner {
+    fn is_empty(&self) -> bool {
+        self.0.lock().is_none()
+    }
+
+    fn actor(&self) -> Option<ActorRef> {
+        self.0.lock().as_ref().map(|owned| owned.actor)
+    }
+
+    fn for_actor(&self, actor: ActorRef) -> Option<Arc<dyn crate::WorkspaceCustody>> {
+        self.0
+            .lock()
+            .as_ref()
+            .filter(|owned| owned.actor == actor)
+            .map(|owned| owned.custody.clone())
+    }
+
+    fn replace(&self, owned: Option<OwnedWorkspaceCustody>) {
+        let previous = std::mem::replace(&mut *self.0.lock(), owned);
+        drop(previous);
+    }
+
+    fn take(&self) -> Option<OwnedWorkspaceCustody> {
+        self.0.lock().take()
+    }
+
+    fn observe_terminal(&self, actor: ActorRef, terminal: &ActorTerminal) {
+        if let Some(custody) = self.for_actor(actor) {
+            custody.actor_stopped(terminal);
+        }
+    }
+}
+
 pub struct ResidentKernelBehavior<H, O> {
     replacement_transfer: Option<replacement::ReplacementTransfer>,
     retained_replacements: Vec<replacement::RetainedHandler>,
@@ -3166,8 +3207,7 @@ pub struct ResidentKernelBehavior<H, O> {
     static_source_count: usize,
     launch_worktrees: Vec<String>,
     prepared_workspace: Option<crate::PreparedWorkspaceAttachment>,
-    worktree_custody: Option<Arc<dyn crate::WorkspaceCustody>>,
-    abnormal_worktree_custody: Arc<Mutex<Option<Arc<dyn crate::WorkspaceCustody>>>>,
+    worktree_custody: WorkspaceCustodyOwner,
     #[cfg(test)]
     stopped_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     policy_installed: bool,
@@ -4214,8 +4254,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             static_source_count: 0,
             launch_worktrees,
             prepared_workspace: None,
-            worktree_custody: None,
-            abnormal_worktree_custody: Arc::default(),
+            worktree_custody: WorkspaceCustodyOwner::default(),
             #[cfg(test)]
             stopped_gate: None,
             policy_installed: false,
@@ -8363,7 +8402,7 @@ where
                                 fresh_context_seed: self.fresh_context_seed.clone(),
                                 spawn_admission: self.spawn_admission.clone(),
                                 launch_worktrees: self.launch_worktrees.clone(),
-                                worktree_custody: self.worktree_custody.clone(),
+                                worktree_custody: self.worktree_custody.for_actor(context.actor),
                                 capabilities: self.descriptor.capabilities().clone(),
                                 reasoning: self.descriptor.reasoning(),
                                 model: self.descriptor.model().cloned(),
@@ -9310,7 +9349,7 @@ where
             fresh_context_seed: self.fresh_context_seed.clone(),
             spawn_admission: self.spawn_admission.clone(),
             launch_worktrees: self.launch_worktrees.clone(),
-            worktree_custody: self.worktree_custody.clone(),
+            worktree_custody: self.worktree_custody.for_actor(context.actor),
             capabilities: self.descriptor.capabilities().clone(),
             reasoning: self.descriptor.reasoning(),
             model: self.descriptor.model().cloned(),
@@ -9407,6 +9446,38 @@ where
         result
     }
 
+    async fn install_prepared_workspace(
+        &mut self,
+        actor: ActorRef,
+    ) -> Result<(), ResidentActorWorkbenchError> {
+        match self.worktree_custody.actor() {
+            Some(owner) if owner != actor => {
+                return Err(ResidentActorWorkbenchError::ActorProtocol(
+                    "workspace custody belongs to another actor".into(),
+                ));
+            }
+            Some(_) => return Ok(()),
+            None => {}
+        }
+        if let Some(prepared) = self.prepared_workspace.take() {
+            let owner = self.worktree_custody.clone();
+            tidepool_runtime::spawn_blocking_in_span(move || {
+                let custody = prepared.install(actor)?;
+                owner.replace(Some(OwnedWorkspaceCustody { actor, custody }));
+                Ok::<(), crate::WorkspaceAdmissionError>(())
+            })
+            .await
+            .map_err(ResidentActorWorkbenchError::Join)?
+            .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(error.to_string()))?;
+        }
+        if self.worktree_custody.is_empty() && !self.launch_worktrees.is_empty() {
+            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                "workspace metadata requires an authorized prepared attachment".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn initialize_inner(
         &mut self,
         kernel: &KernelContext,
@@ -9426,25 +9497,7 @@ where
                 terminal,
             }));
         }
-        if self.worktree_custody.is_none() {
-            if let Some(prepared) = self.prepared_workspace.take() {
-                let actor = context.actor;
-                self.worktree_custody = Some(
-                    tidepool_runtime::spawn_blocking_in_span(move || prepared.install(actor))
-                        .await
-                        .map_err(ResidentActorWorkbenchError::Join)?
-                        .map_err(|error| {
-                            ResidentActorWorkbenchError::ActorProtocol(error.to_string())
-                        })?,
-                );
-                *self.abnormal_worktree_custody.lock() = self.worktree_custody.clone();
-            }
-        }
-        if self.worktree_custody.is_none() && !self.launch_worktrees.is_empty() {
-            return Err(ResidentActorWorkbenchError::ActorProtocol(
-                "workspace metadata requires an authorized prepared attachment".into(),
-            ));
-        }
+        self.install_prepared_workspace(context.actor).await?;
 
         if let Some(terminal) = kernel.requested_shutdown() {
             return Ok(InitializationPhase::Settled(KernelStep::Stop {
@@ -12242,13 +12295,11 @@ where
 {
     fn abnormal_retirement(&self) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
         let environment = self.environment.clone();
-        let worktree_custody = self.abnormal_worktree_custody.clone();
+        let worktree_custody = self.worktree_custody.clone();
         let installed_tools = self.installed_tools.clone();
         let spawn_admission = self.spawn_admission.clone();
         Box::new(move |actor, terminal| {
-            if let Some(custody) = worktree_custody.lock().take() {
-                custody.actor_stopped(&terminal);
-            }
+            worktree_custody.observe_terminal(actor, &terminal);
             if let Some(admission) = spawn_admission {
                 admission.fail(terminal.summary.clone());
             }
@@ -12305,9 +12356,12 @@ where
 
     fn activate_replacement<'a>(
         &'a mut self,
-        _kernel: &'a KernelContext,
+        kernel: &'a KernelContext,
     ) -> futures_util::future::BoxFuture<'a, Result<KernelStep<()>, KernelBehaviorError>> {
-        Box::pin(async move { self.activate_successor().map_err(Self::workbench_failure) })
+        Box::pin(async move {
+            self.activate_successor(kernel.identity())
+                .map_err(Self::workbench_failure)
+        })
     }
 
     fn source<'a>(
@@ -14119,9 +14173,8 @@ where
                 entered.notify_one();
                 release.notified().await;
             }
-            if let Some(custody) = &self.worktree_custody {
-                custody.actor_stopped(terminal);
-            }
+            self.worktree_custody
+                .observe_terminal(kernel.identity(), terminal);
             publish_request_retirement(
                 &self.environment.requests,
                 &self.environment.deployments,
