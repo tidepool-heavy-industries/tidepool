@@ -110,12 +110,36 @@ fn retired_observer_panic_preserves_resuspended_frame_for_explicit_abort() {
         1,
         "the panicking observer was restored away"
     );
+
+    let normal_events = Arc::new(Mutex::new(Vec::new()));
+    let normal_observed = normal_events.clone();
+    let next = resident.with_continuation_observer(
+        Arc::new(move |event| normal_observed.lock().push(event)),
+        |resident| {
+            resident
+                .resume_classified(unrelated.clone(), Ok::<i64, ()>(18), &mut |_| {})
+                .unwrap()
+        },
+    );
+    let next = suspended(next);
+    assert_eq!(
+        *normal_events.lock(),
+        vec![
+            ResidentContinuationEvent::Retired(unrelated.cont_id().to_owned()),
+            ResidentContinuationEvent::Parked(next.cont_id().to_owned()),
+        ]
+    );
+    assert!(resident.continuation_observer.is_none());
+    assert!(!resident.state.parked_ids().contains(&unrelated_id));
     assert!(matches!(
-        resident.abort(unrelated.cont_id(), "sibling cleanup".into()),
+        resident.abort(next.cont_id(), "sibling cleanup".into()),
         Err(ResidentError::Run(crate::RuntimeError::Jit(
             tidepool_effect::error::EffectError::Handler(_)
         )))
     ));
+    assert_eq!(normal_events.lock().len(), 2);
+    assert!(resident.state.parked_ids().is_empty());
+    assert!(resident.parked.is_empty());
 }
 
 #[test]

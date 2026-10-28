@@ -10917,7 +10917,6 @@ where
                 // A resume that re-suspended: the OLD hole is spent (the
                 // frame was consumed; a fresh frame parked under a FRESH id —
                 // ids are never reused) and the new one replaces it.
-                self.retire_resumed(resumed);
                 let cont_id = self.next_cont_id();
                 let hole = ResidentHole::mint(cont_id.clone(), &seed);
                 self.parked.push(ParkedContinuation {
@@ -10927,6 +10926,7 @@ where
                     seed,
                     resource_owners,
                 });
+                self.retire_resumed(resumed);
                 if let Some(observer) = &self.continuation_observer {
                     observer(ResidentContinuationEvent::Parked(cont_id.clone()));
                 }
@@ -10938,7 +10938,6 @@ where
                 }
             }
             ParkedRun::Deferred { id, request, work } => {
-                self.retire_resumed(resumed);
                 let cont_id = self.next_cont_id();
                 let hole = ResidentHole::mint(cont_id.clone(), &seed);
                 self.parked.push(ParkedContinuation {
@@ -10948,6 +10947,7 @@ where
                     seed,
                     resource_owners,
                 });
+                self.retire_resumed(resumed);
                 if let Some(observer) = &self.continuation_observer {
                     observer(ResidentContinuationEvent::Parked(cont_id.clone()));
                 }
