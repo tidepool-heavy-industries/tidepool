@@ -10,7 +10,7 @@ Earlier checkpoints and superseded handoffs remain in Git and retained evidence.
 
 Integration branch: `integration/g2-domain-runtime-20261023` in
 `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`.
-Latest tested joined source: `da3cd19cfff24cd7878efbed891a594f06dee750`.
+Latest tested joined source: `4e136c2a8c` (World candidate entry exclusion).
 Bounded phase and cleanup joins pass the checks recorded below. Complete Task 1.3,
 remaining owner migrations and release qualification remain open.
 The original dispatch base `331c7ad23745662803a35000eacf1f0753d9cbdd` committed
@@ -32,6 +32,7 @@ Implementation authorization remains in effect.
 | Typed operator admission and request construction | `cea4f8aaa3457967e7e69df9db58d5eebe62a61b` | Independent source review; worker library/test/CLI compile and seven controls pass; three joined HTTP/input controls pass |
 | Checkpoint custody, retained World admission and mixed Bash receipts | `f976c9734242650e98d38dbe6a42afacbb5b82f8` | Twelve native cases pass: abnormal actor retirement, both actual delayed-child histories, four initial World admission controls, Active-frontier refusal/retirement, HOST counter rollback and three release/cancellation controls. One Haskell mixed-Bash leaf passes all 20 internal scenarios, including fresh QQ/Command with source-less selected Text |
 | Abort frame-owner drain | `da3cd19cfff24cd7878efbed891a594f06dee750` | New raw-scope regression and actual actor armed-hole-drop consumer pass 2/2 on integration; worker new control plus three adjacent refusal/owner controls pass 4/4. The baseline regression fails its intended assertion before the repair |
+| World candidate entry exclusion | `4e136c2a8c` | Existing admission recipe leaf passes 1/1 in 97.38s, including three candidate-bearing selection refusals followed by successful preparation on the same admission. Baseline enters a deeper purpose check and fails; it does not establish candidate manifest IO or native coexistence. Independent exact-diff review accepted |
 
 Counts belong to those exact checkpoints, not a single accumulated release run.
 An earlier campaign retains one failed activation setup invocation using direct
