@@ -3132,16 +3132,16 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 (completed,counters,diagnostics) <- captureDiagnosticsWithCounters
                   [("world.cell.source_frontends.main:CarriedFreshSource",32)
                   ,("world.cell.prior_source_preparations",128)
-                  ,("phase_home.completed_prefix_missing.after_load.main:CarriedFreshSource",128)] (prepareWorldCell request)
+                  ,("phase_hydration.available_pre_knot_missing.main:CarriedFreshSource",128)] (prepareWorldCell request)
                 completions <- either (fail . (("carried source memo refused: " ++) . show)) pure completed
                   `onException` hPutStrLn stderr diagnostics
                 unless (length completions == 3
                     && fmap sum (capturedDiagnosticCounterValues counters "world.cell.source_frontends.main:CarriedFreshSource") == Just 1
                     && maybe False ((> 0) . sum) (capturedDiagnosticCounterValues counters "world.cell.prior_source_preparations"))
                   (fail ("carried source did not retain and reuse its completed source version: " ++ diagnostics))
-                missing <- maybe (fail "completed prefix did not report its ordinary source presence") pure
-                  (capturedDiagnosticCounterValues counters "phase_home.completed_prefix_missing.after_load.main:CarriedFreshSource")
-                unless (sum missing > 0) (fail "completed ordinary source never left the incoming phase HPT")
+                missing <- maybe (fail "completed prefix did not report its available ordinary source selection") pure
+                  (capturedDiagnosticCounterValues counters "phase_hydration.available_pre_knot_missing.main:CarriedFreshSource")
+                unless (sum missing > 0) (fail "completed ordinary source was not selected from an absent Available home")
                 selectedInputs <- maybe (fail "completed prefix observation lost its real World inputs") pure
                   (preparedCompilationWorldInputs (last completions))
                 let selected = worldCellSelectedInterfaces selectedInputs
@@ -3180,7 +3180,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 unless (any (\name -> occNameString (nameOccName name) == "FreshToken"
                     && fmap (moduleNameString . moduleName) (nameModule_maybe name) == Just "CarriedFreshSource") (Set.toList reached))
                   (fail "completed prefix main:Tidepool.Session.Lib.G142.retainedMemo did not force FreshToken(Int)")
-                hPutStrLn stderr ("completed prefix unfolding: main:Tidepool.Session.Lib.G142.retainedMemo -> main:CarriedFreshSource.FreshToken(Int); incoming HPT misses=" ++ show (sum missing))
+                hPutStrLn stderr ("completed prefix unfolding: main:Tidepool.Session.Lib.G142.retainedMemo -> main:CarriedFreshSource.FreshToken(Int); absent Available home selections=" ++ show (sum missing))
                 mapM_ (commitPreparedWorldDependencies request) completions
                 pure selected
               let changedRoot = memoRoot </> "changed-current-dependency"

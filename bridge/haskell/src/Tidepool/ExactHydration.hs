@@ -2023,8 +2023,7 @@ requireSameHydrationIssuer original next =
 -- or module spelling.
 advancePhaseHomeAuthority :: PhaseHomeAuthority -> HydratedExactInterfaces -> IO PhaseHomeAuthority
 advancePhaseHomeAuthority authority selected = do
-  requireSameHydrationIssuer (phaEnvironment authority) (heiEnvironment selected)
-  ordinary <- hydratedOrdinaryInterfaces selected
+  ordinary <- hydratedOrdinaryInterfaces (phaEnvironment authority) selected
   let admitted = foldr (\(_,home) -> Map.insert (moduleName (mi_module (hm_iface home)))
         (PhaseInstalledOrdinaryHome home)) (phaModuleHomes authority) ordinary
   pure authority {phaEnvironment=heiEnvironment selected,phaModuleHomes=admitted}
@@ -2032,8 +2031,9 @@ advancePhaseHomeAuthority authority selected = do
 -- A read-only projection of typed ordinary selections. This issues no phase
 -- preference: the compiler owner must admit a completed roster under its own
 -- current source and allocation guards. Captured Session products stay distinct.
-hydratedOrdinaryInterfaces :: HydratedExactInterfaces -> IO [(ExactIfaceArtifact,HomeModInfo)]
-hydratedOrdinaryInterfaces HydratedExactInterfaces {heiClosure=HydratedInterfaceClosure rows,heiPhaseHomes=homes} =
+hydratedOrdinaryInterfaces :: HscEnv -> HydratedExactInterfaces -> IO [(ExactIfaceArtifact,HomeModInfo)]
+hydratedOrdinaryInterfaces environment selected@HydratedExactInterfaces {heiClosure=HydratedInterfaceClosure rows,heiPhaseHomes=homes} = do
+  requireSameHydrationIssuer environment (heiEnvironment selected)
   foldM step [] (Map.toAscList rows)
   where
     step selected (key,(VerifiedHydratedInterface artifact compiler _ _,_)) = do

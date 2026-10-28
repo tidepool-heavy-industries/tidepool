@@ -3696,9 +3696,12 @@ restoreWorldCellPrefixHomes environment (WorldCellPrefix _ prefixHomes _ _ _ _ _
     restore current home = do
       let owner = mi_module (hm_iface home)
       unless (moduleUnit owner == homeUnitAsUnit (hsc_home_unit current)) (throwIO WorldCellCorrupt)
-      forM_ (lookupHpt (hsc_HPT current) (moduleName owner)) $ \existing ->
-        unless (sameWorldCellHome existing home) (throwIO WorldCellCorrupt)
-      pure (hscUpdateHPT (\table -> addToHpt table (moduleName owner) home) current)
+      selected <- case lookupHpt (hsc_HPT current) (moduleName owner) of
+        Nothing -> pure home
+        Just existing -> do
+          unless (sameWorldCellHome existing home) (throwIO WorldCellCorrupt)
+          pure home {hm_linkable=hm_linkable existing}
+      pure (hscUpdateHPT (\table -> addToHpt table (moduleName owner) selected) current)
 
 sameWorldCellHome :: HomeModInfo -> HomeModInfo -> Bool
 sameWorldCellHome left right = mi_module (hm_iface left) == mi_module (hm_iface right)
@@ -3790,8 +3793,9 @@ worldCellPrefixLexicalDemand observation@(SourceGraphObservation observedGraph _
 restoreWorldCellPrefixForPhase :: CycleInterfaceViews -> SourceGraphObservation -> WorldImportBasis -> ModSummary
   -> WorldCellPrefix -> PhaseHomeAuthority -> IO (PhaseHomeAuthority,HydratedExactInterfaces)
 restoreWorldCellPrefixForPhase views observation basis summary prefix@(WorldCellPrefix _ prefixHomes _ _ _ _ _ _) authority = do
-  let captured = prefixHydratedInputs prefixHomes
-  support <- restoreCompletedInterfaceInputsForPhase authority captured
+  support <- case prefixHomes of
+    EmptyPrefixHomes -> restoreCompletedInterfaceInputsForPhase authority emptyHydratedInterfaceClosure
+    CompletedPrefixHomes selected -> restoreHydratedInterfacePhase authority selected
   advanced <- advancePhaseHomeAuthority authority support
   demand <- worldCellPrefixLexicalDemand observation basis summary (phaEnvironment advanced) prefix
   case demand of
@@ -5229,6 +5233,8 @@ data LoadHomeRestorePhase
   = MakeModuleFrontend !ModSummary
   | CheckedModuleFrontend !ModSummary
   | AfterLoadBarrier
+
+data OrdinaryHomeAdmission = CurrentSourceAdmission | CompletedPrefixAdmission
 
 -- One closed plan retains the actual phase regime and ordered result inputs.
 data PhaseEnvironmentPlan = PhaseEnvironmentPlan
@@ -7120,12 +7126,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       [ms_mod summary | ModuleNode _ summary <- mgModSummaries' loadGraph, freshSource summary]))
     beforeLoad <- getSession
     let canonicalHomes = Map.fromList
-          [(ms_mod summary,canonicalOriginalHome input) | summary <- Map.elems canonicalViews
+          [(ms_mod summary,canonicalOriginalHome input) | summary <- sourceOrder
             , Just input <- [canonicalOriginalFor summary]]
         selectedLoadHomes = Map.union (Map.fromList
           [(mi_module (hm_iface home),home) | home <- eltsHpt (hsc_HPT beforeLoad)
             , mi_module (hm_iface home) `Map.member` validatedMemo
-                || mi_module (hm_iface home) `Map.member` canonicalHomes]) canonicalHomes
+                || mi_module (hm_iface home) `Map.member` canonicalViews]) canonicalHomes
         freshIngress summary = case Map.lookup (ms_mod summary) selectedLoadHomes of
           Just home -> pure (Left home)
           Nothing -> do
@@ -7180,7 +7186,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 [(moduleName owner,home) | (owner,home) <- Map.toAscList selectedLoadHomes
                   , moduleName owner `Map.notMember` acceptedCandidates]
           in Map.union finalizedByName memoByName
-        restoreAuthoritativeHomeAndClassify phase (environment,homes) (name,home) = do
+        restoreAuthoritativeHomeAndClassify admission phase (environment,homes) (name,home) = do
           let iface = hm_iface home
               owner = mi_module iface
               summaries = Map.findWithDefault [] owner ordinarySourceSummaries
@@ -7189,10 +7195,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               installed selected = pure (install selected, Map.insert name (PhaseInstalledOrdinaryHome selected) homes)
           unless (name == moduleName owner && mi_hsc_src iface == HsSrcFile
               && moduleUnit owner == homeUnitAsUnit (hsc_home_unit environment)
-              && (not (pvWorldOnly completedVariant) || length summaries == 1)) (refuseHome ("metadata." ++ phaseLabel phase) owner)
+              && (case admission of
+                CurrentSourceAdmission -> not (pvWorldOnly completedVariant) || length summaries == 1
+                CompletedPrefixAdmission -> True)) (refuseHome ("metadata." ++ phaseLabel phase) owner)
           case lookupHpt (hsc_HPT environment) name of
             Nothing -> case phase of
-              AfterLoadBarrier -> installed home
+              AfterLoadBarrier | CurrentSourceAdmission <- admission -> installed home
               _ | owner `Set.member` sourceDependentOwners -> pure (environment,homes)
                 | otherwise -> pure (environment,Map.insert name
                     (PhaseAvailableOrdinaryHome home {hm_linkable=emptyHomeModInfoLinkable}) homes)
@@ -7209,17 +7217,14 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     else home {hm_linkable=hm_linkable previous})
                 _ -> refuseHome ("source_kind." ++ phaseLabel phase) owner
         issuePhaseHomeAuthority completed phase environment = do
-          forM_ (case pepRegime plan of
-              WorldPhaseEnvironment world -> case wmpOperation world of
-                WorldCellSource _ _ (WorldCellPrefix _ (CompletedPrefixHomes selected) _ _ _ _ _ _) _ _ _ -> Just selected
-                _ -> Nothing
-              _ -> Nothing) $ \selected -> do
-            eligible <- hydratedOrdinaryInterfaces selected
-            forM_ eligible $ \(artifact,_) -> emitCount timing
-              ("phase_home.completed_prefix_missing." ++ phaseLabel phase ++ "." ++ exactUnit artifact ++ ":" ++ exactModule artifact)
-              (if isNothing (lookupHpt (hsc_HPT environment) (mkModuleName (exactModule artifact))) then 1 else 0)
+          completedPrefix <- case pepRegime plan of
+            WorldPhaseEnvironment world -> case wmpOperation world of
+              WorldCellSource _ _ (WorldCellPrefix _ (CompletedPrefixHomes selected) _ _ _ _ _ _) _ _ _ ->
+                hydratedOrdinaryInterfaces environment selected
+              _ -> pure []
+            _ -> pure []
           let authoritative = authoritativeHomesFor completed
-          (restored,homes) <- foldM (restoreAuthoritativeHomeAndClassify phase)
+          (restored,homes) <- foldM (restoreAuthoritativeHomeAndClassify CurrentSourceAdmission phase)
             (environment,Map.empty) (Map.toAscList authoritative)
           postLoadHomes <- readIORef admittedPostLoadHomesRef
           let restorePostLoadHome (current,known) (name,home) = do
@@ -7284,18 +7289,39 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                               pure (if mkNodeKey (ModuleNode [] loaded) `Set.member` loadNodes
                                 then Map.insert name (PhaseInstalledOrdinaryHome previous) known else known)
                         _ -> refuseHome ("source_kind." ++ phaseLabel phase) owner
-          selectedHomes <- foldM classifySourceDependent admittedHomes (Set.toAscList sourceDependentOwners)
-          forM_ (eltsHpt (hsc_HPT validated)) $ \home ->
+          currentHomes <- foldM classifySourceDependent admittedHomes (Set.toAscList sourceDependentOwners)
+          let admitPrefixHome (current,known) (artifact,home) = do
+                let iface = hm_iface home
+                    owner = mi_module iface
+                    name = moduleName owner
+                    retainCurrent active = do
+                      unless (sameWorldCellHome active home) (refuseHome ("prefix_conflict." ++ phaseLabel phase) owner)
+                      pure (current,known)
+                unless (owner == mkModule (stringToUnit (exactUnit artifact)) (mkModuleName (exactModule artifact))
+                    && moduleUnit owner == homeUnitAsUnit (hsc_home_unit current))
+                  (refuseHome ("prefix_owner." ++ phaseLabel phase) owner)
+                case Map.lookup name known of
+                  Just (PhaseInstalledOrdinaryHome active) -> retainCurrent active
+                  Just (PhaseAvailableOrdinaryHome active) -> retainCurrent active
+                  Just (PhaseBootHome boot) -> do
+                    unless (mi_module (hm_iface boot) == owner && makeBootOwned phase owner
+                        && mi_iface_hash (mi_final_exts (hm_iface boot)) /= fingerprint0)
+                      (refuseHome ("prefix_boot." ++ phaseLabel phase) owner)
+                    pure (current,known)
+                  Nothing -> restoreAuthoritativeHomeAndClassify CompletedPrefixAdmission phase
+                    (current,known) (name,home)
+          (settled,selectedHomes) <- foldM admitPrefixHome (validated,currentHomes) completedPrefix
+          forM_ (eltsHpt (hsc_HPT settled)) $ \home ->
             when (moduleName (mi_module (hm_iface home)) `Map.notMember` selectedHomes
                 && mi_hsc_src (hm_iface home) /= HsSrcFile) (refuseHome ("unselected_boot." ++ phaseLabel phase) (mi_module (hm_iface home)))
           let directOrdinary summary = Set.fromList
-                [mkModule (homeUnitAsUnit (hsc_home_unit validated)) (unLoc imp)
+                [mkModule (homeUnitAsUnit (hsc_home_unit settled)) (unLoc imp)
                   | (_,imp) <- ms_textual_imps summary]
               imports = case phase of
                 MakeModuleFrontend summary -> directOrdinary summary
                 CheckedModuleFrontend summary -> directOrdinary summary
                 AfterLoadBarrier -> Set.empty
-          pure (PhaseHomeAuthority validated selectedHomes imports)
+          pure (PhaseHomeAuthority settled selectedHomes imports)
         beforeModule phase summary = do
           completed <- liftIO (readIORef finalizedModulesRef)
           let restorationPhase = phase summary
