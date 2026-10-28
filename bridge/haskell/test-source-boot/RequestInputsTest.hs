@@ -49,7 +49,7 @@ import GHC.IO.Encoding.Types (BufferCodec(BufferCodec), TextEncoding(TextEncodin
 import System.Timeout (timeout)
 import Test.QuickCheck
 import Test.QuickCheck.Random (mkQCGen)
-import GHC.Driver.Env (HscEnv(..), hsc_HPT)
+import GHC.Driver.Env (HscEnv(..), hsc_HPT, hscUpdateHPT)
 import GHC (getSession, setSession
   , Ghc, GhcPs, ParsedModule(..), Target(..), guessTarget, setTargets, depanal, parseModule
   , ms_mod_name, ms_hspp_opts, ms_textual_imps, ms_srcimps)
@@ -63,6 +63,7 @@ import GHC.Parser.Annotation (getLocA)
 import GHC.LanguageExtensions.Type (Extension(ImplicitPrelude))
 import GHC.Hs (HsModule(..), ImportDecl(..), ImportDeclQualifiedStyle(..), ImportListInterpretation(..), IE(..), IEWrappedName(..))
 import GHC.Types.Name.Reader (rdrNameOcc)
+import GHC.Types.Name.Cache (NameCache(..))
 import GHC.Types.SrcLoc (GenLocated(..), SrcSpan(..), mkRealSrcLoc, unLoc, getLoc, getBufSpan)
 import GHC.Unit.Module.Graph (ModuleGraphNode(..), mgModSummaries')
 import GHC.Data.ShortText qualified as PackageText
@@ -85,14 +86,14 @@ import GHC.Core.FVs (exprSomeFreeVars)
 import GHC.Unit.Module.ModGuts (cg_binds)
 import GHC.Unit.Module.Location (ml_hs_file)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
-import GHC.Builtin.Types (intTy)
+import GHC.Builtin.Types (intTy, boolTy)
 import GHC.Types.Var (varName, isId)
 import GHC.Types.Id (realIdUnfolding, isDataConWorkId_maybe)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Types.Name (nameModule_maybe, nameOccName)
 import GHC.Types.Name.Set (allUses, elemNameSet)
 import GHC.Types.Name.Occurrence (occNameString)
-import GHC.Unit.Home.ModInfo (lookupHpt, hm_details, hm_iface)
+import GHC.Unit.Home.ModInfo (lookupHpt, addToHpt, hm_details, hm_iface)
 import GHC.Unit.Module.ModIface (mi_exports, mi_module)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Driver.Session (DynFlags, importPaths, xopt)
@@ -112,7 +113,8 @@ import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..) )
 import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifact(..), hydrateExactScope
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
-  , generatedTypedSegmentRecipeWithImportRendering, hydratedExactInterfaces, hydratedInterfaceProduct)
+  , generatedTypedSegmentRecipeWithImportRendering, hydratedExactInterfaces, hydratedInterfaceProduct
+  , hydratedExactEnvironment, bindHydratedInterfacePhase, InterfaceInputFailure(..))
 import Tidepool.DeclarationJoin (DeclarationExport(..), ExportIdentity(..), interfaceExports, encodeDeclarationExports, normalizeDeclarationExports)
 import Tidepool.ExactScope
   ( ExactScope, SourceSelectedOriginals(..), scopeManifestPath, scopeRequestSha256
@@ -147,7 +149,7 @@ import Tidepool.ExtractRequest
 import Tidepool.TypedSegment (typedSegmentPlanItems, TypedItemPlan(..), TypedItemBody(..))
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), CompilePurpose(..), pprPipelineResult, prHscEnv, runPipelineSessionSelected
-  , scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
+  , scopedCompile, scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
   , completedCompilerWorldStage, CompilerRecoveryCaches(..), withCompiledWorldStage
   , completedCompilerResult, completedCompilerWorldCompletion, worldCompilerCompletionInputs
   , worldCellExactImports, worldCellTypeInterfaces, worldCellSelectedInterfaces, worldCellSourceSelection, pprOriginalBindings, pprOriginalReferences
@@ -3126,7 +3128,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     (BS.replicate 32 24) 141 [(0,PlannedPrologue 141),(1,PlannedDeclaration 142),(2,PlannedBind 143)]
                     directory (directory </> "prepared.cbor")
               args <- decodeWorldArgs [WorldCellPrepare question]
-              (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
+              selectedPrefix <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
                 (completed,counters,diagnostics) <- captureDiagnosticsWithCounters
                   [("world.cell.source_frontends.main:CarriedFreshSource",32)
                   ,("world.cell.prior_source_preparations",128)
@@ -3180,6 +3182,45 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   (fail "completed prefix main:Tidepool.Session.Lib.G142.retainedMemo did not force FreshToken(Int)")
                 hPutStrLn stderr ("completed prefix unfolding: main:Tidepool.Session.Lib.G142.retainedMemo -> main:CarriedFreshSource.FreshToken(Int); incoming HPT misses=" ++ show (sum missing))
                 mapM_ (commitPreparedWorldDependencies request) completions
+                pure selected
+              let changedRoot = memoRoot </> "changed-current-dependency"
+                  changedPath = changedRoot </> "CarriedFreshSource.hs"
+              createDirectory changedRoot
+              writeFile changedPath (unlines
+                ["module CarriedFreshSource where","data FreshToken = FreshToken Bool"
+                ,"freshCall :: Int -> FreshToken","freshCall value = FreshToken (value > 0)"
+                ,"freshResult :: FreshToken -> Int","freshResult (FreshToken value) = if value then 1 else 0"
+                ,"result :: Int","result = freshResult (freshCall 7)"])
+              changed <- scopedCompile compiler (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+                Nothing changedPath [changedRoot] Nothing
+              let originalEnvironment = hydratedExactEnvironment selectedPrefix
+                  changedEnvironment = prHscEnv (pprPipelineResult changed)
+                  issuer environment = (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment))
+              unless (issuer originalEnvironment == issuer changedEnvironment)
+                (fail "crossed CarriedFreshSource dependency was not produced in the same compiler NameCache")
+              actual <- maybe (fail "changed current dependency lacks main:CarriedFreshSource") pure
+                (lookupHpt (hsc_HPT changedEnvironment) (mkModuleName "CarriedFreshSource"))
+              unless (mi_module (hm_iface actual) == mkModule (stringToUnit "main") (mkModuleName "CarriedFreshSource"))
+                (fail "changed current dependency has another full compiler owner")
+              case [constructor | tycon <- typeEnvTyCons (md_types (hm_details actual))
+                  , occNameString (nameOccName (tyConName tycon)) == "FreshToken"
+                  , constructor <- tyConDataCons tycon] of
+                [constructor] -> unless (case map scaledThing (dataConOrigArgTys constructor) of
+                    [field] -> eqType field boolTy
+                    _ -> False)
+                  (fail "genuine changed main:CarriedFreshSource.FreshToken did not expose a Bool field")
+                _ -> fail "genuine changed main:CarriedFreshSource.FreshToken lacks one constructor"
+              -- A controlled crossing of two genuine produced dependencies.
+              -- It does not assert that this environment is issued by SOURCE.
+              _ <- bindHydratedInterfacePhase selectedPrefix originalEnvironment
+              let crossed = hscUpdateHPT (\table -> addToHpt table (mkModuleName "CarriedFreshSource") actual)
+                    originalEnvironment
+              refused <- try (bindHydratedInterfacePhase selectedPrefix crossed)
+              case refused of
+                Left (InterfacePhaseHomeConflict ("main","CarriedFreshSource")) -> pure ()
+                Left failure -> fail ("changed current dependency lost its typed conflict: " ++ show (failure :: InterfaceInputFailure))
+                Right _ -> fail "completed prefix accepted a genuine competing Bool dependency for FreshToken(Int)"
+              hPutStrLn stderr "completed prefix crossed dependency: unchanged selected context accepted; genuine main:CarriedFreshSource.FreshToken(Bool) refused"
           -- The same text is newly authored in this second World. It must not
           -- borrow the carried import's source-less privilege.
           authored <- lexical [] parcel
