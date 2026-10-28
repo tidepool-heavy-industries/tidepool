@@ -741,13 +741,76 @@ struct VisibleWorldBindingAdvance {
 // independently materialized exact semantic row plus its original issuer.
 // Compiler generation comes from that retained row owner; SessionVarId remains
 // an independent runtime identity and never supplies a compiler generation.
-type WorldBindingSnapshotFact = (
+// Preserve this nested sequence at the persistence edge: changing it changes
+// binding CIDs and the World identities that include them.
+type WorldBindingSnapshotWire = (
     (String, String, String, String, Option<String>),
     u64,
     u64,
     u64,
     cid::Cid,
 );
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorldBindingSnapshotFact {
+    symbol: tidepool_repr::execution_schema::SymbolIdentity,
+    session_var: u64,
+    defining_scope: u64,
+    generation: u64,
+    row: cid::Cid,
+}
+
+impl serde::Serialize for WorldBindingSnapshotFact {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let symbol = &self.symbol;
+        let wire = (
+            (
+                &symbol.unit,
+                &symbol.module,
+                &symbol.namespace,
+                &symbol.occurrence,
+                &symbol.record_parent,
+            ),
+            self.session_var,
+            self.defining_scope,
+            self.generation,
+            &self.row,
+        );
+        serde::Serialize::serialize(&wire, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for WorldBindingSnapshotFact {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (symbol, session_var, defining_scope, generation, row) =
+            <WorldBindingSnapshotWire as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(Self {
+            symbol: tidepool_repr::execution_schema::SymbolIdentity {
+                unit: symbol.0,
+                module: symbol.1,
+                namespace: symbol.2,
+                occurrence: symbol.3,
+                record_parent: symbol.4,
+            },
+            session_var,
+            defining_scope,
+            generation,
+            row,
+        })
+    }
+}
+
+impl WorldBindingSnapshotFact {
+    fn from_binding(binding: &WorldBindingFact, row: cid::Cid) -> Self {
+        Self {
+            symbol: binding.symbol.clone(),
+            session_var: binding.session_var.raw(),
+            defining_scope: binding.defining_scope,
+            generation: binding.row.owner().gen.0,
+            row,
+        }
+    }
+}
 
 impl VisibleWorldBindings {
     /// Charge borrowed metadata before cloning it. Callers can feed the actual
@@ -1010,22 +1073,9 @@ impl VisibleWorldBindings {
             let row = rows.get(&entry.row.owner().module_name()).ok_or_else(|| {
                 source_failure("current compiler binding lacks its exact materialized row")
             })?;
-            let symbol = &entry.symbol;
             facts.insert(
                 occurrence.clone(),
-                (
-                    (
-                        symbol.unit.clone(),
-                        symbol.module.clone(),
-                        symbol.namespace.clone(),
-                        symbol.occurrence.clone(),
-                        symbol.record_parent.clone(),
-                    ),
-                    entry.session_var.raw(),
-                    entry.defining_scope,
-                    entry.row.owner().gen.0,
-                    *row,
-                ),
+                WorldBindingSnapshotFact::from_binding(entry, *row),
             );
         }
         Ok(facts)
@@ -1618,9 +1668,9 @@ impl CompilerWorldRestoration {
             .iter()
             .map(|(occurrence, fact)| WorldBindingName {
                 occurrence: occurrence.clone(),
-                unit: fact.0 .0.clone(),
-                module: fact.0 .1.clone(),
-                namespace: fact.0 .2.clone(),
+                unit: fact.symbol.unit.clone(),
+                module: fact.symbol.module.clone(),
+                namespace: fact.symbol.namespace.clone(),
             })
     }
 }
@@ -3018,24 +3068,12 @@ impl CompilerWorld {
                 facts.remove(&occurrence);
                 continue;
             };
-            let symbol = &fact.symbol;
+            let row = *row_roots
+                .get(&fact.row.owner().module_name())
+                .ok_or_else(|| source_failure("captured binder lacks its row root"))?;
             facts.insert(
                 occurrence,
-                (
-                    (
-                        symbol.unit.clone(),
-                        symbol.module.clone(),
-                        symbol.namespace.clone(),
-                        symbol.occurrence.clone(),
-                        symbol.record_parent.clone(),
-                    ),
-                    fact.session_var.raw(),
-                    fact.defining_scope,
-                    fact.row.owner().gen.0,
-                    *row_roots
-                        .get(&fact.row.owner().module_name())
-                        .ok_or_else(|| source_failure("captured binder lacks its row root"))?,
-                ),
+                WorldBindingSnapshotFact::from_binding(fact, row),
             );
         }
         let bindings = materializer
@@ -4576,7 +4614,7 @@ fn world_value_transport_fixture_rows(
         let mut seen = BTreeSet::new();
         let mut expected = BTreeMap::<ArtifactBinding, u64>::new();
         for (occurrence, fact) in &restoration.inputs.bindings.entries {
-            let cid = restoration.bindings.facts().get(occurrence).unwrap().4;
+            let cid = restoration.bindings.facts().get(occurrence).unwrap().row;
             if seen.insert(cid) {
                 for binding in fact.row.type_product().dependencies().keys() {
                     *expected.entry(*binding).or_default() += 1;
@@ -4598,6 +4636,7 @@ fn world_value_transport_fixture_rows(
             restoration.compiler_input_identity
         );
         assert_eq!(cold.bindings.facts(), restoration.bindings.facts());
+        assert_eq!(cold.bindings.root(), restoration.bindings.root());
         assert_eq!(
             cold.dependency_rows
                 .iter()
@@ -4608,10 +4647,22 @@ fn world_value_transport_fixture_rows(
         Ok(())
     };
     assert_census(&initial)?;
-    let left = initial.restoration.bindings.facts().get("left").unwrap().4;
+    let left = initial
+        .restoration
+        .bindings
+        .facts()
+        .get("left")
+        .unwrap()
+        .row;
     assert_eq!(
         left,
-        initial.restoration.bindings.facts().get("right").unwrap().4,
+        initial
+            .restoration
+            .bindings
+            .facts()
+            .get("right")
+            .unwrap()
+            .row,
         "alias premise requires identical row CID"
     );
     assert!(initial
@@ -4651,7 +4702,13 @@ fn world_value_transport_fixture_rows(
     )?;
     assert_ne!(
         left,
-        added.restoration.bindings.facts().get("second").unwrap().4
+        added
+            .restoration
+            .bindings
+            .facts()
+            .get("second")
+            .unwrap()
+            .row
     );
     for binding in &shared {
         assert_eq!(
@@ -4728,7 +4785,7 @@ fn world_value_transport_fixture_rows(
             .facts()
             .get("renamed")
             .unwrap()
-            .4
+            .row
     );
     current = retain_step("same-cid-replacement", renamed)?;
     let lexical = current
@@ -7468,7 +7525,7 @@ fn link_world_stage_inputs(
                     actual.session_var,
                     actual.defining_scope,
                     actual.row.owner().gen.0,
-                ) || seal.cid != expected.4
+                ) || seal.cid != expected.row
                 {
                     return Err(world_response_error(
                         CompilerResponseRejection::ProvenanceMismatch,
@@ -9939,6 +9996,53 @@ mod answer_tests {
     }
 
     #[test]
+    fn world_binding_snapshot_preserves_nested_wire_bytes_and_cid() {
+        use cid::multihash::Multihash;
+
+        let row = cid::Cid::new_v1(0x71, Multihash::<64>::wrap(0x12, &[47; 32]).unwrap());
+        for record_parent in [None, Some("Parent.E".to_owned())] {
+            let old: WorldBindingSnapshotWire = (
+                (
+                    "unit-a".into(),
+                    "Module.B".into(),
+                    "namespace-c".into(),
+                    "occurrence-d".into(),
+                    record_parent.clone(),
+                ),
+                11,
+                22,
+                33,
+                row,
+            );
+            let named = WorldBindingSnapshotFact {
+                symbol: tidepool_repr::execution_schema::SymbolIdentity {
+                    unit: "unit-a".into(),
+                    module: "Module.B".into(),
+                    namespace: "namespace-c".into(),
+                    occurrence: "occurrence-d".into(),
+                    record_parent,
+                },
+                session_var: 11,
+                defining_scope: 22,
+                generation: 33,
+                row,
+            };
+            let old_bytes = fvm_ipld_encoding::to_vec(&old).unwrap();
+            assert_eq!(fvm_ipld_encoding::to_vec(&named).unwrap(), old_bytes);
+            assert_eq!(
+                fvm_ipld_encoding::from_slice::<WorldBindingSnapshotFact>(&old_bytes).unwrap(),
+                named
+            );
+            let store = fvm_ipld_blockstore::MemoryBlockstore::new();
+            let mut materializer = Materializer::new(&store);
+            assert_eq!(
+                materializer.materialize_value(&old).unwrap(),
+                materializer.materialize_value(&named).unwrap(),
+            );
+        }
+    }
+
+    #[test]
     fn cold_visibility_rejects_oversize_before_clone_or_allocation() {
         assert!(binding_metadata_bound([usize::MAX; 5], 0).is_err());
         assert!(binding_metadata_bound([0; 5], usize::MAX).is_err());
@@ -9981,25 +10085,34 @@ mod answer_tests {
         let mut bound = 128 + row_bound;
         for index in 0..128 {
             let occurrence = format!("alias{index}");
-            let symbol = (
-                "main".to_owned(),
-                "Original.Defining".to_owned(),
-                "value".to_owned(),
-                "original".to_owned(),
-                Some("Parent".to_owned()),
-            );
+            let symbol = tidepool_repr::execution_schema::SymbolIdentity {
+                unit: "main".into(),
+                module: "Original.Defining".into(),
+                namespace: "value".into(),
+                occurrence: "original".into(),
+                record_parent: Some("Parent".into()),
+            };
             bound += binding_metadata_bound(
                 [
                     occurrence.len(),
-                    symbol.0.len(),
-                    symbol.1.len(),
-                    symbol.2.len(),
-                    symbol.3.len(),
+                    symbol.unit.len(),
+                    symbol.module.len(),
+                    symbol.namespace.len(),
+                    symbol.occurrence.len(),
                 ],
-                symbol.4.as_ref().unwrap().len(),
+                symbol.record_parent.as_ref().unwrap().len(),
             )
             .unwrap();
-            facts.insert(occurrence, (symbol, index, index, index, row));
+            facts.insert(
+                occurrence,
+                WorldBindingSnapshotFact {
+                    symbol,
+                    session_var: index,
+                    defining_scope: index,
+                    generation: index,
+                    row,
+                },
+            );
         }
         materializer.materialize_map(None, &facts).unwrap();
         let staged = materializer.finish().unwrap();
