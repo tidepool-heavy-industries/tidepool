@@ -3029,20 +3029,74 @@ struct QuarantinedSlot {
     prior: Option<Box<FrontendError>>,
 }
 
-/// Failed daemon shutdown retains every exact child/namespace/grant owner.
-/// Dropping this explicit outcome uses Worker's bounded retirement policy;
-/// neither disposal nor a failed observation is a cleanup acknowledgement.
-pub struct RetainedDaemonWorkers(Vec<QuarantinedSlot>);
+struct RetainedAdmission {
+    _resource_permit: ResourcePermit,
+    _admission_permit: Option<AdmissionPermit>,
+}
+
+/// Failed daemon shutdown retains the actual child, namespace and grants.
+/// Disposal retries exact retirement. Unconfirmed children and their enclosing
+/// grants remain retained for this process's lifetime, never reused as capacity.
+pub struct RetainedDaemonWorkers {
+    workers: Vec<QuarantinedSlot>,
+    admissions: Vec<RetainedAdmission>,
+}
+
+impl RetainedDaemonWorkers {
+    fn new(workers: Vec<QuarantinedSlot>) -> Self {
+        Self {
+            workers,
+            admissions: Vec::new(),
+        }
+    }
+
+    fn retain_admission(
+        &mut self,
+        resource_permit: ResourcePermit,
+        admission_permit: Option<AdmissionPermit>,
+    ) {
+        self.admissions.push(RetainedAdmission {
+            _resource_permit: resource_permit,
+            _admission_permit: admission_permit,
+        });
+    }
+}
 
 impl std::fmt::Debug for RetainedDaemonWorkers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list()
             .entries(
-                self.0
+                self.workers
                     .iter()
                     .map(|slot| (slot.worker.child.id(), &slot.retirement, &slot.prior)),
             )
             .finish()
+    }
+}
+
+impl Drop for RetainedDaemonWorkers {
+    fn drop(&mut self) {
+        let mut unresolved = Vec::new();
+        for mut owner in std::mem::take(&mut self.workers) {
+            let observed = owner.worker.abort();
+            if matches!(
+                observed.worker,
+                crate::CompilerWorkerRetirement::WaitUnconfirmed(_)
+            ) {
+                unresolved.push(owner);
+            }
+        }
+        if !unresolved.is_empty() {
+            let retained = Self {
+                workers: unresolved,
+                admissions: std::mem::take(&mut self.admissions),
+            };
+            tracing::warn!(workers = ?retained,
+                "retaining unconfirmed compiler owners and grants for process lifetime");
+            // Drop cannot return an unresolved owner. Preserve the same actual
+            // children, scratch and permits rather than release live capacity.
+            std::mem::forget(retained);
+        }
     }
 }
 
@@ -3393,7 +3447,16 @@ fn serve_workers(
                             retire.store(true, Ordering::Release);
                             break;
                         }
-                        Err(error) => {
+                        Err(mut error) => {
+                            if let FrontendError::UnconfirmedWorkers { retained, .. } = &mut error {
+                                // The replacement, not this reaped old Worker,
+                                // owns uncertain retirement. Preserve the exact
+                                // enclosing acceptance with that returned owner.
+                                resident.quarantine();
+                                retained.retain_admission(resource_permit, _permit);
+                                drop(job_rx);
+                                return Err(error);
+                            }
                             // The worker itself could not be replaced (e.g. the
                             // replacement process failed to spawn). This slot
                             // cannot keep serving; the remaining slots keep the
@@ -3733,7 +3796,7 @@ fn collect_slot_retirement(
     }
     if !quarantined.is_empty() {
         return Err(FrontendError::UnconfirmedWorkers {
-            retained: RetainedDaemonWorkers(quarantined),
+            retained: RetainedDaemonWorkers::new(quarantined),
             prior: if errors.is_empty() {
                 None
             } else {
@@ -4789,7 +4852,7 @@ impl Worker {
                         crate::CompilerWorkerRetirement::WaitUnconfirmed(_)
                     ) {
                         return Err(FrontendError::UnconfirmedWorkers {
-                            retained: RetainedDaemonWorkers(vec![QuarantinedSlot {
+                            retained: RetainedDaemonWorkers::new(vec![QuarantinedSlot {
                                 worker,
                                 retirement,
                                 _resource_permit: None,
@@ -6477,14 +6540,76 @@ mod tests {
         let FrontendError::UnconfirmedWorkers { retained, prior } = &failure else {
             panic!("all quarantined owners must survive the existing join path");
         };
-        assert_eq!(retained.0.len(), 2);
+        assert_eq!(retained.workers.len(), 2);
         assert!(prior.is_some());
-        assert!(retained.0.iter().all(|owner| owner.worker.stdin.is_some()));
+        assert!(retained
+            .workers
+            .iter()
+            .all(|owner| owner.worker.stdin.is_some()));
         drop(failure); // Explicit owner disposal; never a cleanup receipt.
         assert_eq!(resources.usage.lock().unwrap().jobs, 0);
         assert!(busy.iter().all(|owner| !owner.load(Ordering::Acquire)));
         drop(guards);
         drop(dir);
+    }
+
+    #[test]
+    fn replacement_quarantine_keeps_enclosing_grants_after_unconfirmed_disposal() {
+        let prepared = PreparedWorker::for_test(build_products_fixture().to_owned()).unwrap();
+        let resources = ResourceAdmission::with_limits(2, 10 * WARM_WORKER_MB, 1, 1);
+        let permit = resources
+            .acquire_with_capacity(
+                CompileWorkload::Foreground,
+                admission_capacity(4, 10 * WARM_WORKER_MB),
+            )
+            .unwrap();
+        let slot = permit.slot;
+        let busy = std::sync::Arc::new(AtomicBool::new(true));
+        let mut resident = ResidentSlot {
+            resources: std::sync::Arc::clone(&resources),
+            slot,
+            quarantined: false,
+        };
+        let mut worker = Worker::spawn_in_slot(&prepared, &[7; 32], slot, None, None).unwrap();
+        worker.child.kill().unwrap();
+        let pid = worker.child.id();
+        let mut status = 0;
+        // SAFETY: only the exact owned child is reaped here, deliberately
+        // corrupting Child's observation to produce genuine permanent ECHILD.
+        assert_eq!(
+            unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) },
+            pid as libc::pid_t
+        );
+        let retirement = worker.abort();
+        assert!(matches!(retirement.worker,
+            crate::CompilerWorkerRetirement::WaitUnconfirmed(ref cause)
+                if cause.raw_os_error == Some(libc::ECHILD)));
+        let mut failure = collect_slot_retirement(
+            Ok(()),
+            [Ok(Ok(Some(QuarantinedSlot {
+                worker,
+                retirement,
+                _resource_permit: None,
+                _admission_permit: None,
+                prior: None,
+            })))],
+        )
+        .unwrap_err();
+        let FrontendError::UnconfirmedWorkers { retained, .. } = &mut failure else {
+            panic!("the actual uncertain child owner must survive joining");
+        };
+        resident.quarantine();
+        retained.retain_admission(permit, Some(AdmissionPermit(std::sync::Arc::clone(&busy))));
+        drop(resident);
+        assert!(!resources.alive[slot].load(Ordering::Acquire));
+        assert_eq!(resources.usage.lock().unwrap().jobs, 1);
+        drop(failure);
+        assert_eq!(
+            resources.usage.lock().unwrap().jobs,
+            1,
+            "unconfirmed disposal must not free the enclosing acceptance"
+        );
+        assert!(busy.load(Ordering::Acquire));
     }
 
     #[test]

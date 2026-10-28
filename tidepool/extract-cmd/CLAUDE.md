@@ -136,6 +136,11 @@ unobserved. Returned daemon transaction results carry this actual location;
 direct and ordinary one-shot results make no cross-process residency promise.
 END acknowledgement does not establish idle capacity: the existing resource
 permit remains held through owned worker rotation and records its release.
+Replacement startup takes the complete slot namespace before boot IO can
+refuse. An uncertain replacement retains that namespace and its actual enclosing
+acceptance grants together. Disposing the failure retries exact child retirement;
+if reap remains unconfirmed, the unresolved owner and grants stay retained for
+process lifetime rather than authorizing capacity reuse.
 
 Requests and transaction acquisition declare `CompileWorkload::Foreground` or
 `Preparation`. Existing calls default to foreground. Required root installation
