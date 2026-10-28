@@ -126,6 +126,30 @@ pub struct TornTail {
     pub reason: String,
 }
 
+struct MalformedTail {
+    report: TornTail,
+    byte_offset: u64,
+}
+
+impl MalformedTail {
+    fn followed_by(self, next: usize) -> JsonlReadError {
+        JsonlReadError::MalformedRow {
+            line_no: self.report.line_no,
+            detail: format!(
+                "a corrupted row in the middle of the file is not a torn write and must not be \
+                 silently skipped (followed by line {next}): {}",
+                self.report.reason
+            ),
+        }
+    }
+}
+
+enum TailState {
+    Delimited,
+    Undelimited,
+    Malformed(MalformedTail),
+}
+
 /// Read rows in file order with caller-owned schema validation. A missing file
 /// reads as an empty journal. Only a malformed unterminated final row can be
 /// repaired or skipped; a newline-terminated row or complete
@@ -146,20 +170,11 @@ pub fn read_tail<T>(
     // A malformed row is recoverable ONLY as the final row — see the module
     // doc. Bytes are counted (hence `read_until`, not `lines()`) so the
     // eventual truncation lands exactly at the start of the bad row.
-    let mut pending_bad: Option<(usize, String, u64)> = None;
-    let not_final = |bad: (usize, String, u64), next: usize| JsonlReadError::MalformedRow {
-        line_no: bad.0,
-        detail: format!(
-            "a corrupted row in the middle of the file is not a torn write and must not be \
-             silently skipped (followed by line {next}): {}",
-            bad.1
-        ),
-    };
+    let mut tail = TailState::Delimited;
 
     let mut buf: Vec<u8> = Vec::new();
     let mut offset: u64 = 0;
     let mut lineno: usize = 0;
-    let mut unterminated = false;
     loop {
         buf.clear();
         let n = reader
@@ -169,21 +184,28 @@ pub fn read_tail<T>(
             break;
         }
         lineno += 1;
-        unterminated = !buf.ends_with(b"\n");
+        let previous_tail = std::mem::replace(
+            &mut tail,
+            if buf.ends_with(b"\n") {
+                TailState::Delimited
+            } else {
+                TailState::Undelimited
+            },
+        );
         let line_start = offset;
         offset += n as u64;
         match std::str::from_utf8(&buf) {
             Ok(l) => {
                 if l.trim().is_empty() {
-                    if let Some(bad) = pending_bad.take() {
-                        return Err(not_final(bad, lineno));
+                    if let TailState::Malformed(bad) = previous_tail {
+                        return Err(bad.followed_by(lineno));
                     }
                     continue;
                 }
                 match parse(l) {
                     Ok(entry) => {
-                        if let Some(bad) = pending_bad.take() {
-                            return Err(not_final(bad, lineno));
+                        if let TailState::Malformed(bad) = previous_tail {
+                            return Err(bad.followed_by(lineno));
                         }
                         entries.push(entry);
                     }
@@ -196,10 +218,16 @@ pub fn read_tail<T>(
                                 detail: reason,
                             });
                         }
-                        if let Some(bad) = pending_bad.take() {
-                            return Err(not_final(bad, lineno));
+                        if let TailState::Malformed(bad) = previous_tail {
+                            return Err(bad.followed_by(lineno));
                         }
-                        pending_bad = Some((lineno, reason, line_start));
+                        tail = TailState::Malformed(MalformedTail {
+                            report: TornTail {
+                                line_no: lineno,
+                                reason,
+                            },
+                            byte_offset: line_start,
+                        });
                     }
                 }
             }
@@ -212,10 +240,16 @@ pub fn read_tail<T>(
                         detail: format!("invalid utf-8: {err}"),
                     });
                 }
-                if let Some(bad) = pending_bad.take() {
-                    return Err(not_final(bad, lineno));
+                if let TailState::Malformed(bad) = previous_tail {
+                    return Err(bad.followed_by(lineno));
                 }
-                pending_bad = Some((lineno, format!("invalid utf-8: {err}"), line_start));
+                tail = TailState::Malformed(MalformedTail {
+                    report: TornTail {
+                        line_no: lineno,
+                        reason: format!("invalid utf-8: {err}"),
+                    },
+                    byte_offset: line_start,
+                });
             }
         }
     }
@@ -224,21 +258,20 @@ pub fn read_tail<T>(
     // is the recoverable torn write. Under `Repair`, the file is TRUNCATED to
     // the last good row so the next append lands after good data, not after
     // garbage; under `Observe`, the bytes are left exactly as found.
-    let torn = if let Some((lineno, reason, bad_start)) = pending_bad {
+    let torn = if let TailState::Malformed(bad) = tail {
         if policy == TailPolicy::Repair {
             let repair_file = OpenOptions::new()
                 .write(true)
                 .open(path)
                 .map_err(JsonlReadError::Io)?;
-            repair_file.set_len(bad_start).map_err(JsonlReadError::Io)?;
+            repair_file
+                .set_len(bad.byte_offset)
+                .map_err(JsonlReadError::Io)?;
             repair_file.sync_all().map_err(JsonlReadError::Io)?;
         }
-        Some(TornTail {
-            line_no: lineno,
-            reason,
-        })
+        Some(bad.report)
     } else {
-        if unterminated && policy == TailPolicy::Repair {
+        if matches!(tail, TailState::Undelimited) && policy == TailPolicy::Repair {
             // A crash can leave the complete JSON payload without its newline.
             // Preserve the accepted row and separate it from the next append.
             let mut repair_file = OpenOptions::new()
@@ -419,6 +452,34 @@ mod tests {
                 ));
                 assert_eq!(std::fs::read(&path).unwrap(), bytes);
             }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unterminated_invalid_utf8_tail_respects_policy_and_byte_offset() {
+        let path = tmp_file("invalid_utf8_tail");
+        let prefix = "\"λ\"\n\n".as_bytes();
+        let bytes = [prefix, b"\"\xf0\x9f"].concat();
+        for policy in [TailPolicy::Repair, TailPolicy::Observe] {
+            std::fs::write(&path, &bytes).unwrap();
+            let (entries, torn) = read_tail(
+                &path,
+                |line| serde_json::from_str::<String>(line).map_err(|err| err.to_string()),
+                policy,
+            )
+            .unwrap();
+            assert_eq!(entries, vec!["λ"]);
+            let torn = torn.expect("incomplete UTF-8 must be reported as a torn final row");
+            assert_eq!(torn.line_no, 3);
+            assert!(torn.reason.starts_with("invalid utf-8:"));
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                match policy {
+                    TailPolicy::Repair => prefix,
+                    TailPolicy::Observe => &bytes,
+                }
+            );
         }
         std::fs::remove_file(path).unwrap();
     }
