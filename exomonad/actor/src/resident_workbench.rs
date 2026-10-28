@@ -27242,14 +27242,19 @@ pub(crate) mod request_tests {
             tidepool_testing::with_settlement(|settlement| fixture.attach_root(lib, settlement));
             recovery = Some(fixture);
         };
-        let (mut session, mut context, source, session_root) = if native_owner_control {
-            host_mount_fixture_with_effects(
+        let (mut session, mut context, source, session_root) = if publication_failure.is_some() {
+            // Select the final bootstrap prerequisite before adopting its placement scope.
+            unadopted_host_mount_fixture_with_effects(
                 configure,
                 &[
                     tidepool_mcp::notifications_decl(),
                     tidepool_mcp::sleep_decl(),
                 ],
-                "'[Notifications, Sleep]",
+                if native_owner_control {
+                    "'[Notifications, Sleep]"
+                } else {
+                    "'[Exomonad.Notifications, Sleep]"
+                },
             )
         } else {
             host_mount_fixture_with_lib(configure)
