@@ -12,6 +12,7 @@ module Tidepool.ExactScope
   , admittedInterfaceRequirements, admittedInterfaceCore, captureCanonicalProofs, CanonicalInterfaceUse(..), CapturedCanonicalMetadata, captureCanonicalMetadata, capturedCanonicalMetadataProof, canonicalProofInterfaceBytes, canonicalProofInterfaceBody, canonicalProofOriginalBytes, canonicalProofOriginalBody, relocateCanonicalInterfaceProof, revalidateCanonicalProofInputs
   , captureSourceOriginals, originalSourceImports
   , validateCanonicalInterfaceProof, validateCandidateCanonicalInterfaceProof
+  , validateCandidateNativeCensus, CandidateNativeCensusFailure(..)
   , canonicalCertificatePath, canonicalCertificateSha256, canonicalCertificateBytes, canonicalCoreArtifact, canonicalInterfaceInput
   , canonicalCorePath, canonicalCoreSha256, canonicalHomeUnits, canonicalSourceSha256
   , canonicalRequirements, canonicalOrigin, canonicalSourceImports, isSourceOriginal, normalizeInterfaceEvidence
@@ -103,7 +104,8 @@ import Tidepool.ExecutionSchema
   ( SymbolIdentity(..), ProjectedGroup(..), ProjectedGroupBody(..), GlobalDecl(..) )
 import Tidepool.ModuleCandidates
   ( CandidateGroup(..), CandidateGlobal(..), ModuleCandidate(..)
-  , candidateCertificatePath, candidateCertificateSha256, candidateCoreDescriptor, candidateExecutionSources )
+  , candidateCertificatePath, candidateCertificateSha256, candidateCoreDescriptor, candidateExecutionSources
+  , candidateNativeCensusPath, candidateNativeCensusSha256 )
 import Tidepool.ExecutionSource
   ( ExecutionSourceGraph(..), executionGraphBytes, executionGraphSha256, ExecutionSourceIdentity(..), ExecutionSourceOwner(..)
   , ExecutionSourceRef(..), ExecutionSourceNode(..), decodeExecutionSourceDescriptors, decodeExecutionSourceReferences
@@ -1866,6 +1868,56 @@ validateCandidateCanonicalInterfaceProof producer interfaces candidate = do
                   ,proofExecutionGraphs=maybe [] fst (candidateExecutionSources candidate)}
             pure (maybe complete (\custody -> bindCanonicalProofInputs custody complete) (candidateInputCustody candidate))
     _ -> pure (Left "candidate canonical proof lacks its selected exact interface")
+
+data CandidateNativeCensusFailure
+  = CandidateNativeCensusUnreadable String
+  | CandidateNativeCensusOwnerMismatch
+  | CandidateNativeCensusCanonicalMismatch
+  | CandidateNativeCensusGroupsMismatch
+  | CandidateNativeCensusOriginalBinding Word Word SymbolIdentity
+  deriving (Eq, Show)
+
+-- The descriptor transports provenance. Only this comparison with the actual
+-- canonical/native owner promotes its immutable census into candidate facts.
+validateCandidateNativeCensus :: CanonicalInterfaceProof -> ModuleCandidate
+  -> IO (Either CandidateNativeCensusFailure OriginalNativeCensus)
+validateCandidateNativeCensus proof candidate = do
+  captured <- try (case candidateInputCustody candidate of
+    Nothing -> Native.readOriginalNativeCensus path seal
+    Just custody -> capturedRequestInputToken custody path seal >>= decodeOriginalNativeCensusBody seal)
+    :: IO (Either IOException OriginalNativeCensus)
+  pure $ do
+    census <- either (Left . CandidateNativeCensusUnreadable . show) Right captured
+    unless (nativeCensusOwner census == (candidateUnit candidate,candidateModule candidate,
+      candidateModuleVersion candidate,candidateInterfaceSha256 candidate,candidateProductSha256 candidate))
+      (Left CandidateNativeCensusOwnerMismatch)
+    unless (nativeCensusCanonicalCertificate census == Just (canonicalCertificateSha256 proof)
+      && nativeCensusRequirements census == canonicalRequirements proof)
+      (Left CandidateNativeCensusCanonicalMismatch)
+    let observed = nativeCensusGroupObservations census
+    forM_ observed $ \group -> forM_ (zip [0..] (Native.nativeGroupGlobals group)) $ \(index,global) ->
+      case Native.nativeGlobalImport global of
+        Native.NativeOriginalBindingImport{} -> Left (CandidateNativeCensusOriginalBinding
+          (Native.nativeGroupOrdinal group) index (Native.nativeGlobalIdentity global))
+        _ -> Right ()
+    unless (map observeGroup observed == map candidateGroup (candidateGroups candidate))
+      (Left CandidateNativeCensusGroupsMismatch)
+    Right census
+  where
+    descriptor = candidateNativeCensus candidate
+    path = candidateNativeCensusPath descriptor
+    seal = candidateNativeCensusSha256 descriptor
+    observeGroup group = (Native.nativeGroupOrdinal group,Native.nativeGroupBinders group,
+      [ (Native.nativeGlobalIdentity global,Native.nativeGlobalRep global,
+          Native.nativeGlobalSignature global,Native.nativeGlobalEvaluated global,
+          case Native.nativeGlobalImport global of
+            Native.NativeRetainedImport _ generation -> Just (fromIntegral generation)
+            _ -> Nothing)
+      | global <- Native.nativeGroupGlobals group])
+    candidateGroup group = (candidateGroupOrdinal group,candidateGroupBinders group,
+      [ (candidateGlobalIdentity global,candidateGlobalRep global,candidateGlobalSignature global,
+          candidateGlobalEvaluated global,candidateGlobalGeneration global)
+      | global <- candidateGroupGlobals group])
 
 validateCanonicalInterfaces
   :: String -> [(ExactIfaceArtifact,FilePath,String)]

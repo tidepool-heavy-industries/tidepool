@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (pprNativeInputBasis, pprAcceptedCandidates)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
@@ -185,7 +185,13 @@ import Tidepool.OwnedInputTransport qualified as Transport
 import Tidepool.Session (SessionScope(..), emptySessionScope, SessionModule(..), SessionModuleKind(..), Generation(..), scaffoldTargetName
   , capturedSessionInterface, capturedSessionInterfaceEvidence)
 import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), capturedPreparedNames, writeGenuineMetadataScope, writeGenuineCandidateManifestFor, writeGenuineAuthoredDeclarationScope, writeGenuineExecutionScope, writeGenuineExecutionScopeWithContext, writeGenuineMetadataScopeWithContext, writeGenuinePublishedScopeWithContext)
-import Tidepool.ModuleCandidates (readModuleCandidates, candidateModule, candidateGroups, candidateExecutionSource)
+import Tidepool.ModuleCandidates
+  ( ModuleCandidate(..), readModuleCandidates, candidateOriginalIdentity
+  , candidateCertificatePath, candidateCertificateSha256, candidateCoreDescriptor
+  , candidateNativeCensusPath, candidateNativeCensusSha256 )
+import Tidepool.NativeOriginalCensus
+  ( OriginalNativeCensus, readOriginalNativeCensusWith, nativeCensusOwner
+  , nativeCensusCanonicalCertificate )
 import Tidepool.Test.CandidateCodec (CandidateCodecCase(..), writeCandidateCodecFixture)
 import Tidepool.Test.FixturePacket (PacketProducer(..), completedPacketOutput, newPacketDirectory, runPacketProducer, issueCodecFixturePacket)
 import Tidepool.Timing (readSummaryTimingEnabled, withValidationTiming, TaskAttempt(..), newTimingRequestIdentity)
@@ -6277,3 +6283,153 @@ freshOutputSealSetLaws = withScratch $ \work -> do
 -- Fixture requests pass the production pure admission before compiler binding.
 admitFixtureRequest :: WorkerRequest -> AdmittedWorkerRequest
 admitFixtureRequest request = either (error . show) id (admitWorkerRequest request)
+
+-- Genuine native certificates enter through the file issuer first. The arena
+-- adapter changes transport only; Rust issuer/lease coverage is a separate test.
+candidateNativeCensusTransport :: IO ()
+candidateNativeCensusTransport = withTiming $ withScratch $ \work -> do
+  forM_ ["OptionalWarmer.hs","OptionalAnchor.hs","OptionalSupport.hs"] $ \name ->
+    copyFile ("test-source-boot/fixtures" </> name) (work </> name)
+  original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+    Nothing (work </> "OptionalWarmer.hs") [work] Nothing
+  fixture <- capturePreparedFixture work original
+  writeGenuineCandidateManifestFor ["OptionalAnchor","OptionalSupport"] work fixture
+  let path = work </> "module-candidates.cbor"
+      text = TString . T.pack
+      encode = toStrictByteString . encodeTerm
+      replace index value fields = take index fields ++ value : drop (index+1) fields
+      requireRefusal label expected action = action >>= \result -> case result of
+        Left reason | expected `isInfixOf` reason -> pure ()
+                    | otherwise -> fail (label ++ " refused at another boundary: " ++ reason)
+        Right _ -> fail (label ++ " was accepted")
+      censusFacts reader candidate = do
+        let census = candidateNativeCensus candidate
+        native <- readOriginalNativeCensusWith (\input bound -> artifactBytes <$> reader input bound)
+          (candidateNativeCensusPath census) (candidateNativeCensusSha256 census)
+        unless (nativeCensusOwner native ==
+            (candidateUnit candidate,candidateModule candidate,candidateModuleVersion candidate,
+             candidateInterfaceSha256 candidate,candidateProductSha256 candidate)
+          && nativeCensusCanonicalCertificate native ==
+            Just (candidateCertificateSha256 (candidateModuleInterface candidate)))
+          (fail "genuine candidate census changed its issuing native/canonical owner")
+        pure native
+      readManifest value = BS.writeFile path (encode value) >> readModuleCandidates path
+  fresh <- readModuleCandidates path >>= either fail pure
+  unless (length fresh == 2 && all ((== Nothing) . candidateInputCustody) fresh)
+    (fail "native census transport needs two genuinely issued file candidates")
+  (freshFacts,freshCapture) <- captureRequestInputTokens Nothing $ \reader -> mapM (censusFacts reader) fresh
+  envelope <- readCodecTerm path
+  fields <- case envelope of
+    TList values@[TString "TPMCAN",TString "12",_,_,TList _,_,_,TList [TString "fresh-files"]] -> pure values
+    _ -> fail "genuine candidate census fixture has another paired layout"
+  rows <- case fields !! 4 of TList values -> pure values; _ -> fail "candidate rows absent"
+  let changeFirst change = case rows of
+        TList row:rest -> TList (replace 4 (TList (TList (change row):rest)) fields)
+        _ -> error "genuine candidate row absent"
+  requireRefusal "previous layout" "unsupported" (readManifest (TList (replace 1 (TString "11") (replace 4
+    (TList [TList (take 16 row) | TList row <- rows]) fields))))
+  requireRefusal "missing descriptor" "seventeen fields" (readManifest (changeFirst (take 16)))
+  requireRefusal "wrong descriptor role" "native census evidence" (readManifest
+    (changeFirst (replace 16 (TList [TString "module",TString "/wrong-role",text (replicate 64 'a')]))))
+  forM_ [("relative census path","relative.census",replicate 64 'a')
+        ,("noncanonical census seal","/absolute.census",replicate 64 'A')] $ \(label,input,sha) ->
+    requireRefusal label "invalid candidate native census descriptor" (readManifest
+      (changeFirst (replace 16 (TList [TString "native-census",text input,text sha]))))
+  let first = head fresh
+      descriptor = candidateNativeCensus first
+      censusPath = candidateNativeCensusPath descriptor
+      censusSha = candidateNativeCensusSha256 descriptor
+  censusBytes <- BS.readFile censusPath
+  BS.writeFile censusPath (BS.cons (BS.head censusBytes `xor` 1) (BS.tail censusBytes))
+  badBody <- try (readOriginalNativeCensusWith (\input _ -> BS.readFile input) censusPath censusSha)
+    :: IO (Either IOException OriginalNativeCensus)
+  unless (either (const True) (const False) badBody) (fail "native census reader accepted changed bytes")
+  BS.writeFile censusPath censusBytes
+  graphParts <- case fields !! 5 of
+    TList [TList descriptors,TList references] -> do
+      let paths = Map.fromList [(sha,T.unpack input) | TList [TString sha,TString input] <- descriptors]
+      pure (Map.fromListWith (++) [((T.unpack unit,T.unpack name),[(InputGraph,paths Map.! sha,T.unpack sha)])
+        | TList [TString unit,TString name,_,_,_,TString sha] <- references])
+    _ -> fail "genuine candidate graph parcel absent"
+  let candidateParts candidate =
+        let proof = candidateModuleInterface candidate
+            (core,coreSha) = candidateCoreDescriptor proof
+            census = candidateNativeCensus candidate
+        in [(InputInterface,candidateInterface candidate,candidateInterfaceSha256 candidate)
+          ,(InputPackages,candidatePackageImports candidate,candidatePackageImportsSha256 candidate)
+          ,(InputCertificate,candidateCertificatePath proof,candidateCertificateSha256 proof)
+          ,(InputCore,core,coreSha),(InputNative,candidateProductPath candidate,candidateProductSha256 candidate)
+          ,(InputCensus,candidateNativeCensusPath census,candidateNativeCensusSha256 census)]
+      owners = [((candidateUnit candidate,candidateModule candidate),candidateParts candidate ++
+          Map.findWithDefault [] (candidateUnit candidate,candidateModule candidate) graphParts) | candidate <- fresh]
+      parts = Set.toAscList (Set.fromList (concatMap snd owners))
+      producer = candidateProducerSha256 first
+  bodies <- forM parts $ \(_,input,sha) -> do
+    bytes <- BS.readFile input
+    unless (digest bytes == sha) (fail "genuine candidate part changed before arena capture")
+    pure (input,bytes)
+  let byPath = Map.fromList bodies
+      (extent,ranges) = foldl (\(offset,values) (input,bytes) ->
+        (offset + BS.length bytes,Map.insert input (offset,BS.length bytes) values))
+        (0,Map.empty) (Map.toAscList byPath)
+      backing = BS.concat (Map.elems byPath)
+  withSealedInputBytes backing $ \endpoint -> do
+    selected <- forM owners $ \(key,ownerParts) -> do
+      references <- forM ownerParts $ \(kind,input,sha) -> do
+        let (offset,size) = ranges Map.! input
+        range <- either fail pure (ownedArenaRange endpoint (toInteger extent) (toInteger offset))
+        pure (kind,OriginalInputReference input sha size [] range)
+      pure (key,references)
+    let image (key@(unit,name),references) =
+          let ordered = sortOn (\(kind,reference) -> (kind,originalInputSha256 reference)) references
+              part (kind,reference) =
+                let (offset,_) = ranges Map.! originalInputPath reference
+                in TList [text (inputKindTag kind),text (originalInputPath reference),text (originalInputSha256 reference)
+                  ,TInt (originalInputLength reference),TList [],TList [TInt 0,TInt offset]]
+          in TList [text producer,text unit,text name,text (inputImageDigest producer key ordered),TList (map part ordered)]
+        acquisition inputEndpoint images = TList [TString "continue-originals",TList [TList [text inputEndpoint,TInt extent]],TList (map image images)]
+        continuedAt inputEndpoint images = TList (replace 7 (acquisition inputEndpoint images) fields)
+        continued = continuedAt endpoint
+        roleRefusal label changed = requireRefusal label "receiving owners and roles" (readManifest (continued changed))
+    let oversized = case acquisition endpoint selected of
+          TList [tag,arenas,TList images] -> TList [tag,arenas,TList (map enlargeImage images)]
+          _ -> error "owned candidate acquisition absent"
+        enlargeImage (TList [p,u,n,sha,TList imageParts]) = TList [p,u,n,sha,TList (map enlargePart imageParts)]
+        enlargeImage _ = error "owned candidate image absent"
+        enlargePart (TList [TString "census",input,sha,_,origins,location]) =
+          TList [TString "census",input,sha,TInt (32*1024*1024+1),origins,location]
+        enlargePart part = part
+    requireRefusal "census declared byte bound" "artifact bound"
+      (readManifest (TList (replace 7 oversized fields)))
+    roleRefusal "missing census role" [(key,filter ((/= InputCensus) . fst) references) | (key,references) <- selected]
+    let censusParts = [(kind,reference) | (_,references) <- selected,(kind,reference) <- references,kind == InputCensus]
+    case (selected,censusParts) of
+      ([(keyA,partsA),(keyB,partsB)],[censusA,censusB]) -> roleRefusal "cross-owner census transport"
+        [(keyA,censusB : filter ((/=InputCensus) . fst) partsA),(keyB,censusA : filter ((/=InputCensus) . fst) partsB)]
+      _ -> fail "cross-owner control needs two distinct genuine census owners"
+    roleRefusal "wrong census transport role" [(key,[(if kind == InputCensus then InputNative else kind,reference)
+      | (kind,reference) <- references]) | (key,references) <- selected]
+    let (censusOffset,_) = ranges Map.! censusPath
+        alteredBacking = BS.take censusOffset backing <>
+          BS.cons (BS.index backing censusOffset `xor` 1) (BS.drop (censusOffset+1) backing)
+    withSealedInputBytes alteredBacking $ \changedEndpoint ->
+      requireRefusal "changed continued census bytes" "admitted bytes"
+        (readManifest (continuedAt changedEndpoint selected))
+    offered <- readManifest (continued selected) >>= either fail pure
+    continuedFacts <- forM offered $ \candidate -> case candidateInputCustody candidate of
+      Just custody -> fst <$> withCapturedRequestInputTokens custody (\reader -> censusFacts reader candidate)
+      Nothing -> fail "continued candidate lost captured input custody"
+    unless (continuedFacts == freshFacts) (fail "continued native census differs from file capture")
+    forM_ (Map.keys byPath) removeFile
+    (freshAfterRemoval,freshAgain) <- withCapturedRequestInputTokens freshCapture $ \reader -> mapM (censusFacts reader) fresh
+    unless (freshAfterRemoval == freshFacts && requestInputBytes freshAgain == requestInputBytes freshCapture)
+      (fail "fresh captured census changed after scratch removal")
+    afterRemoval <- readModuleCandidates path >>= either fail pure
+    forM_ (zip afterRemoval freshFacts) $ \(candidate,expected) -> case candidateInputCustody candidate of
+      Just custody -> do
+        (actual,_) <- withCapturedRequestInputTokens custody (\reader -> censusFacts reader candidate)
+        unless (actual == expected) (fail "continued census changed after scratch removal")
+      Nothing -> fail "continued census reacquired deleted files"
+    unless (map candidateOriginalIdentity offered == map candidateOriginalIdentity afterRemoval)
+      (fail "continued census transport changed the offered native identities")
+  putStrLn "candidate native census transport: genuine file capture, sealed-arena reader, descriptor/role/seal refusals and scratch removal passed; native admission remains separate"

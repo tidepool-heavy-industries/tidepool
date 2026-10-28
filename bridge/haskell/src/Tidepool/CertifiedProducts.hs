@@ -1,13 +1,15 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 module Tidepool.CertifiedProducts
   ( encodeReceiptIdentity
-  , encodeCertifiedProducts, encodeCertifiedProductsWithOriginals
+  , encodeCertifiedProducts
   , CertifiedProductKind(..), TargetCertificationContext
-  , encodeCertifiedOriginalProducts, encodeCertifiedOriginalProductsWithPrior
+  , encodeCertifiedOriginalProductsWithPrior
   , ItemPackageSelection, selectItemPackage, encodeCertifiedItemProductsWithInputs
   , issuePackageLinkIndex
-  , validatePriorNativeInputs, certifiedStageNativeStore, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, candidateNativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , resolvePackageGlobal, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
   , PackageOccurrence, PackageLinks, PackageLinkIndex
   , emptyPackageLinks, emptyPackageLinkIndex, encodePackageLinks
@@ -56,7 +58,7 @@ import System.FilePath ((</>))
 
 import Tidepool.StageNativeInventory (NativeInventoryError(..))
 import Tidepool.StageNativeInventory.Internal
-  ( CertifiedStageNativeStore(..), StageNativeInputBasis(..), AdmittedNativeModule(..)
+  ( CertifiedStageNativeStore(..), CertifiedNativeGroup(..), BorrowedBackingIdentity(..), StageNativeInputBasis(..), AdmittedNativeModule(..)
   , AdmittedNativeInput(..), AdmittedSourceCandidate(..) )
 
 import Tidepool.ExecutionSource (WorkerExecutionSource, encodeWorkerExecutionSource)
@@ -67,7 +69,8 @@ import Tidepool.ExecutionSchema
   ( ConstructorDecl(..), ConstructorId(..), GlobalDecl(..), Group(..)
   , HeapBinding(..), HeapRhs(..), TopBinding(..), ProjectedGroup(..), ProjectedGroupBody(..)
   , ResultContract(..), RuntimeRep(..), Signature(..), SignatureId(..)
-  , SymbolIdentity(..), WireProgram(..), WitnessOwnerFor(..), CertifiedGroupFor(..), GlobalWitnessFor )
+  , SymbolIdentity(..), WireProgram(..), WitnessOwnerFor(..), CertifiedGroupFor(..), GlobalWitnessFor, NativeInputRow(..), evaluationGuarantee, isGuaranteedEvaluated, projectedNativeInputRows, NativeRowError(..), Generation(..) )
+import qualified Tidepool.ExecutionSchema as NativeKey
 import Tidepool.ExecutionEncode (encodeWireProgram)
 import Tidepool.ExecutionProjection
   ( PreparedPackageTarget, packageTargetName, packageTargetProgram, packageTargetImports
@@ -292,32 +295,44 @@ validatePackageTargetRoots expected produced =
     else Left "target package roots changed after stage identity issuance"
 
 data TargetCertificationContext = TargetCertificationContext
-  { targetBinderOwners :: Map.Map SymbolIdentity BinderOwner
-  , targetOriginalReferences :: Map.Map SymbolIdentity WorldOriginalReference
+  { targetNativeStore :: !CertifiedStageNativeStore
   , targetHomeModules :: Set.Set (T.Text,T.Text)
   , targetModulePackages :: Map.Map (T.Text,T.Text) (FilePath,T.Text)
   , targetBinderAvailability :: Set.Set SymbolIdentity
-  , targetNativeOwners :: Set.Set (T.Text,T.Text)
   , targetInterfaceSeals :: Map.Map (T.Text,T.Text) T.Text
-  , targetGroupWitnesses :: Map.Map BinderOwner (CertifiedGroupFor WorldOriginalReference)
-  , targetNativeSourceSeals :: NativeSourceSeals
   , targetPackageLinkIndex :: PackageLinkIndex
   }
 
--- Borrow the exact certified maps; admission retains this owner alongside Names.
 certifiedStageNativeStore :: TargetCertificationContext -> CertifiedStageNativeStore
-certifiedStageNativeStore context = CertifiedStageNativeStore
-  (targetBinderOwners context) (targetGroupWitnesses context)
-  (targetOriginalReferences context) (targetNativeSourceSeals context)
-  (targetNativeOwners context)
+certifiedStageNativeStore = targetNativeStore
+
+targetBinderOwners :: TargetCertificationContext -> Map.Map SymbolIdentity BinderOwner
+targetBinderOwners = certifiedNativeBinderOwners . targetNativeStore
+
+targetOriginalReferences :: TargetCertificationContext -> Map.Map SymbolIdentity WorldOriginalReference
+targetOriginalReferences = certifiedNativeReferences . targetNativeStore
+
+targetNativeOwners :: TargetCertificationContext -> Set.Set (T.Text,T.Text)
+targetNativeOwners = certifiedNativeModuleOwners . targetNativeStore
+
+targetGroupWitnesses :: TargetCertificationContext -> Map.Map BinderOwner (CertifiedGroupFor WorldOriginalReference)
+targetGroupWitnesses = Map.map certifiedNativeGroupEvidence . certifiedNativeGroups . targetNativeStore
+
+lookupTargetGroup :: TargetCertificationContext -> BinderOwner -> Maybe (CertifiedGroupFor WorldOriginalReference)
+lookupTargetGroup context coordinate = certifiedNativeGroupEvidence <$>
+  Map.lookup coordinate (certifiedNativeGroups (targetNativeStore context))
+
+targetNativeSourceSeals :: TargetCertificationContext -> NativeSourceSeals
+targetNativeSourceSeals = certifiedNativeSourceSeals . targetNativeStore
 
 -- Reconcile admitted native observations before their compiler Names share a
--- basis. Classification remains with the same certifier used at publication.
-validatePriorNativeInputs :: HscEnv -> TargetCertificationContext -> StageNativeInputBasis
+-- basis. Candidate observations retain the issuer's historical owners.
+validatePriorNativeInputs :: TargetCertificationContext -> StageNativeInputBasis
   -> IO (Either NativeInventoryError ())
-validatePriorNativeInputs env prior basis = fmap (either (Left . PriorNativeInputConflict) Right) $ do
+validatePriorNativeInputs prior basis = fmap (either (Left . PriorNativeInputConflict) Right) $ do
   let modules = Map.elems (inputBasisImportedModules basis)
-      candidates = [admittedCandidateOriginal admission | CandidateNativeModule admission <- modules]
+      admissions = [admission | CandidateNativeModule admission <- modules]
+      candidates = map admittedCandidateOriginal admissions
       exactInputs = [(scope,product) | ExactNativeModule scope product <- modules]
   keyedExact <- forM exactInputs $ \(scope,product) -> do
     key <- evaluate scope >>= makeStableName
@@ -326,12 +341,13 @@ validatePriorNativeInputs env prior basis = fmap (either (Left . PriorNativeInpu
         if any ((== key) . fst) known then known else (key,scope):known) [] keyedExact
       scopeObservations = [(key,scopeAvailableNativeGroupObservations scope) | (key,scope) <- scopes]
       candidateRows = [((T.pack (candidateUnit candidate),T.pack (candidateModule candidate),
-          Just (T.pack (candidateModuleVersion candidate)),candidateGroupOrdinal group),group)
-        | candidate <- candidates, group <- candidateGroups candidate]
+          Just (T.pack (candidateModuleVersion candidate)),Native.nativeGroupOrdinal group),group)
+        | admission <- admissions, let candidate = admittedCandidateOriginal admission
+        , group <- Native.nativeCensusGroupObservations (admittedCandidateNativeCensus admission)]
       exactRows = [((T.pack (originalUnit product),T.pack (originalModule product),
           Just (T.pack (originalVersion product)),originalOrdinal group),group)
         | (_,product) <- exactInputs, group <- originalGroups product]
-      binderRows = [(binder,coordinate) | (coordinate,group) <- candidateRows,binder <- candidateGroupBinders group]
+      binderRows = [(binder,coordinate) | (coordinate,group) <- candidateRows,binder <- Native.nativeGroupBinders group]
         ++ [(binder,coordinate) | (coordinate,group) <- exactRows,binder <- originalBinders group]
       owners = Map.fromList binderRows
       references = Map.fromList [(symbol,reference)
@@ -345,8 +361,6 @@ validatePriorNativeInputs env prior basis = fmap (either (Left . PriorNativeInpu
         ++ [PriorOriginalReferenceConflict symbol old current
            | (symbol,old) <- Map.toAscList priorReferences
            , Just current <- [Map.lookup (worldOriginalReferenceOwner old) worldOwners],old /= current]
-      mergedOwners = Map.union owners priorOwners
-      mergedReferences = Map.union references priorReferences
       exactObservations = fmap concat $ forM keyedExact $ \(key,scope,product) -> do
         observed <- maybe (Left "exact native backing lost its scope observation") id (lookup key scopeObservations)
         groups <- maybe (Left "exact native backing differs from its admitted product") Right (lookup product observed)
@@ -364,7 +378,7 @@ validatePriorNativeInputs env prior basis = fmap (either (Left . PriorNativeInpu
             && Map.lookup symbol (certifiedNativeReferences store) == Map.lookup symbol priorReferences)
           (Left ("prior native selection changed: " ++ show symbol))
         forM_ (Map.lookup symbol (certifiedNativeBinderOwners store)) $ \coordinate@(unit,name,version,_) -> do
-          unless (Map.lookup coordinate (certifiedNativeGroups store) == Map.lookup coordinate (targetGroupWitnesses prior)
+          unless (Map.lookup coordinate (certifiedNativeGroups store) == Map.lookup coordinate (certifiedNativeGroups (targetNativeStore prior))
               && Map.lookup (unit,name,version) (certifiedNativeSourceSeals store)
                 == Map.lookup (unit,name,version) (targetNativeSourceSeals prior))
             (Left ("prior native witness changed: " ++ show coordinate))
@@ -382,24 +396,15 @@ validatePriorNativeInputs env prior basis = fmap (either (Left . PriorNativeInpu
         seals <- renderNativeSourceSealResult (mergeNativeSourceSeals (targetNativeSourceSeals prior) exactSeals)
         _ <- renderNativeSourceSealResult (admittedNativeSourceSeals Nothing candidates >>= mergeNativeSourceSeals seals)
         Right ()
-  case preflight of
-    Left reason -> pure (Left reason)
-    Right () -> do
-      (resolveGlobal,_) <- newPackageGlobalResolver False env
-      packages <- newIORef []
-      candidateObservations <- forM
-        [(coordinate,group) | (coordinate,group) <- candidateRows,Map.member coordinate (targetGroupWitnesses prior)] $
-        \(coordinate,group) -> do
-          globals <- forM (candidateGroupGlobals group) $ \global ->
-            encodeGlobalWitness env (fmap (fmap snd) . resolveGlobal) packages mergedReferences mergedOwners
-              (targetHomeModules prior) (candidateGlobalIdentity global) (candidateGlobalRep global)
-              (candidateGlobalSignature global) (candidateGlobalEvaluated global)
-              (fromIntegral <$> candidateGlobalGeneration global)
-          pure ((coordinate,) . CertifiedGroup (candidateGroupBinders group) <$> sequence globals)
-      pure $ do
-        current <- sequence candidateObservations
-        _ <- mergeObservedGroups (targetGroupWitnesses prior) current
-        Right ()
+  pure $ do
+    preflight
+    current <- forM
+      [(coordinate,group) | (coordinate,group) <- candidateRows
+        ,Map.member coordinate (certifiedNativeGroups (targetNativeStore prior))] $ \(coordinate,group) -> do
+      globals <- traverse candidateNativeGlobalWitness (Native.nativeGroupGlobals group)
+      Right (coordinate,CertifiedGroup (Native.nativeGroupBinders group) globals)
+    _ <- mergeObservedGroups (targetGroupWitnesses prior) current
+    Right ()
 
 -- These are observations, not a source of compilation or certificate authority.
 data OriginalUseClosureFailure reference
@@ -416,7 +421,14 @@ validateOriginalUseClosure
   -> [GlobalWitnessFor reference]
   -> Set.Set (reference,SymbolIdentity)
   -> Either (OriginalUseClosureFailure reference) ()
-validateOriginalUseClosure binders groups localBindings witnesses declared = do
+validateOriginalUseClosure binders groups = validateOriginalUseClosureUsing binders (`Map.lookup` groups)
+
+validateOriginalUseClosureUsing
+  :: Ord reference => Map.Map SymbolIdentity BinderOwner
+  -> (BinderOwner -> Maybe (CertifiedGroupFor reference))
+  -> Set.Set SymbolIdentity -> [GlobalWitnessFor reference] -> Set.Set (reference,SymbolIdentity)
+  -> Either (OriginalUseClosureFailure reference) ()
+validateOriginalUseClosureUsing binders lookupGroup localBindings witnesses declared = do
   roots <- forM (Set.toAscList localBindings) $ \identity ->
     maybe (Left (OriginalUseMissingLocalBinding identity)) Right (Map.lookup identity binders)
   actual <- visit Set.empty Set.empty roots witnesses
@@ -426,11 +438,11 @@ validateOriginalUseClosure binders groups localBindings witnesses declared = do
       (take 3 (Set.toAscList (actual `Set.difference` declared)))
       (take 3 (Set.toAscList (declared `Set.difference` actual)))))
   where
-    visit seen uses pending ((identity,_,_,_,owner):rest) = case owner of
+    visit seen uses pending (NativeInputRow identity _ _ _ owner:rest) = case owner of
       OriginalBindingOwner reference -> visit seen (Set.insert (reference,identity) uses) pending rest
       SourceOwner unit name version ordinal -> do
         let coordinate = (unit,name,version,ordinal)
-        group <- maybe (Left (OriginalUseMissingGroup coordinate)) Right (Map.lookup coordinate groups)
+        group <- maybe (Left (OriginalUseMissingGroup coordinate)) Right (lookupGroup coordinate)
         unless (identity `elem` certifiedGroupBinders group)
           (Left (OriginalUseSourceOwnerMismatch identity coordinate))
         visit seen uses (coordinate:pending) rest
@@ -439,14 +451,19 @@ validateOriginalUseClosure binders groups localBindings witnesses declared = do
     visit seen uses (coordinate:pending) []
       | coordinate `Set.member` seen = visit seen uses pending []
       | otherwise = do
-          imports <- maybe (Left (OriginalUseMissingGroup coordinate)) Right (Map.lookup coordinate groups)
+          imports <- maybe (Left (OriginalUseMissingGroup coordinate)) Right (lookupGroup coordinate)
           visit (Set.insert coordinate seen) uses pending (certifiedGroupGlobals imports)
 
 validateTargetOriginalUses :: T.Text -> TargetCertificationContext -> Set.Set SymbolIdentity
   -> [GlobalWitness] -> Set.Set (WorldOriginalReference,SymbolIdentity) -> Either String ()
-validateTargetOriginalUses target context roots witnesses declared =
-  case validateOriginalUseClosure (targetBinderOwners context) (targetGroupWitnesses context)
-      roots witnesses declared of
+validateTargetOriginalUses target context =
+  validateTargetOriginalUsesUsing target (targetBinderOwners context) (lookupTargetGroup context)
+
+validateTargetOriginalUsesUsing :: T.Text -> Map.Map SymbolIdentity BinderOwner
+  -> (BinderOwner -> Maybe (CertifiedGroupFor WorldOriginalReference)) -> Set.Set SymbolIdentity
+  -> [GlobalWitness] -> Set.Set (WorldOriginalReference,SymbolIdentity) -> Either String ()
+validateTargetOriginalUsesUsing target binders lookupGroup roots witnesses declared =
+  case validateOriginalUseClosureUsing binders lookupGroup roots witnesses declared of
     Right () -> Right ()
     Left failure -> Left $ "Original use target " ++ take 160 (T.unpack target) ++ ": " ++ case failure of
       OriginalUseMissingLocalBinding identity -> "closure lacks local HOME binding " ++ take 320 (show identity)
@@ -463,16 +480,73 @@ validateTargetOriginalUses target context roots witnesses declared =
 nativeGlobalWitness :: ExactScope -> ExactProduct -> Word -> Word
   -> Native.NativeGlobalObservation -> Either String GlobalWitness
 nativeGlobalWitness scope product ordinal index global = do
+  case Native.nativeGlobalImport global of
+      Native.NativeOriginalBindingImport{} -> do
+        (unit,name,version,targetOrdinal) <- scopeNativeOriginalResolution scope product ordinal index global
+        Right (nativeObservedWitness global (SourceOwner (T.pack unit) (T.pack name) (Just (T.pack version)) targetOrdinal))
+      _ -> candidateNativeGlobalWitness global
+
+-- Candidates retain native census imports, not a new classification through the
+-- receiving symbol namespace. Direct Original references require continuation
+-- authority and cannot originate in a context-free source candidate.
+candidateNativeGlobalWitness :: Native.NativeGlobalObservation -> Either String GlobalWitness
+candidateNativeGlobalWitness global = do
   owner <- case Native.nativeGlobalImport global of
       Native.NativeSourceImport unit name version ordinal _ ->
         Right (SourceOwner (T.pack unit) (T.pack name) (Just (T.pack version)) ordinal)
       Native.NativeRetainedImport _ generation -> Right (RetainedOwner generation)
       Native.NativePackageImport unit name seal _ -> Right (PackageOwner (T.pack unit) (T.pack name) (T.pack seal))
-      Native.NativeOriginalBindingImport{} -> do
-        (unit,name,version,targetOrdinal) <- scopeNativeOriginalResolution scope product ordinal index global
-        Right (SourceOwner (T.pack unit) (T.pack name) (Just (T.pack version)) targetOrdinal)
-  pure (Native.nativeGlobalIdentity global, Native.nativeGlobalRep global,
-    Native.nativeGlobalSignature global, Native.nativeGlobalEvaluated global, owner)
+      Native.NativeOriginalBindingImport{} -> Left "source candidate contains a direct Original binding import"
+  Right (nativeObservedWitness global owner)
+
+candidateCensusGroup :: AdmittedSourceCandidate -> Word -> Either String Native.NativeGroupObservation
+candidateCensusGroup admission ordinal = case
+    [group | group <- Native.nativeCensusGroupObservations (admittedCandidateNativeCensus admission)
+      ,Native.nativeGroupOrdinal group == ordinal] of
+  [group] -> Right group
+  _ -> Left "admitted candidate lost its unique native census group"
+
+-- Package occurrences still observe the receiving byte custody. They must
+-- agree with the recorded defining owner. Admitted sidecar roots separately
+-- retain lexical facades and need not name that defining module.
+-- Source/Retained owners are never reclassified through the receiving maps.
+certifyCandidateGlobalWitness :: PackageWitnessResolver -> IORef [PackageWitness]
+  -> Native.NativeGlobalObservation -> IO (Either String GlobalWitness)
+certifyCandidateGlobalWitness resolvePackage packageRef global = case candidateNativeGlobalWitness global of
+  Left reason -> pure (Left reason)
+  Right witness@(NativeInputRow identity _ _ _ owner) -> case owner of
+    PackageOwner{} -> do
+      observed <- packageOwner resolvePackage packageRef identity
+      pure $ do
+        actual <- observed
+        unless (actual == owner) (Left "candidate package witness differs from its recorded owner")
+        Right witness
+    _ -> pure (Right witness)
+
+validateCandidateSourceBacking :: TargetCertificationContext -> AdmittedSourceCandidate -> Either String ()
+validateCandidateSourceBacking context admission =
+  forM_ (Native.nativeCensusGroupObservations census) $ \group ->
+    forM_ (Native.nativeGroupGlobals group) $ \global -> case Native.nativeGlobalImport global of
+      Native.NativeSourceImport unit name version ordinal binder -> do
+        let coordinate = (T.pack unit,T.pack name,Just (T.pack version),ordinal)
+        validateSourceWitnessOwner context binder coordinate
+        record <- maybe (Left "candidate source witness lacks native backing") Right
+          (Map.lookup coordinate (certifiedNativeGroups (targetNativeStore context)))
+        (_,_,_,iface,native) <- case filter (\(u,m,v,_,_) -> (u,m,v) == (unit,name,version))
+            (Native.nativeCensusSourceOwners census) of
+          [source] -> Right source
+          _ -> Left "candidate source witness lost its recorded physical owner"
+        let backing = certifiedNativeGroupBacking record
+        unless (fmap NativeKey.sha256HexText (borrowedActualVersion backing) == Just (T.pack version)
+            && NativeKey.sha256HexText (borrowedInterfaceSeal backing) == T.pack iface
+            && NativeKey.sha256HexText (borrowedNativeSeal backing) == T.pack native)
+          (Left "candidate source witness differs from its admitted physical backing")
+      _ -> Right ()
+  where census = admittedCandidateNativeCensus admission
+
+nativeObservedWitness :: Native.NativeGlobalObservation -> WitnessOwner -> GlobalWitness
+nativeObservedWitness global owner = NativeInputRow (Native.nativeGlobalIdentity global) (Native.nativeGlobalRep global)
+  (Native.nativeGlobalSignature global) (evaluationGuarantee (Native.nativeGlobalEvaluated global)) owner
 
 mergeCertifiedGroupObservations :: Eq reference => Map.Map BinderOwner (CertifiedGroupFor reference)
   -> Map.Map BinderOwner (CertifiedGroupFor reference)
@@ -486,19 +560,48 @@ mergeCertifiedGroupObservations left right = Map.foldlWithKey' insert (Right lef
           ("certified native group observations conflict: " ++ show coordinate)
         _ -> Right (Map.insert coordinate witnesses groups)
 
+-- The certifier associates the actual physical carrier with the independently
+-- checked ordered witness. Absence of a finalized version is explicit; absence
+-- of the carrier's interface/native byte seals cannot produce this record.
+certifiedNativeGroup :: BinderOwner -> Maybe T.Text -> T.Text -> T.Text
+  -> CertifiedGroupFor WorldOriginalReference -> Either String CertifiedNativeGroup
+certifiedNativeGroup (unit,name,version,ordinal) actualVersion iface native evidence = do
+  unless (maybe True (\expected -> actualVersion == Just expected) version)
+    (Left "certified native coordinate differs from its physical version")
+  let checked = either (Left . show) Right
+  key <- NativeKey.NativeGroupKey (NativeKey.ModuleOwnerKey unit name)
+    <$> traverse (checked . NativeKey.parseSha256Hex) version
+    <*> checked (NativeKey.checkedGroupOrdinal ordinal)
+  backing <- BorrowedBackingIdentity key
+    <$> traverse (checked . NativeKey.parseSha256Hex) actualVersion
+    <*> checked (NativeKey.parseSha256Hex iface)
+    <*> checked (NativeKey.parseSha256Hex native)
+  Right (CertifiedNativeGroup evidence backing)
+
+mergeCertifiedNativeGroups :: Map.Map BinderOwner CertifiedNativeGroup
+  -> Map.Map BinderOwner CertifiedNativeGroup -> Either String (Map.Map BinderOwner CertifiedNativeGroup)
+mergeCertifiedNativeGroups = Map.foldlWithKey' insert . Right
+  where
+    insert result coordinate record = do
+      groups <- result
+      case Map.lookup coordinate groups of
+        Just previous | previous /= record -> Left
+          ("certified native group backing or observations conflict: " ++ show coordinate)
+        _ -> Right (Map.insert coordinate record groups)
+
 validateSourceWitnessOwner :: TargetCertificationContext -> SymbolIdentity -> BinderOwner -> Either String ()
 validateSourceWitnessOwner context identity coordinate = do
   group <- maybe (Left ("source dependency lacks its exact certified group: " ++ show coordinate)) Right
-    (Map.lookup coordinate (targetGroupWitnesses context))
+    (lookupTargetGroup context coordinate)
   unless (identity `elem` certifiedGroupBinders group)
     (Left ("source dependency is absent from its exact certified group: " ++ show (identity,coordinate)))
 
 certifiedGroupWitnesses :: TargetCertificationContext -> BinderOwner -> Either String [GlobalWitness]
 certifiedGroupWitnesses context coordinate = do
   group <- maybe (Left ("closure lacks certified native group: " ++ show coordinate)) Right
-    (Map.lookup coordinate (targetGroupWitnesses context))
+    (lookupTargetGroup context coordinate)
   let witnesses = certifiedGroupGlobals group
-  forM_ witnesses $ \(identity,_,_,_,owner) -> case owner of
+  forM_ witnesses $ \(NativeInputRow identity _ _ _ owner) -> case owner of
     SourceOwner unit name version ordinal ->
       validateSourceWitnessOwner context identity (unit,name,version,ordinal)
     _ -> Right ()
@@ -589,9 +692,9 @@ certifiedOriginalExternalDemand context identity = case Map.lookup identity (tar
       | otherwise = do
           witnesses <- certifiedGroupWitnesses context coordinate
           let next = [(childUnit,childName,childVersion,childOrdinal)
-                | (_,_,_,_,SourceOwner childUnit childName childVersion childOrdinal) <- witnesses]
+                | NativeInputRow _ _ _ _ (SourceOwner childUnit childName childVersion childOrdinal) <- witnesses]
               leaves = Set.fromList [symbol
-                | (symbol,_,_,_,owner) <- witnesses
+                | NativeInputRow symbol _ _ _ owner <- witnesses
                 , case owner of PackageOwner _ _ _ -> True; OriginalBindingOwner _ -> True; _ -> False]
               direct = directPackageIdentities witnesses
           visit (Set.insert coordinate seen) (Set.union packages leaves)
@@ -608,13 +711,18 @@ validatePriorHomeGroups context groups = forM_ (Map.toAscList groups) $ \((unit,
 
 directPackageIdentities :: [GlobalWitness] -> [SymbolIdentity]
 directPackageIdentities witnesses =
-  [symbol | (symbol,_,_,_,PackageOwner _ _ _) <- witnesses]
+  [symbol | NativeInputRow symbol _ _ _ (PackageOwner _ _ _) <- witnesses]
 
-data ProductOrigin = FreshProduct | CachedProduct | RetainedCoreProduct deriving (Eq)
+data ProductOrigin
+  = FreshProduct
+  | CachedProduct !AdmittedSourceCandidate
+  | DataCachedProduct
+  | RetainedCoreProduct
 
 renderProductOrigin :: ProductOrigin -> T.Text
 renderProductOrigin FreshProduct = "fresh"
-renderProductOrigin CachedProduct = "cached"
+renderProductOrigin CachedProduct{} = "cached"
+renderProductOrigin DataCachedProduct = "cached"
 renderProductOrigin RetainedCoreProduct = "retained-core"
 
 data Product = Product
@@ -773,9 +881,9 @@ encodeOriginalBinding reference =
     ,array [encodeBytes original,encodeBytes originalScope]]
 
 encodeWitness :: Map.Map OwnerCoordinate Word -> GlobalWitness -> Encoding
-encodeWitness coordinates (identity, rep, signature, evaluated, owner) = array
+encodeWitness coordinates (NativeInputRow identity rep signature evaluated owner) = array
   [encodeReceiptIdentity identity, encodeRep rep, maybe encodeNull encodeSignature signature
-  , encodeBool evaluated, encodeCompactOwner coordinates owner]
+  , encodeBool (isGuaranteedEvaluated evaluated), encodeCompactOwner coordinates owner]
 
 encodeCompactOwner :: Map.Map OwnerCoordinate Word -> WitnessOwner -> Encoding
 encodeCompactOwner coordinates owner = case owner of
@@ -799,54 +907,30 @@ encodeCertifiedProducts env sourceRecipe interfaces finalized cached exact fresh
   case reconcileOriginalProducts exact
       [(T.unpack unit,T.unpack name,map originalGroupFromProjected groups) | (unit,name,_,groups) <- fresh] of
     Left reason -> pure (Left reason)
-    Right reconciled -> fmap (fmap fst) (encodeCertifiedProductsWithOriginals Map.empty Map.empty reconciled env sourceRecipe interfaces finalized cached exact fresh targets evidence productBytes evidenceBytes)
-
-encodeCertifiedProductsWithOriginals
-  :: Map.Map (String,String) CanonicalInterfaceProof
-  -> Map.Map (T.Text,T.Text) (T.Text,T.Text,T.Text,T.Text)
-  -> ReconciledOriginalProducts
-  -> HscEnv -> WorkerExecutionSource -> Map.Map ModuleName ModIface -> FinalizedModuleArtifacts -> [ModuleCandidate] -> Maybe ExactScope
-  -> [(T.Text, T.Text, BS.ByteString, [ProjectedGroup])]
-  -> [(String, WireProgram)]
-  -> DependencyEvidence -> BS.ByteString -> BS.ByteString
-  -> IO (Either String (BS.ByteString, Map.Map (String,String) String))
-encodeCertifiedProductsWithOriginals retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact fresh targets evidence productBytes evidenceBytes =
-  fmap (fmap (\(bytes,versions,_) -> (bytes,versions))) $
-    encodeCertifiedOriginalProducts OrdinaryProductFacts retained emittedSeals reconciled env sourceRecipe
-      interfaces finalized cached exact fresh targets evidence productBytes evidenceBytes
-
-encodeCertifiedOriginalProducts
-  :: CertifiedProductKind
-  -> Map.Map (String,String) CanonicalInterfaceProof
-  -> Map.Map (T.Text,T.Text) (T.Text,T.Text,T.Text,T.Text)
-  -> ReconciledOriginalProducts
-  -> HscEnv -> WorkerExecutionSource -> Map.Map ModuleName ModIface -> FinalizedModuleArtifacts -> [ModuleCandidate] -> Maybe ExactScope
-  -> [(T.Text, T.Text, BS.ByteString, [ProjectedGroup])]
-  -> [(String, WireProgram)]
-  -> DependencyEvidence -> BS.ByteString -> BS.ByteString
-  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext))
-encodeCertifiedOriginalProducts kind retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact fresh targets evidence productBytes evidenceBytes =
-  let targetNames = map (T.pack . fst) targets
-      -- This DATA-only path owns no package code occurrences. Its actual targets
-      -- still belong to the stage; PackageOwner witnesses must find a real link.
-      packageIndex
-        | Set.size (Set.fromList targetNames) /= length targetNames =
-            Left "package projections repeat a target"
-        | otherwise = issuePackageLinkIndex []
-            (Map.fromList [(target,Map.empty) | target <- targetNames])
-            (Map.fromList [(target,[]) | target <- targetNames])
-            Map.empty Set.empty Map.empty Map.empty []
-  in case packageIndex of
-    Left reason -> pure (Left reason)
-    Right issued -> do
-      candidates <- forM cached $ \candidate -> do
-        packages <- captureCandidatePackageEvidence candidate
-        pure ((\roots -> (candidate,roots)) <$> packages)
-      case sequence candidates of
+    Right reconciled -> encodeDataProducts reconciled
+  where
+    encodeDataProducts reconciled =
+      let targetNames = map (T.pack . fst) targets
+          -- This DATA-only path owns no package code occurrences. Its actual targets
+          -- still belong to the stage; PackageOwner witnesses must find a real link.
+          packageIndex
+            | Set.size (Set.fromList targetNames) /= length targetNames =
+                Left "package projections repeat a target"
+            | otherwise = issuePackageLinkIndex []
+                (Map.fromList [(target,Map.empty) | target <- targetNames])
+                (Map.fromList [(target,[]) | target <- targetNames])
+                Map.empty Set.empty Map.empty Map.empty []
+      in case packageIndex of
         Left reason -> pure (Left reason)
-        Right captured -> fmap (fmap (\(bytes,versions,context,_) -> (bytes,versions,context))) $
-          encodeCertifiedOriginalProductsWithCapture Nothing Nothing Nothing [] Map.empty issued Map.empty kind retained emittedSeals reconciled env sourceRecipe
-            interfaces finalized captured exact fresh targets DataOnlyTargets evidence productBytes evidenceBytes
+        Right issued -> do
+          candidates <- forM cached $ \candidate -> do
+            packages <- captureCandidatePackageEvidence candidate
+            pure ((\roots -> (candidate,roots)) <$> packages)
+          case sequence candidates of
+            Left reason -> pure (Left reason)
+            Right captured -> fmap (fmap (\(bytes,_,(),_) -> bytes)) $
+              encodeCertifiedOriginalProductsWithCapture Nothing Nothing Nothing [] Map.empty issued Map.empty OrdinaryProductFacts Map.empty Map.empty reconciled env sourceRecipe
+                interfaces finalized exact fresh targets (DataOnlyTargets captured) evidence productBytes evidenceBytes
 
 -- Prior facts come from this same issuer's completed stage. They add imported
 -- group coordinates and retained type seals, never newly emitted module rows.
@@ -858,35 +942,42 @@ encodeCertifiedOriginalProductsWithPrior
   -> Map.Map (String,String) CanonicalInterfaceProof
   -> Map.Map (T.Text,T.Text) (T.Text,T.Text,T.Text,T.Text)
   -> ReconciledOriginalProducts
-  -> HscEnv -> WorkerExecutionSource -> Map.Map ModuleName ModIface -> FinalizedModuleArtifacts -> [(ModuleCandidate,PackageImportEvidence)] -> Maybe ExactScope
+  -> HscEnv -> WorkerExecutionSource -> Map.Map ModuleName ModIface -> FinalizedModuleArtifacts -> [AdmittedSourceCandidate] -> Maybe ExactScope
   -> [(T.Text, T.Text, BS.ByteString, [ProjectedGroup])]
   -> [(String, WireProgram)] -> [PreparedPackageTarget]
   -> DependencyEvidence -> BS.ByteString -> BS.ByteString
   -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext, [(FilePath,BS.ByteString)]))
 encodeCertifiedOriginalProductsWithPrior outDir prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact fresh targets validationTargets =
-  encodeCertifiedOriginalProductsWithCapture (Just outDir) prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact fresh targets (NativeTargets validationTargets)
+  encodeCertifiedOriginalProductsWithCapture (Just outDir) prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets (NativeTargets cached validationTargets)
 
 -- Only the standalone DATA wrapper can select this mode. Native certification
 -- always retains the opaque final package targets, independent of output paths.
-data TargetValidation = DataOnlyTargets | NativeTargets [PreparedPackageTarget]
+data TargetValidation result where
+  DataOnlyTargets :: [(ModuleCandidate,PackageImportEvidence)] -> TargetValidation ()
+  NativeTargets :: [AdmittedSourceCandidate] -> [PreparedPackageTarget] -> TargetValidation TargetCertificationContext
 
 encodeCertifiedOriginalProductsWithCapture
-  :: Maybe FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
+  :: forall result. Maybe FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
   -> [(FilePath,BS.ByteString)] -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> PackageLinkIndex
   -> Map.Map SymbolIdentity WorldOriginalReference -> CertifiedProductKind
   -> Map.Map (String,String) CanonicalInterfaceProof
   -> Map.Map (T.Text,T.Text) (T.Text,T.Text,T.Text,T.Text)
   -> ReconciledOriginalProducts
-  -> HscEnv -> WorkerExecutionSource -> Map.Map ModuleName ModIface -> FinalizedModuleArtifacts -> [(ModuleCandidate,PackageImportEvidence)] -> Maybe ExactScope
+  -> HscEnv -> WorkerExecutionSource -> Map.Map ModuleName ModIface -> FinalizedModuleArtifacts -> Maybe ExactScope
   -> [(T.Text, T.Text, BS.ByteString, [ProjectedGroup])]
-  -> [(String, WireProgram)] -> TargetValidation
+  -> [(String, WireProgram)] -> TargetValidation result
   -> DependencyEvidence -> BS.ByteString -> BS.ByteString
-  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext, [(FilePath,BS.ByteString)]))
-encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind retained emittedSeals reconciled env sourceRecipe interfaces finalized cachedWithPackages exact fresh targets validation evidence productBytes evidenceBytes = do
+  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, result, [(FilePath,BS.ByteString)]))
+encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets validation evidence productBytes evidenceBytes = do
   let validationTargets = case validation of
-        DataOnlyTargets -> []
-        NativeTargets retainedTargets -> retainedTargets
+        DataOnlyTargets _ -> []
+        NativeTargets _ retainedTargets -> retainedTargets
+      cachedInputs = case validation of
+        DataOnlyTargets captured -> [(DataCachedProduct,candidate,packages) | (candidate,packages) <- captured]
+        NativeTargets admissions _ -> [(CachedProduct admission,admittedCandidateOriginal admission,
+            admittedCandidateRoots admission) | admission <- admissions]
+      cachedWithPackages = [(candidate,packages) | (_,candidate,packages) <- cachedInputs]
   packageRef <- newIORef []
   timing <- readTimingEnabled
   (resolveGlobal, resolutionCounts) <- newPackageGlobalResolver timing env
@@ -919,7 +1010,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
       freshProducts = [product | Right product <- freshProductResults]
       cachedProducts =
         [ Product
-          { productOrigin = CachedProduct
+          { productOrigin = origin
           , productUnit = T.pack (candidateUnit candidate)
           , productModule = T.pack (candidateModule candidate)
           , productVersion = Just (T.pack (candidateModuleVersion candidate))
@@ -929,7 +1020,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
           , productEvidenceSha = T.pack (candidateEvidenceSha256 candidate)
           , productInterfaces = []
           , productGroups = candidateGroups candidate
-          } | candidate <- cached ]
+          } | (origin,candidate,_) <- cachedInputs ]
       unsealedProducts = freshProducts ++ cachedProducts
       interfaceSeals = Map.fromListWith Set.union
         ([(owner,Set.singleton sha) | (owner,sha) <- finalizedInterfaceSeals finalized]
@@ -984,7 +1075,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
         forM [(product,group) | (product,groups) <- observations, group <- groups] $ \(product,group) -> do
           globals <- forM (zip [0..] (Native.nativeGroupGlobals group)) $ \(index,global) ->
             nativeGlobalWitness scope product (Native.nativeGroupOrdinal group) index global
-          pure ((T.pack (originalUnit product), T.pack (originalModule product),
+          pure (product,(T.pack (originalUnit product), T.pack (originalModule product),
              Just (T.pack (originalVersion product)), Native.nativeGroupOrdinal group),
             Native.nativeGroupBinders group, globals)
       nativeObservationRows = either (const []) id nativeObservations
@@ -1027,7 +1118,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
         ++ nativeOwnerConflicts freshOwnerMap currentReferences priorOwners previousReferences
         ++ [PriorNativeOwnerConflict owner
               (find (\(unit,name,_,_) -> (unit,name) == owner)
-                (Map.keys (maybe Map.empty targetGroupWitnesses prior)))
+                (Map.keys (maybe Map.empty (certifiedNativeGroups . targetNativeStore) prior)))
               (case productGroups product of
                 group : _ -> Just (productUnit product,productModule product,
                   productVersion product,candidateGroupOrdinal group)
@@ -1038,20 +1129,25 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
   case [reason | Left reason <- sealedProducts]
       ++ [reason | Left reason <- [nativeObservations]]
       ++ ["native census binder disagrees with its admitted exact coordinate: " ++ show (binder,coordinate)
-         | (coordinate,groupBinders,_) <- nativeObservationRows, binder <- groupBinders
+         | (_,coordinate,groupBinders,_) <- nativeObservationRows, binder <- groupBinders
          , Map.lookup binder freshOwnerMap /= Just coordinate]
       ++ map renderOriginalInventoryRefusal inventoryRefusals of
     reason : _ -> pure (Left reason)
     [] -> do
       modules <- forM allGlobals $ \(product, group) -> do
-        globals <- forM (candidateGroupGlobals group) $ \global ->
-          encodeGlobalWitness env resolvePackage packageRef originalReferences ownerMap homeModules
-            (candidateGlobalIdentity global)
-            (candidateGlobalRep global)
-            (candidateGlobalSignature global)
-            (candidateGlobalEvaluated global)
-            (fromIntegral <$> candidateGlobalGeneration global)
-        pure (product, group, sequence globals)
+        globals <- case productOrigin product of
+          CachedProduct admission -> case candidateCensusGroup admission (candidateGroupOrdinal group) of
+            Left reason -> pure (Left reason)
+            Right observed -> fmap sequence $ forM (Native.nativeGroupGlobals observed) $
+              certifyCandidateGlobalWitness resolvePackage packageRef
+          _ -> fmap sequence $ forM (candidateGroupGlobals group) $ \global ->
+            encodeGlobalWitness env resolvePackage packageRef originalReferences ownerMap homeModules
+              (candidateGlobalIdentity global)
+              (candidateGlobalRep global)
+              (candidateGlobalSignature global)
+              (candidateGlobalEvaluated global)
+              (fromIntegral <$> candidateGlobalGeneration global)
+        pure (product, group, globals)
       targetRows <- forM targets $ \(target, program) -> do
         globals <- forM (programGlobals program) $ \global ->
           encodeGlobalWitness env resolvePackage packageRef originalReferences ownerMap homeModules
@@ -1138,7 +1234,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                 [(target, witnesses) | (target, Right witnesses) <- targetRows]
           targetRootsFromWitnesses <- Map.fromList <$> forM targetRowsReady (\(target,witnesses) -> do
             roots <- forM
-              [identity | (identity,_,_,_,PackageOwner _ _ _) <- witnesses]
+              [identity | NativeInputRow identity _ _ _ (PackageOwner _ _ _) <- witnesses]
               (\identity -> maybe
                 (fail ("target package import lacks its occurrence: " ++ show identity))
                 pure
@@ -1161,7 +1257,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
               orderedWitnesses = Map.toAscList witnessIndices
               globalWitnesses = map fst orderedWitnesses
               coordinates = Set.toAscList (Set.fromList
-                [coordinate | (_, _, _, _, owner) <- globalWitnesses
+                [coordinate | NativeInputRow _ _ _ _ owner <- globalWitnesses
                 , Just coordinate <- [ownerCoordinate owner]])
               coordinateIndices = Map.fromList (zip coordinates [0 ..])
               canonicalIndices = Map.fromList
@@ -1234,37 +1330,68 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
               packageConflicts = Map.intersectionWith (\(_,left) (_,right) -> left /= right) currentPackages priorPackages
               borrowedSeals = Map.fromList
                 [( (unit,name),sha) | product <- products, (unit,name,sha) <- productInterfaces product]
-              groupWitnesses = Map.fromList
-                [((productUnit product,productModule product,productVersion product,candidateGroupOrdinal group),
-                    CertifiedGroup (candidateGroupBinders group) witnesses)
-                | (product,group,witnesses) <- moduleRows]
-              makeContext completeGroups = TargetCertificationContext ownerMap originalReferences homeModules
+              makeContext completeGroups sourceSeals = TargetCertificationContext
+                (CertifiedStageNativeStore ownerMap completeGroups originalReferences sourceSeals
+                  (Set.union nativeOwners (maybe Set.empty targetNativeOwners prior)))
+                homeModules
                 (Map.union currentPackages priorPackages)
                 (Set.unions [Map.keysSet originalReferences,Set.fromList (map fst binders),maybe Set.empty targetBinderAvailability prior])
-                (Set.union nativeOwners (maybe Set.empty targetNativeOwners prior))
                 (Map.union borrowedSeals (Map.union (Map.map Set.findMin interfaceSeals) previousSeals))
-                completeGroups
-                Map.empty
                 packageLinks
           pure $ do
-            admittedGroups <- foldM (\groups (coordinate,groupBinders,witnesses) ->
-                mergeCertifiedGroupObservations groups (Map.singleton coordinate (CertifiedGroup groupBinders witnesses)))
-              Map.empty nativeObservationRows
-            currentGroups <- mergeCertifiedGroupObservations groupWitnesses admittedGroups
-            completeGroups <- mergeCertifiedGroupObservations currentGroups (maybe Map.empty targetGroupWitnesses prior)
-            let context = makeContext completeGroups
-            -- The native writer retains every final target, including targets
-            -- with no Original or package uses. The standalone DATA encoder has
-            -- no native target owner and keeps its separate empty-link contract.
-            case validation of
-              DataOnlyTargets -> do
+            sourceSeals <- renderNativeSourceSealResult $ admittedNativeSourceSeals exact cached
+              >>= mergeNativeSourceSeals (maybe Map.empty targetNativeSourceSeals prior)
+            versions <- retainedNativeVersions sourceSeals emittedSeals packages products moduleRows
+            finalizedSeals <- renderNativeSourceSealResult (finalizeNativeSourceSeals sourceSeals emittedSeals versions)
+            let observedRows =
+                  [((productUnit product,productModule product,productVersion product,candidateGroupOrdinal group),
+                    CertifiedGroup (candidateGroupBinders group) witnesses)
+                  | (product,group,witnesses) <- moduleRows]
+            unless (Set.size (Set.fromList (map fst observedRows)) == length observedRows)
+              (Left "duplicate certified native group coordinate")
+            -- DATA framing has witness observations but no native byte custody.
+            -- Only the native mode can issue the backed continuation context.
+            context <- (case validation of
+              DataOnlyTargets _ -> do
                 unless (Map.null originalReferences && null (packageLinkIndexOccurrences packageLinks)
                     && Map.null (packageLinkIndexOriginalRoots packageLinks)
                     && maybe True (const False) prior)
                   (Left "DATA-only certification received native Original or package authority")
+                groups <- foldM (\known (coordinate,group) ->
+                    mergeCertifiedGroupObservations known (Map.singleton coordinate group)) Map.empty
+                  (observedRows ++ [(coordinate,CertifiedGroup binders witnesses)
+                    | (_,coordinate,binders,witnesses) <- nativeObservationRows])
                 forM_ targetRowsReady $ \(name,witnesses) ->
-                  validateTargetOriginalUses (T.pack name) context Set.empty witnesses Set.empty
-              NativeTargets _ -> do
+                  validateTargetOriginalUsesUsing (T.pack name) ownerMap (`Map.lookup` groups) Set.empty witnesses Set.empty
+              NativeTargets admissions _ -> do
+                currentRecords <- forM moduleRows $ \(product,group,witnesses) -> do
+                  let unit = productUnit product
+                      name = productModule product
+                      coordinate = (unit,name,productVersion product,candidateGroupOrdinal group)
+                      evidence = CertifiedGroup (candidateGroupBinders group) witnesses
+                  (actualVersion,iface,native) <- case productOrigin product of
+                    CachedProduct _ -> case productVersion product of
+                      Nothing -> Left "cached certified group lost its actual native version"
+                      Just version -> Right (Just version,productIfaceSha product,productBytesSha product)
+                    DataCachedProduct -> Left "DATA candidate reached native certification"
+                    _ -> case Map.lookup (unit,name) emittedSeals of
+                      Nothing -> Left ("emitted certified group lacks its admitted byte seals: " ++ show coordinate)
+                      Just (provisional,iface,native,_) ->
+                        let version = maybe provisional T.pack (Map.lookup (T.unpack unit,T.unpack name) versions)
+                        in Right (if T.null version then Nothing else Just version,iface,native)
+                  record <- certifiedNativeGroup coordinate actualVersion iface native evidence
+                  Right (coordinate,record)
+                exactRecords <- forM nativeObservationRows $ \(product,coordinate,binders,witnesses) -> do
+                  record <- certifiedNativeGroup coordinate (Just (T.pack (originalVersion product)))
+                    (T.pack (originalIfaceSha256 product)) (T.pack (originalProductSha256 product))
+                    (CertifiedGroup binders witnesses)
+                  Right (coordinate,record)
+                currentGroups <- foldM (\groups (coordinate,record) ->
+                    mergeCertifiedNativeGroups groups (Map.singleton coordinate record)) Map.empty (currentRecords ++ exactRecords)
+                completeGroups <- mergeCertifiedNativeGroups currentGroups
+                  (maybe Map.empty (certifiedNativeGroups . targetNativeStore) prior)
+                let context = makeContext completeGroups finalizedSeals
+                mapM_ (validateCandidateSourceBacking context) admissions
                 let retainedNames = Set.fromList (map packageTargetName validationTargets)
                     requiredNames = Set.unions
                       [Map.keysSet (packageLinkIndexTargetRoots packageLinks)
@@ -1282,23 +1409,24 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                           | target <- validationTargets]
                     unless (length targets == Map.size actualPrograms && actualPrograms == retainedPrograms)
                       (Left "serialized ordinary targets differ from retained final targets")
-            forM_ validationRows $ \(target,result) -> do
-              witnesses <- result
-              validateTargetOriginalUses (packageTargetName target) context (packageTargetLocalHomeBindings target)
-                witnesses (Map.keysSet (packageTargetOriginalImports target))
-              let name = packageTargetName target
-                  declared = Map.fromList
-                    [((reference,binder),map fst roots)
-                    | ((targetName,reference,binder),roots) <- Map.toAscList (packageLinkIndexOriginalRoots packageLinks)
-                    , targetName == name]
-              unless (declared == packageTargetOriginalImports target)
-                (Left "Original use package roots differ from final target")
-              roots <- forM [identity | (identity,_,_,_,PackageOwner _ _ _) <- witnesses] $ \identity ->
-                maybe (Left "validation target package import lacks its occurrence") Right
-                  (Map.lookup identity (Map.findWithDefault Map.empty name (packageLinkIndexTargetOwners packageLinks)))
-              validatePackageTargetRoots
-                (Map.singleton name (Map.findWithDefault [] name (packageLinkIndexTargetRoots packageLinks)))
-                (Map.singleton name roots)
+                forM_ validationRows $ \(target,result) -> do
+                  witnesses <- result
+                  validateTargetOriginalUses (packageTargetName target) context (packageTargetLocalHomeBindings target)
+                    witnesses (Map.keysSet (packageTargetOriginalImports target))
+                  let name = packageTargetName target
+                      declared = Map.fromList
+                        [((reference,binder),map fst roots)
+                        | ((targetName,reference,binder),roots) <- Map.toAscList (packageLinkIndexOriginalRoots packageLinks)
+                        , targetName == name]
+                  unless (declared == packageTargetOriginalImports target)
+                    (Left "Original use package roots differ from final target")
+                  roots <- forM [identity | NativeInputRow identity _ _ _ (PackageOwner _ _ _) <- witnesses] $ \identity ->
+                    maybe (Left "validation target package import lacks its occurrence") Right
+                      (Map.lookup identity (Map.findWithDefault Map.empty name (packageLinkIndexTargetOwners packageLinks)))
+                  validatePackageTargetRoots
+                    (Map.singleton name (Map.findWithDefault [] name (packageLinkIndexTargetRoots packageLinks)))
+                    (Map.singleton name roots)
+                Right context) :: Either String result
             forM_ (Map.elems (packageLinkIndexPriorHomeGroups packageLinks)) $ \groups ->
               if Map.null groups then Right () else case prior of
                 Nothing -> Left "prior HOME package root lacks its immediate predecessor"
@@ -1307,9 +1435,6 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                   [(unit,name,ordinal)
                   | groups <- Map.elems (packageLinkIndexPriorHomeGroups packageLinks)
                   , ((unit,name,_,ordinal),_) <- Map.toAscList groups]
-            if Map.size groupWitnesses /= length moduleRows
-              then Left "duplicate certified native group coordinate"
-              else Right ()
             if or (Map.elems packageConflicts)
               then Left "prior native package owner changed its captured interface"
               else Right ()
@@ -1321,11 +1446,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
             if Map.keysSet homeRoots /= expectedHomeRoots
               then Left "fresh HOME package roots were not consumed exactly"
               else Right ()
-            sourceSeals <- renderNativeSourceSealResult $ admittedNativeSourceSeals exact cached
-              >>= mergeNativeSourceSeals (maybe Map.empty targetNativeSourceSeals prior)
-            versions <- retainedNativeVersions sourceSeals emittedSeals packages products moduleRows
-            finalizedSeals <- renderNativeSourceSealResult (finalizeNativeSourceSeals sourceSeals emittedSeals versions)
-            Right (certificateBytes,versions,context { targetNativeSourceSeals = finalizedSeals },packageInterfaceWrites)
+            Right (certificateBytes,versions,context,packageInterfaceWrites)
   where
     internWitness :: Map.Map GlobalWitness Word -> GlobalWitness
       -> (Map.Map GlobalWitness Word, Word)
@@ -1349,14 +1470,18 @@ encodeCertifiedItemProductsWithInputs env context selection = do
 
 retainedInputClosure :: TargetCertificationContext -> [GlobalWitness]
   -> Either String (Set.Set (SymbolIdentity,Word64))
-retainedInputClosure context = retainedInputClosureFromWitnesses (targetGroupWitnesses context)
+retainedInputClosure context = retainedInputClosureUsing (lookupTargetGroup context)
 
 retainedInputClosureFromWitnesses :: Map.Map BinderOwner (CertifiedGroupFor reference) -> [GlobalWitnessFor reference]
   -> Either String (Set.Set (SymbolIdentity,Word64))
-retainedInputClosureFromWitnesses groups = visit Set.empty Set.empty
+retainedInputClosureFromWitnesses groups = retainedInputClosureUsing (`Map.lookup` groups)
+
+retainedInputClosureUsing :: (BinderOwner -> Maybe (CertifiedGroupFor reference)) -> [GlobalWitnessFor reference]
+  -> Either String (Set.Set (SymbolIdentity,Word64))
+retainedInputClosureUsing lookupGroup = visit Set.empty Set.empty
   where
     visit _ inputs [] = Right inputs
-    visit seen inputs ((identity,_,_,_,owner):pending) = case owner of
+    visit seen inputs (NativeInputRow identity _ _ _ owner:pending) = case owner of
       RetainedOwner generation -> visit seen (Set.insert (identity,generation) inputs) pending
       PackageOwner _ _ _ -> visit seen inputs pending
       -- Hidden retained capture requirements remain with Rust's exact selected
@@ -1365,7 +1490,7 @@ retainedInputClosureFromWitnesses groups = visit Set.empty Set.empty
       SourceOwner unit name version ordinal -> do
         let coordinate = (unit,name,version,ordinal)
         group <- maybe (Left ("executable input demand lacks its certified native group: " ++ show coordinate))
-          Right (Map.lookup coordinate groups)
+          Right (lookupGroup coordinate)
         unless (identity `elem` certifiedGroupBinders group)
           (Left ("source dependency is absent from its exact certified group: " ++ show (identity,coordinate)))
         if coordinate `Set.member` seen then visit seen inputs pending
@@ -1433,9 +1558,9 @@ encodeItemPackageSelection selection = array
       array [encodeString "local", encodeWord (fromIntegral occurrence)]
 
 encodeFullWitness :: GlobalWitness -> Encoding
-encodeFullWitness (identity,rep,signature,evaluated,owner) = array
+encodeFullWitness (NativeInputRow identity rep signature evaluated owner) = array
   [encodeReceiptIdentity identity,encodeRep rep,maybe encodeNull encodeSignature signature,
-   encodeBool evaluated,case owner of
+   encodeBool (isGuaranteedEvaluated evaluated),case owner of
     SourceOwner unit name version ordinal -> array [encodeString "source",encodeString unit,
       encodeString name,maybe encodeNull encodeString version,encodeWord ordinal,encodeReceiptIdentity identity]
     RetainedOwner generation -> array [encodeString "retained",encodeReceiptIdentity identity,encodeWord64 generation]
@@ -1523,7 +1648,7 @@ retainedNativeVersions inherited emitted packages products rows = do
   where
     key product = (productUnit product,productModule product)
     promoted = Map.fromList [(key product,product) | product <- products
-      , productOrigin product == RetainedCoreProduct]
+      , RetainedCoreProduct <- [productOrigin product]]
     groups = Map.union (Map.fromListWith Map.union
       [(key product,Map.singleton (candidateGroupOrdinal group) witnesses)
       | (product,group,witnesses) <- rows]) (Map.map (const Map.empty) promoted)
@@ -1540,7 +1665,7 @@ retainedNativeVersions inherited emitted packages products rows = do
       | otherwise = case Map.lookup owner groups of
           Nothing -> Left "native demand graph lacks a promoted group inventory"
           Just owned -> closure (Set.insert owner visited)
-            ([dependency | witnesses <- Map.elems owned,(_,_,_,_,SourceOwner unit name Nothing _) <- witnesses
+            ([dependency | witnesses <- Map.elems owned,NativeInputRow _ _ _ _ (SourceOwner unit name Nothing _) <- witnesses
               , let dependency = (unit,name),Map.member dependency promoted] ++ pending)
     encodeNode owner@(unit,name) = do
       product <- maybe (Left "native demand graph lacks a promoted canonical proof") Right (Map.lookup owner promoted)
@@ -1552,7 +1677,7 @@ retainedNativeVersions inherited emitted packages products rows = do
         pure (array [encodeWord ordinal,list id edges])
       pure (array [encodeString unit,encodeString name,encodeString (productEvidenceSha product),
         encodeString nativeSha,encodeString packageSha,list id encodedGroups])
-    encodeEdge (identity,_,_,_,owner) = case owner of
+    encodeEdge (NativeInputRow identity _ _ _ owner) = case owner of
       SourceOwner unit name version ordinal
         | version == Nothing && Map.member (unit,name) promoted -> Right (array
             [encodeString "local-source",encodeString unit,encodeString name,encodeWord ordinal,encodeReceiptIdentity identity])
@@ -1607,22 +1732,17 @@ certifyLocalPackageExports env resolvePackage packageRef programs = do
 
 freshGroup :: (T.Text,T.Text) -> ProjectedGroup -> Either OriginalInventoryRefusal CandidateGroup
 freshGroup owner group = do
-  let body = projectedBody group
-  globals <- traverse (\global -> do
-    signature <- case globalEntrySignature global of
-      Nothing -> Right Nothing
-      Just (SignatureId index) -> fmap Just $ maybe
-        (Left (MissingFreshSignature owner (fromIntegral (projectedOriginalOrdinal group))
-          (globalIdentity global) index (length (projectedSignatures body)))) Right
-        (at (projectedSignatures body) (fromIntegral index))
-    pure CandidateGlobal
-      { candidateGlobalIdentity = globalIdentity global
-      , candidateGlobalRep = globalRep global
-      , candidateGlobalSignature = signature
-      , candidateGlobalEvaluated = globalRequiredEvaluated global
-      , candidateGlobalGeneration = fromIntegral <$>
-          globalRequiredGeneration global
-      }) (projectedGlobals body)
+  rows <- case projectedNativeInputRows group of
+    Left (MissingNativeInputSignature identity (SignatureId index) count) ->
+      Left (MissingFreshSignature owner (fromIntegral (projectedOriginalOrdinal group)) identity index count)
+    Right values -> Right values
+  let globals = [CandidateGlobal
+        { candidateGlobalIdentity = recordedInputIdentity row
+        , candidateGlobalRep = recordedInputRep row
+        , candidateGlobalSignature = recordedInputSignature row
+        , candidateGlobalEvaluated = isGuaranteedEvaluated (recordedInputEvaluation row)
+        , candidateGlobalGeneration = (\(Generation generation) -> fromIntegral generation) <$> recordedInputOwner row
+        } | row <- rows]
   pure (CandidateGroup (fromIntegral (projectedOriginalOrdinal group))
     (projectedBinders group) globals)
 
@@ -1664,7 +1784,7 @@ encodeGlobalWitness env resolvePackage packageRef references binders homeModules
         | otherwise -> packageOwner resolvePackage packageRef identity
   pure $ do
     owner <- selected
-    Right (identity, rep, signature, evaluated, owner)
+    Right (NativeInputRow identity rep signature (evaluationGuarantee evaluated) owner)
 
 symbolOwner :: SymbolIdentity -> Module
 symbolOwner identity = mkModule (stringToUnit (T.unpack (symbolUnit identity)))

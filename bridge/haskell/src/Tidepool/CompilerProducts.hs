@@ -24,12 +24,12 @@ module Tidepool.CompilerProducts
   , prepareOriginalProductsWithCache, prepareOriginalProductsWithCacheAndReuse
   , OriginalProductWorklist, observeOriginalProjectionWithRecovery, prepareOriginalProductsWithWorklist
   , CurrentOriginalInventory, admitCurrentOriginalProducts, preparedCurrentOriginalInventory
-  , preparedProductInventory, currentOriginalBinders, currentOriginalBindingsExcept
+  , preparedProductInventory, currentOriginalBinders, currentNativeInventory
   , currentReconciledOriginalProducts, currentOriginalGroupMetadata, lookupStageGroupMetadata, selectStageGroupMetadata
   ) where
 
 import Tidepool.StageNativeInventory
-  ( StageNativeInputBasis, NativeInventoryError(..), basisOriginalBindings, basisOriginalBinders
+  ( StageNativeInputBasis, NativeInventoryError(..), basisOriginalBindings, basisOriginalBinders, basisWorldOriginalReferences
   , basisRecoverableCanonicalSource, homeModuleProjectionScope )
 import qualified Tidepool.StageNativeInventory.Internal as NativeInventory
 import Tidepool.RequestCompletion (finishCompletion)
@@ -71,7 +71,7 @@ import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
 import GHC.Iface.Syntax (IfaceClsInst(..))
 import GHC.Unit.Module (Module, ModuleName, moduleName, moduleNameString, moduleUnit, mkModuleName, mkModule)
 import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_iface_hash, mi_final_exts, mi_exports, mi_insts)
-import GHC.Unit.Types (unitString, stringToUnit, toUnitId)
+import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId)
 import Numeric (readHex)
 import System.Directory (canonicalizePath, doesPathExist, makeAbsolute, createDirectoryIfMissing)
 import System.FilePath (normalise, (</>), takeDirectory)
@@ -81,7 +81,7 @@ import System.Mem.StableName (makeStableName)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactDigestBytes)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
-  ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, nativeGlobalWitness, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , selectItemPackage, encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
   , issuePackageLinkIndex
   , PackageLinkIndex, emptyPackageLinkIndex )
@@ -97,6 +97,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
+  , scopeAvailableNativeGroupObservations
   , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts
   , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureCanonicalMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes, canonicalCertificatePath)
 import Tidepool.ExecutionEncode
@@ -105,7 +106,7 @@ import Tidepool.ExecutionEncode
   , projectedGroupEncodingInput )
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), PreparedModuleProducts, OriginalGroupOmission(..)
-  , preparedModuleProductGroupMetadata, preparedModuleProductEncodings, preparedModuleProductOmissions, resolveTextPackageUnit
+  , preparedModuleProductGroupMetadata, preparedModuleProductEncodings, preparedModuleProductOutcomes, preparedModuleProductOmissions, resolveTextPackageUnit
   , rawOriginalProductOwner
   , OriginalProjectionCache, newOriginalProjectionCache, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts
@@ -137,7 +138,7 @@ import Tidepool.FinalizedModuleArtifacts
 import Tidepool.GhcPipeline
   ( NativeProductProvenance, nativeProductProducer, nativeProductProfile
   , WorldCellRefusal(..), CompiledWorldStage, CompilerRecoveryCaches, WorldCompilerCompletion, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, worldCompilerCompletionInputs, requireWorldProductInputs
-  , PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules
+  , PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules, pprNativeInputBasis
   , pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprAcceptedCandidates, prHscEnv, prCanonicalInterfaceAdmissions
   , prInjectedSessionInterfaces, prProducedSessionInterfaces, prTargetTcGblEnv, PreparedModuleObserver(..)
   , PreparedModuleCompletionInputs(..), PreparedSourceRoute(..), preparedSourceRoute
@@ -147,7 +148,8 @@ import Tidepool.GhcPipeline
   , revalidatePreparedCandidateInputs )
 import Tidepool.GhcPipeline (WorldCellInputs, worldCellTypeInterfaces, worldCellDependencyBasis
   , WorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences)
-import Tidepool.ModuleCandidates (ModuleCandidate(..), candidateExecutionSources)
+import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..), candidateExecutionSources)
+import qualified Tidepool.NativeOriginalCensus as Native
 import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..))
 import Tidepool.PreparedFormatting (resolveFormattingAuthority)
 import Tidepool.PreparedJson (JsonAuthority, resolveJsonAuthorityWithCanonicalInterfaces)
@@ -490,11 +492,11 @@ stagedOriginalBindings prepared (StagedOriginalProducts certified _ _ _ _) = do
 
 -- Validation observes an existing certification; it neither admits compiler
 -- Names nor issues a replacement stage/certificate.
-validateStagedNativeInputs :: HscEnv -> StagedOriginalProducts -> StageNativeInputBasis -> IO ()
-validateStagedNativeInputs env (StagedOriginalProducts certified _ _ _ _) basis =
+validateStagedNativeInputs :: StagedOriginalProducts -> StageNativeInputBasis -> IO ()
+validateStagedNativeInputs (StagedOriginalProducts certified _ _ _ _) basis =
   case certifiedTargetContext certified of
     Nothing -> throwIO (PriorNativeInputConflict "staged native certification is unavailable")
-    Just certification -> validatePriorNativeInputs env certification basis >>= either throwIO pure
+    Just certification -> validatePriorNativeInputs certification basis >>= either throwIO pure
 
 validateStagedOriginalProducts :: PreparedPipelineResult -> StagedOriginalProducts -> IO ()
 validateStagedOriginalProducts prepared staged = do
@@ -574,6 +576,7 @@ retainedTypeInterfaceBody retained artifact = do
 
 data PreparedProductContext = PreparedProductContext
   { preparedProductInventory :: PreparedModuleProducts
+  , preparedNativeInputBasis :: !StageNativeInputBasis
   , preparedRetainedOriginals :: Map.Map Module AdmittedFinalizedOriginal
   , preparedProductModules :: [PreparedModule]
   , preparedRawProducts :: Maybe [RawModuleProducts]
@@ -728,6 +731,7 @@ data CurrentOriginalInventory = CurrentOriginalInventory
   , currentOriginalNames :: Map.Map Name SymbolIdentity
     -- Already admitted native originals are imports, never fresh emitted groups.
   , currentOriginalExternalNames :: Map.Map Name SymbolIdentity
+  , currentNativeInventory :: !NativeInventory.StageNativeInventory
   }
 
 currentOriginalGroupMetadata :: CurrentOriginalInventory
@@ -740,20 +744,6 @@ currentOriginalBinders inventory = Set.fromList (Map.elems (currentOriginalExter
   [binder | product' <- currentOriginalProducts inventory
     , let (_,_,_,groups) = moduleProductInput (originalProductEncoding product')
     , group <- groups, binder <- projectedBinders group]
-
--- Entries and auxiliary roots retain their complete original recursive group.
--- Every remaining group crosses the executable boundary through its exact Name.
-currentOriginalBindingsExcept :: CurrentOriginalInventory -> Set.Set SymbolIdentity
-  -> Map.Map Name SymbolIdentity
-currentOriginalBindingsExcept inventory roots = Map.union (currentOriginalExternalNames inventory)
-  (Map.filter (`Set.member` imported) (currentOriginalNames inventory))
-  where
-    imported = Set.fromList
-      [binder | product' <- currentOriginalProducts inventory
-        , let (_,_,_,groups) = moduleProductInput (originalProductEncoding product')
-        , group <- groups
-        , Set.null (Set.fromList (projectedBinders group) `Set.intersection` roots)
-        , binder <- projectedBinders group]
 
 admitCurrentOriginalProducts :: OriginalInterfaceArtifacts -> FilePath
   -> PreparedPipelineResult -> PreparedProductContext -> IO PreparedProductContext
@@ -805,6 +795,8 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
             maybe (pure Nothing) (sealCheckedTypeWitness originalInterfaces) witness
           pure site { Effect.ysInputTypeWitnesses = witnesses }
         pure ((unit,name,Nothing,ordinal),(constructors,sealedSites))
+      nativeInventory <- sealAdmittedNativeInventory prepared admittedContext finalized
+        products packages sealedMetadata >>= either throwIO pure
       let inventory = CurrentOriginalInventory
             { currentOriginalAvailability = availability
             , currentOriginalProducts = products
@@ -815,8 +807,219 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
             , currentOriginalNames = preparedTopIdentityBindings (preparedProductModules productContext)
             , currentOriginalExternalNames = Map.filter (`Set.member` preparedExternalBinders productContext)
                 externalNames
+            , currentNativeInventory = nativeInventory
             }
       pure admittedContext {preparedCurrentOriginalInventory = Just inventory}
+
+-- Admission retains the actual payload and borrowed owners. Only its derived
+-- namespace index resolves fresh inputs; recorded historical edges keep their
+-- exact destination instead of passing through that index again.
+sealAdmittedNativeInventory :: PreparedPipelineResult -> PreparedProductContext -> FinalizedModuleArtifacts
+  -> [ObservedOriginalProduct] -> Map.Map (String,String) BS.ByteString
+  -> Map.Map PriorHomeGroup ([IssuedConstructor], [Effect.YieldSite])
+  -> IO (Either NativeInventoryError NativeInventory.StageNativeInventory)
+sealAdmittedNativeInventory prepared context finalized products packageBytes metadata = do
+  keyedExact <- forM exactInputs $ \(scope,product) -> do
+    identity <- evaluate scope >>= makeStableName
+    pure (identity,scope,product)
+  let scopes = foldr (\(identity,scope,_) known ->
+        if any ((== identity) . fst) known then known else (identity,scope):known) [] keyedExact
+      observations = [(identity,scopeAvailableNativeGroupObservations scope) | (identity,scope) <- scopes]
+  pure $ do
+    emitted <- traverse emittedModule products
+    forM_ emitted $ \module_ -> when
+      (let Execution.ModuleOwnerKey unit name = NativeInventory.emittedModuleOwner module_
+       in (unit,name) `Set.member` maybe Set.empty NativeInventory.certifiedNativeModuleOwners prior)
+      (Left (NativeInventoryBackingFailure "emitted module already belongs to the certified predecessor"))
+    emittedSeeds <- fmap concat $ forM emitted $ \module_ -> do
+      let (unit,name,_,groups) = moduleProductInput (NativeInventory.emittedModuleEncoding module_)
+      forM groups $ \group -> do
+        key <- nativeKey (unit,name,Nothing,fromIntegral (projectedOriginalOrdinal group))
+        pure (key,projectedBinders group,NativeInventory.EmittedHomeGroupBacking module_ group)
+    candidateSeeds <- fmap concat $ forM candidates $ \admission -> do
+      let candidate = NativeInventory.admittedCandidateOriginal admission
+      forM (Native.nativeCensusGroupObservations (NativeInventory.admittedCandidateNativeCensus admission)) $ \group -> do
+        key <- nativeKey (T.pack (candidateUnit candidate),T.pack (candidateModule candidate),
+          Just (T.pack (candidateModuleVersion candidate)),Native.nativeGroupOrdinal group)
+        identity <- borrowedIdentity key (T.pack (candidateModuleVersion candidate))
+          (T.pack (candidateInterfaceSha256 candidate)) (T.pack (candidateProductSha256 candidate))
+        pure (key,Native.nativeGroupBinders group,NativeInventory.CandidateHomeGroupBacking identity admission group)
+    exactSeeds <- fmap concat $ forM keyedExact $ \(identity,scope,product) -> do
+      observed <- backingResult $ maybe (Left "exact observation lost its admitted scope") id (lookup identity observations)
+      groups <- maybe (Left (NativeInventoryBackingFailure "exact observation lost its admitted product")) Right
+        (lookup product observed)
+      forM groups $ \observedGroup -> do
+        group <- case filter ((== Native.nativeGroupOrdinal observedGroup) . originalOrdinal) (originalGroups product) of
+          [selected] | originalBinders selected == Native.nativeGroupBinders observedGroup -> Right selected
+          _ -> Left (NativeInventoryBackingFailure "exact group observation differs from its issued census")
+        key <- nativeKey (T.pack (originalUnit product),T.pack (originalModule product),
+          Just (T.pack (originalVersion product)),originalOrdinal group)
+        rows <- backingResult $ forM (zip [0..] (Native.nativeGroupGlobals observedGroup)) $ \(index,global) ->
+          nativeGlobalWitness scope product (originalOrdinal group) index global
+        identity <- borrowedIdentity key (T.pack (originalVersion product))
+          (T.pack (originalIfaceSha256 product)) (T.pack (originalProductSha256 product))
+        pure (key,originalBinders group,NativeInventory.ExactHomeGroupBacking identity scope product group rows)
+    priorSeeds <- fmap concat $ forM (maybe [] pure prior) $ \store ->
+      forM (Map.toAscList (NativeInventory.certifiedNativeGroups store)) $ \(coordinate,record) -> do
+        key <- nativeKey coordinate
+        unless (NativeInventory.borrowedGroupKey (NativeInventory.certifiedNativeGroupBacking record) == key)
+          (Left (NativeInventoryGroupConflict key))
+        pure (key,certifiedGroupBinders (NativeInventory.certifiedNativeGroupEvidence record),
+          NativeInventory.PriorHomeGroupBacking store record)
+    let currentSeeds = emittedSeeds ++ candidateSeeds ++ exactSeeds
+    currentBindings <- foldM (\known (key,binders,_) -> foldM (insertCurrent key) known binders) Map.empty currentSeeds
+    priorBindings <- fmap Map.fromList $ forM
+      (Map.toAscList (maybe Map.empty NativeInventory.certifiedNativeBinderOwners prior)) $ \(identity,coordinate) ->
+        fmap (\key -> (identity,NativeInventory.NativeHomeBinding key)) (nativeKey coordinate)
+    bindings <- foldM insertStanding currentBindings (Map.toAscList priorBindings)
+    let originalReferences = Map.toAscList (basisWorldOriginalReferences basis)
+          ++ Map.toAscList (maybe Map.empty NativeInventory.certifiedNativeReferences prior)
+    selected <- foldM (\known (identity,reference) -> insertStanding known (identity,NativeInventory.NativeWorldBinding reference))
+      bindings originalReferences
+    groups <- foldM (admitGroup selected) Map.empty (priorSeeds ++ currentSeeds)
+    forM_ candidates $ \admission -> do
+      let census = NativeInventory.admittedCandidateNativeCensus admission
+          sources = Native.nativeCensusSourceOwners census
+      forM_ (Native.nativeCensusGroupObservations census) $ \group ->
+        forM_ (Native.nativeGroupGlobals group) $ \global -> case Native.nativeGlobalImport global of
+          Native.NativeSourceImport unit name version ordinal binder -> do
+            key <- nativeKey (T.pack unit,T.pack name,Just (T.pack version),ordinal)
+            (_,_,_,iface,native) <- case filter (\(u,m,v,_,_) -> (u,m,v) == (unit,name,version)) sources of
+              [source] -> Right source
+              _ -> Left (NativeInventoryBackingFailure "candidate source import lost its recorded backing")
+            expected <- borrowedIdentity key (T.pack version) (T.pack iface) (T.pack native)
+            destination <- maybe (Left (NativeInventoryMissingGroup key)) Right (Map.lookup key groups)
+            unless (binder `elem` NativeInventory.admittedGroupBinders destination)
+              (Left (NativeInventoryMissingHomeBinding binder))
+            actual <- backingIdentity key (NativeInventory.admittedGroupBacking destination)
+            unless (actual == Right expected) (Left (NativeInventoryGroupConflict key))
+          _ -> Right ()
+    forM_ (Map.elems groups) $ \group -> forM_ (NativeInventory.admittedGroupInputs group) $ \row ->
+      case Execution.recordedInputOwner row of
+        NativeInventory.HomeGroupInput key -> case Map.lookup key groups of
+          Just destination | Execution.recordedInputIdentity row `elem` NativeInventory.admittedGroupBinders destination -> Right ()
+          _ -> Left (NativeInventoryMissingGroup key)
+        _ -> Right ()
+    forM_ (Map.toAscList selected) $ \(identity,owner) -> case owner of
+      NativeInventory.NativeHomeBinding key -> case Map.lookup key groups of
+        Just group | identity `elem` NativeInventory.admittedGroupBinders group -> Right ()
+        _ -> Left (NativeInventoryMissingGroup key)
+      _ -> Right ()
+    typedMetadata <- fmap Map.fromList $ forM (Map.toAscList metadata) $ \(coordinate,value) -> do
+      key <- nativeKey coordinate
+      unless (Map.member key groups) (Left (NativeInventoryMissingGroup key))
+      pure (key,value)
+    pure NativeInventory.StageNativeInventory
+      { NativeInventory.inventoryInputBasis = basis
+      , NativeInventory.inventoryGroups = groups
+      , NativeInventory.inventorySelectedBindings = selected
+      , NativeInventory.inventoryCurrentNames = preparedTopIdentityBindings (preparedProductModules context)
+      , NativeInventory.inventoryHomeUnits = homeUnits
+      , NativeInventory.inventoryNativeModules = Set.fromList
+          (map NativeInventory.emittedModuleOwner emitted ++ map moduleKey (Map.keys (NativeInventory.inputBasisImportedModules basis)))
+      , NativeInventory.inventoryEmittedModules = emitted
+      , NativeInventory.inventoryFinalized = finalized
+      , NativeInventory.inventoryGroupMetadata = typedMetadata
+      }
+  where
+    env = prHscEnv (pprPipelineResult prepared)
+    basis = preparedNativeInputBasis context
+    modules = Map.elems (NativeInventory.inputBasisImportedModules basis)
+    candidates = [admission | NativeInventory.CandidateNativeModule admission <- modules]
+    exactInputs = [(scope,product) | NativeInventory.ExactNativeModule scope product <- modules]
+    prior = case preparedPriorOriginalProducts context of
+      Just (StagedOriginalProducts certified _ _ _ _) -> certifiedStageNativeStore <$> certifiedTargetContext certified
+      Nothing -> Nothing
+    homeUnits = Set.map (T.pack . unitIdString) (hsc_all_home_unit_ids env)
+    moduleKey owner = Execution.ModuleOwnerKey (T.pack (unitString (moduleUnit owner)))
+      (T.pack (moduleNameString (moduleName owner)))
+    backingResult = either (Left . NativeInventoryBackingFailure) Right
+    shape = either (Left . NativeInventoryCoordinateError) Right
+    nativeKey (unit,name,version,ordinal) = Execution.NativeGroupKey (Execution.ModuleOwnerKey unit name)
+      <$> traverse (shape . Execution.parseSha256Hex) version <*> shape (Execution.checkedGroupOrdinal ordinal)
+    borrowedIdentity key version iface native = NativeInventory.BorrowedBackingIdentity key
+      <$> (Just <$> shape (Execution.parseSha256Hex version)) <*> shape (Execution.parseSha256Hex iface)
+      <*> shape (Execution.parseSha256Hex native)
+    emittedModule (ObservedOriginalProduct encoding observation) = do
+      let (unit,name,interfaceBytes,groups) = moduleProductInput encoding
+          owner = mkModule (stringToUnit (T.unpack unit)) (mkModuleName (T.unpack name))
+          retained = Map.lookup owner (preparedRetainedOriginals context)
+      case lookup owner (preparedModuleProductOutcomes (preparedProductInventory context)) of
+        Just (Right observed) | observed == groups -> Right ()
+        _ -> Left (NativeInventoryBackingFailure "emitted payload differs from its prepared group evidence")
+      packages <- maybe (Left (NativeInventoryBackingFailure "emitted module lost its package sidecar")) Right
+        (Map.lookup (T.unpack unit,T.unpack name) packageBytes)
+      rows <- fmap Map.fromList $ forM groups $ \group -> do
+        let ordinal = projectedOriginalOrdinal group
+        value <- maybe (Left (NativeInventoryBackingFailure "emitted group lost its sealed compiler metadata")) Right
+          (Map.lookup (unit,name,Nothing,fromIntegral ordinal) metadata)
+        pure (Execution.groupOrdinal ordinal,value)
+      let dependencies = preparedFreshDependencies prepared
+          readyDependencies = dependencies {dependencyModules =
+            [if dependencyModuleUnit node == T.unpack unit && dependencyModuleName node == T.unpack name
+                && not (dependencyModuleBoot node) then node {dependencyModuleProduct=ProductReady} else node
+            | node <- dependencyModules dependencies]}
+          provisional = case (retained,compilationScope <$> preparedExactCompilation prepared) of
+            (Nothing,Just scope) -> fmap (T.pack . (\source -> exactProgramProductVersionFromDigest scope
+              (T.unpack unit) (T.unpack name) (T.unpack source) interfaceBytes (moduleProductBytes encoding) packages))
+              (readyNativeProductSourceSha256 readyDependencies (T.unpack unit) (T.unpack name))
+            _ -> Nothing
+      seals <- NativeInventory.EmittedModuleSeals <$> traverse (shape . Execution.parseSha256Hex) provisional
+        <*> shape (Execution.parseSha256Hex (T.pack (shaHex interfaceBytes)))
+        <*> shape (Execution.parseSha256Hex (T.pack (shaHex (moduleProductBytes encoding))))
+        <*> shape (Execution.parseSha256Hex (T.pack (shaHex packages)))
+      pure (NativeInventory.AdmittedEmittedModule (Execution.ModuleOwnerKey unit name)
+        (if isJust retained then NativeInventory.RecoveredHomeModule else NativeInventory.CurrentHomeModule)
+        encoding seals packages (admittedOriginalProof <$> retained) observation rows)
+    insertCurrent key known identity
+      | Map.member identity known = Left (NativeInventoryBinderConflict identity)
+      | otherwise = Right (Map.insert identity (NativeInventory.NativeHomeBinding key) known)
+    insertStanding known (identity,owner) = case Map.lookup identity known of
+      Just previous | previous /= owner -> Left (NativeInventoryBinderConflict identity)
+      _ -> Right (Map.insert identity owner known)
+    admitGroup selected known (key,binders,backing) = do
+      rows <- case backing of
+        NativeInventory.EmittedHomeGroupBacking _ group -> do
+          raw <- either (Left . NativeInventoryBackingFailure . show) Right (Execution.projectedNativeInputRows group)
+          traverse (classify selected) raw
+        NativeInventory.CandidateHomeGroupBacking _ _ group ->
+          backingResult (traverse candidateNativeGlobalWitness (Native.nativeGroupGlobals group)) >>= traverse recordedWitness
+        NativeInventory.ExactHomeGroupBacking _ _ _ _ witnesses -> traverse recordedWitness witnesses
+        NativeInventory.PriorHomeGroupBacking _ group -> traverse recordedWitness
+          (certifiedGroupGlobals (NativeInventory.certifiedNativeGroupEvidence group))
+      case Map.lookup key known of
+        Just previous -> do
+          unless (NativeInventory.admittedGroupBinders previous == binders
+            && NativeInventory.admittedGroupInputs previous == rows) (Left (NativeInventoryGroupConflict key))
+          before <- backingIdentity key (NativeInventory.admittedGroupBacking previous)
+          after <- backingIdentity key backing
+          unless (before == after) (Left (NativeInventoryGroupConflict key))
+          Right (Map.insert key (NativeInventory.AdmittedHomeGroup key binders rows backing) known)
+        Nothing -> Right (Map.insert key (NativeInventory.AdmittedHomeGroup key binders rows backing) known)
+    backingIdentity _ (NativeInventory.EmittedHomeGroupBacking module_ _) =
+      Right (Left (NativeInventory.emittedModuleOwner module_,NativeInventory.emittedModuleSeals module_))
+    backingIdentity _ (NativeInventory.CandidateHomeGroupBacking identity _ _) = Right (Right identity)
+    backingIdentity _ (NativeInventory.ExactHomeGroupBacking identity _ _ _ _) = Right (Right identity)
+    backingIdentity _ (NativeInventory.PriorHomeGroupBacking _ group) =
+      Right (Right (NativeInventory.certifiedNativeGroupBacking group))
+    classify selected row = do
+      owner <- case Execution.recordedInputOwner row of
+        Just generation -> Right (NativeInventory.RetainedGenerationInput generation)
+        Nothing -> case Map.lookup identity selected of
+          Just (NativeInventory.NativeHomeBinding key) -> Right (NativeInventory.HomeGroupInput key)
+          Just (NativeInventory.NativeWorldBinding reference) -> Right (NativeInventory.WorldOriginalInput reference)
+          Nothing | symbolUnit identity `Set.member` homeUnits -> Left (NativeInventoryMissingHomeBinding identity)
+          Nothing -> Right (NativeInventory.ExternalPackageInput NativeInventory.UnresolvedPackageDemand)
+      pure row {Execution.recordedInputOwner=owner}
+      where identity = Execution.recordedInputIdentity row
+    recordedWitness row = do
+      owner <- case Execution.recordedInputOwner row of
+        Execution.SourceOwner unit name version ordinal -> NativeInventory.HomeGroupInput <$> nativeKey (unit,name,version,ordinal)
+        Execution.RetainedOwner generation -> Right (NativeInventory.RetainedGenerationInput (Execution.Generation generation))
+        Execution.OriginalBindingOwner reference -> Right (NativeInventory.WorldOriginalInput reference)
+        Execution.PackageOwner unit name seal -> NativeInventory.ExternalPackageInput . NativeInventory.CertifiedPackageEvidence
+          . NativeInventory.CertifiedPackageOwner (Execution.ModuleOwnerKey unit name) <$> shape (Execution.parseSha256Hex seal)
+      pure row {Execution.recordedInputOwner=owner}
 
 capturePreparedFinalization :: OriginalInterfaceArtifacts -> FilePath
   -> PreparedPipelineResult -> Set.Set (String,String) -> IO FinalizedModuleArtifacts
@@ -1165,7 +1368,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         reported <- atomicModifyIORef' reportedRef (\previous -> (True,previous))
         unless reported $ forM_ reuse $ \identity ->
           forM_ [OriginalRecovery,PreparedBody,RawProjection] (emitReuseComplete timing identity)
-        pure (modules,PreparedProductContext products admitted modules (Just raw) external Nothing Nothing emptyPreparedPackageOutputs)
+        pure (modules,PreparedProductContext products basis admitted modules (Just raw) external Nothing Nothing emptyPreparedPackageOutputs)
       samePhysical left right = do
         first <- evaluate left >>= makeStableName
         second <- evaluate right >>= makeStableName
@@ -1207,12 +1410,12 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
             Nothing | Map.null names -> pure selected
             Nothing -> throwIO (PriorNativeBindingWithoutCertificate (snd (Map.findMin names)))
             Just certification -> do
-              validateStagedNativeInputs env staged selected
+              validateStagedNativeInputs staged selected
               let store = certifiedStageNativeStore certification
                   backed identity = Map.member identity (NativeInventory.certifiedNativeReferences store)
                     || case Map.lookup identity (NativeInventory.certifiedNativeBinderOwners store) of
                       Nothing -> False
-                      Just coordinate -> maybe False (elem identity . certifiedGroupBinders)
+                      Just coordinate -> maybe False (elem identity . certifiedGroupBinders . NativeInventory.certifiedNativeGroupEvidence)
                         (Map.lookup coordinate (NativeInventory.certifiedNativeGroups store))
               forM_ (Map.elems names) $ \identity -> unless (backed identity)
                 (throwIO (PriorNativeBindingWithoutCertificate identity))
@@ -1306,7 +1509,7 @@ writeCertifiedProductsKeeping
   -> [(String, WireProgram)] -> IO CertifiedOriginalProducts
 writeCertifiedProductsKeeping includes originalInterfaces outDir prepared productContext targets =
   writeCertifiedProductsKeepingWithOriginals includes originalInterfaces outDir prepared
-    (fmap (\products -> PreparedProductContext products Map.empty (pprModules prepared) Nothing Set.empty Nothing Nothing emptyPreparedPackageOutputs) productContext) targets
+    (fmap (\products -> PreparedProductContext products (pprNativeInputBasis prepared) Map.empty (pprModules prepared) Nothing Set.empty Nothing Nothing emptyPreparedPackageOutputs) productContext) targets
 
 writeCertifiedProductsKeepingWithOriginals
   :: [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult -> Maybe PreparedProductContext
@@ -1503,17 +1706,14 @@ writeCertifiedProducts kind stageCertificate includes originalInterfaces outDir 
       _ -> pure []
     (targetContext,certificateBytes,packageInterfaceWrites) <- timeDetailPhase timing "module_products" "certify" $ do
       let emittedSeals = Map.fromList
-            [((unit,name),(version,T.pack (shaHex iface),T.pack (shaHex native),T.pack (shaHex packages)))
-            | product <- freshProducts
-            , let (unit,name,iface,_) = moduleProductInput product
-            , let native = moduleProductBytes product
-            , Just packages <- [Map.lookup (T.unpack unit,T.unpack name) productPackages]
-            , let version = case (Map.lookup (T.unpack unit,T.unpack name) retainedProofs,
-                    compilationScope <$> preparedExactCompilation prepared) of
-                    (Nothing,Just scope) -> maybe "" (T.pack . (\source ->
-                      exactProgramProductVersionFromDigest scope (T.unpack unit) (T.unpack name)
-                        (T.unpack source) iface native packages)) (readyNativeProductSourceSha256 finalDependencies (T.unpack unit) (T.unpack name))
-                    _ -> ""]
+            [( (Execution.ownerUnit owner,Execution.ownerModule owner)
+             , (maybe "" Execution.sha256HexText (NativeInventory.emittedProvisionalVersion seals)
+               ,Execution.sha256HexText (NativeInventory.emittedInterfaceSeal seals)
+               ,Execution.sha256HexText (NativeInventory.emittedNativeSeal seals)
+               ,Execution.sha256HexText (NativeInventory.emittedPackageSeal seals)))
+            | module_ <- maybe [] (NativeInventory.inventoryEmittedModules . currentNativeInventory) inventory
+            , let owner = NativeInventory.emittedModuleOwner module_
+                  seals = NativeInventory.emittedModuleSeals module_]
       reconciled <- case inventory of
         Just current -> pure (currentReconciledOriginalProducts current)
         Nothing -> either (ioError . userError) pure (reconcileOriginalProducts
@@ -1525,8 +1725,7 @@ writeCertifiedProducts kind stageCertificate includes originalInterfaces outDir 
       certified <- encodeCertifiedOriginalProductsWithPrior outDir priorContext (Just originalInterfaces)
         [(path,SHA256.hash bytes) | (path,bytes) <- packageWrites, takeDirectory path == "package-products"]
         capturedPackages packageLinks (pprOriginalReferences prepared) kind retainedProofs emittedSeals reconciled hscEnv sourceRecipe selectedInterfaces finalized
-        [(preparedCandidateOriginal admission,preparedCandidateRoots admission)
-        | admission <- pprCandidateAdmissions prepared]
+        (pprCandidateAdmissions prepared)
         (compilationScope <$> preparedExactCompilation prepared)
         (map moduleProductInput freshProducts) targets validationTargets
         finalDependencies productBytes evidenceBytes

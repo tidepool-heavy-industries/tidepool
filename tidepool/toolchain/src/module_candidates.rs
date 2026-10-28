@@ -441,6 +441,7 @@ impl std::ops::Deref for CandidateProduct {
 pub(crate) struct CandidateBundle {
     pub owner: CachedHomeOwner,
     pub product: CandidateProduct,
+    pub(crate) owned_native_census: Vec<u8>,
     pub source: PathBuf,
     pub source_sha256: String,
     pub iface_path: PathBuf,
@@ -454,6 +455,15 @@ pub(crate) struct CandidateBundle {
     pub original_execution: Option<OriginalCandidateExecution>,
     pub original_module_interface: crate::certified_products::CertifiedModuleInterface,
     pub(crate) execution_admitted: bool,
+}
+
+impl CandidateBundle {
+    fn native_census_bytes(&self) -> &[u8] {
+        match &self.product.bytes {
+            CandidateProductBytes::Owned(_) => &self.owned_native_census,
+            CandidateProductBytes::Deployment(record) => &record.original_certification,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2887,7 +2897,24 @@ fn select_records_inner_with_transport<R: Into<CandidateRecord>>(
                      scratch.join(&core.path), core.sha256)
                 }
             };
+        let owned_native_census = match &mut record.record {
+            CandidateRecord::Encoded(record) => std::mem::take(&mut record.data.original_certification),
+            CandidateRecord::Deployment(_) => Vec::new(),
+        };
+        let (census_path, census_sha256) = match record.record.acquired_artifacts() {
+            Some(inputs) => {
+                use crate::declaration_context::original_inputs::OriginalInputKind as Kind;
+                (inputs.receiving_alias(Kind::Census)?.to_owned(),
+                 *inputs.transport(Kind::Census)?.sha256())
+            }
+            None => {
+                let path = scratch.join(format!("candidate-{}.census", hex(&owner.module_version.0)));
+                tidepool_atomic_write::write_best_effort(&path, &owned_native_census).ok()?;
+                (path, Sha256::digest(&owned_native_census).into())
+            }
+        };
         let bundle = CandidateBundle {
+            owned_native_census,
             owner: owner.clone(),
             product: record.record.product(product),
             source: record.source.clone(),
@@ -2943,6 +2970,8 @@ fn select_records_inner_with_transport<R: Into<CandidateRecord>>(
             certificate_sha256,
             core: core_path,
             core_sha256,
+            census: census_path,
+            census_sha256,
         }))
     }).ok()?;
     let originals = context
@@ -3137,7 +3166,13 @@ fn candidate_owned_acquisition(
         let bundle = &bundles[&key];
         let canonical = &bundle.original_module_interface;
         let evidence = row[15].as_array()?;
+        let census = row[16].as_array()?;
         let mut parts = vec![
+            (
+                Kind::Census,
+                PathBuf::from(census[1].as_text()?),
+                bundle.native_census_bytes(),
+            ),
             (
                 Kind::Interface,
                 PathBuf::from(row[4].as_text()?),
@@ -3185,7 +3220,7 @@ fn candidate_owned_acquisition(
                     Kind::Certificate => parse_sha(evidence[2].as_text()?)?,
                     Kind::Core => parse_sha(evidence[4].as_text()?)?,
                     Kind::Graph => bundle.original_execution.as_ref()?.graph.digest(),
-                    Kind::Census => return None,
+                    Kind::Census => parse_sha(census[2].as_text()?)?,
                 };
                 if slice.len() != bytes.len() as u64 || slice.sha256() != &expected {
                     return None;
@@ -3271,6 +3306,8 @@ struct CandidateManifestRow<'a> {
     certificate_sha256: &'a [u8; 32],
     core: &'a Path,
     core_sha256: &'a [u8; 32],
+    census: &'a Path,
+    census_sha256: &'a [u8; 32],
 }
 
 #[cfg(test)]
@@ -3306,6 +3343,11 @@ fn candidate_manifest_row(row: CandidateManifestRow<'_>) -> Value {
             path(row.core),
             Value::Text(hex(row.core_sha256)),
         ]),
+        Value::Array(vec![
+            Value::Text("native-census".into()),
+            path(row.census),
+            Value::Text(hex(row.census_sha256)),
+        ]),
     ])
 }
 
@@ -3320,7 +3362,7 @@ fn candidate_manifest_value(
 ) -> Value {
     Value::Array(vec![
         Value::Text("TPMCAN".into()),
-        Value::Text("11".into()),
+        Value::Text("12".into()),
         symbols,
         globals,
         Value::Array(rows),
@@ -3892,6 +3934,7 @@ pub(crate) mod tests {
         let make_bundle = |owner: CachedHomeOwner, proof: bool| CandidateBundle {
             owner,
             product: CandidateProduct::decode(record.products.clone()).unwrap(),
+            owned_native_census: record.original_certification.clone(),
             source: record.source.clone(),
             source_sha256: record.source_sha256.clone(),
             iface_path: root.path().join("fixture.hi"),
@@ -4729,9 +4772,9 @@ pub(crate) mod tests {
         let manifest: Value =
             ciborium::de::from_reader(fs::File::open(&selected.manifest_path).unwrap()).unwrap();
         let fields = manifest.as_array().unwrap();
-        assert_eq!(fields[1].as_text(), Some("11"));
+        assert_eq!(fields[1].as_text(), Some("12"));
         let row = fields[4].as_array().unwrap()[0].as_array().unwrap();
-        assert_eq!(row.len(), 16);
+        assert_eq!(row.len(), 17);
         let original = fs::read(row[13].as_text().unwrap()).unwrap();
         let bundle = &selected.by_owner[&("u".into(), "D".into())];
         assert_eq!(original, expected_products);
@@ -4889,7 +4932,7 @@ pub(crate) mod tests {
             ciborium::de::from_reader(fs::File::open(&selected.manifest_path).unwrap()).unwrap();
         let fields = manifest.as_array().unwrap();
         assert_eq!(fields.len(), 8);
-        assert_eq!(fields[1].as_text(), Some("11"));
+        assert_eq!(fields[1].as_text(), Some("12"));
         let parcel = fields[5].as_array().unwrap();
         assert_eq!(parcel.len(), 2);
         let descriptors = parcel[0].as_array().unwrap();
@@ -5727,7 +5770,7 @@ pub(crate) mod tests {
             panic!("candidate manifest envelope")
         };
         assert_eq!(fields[0].as_text(), Some("TPMCAN"));
-        assert_eq!(fields[1].as_text(), Some("11"));
+        assert_eq!(fields[1].as_text(), Some("12"));
         assert_eq!(fields.len(), 8);
         assert_eq!(fields[2], Value::Array(vec![]));
         assert_eq!(fields[3], Value::Array(vec![]));

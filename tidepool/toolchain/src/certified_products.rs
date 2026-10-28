@@ -32571,6 +32571,7 @@ pub(crate) mod tests {
             crate::module_candidates::CandidateBundle {
                 owner,
                 product: crate::module_candidates::CandidateProduct::decode(product_bytes).unwrap(),
+                owned_native_census: recovery.certification_bytes().to_vec(),
                 source,
                 source_sha256: hex(&accepted.source_sha256),
                 iface_path: interface_path,
@@ -33829,7 +33830,7 @@ pub(crate) mod tests {
                 let manifest = std::fs::read(&fixture.manifest_path).unwrap();
                 std::fs::write(output.join("module-candidates.cbor"), &manifest).unwrap();
                 std::fs::write(output.join("fixture.json"), serde_json::to_vec_pretty(&serde_json::json!({
-                    "scope": "production Rust issuer/publication/record-selection/TPMCAN8 encoder; synthetic native/interface bytes; decoder-only cross-language fixture, not GHC semantic admission",
+                    "scope": "production Rust issuer/publication/record-selection/TPMCAN12 encoder; synthetic native/interface bytes; decoder-only cross-language fixture, not GHC semantic admission",
                     "raw_producer_hex": hex(&producer), "canonical_producer_sha256": hex(&crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(&producer).sha256()),
                     "manifest_sha256": hex(&sha(&manifest)), "live_root": root.path(), "manifest_live_path": fixture.manifest_path,
                     "owners": fixture.by_owner.values().map(|bundle| serde_json::json!({

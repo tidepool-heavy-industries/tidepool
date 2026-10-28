@@ -124,3 +124,89 @@ proptest! {
         prop_assert_eq!(counter.count(), 4);
     }
 }
+
+#[test]
+fn native_census_transport_preserves_issued_bytes_after_scratch_removal() {
+    use std::os::unix::fs::FileExt;
+    for transport in [
+        CandidateInputTransport::DurableFiles,
+        CandidateInputTransport::OwnedArena,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let record = candidate_fixture(root.path(), "Library");
+        let expected = record.original_certification.clone();
+        let expected_sha: [u8; 32] = Sha256::digest(&expected).into();
+        let include = record.include.clone();
+        let selected = select_records_inner_with_transport(
+            b"endpoint",
+            &include,
+            scratch.path(),
+            vec![(record, CandidateOrigin::Ordinary)],
+            None,
+            transport,
+        )
+        .unwrap();
+        let manifest: Value =
+            ciborium::de::from_reader(fs::read(&selected.manifest_path).unwrap().as_slice())
+                .unwrap();
+        let fields = manifest.as_array().unwrap();
+        assert_eq!(fields[1].as_text(), Some("12"));
+        let row = fields[4].as_array().unwrap()[0].as_array().unwrap();
+        let census = row[16].as_array().unwrap();
+        assert_eq!(census[0].as_text(), Some("native-census"));
+        assert_eq!(census[2].as_text(), Some(sha(&expected).as_str()));
+        let path = PathBuf::from(census[1].as_text().unwrap());
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        let acquisition = fields[7].as_array().unwrap();
+        let captured = if acquisition[0].as_text() == Some("fresh-files") {
+            let mut builder =
+                crate::owned_input_arena::OwnedInputArenaBuilder::new(32 << 20).unwrap();
+            let pending = builder.append(&fs::read(&path).unwrap()).unwrap();
+            builder.finish().unwrap().issue_slice(pending).unwrap()
+        } else {
+            assert_eq!(acquisition[0].as_text(), Some("continue-originals"));
+            let images = acquisition[2].as_array().unwrap();
+            let parts = images[0].as_array().unwrap()[4].as_array().unwrap();
+            let part = parts
+                .iter()
+                .map(|part| part.as_array().unwrap())
+                .find(|part| part[0].as_text() == Some("census"))
+                .unwrap();
+            assert_eq!(part[1], census[1]);
+            assert_eq!(part[2], census[2]);
+            let location = part[5].as_array().unwrap();
+            let arena_index: usize = location[0].as_integer().unwrap().try_into().unwrap();
+            let offset: u64 = location[1].as_integer().unwrap().try_into().unwrap();
+            let length: u64 = part[3].as_integer().unwrap().try_into().unwrap();
+            let endpoint = acquisition[1].as_array().unwrap()[arena_index]
+                .as_array()
+                .unwrap()[0]
+                .as_text()
+                .unwrap();
+            selected
+                .input_transport
+                .iter()
+                .find(|slice| {
+                    slice.endpoint() == Path::new(endpoint)
+                        && slice.offset() == offset
+                        && slice.len() == length
+                        && slice.sha256() == &expected_sha
+                })
+                .unwrap()
+                .clone()
+        };
+        fs::remove_dir_all(scratch.path()).unwrap();
+        assert!(!path.exists());
+        let mut actual = vec![0; captured.len() as usize];
+        captured
+            .compiler_file_lease()
+            .read_exact_at(&mut actual, captured.offset())
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            selected.by_owner[&("u".into(), "Library".into())].native_census_bytes(),
+            expected
+        );
+    }
+}

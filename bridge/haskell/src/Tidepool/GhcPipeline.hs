@@ -376,7 +376,7 @@ import Tidepool.ExactScope
 import Tidepool.ExactScope
   ( CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureSourceOriginals, canonicalInterfaceInput, scopeCanonicalInterfaces
   , scopeSourceOriginalInterfaces, admittedInterfaceRequirements
-  , validateCandidateCanonicalInterfaceProof, captureCanonicalProofs, CanonicalInterfaceUse(..), canonicalProofInterfaceBytes, revalidateCanonicalProofInputs
+  , validateCandidateCanonicalInterfaceProof, validateCandidateNativeCensus, captureCanonicalProofs, CanonicalInterfaceUse(..), canonicalProofInterfaceBytes, revalidateCanonicalProofInputs
   , canonicalCertificateSha256, scopeModuleInterfaceProofs, canonicalSourceSha256, canonicalSourceImports, isSourceOriginal )
 import Tidepool.ExecutionSource
   ( ExecutionSourceGraph(..), executionGraphSha256, ExecutionSourceIdentity(..)
@@ -8804,7 +8804,7 @@ data CandidateAdmissionReason
   | CandidateSourceSha | CandidateSummaryHash | CandidateNativeRead | CandidateNativeSha
   | CandidatePackageRead | CandidatePackageSelection | CandidateClosedHome
   | CandidateInterfaceRead | CandidateInterfaceTH | CandidateHydration | CandidateExecutionProof
-  | CandidateCanonicalProof | CandidateProducerUnavailable | CandidateAccepted
+  | CandidateCanonicalProof | CandidateNativeEvidence | CandidateProducerUnavailable | CandidateAccepted
   deriving (Eq, Ord, Show)
 
 -- Keep the underlying refusal distinct from the coarse admission category.
@@ -9127,16 +9127,19 @@ certifyModuleCandidates interfaceViews requestIdentity forkContext expectedProdu
           proofsResult <- case expectedProducer of
             Nothing -> do
               recordAdmitted CandidateProducerUnavailable Nothing
-              pure (Left "candidate admission requires the owning compiler producer")
+              pure (Left (CandidateProducerUnavailable,"candidate admission requires the owning compiler producer"))
             Just producer -> liftIO $ fmap (fmap Map.fromList . sequence) $
-              forM (Map.toAscList admitted) $ \(name,(candidate,_,_,_)) ->
-                fmap (fmap (\proof -> (name,proof)))
-                  (validateCandidateCanonicalInterfaceProof producer canonicalRows candidate)
+              forM (Map.toAscList admitted) $ \(name,(candidate,_,_,_)) -> do
+                checked <- validateCandidateCanonicalInterfaceProof producer canonicalRows candidate
+                case checked of
+                  Left reason -> pure (Left (CandidateCanonicalProof,reason))
+                  Right proof -> fmap (either (\failure -> Left (CandidateNativeEvidence,show failure)) (\census -> Right (name,(proof,census))))
+                    (validateCandidateNativeCensus proof candidate)
           case proofsResult of
-            Left reason -> recordAdmitted CandidateCanonicalProof (Just reason) >> pure Map.empty
+            Left (reason,detail) -> recordAdmitted reason (Just detail) >> pure Map.empty
             Right descriptors -> do
               promoted <- liftIO (captureCanonicalProofs exactScope
-                [(descriptors Map.! name, if backendGeneratesCode (backend (ms_hspp_opts summary))
+                [(fst (descriptors Map.! name), if backendGeneratesCode (backend (ms_hspp_opts summary))
                     then ExecutableInterfaceUse else MetadataInterfaceUse)
                 | (name,(_,summary,_,_)) <- Map.toAscList admitted])
               let proofs = Map.fromList (zip (Map.keys admitted) promoted)
@@ -9200,7 +9203,7 @@ certifyModuleCandidates interfaceViews requestIdentity forkContext expectedProdu
                           pure (Map.mapWithKey (\name (candidate, summary, _, roots) -> AdmittedSourceCandidate
                             candidate roots (if backendGeneratesCode (backend (ms_hspp_opts summary))
                               then CandidateLoadForExecution else CandidateInterfaceOnly)
-                            (proofs Map.! name) summary) admitted)
+                            (proofs Map.! name) (snd (descriptors Map.! name)) summary) admitted)
   when timing $ liftIO $ do
     observed <- readIORef observations
     let counts = Map.fromListWith (+)

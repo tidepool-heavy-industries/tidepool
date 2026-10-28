@@ -1,6 +1,6 @@
 module SourceBootCases where
 
-import Tidepool.StageNativeInventory (NativeInventoryError(..))
+import Tidepool.StageNativeInventory (NativeInventoryError(..), TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings)
 import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.RequestCompletion (finishCompletion)
 import Tidepool.CompilerRequest
@@ -143,7 +143,7 @@ import Tidepool.CompilerProducts
   , prepareCompilerProjectionContext, prepareOriginalProducts, admitCurrentOriginalProducts, retainPreparedPackageTargets
   , prepareOriginalProductsWithCache, newOriginalProjectionCollector
   , observeOriginalProjectionWithRecovery, prepareOriginalProductsWithWorklist
-  , preparedCurrentOriginalInventory, currentOriginalBinders, currentOriginalBindingsExcept
+  , preparedCurrentOriginalInventory, currentOriginalBinders, currentNativeInventory
   , preparedProductInventory
   , writeCertifiedProductsKeepingWithOriginals, certifiedOriginalProducts
   , validateStagedNativeInputs, stagedOriginalBinders, writeCertifiedSegmentProducts, publishStagedOriginalProducts, stagedOriginalExternalDemand, validateStagedPriorHomeGroups
@@ -222,7 +222,7 @@ import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProo
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces
   , pprFinalizedModules, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprAcceptedCandidates
-  , preparedCandidateOriginal, preparedCandidateProof, prBinds, prHscEnv, prCanonicalInterfaceAdmissions, prResultType, prWarnings
+  , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, prBinds, prHscEnv, prCanonicalInterfaceAdmissions, prResultType, prWarnings
   , prTargetTcGblEnv, prInjectedSessionInterfaces, CheckedEnvironmentResult(..)
   , preparedFreshDependencies, preparedExactCompilation, preparedHomeRequirements
   , finalizedTidyGuts, FinalizedExecutionFailure(..)
@@ -233,6 +233,7 @@ import Tidepool.GhcPipeline
   , CompilerScope, scopedCompile, scopedRunGhc, scopedNativeProductProvenance )
 import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..)
   , readModuleCandidates, readModuleCandidatesWithGraphs, candidateExecutionSources, candidateOriginalIdentity
+  , candidateNativeCensusPath, candidateNativeCensusSha256
   , candidateCoreDescriptor, captureCandidateManifest, readCapturedModuleCandidatesWithGraphs)
 import Tidepool.OriginalProductRoots
   ( OriginalDemandSeed(..), requiredOriginalExternalGlobalsWithPrior, requiredOriginalExternalDemandForSeeds
@@ -264,6 +265,7 @@ import Tidepool.ExactScope
   , canonicalCertificatePath, canonicalCertificateSha256, canonicalRequirements
   , ExactInterfaceEvidence(..), SourceSelectedOriginals(..)
   , extendSourceSelectedOriginals, validateCanonicalInterfaceProof, validateCandidateCanonicalInterfaceProof, canonicalSourceImports
+  , validateCandidateNativeCensus, CandidateNativeCensusFailure(..)
   , originalGroupFromCandidate, originalGroupFromProjected, normalizeInterfaceEvidence
   , extendExactExecutionSources, extendExactExecutionSourcesWithinBudget, scopeExecutionNativeOwners
   )
@@ -3814,7 +3816,23 @@ originalProjectionProductsWithRequest compiler work request = do
     _ -> fail "request-owned original projection changed output intent"
   issued <- maybe (fail "genuine original issuer did not return its inventory") pure
     (preparedCurrentOriginalInventory issuedContext)
-  let importedNames = currentOriginalBindingsExcept issued (Set.fromList [entry,auxiliary])
+  targetScope <- either (fail . show) pure
+    (targetProjectionScope (currentNativeInventory issued) (ExecutableOutputRoots entry [] [auxiliary]))
+  requiredScope <- either (fail . show) pure
+    (targetProjectionScope (currentNativeInventory issued) (ExecutableOutputRoots entry [auxiliary] []))
+  unless (targetOriginalBindings requiredScope == targetOriginalBindings targetScope) $
+    fail "a required additional target did not retain its complete current group"
+  let absent = entry {symbolOccurrence = "absentInventoryTarget"}
+      requireAbsent roots = case targetProjectionScope (currentNativeInventory issued) roots of
+        Left (TargetRootWithoutCurrentGroup identity) | identity == absent -> pure ()
+        _ -> fail "a missing required output root acquired optional-helper semantics"
+  mapM_ requireAbsent [ExecutableOutputRoots absent [] [],ExecutableOutputRoots entry [absent] [],
+    DeclarationOutputRoots [entry,absent]]
+  optionalScope <- either (fail . show) pure
+    (targetProjectionScope (currentNativeInventory issued) (ExecutableOutputRoots entry [] [auxiliary,absent]))
+  unless (targetOriginalBindings optionalScope == targetOriginalBindings targetScope) $
+    fail "an absent optional generated helper changed the actual target scope"
+  let importedNames = targetOriginalBindings targetScope
       importedSymbols = Set.fromList (Map.elems importedNames)
   unless (known `Set.member` importedSymbols && entry `Set.notMember` importedSymbols
       && importedSymbols `Set.isSubsetOf` currentOriginalBinders issued) $
@@ -4384,7 +4402,7 @@ candidateCompactInventory = withScratch $ \work -> do
   issuedPath <- writeCandidateCodecFixture work CompactCandidateInventory
   issued <- readCodecTerm issuedPath
   (symbols,globalTable,rows,fields) <- case issued of
-    TList values@[TString "TPMCAN",TString "11",symbols,globalTable,TList rows,_,_,_] ->
+    TList values@[TString "TPMCAN",TString "12",symbols,globalTable,TList rows,_,_,_] ->
       pure (symbols,globalTable,rows,values)
     _ -> fail "production compact fixture has another candidate envelope"
   let envelope symbolTable globals' rows' = TList (replace 2 symbolTable
@@ -4417,7 +4435,7 @@ candidateCompactInventory = withScratch $ \work -> do
   unless (map candidateGroups decoded == [groups,reverse groups]) $
     fail "compact inventory changed exact values, order or ordinal"
   firstRow <- case rows of
-    TList row:_ | length row == 16 -> pure row
+    TList row:_ | length row == 17 -> pure row
     _ -> fail "production candidate fixture has another row layout"
   let badGroup binders globalRefs = [TList (replace 10
         (TList [TList [TInt 91,TList binders,TList globalRefs]]) firstRow)]
@@ -4478,7 +4496,8 @@ candidateCompactInventory = withScratch $ \work -> do
   -- Historical decoder refusals retain only their unsupported framing.
   refuse "unsupported6" "unsupported" (TList [TString "TPMCAN",TString "6",TList rows])
   refuse "unsupported7" "unsupported" (TList [TString "TPMCAN",TString "7",TList rows,fields !! 5])
-  putStrLn "candidate compact inventory: production codec values/order/ordinals, complete interning, unavailable/out-of-range indices, dangling globals, duplicate owners, shared identities/globals/signatures beyond legacy expansion, table/list/signature/wire bounds and unsupported6/7 passed"
+  refuse "unsupported11" "unsupported" (TList (replace 1 (TString "11") fields))
+  putStrLn "candidate compact inventory: production codec values/order/ordinals, complete interning, unavailable/out-of-range indices, dangling globals, duplicate owners, shared identities/globals/signatures beyond legacy expansion, table/list/signature/wire bounds and unsupported6/7/11 passed"
   where
     replace index value fields = [if ordinal == index then value else field
       | (ordinal,field) <- zip [0::Int ..] fields]
@@ -4540,6 +4559,197 @@ ownedInputTransportCodecChecks = do
   unless (isSuccess result) (fail "owned transport framing disagreed with independent range arithmetic")
   putStrLn "owned input transport: 128 range cases, index/extent/overflow/zero/endpoint/owner/identity/legacy refusals passed"
 
+-- The expected ordered owners come from the genuine pre-adapter census. B is
+-- admitted as an exact compiler Original while only A is reused as a candidate.
+candidateSourceExactOriginal :: IO ()
+candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
+  let parent = "CandidateOriginalParent"
+      child = "OptionalAnchor"
+      target = work </> "CandidateOriginalTarget.hs"
+  forM_ [parent,child,"CandidateOriginalTarget"] $ \name ->
+    copyFile ("test-source-boot/fixtures" </> name ++ ".hs") (work </> name ++ ".hs")
+  cold <- runPipelineSelected (PreparedProducts Nothing) target [work]
+  fixture <- capturePreparedFixture work cold
+  writeGenuineCandidateManifestFor [parent,child] work fixture
+  scopePath <- writeGenuineExecutionScope [child] [child] work fixture
+  exact <- readExactScope scopePath >>= either fail pure
+  childProduct <- case [product | product <- scopeAvailableOriginalProducts exact
+      , originalModule product == child] of
+    [product] -> pure product
+    _ -> fail "candidate child control lost its issued compiler Original"
+  offered <- readModuleCandidates (manifest work) >>= either fail pure
+  candidate <- case filter ((== parent) . candidateModule) offered of
+    [value] -> pure value
+    _ -> fail "candidate child control lost its genuine parent offer"
+  let descriptor = candidateNativeCensus candidate
+  census <- readOriginalNativeCensus (candidateNativeCensusPath descriptor) (candidateNativeCensusSha256 descriptor)
+  let groups = Native.nativeCensusGroupObservations census
+      sourceRows = [(unit,name,version,ordinal,binder) | group <- groups
+        , global <- Native.nativeGroupGlobals group
+        , Native.NativeSourceImport unit name version ordinal binder <- [Native.nativeGlobalImport global]
+        , name == child]
+      childIdentity = (originalUnit childProduct,originalModule childProduct,originalVersion childProduct,
+        originalIfaceSha256 childProduct,originalProductSha256 childProduct)
+      packageRows = [global | group <- groups,global <- Native.nativeGroupGlobals group
+        , Native.NativePackageImport{} <- [Native.nativeGlobalImport global]]
+      observedOwner global = case Native.nativeGlobalImport global of
+        Native.NativeSourceImport unit name version ordinal binder ->
+          Right (CodecSourceOwner unit name (Just version) (fromIntegral ordinal) binder)
+        Native.NativePackageImport unit name seal binder -> Right (CodecPackageOwner unit name seal binder)
+        Native.NativeRetainedImport binder generation -> Right (CodecRetainedOwner binder generation)
+        Native.NativeOriginalBindingImport{} -> Left "context-free candidate acquired a direct Original binding"
+  unless (not (null sourceRows) && not (null packageRows)
+      && childIdentity `elem` Native.nativeCensusSourceOwners census
+      && all (\(unit,name,version,ordinal,binder) ->
+        (unit,name,version) == (originalUnit childProduct,child,originalVersion childProduct)
+          && any (\group -> originalOrdinal group == ordinal && binder `elem` originalBinders group)
+            (originalGroups childProduct)) sourceRows) $
+    fail "candidate source control lacks nonempty exact child and captured package premises"
+  expected <- either fail pure $ forM groups $ \group ->
+    (fromIntegral (Native.nativeGroupOrdinal group),) <$> traverse observedOwner (Native.nativeGroupGlobals group)
+  let session = emptySessionScope {ssRoot=work,ssExactScope=Just scopePath}
+      compile selected = runPipelineSessionSelected (PreparedProducts (Just selected)) Set.empty GeneralCompile
+        (Just session) target [work] Nothing
+      certify label prepared = do
+        unless (map candidateModule (pprAcceptedCandidates prepared) == [parent]
+            && child `notElem` preparedNames prepared) $
+          fail "candidate source control did not separate candidate parent from exact child"
+        let env = prHscEnv (pprPipelineResult prepared)
+            output = work </> label
+        createDirectory output
+        context <- prepareCompilerProjectionContext prepared Map.empty
+          (tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))) "result" [] Nothing
+        originals <- newOriginalInterfaceArtifacts env (pprFinalizedModules prepared)
+          (retainedOriginalInterfaces prepared) output
+        (_,products) <- prepareOriginalProducts (pprNativeInputBasis prepared) env
+          (compilationScope <$> preparedExactCompilation prepared) (pprProductInterfaces prepared)
+          context (Set.fromList (Map.elems (pprOriginalBindings prepared))) (pprModules prepared)
+        admitted <- admitCurrentOriginalProducts originals output prepared products
+        staged <- writeCertifiedSegmentProducts [work] originals output prepared admitted
+        validateStagedNativeInputs staged (pprNativeInputBasis prepared)
+        _ <- publishStagedOriginalProducts prepared staged
+        facts <- readCertificateCodecFacts work (output </> "certified-products.cbor")
+        actual <- case [rows | (unit,name,rows) <- codecCertificateModuleReferences facts
+            , unit == "main",name == parent] of
+          [rows] -> forM rows $ \(ordinal,indices) -> do
+            owners <- forM indices $ \index ->
+              if index >= 0 && index < length (codecCertificateOwners facts)
+                then pure (codecCertificateOwners facts !! index)
+                else fail "candidate certificate has an unavailable observed witness"
+            pure (ordinal,owners)
+          _ -> fail "candidate certificate omitted or duplicated its parent"
+        unless (actual == expected) $
+          fail "candidate certification changed its historical ordered source/package witnesses"
+  prepared <- compile (manifest work)
+  admission <- case pprCandidateAdmissions prepared of
+    [value] -> pure value
+    _ -> fail "candidate child control lacks its unique admitted parent"
+  let lexicalPackages = [(packageUnit root,packageModule root)
+        | root <- packageInterfaces (preparedCandidateRoots admission)]
+      definingPackages = [(unit,name) | global <- packageRows
+        , symbolOccurrence (Native.nativeGlobalIdentity global) == "reverse"
+        , Native.NativePackageImport unit name _ _ <- [Native.nativeGlobalImport global]]
+  unless (any ((== "Data.List") . snd) lexicalPackages && not (null definingPackages)
+      && all (`notElem` lexicalPackages) definingPackages) $
+    fail "candidate package control lost its real facade/defining-owner distinction"
+  certify "accepted" prepared
+  nativeTerm <- readCodecTerm (candidateNativeCensusPath descriptor)
+  manifestTerm <- readCodecTerm (manifest work)
+  let putField index value fields = take index fields ++ [value] ++ drop (index + 1) fields
+      alteredManifest label field value = case manifestTerm of
+        TList fields | length fields == 8 -> do
+          rows <- case fields !! 4 of
+            TList values -> pure values
+            _ -> fail "genuine candidate envelope lost its rows"
+          let changed = [case row of
+                TList values@(TString _:TString name:_) | T.unpack name == parent ->
+                  TList (putField field value values)
+                _ -> row | row <- rows]
+              path = work </> (label ++ ".manifest.cbor")
+          BS.writeFile path (toStrictByteString (encodeTerm (TList (putField 4 (TList changed) fields))))
+          pure path
+        _ -> fail "genuine candidate envelope changed its shape"
+      copiedCensus label changed = do
+        unless (changed /= nativeTerm) (fail (label ++ " did not change the real native census"))
+        let path = work </> (label ++ ".native.cbor")
+            bytes = toStrictByteString (encodeTerm changed)
+        BS.writeFile path bytes
+        alteredManifest label 16 (TList [TString "native-census",TString (T.pack path),TString (T.pack (digest bytes))])
+      changeCensus index f = case nativeTerm of
+        TList fields | length fields == 9 -> TList (putField index (f (fields !! index)) fields)
+        _ -> error "genuine admitted census changed its shape"
+      changeRows f (TList rows) = TList (map f rows)
+      changeRows _ _ = error "genuine admitted census lost a row table"
+      changeGlobalOwners f = changeCensus 3 (changeRows (\case
+        TList [ordinal,binders,TList globals] -> TList [ordinal,binders,TList
+          [case global of
+             TList [identity,rep,signature,evaluated,owner] ->
+               TList [identity,rep,signature,evaluated,f owner]
+             _ -> error "genuine native global changed its shape"
+          | global <- globals]]
+        _ -> error "genuine native group changed its shape"))
+      flipSeal (TString sha) = case T.uncons sha of
+        Just (first,rest) -> TString (T.cons (if first == '0' then '1' else '0') rest)
+        Nothing -> error "genuine native seal is empty"
+      flipSeal _ = error "genuine native seal is not text"
+      childSeal index = changeCensus 4 (changeRows (\row -> case row of
+        TList values@[TString _,TString name,_,_,_] | T.unpack name == child ->
+          TList (putField index (flipSeal (values !! index)) values)
+        _ -> row))
+      sourceOwner f owner = case owner of
+        TList values@[TString "source",_,TString name,_,_,_] | T.unpack name == child -> TList (f values)
+        _ -> owner
+      absentOrdinal = 1 + maximum (map originalOrdinal (originalGroups childProduct))
+      wrongOrdinal = changeGlobalOwners (sourceOwner (putField 4 (TInteger (fromIntegral absentOrdinal))))
+      wrongBinder = changeGlobalOwners (sourceOwner (\values -> case values !! 5 of
+        TList identity -> putField 5 (TList (putField 3 (TString "unissuedChildBinder") identity)) values
+        _ -> error "genuine source binder changed its shape"))
+      requireNativeRefusal label changed expectedFailure = do
+        offeredPath <- copiedCensus label changed
+        received <- compile offeredPath
+        unless (map candidateModule (pprAcceptedCandidates received) == [parent]) $
+          fail (label ++ " did not reach the admitted native inventory boundary")
+        refused <- try (certify label received) :: IO (Either NativeInventoryError ())
+        unless (case refused of Left reason -> expectedFailure reason; _ -> False) $
+          fail (label ++ " did not receive its native inventory refusal: " ++ show refused)
+  forM_ [("child-interface-seal",3),("child-native-seal",4)] $ \(label,index) ->
+    requireNativeRefusal label (childSeal index) (\case NativeInventoryGroupConflict{} -> True; _ -> False)
+  requireNativeRefusal "child-ordinal" wrongOrdinal (\case NativeInventoryMissingGroup{} -> True; _ -> False)
+  binderPath <- copiedCensus "child-binder" wrongBinder
+  changedCandidate <- readModuleCandidates binderPath >>= either fail pure >>= \rows -> case
+      filter ((== parent) . candidateModule) rows of
+    [value] -> pure value
+    _ -> fail "raw binder mutation lost its offered candidate"
+  validateCandidateNativeCensus (preparedCandidateProof admission) changedCandidate >>= \case
+    Left CandidateNativeCensusUnreadable{} -> pure ()
+    other -> fail ("inconsistent child binder escaped its actual census ingress: " ++ show other)
+  let packageSeals = changeCensus 5 (changeRows (\case
+        TList [unit,name,path,seal] -> TList [unit,name,path,flipSeal seal]
+        _ -> error "genuine package owner changed its shape"))
+      changedPackages = case packageSeals of
+        TList fields -> case changeGlobalOwners (\case
+            TList [TString "package",unit,name,seal,binder] ->
+              TList [TString "package",unit,name,flipSeal seal,binder]
+            owner -> owner) of
+          TList globalsChanged -> TList (putField 5 (fields !! 5) globalsChanged)
+          _ -> error "changed census lost its shape"
+        _ -> error "changed package census lost its shape"
+  packagePath <- copiedCensus "defining-package-seal" changedPackages
+  packagePrepared <- compile packagePath
+  requireUserError "changed recorded defining package seal"
+    "native product certification failed: candidate package witness differs from its recorded owner"
+    (certify "defining-package-seal" packagePrepared)
+  sidecarBytes <- BS.readFile (candidatePackageImports candidate)
+  let sidecarCopy = work </> "changed-sidecar.cbor"
+  BS.writeFile sidecarCopy (BS.snoc sidecarBytes 0)
+  sidecarPath <- alteredManifest "lexical-sidecar" 11 (TString (T.pack sidecarCopy))
+  (sidecarPrepared,diagnostics) <- captureDiagnostics (compile sidecarPath)
+  unless (parent `notElem` map candidateModule (pprAcceptedCandidates sidecarPrepared)
+      && any (\line -> "owner=\"main:CandidateOriginalParent\"" `isInfixOf` line
+        && "reason=CandidatePackageRead" `isInfixOf` line) (lines diagnostics)) $
+    fail "changed actual lexical sidecar escaped candidate package admission"
+  putStrLn "candidate source exact Original: nonempty child/full seals, ordered witnesses, prior overlap, 2child-seals/ordinal/binder and separate defining-package/lexical-sidecar refusals passed"
+
 candidateGhcLoad :: IO ()
 candidateGhcLoad = withTiming $ withScratch $ \work -> do
   forM_ ["MetadataQuoteSupport.hs", "MetadataQuoter.hs", "MetadataQuotedTarget.hs"] $ \name ->
@@ -4567,6 +4777,19 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
   nativeScopePath <- writeGenuineExecutionScope ["MetadataQuoteSupport"] ["MetadataQuoteSupport"] work originalFixture
   exactPrepared <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty GeneralCompile
     (Just scope {ssExactScope=Just nativeScopePath}) (work </> "MetadataQuotedTarget.hs") [work] Nothing
+  let otherDirectory = work </> "crossed-native-census"
+  createDirectory otherDirectory
+  copyFile "test-source-boot/fixtures/RetainedSummaryProvider.hs" (otherDirectory </> "RetainedSummaryProvider.hs")
+  writeFile (otherDirectory </> "CensusOtherConsumer.hs")
+    "module CensusOtherConsumer where\nimport RetainedSummaryProvider\nvalue = answer\n"
+  otherPrepared <- runPipelineSelected (PreparedProducts Nothing)
+    (otherDirectory </> "CensusOtherConsumer.hs") [otherDirectory]
+  otherFixture <- capturePreparedFixture otherDirectory otherPrepared
+  writeGenuineCandidateManifestFor ["RetainedSummaryProvider"] otherDirectory otherFixture
+  genuineCandidates <- readModuleCandidates (manifest otherDirectory) >>= either fail pure
+  otherCensus <- case filter ((== "RetainedSummaryProvider") . candidateModule) genuineCandidates of
+    [candidate] -> pure (candidateNativeCensus candidate)
+    _ -> fail "crossed census control lost its genuinely issued second owner"
   writeGenuineCandidateManifestFor ["MetadataQuoteSupport"] work originalFixture
   bracket (lookupEnv "TIDEPOOL_COMPILER_PRODUCER")
     (maybe (unsetEnv "TIDEPOOL_COMPILER_PRODUCER") (setEnv "TIDEPOOL_COMPILER_PRODUCER")) $ \configured -> do
@@ -4603,6 +4826,24 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
         fail ("native candidate reuse skipped GHC execution or retained an old quoted helper body: "
           ++ show (expected, accepted, fresh) ++ "\n" ++ diagnostics ++ "\n"
           ++ showSDocUnsafe (ppr (prBinds result)))
+      when (expected == 42) $ do
+        admission <- case pprCandidateAdmissions reused of
+          [value] -> pure value
+          _ -> fail "native census control lacks its genuine admitted candidate"
+        let candidate = preparedCandidateOriginal admission
+            proof = preparedCandidateProof admission
+        _ <- validateCandidateNativeCensus proof candidate >>= either (fail . show) pure
+        crossed <- validateCandidateNativeCensus proof candidate {candidateNativeCensus=otherCensus}
+        unless (case crossed of Left CandidateNativeCensusOwnerMismatch -> True; _ -> False) $
+          fail "candidate native admission accepted another genuinely issued owner's census"
+        let groups = candidateGroups candidate
+            reordered = reverse groups
+        unless (length groups > 1 && reordered /= groups) $
+          fail "ordered census control lacks distinct genuine native groups"
+        forM_ [candidate {candidateGroups=reordered},candidate {candidateGroups=drop 1 groups}] $ \changed -> do
+          refused <- validateCandidateNativeCensus proof changed
+          unless (case refused of Left CandidateNativeCensusGroupsMismatch -> True; _ -> False) $
+            fail "candidate native admission accepted reordered or omitted genuine group evidence"
       case lookupHpt (hsc_HPT (prHscEnv result)) helper of
         Just hmi | let linkable = hm_linkable hmi
                  , isJust (homeMod_bytecode linkable) || isJust (homeMod_object linkable) -> do
@@ -4710,10 +4951,10 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
                 crossedOverlap = overlap `Set.intersection` stagedOriginalBinders sourcePrior
             unless (not (Set.null overlap) && not (Set.null crossedOverlap)) $
               fail "native compatibility control lacks genuine shared symbols"
-            validateStagedNativeInputs env candidatePrior (pprNativeInputBasis reused)
+            validateStagedNativeInputs candidatePrior (pprNativeInputBasis reused)
             unless (not (Set.null (Set.fromList (Map.elems (pprOriginalBindings exactPrepared)) `Set.intersection` overlap))) $
               fail "exact overlap control lacks the genuine shared native symbols"
-            validateStagedNativeInputs (prHscEnv (pprPipelineResult exactPrepared)) candidatePrior
+            validateStagedNativeInputs candidatePrior
               (pprNativeInputBasis exactPrepared)
             let shared = Set.findMin crossedOverlap
             sourceDemand <- either fail (maybe (fail "source prior lost shared native owner") pure)
@@ -4726,14 +4967,15 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
                 && any (\(_,_,version,_) -> isJust version) (Set.toList candidateOwners)
                 && sourceOwners /= candidateOwners) $
               fail "native overlap refusal control did not change the actual issued source owner"
-            refused <- try (validateStagedNativeInputs env sourcePrior (pprNativeInputBasis reused))
+            refused <- try (validateStagedNativeInputs sourcePrior (pprNativeInputBasis reused))
               :: IO (Either NativeInventoryError ())
             unless (case refused of Left (PriorNativeInputConflict _) -> True; _ -> False) $
               fail "native basis accepted equal symbols with incompatible certified owners"
           inventory <- maybe (fail "candidate original admission did not issue an inventory") pure
             (preparedCurrentOriginalInventory issuedProducts)
-          let imported = currentOriginalBindingsExcept inventory
-                (Set.insert (projectionEntry context) supported)
+          targetScope <- either (fail . show) pure (targetProjectionScope (currentNativeInventory inventory)
+            (ExecutableOutputRoots (projectionEntry context) [] (Set.toAscList supported)))
+          let imported = targetOriginalBindings targetScope
           unless (Map.isSubmapOf actual imported
               && projectionEntry context `Set.notMember` Set.fromList (Map.elems imported)
               && Set.fromList (Map.elems actual) `Set.isSubsetOf` currentOriginalBinders inventory) $
@@ -6681,12 +6923,12 @@ packageInputs = withScratch $ \work -> do
     BS.writeFile badSidecar badBytes
     term <- readCodecTerm (manifest work)
     (fields, rows) <- case term of
-      TList values@[TString "TPMCAN",TString "11",_,_,TList values',_,_,TList [TString "fresh-files"]] ->
+      TList values@[TString "TPMCAN",TString "12",_,_,TList values',_,_,TList [TString "fresh-files"]] ->
         pure (values,values')
       _ -> fail "optional package control requires its genuine durable candidate delivery"
     let replaceField index value values = take index values ++ [value] ++ drop (index+1) values
         change row = case row of
-          TList values | length values == 16
+          TList values | length values == 17
             , take 2 values == [TString (T.pack (candidateUnit bad)),TString "OptionalSupport"] ->
               TList (replaceField 11 (TString (T.pack badSidecar))
                 (replaceField 12 (TString (T.pack (digest badBytes))) values))

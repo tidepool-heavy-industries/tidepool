@@ -7,6 +7,7 @@ import CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptId
 import CompilerRequestTest (checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries)
 import BoundedReadTest (boundedReadChecks)
 import RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldCellAdmissionParse, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries)
+import RequestInputsTest (candidateNativeCensusTransport)
 import RequestInputsTest (compilerServiceBootBoundaries, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws)
 import RequestInputsTest (bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage)
 import RequestInputsTest (worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections)
@@ -47,6 +48,7 @@ tests = testGroup "source-boot"
   , testCase "artifact byte ownership" artifactByteOwnership
   , testCase "request input custody histories" requestInputHistories
   , testCase "owned scope input reuse" ownedScopeInputReuse
+  , testCase "candidate native census transport" candidateNativeCensusTransport
   , testCase "World retained value TYPE closure histories" worldValueTypeHistories
   , testCase "World captured declaration TYPE closure histories" worldCapturedValueTypeHistories
   , testCase "World historical TYPE versions remain passive until selected" worldHistoricalValueTypeSelections
@@ -93,6 +95,7 @@ tests = testGroup "source-boot"
   , testCase "native graph scheduling equality" nativeGraphSchedulingEquality
   , testCase "candidate compact inventory" $ candidateCompactInventory
   , testCase "candidate GHC load" $ candidateGhcLoad
+  , testCase "candidate source uses exact compiler Original" candidateSourceExactOriginal
   , testCase "boot refusal failure isolation" bootRefusalFailureIsolation
   , testCase "SOURCE boot reuse" $ withTiming (withScratch sourceBootReuseAt)
   , testCase "candidate request site siblings" $ candidateRequestSitedSiblings

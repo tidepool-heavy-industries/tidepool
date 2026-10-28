@@ -273,6 +273,8 @@ pub(super) struct CandidateManifestMetadata {
     pub(super) certificate_sha256: [u8; 32],
     pub(super) core: PathBuf,
     pub(super) core_sha256: [u8; 32],
+    pub(super) census: PathBuf,
+    pub(super) census_sha256: [u8; 32],
 }
 
 impl CandidateManifestMetadata {
@@ -308,6 +310,11 @@ impl CandidateManifestMetadata {
                 path(self.core),
                 Value::Text(super::hex(&self.core_sha256)),
             ]),
+            Value::Array(vec![
+                Value::Text("native-census".into()),
+                path(self.census),
+                Value::Text(super::hex(&self.census_sha256)),
+            ]),
         ])
     }
 }
@@ -327,7 +334,7 @@ impl FinishedCandidateManifest {
         CandidateManifest {
             value: Value::Array(vec![
                 Value::Text("TPMCAN".into()),
-                Value::Text("11".into()),
+                Value::Text("12".into()),
                 self.tables.symbols,
                 self.tables.globals,
                 Value::Array(self.rows),
@@ -807,6 +814,8 @@ mod tests {
             certificate_sha256: [6; 32],
             core: "/fixture/core".into(),
             core_sha256: [7; 32],
+            census: "/fixture/census.cbor".into(),
+            census_sha256: [8; 32],
         }
     }
 
@@ -831,6 +840,8 @@ mod tests {
             certificate_sha256: &metadata.certificate_sha256,
             core: &metadata.core,
             core_sha256: &metadata.core_sha256,
+            census: &metadata.census,
+            census_sha256: &metadata.census_sha256,
         })
     }
 

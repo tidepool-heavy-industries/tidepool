@@ -461,13 +461,13 @@ This is a strict matched worker/frontend migration. Earlier exact-scope versions
 before 12 are rejected. Deploy both producers and consumers together and
 regenerate fixtures through their owning producers.
 
-Candidate offers use strict `TPMCAN` version 10 with seven fields and sixteen-field
+Candidate offers use strict `TPMCAN` version 12 with eight fields and seventeen-field
 module rows. Its execution parcel uses absolute authenticated graph-file
 descriptors; acquired artifact owners may retain them outside the request directory, with the same graph bounds as exact scopes and a separate four MiB
 metadata limit. This requires a matched producer/consumer deployment. Each native row retains its exact canonical requirements and sealed
-module certificate/Core descriptor. Optional proof validation retains metadata
+module certificate/Core descriptor and native Census descriptor. Optional proof validation retains metadata
 and permits absent Core. Admission captures selected interfaces, certificates,
-package sidecars, native products and graphs under the request byte budget;
+package sidecars, native products, native ownership censuses and graphs under the request byte budget;
 executable promotion also requires Core. Hydration and scope extension consume
 that shared owner. Offers remain cache suggestions, checked against the request's
 independently admitted compiler producer and complete selected interface closure

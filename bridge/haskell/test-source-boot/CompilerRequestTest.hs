@@ -105,7 +105,7 @@ originalUseClosureChecks = do
       alias = symbol "alias"
       zero = symbol "zeroPackageLeaves"
       coordinate ordinal = (Text.pack "main",Text.pack "Observed",Nothing,ordinal)
-      witness identity owner = (identity,Wire.LiftedRefRep,Nothing,False,owner)
+      witness identity owner = Wire.NativeInputRow identity Wire.LiftedRefRep Nothing Wire.MayRequireEvaluation owner
       source ordinal = SourceOwner (Text.pack "main") (Text.pack "Observed") Nothing ordinal
       binders = Map.fromList [(root,coordinate 0),(middle,coordinate 1),(auxiliary,coordinate 2)]
       groups = Map.fromList
@@ -161,7 +161,7 @@ originalUseClosureChecks = do
     (mergeCertifiedGroupObservations groups groups == Right groups)
   forM_ [CertifiedGroup [middle] [witness middle (source 1)],
          CertifiedGroup [root] [witness middle (OriginalBindingOwner 7)],
-         CertifiedGroup [root] [(middle,Wire.LiftedRefRep,Nothing,True,source 1)]] $ \changed ->
+         CertifiedGroup [root] [Wire.NativeInputRow middle Wire.LiftedRefRep Nothing Wire.GuaranteedEvaluated (source 1)]] $ \changed ->
     require "conflicting exact group membership or full dependency observation was overwritten"
       (case mergeCertifiedGroupObservations groups (Map.singleton (coordinate 0) changed) of
         Left _ -> True; Right _ -> False)

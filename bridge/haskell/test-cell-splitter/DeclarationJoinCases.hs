@@ -452,8 +452,9 @@ originalProductRootsProofWith projectedDemand = do
           row = TList [TString "main",TString "Fixture",TString "/fixture/Source.hs",seal
             ,TString "/fixture/Source.hi",seal,seal,seal,seal,TList [],TList []
             ,TString "/fixture/Source.packages",seal,TString "/fixture/Source.tpmod",TList []
-            ,TList [TString "module",TString "/fixture/module.cbor",seal,TString "/fixture/Core",seal]]
-          packet = TList [TString "TPMCAN",TString "11",TList [],TList [],TList [row]
+            ,TList [TString "module",TString "/fixture/module.cbor",seal,TString "/fixture/Core",seal]
+            ,TList [TString "native-census",TString "/fixture/census.cbor",seal]]
+          packet = TList [TString "TPMCAN",TString "12",TList [],TList [],TList [row]
             ,TList [TList [],TList []],seal,TList [TString "fresh-files"]]
       BS.writeFile path (toStrictByteString (encodeTerm packet))
       readModuleCandidates path >>= \case
