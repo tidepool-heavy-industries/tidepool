@@ -3,8 +3,9 @@
 The coordinator resumed the two parcels below on 2026-10-27. This supersedes
 their historical Draft/pause text, not their accepted contracts. The
 [wave ordering](execution-waves.md) still controls dependencies and review.
-Task 1.3 remains paused; its uncommitted Revision 6 has a
-[bounded coordinator review](reviews/astra/wave-1-phase-environment-revision-6-review.md).
+Task 1.3 resumes its first implementation checkpoint under the
+[Revision 7 disposition](reviews/astra/wave-1-phase-environment-revision-7-disposition.md),
+with the decoded-TYPE reuse correction incorporated into the shared design.
 
 ## Sources and ownership
 
@@ -68,9 +69,9 @@ This incomplete runtime candidate remains unmerged.
 
 ## Held work and evidence
 
-Task 1.3's Revision 6 addresses those three intended contracts. The linked
-review identifies two remaining installation/allocation transitions and a
-concrete product-lookup representation correction. Its latest candidate
+Task 1.3's Revision 7 closes the allocation, installation and product-lookup
+corrections; the coordinator adds R7-ASTRA-01 to prevent unlisted decoded-TYPE
+HPT reuse from bypassing phase authority. Its starting source candidate
 remains `90d1e84d41b0f089c26bc1b09502a74ede4ea1d5`, unmerged. No further compiler
 migration or actor cleanup parcel is dispatched here.
 

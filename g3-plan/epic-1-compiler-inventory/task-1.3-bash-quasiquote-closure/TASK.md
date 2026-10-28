@@ -1,11 +1,19 @@
 # Task 1.3 — Authenticated literal Bash closure on both sides
 
-Status: In progress, Wave 1; unmerged. `A3-03` and `A4-02` producer/World handoff and provenance-aware support observation specified in
+Status: In progress, Wave 1; unmerged. Implementation resumes at the first
+interface/consumer checkpoint under [the Revision 7 disposition](../../reviews/astra/wave-1-phase-environment-revision-7-disposition.md),
+including R7-ASTRA-01 decoded-TYPE reuse. Broad migration waits for that concrete
+review; no implementation or test acceptance is implied.
+`A3-03` and `A4-02` producer/World handoff and provenance-aware support observation specified in
 [Argon round 3](../../reviews/argon/round-3-response.md) and [Argon round 4](../../reviews/argon/round-4-response.md)
-(responding to [Astra round 3](../../reviews/astra/round-3-handover.md) and [Astra round 4](../../reviews/astra/round-4-reconciliation.md)).
+(responding to [Astra round 3](../../reviews/astra/round-3-handover.md) and [Astra round 4](../../reviews/astra/round-4-reconciliation.md));
+single-owner source-basis completion (`completeWorldImportBasis`), closed `PhaseEnvironmentPlan`, owner-validated `PhaseHomeAuthority` (`PhaseInstalledOrdinaryHome` vs. `PhaseAvailableOrdinaryHome` vs. `PhaseBootHome`, `advancePhaseHomeAuthority` / `advancePhaseAuthorityEnvironment`) + 3-field `HydratedExactInterfaces { heiEnvironment, heiClosure, heiPhaseHomes }` (`selectPreKnotCompletedHome` / `selectPreKnotDecodedHome` installing selected homes into `hsc_HPT` before `hydrateOriginalInterfaces` ties `fixIO` knots, `restoreHydratedInterfacePhase` with unconditional incoming-linkable preservation, single-allocation Session checked vs. legacy value paths, and `hydratedInterfaceProduct :: HydratedExactInterfaces -> ExactIfaceArtifact -> Either String (VerifiedExactInterface, HomeModInfo)`), and `AcquiredWorldTargetInputs -> WorldCellResolvedInputs` (`bindHydratedInterfacePhase`) specified in
+[Astra phase-environment review](../../reviews/astra/wave-1-phase-environment-review.md),
+[Astra Revision 6 review](../../reviews/astra/wave-1-phase-environment-revision-6-review.md), and
+[Argon Revision 7 response](../../reviews/argon/wave-1-phase-environment-response.md).
 `ARGON-R4-05` is retracted (`canonicalViews` and `selectedLoadHomes` already install canonical HPT interfaces upstream).
 Parent: [Epic 1](../EPIC.md). Coordinates with 1.2 on GhcPipeline.
-Existing paused consumer-only WIP is not a solution.
+Existing consumer-only WIP is not a complete solution.
 
 ## Owned paths and source anchors
 
@@ -130,19 +138,29 @@ revalidation and always run `installLexicalInterfaces` for a nonempty TYPE basis
 even if the reached lexical graph is empty.
 
 Delete `PendingWorldImportBasis`, `worldImportBaseLexical`,
-`worldImportQualifiedSources`, `WorldQualifiedSourceAdmission`, `lexicalClosure`
-and standalone `projectWorldQualifiedSources`. Keep `WorldQualifiedSourceImports`
-only as derived reached-source output. Show the first interface diff and compile
+`worldImportQualifiedSources`, `WorldQualifiedSourceAdmission`, `lexicalClosure`,
+standalone `projectWorldQualifiedSources`, `readWorldSourceInputs`,
+`WorldSourceClosureEntry` (`1397–1404`), and `collectClosure` (`1840–1875`). Keep `WorldQualifiedSourceImports`
+only as derived reached-source output, and derive `WorldSourceSelection` directly from the completed `WorldImportBasis` (`selectWorldSourceInputs`) without re-classifying `TYPE` rows. Show the first interface diff and compile
 the affected production/test target before migrating the full test matrix.
+
+**Bootstrap ordering, basis completion (`completeWorldImportBasis`), and projector reached-closure refusal ([Argon Revision 7 §3](../../reviews/argon/wave-1-phase-environment-response.md)):**
+1. **Selected-primary discovery hints (`selectedMaterializedHints`)**:
+   During fresh-source bootstrap downsweep (`compileWorldPreparedModules`, `compileWorldCheckedModules`), pass `pvDownsweepExcludes = selectedMaterializedHints` where `selectedMaterializedHints = Set.filter (worldHasSelectedPrimary facts) (worldMaterializedNames facts)`. This set contains only path-derived module names of materialized disk files that also have selected primary authority in `facts`; it never includes fresh uncompiled workspace `.hs` files, is never passed into `unsealedSourceInputs` memoization, and never grants module or import authority.
+2. **Post-downsweep basis completion (`completeWorldImportBasis`)**:
+   After `depanalSourceModules` returns the fresh `sourceGraph`, extract `freshDirectImports = Set.fromList [ unLoc imp | ms <- mgModSummaries sourceGraph, (_, imp) <- ms_textual_imps ms ++ ms_srcimps ms ]` and invoke `completeWorldImportBasis :: HscEnv -> WorldInputFacts -> Map ModuleName FilePath -> WorldImportStageInputs -> Set ModuleName -> IO WorldImportBasis`.
+   `completeWorldImportBasis` closes transitively from `Set.unions [worldLexicalHeaderRoots (wisiLexicalInputs stageInputs), worldImplicitHeaderRoots (wisiImplicitInputs stageInputs), freshDirectImports]` over `vsmImports` of validated physical candidates (`worldHasSelectedPrimary facts modName && Map.member modName materializedFiles`, validated via `readAndValidateSourceModule` + `validateSourceImportsWith isAllowedWorldImport`), merges their transitive `TYPE` requirements via `mergeWorldTypeInputs` (`ExactScope.hs:4003`; missing canonical evidence refuses rather than becoming `edges = []`), upgrades existing `TYPE`-only source-less entries to `PhysicalParentClosureCandidate` when newly reached from a validated physical parent, and refuses if an already-established source-less candidate conflicts with physical backing.
+3. **Projector reached-closure refusal of unauthorized source-less visibility**:
+   Because `pvDownsweepExcludes` suppresses `depanalSourceModules` from chasing excluded imports of a fresh module `F.hs`, `projectWorldImportBasis (Just graph) basis` (`GhcPipeline.hs:1661–1705`) keeps `seed` unchanged (`PhysicalParentClosureCandidate -> False`, so a source-less child `C` can never independently seed traversal), computes `reached` (`1699`) first, and refuses any fresh-module home import `key` in `graphRoots` with `key `Map.member` worldImportTypeInputs basis && key `Set.notMember` reached` (`Left ("unauthorized source-less home import: " ++ fst key ++ ":" ++ snd key)`). This admits `F -> P -> C` plus `F -> C` when an admitted, reached physical parent `P` has already brought `C` into `reached`, while refusing unrooted `F -> C` alone. Separate target-authored (`AuthoredCurrent` on `Target`) import restrictions (`GhcPipeline.hs:1556–1567, 3291–3296`) remain intact.
 
 W1-20 requires cold/warm completed-receipt assertions for physical mixed input,
 source-less recipe input and physical-parent/source-less-child closure, with
-native/TYPE/implementation visibility/drift refusals. Use actual issued fixture
+native/TYPE/implementation visibility/drift refusals (including paired controls for reached `F -> P -> C` + `F -> C` admission vs. unrooted `F -> C` refusal). Use actual issued fixture
 premises and `worldCellSourceSelection`, `worldCellExactImports`,
 `worldCellTypeInterfaces` and exact Original references; Finder paths or counters
 alone are insufficient.
 
-## Phase-owned interface lifetime (`ARGON-W1-19`)
+## Phase-owned interface lifetime and closed `PhaseEnvironmentPlan` (`ARGON-W1-19`, [Revision 7 §2](../../reviews/argon/wave-1-phase-environment-response.md))
 
 The blanket HMI replacement in the review is **not accepted**. See the
 [coordinator's counterexample and questions](../../reviews/astra/wave-1-repair-response.md#iterated-owner-review-disposition-of-w1-13-w1-19-and-w1-20).
@@ -161,7 +179,7 @@ and the separate World finalized-home restoration loop, and is called before
 per-module preparation and after load.
 
 Distinguish actual Make frontend, later checked frontend, and post-load barrier
-with a named phase. Before comparing ordinary fingerprints, preserve a
+with a named phase (`data PhaseTransitionKind = MakeFrontendPhase | CheckedFrontendPhase | AfterLoadPhase`). Before comparing ordinary fingerprints, preserve a
 same-owner Make boot HMI only during the actual Make frontend, backed by an
 observed/planned boot sibling in the SOURCE-dependent region and a nonzero
 interface hash (`/= fingerprint0`); an unfinished boot placeholder is not a
@@ -172,15 +190,19 @@ Frontend restoration may replace only present entries; post-load restoration
 may install a missing ordinary home. Keep current linkables. Do not infer the
 phase from the shared `beforeModule` function, which has two distinct callers.
 
-Apply the same helper before and after `cpAfterLoad`: plan consumers need the
-missing memo homes, while prefix/operand hydration can subsequently reinstall
-older same-fingerprint support details. Keep one mechanism for both handoffs.
-Use one completed-module snapshot per invocation, shared with the per-module
-selected-product query. Retain the existing World-only unique-summary condition;
-do not infer a broader source-summary rule for exact non-World providers.
-The per-module plan hook performs the same closure installation: seal its
-returned frontend environment after `cpBeforeModule` using the same snapshot
-and phase, so the actual typecheck/simplify consumer sees authoritative details.
+**Closed `PhaseEnvironmentPlan`, owner-validated `PhaseHomeAuthority`, and 3-field `HydratedExactInterfaces` ([Argon Revision 7 §2](../../reviews/argon/wave-1-phase-environment-response.md)):**
+1. **Delete open hooks and ambient phase repair**:
+   Delete `CompilePlan`, `cpBeforeModule`, `cpAfterLoad`, `cpFinalEnv`, `ModulePhaseInputs`, `phaseCanonicalAdmissions`, `wppResolveTargetInputs`, and `hydrateWorldCellResolvedInputs`. Replace them with the closed data sum `PhaseEnvironmentPlan`, interpreted solely by `beforeModulePhaseEnvironment`, `afterLoadPhaseEnvironment`, and `finalizeCycleResultEnvironment` (including explicit `originalMetaHook` restoration at `GhcPipeline.hs:5499, 6360–6362` for both `PipelineResult` at `7698` and `CheckedEnvironmentResult` at `7873, 7878`, plus Session `hscUpdateFlags canonicalizeDFlags env { hsc_hooks = originalHooks }` at `11169`), and thread updated `PhaseHomeAuthority` (`advancePhaseHomeAuthority` / `advancePhaseAuthorityEnvironment`) linearly across every hydration, retention, prefix/import/operand restoration, Session injection, and target acquisition step. Preserve the two distinct Session value acquisition paths (`GhcPipeline.hs:11120–11149`, `R6-ASTRA-01`) so each value interface is allocated once: the checked exact branch (`Just admitted <- sppSelectedExact, scopePurpose admitted /= NoCheckedPurpose`) hydrates `selected` once via `hydrateInterfaceInputsForPhase authority0 selected` (without calling `injectSessionScopeWithCaptures`), and the legacy Session branch (`_`) calls `injectSessionScopeWithCaptures` once first and validates/retains via `retainInstalledInterfaceInputsForPhase (authority0 { phaEnvironment = injectedEnv }) inputs`.
+2. **Owner-validated `PhaseHomeAuthority` (`PhaseInstalledOrdinaryHome` vs. `PhaseAvailableOrdinaryHome` vs. `PhaseBootHome`), 3-category pre-knot selection (`selectPreKnotCompletedHome` / `selectPreKnotDecodedHome`), and 3-field `HydratedExactInterfaces { heiEnvironment, heiClosure, heiPhaseHomes }`**:
+   Non-phase hydration callers pass `Nothing :: Maybe PhaseHomeAuthority`, which never prefers an existing HPT entry over `CompletedHomeInterface owner`. Inside `runCompileCycle`, `issuePhaseHomeAuthority completed restorationPhase rawEnv` populates `phaModuleHomes` **exclusively** from owner-validated homes (`authoritativeHomesFor completed` validated by `restoreAuthoritativeHomeAndClassify`—recording homes present in `hsc_HPT` as `PhaseInstalledOrdinaryHome` and ordinary non-`SOURCE`-dependent roster homes absent from the incoming frontend `hsc_HPT` as `PhaseAvailableOrdinaryHome (home { hm_linkable = emptyHomeModInfoLinkable })`, Make-owned `sourceDependentOwners` validated against `makeBootOwned`, and post-load `admittedExecutionHomesRef` validated during `CheckedModuleFrontend`—never by scanning `eltsHpt validatedEnv`; remaining `eltsHpt` entries are checked only to refuse unowned `HsBootFile` / `HsSigFile`). Phase callers invoke `hydrateInterfaceInputsForPhase`, `hydrateInterfaceInputsWithPriorForPhase`, `retainInstalledInterfaceInputsForPhase`, and `restoreHydratedInterfacePhase`:
+   - *Category 1 — Ordinary nonzero-hash homes* (`not (checkedValueOwner artifact) && mi_iface_hash /= fingerprint0`): under `PhaseHomeAuthority`, if `phaModuleHomes` has `PhaseInstalledOrdinaryHome present` or `PhaseAvailableOrdinaryHome present` (with matching `Module`, `HsSrcFile`, and equal nonzero `mi_iface_hash`), `present` is **always installed into `hsc_HPT initial` via `addToHpt` before `hydrateOriginalInterfaces` ties `fixIO` knots** (`R6-ASTRA-02`, both for `CompletedHomeInterface owner` rows and for `DecodedTypeInterface decoded` rows, preserving Make's `SOURCE`-retied `ModDetails` and `present`'s incoming `hm_linkable`) and is recorded in `heiPhaseHomes` as `HydratedSelectedHome present` (with `advancePhaseHomeAuthority` promoting it to `PhaseInstalledOrdinaryHome present`). If absent from `phaModuleHomes`, it is installed with `emptyHomeModInfoLinkable`.
+   - *Category 2 — Authenticated checked-value allocations* (`SessionHomeInterface capture` / `DecodedCheckedValueInterface`, where `checkedValueOwner artifact == True && mi_iface_hash == fingerprint0`): only matches an existing HPT entry if `mi_iface_hash presentIface == fingerprint0`, verifies pointer identity in `IO` via `makeStableName` against `capturedSessionCompilerProduct capture` (no `unsafePerformIO`), and always installs its authenticated `SessionHomeInterface` `HomeModInfo` with `emptyHomeModInfoLinkable` (never acting as a wildcard over a nonzero home and never inheriting a linkable).
+   - *Category 3 — Unowned thin `TYPE` interfaces* (`DecodedTypeInterface` with `mi_iface_hash == fingerprint0` -> `UnownedThinHomeInterface`): refused by `retainInstalledInterfaceInputs[ForPhase]` and `restoreHydratedInterfacePhase` with `InterfaceUnownedThinHome key`; in `hydrateInterfaceInputs[ForPhase]`, never matches or replaces a nonzero home and is hydrated fresh with `emptyHomeModInfoLinkable`.
+   - `hydratedExactInputs` returns `heiClosure` (where each row has the actual `90d1e84d41` representation `(VerifiedHydratedInterface artifact compiler body issuer, aliases :: [ExactIfaceArtifact])` with `compiler :: HydratedCompilerInterface` holding `OwnedHomeInterface owner`, preserving immutable product custody for `accumulateHydratedInterfaces`, `hydratedClosureAsCapturedInputs`, and `captureCompletedInterfaceInputs`), whereas `hydratedExactInterfaces :: HydratedExactInterfaces -> [(ExactIfaceArtifact, HomeModInfo)]` (`ExactHydration.hs:1697–1703`) and `hydratedInterfaceProduct :: HydratedExactInterfaces -> ExactIfaceArtifact -> Either String (VerifiedExactInterface, HomeModInfo)` (`1801–1815`, `R6-ASTRA-03`, preserving its exact `90d1e84d41` signature, argument order, `VerifiedExactInterface` bytes from `closureSelectionInputs`, and `selectVerifiedValueInterfaces` / `selectVerifiedExactInterfaceProducts` alias-selection checks) replace only the `HomeModInfo` projection with `heiPhaseHomes` (`HydratedSelectedHome selectedHome`).
+   - In `restoreHydratedInterfacePhase` (and `restoreWorldCellPrefixHomesForPhase`), a `PhaseBootHome` in broad custody is recorded as `HydratedBootShadowed` when `modOwner `Set.notMember` phaDirectOrdinaryImports` (and refused immediately if `modOwner `Set.member` phaDirectOrdinaryImports`), whereas any `PhaseBootHome` in an **actually demanded** ordinary `HsSrcFile` closure (`hydrateInterfaceInputs[WithPrior]ForPhase`, `retainInstalledInterfaceInputsForPhase`, or `restoreWorldCellPrefixForPhase` seeded from `sourceImportNodeKeys summary`) immediately throws `InterfacePhaseHomeConflict key` before knot construction.
+   - In `MakeModuleFrontend`, pass the full ordinary `sourceGraph` (`filter (not . isBootSummary) (mgModSummaries sourceGraph)`) into `ExactLexicalInputs`, never a 1-node `[ModuleNode [] summary]` graph (`GhcPipeline.hs:8951`).
+3. **Separate `AcquiredWorldTargetInputs` from `WorldCellResolvedInputs`, thread `PhaseHomeAuthority`, and verify `worldResolvedGenerations resolved`**:
+   `AcquiredWorldTargetInputs` retains `awtiDemandBindings :: ![(String, WorldDemandBinding)]` and `awtiConsumerOffset :: !Int` alongside `awtiTypeClosure :: ![WorldTypeClosureEntry]`, `awtiHydratedInterfaces :: !HydratedExactInterfaces`, and `awtiSessionCaptures :: ![CapturedSessionInterface]`. Both Cold and Warm target paths store `AcquiredWorldTargetInputs` in `wtdpAcquiredRef`, thread `acquiredAuthority` into `installPhaseSupportInterfaces`, bind `settledTargetEnv` via `bindHydratedInterfacePhase`, resolve `CompletedValueAliases` via `hydrateCompletedValueAliases`, construct `resolved = WorldCellResolvedInputs { ... }`, verify generation consistency across `awtiDemandBindings` via `let generations = worldResolvedGenerations resolved` (`GhcPipeline.hs:3974–3976, 4071–4074`), and write `Just resolved` to `wtdpResolvedRef`.
 
 Review the first helper diff before tests. Run the three existing SOURCE-retie
 controls alongside the ordinary mixed positive. Existing one-boot cases may
@@ -245,9 +267,10 @@ Remove any duplicate recipe list introduced by paused WIP.
 ```sh
 rg -n 'retainedCommand|bashOwners' bridge/haskell/test-source-boot
 rg -n 'Tidepool.Command.Types|Tidepool.Data.Text' bridge/haskell/test-source-boot/RequestInputsTest.hs
+rg -n 'CompilePlan|cpBeforeModule|cpAfterLoad|cpFinalEnv|ModulePhaseInputs|phaseCanonicalAdmissions|wppResolveTargetInputs|hydrateWorldCellResolvedInputs|readWorldSourceInputs|WorldSourceClosureEntry' bridge/haskell/src/Tidepool
 ```
 
-First search should have no workaround matches; second requires manual purpose
+First and third searches should have no implementation matches; second requires manual purpose
 review, not blanket deletion. A facade importing Command/Text to make the test
 pass is specifically unacceptable. Producer pruning and consumer hydration must
 each be tested with the other's workaround absent.

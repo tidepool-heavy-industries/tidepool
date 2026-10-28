@@ -1,0 +1,110 @@
+# Argon Buttressing Audit Notes (`90d1e84d41`, `ARGON-BA-01`–`ARGON-BA-05`, `ARGON-BA-I01`–`ARGON-BA-I07`, `ARGON-BA-H01`)
+
+- **Target Checkout**: `/srv/swarm/checkouts/tidepool-g3-w1-bash-20261026` at `90d1e84d41` (production commit `e74d4769df`, test commit `5f3cca4863`)
+- **Integration Plan Checkout**: `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023` at `1bacd9e53f`
+- **Scope**: Bounded audit notes separating **Confirmed Defects** (`§1`), **Verified Intentional / Guarded Behavior & Hygiene** (`§2`), and **Unresolved Hypotheses** (`§3`), updated per [Astra's Revision 6 review](../astra/wave-1-phase-environment-revision-6-review.md#buttressing-audit-disposition). Not a prerequisite for Task 1.3; full implementation plans wait for verified findings.
+
+---
+
+## 1. Confirmed Defects (Reachable Producer -> Consumer Trace & Concrete Counterexample)
+
+### `ARGON-BA-01` — Uncaught `WorldInputsFailure` Escaping `runHeldWorldSource` / `withHeldWorldSourceRefusal` (`GhcPipeline.hs:1631–1644, 1784–1799, 3190–3215, 5568, 10459–10520`; `CompilerRequest.hs:1238–1244`)
+
+- **Revision**: `90d1e84d41`
+- **Producer -> Consumer Trace**:
+  1. `runHeldWorldSource` (`bridge/haskell/src/Tidepool/GhcPipeline.hs:3190–3196`) defines `importFailure :: WorldInputsFailure -> IO value` to translate `WorldInputsFailure WorldInputsUnavailable` -> `WorldCellUnavailable` and `WorldInputsFailure WorldInputsCorrupt` -> `WorldCellCorrupt`.
+  2. Downstream callers of `runHeldWorldSource` catch `WorldCellRefusal`, `WorldQueryFailure`, `WorldModulePolicyFailure`, and `IOException`, **not** `WorldInputsFailure`:
+     - `handleWorldObservationFailure` (`GhcPipeline.hs:2737–2744`) catches `WorldQueryFailure`, `WorldCellRefusal`, `WorldModulePolicyFailure`, and `IOException`.
+     - `prepareWorldCell` (`bridge/haskell/src/Tidepool/CompilerRequest.hs:1238–1244`) catches `WorldCellRefusal` and `WorldModulePolicyFailure` and rethrows all other exceptions (`Nothing -> throwIO failure` at `1244`).
+  3. Inside `runHeldWorldSource`, `` `catch` importFailure `` only wraps `readWorldImportBasis` (`3201`) and `hydrateWorldImportBasis` (`3212`). It does **not** wrap:
+     - `worldCellPrefixLexicalOwners current prefix` (`GhcPipeline.hs:3204` -> `3600` -> `mergeWorldLexicalOwners` at `1406`), which throws `WorldInputsFailure WorldInputsCorrupt "World lexical import has conflicting exact units"`;
+     - `qualifyWorldImportSources accumulated pendingImports` (`GhcPipeline.hs:3208` -> `1631, 1638, 1644`), which throws `WorldInputsFailure WorldInputsCorrupt` when selected owners, validated source, or canonical home adjacency (`actualEdges /= edges`) disagree;
+     - `runCompileCycle` (`GhcPipeline.hs:5568`, `restoreWorldImportBasis` at `1784, 1792, 1799`, and `captureHeldWorldSourceSelection` at `10498, 10520` via `mergeWorldLexicalOwners`), where `withHeldWorldSourceRefusal` (`10459–10473`) only catches `ExecutionSourceFailure` and `IOException`.
+- **Counterexample**:
+  - In `WorldCellPrepare` or `WorldScopedQuery`, a physical world import candidate's validated source imports have different home-unit adjacency than its canonical `edges` (`GhcPipeline.hs:1644`: `actualEdges /= edges`), or a carried interface collides with a current source summary (`1792`). `qualifyWorldImportSources` / `restoreWorldImportBasis` throws `WorldInputsFailure WorldInputsCorrupt`. Because `WorldInputsFailure` is uncaught, the worker aborts with `ExtractOutcome::WorkerFailure` instead of emitting a structured `TPCWPREP6` / `TPWQ0002` `"rejected"` (`WorldCellCorrupt` / `WorldQueryCorrupt`) envelope.
+- **Owning Repair**:
+  - Fold into Task 1.3's outer typed refusal boundary ([`wave-1-phase-environment-response.md` `§3.2`](wave-1-phase-environment-response.md)): translate `WorldInputsFailure` to `WorldCellRefusal` across the entire `runHeldWorldSource` / `withHeldWorldSourceRefusal` scope in `Tidepool.GhcPipeline` (after `emitWorldAcquisitionRejection`), mapping `WorldInputsUnavailable -> WorldCellUnavailable` and `WorldInputsCorrupt -> WorldCellCorrupt`.
+- **Discriminating Test**:
+  - Exercise `WorldCellPrepare` / `WorldScopedQuery` with a physical world import whose validated source adjacency disagrees with its canonical `edges` (`GhcPipeline.hs:1644`) and assert that the worker returns a structured `"rejected"` receipt with tag `2` (`WorldCellCorrupt` / `WorldQueryCorrupt`) rather than `WorkerFailure`.
+
+### `ARGON-BA-02` — `captureHeldWorldSourceSelection` Misclassifies `readWorldSourceInputs` Corruption as `WorldCellUnsupported` (`GhcPipeline.hs:10501–10506`)
+
+- **Revision**: `90d1e84d41`
+- **Producer -> Consumer Trace**:
+  1. At `GhcPipeline.hs:10488–10490`, `demanded` is filtered by `worldHasSelectedSource facts (ownerKey (ms_mod summary))`.
+  2. At `GhcPipeline.hs:10501–10506`, `captureHeldWorldSourceSelection` calls `readWorldSourceInputs owner initial facts (Set.toAscList demanded)` and maps `Left reason` to `throwIO WorldCellUnsupported`.
+  3. Because every root in `demanded` already satisfies `worldHasSelectedSource facts`, the first guard in `readWorldSourceInputs` (`ExactScope.hs:2735`) is unreachable from `10501`; `readWorldSourceInputs` returns `Left` only when `readWorldTypeInputs` fails (missing dependency row, seal mismatch, or corrupt interface) or when a selected source root lacks its `SourceOriginal` canonical proof (`"demanded Context source lost its canonical proof"` at `2742`).
+  4. By contrast, `readWorldImportBasis` (`GhcPipeline.hs:1517–1518`) maps `Left` from `readWorldTypeInputs` to `WorldInputsFailure WorldInputsCorrupt` -> `WorldCellCorrupt`.
+- **Counterexample**:
+  - A demanded source root in `captureHeldWorldSourceSelection` has a corrupted `TYPE` closure or non-`SourceOriginal` evidence; `captureHeldWorldSourceSelection` throws `WorldCellUnsupported` (`0`) instead of `WorldCellCorrupt` (`2`).
+- **Owning Repair**:
+  - In Task 1.3 ([`wave-1-phase-environment-response.md` `§3.3`](wave-1-phase-environment-response.md)), `readWorldSourceInputs` is deleted and `captureHeldWorldSourceSelection` derives `typeEntries` and `proofs` directly from `completedBasis` (where `readWorldTypeInputs` failures already settle to `WorldCellCorrupt`).
+- **Discriminating Test**:
+  - Verify that a corrupt `TYPE` closure on a graph-demanded physical source candidate settles to `WorldCellCorrupt` (`2`), not `WorldCellUnsupported` (`0`).
+
+### `ARGON-BA-04` — `PersistentSession::next_lib_module` Collapses Recovery-Store Fence / Allocation-Ceiling `SessionError` into `Option::None` (`tidepool/runtime/src/session/persistent.rs:1693–1695`, `resident.rs:5212–5214`, `mod.rs:1295–1335`, `exomonad/actor/src/resident_workbench.rs:17137–17141`)
+
+- **Revision**: `90d1e84d41`
+- **Producer -> Consumer Trace**:
+  1. `SessionLib::next_module(&self) -> Result<SessionModule, SessionError>` (`tidepool/runtime/src/session/mod.rs:1295–1301`) calls `self.durable_allocation_ceiling()?` (`1324–1335`) -> `self.held_recovery_store()?` (`1305–1320`), which validates the recovery store's writer lease (`validate_owner()?`), reads the SQLite durable allocation ceiling, and checks `generation_lease::requested_end(self.log.generation(), 1)?` (`SessionError::GenerationExhausted`).
+  2. `PersistentSession::next_lib_module` (`persistent.rs:1694`) calls `self.lib.as_ref().and_then(|lib| lib.next_module().ok())`, collapsing `Err(SessionError)` into `None`.
+  3. Its sole production consumer via `ResidentSession::next_declaration_module` (`resident.rs:5212–5214`) is `prepare_cell_program_snapshot` (`exomonad/actor/src/resident_workbench.rs:17137–17141`), which maps `None` to `ResidentActorWorkbenchError::CompileInfrastructure("resident cell session has no declaration plane")` instead of `ResidentActorWorkbenchError::Resident(ResidentError::Session(err))`.
+- **Counterexample**:
+  - When a resident session has `self.lib = Some(lib)` whose `RunRecoveryStore` writer lease has been fenced by a competing incarnation (so `validate_owner()` returns `Err(SessionError::RecoveryStore(...))`), `prepare_cell_program_snapshot` misreports `"resident cell session has no declaration plane"` instead of the fenced recovery-store error.
+- **Owning Repair**:
+  - Migrate the owning API directly: change `PersistentSession::next_lib_module` (`persistent.rs:1693`) and `ResidentSession::next_declaration_module` (`resident.rs:5212`) to return `Result<Option<SessionModule>, SessionError>` (`self.lib.as_ref().map(SessionLib::next_module).transpose()`), and propagate `Err(err)` in `resident_workbench.rs:17137`. Do not retain an error-erasing fallback wrapper.
+- **Discriminating Test**:
+  - Fence the `RunRecoveryStore` writer lease (or exhaust the generation counter) on a session with an active `SessionLib` and verify that `next_lib_module` / `next_declaration_module` returns `Err(SessionError::...)` rather than `Ok(None)`.
+
+### `ARGON-BA-05` — `PersistentSession::public_visibility_snapshot_in` Collapses `BindingPromotionError` into `Option::None`, Triggering Spurious `Rebase` / `RestageMetadata` or `StaleStagedDeclaration` (`tidepool/runtime/src/session/persistent.rs:3084–3097, 4338–4368`, `admission.rs:641–643`, `tidepool/codegen/src/binding_table.rs:1507–1528, 2642–2696`)
+
+- **Revision**: `90d1e84d41`
+- **Producer -> Consumer Trace**:
+  1. In `public_visibility_snapshot_in` (`persistent.rs:3093–3097`), after confirming `self.scopes.is_live(scope)` and `self.lib.is_some()`, line `3097` runs `let source_selection = self.bindings.scope_snapshot(&self.scopes, scope).ok()?;`.
+  2. `BindingTable::scope_snapshot` (`binding_table.rs:1507–1528`) calls `validate_source_domain_selection_in` (`2642–2696`), which returns `Err(BindingPromotionError::MissingOrForeignSourceInstance)` or `Err(BindingPromotionError::ConflictingSourceOrigin)` when `scope`'s `source_selection` references a missing/foreign `SourceLeaseKey` or conflicting `NativeDomainSelection`.
+  3. Because `.ok()?` erases `Err(BindingPromotionError)` into `None`:
+     - `attempt_public_manifest_commit` (`persistent.rs:4352–4368`) sees `self.public_visibility_snapshot_in(ticket.public_scope).as_ref() != Some(&ticket.semantic.expected_public)` and returns `Ok(PublicationAttempt::Rebase(intent.clone()))` or `Ok(PublicationAttempt::RestageMetadata(ticket.certified))` instead of refusing with `Err(SessionError::InvalidPublicBindingPromotion(err))`;
+     - `reserve_binding_interface` (`admission.rs:641–643`, after already verifying `scope` is live and `self.lib` is `Some`) maps that `None` to `Err(SessionError::StaleStagedDeclaration)` instead of `Err(SessionError::InvalidPublicBindingPromotion(err))`.
+- **Counterexample**:
+  - If `ticket.public_scope` contains a `source_selection` entry whose `SourceLeaseKey` is absent from `self.bindings.source_instances`, `attempt_public_manifest_commit` (`persistent.rs:4353`) returns `Ok(PublicationAttempt::Rebase(...))` / `Ok(PublicationAttempt::RestageMetadata(...))` instead of `Err(SessionError::InvalidPublicBindingPromotion(BindingPromotionError::MissingOrForeignSourceInstance))`.
+- **Owning Repair**:
+  - Migrate the owning API directly rather than adding a parallel `try_*` helper alongside an error-erasing fallback: change `PersistentSession::public_visibility_snapshot_in(&self, scope: ScopeId) -> Result<Option<PublicVisibilitySnapshot>, BindingPromotionError>` and `PersistentSession::public_visibility_snapshot(&self) -> Result<Option<PublicVisibilitySnapshot>, BindingPromotionError>` (`persistent.rs:3084–3097`, returning `Ok(None)` only when `!self.scopes.is_live(scope)` or `self.lib.is_none()`), and update all callers (`attempt_public_manifest_commit` at `persistent.rs:4338, 4353`, `reserve_binding_interface` at `admission.rs:642`, and `persistent.rs:1699, 2551, 3151, 3260, 4214`).
+- **Discriminating Test**:
+  - Construct a `PersistentSession` state where `scope_snapshot` on `public_scope` returns `Err(BindingPromotionError::MissingOrForeignSourceInstance)` and verify that `reserve_binding_interface` and `attempt_public_manifest_commit` fail with `SessionError::InvalidPublicBindingPromotion(BindingPromotionError::MissingOrForeignSourceInstance)` rather than `StaleStagedDeclaration` or `PublicationAttempt::Rebase`.
+
+---
+
+## 2. Verified Intentional or Guarded Behavior & Hygiene (Do Not Prescribe Behavioral Changes)
+
+| ID | Location (`90d1e84d41`) | Verification Trace & Disposition |
+|---|---|---|
+| `ARGON-BA-I01` | `OriginalExecutionContext::display_owner` (`tidepool/runtime/src/session/resident.rs:609–626`; `tidepool/toolchain/src/declaration_context/execution_evidence.rs:82–125, 231–248`) | **Intentional Behavior (Astra's Correction Verified)**: `self.evidence.completed()` performs zero I/O; it inspects the immutable `OriginalInstanceCensus` (`Complete` vs. `MissingOwners`) frozen on `OriginalExecutionEvidence`. Caching `display: None` locally in `self.displays` while omitting it from the shared cross-context `self.display_owners` table is intentional (`resident.rs:615–616`). |
+| `ARGON-BA-I02` | Hex conversions (`digitToInt` / `showHex` / `hexBytes` at `ExtractRequest.hs:1478–1479`, `GhcPipeline.hs:1210–1215, 2688–2693`, `PackageWitness.hs:743–751`, `CompilerRequest.hs:1580–1582`, `ExactHydration.hs:2091–2092`, `ExactScope.hs:4152–4153, 4478`, `CertifiedProducts.hs:601, 1893`, etc.) | **Guarded by Admission Invariant (Astra's Correction Verified)**: All 5 `digitToInt` decoder sites are guarded inline or by upstream wire admission (`validWorldIdentity`, `validWorldRealizationReference`, `shaHex`), and all `showHex` encoders format `Word8` bytes (`0..255`). Consolidating them into a shared `Tidepool.Hex` module is pure code hygiene, not a crash defect. |
+| `ARGON-BA-I03` | `validateCandidateCanonicalInterfaceProof` (`bridge/haskell/src/Tidepool/ExactScope.hs:1833–1856, 1923`) | **Dead Code / Guarded**: `reader` and `expectedSeal` (`1833–1845`) are passed to `_readInput` (`1923`), which is unused because `validateCanonicalInterfacesUsing` exclusively calls `verifiedInput` and `readCertificate` with explicit expected SHA-256 digests (and even if called with `""`, `capturedRequestInputToken` at `RequestInputs.hs:275` fails closed because a 64-hex SHA-256 never equals `""`). Deleting `reader`, `expectedSeal`, and `_readInput` is dead-code hygiene. |
+| `ARGON-BA-I04` | `IOException` catchers in `GhcPipeline.hs:2643, 2744, 10325, 10469` vs. `isUserError` in `ExactScope.hs:2459, 2821, 3100` | **Intentional Boundary Distinction**: `ExactScope.hs` uses `fail` (`userError`) for CBOR/seal validation inside `IO`, whereas `validateCanonicalSourceInputsWithViews` (`GhcPipeline.hs:10642–10816`) throws typed `ExecutionSourceFailure` for validation failures and reserves `IOException` for genuine filesystem I/O errors (`Unavailable`). |
+| `ARGON-BA-I05` | `Map.!` lookups at `ExactScope.hs:632` and `GhcPipeline.hs:6868` | **Guarded by Upstream Invariant**: `scopeProducts` is populated exclusively via `selectedCensusProducts` (`ExactScope.hs:757–766, 1552`), guaranteeing membership in `census`; at `GhcPipeline.hs:6868`, `validatedMemo` is drawn from `sourceOrder` $\subseteq$ `mgModSummaries' modGraphRaw` (and `loadedFinalized . (\entry -> payloadLoaded ...)` can be simplified to `payloadFinalized . gmePayload` as hygiene). |
+| `ARGON-BA-I06` | Substring freshness checks (`isInfixOf`) at `Binders.hs:656, 999, 1005, 1022` and `GhcPipeline.hs:2791` | **Intentional Conservative Freshness Check**: `not (candidate `isInfixOf` source)` is a sound over-approximation of token non-membership for choosing synthetic internal identifiers, and `Binders.hs:1022` is only invoked on `name`s already allocated by `allocateWorldExpressionNames` (`GhcPipeline.hs:2782–2794`) and verified by `validateHeldWorldCell` (`2833`) against `worldCellTemplate recipe ++ worldCellSource recipe`. |
+| `ARGON-BA-I07` | `CompilerWorld::private_binding_changes` (`compiler_world.rs:2548–2590`), `current_module_interface` (`certified_products.rs:7713–7738, 14651–14662`), `PackageInterfaceCatalog` (`artifacts.rs:3230–3294`), `module_candidates.rs` best-effort cache, `certified_products.rs:13802`, and `resident_interactive.rs:306` | **Intentional / Guarded**: `private_binding_changes` filters by exact `(SessionVarId, defining_scope)` identity (`fact.session_var == id && fact.defining_scope == defining_scope`); `current_module_interface` is preceded by `CertificationError::Mismatch("selected candidate")` at `14661` (making `.or_else(...)` at `7732` dead code); `PackageInterfaceCatalog` `current` and `interfaces` are key-disjoint or identical-witness subsets; `module_candidates` is an opportunistic cache with `host_work::checkpoint()?` cancellation checks; `certified_products.rs:13802` requires `count == 1` (`13806`); `resident_interactive.rs:306` intentionally allows builtin `status` inspection before custom tools are installed. |
+
+---
+
+## 3. Unresolved Hypotheses (Require Targeted Investigation Before Any Change)
+
+### `ARGON-BA-H01` — `CertifiedSourceSelection` Continuation Fallback When `self.modules.get(...)` Is `None` (`tidepool/toolchain/src/certified_products.rs:7134–7144` -> `compiler_projection.rs:5124–5142`)
+
+- **Revision**: `90d1e84d41`
+- **Observation**:
+  - In `CertifiedSourceSelection::select_native_inputs_with_validation` (`certified_products.rs:7134–7144`), when `self.modules.get(&(owner.unit, owner.module))` is `None` for a non-`NewProduct` dependency under `CertifiedInputOrigin::Continuation(source)`, `canonical` falls back to `source.projection().snapshot_roles().get(&identity).map(|role| role.interface())`.
+  - When `role.original()` is `Some(selected_original)`, `checked_native_input_decision` (`compiler_projection.rs:5157–5160`) verifies `selected_original == original && entry.descriptor.id == original && role.interface() == canonical && admitted.interface().1.descriptor.id == canonical`.
+  - However, when `role.original()` is `None` (`CompilerInputRole::InterfaceOnly`), `checked_native_input_decision` (`5137–5142`) returns `Ok(InputNativeDecision::UnissuedPolicy)` without checking whether `canonical` is still present in `self.modules`.
+- **Unresolved Question & Discriminating Check**:
+  - Determine whether `CertifiedSourceSelection::from_product_compiler_inputs` (`certified_products.rs:14790`) can ever construct a `CertifiedSourceSelection` where a module has `IssuedAvailability` candidates in `self.issued_native_availability()` (`7101`), is absent from `self.modules` (`7135`), and has `CompilerInputRole::InterfaceOnly` in `source.projection().snapshot_roles()` (`7141`). Do not modify `7138–7144` unless a concrete test case establishes that this state is reachable and should refuse.
+
+### `ARGON-BA-03` (Reclassified from `§1` per Astra's Review) — `SettledIds::from_facts` Single-Program vs. Selected-Owner Validation (`tidepool/runtime/src/session/prepared.rs:1263–1326, 1370, 3067–3145`, `tidepool/runtime/src/session/prepared/closed.rs:993, 1273`)
+
+- **Revision**: `90d1e84d41`
+- **Observation & Astra's Correction**:
+  - `ProgramFacts::from_definitions` (`prepared.rs:1370`) executes `facts.settled = SettledIds::from_facts([&facts]).ok().flatten();`, whereas `PreparedEngine::install_native_turn` (`tidepool/runtime/src/session/prepared/closed.rs:993, 1273`) computes `let settled = SettledIds::from_facts(self.programs.values().chain(facts.iter()))?;`.
+  - As Astra noted ([`wave-1-phase-environment-revision-6-review.md`](../astra/wave-1-phase-environment-revision-6-review.md#buttressing-audit-disposition)), `duplicate_done` (`prepared.rs:5422–5425`) fabricates private `DefinitionFacts` directly and cannot be produced by `PreparedProgram` validation (`validate_constructor_tags_and_families` at `tidepool/repr/src/serial/read.rs:527–554` rejects duplicate constructor names in the same family), and joining `self.programs.values()` globally inside `admit_program_facts` / `plan_batch_evidence` would impose global uniqueness across all retained programs in engine custody even when alternative nominal owners coexist across unrelated turns.
+- **Unresolved Question & Discriminating Check**:
+  - Before proposing any change to `ProgramFacts::from_definitions` (`prepared.rs:1370`) or `admit_program_facts` (`3067`), construct a **valid** `PreparedProgram` counterexample that passes `PreparedProgram` validation (`read.rs:527–554`) and `admit_program_facts` (`prepared.rs:3067`) while triggering a single-program `ConflictingSettledConstructors` failure (for example, wrong namespace or split units across two valid `DataCon` entries in one `PreparedProgram`), and verify that any cross-program `SettledIds` join is scoped strictly to the selected execution closure rather than all retained programs in `self.programs`.

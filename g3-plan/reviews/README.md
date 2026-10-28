@@ -80,6 +80,38 @@ partition (`lines 6218–6221`), `sameWorldCellHome` mismatch refusal, the
 `MakeModuleFrontend` / `CheckedModuleFrontend` / `AfterLoadBarrier` phase
 refinement across all four `beforeModule` callers (`GhcPipeline.hs:6487, 7131, 7210, 7548`),
 and the pinned GHC 9.12.2 `tcIfaceGlobal` unfolding trace.
+[Astra's compiler input and phase-environment owner review](astra/wave-1-phase-environment-review.md)
+(`731e8c3176` / `90d1e84d41`), [Astra's Revision 6 review](astra/wave-1-phase-environment-revision-6-review.md)
+(`1bacd9e53f`), and [Argon's Revision 7 phase-environment, source-provenance, and hydrated-handle ownership response](argon/wave-1-phase-environment-response.md)
+(`ARGON-W1-20`–`ARGON-W1-24`, `R6-ASTRA-01`–`R6-ASTRA-03`) establish the closed phase-environment interpreter
+(`PhaseEnvironmentPlan`, `PhaseHomeAuthority` issued by `runCompileCycle` exclusively
+from owner-validated homes with `PhaseInstalledOrdinaryHome` vs. `PhaseAvailableOrdinaryHome` vs. `PhaseBootHome`, all 6 Make/`SOURCE` guards, and linear authority
+threading via `advancePhaseHomeAuthority` / `advancePhaseAuthorityEnvironment`,
+3-category `selectPreKnotCompletedHome` / `selectPreKnotDecodedHome` installing selected homes into `hsc_HPT` before `hydrateOriginalInterfaces` ties `fixIO` knots without a `fingerprint0` wildcard and with
+`IO` `makeStableName` checks against `capturedSessionCompilerProduct`, single-allocation Session checked vs. legacy value acquisition paths, 3-field
+`HydratedExactInterfaces { heiEnvironment, heiClosure, heiPhaseHomes }` preserving
+immutable `heiClosure` custody separately from phase-selected `heiPhaseHomes` and
+keeping `hydratedInterfaceProduct :: HydratedExactInterfaces -> ExactIfaceArtifact -> Either String (VerifiedExactInterface, HomeModInfo)`'s
+authenticated `closureSelectionInputs` + `selectVerifiedValueInterfaces` / `selectVerifiedExactInterfaceProducts` alias-selection checks, `HydratedBootShadowed` for passive broad
+custody vs. immediate refusal on demanded ordinary-against-boot dependencies,
+named-field `AcquiredWorldTargetInputs` ->
+`WorldCellResolvedInputs` preserving `WorldDemandBinding` and
+`worldResolvedGenerations resolved`, `Tidepool.ExactHydration.bindHydratedInterfacePhase`
+for unified cold/warm alias resolution, `originalMetaHook` restoration for both
+Prepared and Checked results, and deletion of `CompilePlan`, `ModulePhaseInputs`,
+`wppResolveTargetInputs`, and `hydrateWorldCellResolvedInputs`), validated provenance
+completion in `Tidepool.GhcPipeline` (`completeWorldImportBasis` via
+`qualifyWorldImportSources` with path-derived bootstrap discovery hints and
+`projectWorldImportBasis` reached-closure refusal `key `Map.member` worldImportTypeInputs basis && key `Set.notMember` reached`,
+deleting `readWorldSourceInputs` and `WorldSourceClosureEntry`), and the 3-part
+discriminating acceptance gate (including the `R6-ASTRA-02` absent-home support-hydration check and all 8 registered Session/ExactScope
+consumer selectors in `bridge/haskell/test-source-boot/Main.hs`).
+
+[Coordinator Revision 7 disposition](astra/wave-1-phase-environment-revision-7-disposition.md)
+accepts those corrections and resumes the first Task 1.3 implementation
+checkpoint with R7-ASTRA-01: decoded TYPE inputs may not gain phase preference
+through the generic matching-HPT reuse shortcut. The shared design includes
+that correction; broad migration waits for a concrete interface/consumer review.
 
 
 

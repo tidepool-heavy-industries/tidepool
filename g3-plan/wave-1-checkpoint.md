@@ -1,7 +1,7 @@
 # Wave 1 repair checkpoint
 
-This ledger owns Wave-1 candidate and acceptance status. Task 1.3 remains paused
-for the [joint phase-environment design review](reviews/astra/wave-1-phase-environment-review.md).
+This ledger owns Wave-1 candidate and acceptance status. Task 1.3 resumes its
+first implementation checkpoint under the [Revision 7 disposition](reviews/astra/wave-1-phase-environment-revision-7-disposition.md).
 The [independent dispatch](wave-2-dispatch.md) resumes runtime child transport
 and qualification policy with first-interface review.
 This checkpoint does not accept either complete owner refactor or either fast matrix.
