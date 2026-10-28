@@ -4,7 +4,7 @@
 
 module RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
-import Tidepool.GhcPipeline (pprNativeInputBasis)
+import Tidepool.GhcPipeline (pprNativeInputBasis, pprAcceptedCandidates)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
@@ -180,13 +180,15 @@ import Tidepool.CompilerProducts (prepareCompilerProjectionContext, prepareOrigi
   , withWorldStageInputs, stageWorldProducts, pendingWorldNative, completeWorldProducts
   , admitCurrentOriginalProducts, preparedCurrentOriginalInventory, currentOriginalGroupMetadata
   , lookupStageGroupMetadata, selectStageGroupMetadata
-  , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts
+  , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts, certifiedSourceOriginals
   , stagedOriginalExternalDemand, stagedOriginalReference, stagedOriginalBinders, preparedProductInventory)
 import Tidepool.OriginalProductRoots (PriorOriginalExternalDemand(..))
-import Tidepool.ExecutionProjection (ProjectionContext(..), preparedModuleProductOutcomes)
+import Tidepool.ExecutionProjection (ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes)
+import Tidepool.ExecutionEncode (moduleProductInput)
+import Tidepool.StageNativeInventory (NativeInventoryError(..))
 import Tidepool.ConstructorIdentity (issuedConstructorIdentity)
 import Tidepool.EffectSchema qualified as Effect
-import Tidepool.PreparedStg (newPreparedBodyCache, pmModule, pmIdentityResolver)
+import Tidepool.PreparedStg (newPreparedBodyCache, pmModule, pmIdentityResolver, filterPreparedBindings)
 import Tidepool.DiagJson (InputRejection(..))
 import Tidepool.SessionArtifacts (prepareTypedSegmentSessionBindings, typedSegmentSessionEnvironment
   , typedSegmentSessionGlobals, typedSegmentSessionInterfaces, resolveTypedSegmentBindings
@@ -3999,28 +4001,30 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                         , group <- groups, binder <- projectedBinders group]
                                 laterProjection <- prepareCompilerProjectionContext later Map.empty
                                   (tcg_mod (prTargetTcGblEnv (pprPipelineResult later))) scaffoldTargetName [] Nothing
-                                let replay priorInputs = prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis later)
+                                let replay priorInputs modules = prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis later)
                                       (Just (pprReuseContext later)) (compilerPreparedBodies laterRecovery)
                                       (Just (compilerOriginalProjections laterRecovery)) laterExecutor
                                       priorInputs laterEnv (compilationScope <$> preparedExactCompilation later)
-                                      replayInterfaces laterProjection priorBinders priorModules
+                                      replayInterfaces laterProjection priorBinders modules
                                 unless (not (null priorModules) && not (Set.null (emitted rawProducts `Set.intersection` priorBinders)))
                                   (fail "prior projection control has no genuinely emitted certified binders")
-                                (_,withoutPrior) <- replay Nothing
+                                (_,withoutPrior) <- replay Nothing priorModules
                                 unless (not (Set.null (emitted withoutPrior `Set.intersection` priorBinders)))
                                   (fail "same-input HOME control did not emit without certified prior standing")
-                                forM_ [1 :: Int,2] $ \attempt -> do
-                                  ((_,replayed),replayDiagnostics) <- captureDiagnostics (replay (Just successorInputs))
-                                  when (attempt == 2) $ unless
-                                    (any (> 0) (counterValues "original_raw_cache_hits" replayDiagnostics))
-                                    (fail "prior native replay did not exercise the real worklist cache")
-                                  unless (Set.null (emitted replayed `Set.intersection` priorBinders)
-                                      && all (either (const False) (const True) . snd)
-                                        (preparedModuleProductOutcomes (preparedProductInventory replayed)))
-                                    (fail ("successor HOME projection failed prior replay: overlap="
-                                      ++ show (Set.toAscList (emitted replayed `Set.intersection` priorBinders))
-                                      ++ " outcomes=" ++ show [(moduleNameString (moduleName module_),either (Left . show) (Right . length) outcome)
-                                        | (module_,outcome) <- preparedModuleProductOutcomes (preparedProductInventory replayed)]))
+                                forM_ [priorModules,map (filterPreparedBindings (const False)) priorModules] $ \modules ->
+                                  forM_ [1 :: Int,2] $ \attempt -> do
+                                    ((_,replayed),replayDiagnostics) <- captureDiagnostics (replay (Just successorInputs) modules)
+                                    when (attempt == 2) $ unless
+                                      (any (> 0) (counterValues "original_raw_cache_hits" replayDiagnostics))
+                                      (fail "prior native replay did not exercise the real worklist cache")
+                                    let outcomes = preparedModuleProductOutcomes (preparedProductInventory replayed)
+                                        refused (module_,Left (NativeInventoryProjectionError (ImportedModuleCannotEmitHome actual))) =
+                                          module_ == actual && module_ `Set.member` priorOwners
+                                        refused _ = False
+                                    unless (length outcomes == length modules && all refused outcomes)
+                                      (fail ("successor HOME projection accepted a prior native module: "
+                                        ++ show [(moduleNameString (moduleName module_),either (Left . show) (Right . length) outcome)
+                                          | (module_,outcome) <- outcomes]))
                               forM_ (Map.toAscList ownMetadata) $ \(key,expected) -> do
                                 retained <- either fail pure (lookupStageGroupMetadata successorInputs key)
                                 unless (metadataIdentity retained == metadataIdentity expected)
@@ -4056,7 +4060,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             firstAdmission <- scopedValidateWorldCell compiler grant executor ownPrepare >>= either (fail . show) pure
                             _ <- scopedPrepareWorldCellStage compiler firstAdmission >>= maybe
                               (fail "unsealed control lost its actual Original stage") pure
-                            _ <- scopedCompileWorldCell compiler firstAdmission (PreparedProducts Nothing) Set.empty
+                            compiled <- scopedCompileWorldCell compiler firstAdmission (PreparedProducts Nothing) Set.empty
                             -- A real compiler completion is still not a certified
                             -- stage. Neither rendering nor another frontend pass
                             -- may consume its successor before product sealing.
@@ -4068,6 +4072,56 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                               unless (either (\failure -> case failure of CheckedPurposeMismatch -> True; _ -> False)
                                   (const False) refused)
                                 (fail "uncertified World completion advanced or replayed its stage")
+                            stage <- maybe (fail "source-only control lost its compiled prologue") pure
+                              (completedCompilerWorldStage compiled)
+                            inputs <- bindWorldStageInputs stage Nothing
+                            withWorldStageCompilation inputs $ \prepared recovery actualExecutor -> do
+                              let environment = prHscEnv (pprPipelineResult prepared)
+                                  owner = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
+                                  directory = ownDirectory </> "source-only-control"
+                              createDirectory directory
+                              projection <- prepareCompilerProjectionContext prepared Map.empty owner scaffoldTargetName [] Nothing
+                              (_,raw) <- prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis prepared)
+                                (Just (pprReuseContext prepared)) (compilerPreparedBodies recovery)
+                                (Just (compilerOriginalProjections recovery)) actualExecutor (Just inputs) environment
+                                (compilationScope <$> preparedExactCompilation prepared)
+                                (pprProductInterfaces prepared) projection Set.empty (pprModules prepared)
+                              interfaces <- newPreparedWorldInterfaceArtifacts inputs directory
+                              admitted <- admitCurrentOriginalProducts interfaces directory prepared
+                                (withWorldStageInputs (Just inputs) raw)
+                              pending <- stageWorldProducts interfaces directory inputs admitted
+                              let staged = pendingWorldNative pending
+                              published <- publishStagedOriginalProducts prepared staged
+                              unless (Map.member ("main","CacheEntry") (certifiedSourceOriginals published)
+                                  && all (\product -> let (unit,name,_,_) = moduleProductInput product
+                                        in (unit,name) /= ("main","CacheEntry")) (certifiedOriginalProducts published)
+                                  && null (pprAcceptedCandidates prepared)
+                                  && Set.null (Set.filter (\identity -> symbolUnit identity == "main"
+                                        && symbolModule identity == "CacheEntry") (stagedOriginalBinders staged)))
+                                (fail "source-only control lacks an actual capture without prior native ownership")
+                              completed <- completeWorldProducts pending Set.empty [] []
+                              (_,recoveryDiagnostics) <- captureDiagnostics $ do
+                                _ <- scopedPrepareWorldCellStage compiler firstAdmission >>= maybe
+                                  (fail "source-only control lost its declaration successor") pure
+                                successor <- scopedCompileWorldCell compiler firstAdmission (PreparedProducts Nothing) Set.empty
+                                successorStage <- maybe (fail "source-only control lost its compiled successor") pure
+                                  (completedCompilerWorldStage successor)
+                                successorInputs <- bindWorldStageInputs successorStage (Just completed)
+                                withWorldStageCompilation successorInputs $ \later laterRecovery laterExecutor -> do
+                                  let laterEnv = prHscEnv (pprPipelineResult later)
+                                      laterOwner = tcg_mod (prTargetTcGblEnv (pprPipelineResult later))
+                                  laterProjection <- prepareCompilerProjectionContext later Map.empty laterOwner scaffoldTargetName [] Nothing
+                                  (_,recovered) <- prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis later)
+                                    (Just (pprReuseContext later)) (compilerPreparedBodies laterRecovery)
+                                    (Just (compilerOriginalProjections laterRecovery)) laterExecutor (Just successorInputs) laterEnv
+                                    (compilationScope <$> preparedExactCompilation later)
+                                    (pprProductInterfaces later) laterProjection (stagedOriginalBinders staged) (pprModules later)
+                                  unless (any (\(module_,outcome) -> moduleNameString (moduleName module_) == "CacheEntry"
+                                      && either (const False) (not . null) outcome)
+                                      (preparedModuleProductOutcomes (preparedProductInventory recovered)))
+                                    (fail "source-only canonical capture did not produce its demanded native groups")
+                              unless (any (> 0) (counterValues "world.cell.prior_source_preparations" recoveryDiagnostics))
+                                (fail "source-only control did not exercise prior canonical recovery")
                     pure admitted
           runScope (pure ()) $ \compiler -> do
             let question = heldWorldCellQuestion admission

@@ -3,6 +3,7 @@
 module Tidepool.StageNativeInventory.Internal where
 
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import qualified Data.Text as T
 import GHC.Types.Name (Name)
 import GHC.Unit.Module (Module)
@@ -42,12 +43,14 @@ data CertifiedStageNativeStore = CertifiedStageNativeStore
   , certifiedNativeGroups :: !(Map.Map NativeGroupCoordinate (CertifiedGroupFor WorldOriginalReference))
   , certifiedNativeReferences :: !(Map.Map SymbolIdentity WorldOriginalReference)
   , certifiedNativeSourceSeals :: !(Map.Map (T.Text,T.Text,Maybe T.Text) (T.Text,T.Text,T.Text))
+  , certifiedNativeModuleOwners :: !(Set.Set (T.Text,T.Text))
   }
 
 data AdmittedNativeModule
   = CandidateNativeModule !AdmittedSourceCandidate
   | ExactNativeModule !ExactScope !ExactProduct
   | WorldOriginalNativeModule !WorldOriginalReference
+  | PriorNativeModule !CertifiedStageNativeStore
 
 data StageNativeInputBasis = StageNativeInputBasis
   { inputBasisBindings :: !(Map.Map Name (SymbolIdentity, AdmittedNativeInput))

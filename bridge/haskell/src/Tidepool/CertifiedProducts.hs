@@ -309,6 +309,7 @@ certifiedStageNativeStore :: TargetCertificationContext -> CertifiedStageNativeS
 certifiedStageNativeStore context = CertifiedStageNativeStore
   (targetBinderOwners context) (targetGroupWitnesses context)
   (targetOriginalReferences context) (targetNativeSourceSeals context)
+  (targetNativeOwners context)
 
 -- Reconcile admitted native observations before their compiler Names share a
 -- basis. Classification remains with the same certifier used at publication.

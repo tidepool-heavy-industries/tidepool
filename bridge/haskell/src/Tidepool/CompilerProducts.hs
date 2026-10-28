@@ -1217,9 +1217,15 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
               forM_ (Map.elems names) $ \identity -> unless (backed identity)
                 (throwIO (PriorNativeBindingWithoutCertificate identity))
               _ <- mergeOriginalBindings (basisOriginalBindings selected) names
+              let modules = Map.fromList
+                    [(mkModule (stringToUnit (T.unpack unit)) (mkModuleName (T.unpack name)),
+                        NativeInventory.PriorNativeModule store)
+                    | (unit,name) <- Set.toAscList (NativeInventory.certifiedNativeModuleOwners store)]
               pure selected {NativeInventory.inputBasisBindings = Map.union
                 (Map.map (\identity -> (identity,NativeInventory.PriorNativeInput store)) names)
-                (NativeInventory.inputBasisBindings selected)}
+                (NativeInventory.inputBasisBindings selected)
+                , NativeInventory.inputBasisImportedModules = Map.union
+                    (NativeInventory.inputBasisImportedModules selected) modules}
     stageCanonicalInputs (WorldStageInputs _ prior _ _ current _ _) =
       completedCanonicalInputs prior ++ [current]
     completedCanonicalInputs previous = collect previous []
