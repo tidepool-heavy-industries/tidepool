@@ -698,6 +698,14 @@ fn dependency_revalidation_requires_exact_edges_even_when_root_union_is_unchange
         )
         .unwrap());
 
+    assert_eq!(
+        cache.matches_revalidated_dependency_snapshot(&current, &issued, || {
+            Err::<BindingScopeSnapshot, _>(BindingPromotionError::MissingOrForeignSourceInstance)
+        }),
+        Err(BindingPromotionError::MissingOrForeignSourceInstance),
+        "an unavailable semantic observation remains a typed failure",
+    );
+
     table.save_observation(bid, &[], 10);
     let current = table.scope_witness(&tree, a).unwrap();
     let observed = table.scope_snapshot(&tree, a).unwrap();
@@ -740,11 +748,14 @@ fn dependency_revalidation_refuses_removed_and_hidden_names_with_retained_roots(
             issued, observed,
             "name visibility is separate from retained roots"
         );
+        // Local frame refusal precedes even a failing semantic observation.
         assert!(!cache
             .matches_revalidated_dependency_snapshot(
                 &table.scope_witness(&tree, scope).unwrap(),
                 &issued,
-                || Ok::<_, BindingPromotionError>(observed.clone()),
+                || Err::<BindingScopeSnapshot, _>(
+                    BindingPromotionError::MissingOrForeignSourceInstance
+                ),
             )
             .unwrap());
     }

@@ -75,11 +75,14 @@ impl BindingScopeWitness {
     /// Revalidate an observation-dependency cache change against exact owner
     /// snapshots. Local binding frames and inherited names remain unchanged;
     /// both witnesses must actually track mutable observation dependencies.
-    pub fn matches_revalidated_dependency_snapshot<E>(
+    pub fn matches_revalidated_dependency_snapshot<
+        E,
+        S: std::borrow::Borrow<BindingScopeSnapshot>,
+    >(
         &self,
         current: &Self,
         issued_scope: &BindingScopeSnapshot,
-        observe_scope: impl FnOnce() -> Result<BindingScopeSnapshot, E>,
+        observe_scope: impl FnOnce() -> Result<S, E>,
     ) -> Result<bool, E> {
         if self.inherited != current.inherited
             || self.frames != current.frames
@@ -90,7 +93,7 @@ impl BindingScopeWitness {
         {
             return Ok(false);
         }
-        Ok(*issued_scope == observe_scope()?)
+        Ok(issued_scope == observe_scope()?.borrow())
     }
 }
 
@@ -652,6 +655,28 @@ pub struct SourceScopeAdmission {
     )>,
     shares: HashSet<SourceLeaseKey>,
     rolled_back: std::sync::atomic::AtomicBool,
+}
+
+impl SourceScopeAdmission {
+    /// Project this exact registration over its checked pre-install snapshot.
+    /// Registration adds native selections but never changes binding roots or
+    /// observation edges. The owning checkout keeps the input snapshot current
+    /// until this receipt is issued and consumed by its native installer.
+    pub fn scope_snapshot_after_registration(
+        &self,
+        scope: ScopeId,
+        mut before: BindingScopeSnapshot,
+    ) -> BindingScopeSnapshot {
+        assert_eq!(self.scope, Some(scope), "source registration scope");
+        assert!(
+            !self.rolled_back.load(std::sync::atomic::Ordering::Relaxed),
+            "source registration remains installed"
+        );
+        for (domain, key) in &self.selected {
+            before.selection.add(*domain, key.clone());
+        }
+        before
+    }
 }
 
 static_assertions::assert_impl_all!(SourceScopeAdmission: Send, Sync);
