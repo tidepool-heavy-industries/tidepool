@@ -667,3 +667,71 @@ fn semantic_scope_snapshot_ignores_sibling_cache_changes_but_tracks_transitive_d
     assert_eq!(table.scope_snapshot(&tree, child).unwrap(), captured);
     assert_ne!(table.scope_snapshot(&tree, a).unwrap(), same_roots);
 }
+
+#[test]
+fn dependency_revalidation_requires_exact_edges_even_when_root_union_is_unchanged() {
+    let mut tree = ScopeTree::new();
+    let a = tree.mint_isolated();
+    let b = tree.mint_isolated();
+    let c = tree.mint_isolated();
+    let sibling = tree.mint_isolated();
+    let mut table = BindingTable::new();
+    let aid = table.bind_in(a, entry("a", 201)).unwrap();
+    let bid = table.bind_in(b, entry("b", 202)).unwrap();
+    let cid = table.bind_in(c, entry("c", 203)).unwrap();
+    let sid = table.bind_in(sibling, entry("sibling", 204)).unwrap();
+    table.save_observation(cid, &[], 10);
+    table.save_observation(bid, &[cid.var()], 10);
+    table.save_observation(aid, &[bid.var(), cid.var()], 10);
+    let issued = table.scope_snapshot(&tree, a).unwrap();
+    let cache = table.scope_witness(&tree, a).unwrap();
+    table.save_observation(sid, &[], 10);
+    let current = table.scope_witness(&tree, a).unwrap();
+    let observed = table.scope_snapshot(&tree, a).unwrap();
+    assert_ne!(cache, current);
+    assert_eq!(issued, observed);
+    assert!(cache.matches_revalidated_dependency_snapshot(&current, &issued, &observed));
+
+    table.save_observation(bid, &[], 10);
+    let current = table.scope_witness(&tree, a).unwrap();
+    let observed = table.scope_snapshot(&tree, a).unwrap();
+    assert_eq!(cache.frames, current.frames);
+    assert_eq!(issued.dependencies, observed.dependencies);
+    assert_ne!(issued, observed);
+    assert!(!cache.matches_revalidated_dependency_snapshot(&current, &issued, &observed));
+}
+
+#[test]
+fn dependency_revalidation_refuses_removed_and_hidden_names_with_retained_roots() {
+    for inherited in [false, true] {
+        let mut tree = ScopeTree::new();
+        let parent = tree.mint_isolated();
+        let scope = tree.mint_isolated();
+        let mut table = BindingTable::new();
+        let owner = if inherited { parent } else { scope };
+        let retained = table.bind_in(owner, entry("retained", 211)).unwrap();
+        if inherited {
+            table.seed_detached_scope(&tree, parent, scope);
+        }
+        let observation = table.bind_in(scope, entry("observation", 212)).unwrap();
+        table.save_observation(observation, &[], 10);
+        let issued = table.scope_snapshot(&tree, scope).unwrap();
+        let cache = table.scope_witness(&tree, scope).unwrap();
+        assert_eq!(
+            table.resolve_in(&tree, scope, "retained").unwrap().id,
+            retained
+        );
+        table.remove_current_in(scope, "retained");
+        assert!(table.resolve_in(&tree, scope, "retained").is_none());
+        let observed = table.scope_snapshot(&tree, scope).unwrap();
+        assert_eq!(
+            issued, observed,
+            "name visibility is separate from retained roots"
+        );
+        assert!(!cache.matches_revalidated_dependency_snapshot(
+            &table.scope_witness(&tree, scope).unwrap(),
+            &issued,
+            &observed,
+        ));
+    }
+}
