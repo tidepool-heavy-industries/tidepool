@@ -1269,8 +1269,8 @@ def actor_terminal_retirement_test_cases(binary):
         "resident_actor::replacement::tests::refused_workspace_transfer_retains_predecessor_terminal_owner",
         "resident_actor::replacement::tests::lost_successor_receiver_restores_transferred_workspace_without_predecessor_terminal",
     )
-    env, resources, worker = compiler_service_test_inputs("exomonad-actor", "actor_terminal_retirement_tests")
-    env["TIDEPOOL_KEEP_TEST_LOGS"] = "1"
+    inputs = compiler_service_test_inputs("exomonad-actor", "actor_terminal_retirement_tests")
+    inputs.env["TIDEPOOL_KEEP_TEST_LOGS"] = "1"
     return "\n".join([
         "tidepool_rust_test_cases(",
         '    name = "actor_terminal_retirement_tests",',
@@ -1281,7 +1281,7 @@ def actor_terminal_retirement_test_cases(binary):
         '    case_compiler_modes = {' + ", ".join(
             json.dumps(test) + ': "owned-resident"' for test in tests
         ) + "},",
-        runtime_arguments(env, resources, worker),
+        runtime_arguments(inputs),
         '    visibility = ["PUBLIC"],', ")", "",
     ])
 
