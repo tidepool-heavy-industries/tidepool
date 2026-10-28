@@ -67,6 +67,35 @@ export_file(name = "compiler_reuse_report", src = "compiler-reuse-report.py", vi
 export_file(name = "compiler_reuse_report_test_source", src = "tests/test_compiler_reuse_report.py", visibility = ["PUBLIC"])
 
 filegroup(
+    name = "buck_cache_gate_sources",
+    srcs = {"scripts/" + source: source for source in [
+        "run-unittests.sh",
+        "unittest-main.py",
+        "buck-cache-gate.py",
+        "buck-cache-probes.json",
+        "tests/test_buck_cache_gate.py",
+    ]},
+)
+
+native_source_snapshot(
+    name = "buck_cache_gate_resources",
+    trees = [(":buck_cache_gate_sources", "")],
+)
+
+sh_test(
+    name = "buck_cache_gate_tests",
+    test = "run-unittests.sh",
+    args = ["scripts.tests.test_buck_cache_gate"],
+    env = {
+        "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
+        "TIDEPOOL_SCRIPT_TEST_ROOT": "$(location :buck_cache_gate_resources)",
+        "PATH": read_root_config("nix", "action_path"),
+    },
+    resources = [":buck_cache_gate_resources", "toolchains//:python", "toolchains//:test_tools_closure"],
+    visibility = ["PUBLIC"],
+)
+
+filegroup(
     name = "script_test_sources",
     srcs = {"scripts/" + source: source for source in glob(["*.py", "*.sh", "*.toml", "tests/*.py", "tests/fixtures/*.jsonl"])},
 )

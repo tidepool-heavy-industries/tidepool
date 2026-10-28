@@ -486,7 +486,9 @@ def git_snapshot(root, relative_probe):
     }
 
 
-def restore_input(path, baseline, mutated_hash, original_mode, original_mtime_ns):
+def restore_input(path, baseline, mutated_hash, *, original_stat: os.stat_result):
+    original_mode = original_stat.st_mode & 0o777
+    original_mtime_ns = original_stat.st_mtime_ns
     current = path.read_bytes()
     current_hash = sha256(current)
     baseline_hash = sha256(baseline)
@@ -607,7 +609,7 @@ def run_probe(options):
             try:
                 restored = restore_input(
                     probe, baseline, mutation_hash,
-                    original_stat.st_mode & 0o777, original_stat.st_mtime_ns,
+                    original_stat=original_stat,
                 )
             except BaseException as error:
                 restored = False

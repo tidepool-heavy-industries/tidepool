@@ -227,9 +227,10 @@ class BuckCacheGateParserTests(unittest.TestCase):
             os.chmod(path, 0o640)
             timestamp = 1_700_000_000_123_456_789
             os.utime(path, ns=(timestamp, timestamp))
+            original_stat = path.stat()
 
             restored = gate.restore_input(
-                path, baseline, gate.sha256(baseline + suffix), 0o640, timestamp,
+                path, baseline, gate.sha256(baseline + suffix), original_stat=original_stat,
             )
 
             self.assertTrue(restored)
@@ -242,11 +243,15 @@ class BuckCacheGateParserTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'input.rs'
             path.write_bytes(baseline)
-            os.chmod(path, 0o600)
+            os.chmod(path, 0o640)
             timestamp = 1_700_000_000_123_456_789
+            os.utime(path, ns=(timestamp, timestamp))
+            original_stat = path.stat()
+            os.chmod(path, 0o600)
+            os.utime(path, ns=(timestamp + 1, timestamp + 1))
 
             restored = gate.restore_input(
-                path, baseline, gate.sha256(baseline + b'probe'), 0o640, timestamp,
+                path, baseline, gate.sha256(baseline + b'probe'), original_stat=original_stat,
             )
 
             self.assertTrue(restored)
@@ -263,7 +268,7 @@ class BuckCacheGateParserTests(unittest.TestCase):
             path.write_bytes(concurrent)
 
             restored = gate.restore_input(
-                path, baseline, gate.sha256(baseline + suffix), 0o644, 1_700_000_000_123_456_789,
+                path, baseline, gate.sha256(baseline + suffix), original_stat=path.stat(),
             )
 
             self.assertFalse(restored)
@@ -273,6 +278,7 @@ class BuckCacheGateParserTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'input.rs'
             path.write_bytes(b'baseline plus probe')
+            original_stat = path.stat()
             original_chmod = os.chmod
 
             def edit_during_restore(temporary, mode):
@@ -280,7 +286,9 @@ class BuckCacheGateParserTests(unittest.TestCase):
                 path.write_bytes(b'concurrent edit')
 
             with patch.object(os, 'chmod', side_effect=edit_during_restore):
-                restored = gate.restore_input(path, b'baseline', gate.sha256(b'baseline plus probe'), 0o644, 123)
+                restored = gate.restore_input(
+                    path, b'baseline', gate.sha256(b'baseline plus probe'), original_stat=original_stat,
+                )
             self.assertFalse(restored)
             self.assertEqual(path.read_bytes(), b'concurrent edit')
 
