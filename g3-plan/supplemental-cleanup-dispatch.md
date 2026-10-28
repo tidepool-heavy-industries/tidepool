@@ -5,6 +5,28 @@ worktree. Production base is `ad1d8862ed8046bbda431d2993234ea4762c55d0`; the com
 containing this contract is the dispatch base. Root owns integration and review.
 Scout evidence: `/srv/swarm/evidence/inanna/g3-supplemental-scout-20261027/`.
 
+Dispatch base: `590b3f3d6fd0ffce92ce58ad0aacb679faf2cf66`. Each completed
+Sol-high scout now implements its own parcel in the worktree below. Worktrees
+are under `/srv/swarm/checkouts/`; implementation evidence is under
+`/srv/swarm/evidence/inanna/g3-supplemental-20261027/s01` through `s07`.
+
+| Parcel | Worker | Worktree basename |
+|---|---|---|
+| S01 | `scout_build_test_hygiene` | `tidepool-g3-s01-test-inputs-20261027` |
+| S02 | `scout_host_storage_hygiene` | `tidepool-g3-s02-command-key-20261027` |
+| S03 | `scout_toolchain_hygiene` | `tidepool-g3-s03-world-facts-20261027` |
+| S04 | `scout_actor_protocol_hygiene` | `tidepool-g3-s04-status-query-20261027` |
+| S05 | `scout_haskell_hygiene` | `tidepool-g3-s05-form-options-20261027` |
+| S06 | `scout_runtime_hygiene` | `tidepool-g3-s06-recovery-origin-20261027` |
+| S07 | `scout_engine_hygiene` | `tidepool-g3-s07-field-view-20261027` |
+
+The coordinator inspected each first interface and real consumer. S04 must keep
+raw deserialization private so callers cannot bypass query validation. S07 must
+handle invalid indices separately from valid Void fields at every migrated
+consumer. S03's independent legacy-tuple encoding oracle must cover distinct
+coordinates and both record-parent alternatives. These are implementation
+review conditions, not final or joined acceptance.
+
 ## Common execution contract
 
 - Read repository and nested guidance. Implement the primary option only; each
