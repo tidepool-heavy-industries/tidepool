@@ -128,7 +128,7 @@ import Tidepool.ExactScope
   , readWorldSuccessorWithOwner, worldSuccessorFacts, worldSuccessorChangedAliases
   , readWorldBindingInputs, worldBindingSymbol, worldBindingRow, worldBindingRowFactCID, worldBindingRowInterface
   , readWorldCellOperandWithOwner, worldCellOperandInterface, worldCellOperandTypes, worldCellOperandBinding, mergeWorldTypeInputs
-  , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldSourceInputs, WorldSourceClosureEntry(..), readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, WorldInputsFailure(..), WorldInputsFailureCause(..) )
+  , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, ExactInterfaceEvidence(..), canonicalOrigin, isSourceOriginal, hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, WorldInputsFailure(..), WorldInputsFailureCause(..) )
 import Tidepool.FatIface (readPackageInterface)
 import Tidepool.CompilerRequest (withBoundCompilerRequest, runBoundWorldQuery, runBoundWorldCellPlan, boundWorldCellPreparation
   , prepareWorldCell, commitPreparedWorldDependencies
@@ -1645,13 +1645,16 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
     unless (length (prologueImports (cellPlanPrologue lexicalPlan)) == length orderedImports)
       (liftIO (fail "cell lexical parser lost complete published import statements"))
     owner <- liftIO newExactInputOwner
-    (admitted,types) <- liftIO (readWorldSourceInputs owner environment original selectedOwners) >>= either (liftIO . fail) pure
-    unless (Map.keysSet admitted == Set.fromList selectedOwners
-        && Map.keysSet types == Map.keysSet admitted
-        && all (\(key,entry) -> (exactUnit (worldSourceEntryArtifact entry),exactModule (worldSourceEntryArtifact entry)) == key)
-             (Map.toList admitted))
+    types <- liftIO (readWorldTypeInputs owner environment original selectedOwners) >>= either (liftIO . fail) pure
+    unless (Set.fromList selectedOwners `Set.isSubsetOf` Map.keysSet types
+        && all (\key -> case Map.lookup key types of
+          Just entry | (exactUnit (worldTypeEntryArtifact entry),exactModule (worldTypeEntryArtifact entry)) == key ->
+            case worldTypeEntryEvidence entry of
+              ModuleInterfaceEvidence proof -> isSourceOriginal (canonicalOrigin proof)
+              _ -> False
+          _ -> False) selectedOwners)
       (liftIO (fail "demanded primary source input lost its genuine canonical/interface/package owners"))
-    missing <- liftIO (readWorldSourceInputs owner environment original [("main","NeverSelectedInContext")])
+    missing <- liftIO (readWorldTypeInputs owner environment original [("main","NeverSelectedInContext")])
     case missing of
       Left _ -> pure ()
       Right _ -> liftIO (fail "demanded primary source input invented an unselected association")
@@ -1966,13 +1969,14 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
   withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
     environment <- getSession
     owner <- liftIO newExactInputOwner
-    captured <- liftIO (readWorldSourceInputs owner environment aliased selectedOwners)
+    captured <- liftIO (readWorldTypeInputs owner environment aliased selectedOwners)
     case captured of
       Left reason -> liftIO (fail ("captured package/owning-interface authentication failed for absent receiving aliases: " ++ reason))
-      Right (closure,_) -> unless
-        (Map.keysSet closure == Set.fromList selectedOwners
-          && all (\(key,entry) -> (exactUnit (worldSourceEntryArtifact entry),exactModule (worldSourceEntryArtifact entry)) == key)
-               (Map.toList closure))
+      Right closure -> unless
+        (Set.fromList selectedOwners `Set.isSubsetOf` Map.keysSet closure
+          && all (\key -> case Map.lookup key closure of
+            Just entry -> (exactUnit (worldTypeEntryArtifact entry),exactModule (worldTypeEntryArtifact entry)) == key
+            Nothing -> False) selectedOwners)
         (liftIO (fail "captured package authentication lost a demanded owner after alias relocation"))
   where
     unsigned (TInt value) | value >= 0 = pure (toInteger value)

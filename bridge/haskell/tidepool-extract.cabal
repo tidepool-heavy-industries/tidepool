@@ -101,6 +101,7 @@ library tidepool-extract-internal
     Tidepool.FinalizedModuleArtifacts
     Tidepool.FinalizedCore
     Tidepool.GhcPipeline
+    Tidepool.WorldImportBasis
     Tidepool.ExactHydration
     Tidepool.ArtifactBytes
     Tidepool.RequestInputs
