@@ -65,7 +65,7 @@ import GHC.Driver.Main (hscDesugar, hscDesugar', hscSimplify, hscMaybeWriteIface
 import GHC.Driver.Pipeline (compileOne')
 import GHC.Driver.Pipeline.Execute (runPhase)
 import GHC.Driver.Pipeline.Phases (TPhase(..), PhaseHook(..))
-import GHC.Driver.Hooks (hscCompileCoreExprHook, hscFrontendHook, runPhaseHook, runMetaHook)
+import GHC.Driver.Hooks (Hooks, hscCompileCoreExprHook, hscFrontendHook, runPhaseHook, runMetaHook)
 import GHC.Data.StringBuffer (stringToStringBuffer)
 import qualified GHC.Data.Maybe as MaybeErr
 import GHC.Driver.Backend (backendGeneratesCode, backendWritesFiles, backendCanReuseLoadedCode)
@@ -1383,7 +1383,7 @@ data PipelineVariant = PipelineVariant
   , pvDownsweepExcludes :: [ModuleName]
     -- ^ Modules @depanal@ must NOT try to summarise (the session path's
     -- source-less @Val.G\<g\>@ ifaces). Empty on the normal path.
-  , pvPlan :: CycleInterfaceViews -> Bool -> ModuleName -> SourceGraphObservation -> Maybe ExactScope -> MatchedImportDriver -> Ghc CompilePlan
+  , pvPlan :: CycleInterfaceViews -> Bool -> ModuleName -> SourceGraphObservation -> Maybe ExactScope -> MatchedImportDriver -> Ghc PhaseEnvironmentPlan
     -- ^ @pvPlan compilerViewDirectory timingEnabled targetName downsweepGraph selectedExactScope@.
   , pvGeneratedInstanceCheck :: Maybe GeneratedInstanceRecipe
   , pvTransformParsed :: Map.Map (String,String) CanonicalInterfaceAdmission -> ModuleName -> HscEnv -> ModSummary -> NativeParsedModule -> IO NativeParsedModule
@@ -3304,26 +3304,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                   [(unitString (moduleUnit (ms_mod summary)),moduleNameString (ms_mod_name summary))
                   | ModuleNode _ summary <- mgModSummaries' graph]
             pure planned
-              { cpAfterLoad = \ingress -> do
-                  cpAfterLoad planned ingress
-                  case operation of
-                    WorldCellSource _ _ prefix _ _ _ -> do
-                      summary <- case [current | ModuleNode _ current <- mgModSummaries' (cpLoadGraph planned)
-                          , ms_mod_name current == target, ms_hsc_src current == HsSrcFile] of
-                        [current] -> pure current
-                        _ -> liftIO (throwIO WorldCellCorrupt)
-                      environment <- getSession
-                      ready <- liftIO (restoreWorldCellPrefixFor directory observation summary environment prefix)
-                      setSession ready
-                    WorldObservationSource {} -> pure ()
-                    WorldCellNameSource {} -> pure ()
-                  environment <- getSession
-                  ready <- liftIO $ do
-                    imported <- restoreWorldImportBasis directory observation importHydrated operandImports importBasis environment `catch` importFailure
-                    restoreWorldCellOperandFor directory observation operandProjection imported
-                  setSession ready
-              , cpExecutionOwners = cpExecutionOwners planned
-              , cpModuleEnvironment = WorldModuleEnvironment WorldModulePhasePlan
+              { pepRegime = WorldPhaseEnvironment WorldPhasePlan
                   { wmpViews=directory,wmpObservation=observation,wmpOperation=operation
                   , wmpImportHydrated=importHydrated,wmpOperandImports=operandImports
                   , wmpImportBasis=importBasis,wmpOperand=operandProjection
@@ -3334,15 +3315,6 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                   , wmpParsedDemand=parsedDemand,wmpResolved=resolvedRef,wmpNative=nativeRef
                   , wmpTiming=enabled,wmpPolicy=policy
                   }
-              , cpInjectedSessionInterfaces = do
-                  resolved <- requireResolved
-                  (worldResolvedCaptures resolved ++) <$> cpInjectedSessionInterfaces planned
-              , cpCheckedValueImports = do
-                  resolved <- requireResolved
-                  let captures = worldResolvedCaptures resolved
-                        ++ [capture | WorldCellOperandProjection _ _ capture _ <- maybe [] pure operandProjection]
-                  world <- either fail pure (checkedValueImportAuthorityFromCaptures captures)
-                  unionCheckedValueImports world <$> cpCheckedValueImports planned
               }
         }
   let runStage :: PipelineSelection checked -> Ghc checked
@@ -3698,7 +3670,7 @@ retainWorldCellOriginal prepared completion (PrefixHomeInterfaces homes previous
           retainHomes (Set.insert owner seen) (addToHpt table (moduleName owner) home)
             (required ++ pending)
     -- These retained nodes are traversal metadata, including SOURCE/boot
-    -- edges. They never enter cpLoadGraph/cpSummaries, which come from the
+    -- edges. They never enter pepLoadGraph/pepSummaries, which come from the
     -- fresh SourceGraphObservation. Only demanded ordinary interface nodes
     -- acquire physical views during the phase's lexical transition.
     virtualize selected (ModuleNode originalEdges summary) =
@@ -4521,14 +4493,14 @@ selectPhaseInterfaceInputs environment finalized authority available roots =
             (homeInterfaceUsageOwners environment (hm_iface home) ++ pending)
       | otherwise = Left (InterfaceInputMissing owner)
 
--- Closed data for the actual before-module regimes. Remaining after-load
--- and result hooks migrate separately; they do not extend this interpreter.
-data ModulePhaseEnvironmentPlan where
-  OrdinaryModuleEnvironment :: ModulePhaseEnvironmentPlan
-  SessionModuleEnvironment :: SessionModulePhasePlan -> ModulePhaseEnvironmentPlan
-  WorldModuleEnvironment :: WorldModulePhasePlan result -> ModulePhaseEnvironmentPlan
+-- The three production regimes carry actual compiler inputs and captured
+-- products. Their closed interpreter owns phase transitions and result views.
+data PhaseEnvironmentRegime where
+  OrdinaryPhaseEnvironment :: PhaseEnvironmentRegime
+  SessionPhaseEnvironment :: SessionPhasePlan -> PhaseEnvironmentRegime
+  WorldPhaseEnvironment :: WorldPhasePlan result -> PhaseEnvironmentRegime
 
-data SessionModulePhasePlan = SessionModulePhasePlan
+data SessionPhasePlan = SessionPhasePlan
   { smpViews :: CycleInterfaceViews
   , smpObservation :: SourceGraphObservation
   , smpGraph :: ModuleGraph
@@ -4539,9 +4511,13 @@ data SessionModulePhasePlan = SessionModulePhasePlan
   , smpCaptures :: IORef [CapturedSessionInterface]
   , smpVerifiedClosure :: IORef (Maybe CapturedInterfaceInputs)
   , smpInjectMs :: IORef Integer
+  , smpExecution :: PlannedExactExecution
+  , smpOriginalHooks :: Hooks
+  , smpCheckedAuthority :: IORef CheckedValueImportAuthority
+  , smpTiming :: Bool
   }
 
-data WorldModulePhasePlan result = WorldModulePhasePlan
+data WorldPhasePlan result = WorldPhasePlan
   { wmpViews :: CycleInterfaceViews
   , wmpObservation :: SourceGraphObservation
   , wmpOperation :: WorldSourceOperation result
@@ -4566,15 +4542,172 @@ data WorldModulePhasePlan result = WorldModulePhasePlan
   , wmpPolicy :: RetainedContext
   }
 
-beforeModulePhaseEnvironment :: ModulePhaseEnvironmentPlan -> Map.Map ModuleName FinalizedModule
+afterLoadPhaseEnvironment :: PhaseEnvironmentPlan -> (ModSummary -> Ghc (Either HomeModInfo ModSummary)) -> Ghc ()
+afterLoadPhaseEnvironment plan ingress = case pepRegime plan of
+  OrdinaryPhaseEnvironment -> pure ()
+  SessionPhaseEnvironment session -> afterLoadSessionPhase session ingress
+  WorldPhaseEnvironment world -> do
+    case wmpOperation world of
+      WorldCellSource _ _ prefix _ _ _ -> do
+        let SourceGraphObservation graph _ = wmpObservation world
+        summary <- case [current | ModuleNode _ current <- mgModSummaries' graph
+            , ms_mod_name current == wmpTarget world, ms_hsc_src current == HsSrcFile] of
+          [current] -> pure current
+          _ -> liftIO (throwIO WorldCellCorrupt)
+        environment <- getSession
+        ready <- liftIO (restoreWorldCellPrefixFor (wmpViews world) (wmpObservation world) summary environment prefix)
+        setSession ready
+      WorldObservationSource {} -> pure ()
+      WorldCellNameSource {} -> pure ()
+    environment <- getSession
+    ready <- liftIO $ do
+      imported <- restoreWorldImportBasis (wmpViews world) (wmpObservation world)
+        (wmpImportHydrated world) (wmpOperandImports world) (wmpImportBasis world) environment
+        `catch` translateWorldPhaseInputFailure (wmpPath world)
+      restoreWorldCellOperandFor (wmpViews world) (wmpObservation world) (wmpOperand world) imported
+    setSession ready
+
+afterLoadSessionPhase :: SessionPhasePlan -> (ModSummary -> Ghc (Either HomeModInfo ModSummary)) -> Ghc ()
+afterLoadSessionPhase session freshIngress = do
+  -- Restore the FULL module graph (target included) so the
+  -- per-module typecheck can see HPT instances from dep modules:
+  -- @hptSomeThingsBelowUs@ walks @moduleGraphModulesBelow
+  -- (hsc_mod_graph) target@, and @load'@ left @hsc_mod_graph =
+  -- depGraph@ (target absent), which would yield an empty HPT
+  -- instance env ("No instance for ToJSON …").
+  do hscMG <- getSession
+     case plannedExecution of
+       SourceExactExecution _ -> setSession hscMG { hsc_mod_graph = modGraphRaw }
+       InstalledExactExecution _ previous -> do
+         installed <- liftIO (restoreLexicalInterfacePhase previous hscMG)
+           >>= either (liftIO . fail) pure
+         setSession (installedLexicalEnvironment installed)
+         -- Make clears the HPT. Only after it finishes do retained
+         -- canonical artifacts supply compiler bytecode. This never
+         -- runs a source frontend or republishes a native product.
+         forM_ executionModules $ \selectedModule -> do
+           current <- getSession
+           let artifact = retainedCompilerArtifact selectedModule
+               key = (exactUnit artifact, exactModule artifact)
+               summary = retainedCompilerSummary selectedModule
+               name = ms_mod_name summary
+           home <- maybe (liftIO (throwIO (FinalizedExecutionHomeMissing key))) pure
+             (lookupHpt (hsc_HPT current) name)
+           liftIO (validateCapturedAdmittedCore (retainedCompilerAdmission selectedModule))
+           unless (isJust (homeMod_bytecode (hm_linkable home))) $ do
+             attached <- liftIO (admittedCompilerInterface current
+               (retainedCompilerAdmission selectedModule) (ms_mod summary))
+             compile <- maybe (liftIO (throwIO (FinalizedExecutionCoreMissing key))) pure
+               (loadIfaceByteCode current attached (ms_location summary) (md_types (hm_details home)))
+             bytecode <- timePhase timing "retained_finalized_bytecode" (liftIO compile)
+             setSession (hscUpdateHPT (\table -> addToHpt table name
+               home {hm_linkable = justBytecode bytecode}) current)
+         -- The actual phase association was restored before code
+         -- generation. Keep these newly attached linkables intact.
+         baseline <- getSession
+         linked <- if null executionModules then pure baseline else do
+           unless (isNothing (hscCompileCoreExprHook (hsc_hooks baseline))) $
+             liftIO (throwIO (ExecutionSourceUnsupported ("", "retained compiler hook")))
+           let shadows = mgModSummaries' (executionLinkGraph executionPlan)
+               shadowKeys = Set.fromList (map mkNodeKey shadows)
+               link invocation location expression = hscCompileCoreExpr' invocation
+                 {hsc_mod_graph=mkModuleGraph
+                   (shadows ++ [node | node <- mgModSummaries' (hsc_mod_graph invocation)
+                     , mkNodeKey node `Set.notMember` shadowKeys])} location expression
+           pure baseline {hsc_hooks=(hsc_hooks baseline) {hscCompileCoreExprHook=Just link}}
+         setSession linked
+         -- A fresh provider is authored in the current lexical
+         -- environment. Compile its whole GHC pipeline after
+         -- restoring that environment; hidden execution owners may
+         -- supply bytecode, never an orphan instance or family rule.
+         forM_ (executionFreshProviders executionPlan) $ \summary -> do
+           current <- getSession
+           ingress <- freshIngress summary
+           hmi <- case ingress of
+             Left selected -> pure selected
+             Right fresh -> liftIO (compileOne' (Just batchMsg) (exactHomeInstancesFor fresh current)
+               fresh 1 1 Nothing emptyHomeModInfoLinkable)
+           unless (mi_module (hm_iface hmi) == ms_mod summary
+               && (isJust (homeMod_bytecode (hm_linkable hmi)) || isJust (homeMod_object (hm_linkable hmi)))) $
+             liftIO (throwIO (ExecutionSourceLinkableMissing
+               (unitString (moduleUnit (ms_mod summary)),moduleNameString (ms_mod_name summary))))
+           setSession (hscUpdateHPT (\table -> addToHpt table (ms_mod_name summary) hmi) current)
+  -- Dependency order matters now that MULTIPLE modules (not just
+  -- one leaf target) may need deferred, post-injection compilation:
+  -- a deferred module that itself depends on another deferred
+  -- module (e.g. the target importing a Val-referencing
+  -- @Lib.G<g>@) must see the latter ALREADY reinserted into the HPT
+  -- by the time its own turn in the loop comes up.
+  -- @mgModSummaries@/@mg_mss@ is not guaranteed topologically
+  -- ordered (see its haddock); @topSortModuleGraph@ +
+  -- @flattenSCCs@ (both re-exported by the umbrella 'GHC' module
+  -- already imported here) give a real deps-before-dependents
+  -- order.
+  where
+    plannedExecution = smpExecution session
+    executionPlan = exactExecutionPlan plannedExecution
+    executionModules = executionOriginalModules executionPlan
+    modGraphRaw = smpGraph session
+    timing = smpTiming session
+
+phaseExecutionOwners :: PhaseEnvironmentPlan -> [Module]
+phaseExecutionOwners plan = case pepRegime plan of
+  SessionPhaseEnvironment session -> map (ms_mod . retainedCompilerSummary)
+    (executionOriginalModules (exactExecutionPlan (smpExecution session)))
+  OrdinaryPhaseEnvironment -> []
+  WorldPhaseEnvironment _ -> []
+
+beforeResultPhaseEnvironment :: PhaseEnvironmentPlan -> ResultBoundary -> Ghc ()
+beforeResultPhaseEnvironment plan boundary = case pepRegime plan of
+  SessionPhaseEnvironment session -> do
+    liftIO (readIORef (smpInjectMs session) >>= emitPhase (smpTiming session) "inject")
+    case boundary of
+      CheckedReceiptBoundary -> pure ()
+      NativeMergeBoundary -> forM_ (smpSelectedExact session) $ \admitted -> do
+        environment <- getSession
+        verified <- liftIO (validateExactScopeEnvironment environment admitted)
+        either (liftIO . fail) pure verified
+  OrdinaryPhaseEnvironment -> pure ()
+  WorldPhaseEnvironment _ -> pure ()
+
+requireWorldModuleResolved :: WorldPhasePlan result -> IO WorldCellResolvedInputs
+requireWorldModuleResolved world = readIORef (wmpResolved world) >>= maybe (throwIO WorldCellCorrupt) pure
+
+phaseInjectedSessionInterfaces :: PhaseEnvironmentPlan -> IO [CapturedSessionInterface]
+phaseInjectedSessionInterfaces plan = case pepRegime plan of
+  OrdinaryPhaseEnvironment -> pure []
+  SessionPhaseEnvironment session -> readIORef (smpCaptures session)
+  WorldPhaseEnvironment world -> worldResolvedCaptures <$> requireWorldModuleResolved world
+
+phaseCheckedValueImports :: PhaseEnvironmentPlan -> IO CheckedValueImportAuthority
+phaseCheckedValueImports plan = case pepRegime plan of
+  OrdinaryPhaseEnvironment -> pure noCheckedValueImports
+  SessionPhaseEnvironment session -> do
+    verified <- readIORef (smpCheckedAuthority session)
+    captures <- readIORef (smpCaptures session)
+    injected <- either fail pure (checkedValueImportAuthorityFromCaptures captures)
+    pure (unionCheckedValueImports verified injected)
+  WorldPhaseEnvironment world -> do
+    resolved <- requireWorldModuleResolved world
+    let captures = worldResolvedCaptures resolved ++
+          [capture | WorldCellOperandProjection _ _ capture _ <- maybe [] pure (wmpOperand world)]
+    either fail pure (checkedValueImportAuthorityFromCaptures captures)
+
+finalizeCycleResultEnvironment :: PhaseEnvironmentPlan -> HscEnv -> HscEnv
+finalizeCycleResultEnvironment plan environment = case pepRegime plan of
+  SessionPhaseEnvironment session -> hscUpdateFlags canonicalizeDFlags environment {hsc_hooks=smpOriginalHooks session}
+  OrdinaryPhaseEnvironment -> environment
+  WorldPhaseEnvironment _ -> environment
+
+beforeModulePhaseEnvironment :: PhaseEnvironmentRegime -> Map.Map ModuleName FinalizedModule
   -> Map.Map (String,String) CanonicalInterfaceAdmission -> PhaseHomeAuthority -> ModSummary -> Ghc ()
-beforeModulePhaseEnvironment OrdinaryModuleEnvironment _ _ _ _ = pure ()
-beforeModulePhaseEnvironment (SessionModuleEnvironment plan) products _ authority summary =
+beforeModulePhaseEnvironment OrdinaryPhaseEnvironment _ _ _ _ = pure ()
+beforeModulePhaseEnvironment (SessionPhaseEnvironment plan) products _ authority summary =
   beforeSessionModulePhase plan products authority summary
-beforeModulePhaseEnvironment (WorldModuleEnvironment plan) _ admitted _ summary =
+beforeModulePhaseEnvironment (WorldPhaseEnvironment plan) _ admitted _ summary =
   beforeWorldModulePhase plan admitted summary
 
-beforeSessionModulePhase :: SessionModulePhasePlan -> Map.Map ModuleName FinalizedModule
+beforeSessionModulePhase :: SessionPhasePlan -> Map.Map ModuleName FinalizedModule
   -> PhaseHomeAuthority -> ModSummary -> Ghc ()
 beforeSessionModulePhase plan finalizedProducts authority modSum =
   when (mkNodeKey (ModuleNode [] modSum) `Set.member` deferredMods) $ do
@@ -4649,7 +4782,7 @@ beforeSessionModulePhase plan finalizedProducts authority modSum =
     injectMsRef = smpInjectMs plan
     current = phaEnvironment authority
 
-beforeWorldModulePhase :: WorldModulePhasePlan result -> Map.Map (String,String) CanonicalInterfaceAdmission -> ModSummary -> Ghc ()
+beforeWorldModulePhase :: WorldPhasePlan result -> Map.Map (String,String) CanonicalInterfaceAdmission -> ModSummary -> Ghc ()
 beforeWorldModulePhase plan admitted summary = do
   case wmpOperation plan of
     WorldCellSource _ _ prefix _ _ _ -> do
@@ -4679,7 +4812,7 @@ translateWorldPhaseInputFailure path (WorldInputsFailure cause detail) = do
     [("stage",LogText "import-refused"),("target",LogText path),("detail",LogText detail)]
   throwIO (case cause of WorldInputsUnavailable -> WorldCellUnavailable; WorldInputsCorrupt -> WorldCellCorrupt)
 
-resolveWorldModuleInputs :: WorldModulePhasePlan result -> HscEnv
+resolveWorldModuleInputs :: WorldPhasePlan result -> HscEnv
   -> Map.Map (String,String) CanonicalInterfaceAdmission -> IO (HscEnv,WorldCellResolvedInputs)
 resolveWorldModuleInputs plan environment admitted = do
   existing <- readIORef resolvedRef
@@ -4786,34 +4919,13 @@ data LoadHomeRestorePhase
   | CheckedModuleFrontend !ModSummary
   | AfterLoadBarrier
 
--- | The seam values for one run, derived from the downsweep graph.
-data CompilePlan = CompilePlan
-  { cpLoadGraph :: ModuleGraph
-    -- ^ The graph handed to @load'@ (the skeleton applies @unpoison@ itself).
-  , cpAfterLoad :: (ModSummary -> Ghc (Either HomeModInfo ModSummary)) -> Ghc ()
-    -- ^ Runs immediately after @load'@ and its @ghc_load@ phase emit, before
-    -- summaries are taken, after the shared load barrier. The session path
-    -- restores its module graph here; dependency-directed Val injection occurs at
-    -- 'beforeModulePhaseEnvironment'.
-  , cpSummaries :: Ghc [ModSummary]
-    -- ^ The modules to compile, in compile ORDER, BEFORE the hs-boot filter
-    -- (which is the skeleton's, at one site).
-  , cpKeepPrivateResult :: Bool
-  , cpResultBinders :: [String]
-    -- ^ OccNames to try, in order, for 'ownedPrResultType' — the @result@ vs
-    -- @__result@ convention, which differs by wrapper.
-  , cpExecutionOwners :: [Module]
-  , cpModuleEnvironment :: ModulePhaseEnvironmentPlan
-  , cpBeforeMerge :: ResultBoundary -> Ghc ()
-    -- ^ Runs after the compile loop and its phase emits, before the guts are
-    -- merged. Native results validate the current scope here; metadata's
-    -- terminal proof belongs to its checked receipt publication owner.
-  , cpInjectedSessionInterfaces :: IO [CapturedSessionInterface]
-  -- Observed after this plan's selective injection. This proof classifies
-  -- actual selected value imports without granting SOURCE or native access.
-  , cpCheckedValueImports :: IO CheckedValueImportAuthority
-  , cpFinalEnv :: HscEnv -> HscEnv
-    -- ^ Applied to the post-loop session before it becomes 'ownedPrHscEnv'.
+-- One closed plan retains the actual phase regime and ordered result inputs.
+data PhaseEnvironmentPlan = PhaseEnvironmentPlan
+  { pepLoadGraph :: ModuleGraph
+  , pepSummaries :: [ModSummary]
+  , pepKeepPrivateResult :: Bool
+  , pepResultBinders :: [String]
+  , pepRegime :: PhaseEnvironmentRegime
   }
 
 -- | A deferred source's transient parse/typecheck/desugar handoff. It is
@@ -6533,9 +6645,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     -- Returned environments outlive this request's observer, just as the
     -- resident session does. Keep all plan-owned hooks, restoring only ours.
     let originalPlan = observedPlan
-          { cpFinalEnv = \env ->
-              let final = cpFinalEnv observedPlan env
-              in final {hsc_hooks=(hsc_hooks final) {runMetaHook=originalMetaHook}} }
+        finalResultEnvironment environment =
+          let final = finalizeCycleResultEnvironment observedPlan environment
+          in final {hsc_hooks=(hsc_hooks final) {runMetaHook=originalMetaHook}}
     certifiedEnv <- getSession
     let acceptedNames = Map.keysSet acceptedCandidates
         loadRequired = any ((== CandidateLoadForExecution) . admittedCandidateLoading)
@@ -6549,45 +6661,41 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         -- Make to tie their details against the current ordinary homes. Keep
         -- affected dependents and their dependencies in the existing plan.
         bootKeys = Set.fromList [mkNodeKey node
-          | node@(ModuleNode _ summary) <- mgModSummaries' (cpLoadGraph originalPlan)
+          | node@(ModuleNode _ summary) <- mgModSummaries' (pepLoadGraph originalPlan)
           , ms_hsc_src summary == HsBootFile]
         sourceDependents = reverseDependencyClosure loadDependencies bootKeys
         sourceLoadKeys = dependencyClosure loadDependencies
           (candidateDeferred `Set.intersection` sourceDependents)
         deferred = candidateDeferred `Set.difference` sourceLoadKeys
         candidateLoadGraph = mkModuleGraph
-          [node | node <- mgModSummaries' (cpLoadGraph originalPlan)
+          [node | node <- mgModSummaries' (pepLoadGraph originalPlan)
             , mkNodeKey node `Set.notMember` deferred]
-        plan | Set.null acceptedNames = originalPlan
-             | otherwise = originalPlan
-                 { cpLoadGraph = candidateLoadGraph
-               , cpAfterLoad = \freshIngress -> do
-                     cpAfterLoad originalPlan freshIngress
-                     current <- getSession
-                     -- Exact hydration owns the lexical graph; installing
-                     -- source-selected candidates preserve that authority.
-                     when (isNothing (pvExactScope variant)) $
-                       setSession current { hsc_mod_graph = modGraphRaw }
-                     forM_ (Set.toAscList acceptedNames) $ \name ->
-                       case lookupHpt (hsc_HPT certifiedEnv) name of
-                         Nothing -> liftIO $ ioError $ userError
-                           "certified candidate disappeared before HPT installation"
-                         Just hmi -> do
-                           forM_ (Map.lookup name acceptedCandidates) $ \candidate ->
-                             case admittedCandidateLoading candidate of
-                               CandidateInterfaceOnly -> pure ()
-                               CandidateLoadForExecution -> do
-                                 loaded <- getSession
-                                 case lookupHpt (hsc_HPT loaded) name of
-                                   Just executable
-                                     | mi_module (hm_iface executable) == mi_module (hm_iface hmi)
-                                     , let linkable = hm_linkable executable
-                                     , isJust (homeMod_bytecode linkable) || isJust (homeMod_object linkable) ->
-                                         pure ()
-                                   _ -> liftIO $ ioError $ userError
-                                     "source-selected native candidate lacks its current GHC executable"
-                           installPreparedInterface name hmi
-                 }
+        plan = originalPlan {pepLoadGraph=candidateLoadGraph}
+        installCandidatePhaseHomes = unless (Set.null acceptedNames) $ do
+          current <- getSession
+          -- Exact hydration owns the lexical graph; installing
+          -- source-selected candidates preserve that authority.
+          when (isNothing (pvExactScope variant)) $
+            setSession current { hsc_mod_graph = modGraphRaw }
+          forM_ (Set.toAscList acceptedNames) $ \name ->
+            case lookupHpt (hsc_HPT certifiedEnv) name of
+              Nothing -> liftIO $ ioError $ userError
+                "certified candidate disappeared before HPT installation"
+              Just hmi -> do
+                forM_ (Map.lookup name acceptedCandidates) $ \candidate ->
+                  case admittedCandidateLoading candidate of
+                    CandidateInterfaceOnly -> pure ()
+                    CandidateLoadForExecution -> do
+                      loaded <- getSession
+                      case lookupHpt (hsc_HPT loaded) name of
+                        Just executable
+                          | mi_module (hm_iface executable) == mi_module (hm_iface hmi)
+                          , let linkable = hm_linkable executable
+                          , isJust (homeMod_bytecode linkable) || isJust (homeMod_object linkable) ->
+                              pure ()
+                        _ -> liftIO $ ioError $ userError
+                          "source-selected native candidate lacks its current GHC executable"
+                installPreparedInterface name hmi
     liftIO (emitCount timing "candidate_executable_required"
       (toInteger (length [() | candidate <- Map.elems acceptedCandidates
         , admittedCandidateLoading candidate == CandidateLoadForExecution])))
@@ -6603,7 +6711,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     -- 'load'' needs those to provision splice bytecode. The bytecode choice is
     -- still session-wide in 'canonicalizeDFlags'
     -- (Opt_UseBytecodeRatherThanObjects).
-    let plannedLoadGraph = cpLoadGraph plan
+    let plannedLoadGraph = pepLoadGraph plan
         (loadGraph, loadHowMuch) = case preparation of
           CheckOnly ->
             -- GHC 9.12's LoadDependenciesOf build plan also compiles its root.
@@ -6827,7 +6935,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           authority <- getSession >>= liftIO . issuePhaseHomeAuthority completed restorationPhase
           let currentPhase = phaEnvironment authority
           setSession currentPhase
-          beforeModulePhaseEnvironment (cpModuleEnvironment plan)
+          beforeModulePhaseEnvironment (pepRegime plan)
             (Map.union completed memoPhaseProducts) selectedCanonicalInterfaces authority summary
           -- Phase-owned hydration can reinstall same-identity support homes.
           -- Seal the actual frontend environment with this same source snapshot.
@@ -6955,7 +7063,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 let quotes = classifyQuasiQuoteUse parsed
                 (transformed,importPrepared) <- liftIO $ if ms_mod summaryC == targetOwner
                   then do
-                    checkedValues <- cpCheckedValueImports plan
+                    checkedValues <- phaseCheckedValueImports plan
                     owned <- prepareImportAdmission variant selectedCanonicalInterfaces targetName current summaryC checkedValues matchedImports
                     pure (preparedImportModule owned,Just owned)
                   else do
@@ -6990,10 +7098,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               let summaryC = canonicalSummary summary
               (typedEnv, typedSegment) <- prepareTypedTarget hostBindingOriginAdmissions summaryC env tcg
               let flags = hsc_dflags typedEnv
-                  resultRoots = [idName identifier | cpKeepPrivateResult plan
+                  resultRoots = [idName identifier | pepKeepPrivateResult plan
                     , ms_mod_name summaryC == targetName
                     , identifier <- typeEnvIds (tcg_type_env tcg)
-                    , occNameString (nameOccName (idName identifier)) `elem` cpResultBinders plan
+                    , occNameString (nameOccName (idName identifier)) `elem` pepResultBinders plan
                     , nameModule_maybe (idName identifier) == Just (ms_mod summaryC)]
               modifyIORef' (tcg_keep tcg) (`extendNameSetList` resultRoots)
               (desugared0, dsWarnings) <- timeDetailPhase timing "ghc_load_desugar"
@@ -7017,7 +7125,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   externalized = externalizeInternalTops simplified
                   output = ModuleOutput (mg_module externalized) (mg_binds externalized)
                     (capturedBindingDisplay evalUserBinder tcg) (capturedCellBinderPins env tcg)
-                    (foldr (<|>) Nothing [capturedBindingType name tcg | name <- cpResultBinders plan])
+                    (foldr (<|>) Nothing [capturedBindingType name tcg | name <- pepResultBinders plan])
                   facts = ModuleFacts (moduleRefs desugared) roots
                     (not (null files)) quotes
                   pending = PendingFinalization summaryC facts output tidy details typedEnv
@@ -7111,7 +7219,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     -- Fresh providers compile after exact hydration under the same canonical
     -- frontend/finalization owner as GHC Make. Restore only this owner's
     -- temporary fields; the plan's Core-expression link hook remains in force
-    -- until its existing cpFinalEnv boundary. Direct provider ingress consumes
+    -- until its result-environment boundary. Direct provider ingress consumes
     -- the selected memo's refreshed HMI, a staged original or a fresh source;
     -- GHC's disk recompilation status cannot choose that owner.
     let withCanonicalLoadHooks :: Ghc a -> Ghc a
@@ -7164,14 +7272,15 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           completed <- liftIO (readIORef finalizedModulesRef)
           restored <- liftIO (restoreAuthoritativeLoadHomes completed AfterLoadBarrier current)
           setSession restored {hsc_mod_graph=mapMG restoreFreshSource (hsc_mod_graph restored)}
-          cpAfterLoad plan freshIngress
+          afterLoadPhaseEnvironment plan freshIngress
+          installCandidatePhaseHomes
           -- Plan-owned hydration can replace same-identity support homes, and
           -- fresh provider preparation can finish more source homes. Apply the
           -- same owner after that transition before completion observes them.
           completedAfterPlan <- liftIO (readIORef finalizedModulesRef)
           afterPlan <- getSession
           let executionNames = Map.keysSet acceptedCandidates `Set.union`
-                Set.fromList (map moduleName (cpExecutionOwners plan))
+                Set.fromList (map moduleName (phaseExecutionOwners plan))
               executionHomes = Map.fromList
                 [(name,home) | name <- Set.toAscList executionNames
                   , Just home <- [lookupHpt (hsc_HPT afterPlan) name]]
@@ -7222,7 +7331,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       entry <- maybe (liftIO (throwIO (CompletedModuleHomeMissing owner))) pure
         (Map.lookup owner validatedMemo)
       requireLoadedMemoHome (loadedSummary loaded) entry
-    summaries0 <- cpSummaries plan
+    let summaries0 = pepSummaries plan
     let summaries = [ ms | ms <- summaries0, ms_hsc_src ms == HsSrcFile ]
     when (null summaries) $
       liftIO $ ioError (userError (pvLabel variant ++ ": empty module graph"))
@@ -7272,7 +7381,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     let quotes = classifyQuasiQuoteUse parsed
                     (transformed,importPrepared) <- liftIO $ if ms_mod modSum == targetOwner
                       then do
-                        checkedValues <- cpCheckedValueImports plan
+                        checkedValues <- phaseCheckedValueImports plan
                         owned <- prepareImportAdmission variant selectedCanonicalInterfaces targetName typecheckEnv modSum checkedValues matchedImports
                         pure (preparedImportModule owned,Just owned)
                       else do
@@ -7304,12 +7413,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     -- them after compiler-owned decisions.
                     capturedType = capturedBindingDisplay evalUserBinder tcGblEnv
                     checkedBinderPins = capturedCellBinderPins hscEnv tcGblEnv
-                    -- 'cpResultBinders' is the @result@-vs-@__result@ convention:
+                    -- 'pepResultBinders' is the @result@-vs-@__result@ convention:
                     -- the one-shot eval wrapper names @result@ while resident-turn
                     -- templates use the scaffold-reserved @__result@.
                     mResTy   = foldr (<|>) Nothing
                                  [ capturedBindingType occ tcGblEnv
-                                 | occ <- cpResultBinders plan ]
+                                 | occ <- pepResultBinders plan ]
                 packageRoots <- liftIO (directPackageImports hscEnv tcGblEnv)
                 when (ms_mod_name modSum == targetModName') $ liftIO $ hPutStrLn stderr $
                   "tidepool-target phase=desugar module=" ++ targetModName
@@ -7317,9 +7426,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 when (timing && not (null dependentFiles)) $ liftIO $ hPutStrLn stderr $
                   "tidepool-dependent-files module=" ++ moduleNameString (ms_mod_name modSum)
                     ++ " files=" ++ show dependentFiles
-                let resultRoots = [idName identifier | cpKeepPrivateResult plan, ms_mod_name modSum == targetModName'
+                let resultRoots = [idName identifier | pepKeepPrivateResult plan, ms_mod_name modSum == targetModName'
                       , identifier <- typeEnvIds (tcg_type_env tcGblEnv)
-                      , occNameString (nameOccName (idName identifier)) `elem` cpResultBinders plan
+                      , occNameString (nameOccName (idName identifier)) `elem` pepResultBinders plan
                       , nameModule_maybe (idName identifier) == Just (ms_mod modSum)]
                 liftIO $ modifyIORef' (tcg_keep tcGblEnv) (`extendNameSetList` resultRoots)
                 (desugared0, dsMs) <- timeSection $
@@ -7904,7 +8013,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 ++ " validation_only=" ++ show validationOnly
                 ++ " reachable_names=" ++ show (map moduleNameString (Set.toList reachableMods))
             _ -> pure ()
-          timePhase timing "merge_barrier" $ cpBeforeMerge plan NativeMergeBoundary
+          timePhase timing "merge_barrier" $ beforeResultPhaseEnvironment plan NativeMergeBoundary
           -- Merge: dependency module bindings first, target module last
           let isTargetMod output =
                 moduleNameString (moduleName (moduleOutputModule output)) == targetModName
@@ -7932,11 +8041,11 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           targetEnvironment <- liftIO (readIORef targetEnvironmentRef) >>= maybe
             (liftIO (ioError (userError (pvLabel variant ++ ": target frontend environment is absent")))) pure
           warnings <- liftIO (nub . reverse <$> readIORef warnRef)
-          injectedBaseline <- liftIO (cpInjectedSessionInterfaces plan)
+          injectedBaseline <- liftIO (phaseInjectedSessionInterfaces plan)
           injectedTyped <- liftIO (readIORef typedSessionInterfacesRef)
           let pipelineResult = PipelineResult
                 { ownedPrBinds  = allBinds
-                , ownedPrHscEnv = (cpFinalEnv plan hscFinal) {hsc_logger = loweringLogger}
+                , ownedPrHscEnv = (finalResultEnvironment hscFinal) {hsc_logger = loweringLogger}
                 , ownedPrInjectedSessionInterfaces = injectedBaseline
                 , ownedPrProducedSessionInterfaces = injectedTyped
                 , ownedPrCanonicalInterfaceAdmissions = selectedCanonicalInterfaces
@@ -8037,7 +8146,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                       let quotes = classifyQuasiQuoteUse parsed
                       (transformed,importPrepared) <- liftIO $ if ms_mod summary == targetOwner
                         then do
-                          checkedValues <- cpCheckedValueImports plan
+                          checkedValues <- phaseCheckedValueImports plan
                           owned <- prepareImportAdmission variant selectedCanonicalInterfaces targetName current summary checkedValues matchedImports
                           pure (preparedImportModule owned,Just owned)
                         else do
@@ -8097,7 +8206,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                         retainInterface " reason=session-value-interface"
                   pure (if isTarget then Just (tcg, inspectionProbes) else Nothing)
           warnings <- liftIO (nub . reverse <$> readIORef warnRef)
-          cpBeforeMerge plan CheckedReceiptBoundary
+          beforeResultPhaseEnvironment plan CheckedReceiptBoundary
           case [(tcg, probes) | Just (tcg, probes) <- checked] of
             [(tcg, probes)] -> do
               env <- getSession
@@ -8111,12 +8220,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 evidence <- liftIO (dependencyEvidenceFor env captured freshGraph facts)
                 liftIO (writeCheckedExactCompilation env compilation evidence)
               let result = CheckedEnvironmentResult
-                    { crHscEnv = cpFinalEnv plan env
+                    { crHscEnv = finalResultEnvironment env
                     , crTargetTcGblEnv = tcg
                     , crTargetRdrEnv = tcg_rdr_env tcg
                     , crInspectionProbes = probes
-                    , crResultType = foldr (<|>) Nothing [capturedBindingType name tcg | name <- cpResultBinders plan]
-                    , crCheckedBinderPins = capturedCellBinderPins (cpFinalEnv plan env) tcg
+                    , crResultType = foldr (<|>) Nothing [capturedBindingType name tcg | name <- pepResultBinders plan]
+                    , crCheckedBinderPins = capturedCellBinderPins (finalResultEnvironment env) tcg
                     , crWarnings = map snd warnings
                     }
               facts <- liftIO (readIORef checkedFactsRef)
@@ -10307,25 +10416,17 @@ normalVariant purpose = do
    , pvGeneratedInstanceCheck = generatedInstanceRecipe purpose
    , pvDownsweepExcludes = []
    , pvTransformParsed = \_ -> transformFor purpose
-   , pvPlan = \_compilerViewDirectory _timing _targetName (SourceGraphObservation modGraphRaw _) _selectedExact _resolved -> pure CompilePlan
-      { cpLoadGraph = modGraphRaw
-      , cpAfterLoad = \_ -> pure ()
-        -- Consume load captures and finalize any deferred source in dependency
-        -- order before selecting prepared STG.
-      , cpSummaries = pure
+   , pvPlan = \_compilerViewDirectory _timing _targetName (SourceGraphObservation modGraphRaw _) _selectedExact _resolved -> pure PhaseEnvironmentPlan
+      { pepLoadGraph = modGraphRaw
+      , pepSummaries =
           [ ms | ModuleNode _ ms <- flattenSCCs (topSortModuleGraph True modGraphRaw Nothing) ]
         -- 'runPipeline' (single-shot eval) always compiles a target named
         -- @result@; a resident turn without prior bindings can also land on
         -- this variant while its template names @__result@. Try both, in that
         -- order.
-      , cpKeepPrivateResult = effectivePurpose == OriginalDeclarationCompile
-      , cpResultBinders = [scaffoldOutputBase, scaffoldTargetName]
-      , cpExecutionOwners = []
-      , cpModuleEnvironment = OrdinaryModuleEnvironment
-      , cpBeforeMerge = \_ -> pure ()
-      , cpInjectedSessionInterfaces = pure []
-      , cpCheckedValueImports = pure noCheckedValueImports
-      , cpFinalEnv = id
+      , pepKeepPrivateResult = effectivePurpose == OriginalDeclarationCompile
+      , pepResultBinders = [scaffoldOutputBase, scaffoldTargetName]
+      , pepRegime = OrdinaryPhaseEnvironment
       }
   }
 
@@ -11249,118 +11350,29 @@ sessionVariant purpose scope = do
       liftIO $ do
         emitCount timing "exact_execution_original_load_owners" (toInteger (length executionModules))
         emitCount timing "exact_execution_fresh_provider_compiles" (toInteger (length (executionFreshProviders executionPlan)))
-      pure CompilePlan
+      pure PhaseEnvironmentPlan
         -- Compile the turn's home-package SOURCE dependencies
         -- (@Tidepool.Prelude@, @Tidepool.Effects@, @Lib.G<g>@) into the HPT,
         -- but NOT the turn target itself. LoadAllTargets on depGraph (target
         -- filtered out above) — equivalent to the old @LoadDependenciesOf@
         -- but without compiling the target prematurely.
-        { cpLoadGraph = executionLoadGraph executionPlan
-        , cpAfterLoad = \freshIngress -> do
-            -- Restore the FULL module graph (target included) so the
-            -- per-module typecheck can see HPT instances from dep modules:
-            -- @hptSomeThingsBelowUs@ walks @moduleGraphModulesBelow
-            -- (hsc_mod_graph) target@, and @load'@ left @hsc_mod_graph =
-            -- depGraph@ (target absent), which would yield an empty HPT
-            -- instance env ("No instance for ToJSON …").
-            do hscMG <- getSession
-               case plannedExecution of
-                 SourceExactExecution _ -> setSession hscMG { hsc_mod_graph = modGraphRaw }
-                 InstalledExactExecution _ previous -> do
-                   installed <- liftIO (restoreLexicalInterfacePhase previous hscMG)
-                     >>= either (liftIO . fail) pure
-                   setSession (installedLexicalEnvironment installed)
-                   -- Make clears the HPT. Only after it finishes do retained
-                   -- canonical artifacts supply compiler bytecode. This never
-                   -- runs a source frontend or republishes a native product.
-                   forM_ executionModules $ \selectedModule -> do
-                     current <- getSession
-                     let artifact = retainedCompilerArtifact selectedModule
-                         key = (exactUnit artifact, exactModule artifact)
-                         summary = retainedCompilerSummary selectedModule
-                         name = ms_mod_name summary
-                     home <- maybe (liftIO (throwIO (FinalizedExecutionHomeMissing key))) pure
-                       (lookupHpt (hsc_HPT current) name)
-                     liftIO (validateCapturedAdmittedCore (retainedCompilerAdmission selectedModule))
-                     unless (isJust (homeMod_bytecode (hm_linkable home))) $ do
-                       attached <- liftIO (admittedCompilerInterface current
-                         (retainedCompilerAdmission selectedModule) (ms_mod summary))
-                       compile <- maybe (liftIO (throwIO (FinalizedExecutionCoreMissing key))) pure
-                         (loadIfaceByteCode current attached (ms_location summary) (md_types (hm_details home)))
-                       bytecode <- timePhase timing "retained_finalized_bytecode" (liftIO compile)
-                       setSession (hscUpdateHPT (\table -> addToHpt table name
-                         home {hm_linkable = justBytecode bytecode}) current)
-                   -- The actual phase association was restored before code
-                   -- generation. Keep these newly attached linkables intact.
-                   baseline <- getSession
-                   linked <- if null executionModules then pure baseline else do
-                     unless (isNothing (hscCompileCoreExprHook (hsc_hooks baseline))) $
-                       liftIO (throwIO (ExecutionSourceUnsupported ("", "retained compiler hook")))
-                     let shadows = mgModSummaries' (executionLinkGraph executionPlan)
-                         shadowKeys = Set.fromList (map mkNodeKey shadows)
-                         link invocation location expression = hscCompileCoreExpr' invocation
-                           {hsc_mod_graph=mkModuleGraph
-                             (shadows ++ [node | node <- mgModSummaries' (hsc_mod_graph invocation)
-                               , mkNodeKey node `Set.notMember` shadowKeys])} location expression
-                     pure baseline {hsc_hooks=(hsc_hooks baseline) {hscCompileCoreExprHook=Just link}}
-                   setSession linked
-                   -- A fresh provider is authored in the current lexical
-                   -- environment. Compile its whole GHC pipeline after
-                   -- restoring that environment; hidden execution owners may
-                   -- supply bytecode, never an orphan instance or family rule.
-                   forM_ (executionFreshProviders executionPlan) $ \summary -> do
-                     current <- getSession
-                     ingress <- freshIngress summary
-                     hmi <- case ingress of
-                       Left selected -> pure selected
-                       Right fresh -> liftIO (compileOne' (Just batchMsg) (exactHomeInstancesFor fresh current)
-                         fresh 1 1 Nothing emptyHomeModInfoLinkable)
-                     unless (mi_module (hm_iface hmi) == ms_mod summary
-                         && (isJust (homeMod_bytecode (hm_linkable hmi)) || isJust (homeMod_object (hm_linkable hmi)))) $
-                       liftIO (throwIO (ExecutionSourceLinkableMissing
-                         (unitString (moduleUnit (ms_mod summary)),moduleNameString (ms_mod_name summary))))
-                     setSession (hscUpdateHPT (\table -> addToHpt table (ms_mod_name summary) hmi) current)
-            -- Dependency order matters now that MULTIPLE modules (not just
-            -- one leaf target) may need deferred, post-injection compilation:
-            -- a deferred module that itself depends on another deferred
-            -- module (e.g. the target importing a Val-referencing
-            -- @Lib.G<g>@) must see the latter ALREADY reinserted into the HPT
-            -- by the time its own turn in the loop comes up.
-            -- @mgModSummaries@/@mg_mss@ is not guaranteed topologically
-            -- ordered (see its haddock); @topSortModuleGraph@ +
-            -- @flattenSCCs@ (both re-exported by the umbrella 'GHC' module
-            -- already imported here) give a real deps-before-dependents
-            -- order.
-        , cpSummaries = pure
+        { pepLoadGraph = executionLoadGraph executionPlan
+        , pepSummaries =
             [ ms | ModuleNode _ ms <- flattenSCCs (topSortModuleGraph True modGraphRaw Nothing) ]
           -- Reached only once a session has a prior binding to inject
           -- ('isSessionScopeActive'); every such turn's wrapper compiles a
           -- target literally named @__result@ (scaffold-reserved, never
           -- @result@).
-        , cpKeepPrivateResult = effectivePurpose == OriginalDeclarationCompile
-        , cpResultBinders = [scaffoldTargetName, scaffoldOutputBase]
-        , cpExecutionOwners = map (ms_mod . retainedCompilerSummary) executionModules
-        , cpModuleEnvironment = SessionModuleEnvironment SessionModulePhasePlan
+        , pepKeepPrivateResult = effectivePurpose == OriginalDeclarationCompile
+        , pepResultBinders = [scaffoldTargetName, scaffoldOutputBase]
+        , pepRegime = SessionPhaseEnvironment SessionPhasePlan
             { smpViews=interfaceViews,smpObservation=observation,smpGraph=modGraphRaw
             , smpScope=scope,smpSelectedExact=selectedExact,smpDeferredMods=deferredMods
             , smpInjected=injectedRef,smpCaptures=injectedInterfacesRef
             , smpVerifiedClosure=verifiedClosureRef,smpInjectMs=injectMsRef
+            , smpExecution=plannedExecution,smpOriginalHooks=originalHooks
+            , smpCheckedAuthority=checkedValueAuthorityRef,smpTiming=timing
             }
-        , cpBeforeMerge = \boundary ->
-            do liftIO (readIORef injectMsRef >>= emitPhase timing "inject")
-               case boundary of
-                 CheckedReceiptBoundary -> pure ()
-                 NativeMergeBoundary -> forM_ selectedExact $ \admitted -> do
-                   env <- getSession
-                   verified <- liftIO (validateExactScopeEnvironment env admitted)
-                   either (liftIO . fail) pure verified
-        , cpInjectedSessionInterfaces = readIORef injectedInterfacesRef
-        , cpCheckedValueImports = do
-            verified <- readIORef checkedValueAuthorityRef
-            captures <- readIORef injectedInterfacesRef
-            injected <- either fail pure (checkedValueImportAuthorityFromCaptures captures)
-            pure (unionCheckedValueImports verified injected)
-        , cpFinalEnv = \env -> hscUpdateFlags canonicalizeDFlags env {hsc_hooks=originalHooks}
         }
    }
 
