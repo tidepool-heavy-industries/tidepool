@@ -452,6 +452,8 @@ pub struct AdmittedInspectionWorld {
 pub(super) struct InspectionWorldBase {
     pub(super) scope: tidepool_codegen::scope::ScopeId,
     pub(super) key: super::persistent::CompileViewKey,
+    pub(super) binding_snapshot:
+        std::sync::Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
     pub(super) owner: std::sync::Arc<super::admission::RuntimeAdmissionOwner>,
     pub(super) epoch: u64,
     pub(super) source: std::sync::Arc<super::GenerationArtifactReference>,

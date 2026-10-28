@@ -412,6 +412,23 @@ impl CompileViewKey {
     pub(super) fn generation(&self) -> Generation {
         self.tip
     }
+
+    fn matches_revalidated_bindings(
+        &self,
+        current: &Self,
+        issued_scope: &tidepool_codegen::binding_table::BindingScopeSnapshot,
+        observed_scope: &tidepool_codegen::binding_table::BindingScopeSnapshot,
+    ) -> bool {
+        self.library == current.library
+            && self.tip == current.tip
+            && self.compiler_inputs == current.compiler_inputs
+            && self.public_epoch == current.public_epoch
+            && self.bindings.matches_revalidated_dependency_snapshot(
+                &current.bindings,
+                issued_scope,
+                observed_scope,
+            )
+    }
 }
 
 impl super::PreparedNotebookGeneration {
@@ -1915,6 +1932,40 @@ impl PersistentSession {
                 .source_lease_in(base.scope)
                 .is_ok_and(|lease| base.target.matches(&lease))
             && self.compile_view_key_in(base.scope).as_ref() == Some(&base.key)
+    }
+
+    /// Admit an already-issued World after exact binding-owner revalidation.
+    /// Compiler inspection and cache pairing continue to require the saved key.
+    pub(super) fn retained_world_base_is_current(
+        &self,
+        base: &super::inspection::InspectionWorldBase,
+        source: &super::GenerationArtifactReference,
+        original_source: &Arc<super::RuntimeOriginalSource>,
+    ) -> bool {
+        if !Arc::ptr_eq(&base.owner, self.admission_owner())
+            || base.epoch != self.admission_owner().epoch()
+            || base.source.sha256() != source.sha256()
+            || !base.original_source.matches(original_source)
+            || !self
+                .source_lease_in(base.scope)
+                .is_ok_and(|lease| base.target.matches(&lease))
+        {
+            return false;
+        }
+        let Some(current) = self.compile_view_key_in(base.scope) else {
+            return false;
+        };
+        current == base.key
+            || self
+                .bindings
+                .scope_snapshot(self.scope_tree(), base.scope)
+                .is_ok_and(|observed| {
+                    base.key.matches_revalidated_bindings(
+                        &current,
+                        &base.binding_snapshot,
+                        &observed,
+                    )
+                })
     }
 
     pub(super) fn install_inspection_world_if_current<A>(

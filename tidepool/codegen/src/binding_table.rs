@@ -71,6 +71,26 @@ pub struct BindingScopeWitness {
     dependency_revision: Option<u64>,
 }
 
+impl BindingScopeWitness {
+    /// Revalidate an observation-dependency cache change against exact owner
+    /// snapshots. Local binding frames and inherited names remain unchanged;
+    /// both witnesses must actually track mutable observation dependencies.
+    pub fn matches_revalidated_dependency_snapshot(
+        &self,
+        current: &Self,
+        issued_scope: &BindingScopeSnapshot,
+        observed_scope: &BindingScopeSnapshot,
+    ) -> bool {
+        self.inherited == current.inherited
+            && self.frames == current.frames
+            && matches!(
+                (self.dependency_revision, current.dependency_revision),
+                (Some(_), Some(_))
+            )
+            && issued_scope == observed_scope
+    }
+}
+
 /// Exact scoped binding and source-selection semantics for admission and
 /// publication. Cache revisions do not participate in this proof.
 #[derive(Clone, Debug, PartialEq, Eq)]

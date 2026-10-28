@@ -4175,6 +4175,7 @@ impl PreparedCheckedSnapshot {
                 base: super::inspection::InspectionWorldBase {
                     scope,
                     key: key.clone(),
+                    binding_snapshot: Arc::new(visibility.source_selection.clone()),
                     owner: session.admission_owner().clone(),
                     epoch: session.admission_owner().epoch(),
                     source,
@@ -5954,9 +5955,11 @@ impl PersistentSession {
         execution: &PrivateExecutionAdmission,
     ) -> Result<Arc<super::inspection::InspectionWorldAssociation>, SessionError> {
         let association = self.retained_private_world_association(execution)?;
-        if self.compile_view_key_in(execution.private_scope()).as_ref()
-            != Some(&association.base.key)
-        {
+        if !self.retained_world_base_is_current(
+            &association.base,
+            &execution.compiler_basis.source,
+            &execution.original_source()?,
+        ) {
             return Err(SessionError::WorldCellPublicationBaseStale);
         }
         Ok(association)
