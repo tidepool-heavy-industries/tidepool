@@ -18,7 +18,7 @@ module Tidepool.ExactHydration
   , hydrateExactScope, hydrateOriginalInterfaces, exactInterfaceSummary
   , HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, selectHydratedInterfaceInputs, hydratedInterfaceProducts, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, admitCheckedValueInterface, admitCheckedValueInputs, closureSelectionInputs
   , PhaseHomeAuthority, hydrateInterfaceInputsForPhase
-  , HydratedExactInterfaces, hydrateInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct
+  , HydratedExactInterfaces, hydrateInterfaceInputs, installCompletedInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct
   , exactHomeInstancesFor, withExactHomeInstances
   , CheckedValueImportAuthority
   , checkedValueOwner, noCheckedValueImports
@@ -1686,10 +1686,16 @@ mergeHydratedInterfaceClosures closures = do
 
 -- Immutable product custody and the selected frontend allocation have separate
 -- lifetimes: Make can retie details without replacing the captured product.
+data HydratedPhaseHome
+  = HydratedSelectedHome !HomeModInfo
+  | HydratedBootShadowed
+
+-- Selection rows retain their issuing artifact, so projections never need a
+-- partial join with immutable custody. Every constructor issues both together.
 data HydratedExactInterfaces = HydratedExactInterfaces
   { heiEnvironment :: !HscEnv
   , heiClosure :: !HydratedInterfaceClosure
-  , heiPhaseHomes :: !(Map.Map (String,String) HomeModInfo)
+  , heiPhaseHomes :: !(Map.Map (String,String) (ExactIfaceArtifact,HydratedPhaseHome))
   }
 
 hydratedExactEnvironment :: HydratedExactInterfaces -> HscEnv
@@ -1699,9 +1705,8 @@ hydratedExactInputs :: HydratedExactInterfaces -> HydratedInterfaceClosure
 hydratedExactInputs = heiClosure
 
 hydratedExactInterfaces :: HydratedExactInterfaces -> [(ExactIfaceArtifact,HomeModInfo)]
-hydratedExactInterfaces HydratedExactInterfaces {heiClosure=HydratedInterfaceClosure rows,heiPhaseHomes=homes} =
-  [(artifact,homes Map.! key)
-    | (key,(VerifiedHydratedInterface artifact _ _ _,_)) <- Map.toAscList rows]
+hydratedExactInterfaces HydratedExactInterfaces {heiPhaseHomes=homes} =
+  [(artifact,home) | (artifact,HydratedSelectedHome home) <- Map.elems homes]
 
 -- Selection happens before the shared hydrator ties lazy ModDetails knots.
 -- Bare HPT membership authenticates neither a phase allocation nor its knot.
@@ -1818,7 +1823,7 @@ hydrateInterfaceInputsMaybe authority env inputs@(CapturedInterfaceInputs rows) 
         Nothing -> throwIO (InterfaceUnownedThinHome key)
       DecodedTypeInterface _ | mi_iface_hash (mi_final_exts iface) == fingerprint0 -> pure (UnownedThinHomeInterface home)
       DecodedTypeInterface _ -> OwnedHomeInterface <$> makeHydratedOriginalInterface home
-    pure ((VerifiedHydratedInterface artifact compiler body issuer,aliases),home)) rows
+    pure ((VerifiedHydratedInterface artifact compiler body issuer,aliases),(artifact,HydratedSelectedHome home))) rows
   pure HydratedExactInterfaces
     { heiEnvironment = completed
     , heiClosure = HydratedInterfaceClosure (Map.map fst hydrated)
@@ -1833,30 +1838,70 @@ completedInputsAsHydratedClosure environment inputs@(CapturedInterfaceInputs row
       (throwIO InterfaceNameCacheMismatch)
   either throwIO pure (capturedInputsAsOwnedClosure inputs)
 
+-- Completed installation consumes actual retained allocations, never decoded
+-- interface metadata. Conversion refuses an unowned thin row before the shared
+-- acquisition owner runs, so this operation cannot allocate another details knot.
+installCompletedInterfaceInputs :: HscEnv -> HydratedInterfaceClosure -> IO HydratedExactInterfaces
+installCompletedInterfaceInputs environment closure = do
+  inputs <- either throwIO pure (hydratedClosureAsCapturedInputs closure)
+  hydrateInterfaceInputs environment inputs
+
+-- Ordinary interface views can have different header objects while retaining
+-- the exact details knot. A Session capture additionally owns its interface
+-- allocation. Neither case compares or replaces the installed linkable.
+checkInstalledInterfaceAllocation :: (String,String) -> CompletedInterfaceOwner -> HomeModInfo -> IO ()
+checkInstalledInterfaceAllocation key owner present = do
+  let expected = completedInterfaceHome owner
+  expectedInterface <- evaluate (hm_iface expected) >>= makeStableName
+  presentInterface <- evaluate (hm_iface present) >>= makeStableName
+  expectedDetails <- evaluate (hm_details expected) >>= makeStableName
+  presentDetails <- evaluate (hm_details present) >>= makeStableName
+  let sameInterface = expectedInterface == presentInterface
+      sameDetails = expectedDetails == presentDetails
+      (sameAllocation,failure) = case owner of
+        SessionHomeInterface _ -> (sameInterface && sameDetails,InterfacePhaseHomeConflict key)
+        HydratedOriginalInterface {} -> (sameDetails,InterfaceCompletedOwnerConflict key)
+        FinalizedHomeInterface {} -> (sameDetails,InterfaceCompletedOwnerConflict key)
+      suffix = fst key ++ ":" ++ snd key
+  unless sameAllocation $ do
+    timing <- readTimingEnabled
+    emitCount timing ("interface_retention.iface_allocation_mismatch." ++ suffix)
+      (if sameInterface then 0 else 1)
+    emitCount timing ("interface_retention.details_allocation_mismatch." ++ suffix)
+      (if sameDetails then 0 else 1)
+    throwIO failure
+  unless sameInterface $ do
+    timing <- readTimingEnabled
+    emitCount timing ("interface_retention.ordinary_header_view." ++ suffix) 1
+
+-- Retention only observes installed allocations. Missing homes require an
+-- explicit installation transition; equal fingerprints do not identify a knot.
 retainInstalledInterfaceInputs :: HscEnv -> HydratedInterfaceClosure -> IO HydratedExactInterfaces
 retainInstalledInterfaceInputs environment closure@(HydratedInterfaceClosure rows) = do
-  homes <- forM (Map.toAscList rows) $ \(key,(VerifiedHydratedInterface artifact compiler _ issuer,_)) -> do
+  homes <- Map.traverseWithKey (\key (VerifiedHydratedInterface artifact compiler _ issuer,_) -> do
     unless (issuer == (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment)))
       (throwIO InterfaceNameCacheMismatch)
-    home <- case compiler of
-      OwnedHomeInterface owner -> pure (completedInterfaceHome owner)
+    owner <- case compiler of
+      OwnedHomeInterface completed -> pure completed
       UnownedThinHomeInterface _ -> throwIO (InterfaceUnownedThinHome key)
-    let interface = hm_iface home
-        matches present = mi_module (hm_iface present) == mi_module interface
-          && mi_hsc_src (hm_iface present) == mi_hsc_src interface
-          && mi_iface_hash (mi_final_exts (hm_iface present)) == mi_iface_hash (mi_final_exts interface)
+    let expected = completedInterfaceHome owner
+        interface = hm_iface expected
+    unless (mi_hsc_src interface == HsSrcFile)
+      (throwIO (InterfacePhaseHomeConflict key))
     unless (moduleUnit (mi_module interface) == homeUnitAsUnit (hsc_home_unit environment))
       (throwIO (ExactContextContainsForeignHome (mi_module interface)))
-    forM_ (lookupHpt (hsc_HPT environment) (moduleName (mi_module interface))) $ \present ->
-      unless (matches present) (throwIO (InterfacePhaseHomeConflict key))
-    pure (artifact,home)
-  let retained = hscUpdateHPT_lazy (\table -> foldr
-        (\(_,home) current -> addToHpt current (moduleName (mi_module (hm_iface home))) home)
-        table homes) environment
+    present <- maybe (throwIO (InterfaceHydratedHomeMissing key)) pure
+      (lookupHpt (hsc_HPT environment) (moduleName (mi_module interface)))
+    unless (mi_module (hm_iface present) == mi_module interface
+        && mi_hsc_src (hm_iface present) == mi_hsc_src interface
+        && mi_iface_hash (mi_final_exts (hm_iface present)) == mi_iface_hash (mi_final_exts interface))
+      (throwIO (InterfacePhaseHomeConflict key))
+    checkInstalledInterfaceAllocation key owner present
+    pure (artifact,HydratedSelectedHome present)) rows
   pure HydratedExactInterfaces
-    { heiEnvironment = retained
+    { heiEnvironment = environment
     , heiClosure = closure
-    , heiPhaseHomes = Map.fromList [((exactUnit artifact,exactModule artifact),home) | (artifact,home) <- homes]
+    , heiPhaseHomes = homes
     }
 
 -- Make constructs a phase environment. Borrowing the same selected owner
@@ -1878,20 +1923,25 @@ restoreHydratedInterfaceEnvironment previous@HydratedExactInterfaces {heiEnviron
         (\(_,home) current -> addToHpt current (moduleName (mi_module (hm_iface home))) home) table homes) phase
   pure HydratedExactInterfaces {heiEnvironment=restored,heiClosure=inputs,heiPhaseHomes=selectedHomes}
 
+selectedHydratedHome :: (String,String) -> HydratedExactInterfaces
+  -> Either InterfaceInputFailure HomeModInfo
+selectedHydratedHome key HydratedExactInterfaces {heiPhaseHomes=homes} =
+  case Map.lookup key homes of
+    Just (_,HydratedSelectedHome selected) -> Right selected
+    Just (_,HydratedBootShadowed) -> Left (InterfacePhaseHomeConflict key)
+    Nothing -> Left (InterfaceHydratedHomeMissing key)
+
 hydratedInterfaceProduct :: HydratedExactInterfaces -> ExactIfaceArtifact
   -> Either String (VerifiedExactInterface,HomeModInfo)
 hydratedInterfaceProduct owner@HydratedExactInterfaces {heiClosure=closure} artifact = do
   let inputs@(CapturedInterfaceInputs captured) = closureSelectionInputs closure
-      homes = hydratedExactInterfaces owner
+      key = (exactUnit artifact,exactModule artifact)
   if checkedValueOwner artifact
     then do _ <- selectVerifiedValueInterfaces inputs [artifact]; pure ()
     else do _ <- selectVerifiedExactInterfaceProducts inputs [artifact]; pure ()
   (verified,_) <- maybe (Left "hydrated selection lacks its captured interface") Right
-    (Map.lookup (exactUnit artifact,exactModule artifact) captured)
-  home <- case [selected | (actual,selected) <- homes
-      , (exactUnit actual,exactModule actual) == (exactUnit artifact,exactModule artifact)] of
-    [selected] -> Right selected
-    _ -> Left "hydrated selection lacks its actual HOME association"
+    (Map.lookup key captured)
+  home <- either (Left . show) Right (selectedHydratedHome key owner)
   pure (verified,home)
 
 -- Typechecking original compiler interfaces is shared by exact hydration and

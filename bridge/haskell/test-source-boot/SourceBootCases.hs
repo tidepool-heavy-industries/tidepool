@@ -199,8 +199,9 @@ import Tidepool.ExactHydration
   , runExactInterfaceOperation, readCheckedValueImportAuthority, readExactIfaceArtifacts, hydrateExactScope
   , readVerifiedExactIfaceClosure, readVerifiedExactIfaceClosureWithCheckedValues
   , selectVerifiedExactInterfaces, selectVerifiedValueInterfaces, checkedValueImportAuthorityFromVerified
-  , selectCapturedInterfaceInputs, hydrateInterfaceInputs, hydratedClosureAsCapturedInputs, hydratedExactInputs, InterfaceInputFailure(..)
+  , selectCapturedInterfaceInputs, hydrateInterfaceInputs, hydratedClosureAsCapturedInputs, hydratedExactInputs, hydratedExactEnvironment, InterfaceInputFailure(..)
   , captureCompletedInterfaceInputs, emptyHydratedInterfaceClosure, hydratedInterfaceProduct
+  , installCompletedInterfaceInputs, retainInstalledInterfaceInputs
   , captureProtectedTemplateImports, renderProtectedTemplateImports
   , generatedScaffoldRecipeWithProtectedImports
   , generatedScaffoldRecipeWithImportRendering
@@ -238,7 +239,7 @@ import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..)
   , packageImportRootWithin, validatePackageImportRootWithin)
 import Tidepool.PreparedStg (pmModule, pmCoverage, pmBindings, pmOriginalTopNames, pmYieldSites, pmSiteRejections)
 import Tidepool.FatIface (readPackageInterface)
-import Tidepool.Session (SessionScope(..), emptySessionScope, capturedSessionCompilerProduct)
+import Tidepool.Session (SessionScope(..), emptySessionScope, capturedSessionCompilerProduct, injectSessionScopeWithCaptures, renderSessionModule)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
 import Tidepool.SessionArtifacts (mkBoundBinders, parseValModule, emitHostBindingInterface)
 import Tidepool.DeclarationJoin (HostBindingInterfaceInput(..), BindingInterfacePurpose(..)
@@ -803,6 +804,11 @@ checkedValueTypeClosure effects = withScratch $ \work -> do
   unless (case hydratedClosureAsCapturedInputs (hydratedExactInputs rawOwner) of
       Left InterfaceUnownedThinHome{} -> True; _ -> False) $
     fail "raw thin TYPE selection acquired a completed checked owner"
+  forM_ [retainInstalledInterfaceInputs,installCompletedInterfaceInputs] $ \operation -> do
+    refusedThin <- try (void (operation (hydratedExactEnvironment rawOwner) (hydratedExactInputs rawOwner)))
+      :: IO (Either InterfaceInputFailure ())
+    unless (refusedThin == Left (InterfaceUnownedThinHome (exactUnit alias,exactModule alias))) $
+      fail "completed retention/installation accepted an unowned thin TYPE row"
   checkedAlias <- admitCheckedInspectionScope base includes [alias]
   ownedClosure <- readScopedInterfaceClosure environment checkedAlias
     [iface | (iface,_,_) <- scopeInterfaces checkedAlias] (scopeValueInterfaces checkedAlias) >>= either fail pure
@@ -5897,12 +5903,44 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
           unless (mi_iface_hash (mi_final_exts (hm_iface captureHome)) /= fingerprint0) $
             fail "legacy ordinary value control did not produce its nonzero interface hash"
           closure <- captureCompletedInterfaceInputs environment emptyHydratedInterfaceClosure [(value,captured)] []
-          inputs <- either throwIO pure (hydratedClosureAsCapturedInputs closure)
-          selected <- hydrateInterfaceInputs environment inputs
-          (_,selectedHome) <- either fail pure (hydratedInterfaceProduct selected value)
-          unless ([renderType (idType identifier) | identifier <- typeEnvIds (md_types (hm_details selectedHome))
-              , getOccString identifier == "x"] == ["Int"]) $
-            fail "shared hydration changed the retained nonzero legacy value's actual type"
+          retained <- retainInstalledInterfaceInputs environment closure
+          let key = (exactUnit value,exactModule value)
+              absent = hscUpdateHPT (filterHpt ((/= mi_module (hm_iface captureHome)) . mi_module . hm_iface)) environment
+              requireFailure label expected action = do
+                outcome <- try (void action) :: IO (Either InterfaceInputFailure ())
+                unless (outcome == Left expected) (fail (label ++ ": " ++ show outcome))
+              requireInt label selected = do
+                (_,selectedHome) <- either fail pure (hydratedInterfaceProduct selected value)
+                unless ([renderType (idType identifier) | identifier <- typeEnvIds (md_types (hm_details selectedHome))
+                    , getOccString identifier == "x"] == ["Int"]) $
+                  fail (label ++ " changed the retained nonzero legacy value's actual type")
+          requireInt "strict retention" retained
+          -- Deliberate raw-HPT corruption is a boundary control, not a claim
+          -- that a production transition publishes this substituted details knot.
+          unrelated <- maybe (fail "details control lost its genuine consumer home") pure
+            (lookupHpt (hsc_HPT environment) (mkModuleName "CheckedValueConsumer"))
+          let substituted = captureHome {hm_details=hm_details unrelated}
+              substitutedEnvironment = hscUpdateHPT
+                (\table -> addToHpt table (renderSessionModule valueOwner) substituted) environment
+          unless (null [identifier | identifier <- typeEnvIds (md_types (hm_details substituted))
+              , getOccString identifier == "x"]) $
+            fail "details corruption control retained the captured value's semantic table"
+          requireFailure "retention accepted deliberately substituted Session details" (InterfacePhaseHomeConflict key)
+            (retainInstalledInterfaceInputs substitutedEnvironment closure)
+          requireFailure "retention installed a missing capture" (InterfaceHydratedHomeMissing key)
+            (retainInstalledInterfaceInputs absent closure)
+          installed <- installCompletedInterfaceInputs absent closure
+          requireInt "completed installation" installed
+          (replacement,_) <- injectSessionScopeWithCaptures scope absent
+          replacementHome <- maybe (fail "reinjection control lost its actual home") pure
+            (lookupHpt (hsc_HPT replacement) (renderSessionModule valueOwner))
+          unless (mi_iface_hash (mi_final_exts (hm_iface replacementHome))
+              == mi_iface_hash (mi_final_exts (hm_iface captureHome))) $
+            fail "reinjection control changed bytes instead of the compiler allocation"
+          requireFailure "retention accepted another same-hash capture allocation" (InterfacePhaseHomeConflict key)
+            (retainInstalledInterfaceInputs replacement closure)
+          requireFailure "completed installation replaced another captured allocation" (InterfacePhaseHomeConflict key)
+            (installCompletedInterfaceInputs replacement closure)
         refuse session = sourceFailureDiagnostics (native session) >>= \case
           Left diagnostics | any (\diagnostic -> sourceDiagnosticAt consumer "Bool" diagnostic
               && "Int" `isInfixOf` dMessage diagnostic) diagnostics -> pure ()

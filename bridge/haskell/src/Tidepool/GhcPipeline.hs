@@ -317,7 +317,7 @@ import Tidepool.DependencyEvidence
   , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencyEvidence )
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
-  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
+  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, installCompletedInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
   , ExactInterfaceOperations, exactInterfaceOperations
   , readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaces, selectVerifiedValueInterfaces
   , CheckedValueImportAuthority, noCheckedValueImports, checkedValueImportAuthorityFromVerified
@@ -4067,7 +4067,7 @@ resolveWorldCellInputs owner facts accumulated path consumer sourceOwners enviro
             == (exactUnit artifact,exactModule artifact)]
       requested = [(name,worldDemandSymbol binding,worldDemandArtifact binding) | (name,binding) <- inputs, worldNeedsAlias binding]
   captured <- captureCompletedInterfaceInputs withTypes (hydratedExactInputs typeOwner) capturedRows []
-  hydratedOwner <- retainInstalledInterfaceInputs withTypes captured
+  hydratedOwner <- installCompletedInterfaceInputs withTypes captured
   accumulateHydratedInterfaces accumulated captured
   aliases <- hydrateCompletedValueAliases requested hydratedOwner >>= either reject pure
   let resolved = WorldCellResolvedInputs inputs consumer (Map.elems allTypes) hydratedOwner captures aliases
@@ -6535,10 +6535,16 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           [mkNodeKey node | node@(ModuleNode _ summary) <- mgModSummaries' modGraphRaw
             , ms_hsc_src summary == HsBootFile]
         loadNodes = Set.fromList (map mkNodeKey (mgModSummaries' loadGraph))
-        refuseHome :: Module -> IO value
-        refuseHome owner
-          | pvWorldOnly variant = throwIO WorldCellCorrupt
-          | otherwise = throwIO (CompletedModuleHomeMismatch owner)
+        refuseHome :: String -> Module -> IO value
+        refuseHome site owner = do
+          emitCount timing ("phase_home_refusal." ++ site ++ "."
+            ++ unitString (moduleUnit owner) ++ ":" ++ moduleNameString (moduleName owner)) 1
+          if pvWorldOnly variant then throwIO WorldCellCorrupt
+            else throwIO (CompletedModuleHomeMismatch owner)
+        phaseLabel = \case
+          MakeModuleFrontend _ -> "make"
+          CheckedModuleFrontend _ -> "checked"
+          AfterLoadBarrier -> "after_load"
         makeBootOwned phase owner = case phase of
           MakeModuleFrontend summary ->
             let current = mkNodeKey (ModuleNode [] summary)
@@ -6567,7 +6573,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               installed selected = pure (install selected, Map.insert name (PhaseInstalledOrdinaryHome selected) homes)
           unless (name == moduleName owner && mi_hsc_src iface == HsSrcFile
               && moduleUnit owner == homeUnitAsUnit (hsc_home_unit environment)
-              && (not (pvWorldOnly variant) || length summaries == 1)) (refuseHome owner)
+              && (not (pvWorldOnly variant) || length summaries == 1)) (refuseHome ("metadata." ++ phaseLabel phase) owner)
           case lookupHpt (hsc_HPT environment) name of
             Nothing -> case phase of
               AfterLoadBarrier -> installed home
@@ -6575,17 +6581,17 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 | otherwise -> pure (environment,Map.insert name
                     (PhaseAvailableOrdinaryHome home {hm_linkable=emptyHomeModInfoLinkable}) homes)
             Just previous -> do
-              unless (mi_module (hm_iface previous) == owner) (refuseHome owner)
+              unless (mi_module (hm_iface previous) == owner) (refuseHome ("metadata." ++ phaseLabel phase) owner)
               case mi_hsc_src (hm_iface previous) of
                 HsBootFile
                   | makeBootOwned phase owner
                   , mi_iface_hash (mi_final_exts (hm_iface previous)) /= fingerprint0 ->
                       pure (environment,Map.insert name (PhaseBootHome previous) homes)
                 HsSrcFile -> do
-                  unless (sameWorldCellHome previous home) (refuseHome owner)
+                  unless (sameWorldCellHome previous home) (refuseHome ("metadata." ++ phaseLabel phase) owner)
                   installed (if owner `Set.member` sourceDependentOwners then previous
                     else home {hm_linkable=hm_linkable previous})
-                _ -> refuseHome owner
+                _ -> refuseHome ("source_kind." ++ phaseLabel phase) owner
         restoreAuthoritativeLoadHomes completed phase environment = fmap fst $
           foldM (restoreAuthoritativeHomeAndClassify phase) (environment,Map.empty)
             (Map.toAscList (authoritativeHomesFor completed))
@@ -6593,15 +6599,33 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           let authoritative = authoritativeHomesFor completed
           (restored,homes) <- foldM (restoreAuthoritativeHomeAndClassify phase)
             (environment,Map.empty) (Map.toAscList authoritative)
+          executionHomes <- readIORef admittedExecutionHomesRef
+          let restoreExecution (current,known) (name,home) = do
+                let iface = hm_iface home
+                    owner = mi_module iface
+                unless (name == moduleName owner && mi_hsc_src iface == HsSrcFile
+                    && moduleUnit owner == homeUnitAsUnit (hsc_home_unit current)
+                    && mi_iface_hash (mi_final_exts iface) /= fingerprint0) (refuseHome ("metadata." ++ phaseLabel phase) owner)
+                selected <- case lookupHpt (hsc_HPT current) name of
+                  Nothing -> pure home
+                  Just previous -> do
+                    unless (sameWorldCellHome previous home) (refuseHome ("metadata." ++ phaseLabel phase) owner)
+                    pure home {hm_linkable=hm_linkable previous}
+                pure (hscUpdateHPT (\table -> addToHpt table name selected) current,
+                  Map.insert name (PhaseInstalledOrdinaryHome selected) known)
+          (validated,admittedHomes) <- case phase of
+            CheckedModuleFrontend _ -> foldM restoreExecution (restored,homes) (Map.toAscList executionHomes)
+            _ -> pure (restored,homes)
           let classifySourceDependent known owner
-                | Map.member (moduleName owner) authoritative = pure known
-                | otherwise = case lookupHpt (hsc_HPT restored) (moduleName owner) of
+                | Map.member (moduleName owner) authoritative
+                    || Map.member (moduleName owner) known = pure known
+                | otherwise = case lookupHpt (hsc_HPT validated) (moduleName owner) of
                     Nothing -> pure known
                     Just previous -> do
                       let iface = hm_iface previous
                           name = moduleName owner
                       unless (mi_module iface == owner
-                          && moduleUnit owner == homeUnitAsUnit (hsc_home_unit restored)) (refuseHome owner)
+                          && moduleUnit owner == homeUnitAsUnit (hsc_home_unit validated)) (refuseHome ("metadata." ++ phaseLabel phase) owner)
                       case mi_hsc_src iface of
                         HsBootFile
                           | makeBootOwned phase owner
@@ -6612,28 +6636,11 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                           , mi_iface_hash (mi_final_exts iface) /= fingerprint0
                           , MakeModuleFrontend _ <- phase ->
                               pure (Map.insert name (PhaseInstalledOrdinaryHome previous) known)
-                        _ -> refuseHome owner
-          sourceHomes <- foldM classifySourceDependent homes (Set.toAscList sourceDependentOwners)
-          executionHomes <- readIORef admittedExecutionHomesRef
-          let restoreExecution (current,known) (name,home) = do
-                let iface = hm_iface home
-                    owner = mi_module iface
-                unless (name == moduleName owner && mi_hsc_src iface == HsSrcFile
-                    && moduleUnit owner == homeUnitAsUnit (hsc_home_unit current)
-                    && mi_iface_hash (mi_final_exts iface) /= fingerprint0) (refuseHome owner)
-                selected <- case lookupHpt (hsc_HPT current) name of
-                  Nothing -> pure home
-                  Just previous -> do
-                    unless (sameWorldCellHome previous home) (refuseHome owner)
-                    pure home {hm_linkable=hm_linkable previous}
-                pure (hscUpdateHPT (\table -> addToHpt table name selected) current,
-                  Map.insert name (PhaseInstalledOrdinaryHome selected) known)
-          (validated,selectedHomes) <- case phase of
-            CheckedModuleFrontend _ -> foldM restoreExecution (restored,sourceHomes) (Map.toAscList executionHomes)
-            _ -> pure (restored,sourceHomes)
+                        _ -> refuseHome ("source_kind." ++ phaseLabel phase) owner
+          selectedHomes <- foldM classifySourceDependent admittedHomes (Set.toAscList sourceDependentOwners)
           forM_ (eltsHpt (hsc_HPT validated)) $ \home ->
             when (moduleName (mi_module (hm_iface home)) `Map.notMember` selectedHomes
-                && mi_hsc_src (hm_iface home) /= HsSrcFile) (refuseHome (mi_module (hm_iface home)))
+                && mi_hsc_src (hm_iface home) /= HsSrcFile) (refuseHome ("unselected_boot." ++ phaseLabel phase) (mi_module (hm_iface home)))
           let directOrdinary summary = Set.fromList
                 [mkModule (homeUnitAsUnit (hsc_home_unit validated)) (unLoc imp)
                   | (_,imp) <- ms_textual_imps summary]
