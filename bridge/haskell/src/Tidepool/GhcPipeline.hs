@@ -7314,9 +7314,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           forM_ (eltsHpt (hsc_HPT settled)) $ \home ->
             when (moduleName (mi_module (hm_iface home)) `Map.notMember` selectedHomes
                 && mi_hsc_src (hm_iface home) /= HsSrcFile) (refuseHome ("unselected_boot." ++ phaseLabel phase) (mi_module (hm_iface home)))
-          let directOrdinary summary = Set.fromList
-                [mkModule (homeUnitAsUnit (hsc_home_unit settled)) (unLoc imp)
-                  | (_,imp) <- ms_textual_imps summary]
+          let directOrdinary summary = sourceImportOwners (summary {ms_srcimps=[]})
               imports = case phase of
                 MakeModuleFrontend summary -> directOrdinary summary
                 CheckedModuleFrontend summary -> directOrdinary summary
