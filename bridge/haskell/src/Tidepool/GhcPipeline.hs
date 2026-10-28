@@ -321,7 +321,7 @@ import Tidepool.DependencyEvidence
   , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencyEvidence )
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
-  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, mergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
+  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, mergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
   , ExactInterfaceOperations, exactInterfaceOperations
   , readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaces, selectVerifiedValueInterfaces
   , CheckedValueImportAuthority, noCheckedValueImports, checkedValueImportAuthorityFromVerified
@@ -3337,7 +3337,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
     WorldObservationSource {} -> pure initialBase
     WorldCellNameSource {} -> pure initialBase
   priorInputs <- case operation of
-    WorldCellSource _ _ (WorldCellPrefix _ (PrefixHomeInterfaces _ captures) _ _ _ _ _ _) _ _ _ -> pure captures
+    WorldCellSource _ _ (WorldCellPrefix _ homes _ _ _ _ _ _) _ _ _ -> pure (prefixHydratedInputs homes)
     _ -> pure emptyHydratedInterfaceClosure
   (operandOwner,operandProjection) <- liftIO (hydrateWorldCellOperand priorInputs initial operand)
   operandImports <- either fail pure (checkedValueImportAuthorityFromCaptures
@@ -3670,7 +3670,8 @@ worldCellPrefixOriginalSummaries (WorldCellPrefix _ _ graph _ _ _ _ _) =
   [summary | ModuleNode _ summary <- mgModSummaries' graph]
 
 worldCellPrefixLexicalOwners :: HscEnv -> WorldCellPrefix -> IO WorldPrefixLexicalOwners
-worldCellPrefixLexicalOwners environment prefix@(WorldCellPrefix _ (PrefixHomeInterfaces homes _) _ _ _ _ _ _) = do
+worldCellPrefixLexicalOwners environment prefix@(WorldCellPrefix _ prefixHomes _ _ _ _ _ _) = do
+  let homes = prefixHomeTable prefixHomes
   owners <- forM (worldCellPrefixOriginalSummaries prefix) $ \summary -> do
     let owner = ms_mod summary
     home <- maybe (throwIO WorldCellCorrupt) pure (lookupHpt homes (moduleName owner))
@@ -3687,7 +3688,8 @@ worldCellPrefixLexicalOwners environment prefix@(WorldCellPrefix _ (PrefixHomeIn
 -- Staged values stay in the demand scope until an Original actually uses them;
 -- retaining such an interface never adds it to the lexical source graph.
 restoreWorldCellPrefixHomes :: HscEnv -> WorldCellPrefix -> IO HscEnv
-restoreWorldCellPrefixHomes environment (WorldCellPrefix _ (PrefixHomeInterfaces homes _) _ _ _ _ _ _) = do
+restoreWorldCellPrefixHomes environment (WorldCellPrefix _ prefixHomes _ _ _ _ _ _) = do
+  let homes = prefixHomeTable prefixHomes
   ready <- foldM restore environment (eltsHpt homes)
   pure ready
   where
@@ -3721,7 +3723,8 @@ restoreWorldCellPrefixFor views observation basis summary environment prefix = d
 worldCellPrefixLexicalDemand :: SourceGraphObservation -> WorldImportBasis -> ModSummary -> HscEnv -> WorldCellPrefix
   -> IO (Maybe (CapturedInterfaceInputs,LexicalInstallInputs))
 worldCellPrefixLexicalDemand observation@(SourceGraphObservation observedGraph _) basis summary ready
-    (WorldCellPrefix _ (PrefixHomeInterfaces _ captured) graph _ _ _ _ _) = do
+    (WorldCellPrefix _ prefixHomes graph _ _ _ _ _) = do
+  let captured = prefixHydratedInputs prefixHomes
   lexical <- either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure
     (worldImportBasisLexicalFor observedGraph basis)
   let physicalArtifacts = Map.fromList
@@ -3786,7 +3789,8 @@ worldCellPrefixLexicalDemand observation@(SourceGraphObservation observedGraph _
 
 restoreWorldCellPrefixForPhase :: CycleInterfaceViews -> SourceGraphObservation -> WorldImportBasis -> ModSummary
   -> WorldCellPrefix -> PhaseHomeAuthority -> IO (PhaseHomeAuthority,HydratedExactInterfaces)
-restoreWorldCellPrefixForPhase views observation basis summary prefix@(WorldCellPrefix _ (PrefixHomeInterfaces _ captured) _ _ _ _ _ _) authority = do
+restoreWorldCellPrefixForPhase views observation basis summary prefix@(WorldCellPrefix _ prefixHomes _ _ _ _ _ _) authority = do
+  let captured = prefixHydratedInputs prefixHomes
   support <- restoreCompletedInterfaceInputsForPhase authority captured
   advanced <- advancePhaseHomeAuthority authority support
   demand <- worldCellPrefixLexicalDemand observation basis summary (phaEnvironment advanced) prefix
@@ -3806,7 +3810,8 @@ restoreWorldCellPrefixForPhase views observation basis summary prefix@(WorldCell
 -- paths or buffers owned by an earlier stage's disposable source directory.
 retainWorldCellOriginal :: PreparedPipelineResult -> WorldCompilerCompletion -> PrefixHomeInterfaces -> ModuleGraph -> PlannedDeclaration
   -> IO (PrefixHomeInterfaces,ModuleGraph)
-retainWorldCellOriginal prepared completion (PrefixHomeInterfaces homes previousInputs) graph planned = do
+retainWorldCellOriginal prepared completion previousHomes graph planned = do
+  let previousInputs = prefixHydratedInputs previousHomes
   previousCaptured <- either throwIO pure (hydratedClosureAsCapturedInputs previousInputs)
   -- The finalized producer supplies immutable bytes. Retention below selects
   -- the successful phase's actual HMI, including GHC's tied SOURCE details.
@@ -3858,12 +3863,10 @@ retainWorldCellOriginal prepared completion (PrefixHomeInterfaces homes previous
     [artifact | product' <- verifiedInterfaceProducts captured, let (artifact,_) = verifiedExactInterface product'] allInputs)
   installed <- retainPhaseSelectedInterfaceInputs environment
     (worldCellSelectedInterfaces (worldCompilerCompletionInputs completion)) selectedClosure
-  let closedHomes = foldr
-        (\(_,home) table -> addToHpt table (moduleName (mi_module (hm_iface home))) home)
-        emptyHomePackageTable (hydratedExactInterfaces installed)
-  pure (PrefixHomeInterfaces closedHomes (hydratedExactInputs installed),mkModuleGraph (mgModSummaries' graph ++ added))
+  pure (CompletedPrefixHomes installed,mkModuleGraph (mgModSummaries' graph ++ added))
   where
     environment = prHscEnv (pprPipelineResult prepared)
+    homes = prefixHomeTable previousHomes
     completed = mgModSummaries' (hsc_mod_graph environment)
     prior = mgModSummaries' graph
     nodes = Map.fromList [(mkNodeKey node,node) | node <- completed ++ prior]
@@ -7206,6 +7209,15 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     else home {hm_linkable=hm_linkable previous})
                 _ -> refuseHome ("source_kind." ++ phaseLabel phase) owner
         issuePhaseHomeAuthority completed phase environment = do
+          forM_ (case pepRegime plan of
+              WorldPhaseEnvironment world -> case wmpOperation world of
+                WorldCellSource _ _ (WorldCellPrefix _ (CompletedPrefixHomes selected) _ _ _ _ _ _) _ _ _ -> Just selected
+                _ -> Nothing
+              _ -> Nothing) $ \selected -> do
+            eligible <- hydratedOrdinaryInterfaces selected
+            forM_ eligible $ \(artifact,_) -> emitCount timing
+              ("phase_home.completed_prefix_missing." ++ phaseLabel phase ++ "." ++ exactUnit artifact ++ ":" ++ exactModule artifact)
+              (if isNothing (lookupHpt (hsc_HPT environment) (mkModuleName (exactModule artifact))) then 1 else 0)
           let authoritative = authoritativeHomesFor completed
           (restored,homes) <- foldM (restoreAuthoritativeHomeAndClassify phase)
             (environment,Map.empty) (Map.toAscList authoritative)
@@ -9365,7 +9377,17 @@ data HeldWorldCellAdmission = HeldWorldCellAdmission (IORef CompilerPhase)
 
 -- Private compiler facts from successfully completed earlier stages. They grant
 -- neither runtime values nor permission to publish a partial cell.
-data PrefixHomeInterfaces = PrefixHomeInterfaces HomePackageTable HydratedInterfaceClosure
+data PrefixHomeInterfaces = EmptyPrefixHomes | CompletedPrefixHomes HydratedExactInterfaces
+
+prefixHydratedInputs :: PrefixHomeInterfaces -> HydratedInterfaceClosure
+prefixHydratedInputs EmptyPrefixHomes = emptyHydratedInterfaceClosure
+prefixHydratedInputs (CompletedPrefixHomes selected) = hydratedExactInputs selected
+
+prefixHomeTable :: PrefixHomeInterfaces -> HomePackageTable
+prefixHomeTable EmptyPrefixHomes = emptyHomePackageTable
+prefixHomeTable (CompletedPrefixHomes selected) = foldr
+  (\(_,home) table -> addToHpt table (moduleName (mi_module (hm_iface home))) home)
+  emptyHomePackageTable (hydratedExactInterfaces selected)
 
 data WorldCellPrefix = WorldCellPrefix !Int PrefixHomeInterfaces ModuleGraph
   (Maybe WorldPrivateCompletion) [PlannedDeclarationInventory] (SegmentDemandScope WorldDemandBinding) [LocatedImport] WorldCellStageState
@@ -10074,8 +10096,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                               selected <- readIORef universe
                               basis <- heldWorldDemandScope selected timing world
                               inherited <- worldCellInheritedImports parserFlags facts (worldCellPrepareRecipe question)
-                              let emptyInputs = emptyHydratedInterfaceClosure
-                              prefix <- newIORef (WorldCellPrefix 0 (PrefixHomeInterfaces emptyHomePackageTable emptyInputs) (mkModuleGraph []) Nothing [] basis inherited WorldStagePending)
+                              prefix <- newIORef (WorldCellPrefix 0 EmptyPrefixHomes (mkModuleGraph []) Nothing [] basis inherited WorldStagePending)
                               pure (Right (HeldWorldCellAdmission phase
                                 (HeldWorldQueryBinding (worldInputsIdentity facts) issued) question plan grant executor prefix operand))
                     _ -> pure (Left WorldCellUnavailable)

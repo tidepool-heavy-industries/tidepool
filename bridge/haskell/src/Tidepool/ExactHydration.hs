@@ -20,7 +20,7 @@ module Tidepool.ExactHydration
   , PhaseHomeAuthority, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase
   , installCompletedInterfaceInputsForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, mergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs
   , advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase
-  , HydratedExactInterfaces, hydrateInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct
+  , HydratedExactInterfaces, hydrateInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct
   , exactHomeInstancesFor, withExactHomeInstances
   , CheckedValueImportAuthority
   , checkedValueOwner, noCheckedValueImports
@@ -2022,21 +2022,30 @@ requireSameHydrationIssuer original next =
 -- Session captures remain outside the ordinary roster regardless of their hash
 -- or module spelling.
 advancePhaseHomeAuthority :: PhaseHomeAuthority -> HydratedExactInterfaces -> IO PhaseHomeAuthority
-advancePhaseHomeAuthority authority selected@HydratedExactInterfaces {heiClosure=HydratedInterfaceClosure rows,heiPhaseHomes=homes} = do
+advancePhaseHomeAuthority authority selected = do
   requireSameHydrationIssuer (phaEnvironment authority) (heiEnvironment selected)
-  admitted <- foldM step (phaModuleHomes authority) (Map.toAscList rows)
+  ordinary <- hydratedOrdinaryInterfaces selected
+  let admitted = foldr (\(_,home) -> Map.insert (moduleName (mi_module (hm_iface home)))
+        (PhaseInstalledOrdinaryHome home)) (phaModuleHomes authority) ordinary
   pure authority {phaEnvironment=heiEnvironment selected,phaModuleHomes=admitted}
+
+-- A read-only projection of typed ordinary selections. This issues no phase
+-- preference: the compiler owner must admit a completed roster under its own
+-- current source and allocation guards. Captured Session products stay distinct.
+hydratedOrdinaryInterfaces :: HydratedExactInterfaces -> IO [(ExactIfaceArtifact,HomeModInfo)]
+hydratedOrdinaryInterfaces HydratedExactInterfaces {heiClosure=HydratedInterfaceClosure rows,heiPhaseHomes=homes} =
+  foldM step [] (Map.toAscList rows)
   where
-    step admitted (key,(VerifiedHydratedInterface _ compiler _ _,_)) = do
+    step selected (key,(VerifiedHydratedInterface artifact compiler _ _,_)) = do
       state <- maybe (throwIO (InterfaceHydratedHomeMissing key)) (pure . snd) (Map.lookup key homes)
       case (compiler,state) of
-        (OwnedHomeInterface (SessionHomeInterface _),_) -> pure admitted
-        (_,HydratedBootShadowed _) -> pure admitted
+        (OwnedHomeInterface (SessionHomeInterface _),_) -> pure selected
+        (_,HydratedBootShadowed _) -> pure selected
         (OwnedHomeInterface _,HydratedSelectedHome home) -> do
           unless (mi_hsc_src (hm_iface home) == HsSrcFile
               && mi_iface_hash (mi_final_exts (hm_iface home)) /= fingerprint0)
             (throwIO (InterfacePhaseHomeConflict key))
-          pure (Map.insert (moduleName (mi_module (hm_iface home))) (PhaseInstalledOrdinaryHome home) admitted)
+          pure ((artifact,home):selected)
         (UnownedThinHomeInterface _,_) -> throwIO (InterfaceUnownedThinHome key)
 
 -- Lexical installation and plugin changes preserve every actual HPT allocation.
