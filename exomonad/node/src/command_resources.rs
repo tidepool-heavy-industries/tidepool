@@ -6,7 +6,7 @@ pub use service::CommandResourceClient;
 
 use journal::{EventKind as JournalEvent, Journal};
 use parking_lot::Mutex;
-use queue::Queue;
+use queue::{CommandRequest, Queue};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -846,7 +846,10 @@ impl CommandResources {
                             Entry::new(CommandResourceStatus::Queued, Some(requested_bytes)),
                             true,
                         );
-                        state.queue.push(key, requested_bytes);
+                        state.queue.push(CommandRequest {
+                            key,
+                            requested_bytes,
+                        });
                     }
                 }
                 JournalEvent::CancellationRequested {
@@ -908,7 +911,10 @@ impl CommandResources {
                     });
                     state
                         .queue
-                        .recover_active(key, requested_bytes)
+                        .recover_active(CommandRequest {
+                            key,
+                            requested_bytes,
+                        })
                         .map_err(io_error)?;
                 }
                 JournalEvent::Started {
@@ -1442,7 +1448,10 @@ impl CommandResources {
             Entry::new(CommandResourceStatus::Queued, Some(bytes)),
             true,
         );
-        state.queue.push(key.clone(), bytes);
+        state.queue.push(CommandRequest {
+            key: key.clone(),
+            requested_bytes: bytes,
+        });
         self.admit_waiters(&mut state);
         Ok(state.entries[&key].current())
     }
@@ -1567,7 +1576,11 @@ impl CommandResources {
                 .values()
                 .fold(0u64, |sum, bytes| sum.saturating_add(*bytes)),
         );
-        while let Some((key, bytes)) = state.queue.next() {
+        while let Some(CommandRequest {
+            key,
+            requested_bytes: bytes,
+        }) = state.queue.next()
+        {
             if self.check_issuance(state, &key.producer).is_err() {
                 // Retired work remains in owner custody until retirement publishes its terminal event.
                 continue;

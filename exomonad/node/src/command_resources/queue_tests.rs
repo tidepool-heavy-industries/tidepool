@@ -6,39 +6,46 @@ fn key(name: &str) -> CommandKey {
     super::super::validate_key("run-actor", name).unwrap()
 }
 
+fn request(key: CommandKey, requested_bytes: u64) -> CommandRequest {
+    CommandRequest {
+        key,
+        requested_bytes,
+    }
+}
+
 #[test]
 fn protected_commands_progress_without_bypassing_general_fifo() {
     let mut queue = Queue::new(8, 2, 1);
-    queue.push(key("running"), 6);
-    assert_eq!(queue.next(), Some((key("running"), 6)));
-    queue.push(key("large"), 8);
-    queue.push(key("medium"), 2);
+    queue.push(request(key("running"), 6));
+    assert_eq!(queue.next(), Some(request(key("running"), 6)));
+    queue.push(request(key("large"), 8));
+    queue.push(request(key("medium"), 2));
     for name in ["small-a", "small-b", "small-c"] {
-        queue.push(key(name), 1);
+        queue.push(request(key(name), 1));
     }
-    assert_eq!(queue.next(), Some((key("small-a"), 1)));
-    assert_eq!(queue.next(), Some((key("small-b"), 1)));
+    assert_eq!(queue.next(), Some(request(key("small-a"), 1)));
+    assert_eq!(queue.next(), Some(request(key("small-b"), 1)));
     assert_eq!(queue.next(), None);
     queue.release(&key("running"));
-    assert_eq!(queue.next(), Some((key("large"), 8)));
+    assert_eq!(queue.next(), Some(request(key("large"), 8)));
     assert_eq!(queue.next(), None);
     queue.release(&key("small-a"));
-    assert_eq!(queue.next(), Some((key("small-c"), 1)));
+    assert_eq!(queue.next(), Some(request(key("small-c"), 1)));
     queue.release(&key("large"));
-    assert_eq!(queue.next(), Some((key("medium"), 2)));
+    assert_eq!(queue.next(), Some(request(key("medium"), 2)));
 }
 
 #[test]
 fn cancellation_releases_capacity_or_removes_waiting_work_once() {
     let mut queue = Queue::new(8, 0, 1);
-    queue.push(key("a"), 8);
-    queue.push(key("b"), 8);
-    queue.push(key("c"), 8);
-    assert_eq!(queue.next(), Some((key("a"), 8)));
+    queue.push(request(key("a"), 8));
+    queue.push(request(key("b"), 8));
+    queue.push(request(key("c"), 8));
+    assert_eq!(queue.next(), Some(request(key("a"), 8)));
     queue.release(&key("b"));
     queue.release(&key("a"));
     queue.release(&key("a"));
-    assert_eq!(queue.next(), Some((key("c"), 8)));
+    assert_eq!(queue.next(), Some(request(key("c"), 8)));
     assert_eq!(queue.next(), None);
 }
 
@@ -47,13 +54,15 @@ fn failed_recovery_keeps_the_queued_command_available() {
     let mut queue = Queue::new(2, 0, 0);
     let blocker = key("blocker");
     let recovering = key("recovering");
-    queue.push(blocker.clone(), 2);
-    assert_eq!(queue.next(), Some((blocker.clone(), 2)));
-    queue.push(recovering.clone(), 1);
+    queue.push(request(blocker.clone(), 2));
+    assert_eq!(queue.next(), Some(request(blocker.clone(), 2)));
+    queue.push(request(recovering.clone(), 1));
 
-    assert!(queue.recover_active(recovering.clone(), 1).is_err());
+    assert!(queue
+        .recover_active(request(recovering.clone(), 1))
+        .is_err());
     queue.release(&blocker);
-    assert_eq!(queue.next(), Some((recovering, 1)));
+    assert_eq!(queue.next(), Some(request(recovering, 1)));
 }
 
 #[test]
@@ -66,12 +75,12 @@ fn admission_and_recovery_histories_reserve_the_same_capacity() {
     ] {
         let active = key("shared-active");
         let mut admitted = Queue::new(general, protected, small);
-        admitted.push(active.clone(), active_bytes);
-        assert_eq!(admitted.next(), Some((active.clone(), active_bytes)));
+        admitted.push(request(active.clone(), active_bytes));
+        assert_eq!(admitted.next(), Some(request(active.clone(), active_bytes)));
 
         let mut recovered = Queue::new(general, protected, small);
         recovered
-            .recover_active(active.clone(), active_bytes)
+            .recover_active(request(active.clone(), active_bytes))
             .unwrap();
         assert_eq!(admitted.active, recovered.active);
         assert_eq!(admitted.general_used, recovered.general_used);
@@ -79,8 +88,8 @@ fn admission_and_recovery_histories_reserve_the_same_capacity() {
 
         for (name, bytes) in [("general", general), ("small", 1)] {
             let waiting = key(name);
-            admitted.push(waiting.clone(), bytes);
-            recovered.push(waiting, bytes);
+            admitted.push(request(waiting.clone(), bytes));
+            recovered.push(request(waiting, bytes));
         }
         for _ in 0..3 {
             assert_eq!(admitted.next(), recovered.next());
@@ -371,7 +380,7 @@ fn check_queue_case(case: &QueueCase) -> Result<QueueCoverage, TestCaseError> {
         coverage.operations += 1;
         match *operation {
             QueueOp::Push(bytes) => {
-                queue.push(queue_key(id), bytes);
+                queue.push(request(queue_key(id), bytes));
                 ledger.push(id, bytes);
                 coverage.pushes += 1;
             }
@@ -380,7 +389,7 @@ fn check_queue_case(case: &QueueCase) -> Result<QueueCoverage, TestCaseError> {
                 let actual = queue.next();
                 prop_assert_eq!(
                     actual,
-                    expected.map(|(id, bytes, _)| (queue_key(id), bytes))
+                    expected.map(|(id, bytes, _)| request(queue_key(id), bytes))
                 );
                 if let Some((admitted, _, pool)) = expected {
                     coverage.admissions += 1;
@@ -421,7 +430,9 @@ fn check_queue_case(case: &QueueCase) -> Result<QueueCoverage, TestCaseError> {
                     (entry.id, entry.bytes, true)
                 };
                 let expected = ledger.reserve(target, bytes).is_some();
-                let actual = queue.recover_active(queue_key(target), bytes).is_ok();
+                let actual = queue
+                    .recover_active(request(queue_key(target), bytes))
+                    .is_ok();
                 prop_assert_eq!(actual, expected);
                 if is_waiting {
                     coverage.waiting_recoveries += 1;
@@ -442,7 +453,9 @@ fn check_queue_case(case: &QueueCase) -> Result<QueueCoverage, TestCaseError> {
                     (active.id, active.bytes, true)
                 };
                 let expected = ledger.reserve(target, bytes).is_some();
-                let actual = queue.recover_active(queue_key(target), bytes).is_ok();
+                let actual = queue
+                    .recover_active(request(queue_key(target), bytes))
+                    .is_ok();
                 prop_assert_eq!(actual, expected);
                 coverage.active_recovery_repeats += repeated as usize;
                 coverage.orphan_recoveries += (!repeated) as usize;
@@ -453,7 +466,7 @@ fn check_queue_case(case: &QueueCase) -> Result<QueueCoverage, TestCaseError> {
             QueueOp::RecoverOrphan(bytes) => {
                 coverage.recoveries += 1;
                 let expected = ledger.reserve(id, bytes).is_some();
-                let actual = queue.recover_active(queue_key(id), bytes).is_ok();
+                let actual = queue.recover_active(request(queue_key(id), bytes)).is_ok();
                 prop_assert_eq!(actual, expected);
                 coverage.orphan_recoveries += 1;
                 if !expected {
@@ -464,7 +477,7 @@ fn check_queue_case(case: &QueueCase) -> Result<QueueCoverage, TestCaseError> {
         let actual_waiting = queue
             .waiting
             .iter()
-            .map(|(key, bytes)| (queue_id(key), *bytes))
+            .map(|request| (queue_id(&request.key), request.requested_bytes))
             .collect::<Vec<_>>();
         let model_waiting = ledger
             .waiting
@@ -475,7 +488,7 @@ fn check_queue_case(case: &QueueCase) -> Result<QueueCoverage, TestCaseError> {
         let mut actual_active = queue
             .active
             .iter()
-            .map(|(key, (pool, bytes))| (queue_id(key), *pool, *bytes))
+            .map(|(key, allocation)| (queue_id(key), allocation.pool, allocation.reserved_bytes))
             .collect::<Vec<_>>();
         actual_active.sort_by_key(|(id, _, _)| *id);
         let mut model_active = ledger
@@ -539,10 +552,12 @@ fn combined_pool_capacity_does_not_saturate_before_subtracting_usage() {
     let mut queue = Queue::new(u64::MAX, u64::MAX, u64::MAX);
     let first = key("first");
     let second = key("second");
-    queue.recover_active(first.clone(), u64::MAX).unwrap();
-    queue.recover_active(second, u64::MAX).unwrap();
+    queue
+        .recover_active(request(first.clone(), u64::MAX))
+        .unwrap();
+    queue.recover_active(request(second, u64::MAX)).unwrap();
     queue.release(&first);
     let next = key("next");
-    queue.push(next.clone(), 1);
-    assert_eq!(queue.next(), Some((next, 1)));
+    queue.push(request(next.clone(), 1));
+    assert_eq!(queue.next(), Some(request(next, 1)));
 }

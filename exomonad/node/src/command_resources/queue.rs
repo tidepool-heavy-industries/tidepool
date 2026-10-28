@@ -7,11 +7,23 @@ pub(super) enum Pool {
     Protected,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CommandRequest {
+    pub(super) key: CommandKey,
+    pub(super) requested_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveAllocation {
+    pool: Pool,
+    reserved_bytes: u64,
+}
+
 /// One FIFO for general work, with an independent protected path for small jobs.
 /// Protected admission never consumes memory reserved for the general FIFO head.
 pub(super) struct Queue {
-    waiting: VecDeque<(CommandKey, u64)>,
-    active: HashMap<CommandKey, (Pool, u64)>,
+    waiting: VecDeque<CommandRequest>,
+    active: HashMap<CommandKey, ActiveAllocation>,
     general: u64,
     protected: u64,
     small: u64,
@@ -34,13 +46,17 @@ impl Queue {
         }
     }
 
-    pub(super) fn push(&mut self, key: CommandKey, bytes: u64) {
-        self.waiting.push_back((key, bytes));
+    pub(super) fn push(&mut self, request: CommandRequest) {
+        self.waiting.push_back(request);
     }
 
     /// Restore capacity already owned by an allocation found on disk.
     /// Failed recovery leaves any matching waiter available for later admission.
-    pub(super) fn recover_active(&mut self, key: CommandKey, bytes: u64) -> Result<(), String> {
+    pub(super) fn recover_active(&mut self, request: CommandRequest) -> Result<(), String> {
+        let CommandRequest {
+            key,
+            requested_bytes: bytes,
+        } = request;
         if self.active.contains_key(&key) {
             return Ok(());
         }
@@ -52,12 +68,18 @@ impl Queue {
             } else {
                 return Err("recovered command allocations exceed configured capacity".into());
             };
-        self.waiting.retain(|(waiting, _)| waiting != &key);
+        self.waiting.retain(|request| request.key != key);
         match pool {
             Pool::Protected => self.protected_used += bytes,
             Pool::General => self.general_used += bytes,
         }
-        self.active.insert(key, (pool, bytes));
+        self.active.insert(
+            key,
+            ActiveAllocation {
+                pool,
+                reserved_bytes: bytes,
+            },
+        );
         Ok(())
     }
 
@@ -65,39 +87,46 @@ impl Queue {
         self.retained_custody = bytes;
     }
 
-    pub(super) fn next(&mut self) -> Option<(CommandKey, u64)> {
+    pub(super) fn next(&mut self) -> Option<CommandRequest> {
         let remaining = (u128::from(self.general) + u128::from(self.protected))
             .saturating_sub(u128::from(self.general_used) + u128::from(self.protected_used))
             .saturating_sub(u128::from(self.retained_custody));
-        let protected = self.waiting.iter().position(|(_, bytes)| {
-            u128::from(*bytes) <= remaining
-                && *bytes <= self.small
-                && *bytes <= self.protected - self.protected_used
+        let protected = self.waiting.iter().position(|request| {
+            u128::from(request.requested_bytes) <= remaining
+                && request.requested_bytes <= self.small
+                && request.requested_bytes <= self.protected - self.protected_used
         });
         let (position, pool) = if let Some(position) = protected {
             (position, Pool::Protected)
-        } else if u128::from(self.waiting.front()?.1) <= remaining
-            && self.waiting.front()?.1 <= self.general - self.general_used
+        } else if u128::from(self.waiting.front()?.requested_bytes) <= remaining
+            && self.waiting.front()?.requested_bytes <= self.general - self.general_used
         {
             (0, Pool::General)
         } else {
             return None;
         };
-        let (key, bytes) = self.waiting.remove(position)?;
+        let request = self.waiting.remove(position)?;
+        let bytes = request.requested_bytes;
         match pool {
             Pool::General => self.general_used += bytes,
             Pool::Protected => self.protected_used += bytes,
         }
-        self.active.insert(key.clone(), (pool, bytes));
-        Some((key, bytes))
+        self.active.insert(
+            request.key.clone(),
+            ActiveAllocation {
+                pool,
+                reserved_bytes: bytes,
+            },
+        );
+        Some(request)
     }
 
     pub(super) fn release(&mut self, key: &CommandKey) {
-        self.waiting.retain(|(waiting, _)| waiting != key);
-        if let Some((pool, bytes)) = self.active.remove(key) {
-            match pool {
-                Pool::General => self.general_used -= bytes,
-                Pool::Protected => self.protected_used -= bytes,
+        self.waiting.retain(|request| &request.key != key);
+        if let Some(allocation) = self.active.remove(key) {
+            match allocation.pool {
+                Pool::General => self.general_used -= allocation.reserved_bytes,
+                Pool::Protected => self.protected_used -= allocation.reserved_bytes,
             }
         }
     }
