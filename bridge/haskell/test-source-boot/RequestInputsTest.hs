@@ -3026,6 +3026,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   else line | line <- lines operandTemplate]
             forM_ [("plain",packetPath,facts,""),("source",sourcePath,sourceFacts,"import CanonicalPartialConsumer\n")] $
               \(label,selectedPath,selectedFacts,imports) -> runScope (pure ()) $ \compiler -> do
+                hPutStrLn stderr ("carried operand source control starting: " ++ label ++ "-" ++ alias)
                 reference <- scopedEnsureWorld compiler (ExactInputsRequest (worldInputsIdentity selectedFacts)
                   (CompleteExactInputs selectedPath)) >>= requireReady
                 let directory = sourceRoot </> (label ++ "-" ++ alias)
@@ -3105,6 +3106,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
             memoOwner <- newExactInputOwner
             memoFacts <- readWorldInputsWithOwner memoOwner memoPath
             runScope (pure ()) $ \compiler -> do
+              hPutStrLn stderr "carried source memo control starting"
               memoReference <- scopedEnsureWorld compiler
                 (ExactInputsRequest (worldInputsIdentity memoFacts) (CompleteExactInputs memoPath)) >>= requireReady
               let source = unlines ["import CarriedFreshSource", "retainedMemo value = freshCall value"
@@ -3140,6 +3142,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
           authoredOwner <- newExactInputOwner
           authoredFacts <- readWorldInputsWithOwner authoredOwner authoredPath
           runScope (pure ()) $ \compiler -> do
+            hPutStrLn stderr "carried authored-source refusal control starting"
             authoredReference <- scopedEnsureWorld compiler
               (ExactInputsRequest (worldInputsIdentity authoredFacts) (CompleteExactInputs authoredPath)) >>= requireReady
             (refused,sourceDiagnostics) <- captureDiagnostics $ try $ compileDeclaration compiler authoredFacts authoredReference
@@ -3150,7 +3153,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     || (case sourceFailureDiagnostics failure of Just _ -> True; _ -> False)
                 , "Could not find module" `isInfixOf` sourceDiagnostics
                 , "CanonicalPartialFacadeAgain" `isInfixOf` sourceDiagnostics -> pure ()
-                | otherwise -> throwIO (failure :: SomeException)
+                | otherwise -> hPutStrLn stderr sourceDiagnostics >> throwIO (failure :: SomeException)
               Right _ -> fail "newly authored import silently reused the source-less carried interface"
         when (fixtureCase == MixedBashInputsCase) $ do
           libraryFiles <- captureWorldSourceFiles libraryRoot libraryRoot
