@@ -191,14 +191,14 @@ import Tidepool.Timing (readSummaryTimingEnabled, withValidationTiming, TaskAtte
 import Tidepool.CompilerExecution (compilerExecutionGrant, withCompilerExecutor, runCompilerTasksWithAttempt)
 import Tidepool.CompilerProducts (prepareCompilerProjectionContext, prepareOriginalProductsWithCacheAndReuse, retainTypeInterfaceCaptures
   , newPreparedOriginalInterfaceArtifactsWithPrior, writeCertifiedSegmentProducts, withStagedOriginalBindings, StagedProductFailure(..)
-  , bindWorldStageInputs, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
+  , bindWorldStageInputs, withWorldStageBindings, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
   , withWorldStageInputs, stageWorldProducts, pendingWorldNative, completeWorldProducts
   , admitCurrentOriginalProducts, preparedCurrentOriginalInventory, currentOriginalGroupMetadata
   , lookupStageGroupMetadata, selectStageGroupMetadata
   , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts, certifiedSourceOriginals
   , stagedOriginalExternalDemand, stagedOriginalReference, stagedOriginalBinders, preparedProductInventory)
 import Tidepool.OriginalProductRoots (PriorOriginalExternalDemand(..))
-import Tidepool.ExecutionProjection (ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes)
+import Tidepool.ExecutionProjection (ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
 import Tidepool.ExecutionEncode (moduleProductInput)
 import Tidepool.StageNativeInventory (NativeInventoryError(..))
 import Tidepool.ConstructorIdentity (issuedConstructorIdentity)
@@ -2881,7 +2881,16 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   uses = allUses (tcg_dus (prTargetTcGblEnv pipeline))
                   bindings = pprOriginalBindings prepared
                   references = pprOriginalReferences prepared
-                  core = concatMap (cg_binds . finalizedTidyGuts) (Map.elems (pprFinalizedModules prepared))
+                  targetOwner = tcg_mod (prTargetTcGblEnv pipeline)
+              targetFinalized <- maybe (fail "literal Bash lost its finalized target") pure
+                (Map.lookup (moduleName targetOwner) (pprFinalizedModules prepared))
+              let core = cg_binds (finalizedTidyGuts targetFinalized)
+                  coreBindings = flattenBinds core
+              coreRoot <- case [varName binder | (binder,_) <- coreBindings
+                  , nameModule_maybe (varName binder) == Just targetOwner
+                  , occNameString (nameOccName (varName binder)) == "retainedLiteral"] of
+                [name] -> pure name
+                _ -> fail "literal Bash finalized target lost its unique authored export"
               -- Lowering registers the exact recipe Names even when ordinary
               -- optimization later replaces the calls with helpers or bodies.
               forM_ [("Tidepool.QQ.Bash","bash"),("Tidepool.Command.Types","bashCommand"),("Tidepool.Data.Text","pack")] $ \(owner,occurrence) -> do
@@ -2893,13 +2902,40 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   [name] | name `elemNameSet` uses -> pure ()
                   _ -> fail ("literal Bash lowering lost its exact recipe type use: " ++ owner ++ "." ++ occurrence)
               let commandOwner = mkModule (stringToUnit "main") (mkModuleName "Tidepool.Command.Types")
-                  commandNames = Set.fromList [varName identifier | (_,body) <- flattenBinds core
-                    , identifier <- nonDetEltsUniqSet (exprSomeFreeVars isId body)
-                    , nameModule_maybe (varName identifier) == Just commandOwner]
-                  boundCommands = Map.keysSet (Map.filter ((== "Tidepool.Command.Types") . symbolModule) bindings)
-              unless (commandNames == boundCommands)
-                (fail ("literal Bash optimized Core and native command references disagree; actual="
-                  ++ show (take 32 (Map.elems bindings)) ++ "; final-core=" ++ take 8192 (showSDocUnsafe (ppr core))))
+                  coreReferences = Map.fromList [(varName binder,
+                    map varName (nonDetEltsUniqSet (exprSomeFreeVars isId body))) | (binder,body) <- coreBindings]
+                  reachableCore seen [] = seen
+                  reachableCore seen (name:pending)
+                    | name `Set.member` seen = reachableCore seen pending
+                    | otherwise = reachableCore (Set.insert name seen)
+                        (Map.findWithDefault [] name coreReferences ++ pending)
+                  commandNames = Set.filter ((== Just commandOwner) . nameModule_maybe)
+                    (reachableCore Set.empty [coreRoot])
+                  boundCommands = Map.keysSet (Map.filter (\identity -> symbolUnit identity == "main"
+                    && symbolModule identity == "Tidepool.Command.Types") bindings)
+                  showNames = show . map (occNameString . nameOccName) . Set.toAscList
+              stage <- maybe (fail "literal Bash lost its compiled World stage") pure
+                (completedCompilerWorldStage completed)
+              inputs <- bindWorldStageInputs stage Nothing
+              selectedCommands <- withWorldStageCompilation inputs $ \current _ _ -> do
+                let currentOwner = tcg_mod (prTargetTcGblEnv (pprPipelineResult current))
+                    modules = pprModules current
+                unless (currentOwner == targetOwner && map pmModule modules == [targetOwner])
+                  (fail "literal Bash selected reference oracle requires its single actual target module")
+                baseContext <- prepareCompilerProjectionContext current Map.empty currentOwner "retainedLiteral" [] Nothing
+                context <- withWorldStageBindings inputs baseContext
+                roots <- either (fail . show) pure (preparedTopIdentities modules)
+                unless (projectionEntry context `elem` roots)
+                  (fail "literal Bash prepared target lost its authored export root")
+                pure (Set.fromList [varName identifier | identifier <- preparedTargetReferences context modules
+                  , nameModule_maybe (varName identifier) == Just commandOwner])
+              unless (not (Set.null selectedCommands) && commandNames == selectedCommands)
+                (fail ("literal Bash optimized Core and selected native command references disagree; core="
+                  ++ showNames commandNames ++ "; selected=" ++ showNames selectedCommands
+                  ++ "; final-core=" ++ take 8192 (showSDocUnsafe (ppr core))))
+              unless (selectedCommands `Set.isSubsetOf` boundCommands)
+                (fail ("literal Bash selected command references lack native input custody: "
+                  ++ showNames (selectedCommands `Set.difference` boundCommands)))
               forM_ (Map.toList bindings) $ \(name,identity) ->
                 case (Map.lookup identity references,nameModule_maybe name >>= worldOriginalReferenceFor facts) of
                   (Just actual,Just expected) | actual == expected -> pure ()
