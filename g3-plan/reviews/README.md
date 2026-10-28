@@ -128,3 +128,16 @@ An exact source citation must identify an existing definition on the recorded
 revision. Label new types/signatures as proposals, and inspect their real issuer
 and consumer before calling a snippet verified. This applies to reviewer and
 implementer equally; agreement is not a substitute for source evidence.
+
+[Dedicated-session teardown review boundary](astra/checkpoint-teardown-review-questions.md)
+separates the bounded checkpoint capture/disposal repair from the proposed
+residency transport and autonomous teardown extension, including the newly traced
+distinct-session replacement history.
+
+[Current critical-path review dispatch](astra/critical-path-review-dispatch.md)
+records exact immutable bases/candidates, review artifacts, and priority questions
+for Argon; worker working trees may contain newer unreviewed repairs.
+
+[Supplemental review and joined checkpoint](astra/supplemental-review-join.md)
+records exact worker/join revisions, independent reviews, deletion status and
+executed versus pending checks for the seven mechanical parcels.
