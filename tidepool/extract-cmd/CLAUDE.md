@@ -141,6 +141,8 @@ refuse. An uncertain replacement retains that namespace and its actual enclosing
 acceptance grants together. Disposing the failure retries exact child retirement;
 if reap remains unconfirmed, the unresolved owner and grants stay retained for
 process lifetime rather than authorizing capacity reuse.
+Confirmed retirement after boot refusal still preserves the primary error,
+independent checked scratch failures and the exact no-live-child cleanup owner.
 
 Requests and transaction acquisition declare `CompileWorkload::Foreground` or
 `Preparation`. Existing calls default to foreground. Required root installation

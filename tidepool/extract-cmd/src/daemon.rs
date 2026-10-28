@@ -4101,7 +4101,7 @@ pub(crate) struct BuildProductsNamespace {
     empty_namespaces: std::collections::BTreeSet<std::path::PathBuf>,
 }
 
-/// Scratch still owned after a pre-child failure and failed checked cleanup.
+/// Scratch still owned after failed checked cleanup with no live child.
 /// There is no child that can write these paths; dropping retries only this
 /// exact retained owner's cleanup, while the error keeps its prior failures.
 pub struct RetainedCompilerScratch(BuildProductsNamespace);
@@ -4845,28 +4845,48 @@ impl Worker {
             .and_then(|bytes| source.check_boot(&bytes, &worker_instance))
             {
                 Ok(receipt) => worker.package_boot = Some(receipt),
-                Err(error) => {
-                    let retirement = worker.abort();
-                    if matches!(
-                        &retirement.worker,
-                        crate::CompilerWorkerRetirement::WaitUnconfirmed(_)
-                    ) {
-                        return Err(FrontendError::UnconfirmedWorkers {
-                            retained: RetainedDaemonWorkers::new(vec![QuarantinedSlot {
-                                worker,
-                                retirement,
-                                _resource_permit: None,
-                                _admission_permit: None,
-                                prior: Some(Box::new(FrontendError::Io(error))),
-                            }]),
-                            prior: None,
-                        });
-                    }
-                    return Err(FrontendError::Io(error));
-                }
+                Err(error) => return Err(worker.fail_boot(error)),
             }
         }
         Ok(worker)
+    }
+
+    /// Keep boot refusal, exact process retirement and scratch settlement
+    /// separate. A reaped child may still leave paths owned for cleanup retry.
+    fn fail_boot(mut self, primary: io::Error) -> FrontendError {
+        let retirement = self.abort();
+        match retirement.worker {
+            crate::CompilerWorkerRetirement::WaitUnconfirmed(_) => {
+                FrontendError::UnconfirmedWorkers {
+                    retained: RetainedDaemonWorkers::new(vec![QuarantinedSlot {
+                        worker: self,
+                        retirement,
+                        _resource_permit: None,
+                        _admission_permit: None,
+                        prior: Some(Box::new(FrontendError::Io(primary))),
+                    }]),
+                    prior: None,
+                }
+            }
+            crate::CompilerWorkerRetirement::Reaped(status) => {
+                let (failures, retained) = match self.build_products_namespace.cleanup_checked() {
+                    Ok(()) => (Vec::new(), None),
+                    Err(failures) => (
+                        failures,
+                        Some(RetainedCompilerScratch(
+                            self.build_products_namespace.take(),
+                        )),
+                    ),
+                };
+                FrontendError::WorkerBoot {
+                    primary,
+                    status,
+                    termination: retirement.termination,
+                    failures,
+                    retained,
+                }
+            }
+        }
     }
 
     /// A slot may retain its warm disk products only after its former child
@@ -6201,6 +6221,77 @@ mod tests {
     }
 
     #[test]
+    fn reaped_boot_refusal_retains_primary_cleanup_failures_and_retry_owner() {
+        for obstructed in [false, true] {
+            let (_directory, mut previous, owned, response) = scratch_failure_fixture();
+            fs::remove_file(&owned).unwrap();
+            fs::create_dir(&owned).unwrap();
+            fs::write(owned.join("product"), "clean control").unwrap();
+            previous.shutdown_for_rotation().unwrap();
+            let prepared = PreparedWorker::for_test(build_products_fixture().to_owned()).unwrap();
+            let mut replacement = Worker::spawn_in_namespace(
+                &prepared,
+                &mut previous.build_products_namespace,
+                None,
+                None,
+            )
+            .unwrap();
+            drop(previous);
+            let expected_status = if obstructed {
+                // Keep allocation valid through replacement creation. The
+                // independent obstruction arises only after the child owns it.
+                fs::remove_dir_all(&owned).unwrap();
+                fs::write(&owned, "owned scratch obstruction").unwrap();
+                replacement.child.kill().unwrap();
+                Some(replacement.child.wait().unwrap())
+            } else {
+                None
+            };
+            // Test the boot-failure settlement owner, without fabricating a
+            // package-source authority or claiming a rooted boot executed.
+            let failure = replacement.fail_boot(io::Error::from_raw_os_error(libc::EPROTO));
+            let FrontendError::WorkerBoot {
+                primary,
+                status,
+                failures,
+                retained,
+                ..
+            } = failure
+            else {
+                panic!("confirmed reap must remain distinct from boot and scratch failures");
+            };
+            assert_eq!(primary.raw_os_error(), Some(libc::EPROTO));
+            if let Some(expected_status) = expected_status {
+                assert_eq!(status, expected_status);
+            }
+            assert!(
+                !response.is_empty(),
+                "the original producer completed before replacement"
+            );
+            if obstructed {
+                assert_eq!(failures.len(), 1);
+                assert_eq!(failures[0].path, owned);
+                assert_eq!(
+                    failures[0].phase,
+                    crate::frontend::ScratchCleanupPhase::Products
+                );
+                let mut retained = retained.expect("the exact failed cleanup owner must return");
+                assert_eq!(
+                    fs::read_to_string(&owned).unwrap(),
+                    "owned scratch obstruction"
+                );
+                fs::remove_file(&owned).unwrap();
+                retained.0.cleanup_checked().unwrap();
+                assert!(!owned.exists());
+            } else {
+                assert!(failures.is_empty());
+                assert!(retained.is_none());
+                assert!(!owned.exists());
+            }
+        }
+    }
+
+    #[test]
     fn replacement_owns_ancestor_products_before_uncertain_settlement() {
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("Expr.hs");
@@ -6243,11 +6334,17 @@ mod tests {
             unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) },
             pid as libc::pid_t
         );
-        let retirement = replacement.abort();
-        assert!(matches!(retirement.worker,
+        let failure = replacement.fail_boot(io::Error::from_raw_os_error(libc::EPROTO));
+        let FrontendError::UnconfirmedWorkers { retained, .. } = &failure else {
+            panic!("unconfirmed boot disposal must retain the actual worker");
+        };
+        assert_eq!(retained.workers.len(), 1);
+        assert!(matches!(retained.workers[0].retirement.worker,
             crate::CompilerWorkerRetirement::WaitUnconfirmed(ref cause)
                 if cause.raw_os_error == Some(libc::ECHILD)));
-        drop(replacement);
+        assert!(matches!(retained.workers[0].prior.as_deref(),
+            Some(FrontendError::Io(cause)) if cause.raw_os_error() == Some(libc::EPROTO)));
+        drop(failure);
         assert_eq!(fs::read_to_string(&product).unwrap(), "replacement");
         assert!(Path::new(&original[0]).join("Expr.hi").is_file());
     }

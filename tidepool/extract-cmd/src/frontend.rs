@@ -1514,6 +1514,13 @@ pub enum FrontendError {
         failures: Vec<ScratchCleanupFailure>,
         retained: crate::daemon::RetainedCompilerScratch,
     },
+    WorkerBoot {
+        primary: io::Error,
+        status: std::process::ExitStatus,
+        termination: Result<(), crate::endpoint::CompilerIoCause>,
+        failures: Vec<ScratchCleanupFailure>,
+        retained: Option<crate::daemon::RetainedCompilerScratch>,
+    },
     UnconfirmedWorkers {
         retained: crate::daemon::RetainedDaemonWorkers,
         prior: Option<Box<FrontendError>>,
@@ -1569,6 +1576,16 @@ impl FrontendError {
                     scratch_failures(scratch)
                 },
             }),
+            Self::WorkerBoot {
+                status, failures, ..
+            } => Some(CompilerFrontendCloseReport {
+                worker: CompilerWorkerRetirement::Reaped(*status),
+                scratch: if failures.is_empty() {
+                    CompilerScratchRetirement::Confirmed
+                } else {
+                    scratch_failures(failures)
+                },
+            }),
             Self::WorkerWait(cause) => Some(CompilerFrontendCloseReport {
                 worker: CompilerWorkerRetirement::WaitUnconfirmed(CompilerIoCause::from(cause)),
                 scratch: CompilerScratchRetirement::NotObserved,
@@ -1598,6 +1615,8 @@ impl std::fmt::Display for FrontendError {
             Self::WorkerWait(error) => write!(f, "compiler worker wait unconfirmed: {error}"),
             Self::UnstartedWorker { primary, failures, retained } => write!(f,
                 "compiler worker did not start: {primary}; scratch cleanup unconfirmed: {failures:?}; retained: {retained:?}"),
+            Self::WorkerBoot { primary, status, termination, failures, retained } => write!(f,
+                "compiler boot failed: {primary}; worker reaped with status {status}; termination: {termination:?}; scratch cleanup failures: {failures:?}; retained: {retained:?}"),
             Self::UnconfirmedWorkers { retained, prior } => write!(f,
                 "compiler daemon retains unconfirmed worker retirement: {retained:?}; earlier: {prior:?}"),
             Self::WorkerClose { status, scratch } => write!(f, "compiler worker reaped with status {status}; scratch cleanup failures: {scratch:?}"),
