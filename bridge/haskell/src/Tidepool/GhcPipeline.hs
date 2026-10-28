@@ -321,7 +321,7 @@ import Tidepool.DependencyEvidence
   , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencyEvidence )
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
-  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
+  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, mergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
   , ExactInterfaceOperations, exactInterfaceOperations
   , readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaces, selectVerifiedValueInterfaces
   , CheckedValueImportAuthority, noCheckedValueImports, checkedValueImportAuthorityFromVerified
@@ -3527,6 +3527,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
       (pending,recovery,WorldSourceSelection sourceSelection imports completedImports _ _,sourceImports) <- completeDependencies
       traceStage "dependencies-completed" []
       selectedInterfaces <- liftIO (readIORef accumulated)
+      selectedPhase <- liftIO (bindHydratedInterfacePhase (worldResolvedSelectedPhase resolved) final)
       let selectedTypeArtifacts = nub [worldTypeEntryArtifact entry
             | entry <- worldResolvedTypes resolved ++ worldImportEntries completedImports
                 ++ maybe [] verifiedWorldDeclarationTypeInputs verifiedDeclaration
@@ -3540,9 +3541,13 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
       frozenDependencies <- liftIO (traverse freezeDependencyBasis dependencyBasis)
       pure (CompletedWorldCompilerResult result recovery guard
         (WorldCompilerCompletion
-          (WorldCellInputs (worldResolvedGenerations resolved) (worldResolvedReferences resolved)
-            sourceImports imports sourceSelection roots
-            selectedInterfaces selectedTypes frozenDependencies)
+          WorldCellInputs
+            { worldCellRetainedGenerations=worldResolvedGenerations resolved
+            , worldCellCompilerInputReferences=worldResolvedReferences resolved
+            , worldCellImportCompletion=sourceImports,worldCellExactImports=imports
+            , worldCellSourceSelection=sourceSelection,worldCellSourceRootAliases=roots
+            , worldCellHydratedInterfaces=selectedInterfaces,worldCellSelectedInterfaces=selectedPhase
+            , worldCellSelectedTypeInterfaces=selectedTypes,worldCellDependencyBasis=frozenDependencies }
           pending original) Nothing)
     WorldCellNameSource {} -> do
       checked <- runStage CheckedEnvironment
@@ -3851,7 +3856,8 @@ retainWorldCellOriginal prepared completion (PrefixHomeInterfaces homes previous
   captured <- either throwIO pure (selectCapturedInterfaceOwners allCaptured retainedOwners)
   selectedClosure <- either throwIO pure (selectHydratedInterfaceInputs
     [artifact | product' <- verifiedInterfaceProducts captured, let (artifact,_) = verifiedExactInterface product'] allInputs)
-  installed <- retainInstalledInterfaceInputs environment selectedClosure
+  installed <- retainPhaseSelectedInterfaceInputs environment
+    (worldCellSelectedInterfaces (worldCompilerCompletionInputs completion)) selectedClosure
   let closedHomes = foldr
         (\(_,home) table -> addToHpt table (moduleName (mi_module (hm_iface home))) home)
         emptyHomePackageTable (hydratedExactInterfaces installed)
@@ -4107,6 +4113,7 @@ data AcquiredWorldTargetInputs = AcquiredWorldTargetInputs
 data WorldCellResolvedInputs = WorldCellResolvedInputs
   { worldResolvedAcquired :: AcquiredWorldTargetInputs
   , worldResolvedAliases :: CompletedValueAliases
+  , worldResolvedSelectedPhase :: HydratedExactInterfaces
   }
 
 worldResolvedTypes :: WorldCellResolvedInputs -> [WorldTypeClosureEntry]
@@ -4138,13 +4145,14 @@ worldResolvedReferences resolved = map reference (awtiBindings acquired)
       WorldCellInputReference (WorldPriorInput producer (fromIntegral consumer)) name symbol variable scope generation
         (SHA256.hash (snd (capturedSessionInterface capture)))
 
-resolveWorldTargetAliases :: AcquiredWorldTargetInputs -> HydratedExactInterfaces -> IO WorldCellResolvedInputs
-resolveWorldTargetAliases acquired selected = do
+resolveWorldTargetAliases :: AcquiredWorldTargetInputs -> HydratedExactInterfaces -> HydratedExactInterfaces -> IO WorldCellResolvedInputs
+resolveWorldTargetAliases acquired selected phase = do
   let requested = [(name,worldDemandSymbol binding,worldDemandArtifact binding)
         | (name,binding) <- awtiBindings acquired,worldNeedsAlias binding]
   aliases <- hydrateCompletedValueAliases requested selected >>= either reject pure
   pure WorldCellResolvedInputs
-    { worldResolvedAcquired=acquired {awtiHydratedInterfaces=selected},worldResolvedAliases=aliases }
+    { worldResolvedAcquired=acquired {awtiHydratedInterfaces=selected},worldResolvedAliases=aliases
+    , worldResolvedSelectedPhase=phase }
   where
     reject reason = emitWorldAcquisitionRejection "world value phase binding" "<target input projection>" reason
       >> throwIO WorldCellCorrupt
@@ -4832,23 +4840,24 @@ afterLoadPhaseEnvironment plan admitted authority = case pepRegime plan of
     liftIO (requireSourceObservation observation graph)
     sourceAuthority <- liftIO (advancePhaseAuthorityEnvironment authority
       ((phaEnvironment authority) {hsc_mod_graph=graph}))
-    prefixAuthority <- case wmpOperation world of
+    (prefixAuthority,prefixSupport) <- case wmpOperation world of
       WorldCellSource _ _ prefix _ _ _ -> do
         summary <- case [current | ModuleNode _ current <- mgModSummaries' graph
             ,ms_mod_name current == wmpTarget world,ms_hsc_src current == HsSrcFile] of
           [current] -> pure current
           _ -> liftIO (throwIO WorldCellCorrupt)
-        fst <$> liftIO (restoreWorldCellPrefixForPhase (wmpViews world) (wmpObservation world) (wmpImportBasis world) summary prefix sourceAuthority)
-      WorldObservationSource {} -> pure sourceAuthority
-      WorldCellNameSource {} -> pure sourceAuthority
-    (importAuthority,_) <- liftIO (restoreWorldImportBasisForPhase (wmpViews world) (wmpObservation world)
+        (selected,support) <- liftIO (restoreWorldCellPrefixForPhase (wmpViews world) (wmpObservation world) (wmpImportBasis world) summary prefix sourceAuthority)
+        pure (selected,[support])
+      WorldObservationSource {} -> pure (sourceAuthority,[])
+      WorldCellNameSource {} -> pure (sourceAuthority,[])
+    (importAuthority,importSupport) <- liftIO (restoreWorldImportBasisForPhase (wmpViews world) (wmpObservation world)
       (wmpImportHydrated world) (wmpOperandImports world) (wmpImportBasis world) prefixAuthority)
-    (operandAuthority,_) <- liftIO (restoreWorldCellOperandForPhase
+    (operandAuthority,operandSupport) <- liftIO (restoreWorldCellOperandForPhase
       (wmpViews world) (wmpObservation world) (wmpOperand world) importAuthority)
     setSession (phaEnvironment operandAuthority)
     acquired <- liftIO (readIORef (wmpAcquired world))
     forM_ acquired $ \_ -> do
-      (selected,resolved) <- liftIO (resolveWorldModuleInputs world operandAuthority admitted)
+      (selected,resolved) <- liftIO (resolveWorldModuleInputs world operandAuthority (prefixSupport ++ (importSupport : operandSupport)) admitted)
       settled <- liftIO (advancePhaseAuthorityEnvironment selected (installRetainedUnfoldingsPlugin
         (extendRetainedContext (Map.keysSet (worldResolvedGenerations resolved)) (wmpPolicy world)) (phaEnvironment selected)))
       setSession (phaEnvironment settled)
@@ -5074,18 +5083,20 @@ beforeSessionModulePhase plan finalizedProducts authority modSum =
 beforeWorldModulePhase :: WorldPhasePlan result -> Map.Map (String,String) CanonicalInterfaceAdmission
   -> PhaseHomeAuthority -> ModSummary -> Ghc ()
 beforeWorldModulePhase plan admitted authority summary = do
-  prefixAuthority <- case wmpOperation plan of
-    WorldCellSource _ _ prefix _ _ _ -> fst <$> liftIO
-      (restoreWorldCellPrefixForPhase (wmpViews plan) (wmpObservation plan) (wmpImportBasis plan) summary prefix authority)
-    WorldObservationSource {} -> pure authority
-    WorldCellNameSource {} -> pure authority
-  (importAuthority,_) <- liftIO (restoreWorldImportBasisForPhase (wmpViews plan) (wmpObservation plan)
+  (prefixAuthority,prefixSupport) <- case wmpOperation plan of
+    WorldCellSource _ _ prefix _ _ _ -> do
+      (selected,support) <- liftIO
+        (restoreWorldCellPrefixForPhase (wmpViews plan) (wmpObservation plan) (wmpImportBasis plan) summary prefix authority)
+      pure (selected,[support])
+    WorldObservationSource {} -> pure (authority,[])
+    WorldCellNameSource {} -> pure (authority,[])
+  (importAuthority,importSupport) <- liftIO (restoreWorldImportBasisForPhase (wmpViews plan) (wmpObservation plan)
     (wmpImportHydrated plan) (wmpOperandImports plan) (wmpImportBasis plan) prefixAuthority)
-  (operandAuthority,_) <- liftIO (restoreWorldCellOperandForPhase
+  (operandAuthority,operandSupport) <- liftIO (restoreWorldCellOperandForPhase
     (wmpViews plan) (wmpObservation plan) (wmpOperand plan) importAuthority)
   setSession (phaEnvironment operandAuthority)
   when (ms_mod_name summary == wmpTarget plan) $ do
-    (selected,resolved) <- liftIO (resolveWorldModuleInputs plan operandAuthority admitted)
+    (selected,resolved) <- liftIO (resolveWorldModuleInputs plan operandAuthority (prefixSupport ++ (importSupport : operandSupport)) admitted)
     settled <- liftIO (advancePhaseAuthorityEnvironment selected (installRetainedUnfoldingsPlugin
       (extendRetainedContext (Map.keysSet (worldResolvedGenerations resolved)) (wmpPolicy plan)) (phaEnvironment selected)))
     setSession (phaEnvironment settled)
@@ -5098,9 +5109,9 @@ translateHeldWorldInputFailure path (WorldInputsFailure cause detail) = do
     [("stage",LogText "import-refused"),("target",LogText path),("detail",LogText detail)]
   throwIO (case cause of WorldInputsUnavailable -> WorldCellUnavailable; WorldInputsCorrupt -> WorldCellCorrupt)
 
-resolveWorldModuleInputs :: WorldPhasePlan result -> PhaseHomeAuthority
+resolveWorldModuleInputs :: WorldPhasePlan result -> PhaseHomeAuthority -> [HydratedExactInterfaces]
   -> Map.Map (String,String) CanonicalInterfaceAdmission -> IO (PhaseHomeAuthority,WorldCellResolvedInputs)
-resolveWorldModuleInputs plan authority admitted = do
+resolveWorldModuleInputs plan authority support admitted = do
   let environment = phaEnvironment authority
       inputAnnotation = case operation of
         WorldCellSource {} -> Nothing
@@ -5159,7 +5170,8 @@ resolveWorldModuleInputs plan authority admitted = do
     >>= either (throwIO . InterfaceCapturedSelectionFailure) pure
   settled <- advancePhaseAuthorityEnvironment selectedAuthority (installedLexicalEnvironment installed)
   bound <- bindHydratedInterfacePhase selected (phaEnvironment settled)
-  resolved <- resolveWorldTargetAliases acquired bound
+  phase <- mergeHydratedInterfacePhases (phaEnvironment settled) (bound:support)
+  resolved <- resolveWorldTargetAliases acquired bound phase
   writeIORef acquiredRef (Just (worldResolvedAcquired resolved))
   writeIORef resolvedRef (Just resolved)
   pure (settled,resolved)
@@ -9559,6 +9571,7 @@ data WorldCellInputs = WorldCellInputs
   -- They retain no lease and grant no source identity or filesystem authority.
   , worldCellSourceRootAliases :: [FilePath]
   , worldCellHydratedInterfaces :: HydratedInterfaceClosure
+  , worldCellSelectedInterfaces :: HydratedExactInterfaces
   , worldCellSelectedTypeInterfaces :: HydratedInterfaceClosure
   , worldCellDependencyBasis :: Maybe FrozenDependencyBasis
   }

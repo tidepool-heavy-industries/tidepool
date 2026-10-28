@@ -18,7 +18,7 @@ module Tidepool.ExactHydration
   , hydrateExactScope, hydrateOriginalInterfaces, exactInterfaceSummary
   , HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, selectHydratedInterfaceInputs, hydratedInterfaceProducts, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, admitCheckedValueInterface, admitCheckedValueInputs, closureSelectionInputs
   , PhaseHomeAuthority, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase
-  , installCompletedInterfaceInputsForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase
+  , installCompletedInterfaceInputsForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, mergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs
   , advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase
   , HydratedExactInterfaces, hydrateInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct
   , exactHomeInstancesFor, withExactHomeInstances
@@ -1951,6 +1951,60 @@ bindHydratedInterfacePhase previous@HydratedExactInterfaces {heiClosure=closure@
             unless (expectedDetails == presentDetails) (throwIO (InterfacePhaseHomeConflict key))
         pure (artifact,HydratedSelectedHome present)) rows
   pure HydratedExactInterfaces {heiEnvironment=environment,heiClosure=closure,heiPhaseHomes=selected}
+
+-- Compose only already-issued selections in one settled environment. Custody
+-- aliases merge through their existing authenticator; selection comes from the
+-- bound handles rather than a fresh projection from the HPT.
+mergeHydratedInterfacePhases :: HscEnv -> [HydratedExactInterfaces] -> IO HydratedExactInterfaces
+mergeHydratedInterfacePhases environment selections = do
+  bound <- mapM (`bindHydratedInterfacePhase` environment) selections
+  closure@(HydratedInterfaceClosure rows) <- either throwIO pure
+    (mergeHydratedInterfaceClosures (map hydratedExactInputs bound))
+  -- Every shared row now names the same actual installed allocation.
+  let selected = Map.unions (map heiPhaseHomes bound)
+  homes <- Map.traverseWithKey (\key (VerifiedHydratedInterface artifact _ _ _,_) -> do
+    (_,state) <- maybe (throwIO (InterfaceHydratedHomeMissing key)) pure (Map.lookup key selected)
+    pure (artifact,state)) rows
+  pure HydratedExactInterfaces {heiEnvironment=environment,heiClosure=closure,heiPhaseHomes=homes}
+
+-- Imported products retain their actual selected phase allocation. Newly
+-- completed rows still pass the strict installed-allocation owner, so this
+-- transition neither installs a missing home nor authorizes a new details knot.
+retainPhaseSelectedInterfaceInputs :: HscEnv -> HydratedExactInterfaces -> HydratedInterfaceClosure
+  -> IO HydratedExactInterfaces
+retainPhaseSelectedInterfaceInputs environment previous closure@(HydratedInterfaceClosure rows) = do
+  bound <- bindHydratedInterfacePhase previous environment
+  let HydratedInterfaceClosure priorRows = hydratedExactInputs bound
+      imported = Map.restrictKeys rows (Map.keysSet priorRows)
+      fresh = Map.withoutKeys rows (Map.keysSet priorRows)
+      issuer = (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment))
+  -- Completion can issue a new receiving alias while retaining old aliases.
+  -- Authenticate that alias with its actual completion owner, and borrow using
+  -- the prior handle's own issued alias.
+  _ <- either throwIO pure (selectCapturedInterfaceInputs (closureSelectionInputs closure)
+    [artifact | (VerifiedHydratedInterface artifact _ _ _,_) <- Map.elems imported])
+  importedHomes <- Map.traverseWithKey (\key (VerifiedHydratedInterface artifact compiler body actualIssuer,_) -> do
+    unless (actualIssuer == issuer) (throwIO InterfaceNameCacheMismatch)
+    (priorArtifact,state) <- maybe (throwIO (InterfaceHydratedHomeMissing key)) pure
+      (Map.lookup key (heiPhaseHomes bound))
+    (verified,_) <- either (const (throwIO (InterfaceInputSelectionMismatch key))) pure
+      (hydratedInterfaceProduct bound priorArtifact)
+    unless (sameExactInterfaceIdentity priorArtifact artifact && verifiedExactInterfaceBody verified == body)
+      (throwIO (InterfaceInputConflict key))
+    let compatible = case (verified,compiler) of
+          (VerifiedExactInterface _ (CompletedHomeInterface previousOwner) _ _,OwnedHomeInterface currentOwner)
+            | sameCompletedInterfaceOwner previousOwner currentOwner -> True
+          (VerifiedExactInterface _ (CompletedHomeInterface HydratedOriginalInterface{}) _ _,
+            OwnedHomeInterface FinalizedHomeInterface{}) -> True
+          _ -> False
+    unless compatible (throwIO (InterfaceCompletedOwnerConflict key))
+    pure (artifact,state)) imported
+  retained <- bindHydratedInterfacePhase HydratedExactInterfaces
+    {heiEnvironment=environment,heiClosure=HydratedInterfaceClosure imported,heiPhaseHomes=importedHomes} environment
+  completed <- retainInstalledInterfaceInputs environment (HydratedInterfaceClosure fresh)
+  pure HydratedExactInterfaces
+    { heiEnvironment=environment,heiClosure=closure
+    , heiPhaseHomes=Map.union (heiPhaseHomes retained) (heiPhaseHomes completed) }
 
 sameInterfaceMetadata :: HomeModInfo -> HomeModInfo -> Bool
 sameInterfaceMetadata expected actual =
