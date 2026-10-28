@@ -104,14 +104,15 @@ import GHC.Unit.Finder (initFinderCache, addModuleToFinder)
 import GHC.Unit.Finder.Types (FinderCache(..))
 import GHC.Unit.Module (mkModule, mkModuleName, moduleUnit)
 import GHC.Unit.Module.Location (ml_hi_file)
-import GHC.Unit.Types (stringToUnit, GenWithIsBoot(..))
+import GHC.Unit.Types (stringToUnit, unitString, GenWithIsBoot(..))
 import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
 import Tidepool.Binders (analyzeCellWithFlags, cellPlanPrologue, prologueImports, analyzeOrderedCellWithFlags, BoundBinder(..)
   , CellSourcePlan(..), CellAnalysisItem(..), TurnKind(..), StmtBinders(..), cellInferenceSegments
   , prepareTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentSource, preparedTypedSegmentOperations
   , preparedTypedSegmentTemplate, preparedTypedSegmentLineOffset, preparedTypedSegmentImports)
 import Tidepool.DependencyEvidence
-  ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..) )
+  ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..)
+  , DependencyImport(..), DependencyQualifier(..) )
 import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifact(..), hydrateExactScope
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
   , generatedTypedSegmentRecipeWithImportRendering, hydratedExactInterfaces, hydratedInterfaceProduct
@@ -2718,6 +2719,11 @@ data BashInputOutcome = BashInputAccepted | BashInputUnsupported
   | BashInputUnrootedRefused
   deriving (Eq)
 
+data BashRecipeReceiptExpectation
+  = SelectedPhysicalRecipeReceipt
+  | FreshRecipePhysicalTextReceipt
+  | FreshRecipeSourcelessTextReceipt
+
 worldCarriedImportFixture :: CarriedImportFixtureCase -> IO ()
 worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
   bracket (newIORef []) (\owners -> readIORef owners >>= mapM_ hClose) $ \handles -> do
@@ -3313,6 +3319,158 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   let (expected,_,_) = canonicalInterfaceInput proof
                   unless (exactSha256 artifact == exactSha256 expected && artifactSha256 body == exactSha256 artifact)
                     (fail "World TYPE receipt changed its authenticated bytes")
+              inspectRecipeReceipt first expectedScope expectation selected completed = do
+                let selectedNames = case expectation of
+                      SelectedPhysicalRecipeReceipt -> map fst recipeSources
+                      _ -> ["Tidepool.Data.Text"]
+                    physical = case expectation of
+                      SelectedPhysicalRecipeReceipt -> selectedNames
+                      FreshRecipePhysicalTextReceipt -> selectedNames
+                      FreshRecipeSourcelessTextReceipt -> []
+                    sourceless = case expectation of
+                      FreshRecipeSourcelessTextReceipt -> selectedNames
+                      _ -> []
+                    targetImport = case expectation of
+                      SelectedPhysicalRecipeReceipt -> last facadeNames
+                      _ -> "Tidepool.QQ.Bash"
+                completion <- maybe (fail "Bash recipe lost its completed World receipt") pure
+                  (completedCompilerWorldCompletion completed)
+                let inputs = worldCompilerCompletionInputs completion
+                    sourceRows = maybe [] selectedOriginalRows (worldCellSourceSelection inputs)
+                    sourceKeys = [key | (key,_,_,_) <- sourceRows]
+                    imports = worldCellExactImports inputs
+                    types = worldCellTypeInterfaces inputs
+                    typeKeys = [(exactUnit artifact,exactModule artifact) | (artifact,_) <- types]
+                    expectedTypes = Map.fromList [((exactUnit artifact,exactModule artifact),artifact)
+                      | (artifact,_,_) <- scopeInterfaces expectedScope]
+                    prepared = completedCompilerResult completed
+                    target = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
+                    targetKey = (unitString (moduleUnit target),moduleNameString (moduleName target),False)
+                    targetEdges = [edge | (owner,edges) <- imports,owner == targetKey,edge <- edges]
+                    recipeEdges = [(owner,sort edges) | (owner,edges) <- imports
+                      , let (unit,name,_) = owner,unit == "main",name `elem` map fst recipeSources]
+                    references = pprOriginalReferences prepared
+                    selectedEvidence = maybe [] (dependencyModules . selectedOriginalEvidence) (worldCellSourceSelection inputs)
+                    freshEvidence = preparedFreshDependencies prepared
+                    freshModules = dependencyModules freshEvidence
+                    ownerKey node = (dependencyModuleUnit node,dependencyModuleName node,dependencyModuleBoot node)
+                    moduleFacts nodes = sort
+                      [(if ownerKey node == targetKey then Nothing else Just (ownerKey node),sort
+                        [(dependencyImportQualifier edge,dependencyImportName edge,dependencyImportBoot edge
+                          ,dependencyImportSelected edge) | edge <- dependencyModuleImports node])
+                      | node <- nodes,dependencyModuleUnit node == "main"
+                      , dependencyModuleName node `elem` (moduleNameString (moduleName target) : map fst recipeSources)]
+                    requireModule domain nodes name = case [node | node <- nodes,ownerKey node == ("main",name,False)] of
+                      [node] -> pure node
+                      actual -> fail ("Bash receipt lacks unique module; domain=" ++ domain ++ "; owner=main:" ++ name
+                        ++ "; actual=" ++ show (map ownerKey actual))
+                    requireExactEdge owner edge = do
+                      let actual = [row | (key,rows) <- imports,key == ("main",owner,False),row <- rows]
+                      unless (edge `elem` actual) (fail ("Bash receipt lacks exact carried edge; owner=main:" ++ owner
+                        ++ "; expected=" ++ show edge ++ "; actual=" ++ show actual))
+                    requireSourceEdge domain nodes owner child qualifier = do
+                      source <- requireModule domain nodes owner
+                      destination <- requireModule domain nodes child
+                      let actual = [edge | edge <- dependencyModuleImports source
+                            , dependencyImportQualifier edge == qualifier,dependencyImportName edge == child
+                            , not (dependencyImportBoot edge)]
+                      unless (case actual of
+                          [edge] -> dependencyImportSelected edge == Just (dependencyModuleSource destination)
+                          _ -> False)
+                        (fail ("Bash receipt lacks physical source edge; domain=" ++ domain ++ "; owner=main:" ++ owner
+                          ++ "; child=main:" ++ child ++ "; destination=" ++ show (dependencyModuleSource destination)
+                          ++ "; actual=" ++ show [(dependencyImportQualifier edge,dependencyImportName edge
+                            ,dependencyImportBoot edge,dependencyImportSelected edge) | edge <- actual]))
+                    recipeQualifier child = do
+                      proof <- maybe (fail "shipped QQ recipe lacks its genuine canonical proof") pure
+                        (Map.lookup ("main","Tidepool.QQ.Bash") (scopeModuleInterfaceProofs scope))
+                      declared <- maybe (fail "shipped QQ recipe lacks canonical imports") pure (canonicalSourceImports proof)
+                      case [qualifier | (qualifier,name,False,Just "main") <- declared,name == child] of
+                        [qualifier] -> pure qualifier
+                        _ -> fail ("shipped QQ recipe lacks unique ordinary main-unit child: " ++ child)
+                    requireFreshBytes name path = do
+                      node <- requireModule "fresh-source" freshModules name
+                      shipped <- maybe (fail ("Bash fixture lacks shipped source bytes: " ++ path)) pure
+                        (lookup (BS8.pack path) libraryFiles)
+                      proof <- maybe (fail ("shipped Bash source lacks its canonical proof: " ++ name)) pure
+                        (Map.lookup ("main",name) (scopeModuleInterfaceProofs scope))
+                      let actual = [dependencySourceSha256 source | source <- dependencySources freshEvidence
+                            , dependencySourcePath source == dependencyModuleSource node]
+                      unless (actual == [digest shipped] && digest shipped == canonicalSourceSha256 proof)
+                        (fail ("Bash fresh-source receipt changed source bytes; owner=main:" ++ name
+                          ++ "; actual=" ++ show actual))
+                unless (length sourceKeys == Set.size (Set.fromList sourceKeys)
+                    && all (\name -> ("main",name) `elem` sourceKeys) physical
+                    && all (\name -> ("main",name) `notElem` sourceKeys) sourceless)
+                  (fail "Bash recipe changed its physical/source-less source receipt")
+                forM_ sourceRows $ \row@(key,_,_,_) -> do
+                  proof <- maybe (fail "Bash source receipt gained an unauthenticated owner") pure
+                    (Map.lookup key (scopeModuleInterfaceProofs expectedScope))
+                  let (artifact,_,_) = canonicalInterfaceInput proof
+                  unless (row == (key,canonicalCertificateSha256 proof,exactSha256 artifact,canonicalSourceSha256 proof))
+                    (fail "Bash source receipt changed its exact Original association")
+                commandQualifier <- recipeQualifier "Tidepool.Command.Types"
+                textQualifier <- recipeQualifier "Tidepool.Data.Text"
+                case expectation of
+                  SelectedPhysicalRecipeReceipt -> do
+                    requireExactEdge (moduleNameString (moduleName target)) (DependencyUnqualified,targetImport,False,"main")
+                    requireSourceEdge "selected-physical" selectedEvidence "Tidepool.QQ.Bash" "Tidepool.Command.Types" commandQualifier
+                    requireSourceEdge "selected-physical" selectedEvidence "Tidepool.QQ.Bash" "Tidepool.Data.Text" textQualifier
+                    unless (all ((/= ("main","Tidepool.QQ.Bash",False)) . fst) imports
+                        && all ((/= ("main","Tidepool.QQ.Bash",False)) . ownerKey) freshModules)
+                      (fail "Bash selected-physical QQ leaked into exact-import or fresh-source receipt")
+                  _ -> do
+                    requireSourceEdge "fresh-source" freshModules (moduleNameString (moduleName target)) targetImport DependencyUnqualified
+                    requireSourceEdge "fresh-source" freshModules "Tidepool.QQ.Bash" "Tidepool.Command.Types" commandQualifier
+                    requireExactEdge "Tidepool.QQ.Bash" (textQualifier,"Tidepool.Data.Text",False,"main")
+                    requireFreshBytes "Tidepool.QQ.Bash" "Tidepool/QQ/Bash.hs"
+                    requireFreshBytes "Tidepool.Command.Types" "Tidepool/Command/Types.hs"
+                    unless (all (\name -> ("main",name) `notElem` sourceKeys) ["Tidepool.QQ.Bash","Tidepool.Command.Types"]
+                        && all (\(_,name,_,_) -> name /= "Tidepool.Command.Types")
+                          [edge | (key,edges) <- imports,key == ("main","Tidepool.QQ.Bash",False),edge <- edges]
+                        && all (\edge -> dependencyImportName edge /= "Tidepool.Data.Text")
+                          [edge | node <- freshModules,ownerKey node == ("main","Tidepool.QQ.Bash",False)
+                            ,edge <- dependencyModuleImports node])
+                      (fail "Bash fresh/selected recipe edge leaked into the wrong receipt domain")
+                forM_ physical $ \name -> void (requireModule "selected-physical" selectedEvidence name)
+                forM_ sourceless $ \name -> unless
+                  (all ((/= ("main",name,False)) . ownerKey) selectedEvidence
+                    && all ((/= ("main",name,False)) . ownerKey) freshModules)
+                  (fail ("Bash source-less selected input gained a physical module receipt: main:" ++ name))
+                unless (length typeKeys == Set.size (Set.fromList typeKeys)
+                    && all (\name -> ("main",name) `elem` typeKeys) selectedNames)
+                  (fail "Bash recipe lost its selected TYPE receipt")
+                forM_ types $ \(artifact,body) -> do
+                  expected <- maybe (fail "Bash TYPE receipt gained an unissued input owner") pure
+                    (Map.lookup (exactUnit artifact,exactModule artifact) expectedTypes)
+                  unless (exactSha256 artifact == exactSha256 expected
+                      && exactRequirements artifact == exactRequirements expected
+                      && artifactSha256 body == exactSha256 artifact)
+                    (fail "Bash TYPE receipt changed its authenticated bytes or requirements")
+                forM_ selectedNames $ \name -> do
+                  expected <- maybe (fail "Bash recipe lacks its selected Original input") pure
+                    (worldOriginalReferenceFor selected (actualOwner name))
+                  let actual = [reference | (symbol,reference) <- Map.toList references
+                        , symbolUnit symbol == "main",symbolModule symbol == T.pack name]
+                  unless (not (null actual) && all (== expected) actual)
+                    (fail "Bash completed native inputs changed their selected Original reference")
+                forM_ [name | (name,_) <- recipeSources,name `notElem` selectedNames] $ \name ->
+                  unless (all (\symbol -> symbolUnit symbol /= "main" || symbolModule symbol /= T.pack name)
+                      (Map.keys references))
+                    (fail "fresh Bash source acquired a prior native Original")
+                let exactImportReceipt = (sort targetEdges,sort recipeEdges)
+                    moduleReceipts = (moduleFacts selectedEvidence,moduleFacts freshModules)
+                    typeReceipt = sort [(exactUnit artifact,exactModule artifact,exactSha256 artifact,artifactSha256 body)
+                      | (artifact,body) <- types]
+                    receipt = (sort sourceRows,exactImportReceipt,moduleReceipts,typeReceipt,Map.toAscList references)
+                previous <- readIORef first
+                case previous of
+                  Nothing -> writeIORef first (Just receipt)
+                  Just expected -> unless (receipt == expected)
+                    (fail "Bash completed receipt changed across repeated resident invocations")
+              recipeSources = [("Tidepool.QQ.Bash","Tidepool/QQ/Bash.hs")
+                ,("Tidepool.Command.Types","Tidepool/Command/Types.hs")
+                ,("Tidepool.Data.Text","Tidepool/Data/Text.hs")]
               omittedLibrary = map (BS8.unpack . fst) libraryFiles
               quoted = "boundaryLiteral = [CanonicalPartialFacadeAgain.bash|$VAR `literal`|]"
               direct = "boundaryLiteral = [bash|$VAR `literal`|]"
@@ -3321,12 +3479,14 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               allSelected selected = forM_ ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"] $ \name ->
                 unless (isJust (worldOriginalReferenceFor selected (actualOwner name)))
                   (fail ("Bash control lost its selected Original premise: " ++ name))
-              check label context disk replacements extra expression expected inspect = do
+              check label context omitted replacements extra expression expected inspect =
+                checkWithReceipt label context omitted replacements extra expression expected inspect (\_ _ -> pure ())
+              checkWithReceipt label context omitted replacements extra expression expected inspect inspectReceipt = do
                 hPutStrLn stderr ("Bash input control starting: " ++ label)
                 let directory = rootB </> label
                 createDirectory directory
                 (inputPath,_) <- writeWorldCellAdmissionPacketEditingSources handles directory producer profile context
-                  (effectsFiles ++ extra) (if disk then [] else omittedLibrary) replacements
+                  (effectsFiles ++ extra) omitted replacements
                 selectedOwner <- newExactInputOwner
                 selected <- readWorldInputsWithOwner selectedOwner inputPath
                 inspect selected
@@ -3341,11 +3501,11 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
                       let caseLabel = "attempt-" ++ show iteration
                       void $ compileDeclarationWith (\completed -> do
-                        when (label == "reached-physical-child") (inspectParentReceipt completed)
-                        when disk $ do
+                        inspectReceipt selected completed
+                        unless (all (`elem` omitted) ["Tidepool/Command/Types.hs","Tidepool/Data/Text.hs"]) $ do
                           finder <- initFinderCache
                           let environment = (prHscEnv (pprPipelineResult (completedCompilerResult completed))) {hsc_FC=finder}
-                          forM_ ["Tidepool.Command.Types","Tidepool.Data.Text"] $ \name -> do
+                          forM_ [name | (name,path) <- recipeSources,name /= "Tidepool.QQ.Bash",path `notElem` omitted] $ \name -> do
                             found <- findImportedModule environment (mkModuleName name) NoPkgQual
                             case found of
                               Found location actual | actual == actualOwner name -> do
@@ -3386,7 +3546,9 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     (_,Right ()) -> fail ("Bash input control accepted its refused input: " ++ label)
                   hPutStrLn stderr ("Bash input control passed: " ++ label
                     ++ if expected == BashInputAccepted then " (first/repeated resident invocation)" else " (refused)")
-          check "carried-and-disk" carried True [] [] quoted BashInputAccepted allSelected
+          physicalReceipts <- newIORef Nothing
+          checkWithReceipt "carried-and-disk" carried [] [] [] quoted BashInputAccepted allSelected
+            (inspectRecipeReceipt physicalReceipts scope SelectedPhysicalRecipeReceipt)
           -- Ordinary exact selection deliberately omits one native owner;
           -- lexical/type closure cannot add it back. This capture is solely
           -- a negative control, not the positive publication's producer.
@@ -3399,33 +3561,48 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
             (_,negativeParcel) <- writeGenuineExecutionScopeWithContext (filter (/= name) nativeNames)
               [last facadeNames] rootA negativeCapture
             negativeLexical <- lexical [carriedLine] negativeParcel
-            forM_ [False,True] $ \disk -> do
-              let suffix = if disk then "-disk" else "-no-disk"
-              check ("missing-native-" ++ short ++ suffix) negativeLexical disk [] [] quoted (BashInputNativeRefused name) $ \selected ->
+            forM_ [("-no-disk",omittedLibrary),("-disk",[])] $ \(suffix,omitted) -> do
+              check ("missing-native-" ++ short ++ suffix) negativeLexical omitted [] [] quoted (BashInputNativeRefused name) $ \selected ->
                 unless (worldHasSelectedPrimary selected ("main",name)
                     && isNothing (worldOriginalReferenceFor selected (actualOwner name)))
                   (fail "ordinary exact Bash negative lost its TYPE-only premise")
               malformed <- omitBashTypePrimary rootB name carried
-              check ("missing-type-" ++ short ++ suffix) malformed disk [] [] quoted (BashInputTypeRefused name) $ \selected ->
+              check ("missing-type-" ++ short ++ suffix) malformed omitted [] [] quoted (BashInputTypeRefused name) $ \selected ->
                 unless (not (worldHasSelectedPrimary selected ("main",name)))
                   (fail "malformed TYPE control retained the omitted primary owner")
           emptyPath <- issueCodecFixturePacket rootB "world-context-blocks.cbor" (encode
             (TList [TString "TPCODECFIXTURE1",TString "world-context-blocks",TList [TBytes producer]]))
           emptyParcel <- BS.readFile emptyPath >>= lexical [directImport]
-          check "fresh-direct" emptyParcel True [] [] direct BashInputAccepted $ \selected ->
+          check "fresh-direct" emptyParcel [] [] [] direct BashInputAccepted $ \selected ->
             unless (not (any (\name -> worldHasSelectedPrimary selected ("main",name))
                 ["Tidepool.QQ.Bash","Tidepool.Command.Types","Tidepool.Data.Text"]))
               (fail "fresh Bash control borrowed a selected recipe")
-          (_,textParcel) <- writeGenuineExecutionScopeWithContext ["Tidepool.Data.Text"] [] rootA negativeCapture
+          (textScopePath,textParcel) <- writeGenuineExecutionScopeWithContext ["Tidepool.Data.Text"] [] rootA negativeCapture
+          textScope <- readExactScope textScopePath >>= either fail pure
           mixedText <- lexical [directImport] textParcel
-          check "fresh-quoter-command-selected-text" mixedText True [] [] direct BashInputAccepted $ \selected ->
+          physicalTextReceipts <- newIORef Nothing
+          checkWithReceipt "fresh-quoter-command-selected-text" mixedText [] [] [] direct BashInputAccepted (\selected ->
             unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text"))
                 && not (worldHasSelectedPrimary selected ("main","Tidepool.QQ.Bash"))
                 && not (worldHasSelectedPrimary selected ("main","Tidepool.Command.Types")))
-              (fail "mixed fresh/selected Bash control lost its exact provenance premise")
+              (fail "mixed fresh/selected Bash control lost its exact provenance premise"))
+            (inspectRecipeReceipt physicalTextReceipts textScope FreshRecipePhysicalTextReceipt)
+          textReceipts <- newIORef Nothing
+          checkWithReceipt "fresh-quoter-command-selected-text-sourceless" mixedText ["Tidepool/Data/Text.hs"] [] [] direct
+            BashInputAccepted (\selected -> do
+              unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text"))
+                  && not (worldHasSelectedPrimary selected ("main","Tidepool.QQ.Bash"))
+                  && not (worldHasSelectedPrimary selected ("main","Tidepool.Command.Types")))
+                (fail "source-less Text control lost its fresh/selected input premise")
+              let sources = worldSourceRoots (worldInputsSources selected)
+                  present path = any (Map.member path . worldSourceFiles) sources
+              unless (not (present "Tidepool/Data/Text.hs")
+                  && present "Tidepool/QQ/Bash.hs" && present "Tidepool/Command/Types.hs")
+                (fail "source-less Text control changed its actual selective source omission"))
+            (inspectRecipeReceipt textReceipts textScope FreshRecipeSourcelessTextReceipt)
           (_,textOnlyParcel) <- writeGenuineMetadataScopeWithContext ["Tidepool.Data.Text"] [] rootA negativeCapture
           mixedTextOnly <- lexical [directImport] textOnlyParcel
-          check "fresh-quoter-command-text-interface-only" mixedTextOnly True [] [] direct
+          check "fresh-quoter-command-text-interface-only" mixedTextOnly [] [] [] direct
             (BashInputNativeRefused "Tidepool.Data.Text") $ \selected ->
               unless (worldHasSelectedPrimary selected ("main","Tidepool.Data.Text")
                   && isNothing (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text"))
@@ -3434,7 +3611,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 (fail "mixed TYPE-only Text control lost its exact provenance premise")
           originalText <- maybe (fail "mixed Text drift control lacks its declared source") pure
             (lookup "Tidepool/Data/Text.hs" libraryFiles)
-          check "fresh-quoter-command-selected-text-drift" mixedText True
+          check "fresh-quoter-command-selected-text-drift" mixedText []
             [("Tidepool/Data/Text.hs",originalText <> "\n-- changed selected Text source\n")] [] direct
             (BashInputSourceRefused "Tidepool.Data.Text") $ \selected ->
               unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text")))
@@ -3450,25 +3627,25 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 (worldHasSelectedPrimary selected ("main","Tidepool.Duration")
                   && worldHasSelectedPrimary selected ("main","Tidepool.Effects.Core"))
                 (fail "paired World source control lacks selected physical parent and source-less child")
-          check "unrooted-physical-child" freshParentContext False []
+          check "unrooted-physical-child" freshParentContext omittedLibrary []
             [("FreshParent.hs",freshParentSource [childImport])]
             parentUse BashInputUnrootedRefused selectedChild
-          check "reached-physical-child" freshParentContext False []
+          checkWithReceipt "reached-physical-child" freshParentContext omittedLibrary []
             [("FreshParent.hs",freshParentSource [parentImport,childImport])]
-            parentUse BashInputAccepted selectedChild
-          check "local-shadowed-quoter" directCarried False [] []
+            parentUse BashInputAccepted selectedChild (\_ -> inspectParentReceipt)
+          check "local-shadowed-quoter" directCarried omittedLibrary [] []
             "boundaryLiteral = let bash = undefined in [bash|literal|]" BashInputUnsupported allSelected
           foreignContext <- lexical [carriedLine,"import qualified Foreign"] parcel
           let foreignSource = BS8.unlines
                 ["module Foreign (bash) where", "import Language.Haskell.TH.Quote (QuasiQuoter(..))"
                 ,"bash :: QuasiQuoter", "bash = QuasiQuoter deny deny deny deny"
                 ,"  where deny _ = fail \"foreign quoter must not execute\""]
-          check "foreign-quoter" foreignContext False [] [("Foreign.hs",foreignSource)]
+          check "foreign-quoter" foreignContext omittedLibrary [] [("Foreign.hs",foreignSource)]
             "boundaryLiteral = [Foreign.bash|literal|]" BashInputUnsupported allSelected
           forM_ [("command","Tidepool/Command/Types.hs","Tidepool.Command.Types"),("text","Tidepool/Data/Text.hs","Tidepool.Data.Text")] $ \(short,path,name) -> do
             originalBytes <- maybe (fail "shadow control lacks its declared source") pure
               (lookup (BS8.pack path) libraryFiles)
-            check ("shadowed-source-" ++ short) carried True
+            check ("shadowed-source-" ++ short) carried []
               [(BS8.pack path,originalBytes <> "\n-- changed captured source\n")] [] quoted (BashInputSourceRefused name) allSelected
   where
     requireReady (ExactInputsReady _ reference _) = pure reference
