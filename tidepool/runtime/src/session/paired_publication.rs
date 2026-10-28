@@ -818,7 +818,7 @@ impl PersistentSession {
             )
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let intent = Arc::new(FrozenWorldExecution {
-            owner_stamp: super::OwnerStamp::capture(self.admission_owner()),
+            owner_stamp: admission.owner_stamp(),
             library: lib.compile_view_identity,
             private_view: super::PublicationViewWitness::World {
                 key: world.private.base.key.clone(),

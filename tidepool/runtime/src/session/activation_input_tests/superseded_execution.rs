@@ -572,7 +572,16 @@ fn start_parked_return(
         })
         .unwrap();
     let checked = check_fixture_cell(resident, recipe, source, execution, 0);
-    let item = checked.checked.checked_item(0).unwrap();
+    let outcome = run_return_item(resident, &checked, 0);
+    (checked, suspended(outcome))
+}
+
+fn run_return_item(
+    resident: &mut TestSession,
+    checked: &CheckedFixtureCell,
+    index: usize,
+) -> ResidentOutcome {
+    let item = checked.checked.checked_item(index).unwrap();
     let admission = source_action(resident, |resident, _| {
         resident.admit_checked_item(checked.prefix.clone(), item)
     })
@@ -624,7 +633,7 @@ fn start_parked_return(
         TurnResult::Decl(_) => panic!("return fixture must execute"),
     })
     .unwrap();
-    (checked, suspended(outcome))
+    outcome
 }
 
 fn retire_return(
@@ -775,6 +784,146 @@ fn retired_checked_returns_preserve_results_and_discard_unpublished_captures() {
             successor_before
         );
     }
+    completed_observation_before_retired_return(false);
+    completed_observation_before_retired_return(true);
+    completed_observations_without_authored_writes();
+}
+
+fn completed_observations_without_authored_writes() {
+    let (_root, recipe, mut resident) = session(1953);
+    let execution = begin_fixture_execution(&mut resident);
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: execution.private_scope(),
+            ..resident.public_context()
+        })
+        .unwrap();
+    let checked = check_fixture_cell(
+        &mut resident,
+        &recipe,
+        "(40 :: Int)\n(41 :: Int)",
+        execution.clone(),
+        0,
+    );
+    for index in 0..2 {
+        assert!(matches!(
+            run_return_item(&mut resident, &checked, index),
+            ResidentOutcome::Completed { .. }
+        ));
+    }
+    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 2);
+    assert_eq!(execution.completed_values.lock().len(), 2);
+    assert_eq!(
+        execution.checked_progress(),
+        PrivateCheckedItemProgress::Completed
+    );
+    let before = resident.public_visibility_snapshot_in(resident.public_scope());
+    let proof = retire(&resident);
+    let settled = resident
+        .settle_superseded_private_execution(&execution, &proof)
+        .unwrap();
+    assert!(
+        matches!(settled, SupersededPrivateExecution::Empty { .. }),
+        "{settled:?}"
+    );
+    assert_eq!(
+        execution.checked_progress(),
+        PrivateCheckedItemProgress::Completed
+    );
+    assert!(execution.completed_values.lock().is_empty());
+    assert!(!resident
+        .state
+        .scope_tree()
+        .is_live(execution.private_scope()));
+    assert_eq!(
+        resident.public_visibility_snapshot_in(resident.public_scope()),
+        before
+    );
+}
+
+fn completed_observation_before_retired_return(unrun_tail: bool) {
+    let (_root, recipe, mut resident) =
+        session_with_effects(1951 + u64::from(unrun_tail), &[tidepool_mcp::sleep_decl()]);
+    let execution = begin_fixture_execution(&mut resident);
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: execution.private_scope(),
+            ..resident.public_context()
+        })
+        .unwrap();
+    let source = if unrun_tail {
+        "(40 :: Int)\nsleep (milliseconds 1) >> pure (41 :: Int)\nlet forbiddenTail = 9 :: Int"
+    } else {
+        "(40 :: Int)\nsleep (milliseconds 1) >> pure (41 :: Int)"
+    };
+    let checked = check_fixture_cell(&mut resident, &recipe, source, execution.clone(), 0);
+    assert!(matches!(
+        run_return_item(&mut resident, &checked, 0),
+        ResidentOutcome::Completed { .. }
+    ));
+    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
+    assert_eq!(execution.completed_values.lock().len(), 1);
+    let hole = suspended(run_return_item(&mut resident, &checked, 1));
+    let before = resident.public_visibility_snapshot_in(resident.public_scope());
+    let owner = execution
+        .capture_checked_return_owner(&resident.state)
+        .unwrap();
+    let proof = retire_return(&resident, owner);
+    assert!(matches!(
+        resident.resume_classified(hole, (), &mut |_| {}).unwrap(),
+        ResidentOutcome::SupersededReturn { bindings, .. } if bindings.is_empty()
+    ));
+    assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
+    assert_eq!(
+        execution.checked_progress(),
+        PrivateCheckedItemProgress::Started
+    );
+    let settled = resident
+        .settle_superseded_private_execution(&execution, &proof)
+        .unwrap();
+    match settled {
+        SupersededPrivateExecution::Empty { retirement } => {
+            assert!(
+                !unrun_tail,
+                "unrun suffix was classified as a complete program"
+            );
+            assert_eq!(retirement.scopes_retired, 1);
+            assert!(
+                retirement.roots_released > 0,
+                "prior observation root was retained"
+            );
+        }
+        SupersededPrivateExecution::Discarded { writes, .. } => {
+            assert!(
+                writes.bindings.is_empty(),
+                "observation became an authored write: {:?}",
+                writes.bindings
+            );
+            assert!(
+                unrun_tail,
+                "completed bindingless program was classified as discarded"
+            );
+            assert!(!writes.declarations);
+            assert_eq!(writes.accepted_host_mounts, 0);
+            assert_eq!(
+                writes.compiler_progress,
+                SupersededCompilerProgress::Incomplete
+            );
+        }
+    }
+    assert!(execution.completed_values.lock().is_empty());
+    assert!(!resident
+        .state
+        .scope_tree()
+        .is_live(execution.private_scope()));
+    assert_eq!(
+        resident.public_visibility_snapshot_in(resident.public_scope()),
+        before
+    );
+    assert!(resident
+        .state
+        .resolve_in(execution.private_scope(), "forbiddenTail")
+        .is_none());
 }
 
 #[test]
