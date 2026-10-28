@@ -1176,7 +1176,7 @@ pub mod inspect {
     pub fn git_dir(git: &GitCli, cwd: &Path) -> Result<PathBuf, WorktreeError> {
         let out = git
             .read(cwd, &["rev-parse", "--absolute-git-dir"])
-            .map_err(|_| WorktreeError::NotARepository(cwd.to_path_buf()))?;
+            .map_err(|failure| repository_probe_failure(cwd, failure))?;
         Ok(PathBuf::from(out.trimmed()))
     }
 
@@ -1187,22 +1187,16 @@ pub mod inspect {
     /// safe to proceed". Any OTHER git failure (a corrupt `.git`, a
     /// permission error, anything `rev-parse` chokes on for a reason other
     /// than "there is no repository here") stays [`WorktreeError::GitFailure`]
-    /// so it cannot be misread the same way — see [`is_not_a_repository`].
+    /// so it cannot be misread the same way — see [`repository_probe_failure`].
     pub fn work_tree(git: &GitCli, cwd: &Path) -> Result<PathBuf, WorktreeError> {
         let out = git
             .read(cwd, &["rev-parse", "--show-toplevel"])
-            .map_err(|failure| {
-                if is_not_a_repository(&failure) {
-                    WorktreeError::NotARepository(cwd.to_path_buf())
-                } else {
-                    WorktreeError::GitFailure(failure)
-                }
-            })?;
+            .map_err(|failure| repository_probe_failure(cwd, failure))?;
         Ok(PathBuf::from(out.trimmed()))
     }
 
-    /// Whether a failed `rev-parse` reports "no repository here" rather than
-    /// some other git failure.
+    /// Classify a failed repository probe as an absent repository or retain
+    /// the failed Git invocation.
     ///
     /// Classified by git's own stable message text, never by exit code alone:
     /// a corrupt `.git` (e.g. an invalid gitfile pointer, or a `.git` that is
@@ -1212,8 +1206,12 @@ pub mod inspect {
     /// any git malfunction, not just a genuine absence of a repository. The
     /// message is locale-stable because [`GitCli::run_output`] pins
     /// `LC_ALL=C` on every invocation.
-    fn is_not_a_repository(failure: &GitFailureReceipt) -> bool {
-        failure.stderr.contains("fatal: not a git repository")
+    fn repository_probe_failure(cwd: &Path, failure: GitFailureReceipt) -> WorktreeError {
+        if failure.stderr.contains("fatal: not a git repository") {
+            WorktreeError::NotARepository(cwd.to_path_buf())
+        } else {
+            WorktreeError::GitFailure(failure)
+        }
     }
 
     /// Absolute path of the shared Git metadata used by `cwd`.
@@ -1227,7 +1225,7 @@ pub mod inspect {
                 cwd,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             )
-            .map_err(|_| WorktreeError::NotARepository(cwd.to_path_buf()))?;
+            .map_err(|failure| repository_probe_failure(cwd, failure))?;
         Ok(PathBuf::from(out.trimmed()))
     }
 

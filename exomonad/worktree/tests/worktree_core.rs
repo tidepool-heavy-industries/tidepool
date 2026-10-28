@@ -1385,6 +1385,57 @@ fn registry_open_refuses_a_root_it_cannot_even_check_for_nesting() {
     }
 }
 
+#[test]
+fn git_directory_probes_preserve_repository_absence_and_corruption() {
+    let repo = TestRepo::init().expect("init repository");
+    let git = repo.git();
+    let git_directory = repo.path().join(".git");
+    assert_eq!(inspect::git_dir(git, repo.path()).unwrap(), git_directory);
+    assert_eq!(
+        inspect::git_common_dir(git, repo.path()).unwrap(),
+        git_directory
+    );
+    assert_eq!(inspect::in_progress(git, repo.path()).unwrap(), None);
+
+    let absent = tempfile::TempDir::new().expect("non-repository directory");
+    for probe in [inspect::git_dir, inspect::git_common_dir] {
+        assert_eq!(
+            probe(git, absent.path()),
+            Err(WorktreeError::NotARepository(absent.path().to_path_buf()))
+        );
+    }
+
+    let corrupt = tempfile::TempDir::new().expect("corrupt repository directory");
+    std::fs::write(corrupt.path().join(".git"), "invalid gitfile\n")
+        .expect("write corrupt gitfile");
+    for probe in [
+        inspect::git_dir as fn(&GitCli, &Path) -> Result<_, _>,
+        inspect::git_common_dir,
+    ] {
+        match probe(git, corrupt.path()) {
+            Err(WorktreeError::GitFailure(receipt)) => {
+                assert_eq!(receipt.cwd, corrupt.path());
+                // Git admission resolves the common directory first, so the
+                // receipt names that failing command for either probe.
+                assert_eq!(
+                    receipt.args,
+                    ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+                );
+                assert_eq!(receipt.exit_code, Some(128));
+                assert!(
+                    receipt.stderr.contains("invalid gitfile format"),
+                    "{receipt:?}"
+                );
+            }
+            other => panic!("expected retained Git failure, got {other:?}"),
+        }
+    }
+    assert!(matches!(
+        inspect::in_progress(git, corrupt.path()),
+        Err(WorktreeError::GitFailure(_))
+    ));
+}
+
 /// The binding table enforces isolation from IN-MEMORY rows, so exactly one
 /// live table may own a root — a second owner could see "unbound" and bind
 /// the same worktree to a second agent. A second `open` (same process or, via
