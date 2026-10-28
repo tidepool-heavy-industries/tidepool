@@ -33145,6 +33145,30 @@ pub(crate) mod request_tests {
             ],
             "'[Exomonad.Notifications, Sleep]",
         );
+        let templates =
+            resident_workbench_templates(&source.preamble, &public.haskell_effects_alias, "");
+        let include: Vec<_> = source.base_include.iter().map(PathBuf::as_path).collect();
+        let bootstrap = tidepool_testing::with_settlement(|settlement| {
+            run_turn(
+                TurnRequest {
+                    exact_context: None,
+                    session_id: Some(public.placement.session),
+                    turn_text: "registryBootstrap <- pure (0 :: Int)",
+                    templates: &templates,
+                    include: &include,
+                    session_root: root.path(),
+                    inject_modules: &[],
+                    gen: 1,
+                    verdict: None,
+                    retained_imports: &[],
+                },
+                settlement,
+            )
+        })
+        .expect("genuine bootstrap compiles against the host fixture surface");
+        let TurnResult::Bind { compiled, .. } = bootstrap else {
+            panic!("the genuine bootstrap is a bind turn");
+        };
         let machines = Arc::new(ActorMachineRegistry::new());
         let expected_id = public.placement.session;
         let session = std::sync::Mutex::new(Some(session));
@@ -33152,7 +33176,7 @@ pub(crate) mod request_tests {
             Arc::clone(&machines),
             source.clone().bind_preparation(client),
         )
-        .with_child_bootstrap_program(child_bootstrap_fixture())
+        .with_child_bootstrap_program(Arc::new(compiled))
         .with_child_session_factory(Arc::new(move |id, _, _| {
             let session = session
                 .lock()
