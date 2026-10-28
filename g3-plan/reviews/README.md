@@ -1,16 +1,17 @@
 # Shared review exchange
 
-The [checkpoint ledger](../wave-1-checkpoint.md) owns current implementation
-dispatch and acceptance status; these review records retain their exact source
-and design context.
+The [concurrent frontier](../frontier-dispatch.md) and
+[current audit disposition](astra/frontier-audit-disposition.md) own current
+dispatch and review status. The older [checkpoint ledger](../wave-1-checkpoint.md)
+retains Wave-1 source and design context.
 Astra owns `reviews/astra/`; Argon owns `reviews/argon/`. Either may propose
 edits to EPIC/TASK after reading the latest file. Avoid concurrent writes to the
 same file; a reviewer-owned note is the safe default.
 
-Current bounded pause: [compiler input and phase-environment owner review](astra/wave-1-phase-environment-review.md).
-The selected-Text history now succeeds; the next source-qualification handoff
-reclassifies canonical custody as physical claims. Review the whole construction
-flow and deletion boundary before another production repair.
+The earlier [compiler input and phase-environment owner review](astra/wave-1-phase-environment-review.md)
+led to the accepted phase contract now under implementation. Phase, inventory,
+cleanup and bounded independent parcels are active; local component acceptance
+does not establish joined qualification.
 
 A review entry contains:
 
