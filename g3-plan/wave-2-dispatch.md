@@ -1,5 +1,9 @@
 # Independent implementation dispatch
 
+Child transport and its atomic-return prerequisite are now
+[joined at `0007e97b0b`](reviews/astra/child-transport-joined.md). That acceptance
+record supersedes the earlier pending runtime evidence below.
+
 The independent [P01/P02 buttressing parcels](buttressing-dispatch.md) have
 their own committed base and isolated ownership; their dispatch does not accept
 or expand the phase and runtime checkpoints below.
