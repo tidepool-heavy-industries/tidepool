@@ -112,7 +112,8 @@ the old scans disappear.
 
 ## Deletions and verification still required
 
-The e410 diagnostic contract scan read 991 files with no missing inputs:
+The diagnostic contract scan at `c2e2ae56ba` read 996 files with no missing inputs
+([report](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/contracts.json)):
 **G3-C01 = 84, G3-C04 = 17, G3-C02 = 0, G3-C03 = 0; exit 1.**
 These are remaining bounded source matches, not test counts or a passing final gate.
 The concrete inventory and lifecycle migrations own their removal. Do not weaken
