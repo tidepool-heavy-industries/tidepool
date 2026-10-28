@@ -1759,7 +1759,7 @@ struct RuntimeWorldCellInputs {
     reservation: Arc<tidepool_toolchain::cell_plan::CompilerWorldCellReservation>,
     _operand: Option<Arc<RuntimeWorldCellOperand>>,
     preparation: Option<Arc<PrivatePreparationSnapshot>>,
-    private_key: super::persistent::CompileViewKey,
+    association: Arc<super::inspection::InspectionWorldAssociation>,
     source: Arc<super::GenerationArtifactReference>,
     /// Original A is independent of the separately captured receiving target B.
     original_source: Arc<RuntimeOriginalSource>,
@@ -2883,9 +2883,19 @@ impl RuntimeCheckedPrefixSnapshot {
     pub fn session_root(&self) -> &std::path::Path {
         &self.session_root
     }
-    fn is_current(&self, session: &PersistentSession, scope: ScopeId) -> bool {
-        session.public_visibility_snapshot_in(scope).as_ref() == Some(&self.visibility)
-            && session.compile_view_key_in(scope).as_ref() == Some(&self.key)
+    fn is_current(
+        &self,
+        session: &PersistentSession,
+        scope: ScopeId,
+    ) -> Result<bool, SessionError> {
+        Ok(
+            session.public_visibility_snapshot_in(scope).as_ref() == Some(&self.visibility)
+                && session.retained_world_key_is_current(
+                    scope,
+                    &self.key,
+                    &self.visibility.source_selection,
+                )?,
+        )
     }
     fn is_current_predecessor(
         &self,
@@ -2912,9 +2922,7 @@ impl RuntimeCheckedPrefixSnapshot {
                     if *admission_digest == admission.digest())
         });
         if !continuing {
-            // Only the active authored predecessor takes semantic revalidation.
-            // Other phases retain their conservative exact key gate.
-            return Ok(self.is_current(session, scope));
+            return self.is_current(session, scope);
         }
         let (Ok(original), Ok(source)) = (
             admission.original_source(),
@@ -4309,7 +4317,7 @@ impl std::fmt::Debug for RuntimeCellAdmission {
             .field("world_reservation", &self.compiler_basis.reservation)
             .field(
                 "private_declaration_tip",
-                &self.compiler_basis.private_key.generation(),
+                &self.compiler_basis.association.base.key.generation(),
             )
             .finish_non_exhaustive()
     }
@@ -4603,6 +4611,20 @@ impl PersistentSession {
         preparation: &PrivateHostCarrierPreparation,
     ) -> Result<(), SessionError> {
         let current = self.current_private_world_association(&preparation.execution)?;
+        if preparation.association.base.scope != preparation.execution.private_scope()
+            || !self.retained_world_base_is_current(
+                &preparation.association.base,
+                &preparation.execution.compiler_basis.source,
+                &preparation.execution.original_source()?,
+            )?
+            || !preparation
+                .association
+                .base
+                .target
+                .matches(&preparation.execution.scope_lease)
+        {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
         let state = preparation.execution.state.lock();
         let same_mode = match (&preparation.mode, &state.authored) {
             (PrivateCarrierMode::Ready(captured), PrivateAuthoredProgram::Ready(current)) => {
@@ -5760,7 +5782,8 @@ impl PersistentSession {
         let RuntimeWorldCellInputs {
             reservation,
             preparation,
-            private_key,
+            association,
+            source,
             original_source,
             ..
         } = &admission.compiler_basis;
@@ -5797,7 +5820,9 @@ impl PersistentSession {
                 item.checked_item().index() != ordinal
                     || item.checked_item().admission_digest() != admission.digest()
             })
-            || self.compile_view_key_in(scope).as_ref() != Some(private_key)
+            || association.base.scope != scope
+            || !self.retained_world_base_is_current(&association.base, source, original_source)?
+            || !association.base.target.matches(&admission._retained_scope)
             || preparation.is_some_and(|preparation| {
                 self.lib()
                     .tips
@@ -5840,19 +5865,24 @@ impl PersistentSession {
         let (interfaces, interface_index) = CheckedInterfaces::base(&baseline);
         let scoped_inputs =
             self.bind_world_scoped_inputs(&program, Arc::clone(&admission._retained_scope))?;
+        let mut visibility = self
+            .public_visibility_snapshot_in(scope)
+            .ok_or(SessionError::DeadScope(scope))?;
+        // Keep the exact binding proof issued with the retained key. The full
+        // visibility check below also checks this proof against current state.
+        visibility.source_selection = association.base.binding_snapshot.clone();
         let snapshot = Arc::new(world_checked_snapshot(
             reservation.plan().world_owned().clone(),
-            private_key.clone(),
+            association.base.key.clone(),
             self.lib().root.clone(),
-            self.public_visibility_snapshot_in(scope)
-                .ok_or(SessionError::DeadScope(scope))?,
+            visibility,
             interfaces,
             first_item.initial_prefix()?,
             admission.digest(),
             scoped_inputs.clone(),
         ));
         admission.with_open_sources(|| {
-            if !snapshot.is_current(self, scope) {
+            if !snapshot.is_current(self, scope)? {
                 return Err(SessionError::StaleStagedDeclaration);
             }
             admission
@@ -6763,11 +6793,13 @@ impl PersistentSession {
         let current_private_key = self
             .compile_view_key_in(scope)
             .ok_or(SessionError::StaleStagedDeclaration)?;
-        let private_key = match input {
-            Some(input) => input.private_hidden_mount_key(self, &execution)?,
-            None => current_private_key.clone(),
-        };
-        let stale_reason = if current_private_key != private_key {
+        let hidden_mount_key = input
+            .map(|input| input.private_hidden_mount_key(self, &execution))
+            .transpose()?;
+        let stale_reason = if hidden_mount_key
+            .as_ref()
+            .is_some_and(|key| *key != current_private_key)
+        {
             Some("private key")
         } else if self
             .lib()
@@ -6801,7 +6833,7 @@ impl PersistentSession {
             original_source,
             source,
             execution.session(),
-            private_key,
+            snapshot.association().clone(),
             Some(snapshot),
         )
     }
@@ -6885,20 +6917,16 @@ impl PersistentSession {
             .ok_or(super::SourceAdmissionError::MissingTransaction)?
             .source
             .clone();
-        let published = self
-            .lib()
-            .tips
-            .get(&scope)
-            .and_then(|state| state.inspection_world.as_ref())
-            .filter(|association| {
-                self.inspection_world_base_is_current(
-                    &association.base,
-                    &association.base.source,
-                    &original_source,
-                )
-            })
-            .cloned()
-            .ok_or(SessionError::MissingPublishedCompilerWorld(scope))?;
+        let published = match &private_preparation {
+            Some(preparation) => preparation.association.clone(),
+            None => self
+                .lib()
+                .tips
+                .get(&scope)
+                .and_then(|state| state.inspection_world.as_ref())
+                .cloned()
+                .ok_or(SessionError::MissingPublishedCompilerWorld(scope))?,
+        };
         let shape_refusal = plan
             .items()
             .iter()
@@ -6929,9 +6957,6 @@ impl PersistentSession {
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        let private_key = self
-            .compile_view_key_in(scope)
-            .ok_or(SessionError::StaleStagedDeclaration)?;
         let retained_scope = self.prepared_lexical_scope_lease(scope)?;
         let session = self.lib().session_id();
         self.reserve_world_cell(
@@ -6948,7 +6973,7 @@ impl PersistentSession {
             original_source,
             published.base.source.clone(),
             session,
-            private_key,
+            published,
             None,
         )
     }
@@ -6966,13 +6991,19 @@ impl PersistentSession {
         original_source: Arc<RuntimeOriginalSource>,
         source: Arc<super::GenerationArtifactReference>,
         session: super::SessionId,
-        private_key: super::persistent::CompileViewKey,
+        association: Arc<super::inspection::InspectionWorldAssociation>,
         preparation: Option<Arc<PrivatePreparationSnapshot>>,
     ) -> Result<Arc<RuntimeCellAdmission>, SessionError> {
         use tidepool_toolchain::cell_plan::ParsedCellPlanKind as Kind;
         use tidepool_toolchain::cell_plan::WorldCellReservationRequest as Request;
 
         self.validate_lexical_scope_lease(scope, &retained_scope)?;
+        if association.base.scope != scope
+            || !self.retained_world_base_is_current(&association.base, &source, &original_source)?
+            || !association.base.target.matches(&retained_scope)
+        {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
         let transaction = self
             .source_transaction
             .as_ref()
@@ -7164,7 +7195,7 @@ impl PersistentSession {
                 reservation,
                 _operand: operand,
                 preparation,
-                private_key,
+                association,
                 source,
                 original_source,
             },
