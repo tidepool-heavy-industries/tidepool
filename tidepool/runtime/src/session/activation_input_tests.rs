@@ -8764,3 +8764,384 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
     ));
     assert!(Arc::ptr_eq(execution.final_intent.get().unwrap(), &intent));
 }
+
+mod admission_pair_tests {
+    use super::*;
+
+    fn fixture() -> (TestSession, InputRecipe, tempfile::TempDir) {
+        tidepool_testing::eval_harness::require_extract();
+        let effects = TestEffectSurface::minimal(&[]).unwrap();
+        let recipe = InputRecipe::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            effects.include_paths().to_vec(),
+        );
+        let root = tempfile::tempdir().unwrap();
+        let library = SessionLib::open(
+            SessionId(1758),
+            root.path(),
+            ModuleEnv::standalone_default(),
+        )
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
+        let mut resident = TestSession::unbootstrapped(
+            frunk::HNil,
+            EmptyOutput,
+            crate::DEFAULT_NURSERY_SIZE,
+            Some(library),
+        );
+        resident
+            .state
+            .reserve_admitted_machine_incarnation(None)
+            .unwrap();
+        resident.bootstrap_world(&recipe);
+        (resident, recipe, root)
+    }
+
+    fn unrelated_observation(resident: &mut TestSession, private: ScopeId, ordinal: u64) {
+        let visibility = resident.public_visibility_snapshot_in(private).unwrap();
+        let key = resident.state.compile_view_key_in(private).unwrap();
+        source_action(resident, |resident, _| {
+            let sibling = resident.state.mint_isolated_scope_with_lease().unwrap();
+            let entry = crate::session::prepared::tests::rooted_publication_fixture(
+                &mut resident.state,
+                "unrelatedObservation",
+                9500 + ordinal,
+            );
+            let id = entry.id;
+            resident.state.bind_in(sibling.scope(), entry).unwrap();
+            resident.state.save_observation(id, &[]);
+            assert_eq!(
+                resident.public_visibility_snapshot_in(private).unwrap(),
+                visibility
+            );
+            assert_ne!(resident.state.compile_view_key_in(private).unwrap(), key);
+            resident.retire_scope(sibling.scope());
+        });
+        assert_eq!(
+            resident.public_visibility_snapshot_in(private).unwrap(),
+            visibility
+        );
+    }
+
+    fn compile_admission(
+        resident: &TestSession,
+        admission: Arc<crate::session::RuntimeCellAdmission>,
+    ) -> (turn::CellCheck, crate::session::SettledCellProgram) {
+        let original = resident.public_source.original_source().clone();
+        let settled = original
+            .with_source_compiler_transaction(
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                crate::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |owner, report| turn::prepare_cell_program_admitted(owner, admission, report),
+            )
+            .unwrap();
+        turn::finish_cell_program_admitted(settled).unwrap()
+    }
+
+    #[test]
+    fn captured_private_association_survives_unrelated_revisions_at_all_initial_gates() {
+        let (mut resident, recipe, _root) = fixture();
+        let execution = begin_fixture_execution(&mut resident);
+        let private = execution.private_scope();
+        let source = resident.public_source.clone();
+        super::super::world_cell_test_support::execute_fixture_cell_for(
+            &mut resident.resident,
+            &source,
+            &recipe,
+            &execution,
+            "pure (0 :: Int)",
+        );
+        let preparation = source_action(&mut resident, |resident, _| {
+            resident.prepare_private_execution(execution.clone(), None)
+        })
+        .unwrap();
+        let (snapshot, operand) = preparation.into_parts();
+        assert!(operand.is_none());
+        let plan = parse_fixture_cell(
+            &mut resident,
+            snapshot.world(),
+            fixture_cell_recipe(&recipe, "answer <- pure (42 :: Int)", &SourceImports::new()),
+        );
+        unrelated_observation(&mut resident, private, 1);
+        let admission = source_action(&mut resident, |resident, _| {
+            resident.admit_world_planned_cell_with_snapshot(execution.clone(), snapshot, plan, None)
+        })
+        .unwrap();
+        unrelated_observation(&mut resident, private, 2);
+        let (checked, program) = compile_admission(&resident, admission);
+        let prefix = resident.begin_cell_program(program).unwrap().unwrap();
+        unrelated_observation(&mut resident, private, 3);
+        let reservation = source_action(&mut resident, |resident, _| {
+            resident.admit_checked_item(prefix.clone(), checked.checked_item(0).unwrap())
+        })
+        .unwrap();
+        assert_eq!(reservation.item().index(), 0);
+        assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 0);
+    }
+
+    #[test]
+    fn captured_host_carrier_survives_unrelated_revisions_without_private_execution() {
+        let (mut resident, recipe, _root) = fixture();
+        let execution = begin_fixture_execution(&mut resident);
+        let private = execution.private_scope();
+        let source = resident.public_source.clone();
+        super::super::world_cell_test_support::execute_fixture_cell_for(
+            &mut resident.resident,
+            &source,
+            &recipe,
+            &execution,
+            "pure (0 :: Int)",
+        );
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: private,
+                ..resident.public_context()
+            })
+            .unwrap();
+        let preparation = source_action(&mut resident, |resident, _| {
+            resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+        })
+        .unwrap();
+        let imports = SourceImports::from_specs([
+            "qualified Data.Text as TidepoolHostText",
+            "qualified Data.Text.Internal as TidepoolHostTextInternal",
+            "qualified GHC.Exts as TidepoolHostExts",
+            "qualified Tidepool.Aeson as TidepoolHostJson",
+        ]);
+        let specification = fixture_cell_recipe(&recipe,
+            "hostValue <- pure ((case TidepoolHostExts.noinline (TidepoolHostText.pack \"\") of TidepoolHostTextInternal.Text bytes offset length -> TidepoolHostTextInternal.Text bytes offset length) :: TidepoolHostText.Text)",
+            &imports,
+        );
+        let plan = parse_fixture_cell(&mut resident, preparation.world(), specification);
+        unrelated_observation(&mut resident, private, 4);
+        let admission = source_action(&mut resident, |resident, _| {
+            resident.admit_world_planned_private_host_carrier(
+                preparation,
+                plan,
+                "hostValue".to_owned(),
+                HostBindingType::TEXT,
+                [19; 32],
+            )
+        })
+        .unwrap();
+        assert!(admission.private_execution().is_none());
+        unrelated_observation(&mut resident, private, 5);
+        let (checked, program) = compile_admission(&resident, admission);
+        let prefix = resident.begin_cell_program(program).unwrap().unwrap();
+        unrelated_observation(&mut resident, private, 6);
+        let fixture = CheckedFixtureCell { checked, prefix };
+        let (bound, compiled, item) = fixture.compile_binding(&mut resident, 0);
+        let carrier = HostCarrier::from_checked(
+            item,
+            bound[0].clone(),
+            compiled.into_code(),
+            HostBindingType::TEXT,
+        )
+        .unwrap();
+        unrelated_observation(&mut resident, private, 7);
+        let mounted = source_action(&mut resident, |resident, report| {
+            resident.mount_private_visible_host_input(
+                &execution,
+                &carrier,
+                HostPayload::Text("exact-pair"),
+                report,
+            )
+        })
+        .unwrap();
+        drop(mounted);
+    }
+
+    #[test]
+    fn captured_host_preparation_refuses_same_world_after_real_binding_refresh() {
+        let (mut resident, recipe, _root) = fixture();
+        let execution = begin_fixture_execution(&mut resident);
+        let private = execution.private_scope();
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: private,
+                ..resident.public_context()
+            })
+            .unwrap();
+        let carrier = checked_text_host_carrier(&mut resident, &recipe, &execution, "refreshHost");
+        let preparation = source_action(&mut resident, |resident, _| {
+            resident.prepare_private_host_carrier(execution.clone(), [19; 32])
+        })
+        .unwrap();
+        let imports = SourceImports::from_specs([
+            "qualified Data.Text as TidepoolHostText",
+            "qualified Data.Text.Internal as TidepoolHostTextInternal",
+            "qualified GHC.Exts as TidepoolHostExts",
+            "qualified Tidepool.Aeson as TidepoolHostJson",
+        ]);
+        let specification = fixture_cell_recipe(&recipe,
+            "laterHost <- pure ((case TidepoolHostExts.noinline (TidepoolHostText.pack \"\") of TidepoolHostTextInternal.Text bytes offset length -> TidepoolHostTextInternal.Text bytes offset length) :: TidepoolHostText.Text)",
+            &imports,
+        );
+        let baseline_plan =
+            parse_fixture_cell(&mut resident, preparation.world(), specification.clone());
+        source_action(&mut resident, |resident, _| {
+            resident.admit_world_planned_private_host_carrier(
+                preparation.clone(),
+                baseline_plan,
+                "laterHost".to_owned(),
+                HostBindingType::TEXT,
+                [19; 32],
+            )
+        })
+        .expect("the same preparation admits the genuine TEXT recipe before mutation");
+        let world = resident.state.lib().tips[&private]
+            .inspection_world
+            .as_ref()
+            .unwrap()
+            .world
+            .clone();
+        let mut mounted = source_action(&mut resident, |resident, report| {
+            resident.mount_private_visible_host_input(
+                &execution,
+                &carrier,
+                HostPayload::Text("refresh"),
+                report,
+            )
+        })
+        .unwrap();
+        mounted.accept().unwrap();
+        assert!(Arc::ptr_eq(
+            &world,
+            &resident.state.lib().tips[&private]
+                .inspection_world
+                .as_ref()
+                .unwrap()
+                .world
+        ));
+        let plan = parse_fixture_cell(&mut resident, preparation.world(), specification);
+        let before = resident.state.val_gen();
+        assert!(matches!(
+            source_action(&mut resident, |resident, _| {
+                resident.admit_world_planned_private_host_carrier(
+                    preparation,
+                    plan,
+                    "laterHost".to_owned(),
+                    HostBindingType::TEXT,
+                    [19; 32],
+                )
+            }),
+            Err(SessionError::StaleStagedDeclaration)
+        ));
+        assert_eq!(
+            resident.state.val_gen(),
+            before,
+            "refuse before reserving values"
+        );
+    }
+
+    #[test]
+    fn captured_private_association_refuses_changed_observation_edges_before_effects() {
+        for cut in 0..3 {
+            let (mut resident, recipe, _root) = fixture();
+            let execution = begin_fixture_execution(&mut resident);
+            let private = execution.private_scope();
+            let source = resident.public_source.clone();
+            super::super::world_cell_test_support::execute_fixture_cell_for(
+                &mut resident.resident,
+                &source,
+                &recipe,
+                &execution,
+                "pure (1 :: Int)\npure (2 :: Int)\npure (3 :: Int)",
+            );
+            let ids = resident
+                .state
+                .bindings()
+                .iter_live()
+                .filter(|entry| entry.scope == private)
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids.len(), 3);
+            let preparation = source_action(&mut resident, |resident, _| {
+                resident.prepare_private_execution(execution.clone(), None)
+            })
+            .unwrap();
+            let (snapshot, operand) = preparation.into_parts();
+            assert!(operand.is_none());
+            let plan = parse_fixture_cell(
+                &mut resident,
+                snapshot.world(),
+                fixture_cell_recipe(&recipe, "answer <- pure (42 :: Int)", &SourceImports::new()),
+            );
+            let change_edge = |resident: &mut TestSession| {
+                let before = resident
+                    .state
+                    .bindings()
+                    .scope_snapshot(resident.state.scope_tree(), private)
+                    .unwrap();
+                let values = resident
+                    .state
+                    .compile_view_in(private)
+                    .unwrap()
+                    .reachable_values()
+                    .to_vec();
+                resident
+                    .state
+                    .save_observation(ids[0], &[tidepool_repr::VarId(ids[1].raw())]);
+                assert_ne!(
+                    resident
+                        .state
+                        .bindings()
+                        .scope_snapshot(resident.state.scope_tree(), private)
+                        .unwrap(),
+                    before
+                );
+                assert_eq!(
+                    resident
+                        .state
+                        .compile_view_in(private)
+                        .unwrap()
+                        .reachable_values(),
+                    values
+                );
+            };
+            if cut == 0 {
+                change_edge(&mut resident);
+            }
+            let generation = resident.state.val_gen();
+            let admission = source_action(&mut resident, |resident, _| {
+                resident.admit_world_planned_cell_with_snapshot(
+                    execution.clone(),
+                    snapshot,
+                    plan,
+                    None,
+                )
+            });
+            if cut == 0 {
+                assert!(matches!(
+                    admission,
+                    Err(SessionError::StaleStagedDeclaration)
+                ));
+                assert_eq!(resident.state.val_gen(), generation);
+                continue;
+            }
+            let admission = admission.unwrap();
+            let (checked, program) = compile_admission(&resident, admission);
+            if cut == 1 {
+                change_edge(&mut resident);
+            }
+            let prefix = resident.begin_cell_program(program);
+            if cut == 1 {
+                assert!(matches!(prefix, Err(SessionError::StaleStagedDeclaration)));
+                continue;
+            }
+            let prefix = prefix.unwrap().unwrap();
+            change_edge(&mut resident);
+            assert!(matches!(
+                source_action(&mut resident, |resident, _| {
+                    resident.admit_checked_item(prefix.clone(), checked.checked_item(0).unwrap())
+                }),
+                Err(SessionError::StaleStagedDeclaration)
+            ));
+            assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 0);
+            assert!(resident.state.resolve_in(private, "answer").is_none());
+        }
+    }
+}
