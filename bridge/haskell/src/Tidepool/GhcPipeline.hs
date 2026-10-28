@@ -11006,6 +11006,9 @@ captureHeldWorldSourceSelection _owner facts accumulated imported (WorldPrefixLe
     -- downsweep exclusions from every noncanonical artifact in that closure.
     -- Checked values are never promoted into a SOURCE module's TYPE closure.
     (validation,selectedKeys) <- validateCanonicalSourceInputs inputs (Just driverRoot) graph (Set.toAscList demanded)
+    unless (selectedKeys == Map.keysSet proofs) $ liftIO $
+      throwIO (WorldInputsFailure WorldInputsCorrupt
+        "World source validation changed its selected physical owners")
     let selectedGraph = mkModuleGraph [node | node@(ModuleNode _ summary) <-
           mgModSummaries' (validatedOriginalGraph validation),ownerKey (ms_mod summary) `Set.member` selectedKeys]
         current = validatedOriginalEvidence validation

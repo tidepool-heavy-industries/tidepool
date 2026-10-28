@@ -195,7 +195,7 @@ import Tidepool.ExecutionProjection (ProjectionContext(..))
 import Tidepool.ConstructorIdentity (issuedConstructorIdentity)
 import Tidepool.EffectSchema qualified as Effect
 import Tidepool.PreparedStg (newPreparedBodyCache, pmModule, pmIdentityResolver)
-import Tidepool.DiagJson (InputRejection(..))
+import Tidepool.DiagJson (Diag(..), InputRejection(..))
 import Tidepool.SessionArtifacts (prepareTypedSegmentSessionBindings, typedSegmentSessionEnvironment
   , typedSegmentSessionGlobals, typedSegmentSessionInterfaces, resolveTypedSegmentBindings
   , resolvedTypedItemOrdinal, resolvedTypedItemBinders, resolvedTypedItemInterface)
@@ -3095,7 +3095,10 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   case (expected,outcome) of
                     (BashInputAccepted,Right ()) -> pure ()
                     (BashInputUnsupported,Left failure)
-                      | Just WorldCellUnsupported <- fromException failure
+                      | (case fromException failure of
+                          Just WorldCellUnsupported -> True
+                          _ -> maybe False (any ((== "WorldCellUnsupported") . dMessage))
+                            (sourceFailureDiagnostics failure))
                       , not (null (rejection ["world cell demand","unproved literal Bash quoter"])) -> pure ()
                     (BashInputNativeRefused name,Left failure)
                       | Just WorldCellUnsupported <- fromException failure
