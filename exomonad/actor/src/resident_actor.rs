@@ -3144,10 +3144,16 @@ struct WorkspaceCustodyOwner(Arc<Mutex<WorkspaceCustodyState>>);
 #[derive(Default)]
 struct WorkspaceCustodyState {
     custody: Option<OwnedWorkspaceCustody>,
-    /// Exact immutable notification from the actor's retained terminal owner.
-    /// A blocking installer can finish after that owner has stopped.
-    terminal: Option<(ActorRef, ActorTerminal)>,
-    notified: bool,
+    exit: Option<(ActorRef, crate::RetainedActorExit)>,
+    delivery: WorkspaceTerminalDelivery,
+}
+
+#[derive(Default)]
+enum WorkspaceTerminalDelivery {
+    #[default]
+    AwaitingProjection,
+    Ready,
+    Delivered(std::sync::Weak<dyn crate::WorkspaceCustody>),
 }
 
 struct OwnedWorkspaceCustody {
@@ -3156,6 +3162,12 @@ struct OwnedWorkspaceCustody {
 }
 
 impl WorkspaceCustodyOwner {
+    fn bind_exit(&self, actor: ActorRef, exit: crate::RetainedActorExit) {
+        let mut state = self.0.lock();
+        assert!(state.exit.is_none(), "workspace terminal owner bound twice");
+        state.exit = Some((actor, exit));
+    }
+
     fn is_empty(&self) -> bool {
         self.0.lock().custody.is_none()
     }
@@ -3187,17 +3199,16 @@ impl WorkspaceCustodyOwner {
                 return;
             }
             let previous = std::mem::replace(&mut state.custody, owned);
-            state.notified = false;
-            let notify = state.custody.as_ref().and_then(|custody| {
-                state
-                    .terminal
-                    .as_ref()
-                    .filter(|(actor, _)| *actor == custody.actor)
-                    .map(|(_, terminal)| (custody.custody.clone(), terminal.clone()))
-            });
-            if notify.is_some() {
-                state.notified = true;
+            if let WorkspaceTerminalDelivery::Delivered(last) = &state.delivery {
+                if let Some(current) = &state.custody {
+                    let already_delivered =
+                        std::sync::Weak::ptr_eq(last, &Arc::downgrade(&current.custody));
+                    if !already_delivered {
+                        state.delivery = WorkspaceTerminalDelivery::Ready;
+                    }
+                }
             }
+            let notify = state.ready_notification();
             (previous, notify)
         };
         drop(previous);
@@ -3207,36 +3218,53 @@ impl WorkspaceCustodyOwner {
     }
 
     fn take(&self) -> Option<OwnedWorkspaceCustody> {
-        let mut state = self.0.lock();
-        state.notified = false;
-        state.custody.take()
+        self.0.lock().custody.take()
     }
 
     fn observe_terminal(&self, actor: ActorRef, terminal: &ActorTerminal) {
         let notify = {
             let mut state = self.0.lock();
-            if state.terminal.is_none() {
-                state.terminal = Some((actor, terminal.clone()));
+            let (owner, exit) = state
+                .exit
+                .as_ref()
+                .expect("workspace terminal owner was not bound");
+            assert_eq!(*owner, actor, "workspace terminal belongs to another actor");
+            let published = exit
+                .get()
+                .expect("workspace projection precedes retained exit publication");
+            assert_eq!(
+                published.kind, terminal.kind,
+                "workspace projection differs from retained exit kind"
+            );
+            if matches!(
+                state.delivery,
+                WorkspaceTerminalDelivery::AwaitingProjection
+            ) {
+                state.delivery = WorkspaceTerminalDelivery::Ready;
             }
-            let notify = if !state.notified {
-                state.terminal.as_ref().and_then(|(owner, retained)| {
-                    state
-                        .custody
-                        .as_ref()
-                        .filter(|custody| custody.actor == *owner)
-                        .map(|custody| (custody.custody.clone(), retained.clone()))
-                })
-            } else {
-                None
-            };
-            if notify.is_some() {
-                state.notified = true;
-            }
-            notify
+            state.ready_notification()
         };
         if let Some((custody, retained)) = notify {
             custody.actor_stopped(&retained);
         }
+    }
+}
+
+impl WorkspaceCustodyState {
+    fn ready_notification(&mut self) -> Option<(Arc<dyn crate::WorkspaceCustody>, ActorTerminal)> {
+        if !matches!(self.delivery, WorkspaceTerminalDelivery::Ready) {
+            return None;
+        }
+        let (actor, exit) = self.exit.as_ref()?;
+        let custody = self
+            .custody
+            .as_ref()
+            .filter(|custody| custody.actor == *actor)?;
+        let terminal = exit
+            .get()
+            .expect("workspace projection follows retained exit publication");
+        self.delivery = WorkspaceTerminalDelivery::Delivered(Arc::downgrade(&custody.custody));
+        Some((custody.custody.clone(), terminal))
     }
 }
 
@@ -12608,6 +12636,8 @@ where
     }
 
     fn observe_exit(&mut self, kernel: &KernelContext) {
+        self.worktree_custody
+            .bind_exit(kernel.identity(), kernel.retained_exit());
         observe_request_retirement(
             kernel.identity(),
             kernel.retained_exit(),

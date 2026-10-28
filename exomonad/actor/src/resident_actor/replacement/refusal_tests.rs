@@ -23,6 +23,7 @@ struct TransferObservation {
     binding_owner: Mutex<Option<ActorRef>>,
     terminals: Mutex<Vec<(ActorRef, ActorTerminal)>>,
     settlements: Mutex<Vec<(ActorRef, bool)>>,
+    terminal_notifications: AtomicUsize,
     transfer_calls: AtomicUsize,
     refuse_transfer: AtomicBool,
 }
@@ -61,6 +62,9 @@ impl crate::WorkspaceCustody for ObservedWorkspaceCustody {
     }
 
     fn actor_stopped(&self, terminal: &ActorTerminal) {
+        self.observation
+            .terminal_notifications
+            .fetch_add(1, Ordering::Relaxed);
         let mut observed = self.terminal.lock();
         if observed.is_none() {
             *observed = Some(terminal.clone());
@@ -97,12 +101,18 @@ impl Drop for ObservedWorkspaceCustody {
 async fn issue_workspace(
     behavior: &mut Behavior,
     actor: ActorRef,
+    exit: crate::RetainedActorExit,
     refuse_transfer: bool,
+    project_existing_exit: bool,
 ) -> Arc<TransferObservation> {
     let observation = Arc::new(TransferObservation {
         refuse_transfer: AtomicBool::new(refuse_transfer),
         ..Default::default()
     });
+    behavior.worktree_custody.bind_exit(actor, exit.clone());
+    if let Some(terminal) = project_existing_exit.then(|| exit.get()).flatten() {
+        behavior.worktree_custody.observe_terminal(actor, &terminal);
+    }
     let installed = observation.clone();
     behavior.prepared_workspace = Some(crate::PreparedWorkspaceAttachment::new(
         WtWorktreeHandle {
@@ -144,7 +154,14 @@ async fn replacement_workspace_terminal_reaches_successor_after_stopped_loss() {
         let (mut behavior, owner) = fixture.behavior().await;
         fixture.with_factory(&mut behavior, false);
         let predecessor = owner.actor.identity();
-        let observation = issue_workspace(&mut behavior, predecessor, false).await;
+        let observation = issue_workspace(
+            &mut behavior,
+            predecessor,
+            owner.kernel.retained_exit(),
+            false,
+            true,
+        )
+        .await;
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         behavior.stopped_gate = Some((entered.clone(), release.clone()));
@@ -217,6 +234,10 @@ async fn replacement_workspace_terminal_reaches_successor_after_stopped_loss() {
             [(actor, observed)] if *actor == successor.identity() && observed.kind == ActorExitKind::Completed
         ));
         assert_eq!(
+            observation.terminal_notifications.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
             observation.settlements.lock().as_slice(),
             &[(successor.identity(), true)]
         );
@@ -231,7 +252,14 @@ async fn successor_terminal_before_activation_observes_transferred_workspace() {
     let (mut behavior, owner) = fixture.behavior().await;
     fixture.with_factory(&mut behavior, false);
     let predecessor = owner.actor.identity();
-    let observation = issue_workspace(&mut behavior, predecessor, false).await;
+    let observation = issue_workspace(
+        &mut behavior,
+        predecessor,
+        owner.kernel.retained_exit(),
+        false,
+        true,
+    )
+    .await;
     let (definition, _) = fixture
         .definition(&behavior, behavior.descriptor.placement().session)
         .await;
@@ -268,20 +296,46 @@ async fn successor_terminal_before_activation_observes_transferred_workspace() {
 #[tokio::test]
 async fn late_workspace_install_observes_retained_exact_terminal() {
     let fixture = Fixture::compile_mode(true);
-    let (mut behavior, owner) = fixture.behavior().await;
-    let actor = owner.actor.identity();
-    behavior.worktree_custody.observe_terminal(
-        actor,
-        &ActorTerminal::new(ActorExitKind::Completed, "installer outlived executor"),
-    );
-    let observation = issue_workspace(&mut behavior, actor, false).await;
-    assert!(matches!(
-        observation.terminals.lock().as_slice(),
-        [(observed, terminal)] if *observed == actor && terminal.kind == ActorExitKind::Completed
-    ));
-    drop(behavior);
-    assert_eq!(observation.settlements.lock().as_slice(), &[(actor, true)]);
-    owner.finish().await;
+    for project_before_install in [false, true] {
+        let (mut behavior, owner) = fixture.behavior().await;
+        let actor = owner.actor.identity();
+        owner.actor.address().get_cell().kill();
+        owner
+            .actor
+            .address()
+            .get_cell()
+            .wait(Some(std::time::Duration::from_secs(5)))
+            .await
+            .unwrap();
+        let exact = owner.kernel.retained_exit().get().unwrap();
+        assert_eq!(exact.kind, ActorExitKind::Failed);
+        let observation = issue_workspace(
+            &mut behavior,
+            actor,
+            owner.kernel.retained_exit(),
+            false,
+            project_before_install,
+        )
+        .await;
+        if !project_before_install {
+            assert!(observation.terminals.lock().is_empty());
+            behavior.worktree_custody.observe_terminal(actor, &exact);
+        }
+        let custody = behavior.worktree_custody.take().unwrap();
+        behavior.worktree_custody.replace(None);
+        behavior.worktree_custody.replace(Some(custody));
+        assert!(matches!(
+            observation.terminals.lock().as_slice(),
+            [(observed, terminal)] if *observed == actor && terminal.kind == ActorExitKind::Failed
+        ));
+        assert_eq!(
+            observation.terminal_notifications.load(Ordering::Relaxed),
+            1
+        );
+        drop(behavior);
+        assert_eq!(observation.settlements.lock().as_slice(), &[(actor, false)]);
+        owner.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -290,7 +344,14 @@ async fn refused_workspace_transfer_retains_predecessor_terminal_owner() {
     let (mut behavior, owner) = fixture.behavior().await;
     fixture.with_factory(&mut behavior, false);
     let predecessor = owner.actor.identity();
-    let observation = issue_workspace(&mut behavior, predecessor, true).await;
+    let observation = issue_workspace(
+        &mut behavior,
+        predecessor,
+        owner.kernel.retained_exit(),
+        true,
+        true,
+    )
+    .await;
     let (definition, _) = fixture
         .definition(&behavior, behavior.descriptor.placement().session)
         .await;
@@ -306,18 +367,26 @@ async fn refused_workspace_transfer_retains_predecessor_terminal_owner() {
     assert_eq!(observation.transfer_calls.load(Ordering::Relaxed), 1);
     assert!(behavior.worktree_custody.for_actor(predecessor).is_some());
     assert_eq!(*observation.binding_owner.lock(), Some(predecessor));
-    behavior.worktree_custody.observe_terminal(
-        predecessor,
-        &ActorTerminal::new(ActorExitKind::Completed, "predecessor retained"),
-    );
+    owner.actor.address().get_cell().kill();
+    owner
+        .actor
+        .address()
+        .get_cell()
+        .wait(Some(std::time::Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let terminal = owner.kernel.retained_exit().get().unwrap();
+    behavior
+        .worktree_custody
+        .observe_terminal(predecessor, &terminal);
     drop(behavior);
     assert!(matches!(
         observation.terminals.lock().as_slice(),
-        [(actor, observed)] if *actor == predecessor && observed.kind == ActorExitKind::Completed
+        [(actor, observed)] if *actor == predecessor && observed.kind == ActorExitKind::Failed
     ));
     assert_eq!(
         observation.settlements.lock().as_slice(),
-        &[(predecessor, true)]
+        &[(predecessor, false)]
     );
     owner.finish().await;
 }
@@ -328,7 +397,14 @@ async fn lost_successor_receiver_restores_transferred_workspace_without_predeces
     let (mut behavior, owner) = fixture.behavior().await;
     fixture.with_factory(&mut behavior, false);
     let predecessor = owner.actor.identity();
-    let observation = issue_workspace(&mut behavior, predecessor, false).await;
+    let observation = issue_workspace(
+        &mut behavior,
+        predecessor,
+        owner.kernel.retained_exit(),
+        false,
+        true,
+    )
+    .await;
     let (definition, _) = fixture
         .definition(&behavior, behavior.descriptor.placement().session)
         .await;
@@ -359,10 +435,18 @@ async fn lost_successor_receiver_restores_transferred_workspace_without_predeces
         .worktree_custody
         .for_actor(successor.identity())
         .is_some());
-    behavior.worktree_custody.observe_terminal(
-        predecessor,
-        &ActorTerminal::new(ActorExitKind::Completed, "predecessor stopped"),
-    );
+    owner.actor.address().get_cell().kill();
+    owner
+        .actor
+        .address()
+        .get_cell()
+        .wait(Some(std::time::Duration::from_secs(5)))
+        .await
+        .unwrap();
+    let terminal = owner.kernel.retained_exit().get().unwrap();
+    behavior
+        .worktree_custody
+        .observe_terminal(predecessor, &terminal);
     assert!(matches!(
         observation.terminals.lock().as_slice(),
         [(actor, terminal)] if *actor == successor.identity() && terminal.kind == ActorExitKind::Failed
