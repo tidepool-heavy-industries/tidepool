@@ -5345,6 +5345,24 @@ pub type ChildSessionFactory<H, O> = Arc<
         + Sync,
 >;
 
+#[derive(Clone)]
+struct PrivateHostInputCustody {
+    execution: Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
+    lease: Arc<Mutex<tidepool_runtime::session::resident::PrivateHostBindingLease>>,
+}
+
+impl PrivateHostInputCustody {
+    fn new(
+        execution: Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
+        lease: tidepool_runtime::session::resident::PrivateHostBindingLease,
+    ) -> Self {
+        Self {
+            execution,
+            lease: Arc::new(Mutex::new(lease)),
+        }
+    }
+}
+
 /// Keeps an original host binding leased until its consumer accepts or abandons it.
 /// Private abandonment transfers the original receipt to resident cleanup.
 struct HostInputRetirement {
@@ -5359,7 +5377,7 @@ struct HostInputRetirement {
                 > + Send,
         >,
     >,
-    private_lease: Option<Arc<Mutex<tidepool_runtime::session::resident::PrivateHostBindingLease>>>,
+    private_lease: Option<PrivateHostInputCustody>,
     write: Option<tidepool_runtime::session::PendingHostValueWrite>,
 }
 
@@ -5370,13 +5388,12 @@ impl HostInputRetirement {
         input: MountedHostInput,
         lease: tidepool_runtime::session::resident::BindingLease,
         write: Option<tidepool_runtime::session::PendingHostValueWrite>,
-        private_lease: Option<tidepool_runtime::session::resident::PrivateHostBindingLease>,
+        private_lease: Option<PrivateHostInputCustody>,
     ) -> Self
     where
         H: DispatchEffect<O> + Send + 'static,
         O: OutputSink + Sync + 'static,
     {
-        let private_lease = private_lease.map(|lease| Arc::new(Mutex::new(lease)));
         let background_retire: Box<dyn FnOnce() + Send> = if private_lease.is_some() {
             Box::new(|| {})
         } else {
@@ -5403,15 +5420,16 @@ impl HostInputRetirement {
         };
         let retire_private = private_lease.as_ref().map(|lease| {
             let access = access.sharing();
-            let context = context.clone();
+            let session_id = lease.execution.session();
+            let stamp = lease.lease.lock().owner_stamp().clone();
             let lease = lease.clone();
             Box::new(move || -> futures_util::future::BoxFuture<'static, Result<(), ResidentActorWorkbenchError>> {
                 let access = access.sharing();
-                let context = context.clone();
+                let stamp = stamp.clone();
                 let lease = lease.clone();
                 Box::pin(async move {
-                    access.with_machine(context, move |session, _, _| {
-                        session.retire_private_host_binding_lease(&mut lease.lock())
+                    access.with_cleanup_owner(session_id, stamp, move |cleanup| {
+                        cleanup.retire_private_host_binding_lease(&lease.execution, &mut lease.lease.lock())
                             .map_err(ResidentActorWorkbenchError::Resident)
                     }).await
                 })
@@ -5432,7 +5450,7 @@ impl HostInputRetirement {
         body: impl FnOnce(Option<&tidepool_runtime::session::PendingHostValueWrite>) -> R,
     ) -> R {
         match &self.private_lease {
-            Some(lease) => body(lease.lock().write()),
+            Some(lease) => body(lease.lease.lock().write()),
             None => body(self.write.as_ref()),
         }
     }
@@ -5440,6 +5458,7 @@ impl HostInputRetirement {
     fn keep_binding(&mut self) -> Result<(), ResidentActorWorkbenchError> {
         if let Some(lease) = &self.private_lease {
             lease
+                .lease
                 .lock()
                 .accept()
                 .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
@@ -8926,6 +8945,24 @@ where
     H: DispatchEffect<O> + Send + 'static,
     O: OutputSink + Sync + 'static,
 {
+    async fn with_cleanup_owner<T: Send + 'static>(
+        &self,
+        session_id: tidepool_repr::SessionId,
+        stamp: tidepool_runtime::session::OwnerStamp,
+        operation: impl FnOnce(
+                &mut tidepool_runtime::session::resident::ResidentSessionCleanup<'_, H, O>,
+            ) -> Result<T, ResidentActorWorkbenchError>
+            + Send
+            + 'static,
+    ) -> Result<T, ResidentActorWorkbenchError> {
+        self.with_host_machine("execution-cleanup", session_id, None, move |session, _| {
+            session
+                .with_cleanup_owner(session_id, &stamp, operation)
+                .map_err(ResidentActorWorkbenchError::Resident)?
+        })
+        .await
+    }
+
     async fn with_machine<ResultValue>(
         &self,
         context: crate::ActorSessionContext,
@@ -11035,7 +11072,8 @@ where
                 };
                 let (private_write, write) = match private.as_ref() {
                     Some(execution) if hidden => (
-                        Some(
+                        Some(PrivateHostInputCustody::new(
+                            execution.clone(),
                             session
                                 .mount_private_hidden_host_input(
                                     execution,
@@ -11044,11 +11082,12 @@ where
                                     settlement,
                                 )
                                 .map_err(ResidentActorWorkbenchError::Resident)?,
-                        ),
+                        )),
                         None,
                     ),
                     Some(execution) => (
-                        Some(
+                        Some(PrivateHostInputCustody::new(
+                            execution.clone(),
                             session
                                 .mount_private_visible_host_input(
                                     execution,
@@ -11057,7 +11096,7 @@ where
                                     settlement,
                                 )
                                 .map_err(ResidentActorWorkbenchError::Resident)?,
-                        ),
+                        )),
                         None,
                     ),
                     None => (
@@ -21274,7 +21313,7 @@ pub(crate) mod request_tests {
             let fixture = RootedWorldInputTest::new(client.clone(), 17).await;
             let (frontend, context) = fixture.private().await;
             let mut input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
-            let lease = input.private_lease.as_ref().unwrap().clone();
+            let lease = input.private_lease.as_ref().unwrap().lease.clone();
             let original_retirement = input.retire_private.take().unwrap();
             let access = frontend.access.sharing();
             let mut invalid_context = context.clone();
@@ -21299,7 +21338,10 @@ pub(crate) mod request_tests {
                 lease.lock().write().is_some(),
                 "checkout refusal retains the exact receipt"
             );
-            assert!(Arc::ptr_eq(input.private_lease.as_ref().unwrap(), &lease));
+            assert!(Arc::ptr_eq(
+                &input.private_lease.as_ref().unwrap().lease,
+                &lease
+            ));
             input.retire_private = Some(original_retirement);
             input
                 .retire_for_publication()

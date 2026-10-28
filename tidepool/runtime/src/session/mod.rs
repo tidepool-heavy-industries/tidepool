@@ -645,6 +645,10 @@ impl OwnerStamp {
     fn matches(&self, owner: &Arc<admission::RuntimeAdmissionOwner>) -> bool {
         Arc::ptr_eq(&self.owner, owner) && self.epoch == owner.epoch()
     }
+
+    fn same_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner) && self.epoch == other.epoch
+    }
 }
 
 /// Exact relevant visibility and scoped compiler commitments; allocation is excluded.

@@ -2434,6 +2434,8 @@ impl BindingLease {
 pub struct PrivateHostBindingLease {
     retained: Option<AbandonedPrivateHostBinding>,
     cleanup: CustodyLease,
+    owner_stamp: super::OwnerStamp,
+    execution: Weak<super::PrivateExecutionAdmission>,
 }
 
 struct AbandonedPrivateHostBinding {
@@ -2441,6 +2443,10 @@ struct AbandonedPrivateHostBinding {
 }
 
 impl PrivateHostBindingLease {
+    pub fn owner_stamp(&self) -> &super::OwnerStamp {
+        &self.owner_stamp
+    }
+
     pub fn write(&self) -> Option<&super::PendingHostValueWrite> {
         self.retained.as_ref().map(|retained| &retained.write)
     }
@@ -2910,6 +2916,8 @@ pub enum ResidentError {
     /// by numeric coincidence.
     #[error("root custody belongs to a different resident session")]
     ForeignCustody,
+    #[error("cleanup obligation belongs to another execution, session or incarnation")]
+    CleanupOwnerMismatch,
     #[error("request receiver registration carried an invalid site id: {site}")]
     InvalidRequestReceiverSite { site: i64 },
     #[error("request receiver registration escaped its actor realm: expected {expected:?}, parked {actual:?}")]
@@ -4319,6 +4327,50 @@ pub struct ResidentSession<H, O> {
     display_owners: Arc<ActivationDisplayOwners>,
 }
 
+/// Restricted checkout access to retained resource obligations. This access
+/// neither selects actor execution nor admits authored work.
+pub struct ResidentSessionCleanup<'a, H, O>
+where
+    H: DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
+    session: &'a mut ResidentSession<H, O>,
+    stamp: super::OwnerStamp,
+}
+
+impl<H, O> ResidentSessionCleanup<'_, H, O>
+where
+    H: DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
+    /// Refusal leaves the original affine lease owned by the caller.
+    pub fn retire_private_host_binding_lease(
+        &mut self,
+        execution: &super::PrivateExecutionAdmission,
+        lease: &mut PrivateHostBindingLease,
+    ) -> Result<(), ResidentError> {
+        if !self.stamp.same_identity(&execution.owner_stamp())
+            || !self.stamp.same_identity(lease.owner_stamp())
+            || !std::ptr::eq(lease.execution.as_ptr(), execution)
+        {
+            return Err(ResidentError::CleanupOwnerMismatch);
+        }
+        self.session.retire_private_host_binding_lease(lease)
+    }
+}
+
+impl<H, O> Drop for ResidentSessionCleanup<'_, H, O>
+where
+    H: DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
+    fn drop(&mut self) {
+        // Closure-local resource owners and locks have left scope before this
+        // final reap, including when the operation unwinds.
+        self.session.settle_dropped_custody();
+    }
+}
+
 impl<H, O> ResidentSession<H, O>
 where
     H: DispatchEffect<O> + Send,
@@ -4327,6 +4379,26 @@ where
     // itself only requires `Clone + Send`).
     O: OutputSink + Sync,
 {
+    pub fn with_cleanup_owner<R>(
+        &mut self,
+        expected_session: super::SessionId,
+        stamp: &super::OwnerStamp,
+        operation: impl FnOnce(&mut ResidentSessionCleanup<'_, H, O>) -> R,
+    ) -> Result<R, ResidentError> {
+        if !self.state.has_lib()
+            || self.state.lib().session_id() != expected_session
+            || !stamp.matches(self.state.admission_owner())
+        {
+            return Err(ResidentError::CleanupOwnerMismatch);
+        }
+        self.settle_dropped_custody();
+        let mut cleanup = ResidentSessionCleanup {
+            session: self,
+            stamp: stamp.clone(),
+        };
+        Ok(operation(&mut cleanup))
+    }
+
     /// Scope every native call made by `action` to this invocation's flag.
     /// Resource retirement remains independently active. Restore the previous
     /// selection even if `action` unwinds; no cancellation flag is reset.
@@ -7516,9 +7588,17 @@ where
         &self,
         write: super::PendingHostValueWrite,
     ) -> PrivateHostBindingLease {
+        let execution = write
+            .private_mount_owner()
+            .expect("private mount issuer retains its execution owner")
+            .0;
+        let owner_stamp = execution.owner_stamp();
+        let execution = Arc::downgrade(execution);
         PrivateHostBindingLease {
             retained: Some(AbandonedPrivateHostBinding { write }),
             cleanup: CustodyLease::new(self.custody_cleanup.clone()),
+            owner_stamp,
+            execution,
         }
     }
 
@@ -7566,61 +7646,63 @@ where
             _ => return Err(SessionError::StaleStagedDeclaration.into()),
         };
         execution.commit_pending_retirement(id, kind, || {
-            facts
-                .original_source
-                .with_open_target(&target, || {
-                    let scope = execution.private_scope();
-                    if (hidden
-                        && self.hidden_host_bindings.get(&id)
-                            != Some(&HiddenHostBinding::PrivateInput))
-                        || (visible && execution.completed_values.lock().contains_key(&id))
-                        || self
+            super::RuntimeOriginalSource::with_sources_and_targets(
+                [facts.original_source.clone()],
+                [target.clone()],
+                |_, _| {
+                    Ok((|| {
+                        let scope = execution.private_scope();
+                        if (hidden
+                            && self.hidden_host_bindings.get(&id)
+                                != Some(&HiddenHostBinding::PrivateInput))
+                            || (visible && execution.completed_values.lock().contains_key(&id))
+                            || self.state.bindings().get(id).is_none_or(|entry| {
+                                entry.scope != scope || entry.name.0 != binder.name
+                            })
+                        {
+                            return Err(SessionError::StaleStagedDeclaration);
+                        }
+                        let association = self
                             .state
-                            .bindings()
-                            .get(id)
-                            .is_none_or(|entry| entry.scope != scope || entry.name.0 != binder.name)
-                    {
-                        return Err(SessionError::StaleStagedDeclaration);
-                    }
-                    let association = self
-                        .state
-                        .lib()
-                        .tips
-                        .get(&scope)
-                        .and_then(|tip| tip.inspection_world.clone())
-                        .ok_or(SessionError::WorldCellPublicationBaseStale)?;
-                    if !association
-                        .base
-                        .original_source
-                        .matches(&facts.original_source)
-                        || !association.base.target.matches(&target)
-                        || !Arc::ptr_eq(&association.base.source, &facts.source)
-                        || self.state.compile_view_key_in(scope).as_ref()
-                            != Some(&association.base.key)
-                    {
-                        return Err(SessionError::WorldCellPublicationBaseStale);
-                    }
-                    self.retire_binding_owner_settled(id);
-                    let after = self
-                        .state
-                        .compile_view_key_in(scope)
-                        .expect("validated private association remains live");
-                    let updated = Arc::new(super::inspection::InspectionWorldAssociation {
-                        base: super::inspection::InspectionWorldBase {
-                            key: after,
-                            ..association.base.clone()
-                        },
-                        world: association.world.clone(),
-                    });
-                    self.state
-                        .lib_mut()
-                        .tips
-                        .get_mut(&scope)
-                        .expect("validated private association")
-                        .inspection_world = Some(updated);
-                    Ok(())
-                })
-                .map_err(SessionError::from)?
+                            .lib()
+                            .tips
+                            .get(&scope)
+                            .and_then(|tip| tip.inspection_world.clone())
+                            .ok_or(SessionError::WorldCellPublicationBaseStale)?;
+                        if !association
+                            .base
+                            .original_source
+                            .matches(&facts.original_source)
+                            || !association.base.target.matches(&target)
+                            || !Arc::ptr_eq(&association.base.source, &facts.source)
+                            || self.state.compile_view_key_in(scope).as_ref()
+                                != Some(&association.base.key)
+                        {
+                            return Err(SessionError::WorldCellPublicationBaseStale);
+                        }
+                        self.retire_binding_owner_settled(id);
+                        let after = self
+                            .state
+                            .compile_view_key_in(scope)
+                            .expect("validated private association remains live");
+                        let updated = Arc::new(super::inspection::InspectionWorldAssociation {
+                            base: super::inspection::InspectionWorldBase {
+                                key: after,
+                                ..association.base.clone()
+                            },
+                            world: association.world.clone(),
+                        });
+                        self.state
+                            .lib_mut()
+                            .tips
+                            .get_mut(&scope)
+                            .expect("validated private association")
+                            .inspection_world = Some(updated);
+                        Ok(())
+                    })())
+                },
+            )
+            .map_err(SessionError::from)?
         })?;
         Ok(())
     }

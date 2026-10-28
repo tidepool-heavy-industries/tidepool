@@ -1427,6 +1427,14 @@ impl PendingHostValueWrite {
 }
 
 impl PrivateExecutionAdmission {
+    /// Exact admission incarnation, retained independently of source liveness.
+    pub fn owner_stamp(&self) -> super::OwnerStamp {
+        super::OwnerStamp {
+            owner: self.owner.clone(),
+            epoch: self.owner_epoch,
+        }
+    }
+
     pub fn checked_progress(&self) -> PrivateCheckedItemProgress {
         match &self.state.lock().authored {
             PrivateAuthoredProgram::Ready(frontier) => match frontier.publication() {
@@ -2138,6 +2146,15 @@ pub(super) enum CompilerWorldAdmission {
 }
 
 impl RuntimeLexicalScopeLease {
+    /// The incarnation retained when this resource was issued. Cleanup must
+    /// not refresh it from the session's current epoch.
+    pub fn owner_stamp(&self) -> super::OwnerStamp {
+        super::OwnerStamp {
+            owner: self.owner.clone(),
+            epoch: self.owner_epoch,
+        }
+    }
+
     pub(super) fn with_compiler_world_admission<T>(
         &self,
         world: &Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
