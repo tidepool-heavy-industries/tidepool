@@ -3139,7 +3139,16 @@ impl AdmittedTypedExit {
 }
 
 #[derive(Clone, Default)]
-struct WorkspaceCustodyOwner(Arc<Mutex<Option<OwnedWorkspaceCustody>>>);
+struct WorkspaceCustodyOwner(Arc<Mutex<WorkspaceCustodyState>>);
+
+#[derive(Default)]
+struct WorkspaceCustodyState {
+    custody: Option<OwnedWorkspaceCustody>,
+    /// Exact immutable notification from the actor's retained terminal owner.
+    /// A blocking installer can finish after that owner has stopped.
+    terminal: Option<(ActorRef, ActorTerminal)>,
+    notified: bool,
+}
 
 struct OwnedWorkspaceCustody {
     actor: ActorRef,
@@ -3148,33 +3157,85 @@ struct OwnedWorkspaceCustody {
 
 impl WorkspaceCustodyOwner {
     fn is_empty(&self) -> bool {
-        self.0.lock().is_none()
+        self.0.lock().custody.is_none()
     }
 
     fn actor(&self) -> Option<ActorRef> {
-        self.0.lock().as_ref().map(|owned| owned.actor)
+        self.0.lock().custody.as_ref().map(|owned| owned.actor)
     }
 
     fn for_actor(&self, actor: ActorRef) -> Option<Arc<dyn crate::WorkspaceCustody>> {
         self.0
             .lock()
+            .custody
             .as_ref()
             .filter(|owned| owned.actor == actor)
             .map(|owned| owned.custody.clone())
     }
 
     fn replace(&self, owned: Option<OwnedWorkspaceCustody>) {
-        let previous = std::mem::replace(&mut *self.0.lock(), owned);
+        let (previous, notify) = {
+            let mut state = self.0.lock();
+            if state
+                .custody
+                .as_ref()
+                .zip(owned.as_ref())
+                .is_some_and(|(current, next)| {
+                    current.actor == next.actor && Arc::ptr_eq(&current.custody, &next.custody)
+                })
+            {
+                return;
+            }
+            let previous = std::mem::replace(&mut state.custody, owned);
+            state.notified = false;
+            let notify = state.custody.as_ref().and_then(|custody| {
+                state
+                    .terminal
+                    .as_ref()
+                    .filter(|(actor, _)| *actor == custody.actor)
+                    .map(|(_, terminal)| (custody.custody.clone(), terminal.clone()))
+            });
+            if notify.is_some() {
+                state.notified = true;
+            }
+            (previous, notify)
+        };
         drop(previous);
+        if let Some((custody, terminal)) = notify {
+            custody.actor_stopped(&terminal);
+        }
     }
 
     fn take(&self) -> Option<OwnedWorkspaceCustody> {
-        self.0.lock().take()
+        let mut state = self.0.lock();
+        state.notified = false;
+        state.custody.take()
     }
 
     fn observe_terminal(&self, actor: ActorRef, terminal: &ActorTerminal) {
-        if let Some(custody) = self.for_actor(actor) {
-            custody.actor_stopped(terminal);
+        let notify = {
+            let mut state = self.0.lock();
+            if state.terminal.is_none() {
+                state.terminal = Some((actor, terminal.clone()));
+            }
+            let notify = if !state.notified {
+                state.terminal.as_ref().and_then(|(owner, retained)| {
+                    state
+                        .custody
+                        .as_ref()
+                        .filter(|custody| custody.actor == *owner)
+                        .map(|custody| (custody.custody.clone(), retained.clone()))
+                })
+            } else {
+                None
+            };
+            if notify.is_some() {
+                state.notified = true;
+            }
+            notify
+        };
+        if let Some((custody, retained)) = notify {
+            custody.actor_stopped(&retained);
         }
     }
 }

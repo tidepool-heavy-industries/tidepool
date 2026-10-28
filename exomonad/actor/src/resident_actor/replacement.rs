@@ -115,6 +115,7 @@ where
         behavior.child_session_startup = session_startup;
         behavior.child_placement_custody = Some(placement_custody.clone());
         behavior.typed_exit = exit_destination.map(AdmittedTypedExit::new);
+        let workspace_owner = behavior.worktree_custody.clone();
         #[cfg(test)]
         {
             behavior.stopped_gate = self.stopped_gate.clone();
@@ -149,7 +150,7 @@ where
         // guards protect preparation, not the later custody transfer.
         drop(session_startup_custody);
         if let Err(error) = self
-            .transfer_worktree(kernel.identity(), successor.identity())
+            .transfer_worktree(kernel.identity(), successor.identity(), workspace_owner)
             .await
         {
             successor
@@ -193,6 +194,7 @@ where
         &mut self,
         predecessor: ActorRef,
         successor: ActorRef,
+        successor_owner: WorkspaceCustodyOwner,
     ) -> Result<(), ResidentActorWorkbenchError> {
         let Some(current_actor) = self.worktree_custody.actor() else {
             return Ok(());
@@ -209,6 +211,12 @@ where
         let owner = self.worktree_custody.clone();
         tidepool_runtime::spawn_blocking_in_span(move || {
             let transferred = custody.transfer_to(successor)?;
+            // `transfer_to` has changed the binding owner. The successor's
+            // terminal observer retains it through later preparation awaits.
+            successor_owner.replace(Some(OwnedWorkspaceCustody {
+                actor: successor,
+                custody: transferred.clone(),
+            }));
             owner.replace(Some(OwnedWorkspaceCustody {
                 actor: successor,
                 custody: transferred,

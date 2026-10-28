@@ -162,21 +162,18 @@ async fn replacement_workspace_terminal_reaches_successor_after_stopped_loss() {
             .transfer_replacement(&owner.kernel, &successor_context)
             .expect("actual replacement custody delivery");
         assert!(behavior.worktree_custody.is_empty());
-        let grant = owner
-            .kernel
-            .replacement_ingress_grant(successor.identity())
-            .await
-            .unwrap();
-        owner
-            .kernel
-            .lifecycle()
-            .transfer_backlog(VecDeque::new(), grant.clone())
-            .await
-            .unwrap();
+        let (activated, activation) = tokio::sync::oneshot::channel();
         successor
-            .lifecycle()
-            .activate_transferred_replacement(grant, false)
+            .address()
+            .send_message(crate::KernelMessage::ActivateReplacement {
+                backlog: VecDeque::new(),
+                draining: false,
+                reply: activated.into(),
+            })
+            .expect("successor executor accepts activation message");
+        activation
             .await
+            .expect("successor activation replies")
             .expect("real successor activation adopts workspace custody");
         assert_eq!(observation.transfer_calls.load(Ordering::Relaxed), 1);
         assert_eq!(
@@ -226,6 +223,71 @@ async fn replacement_workspace_terminal_reaches_successor_after_stopped_loss() {
         drop(behavior);
         owner.finish().await;
     }
+}
+
+#[tokio::test]
+async fn successor_terminal_before_activation_observes_transferred_workspace() {
+    let fixture = Fixture::compile_mode(true);
+    let (mut behavior, owner) = fixture.behavior().await;
+    fixture.with_factory(&mut behavior, false);
+    let predecessor = owner.actor.identity();
+    let observation = issue_workspace(&mut behavior, predecessor, false).await;
+    let (definition, _) = fixture
+        .definition(&behavior, behavior.descriptor.placement().session)
+        .await;
+    let successor = behavior
+        .environment
+        .compiler_lifecycle_scope(&owner.kernel)
+        .scope(behavior.prepare_successor(&owner.kernel, definition))
+        .await
+        .expect("successor preparation transfers the workspace binding");
+    let successor_context = owner.context_for(successor.identity()).await;
+    behavior
+        .transfer_replacement(&owner.kernel, &successor_context)
+        .expect("successful custody send precedes activation");
+    assert!(behavior.worktree_custody.is_empty());
+    assert!(successor
+        .shutdown(ActorTerminal::new(
+            ActorExitKind::Completed,
+            "before activation"
+        ))
+        .await
+        .is_ok());
+    successor
+        .address()
+        .get_cell()
+        .wait(Some(std::time::Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        observation.terminals.lock().as_slice(),
+        [(actor, terminal)] if *actor == successor.identity() && terminal.kind == ActorExitKind::Completed
+    ));
+    assert_eq!(
+        observation.settlements.lock().as_slice(),
+        &[(successor.identity(), true)]
+    );
+    drop(behavior);
+    owner.finish().await;
+}
+
+#[tokio::test]
+async fn late_workspace_install_observes_retained_exact_terminal() {
+    let fixture = Fixture::compile_mode(true);
+    let (mut behavior, owner) = fixture.behavior().await;
+    let actor = owner.actor.identity();
+    behavior.worktree_custody.observe_terminal(
+        actor,
+        &ActorTerminal::new(ActorExitKind::Completed, "installer outlived executor"),
+    );
+    let observation = issue_workspace(&mut behavior, actor, false).await;
+    assert!(matches!(
+        observation.terminals.lock().as_slice(),
+        [(observed, terminal)] if *observed == actor && terminal.kind == ActorExitKind::Completed
+    ));
+    drop(behavior);
+    assert_eq!(observation.settlements.lock().as_slice(), &[(actor, true)]);
+    owner.finish().await;
 }
 
 #[tokio::test]

@@ -1264,6 +1264,8 @@ def actor_terminal_retirement_test_cases(binary):
         "resident_actor::forest_shutdown_tests::resident_root_serial_owner_panic_retires_requests_without_shutdown",
         "resident_actor::provider_owner_tests::published_exit_is_visible_before_resident_metadata_retirement",
         "resident_actor::replacement::tests::replacement_workspace_terminal_reaches_successor_after_stopped_loss",
+        "resident_actor::replacement::tests::successor_terminal_before_activation_observes_transferred_workspace",
+        "resident_actor::replacement::tests::late_workspace_install_observes_retained_exact_terminal",
         "resident_actor::replacement::tests::refused_workspace_transfer_retains_predecessor_terminal_owner",
         "resident_actor::replacement::tests::lost_successor_receiver_restores_transferred_workspace_without_predecessor_terminal",
     )
