@@ -1771,7 +1771,15 @@ selectPreKnotHome authority environment selected@(VerifiedExactInterface artifac
             Just (PhaseBootHome _) -> refuse
             Just (PhaseInstalledOrdinaryHome present) -> selectAdmitted present
             Just (PhaseAvailableOrdinaryHome present) -> selectAdmitted (clean present)
-            Nothing -> checkExisting >> installCompleted home
+            Nothing -> do
+              checkExisting
+              case authority of
+                Nothing -> pure ()
+                Just _ -> do
+                  timing <- readTimingEnabled
+                  emitCount timing ("phase_hydration.completed_unlisted_missing." ++ fst key ++ ":" ++ snd key)
+                    (case lookupHpt (hsc_HPT environment) (moduleName owner) of Nothing -> 1; Just _ -> 0)
+              installCompleted home
     DecodedCheckedValueInterface {} -> do
       unless (checkedValueOwner artifact) refuse
       case admitted of

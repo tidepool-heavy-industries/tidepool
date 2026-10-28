@@ -1366,10 +1366,17 @@ installLexicalInterfaces views hydrated inputs = do
           installed = selected {hsc_mod_graph=mkModuleGraph (map replace (mgModSummaries' (hsc_mod_graph selected)))}
       pure (Right (InstalledLexicalInterfaces views hydrated inputs installed))
 
-restoreLexicalInterfacePhase :: InstalledLexicalInterfaces -> HscEnv -> IO (Either String InstalledLexicalInterfaces)
-restoreLexicalInterfacePhase (InstalledLexicalInterfaces views previous inputs _) phase = do
-  hydrated <- restoreHydratedInterfaceEnvironment previous phase
-  installLexicalInterfaces views hydrated inputs
+restoreLexicalInterfacePhaseForPhase :: InstalledLexicalInterfaces -> PhaseHomeAuthority
+  -> IO (Either String (PhaseHomeAuthority,InstalledLexicalInterfaces))
+restoreLexicalInterfacePhaseForPhase (InstalledLexicalInterfaces views previous inputs _) authority = do
+  selected <- restoreHydratedInterfacePhase authority previous
+  advanced <- advancePhaseHomeAuthority authority selected
+  installed <- installLexicalInterfaces views selected inputs
+  case installed of
+    Left reason -> pure (Left reason)
+    Right current -> do
+      settled <- advancePhaseAuthorityEnvironment advanced (installedLexicalEnvironment current)
+      pure (Right (settled,current))
 
 data PipelineVariant = PipelineVariant
   { pvLabel :: String
@@ -1492,7 +1499,11 @@ projectWorldLexicalGraph (SourceGraphObservation observedGraph _) sourceGraph le
         ModuleNode _ expected -> unless (ms_hsc_src summary == HsSrcFile
           && ms_hs_hash summary == ms_hs_hash expected
           && ml_hs_file (ms_location summary) == ml_hs_file (ms_location expected))
-          (Left "World physical lexical source differs from its admitted proof")
+          (Left ("World physical lexical source differs from its admitted proof: "
+            ++ showSDocUnsafe (ppr (ms_mod summary)) ++ "; source=" ++ show (ms_hsc_src summary)
+            ++ "; hash=" ++ show (ms_hs_hash summary) ++ "; expected=" ++ show (ms_hs_hash expected)
+            ++ "; path=" ++ show (ml_hs_file (ms_location summary))
+            ++ "; expected-path=" ++ show (ml_hs_file (ms_location expected))))
         _ -> Left "World physical lexical proof lost its source summary"
       Right (ms_mod summary,node)
     _ -> Left "World physical lexical source lost its module node"
@@ -3868,8 +3879,8 @@ retainWorldCellOriginal prepared completion (PrefixHomeInterfaces homes previous
           retainHomes (Set.insert owner seen) (addToHpt table (moduleName owner) home)
             (required ++ pending)
     -- These retained nodes are traversal metadata, including SOURCE/boot
-    -- edges. They never enter pepLoadGraph/pepSummaries, which come from the
-    -- fresh SourceGraphObservation. Only demanded ordinary interface nodes
+    -- edges. They never enter pepLoadGraph/pepSummaries, which retain the
+    -- raw current-source scheduling graph. Only demanded ordinary interface nodes
     -- acquire physical views during the phase's lexical transition.
     virtualize selected (ModuleNode originalEdges summary) =
       let owner = ms_mod summary
@@ -4770,32 +4781,54 @@ data WorldPhasePlan result = WorldPhasePlan
   , wmpPolicy :: RetainedContext
   }
 
-afterLoadPhaseEnvironment :: PhaseEnvironmentPlan -> (ModSummary -> Ghc (Either HomeModInfo ModSummary)) -> Ghc ()
-afterLoadPhaseEnvironment plan ingress = case pepRegime plan of
-  OrdinaryPhaseEnvironment -> pure ()
-  SessionPhaseEnvironment session -> afterLoadSessionPhase session ingress
+-- Code installation precedes the final after-load selection barrier. It
+-- consumes actual retained execution products, rather than env-only authority.
+loadPhaseExecution :: PhaseEnvironmentPlan -> PhaseHomeAuthority
+  -> (ModSummary -> Ghc (Either HomeModInfo ModSummary)) -> Ghc ()
+loadPhaseExecution plan authority ingress = case pepRegime plan of
+  SessionPhaseEnvironment session -> loadSessionPhaseExecution session authority ingress
+  OrdinaryPhaseEnvironment -> setSession (phaEnvironment authority)
+  WorldPhaseEnvironment _ -> setSession (phaEnvironment authority)
+
+afterLoadPhaseEnvironment :: PhaseEnvironmentPlan -> Map.Map (String,String) CanonicalInterfaceAdmission
+  -> PhaseHomeAuthority -> Ghc ()
+afterLoadPhaseEnvironment plan admitted authority = case pepRegime plan of
+  OrdinaryPhaseEnvironment -> setSession (phaEnvironment authority)
+  SessionPhaseEnvironment session -> case smpExecution session of
+    SourceExactExecution _ -> do
+      settled <- liftIO (advancePhaseAuthorityEnvironment authority
+        ((phaEnvironment authority) {hsc_mod_graph=smpGraph session}))
+      setSession (phaEnvironment settled)
+    InstalledExactExecution _ previous -> do
+      (settled,_) <- liftIO (restoreLexicalInterfacePhaseForPhase previous authority)
+        >>= either (liftIO . fail) pure
+      setSession (phaEnvironment settled)
   WorldPhaseEnvironment world -> do
-    case wmpOperation world of
+    prefixAuthority <- case wmpOperation world of
       WorldCellSource _ _ prefix _ _ _ -> do
         let SourceGraphObservation graph _ = wmpObservation world
         summary <- case [current | ModuleNode _ current <- mgModSummaries' graph
-            , ms_mod_name current == wmpTarget world, ms_hsc_src current == HsSrcFile] of
+            ,ms_mod_name current == wmpTarget world,ms_hsc_src current == HsSrcFile] of
           [current] -> pure current
           _ -> liftIO (throwIO WorldCellCorrupt)
-        environment <- getSession
-        ready <- liftIO (restoreWorldCellPrefixFor (wmpViews world) (wmpObservation world) summary environment prefix)
-        setSession ready
-      WorldObservationSource {} -> pure ()
-      WorldCellNameSource {} -> pure ()
-    environment <- getSession
-    ready <- liftIO $ do
-      imported <- restoreWorldImportBasis (wmpViews world) (wmpObservation world)
-        (wmpImportHydrated world) (wmpOperandImports world) (wmpImportBasis world) environment
-      restoreWorldCellOperandFor (wmpViews world) (wmpObservation world) (wmpOperand world) imported
-    setSession ready
+        fst <$> liftIO (restoreWorldCellPrefixForPhase (wmpViews world) (wmpObservation world) summary prefix authority)
+      WorldObservationSource {} -> pure authority
+      WorldCellNameSource {} -> pure authority
+    (importAuthority,_) <- liftIO (restoreWorldImportBasisForPhase (wmpViews world) (wmpObservation world)
+      (wmpImportHydrated world) (wmpOperandImports world) (wmpImportBasis world) prefixAuthority)
+    (operandAuthority,_) <- liftIO (restoreWorldCellOperandForPhase
+      (wmpViews world) (wmpObservation world) (wmpOperand world) importAuthority)
+    setSession (phaEnvironment operandAuthority)
+    acquired <- liftIO (readIORef (wmpAcquired world))
+    forM_ acquired $ \_ -> do
+      (selected,resolved) <- liftIO (resolveWorldModuleInputs world operandAuthority admitted)
+      settled <- liftIO (advancePhaseAuthorityEnvironment selected (installRetainedUnfoldingsPlugin
+        (extendRetainedContext (Map.keysSet (worldResolvedGenerations resolved)) (wmpPolicy world)) (phaEnvironment selected)))
+      setSession (phaEnvironment settled)
 
-afterLoadSessionPhase :: SessionPhasePlan -> (ModSummary -> Ghc (Either HomeModInfo ModSummary)) -> Ghc ()
-afterLoadSessionPhase session freshIngress = do
+loadSessionPhaseExecution :: SessionPhasePlan -> PhaseHomeAuthority -> (ModSummary -> Ghc (Either HomeModInfo ModSummary)) -> Ghc ()
+loadSessionPhaseExecution session authority freshIngress = do
+  setSession (phaEnvironment authority)
   -- Restore the FULL module graph (target included) so the
   -- per-module typecheck can see HPT instances from dep modules:
   -- @hptSomeThingsBelowUs@ walks @moduleGraphModulesBelow
@@ -4804,9 +4837,11 @@ afterLoadSessionPhase session freshIngress = do
   -- instance env ("No instance for ToJSON …").
   do hscMG <- getSession
      case plannedExecution of
-       SourceExactExecution _ -> setSession hscMG { hsc_mod_graph = modGraphRaw }
+       SourceExactExecution _ -> do
+         settled <- liftIO (advancePhaseAuthorityEnvironment authority (hscMG {hsc_mod_graph=modGraphRaw}))
+         setSession (phaEnvironment settled)
        InstalledExactExecution _ previous -> do
-         installed <- liftIO (restoreLexicalInterfacePhase previous hscMG)
+         (_,installed) <- liftIO (restoreLexicalInterfacePhaseForPhase previous authority)
            >>= either (liftIO . fail) pure
          setSession (installedLexicalEnvironment installed)
          -- Make clears the HPT. Only after it finishes do retained
@@ -5054,7 +5089,8 @@ resolveWorldModuleInputs plan authority admitted = do
   (selectedAuthority,acquired) <- case existing of
     Just previous -> do
       emitCount timing "world.cell.demand_rebindings" 1
-      selected <- restoreHydratedInterfacePhase authority (awtiHydratedInterfaces previous)
+      selected <- installCompletedInterfaceInputsForPhase authority
+        (hydratedExactInputs (awtiHydratedInterfaces previous))
       advanced <- advancePhaseHomeAuthority authority selected
       pure (advanced,previous {awtiHydratedInterfaces=selected})
     Nothing -> case operation of
@@ -5246,16 +5282,19 @@ instance Exception CanonicalFrontendFailure
 data CanonicalLoadFailure
   = CanonicalLoadFrontendFailure CanonicalFrontendFailure
   | CanonicalLoadNativeFailure NativePreparationFailure
+  | CanonicalLoadWorldInputsFailure WorldInputsFailure
 
 retainCanonicalLoadFailure :: CanonicalLoadFailure -> Maybe CanonicalLoadFailure -> Maybe CanonicalLoadFailure
 retainCanonicalLoadFailure incoming previous = case (incoming,previous) of
   (_,Nothing) -> Just incoming
   (CanonicalLoadNativeFailure _,Just (CanonicalLoadFrontendFailure _)) -> Just incoming
+  (CanonicalLoadWorldInputsFailure _,Just (CanonicalLoadFrontendFailure _)) -> Just incoming
   _ -> previous
 
 throwCanonicalLoadFailure :: CanonicalLoadFailure -> IO a
 throwCanonicalLoadFailure (CanonicalLoadFrontendFailure failure) = throwIO failure
 throwCanonicalLoadFailure (CanonicalLoadNativeFailure failure) = throwIO failure
+throwCanonicalLoadFailure (CanonicalLoadWorldInputsFailure failure) = throwIO failure
 
 -- Imported Originals are global Ids, which exprFreeVars deliberately omits.
 freeIdsOfBinds :: [CoreBind] -> [Id]
@@ -6911,7 +6950,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           [node | node <- mgModSummaries' (pepLoadGraph originalPlan)
             , mkNodeKey node `Set.notMember` deferred]
         plan = originalPlan {pepLoadGraph=candidateLoadGraph}
-        installCandidatePhaseHomes = unless (Set.null acceptedNames) $ do
+        installCandidatePhaseHomes authority = unless (Set.null acceptedNames) $ do
           current <- getSession
           -- Exact hydration owns the lexical graph; installing
           -- source-selected candidates preserve that authority.
@@ -6935,7 +6974,13 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                               pure ()
                         _ -> liftIO $ ioError $ userError
                           "source-selected native candidate lacks its current GHC executable"
-                installPreparedInterface name hmi
+                selected <- case Map.lookup name (phaModuleHomes authority) of
+                  Just (PhaseInstalledOrdinaryHome current) -> do
+                    unless (sameWorldCellHome current hmi) (liftIO (throwIO (CompletedModuleHomeMismatch (mi_module (hm_iface hmi)))))
+                    pure current
+                  Just (PhaseBootHome _) -> liftIO (throwIO (CompletedModuleHomeMismatch (mi_module (hm_iface hmi))))
+                  _ -> pure hmi
+                installPreparedInterface name selected
     liftIO (emitCount timing "candidate_executable_required"
       (toInteger (length [() | candidate <- Map.elems acceptedCandidates
         , admittedCandidateLoading candidate == CandidateLoadForExecution])))
@@ -7038,7 +7083,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             when (freshSource summary) $ liftIO $
               modifyIORef' requiredLoadedOwnersRef (Set.insert (ms_mod summary))
             pure (Right (canonicalizeLoadSummary summary))
-    admittedExecutionHomesRef <- liftIO (newIORef Map.empty)
+    -- Explicit candidate installation and retained-code loading issue this
+    -- ordinary roster. Its entries do not confer native execution authority.
+    admittedPostLoadHomesRef <- liftIO (newIORef Map.empty)
     let memoPhaseProducts = Map.fromList
           [(moduleName owner,payloadFinalized (gmePayload entry))
           | (owner,entry) <- Map.toAscList validatedMemo]
@@ -7112,15 +7159,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   installed (if owner `Set.member` sourceDependentOwners then previous
                     else home {hm_linkable=hm_linkable previous})
                 _ -> refuseHome ("source_kind." ++ phaseLabel phase) owner
-        restoreAuthoritativeLoadHomes completed phase environment = fmap fst $
-          foldM (restoreAuthoritativeHomeAndClassify phase) (environment,Map.empty)
-            (Map.toAscList (authoritativeHomesFor completed))
         issuePhaseHomeAuthority completed phase environment = do
           let authoritative = authoritativeHomesFor completed
           (restored,homes) <- foldM (restoreAuthoritativeHomeAndClassify phase)
             (environment,Map.empty) (Map.toAscList authoritative)
-          executionHomes <- readIORef admittedExecutionHomesRef
-          let restoreExecution (current,known) (name,home) = do
+          postLoadHomes <- readIORef admittedPostLoadHomesRef
+          let restorePostLoadHome (current,known) (name,home) = do
                 let iface = hm_iface home
                     owner = mi_module iface
                 unless (name == moduleName owner && mi_hsc_src iface == HsSrcFile
@@ -7134,7 +7178,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 pure (hscUpdateHPT (\table -> addToHpt table name selected) current,
                   Map.insert name (PhaseInstalledOrdinaryHome selected) known)
           (validated,admittedHomes) <- case phase of
-            CheckedModuleFrontend _ -> foldM restoreExecution (restored,homes) (Map.toAscList executionHomes)
+            CheckedModuleFrontend _ -> foldM restorePostLoadHome (restored,homes) (Map.toAscList postLoadHomes)
+            AfterLoadBarrier -> foldM restorePostLoadHome (restored,homes) (Map.toAscList postLoadHomes)
             _ -> pure (restored,homes)
           let classifySourceDependent known owner
                 | Map.member (moduleName owner) authoritative
@@ -7171,6 +7216,15 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                               emitCount timing ("phase_home_custody.accepted_unadmitted."
                                 ++ unitString (moduleUnit owner) ++ ":" ++ moduleNameString name) 1
                               pure known
+                        HsSrcFile
+                          | AfterLoadBarrier <- phase
+                          , name `Map.member` acceptedCandidates
+                          , mi_iface_hash (mi_final_exts iface) /= fingerprint0
+                          , [loaded] <- Map.findWithDefault [] owner ordinarySourceSummaries
+                          , Just certified <- lookupHpt (hsc_HPT certifiedEnv) name
+                          , sameWorldCellHome previous certified ->
+                              pure (if mkNodeKey (ModuleNode [] loaded) `Set.member` loadNodes
+                                then Map.insert name (PhaseInstalledOrdinaryHome previous) known else known)
                         _ -> refuseHome ("source_kind." ++ phaseLabel phase) owner
           selectedHomes <- foldM classifySourceDependent admittedHomes (Set.toAscList sourceDependentOwners)
           forM_ (eltsHpt (hsc_HPT validated)) $ \home ->
@@ -7192,10 +7246,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           setSession currentPhase
           beforeModulePhaseEnvironment (pepRegime plan)
             (Map.union completed memoPhaseProducts) selectedCanonicalInterfaces authority summary
-          -- Phase-owned hydration can reinstall same-identity support homes.
-          -- Seal the actual frontend environment with this same source snapshot.
-          settled <- getSession >>= liftIO . restoreAuthoritativeLoadHomes completed restorationPhase
-          setSession settled
         originalPhaseHook = runPhaseHook (hsc_hooks beforeLoad)
         publishLoadedFinalization loaded = do
           let name = ms_mod_name (loadedSummary loaded)
@@ -7438,6 +7488,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             atomicModifyIORef' canonicalFailureRef (\known ->
               (retainCanonicalLoadFailure (CanonicalLoadNativeFailure failure) known,()))
             throwIO failure)
+          `catch` (\failure -> do
+            atomicModifyIORef' canonicalFailureRef (\known ->
+              (retainCanonicalLoadFailure (CanonicalLoadWorldInputsFailure failure) known,()))
+            throwIO failure)
         observedCanonicalLoad :: TPhase a -> IO a
         observedCanonicalLoad phase@(T_Hsc _ summary)
           | ms_hsc_src summary == HsSrcFile = timeTaskDetailPhase timing
@@ -7521,27 +7575,28 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         Succeeded -> do
           getSession >>= liftIO . validateCandidateHomeInterfaces
           current <- getSession
-          -- Restore ordinary authoritative details before another consumer can
-          -- force Make's interface-only knots. SOURCE owners retain Make's
-          -- current reties; only this completed barrier restores missing homes.
           completed <- liftIO (readIORef finalizedModulesRef)
-          restored <- liftIO (restoreAuthoritativeLoadHomes completed AfterLoadBarrier current)
-          setSession restored {hsc_mod_graph=mapMG restoreFreshSource (hsc_mod_graph restored)}
-          afterLoadPhaseEnvironment plan freshIngress
-          installCandidatePhaseHomes
-          -- Plan-owned hydration can replace same-identity support homes, and
-          -- fresh provider preparation can finish more source homes. Apply the
-          -- same owner after that transition before completion observes them.
-          completedAfterPlan <- liftIO (readIORef finalizedModulesRef)
-          afterPlan <- getSession
-          let executionNames = Map.keysSet acceptedCandidates `Set.union`
-                Set.fromList (map moduleName (phaseExecutionOwners plan))
-              executionHomes = Map.fromList
-                [(name,home) | name <- Set.toAscList executionNames
-                  , Just home <- [lookupHpt (hsc_HPT afterPlan) name]]
-          liftIO (writeIORef admittedExecutionHomesRef executionHomes)
-          settled <- liftIO (restoreAuthoritativeLoadHomes completedAfterPlan AfterLoadBarrier afterPlan)
-          setSession settled
+          initialAuthority <- liftIO (issuePhaseHomeAuthority completed AfterLoadBarrier current)
+          ready <- liftIO (advancePhaseAuthorityEnvironment initialAuthority ((phaEnvironment initialAuthority)
+            {hsc_mod_graph=mapMG restoreFreshSource (hsc_mod_graph (phaEnvironment initialAuthority))}))
+          setSession (phaEnvironment ready)
+          loadPhaseExecution plan ready freshIngress
+          installCandidatePhaseHomes ready
+          afterInstall <- getSession
+          let postLoadOwners = Set.fromList
+                (map (ms_mod . admittedCandidateSummary) (Map.elems acceptedCandidates) ++ phaseExecutionOwners plan)
+          loadedHomes <- liftIO $ forM (Set.toAscList postLoadOwners) $ \owner -> do
+            home <- maybe (throwIO (CompletedModuleHomeMissing owner)) pure
+              (lookupHpt (hsc_HPT afterInstall) (moduleName owner))
+            unless (mi_module (hm_iface home) == owner && mi_hsc_src (hm_iface home) == HsSrcFile
+                && mi_iface_hash (mi_final_exts (hm_iface home)) /= fingerprint0)
+              (throwIO (CompletedModuleHomeMismatch owner))
+            pure (moduleName owner,home)
+          let postLoadHomes = Map.fromList loadedHomes
+          liftIO (writeIORef admittedPostLoadHomesRef postLoadHomes)
+          completedAfterCode <- liftIO (readIORef finalizedModulesRef)
+          finalAuthority <- getSession >>= liftIO . issuePhaseHomeAuthority completedAfterCode AfterLoadBarrier
+          afterLoadPhaseEnvironment plan selectedCanonicalInterfaces finalAuthority
           pending <- liftIO (readIORef pendingFinalizationsRef)
           quotes <- liftIO (readIORef frontendQuasiQuotesRef)
           unless (Map.null pending && Map.null quotes) $
