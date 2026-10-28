@@ -10131,14 +10131,47 @@ where
             .map_err(ResidentResumeError::into_inner)
     }
 
-    /// Select an existing parked checked return before its source is fenced.
+    /// Select the root return belonging to this exact parked requester before
+    /// fencing its source. A stale child cannot select a later active item.
     pub fn capture_checked_return_owner(
         &self,
         private: &Arc<super::PrivateExecutionAdmission>,
+        hole: &ResidentHole,
     ) -> Result<super::RuntimeCheckedReturnOwner, ResidentError> {
-        private
-            .capture_checked_return_owner(&self.state)
-            .map_err(Into::into)
+        let entry = self
+            .parked
+            .iter()
+            .find(|entry| entry.name == hole.cont_id())
+            .ok_or_else(|| ResidentError::WrongContinuation {
+                attempted: hole.cont_id().to_owned(),
+                pending: self.parked.iter().map(|entry| entry.name.clone()).collect(),
+            })?;
+        if self.parked_realm(hole).is_none() {
+            return Err(SessionError::from(super::SessionTransitionReason::WrongPhase).into());
+        }
+        let borrow = match &entry.seed.checked {
+            HoleCheckedAuthority::Root(root) => {
+                let borrow = root.child_borrow(ChildBorrowKind::SynchronousScope);
+                borrow.validate(&self.state)?;
+                borrow
+            }
+            HoleCheckedAuthority::BorrowedChild(child) => {
+                self.validate_child_callback(child)?;
+                child
+                    .checked
+                    .clone()
+                    .ok_or(super::SessionTransitionReason::WrongPhase)
+                    .map_err(SessionError::from)?
+            }
+            HoleCheckedAuthority::None => {
+                return Err(SessionError::from(super::SessionTransitionReason::WrongPhase).into());
+            }
+        };
+        let selected = private.capture_checked_return_owner(&self.state)?;
+        if !selected.matches_borrow(&borrow) {
+            return Err(SessionError::from(super::SessionTransitionReason::OwnerChanged).into());
+        }
+        Ok(selected)
     }
 
     /// [`Self::resume`] with authoritative pre-consume versus post-consume

@@ -15432,6 +15432,7 @@ where
     pub(crate) async fn capture_checked_return_owner(
         &self,
         context: crate::ActorSessionContext,
+        hole: ResidentHole,
         execution: Option<Arc<ExecutionPrivateScope>>,
         control: Option<Arc<crate::WorkbenchExecutionControl>>,
     ) -> Result<
@@ -15456,7 +15457,7 @@ where
         self.access
             .with_machine(context, move |session, _, _| {
                 session
-                    .capture_checked_return_owner(&execution.admission)
+                    .capture_checked_return_owner(&execution.admission, &hole)
                     .map(Some)
                     .map_err(ResidentActorWorkbenchError::Resident)
             })

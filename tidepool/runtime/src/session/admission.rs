@@ -3091,6 +3091,11 @@ pub struct RuntimeCheckedReturnOwner {
 }
 
 impl RuntimeCheckedReturnOwner {
+    pub(crate) fn matches_borrow(&self, borrow: &CheckedItemBorrow) -> bool {
+        std::sync::Weak::ptr_eq(&self.prefix, &borrow.prefix)
+            && std::sync::Weak::ptr_eq(&self.running, &Arc::downgrade(&borrow.running))
+    }
+
     /// Keep the selected item and its private execution excluded until the
     /// source owner has committed both retirement and the item's grant.
     pub(super) fn with_retirement_grant<T>(

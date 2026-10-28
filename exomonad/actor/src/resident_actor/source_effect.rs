@@ -327,6 +327,7 @@ where
                     let checked_return = runner
                         .capture_checked_return_owner(
                             context.clone(),
+                            continuation.clone(),
                             private,
                             return_control.clone(),
                         )
