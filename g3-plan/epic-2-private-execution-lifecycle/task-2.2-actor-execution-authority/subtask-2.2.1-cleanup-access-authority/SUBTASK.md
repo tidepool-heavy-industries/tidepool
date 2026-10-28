@@ -14,13 +14,16 @@ unless this parcel explicitly owns their migration.
 
 ## Replacement and deletion gate
 
-Corrected capture lifetime: mint token root A, retain A to mint independently
-retained capsule B, then issue A's affine disposal authority, all inside the
-owning runtime capture operation. Return opaque `CapturedCheckpointScope` coupling
-both resources; A's disposal target is not derived from capsule B. Token release
-retires A while admitted children retain and remint from B. Lease-A-before-B
-issuance would make B depend on A and is forbidden by the lifetime contract.
-See the [source-audited correction](../../../reviews/astra/frontier-lifetime-corrections.md).
+Corrected capture lifetime: mint isolated token root A and capsule B from the
+same parent snapshot inside the owning runtime capture operation. A receives
+opaque affine disposal authority with stored issuer/epoch and no lexical lease;
+B alone receives refcounted capsule custody. Return opaque CapturedCheckpointScope
+coupling the resources. Actor capture registers pending custody in that same
+checkout before returning across an await. Token release retires A while prior
+admitted children retain B through successful child source adoption. Cloneable
+checkpoint metadata must not carry B. Keep library-free native capture valid.
+See the [constructor and completion correction](../../../reviews/astra/checkpoint-custody-round2-disposition.md),
+including the held late-completion/dedicated-session teardown boundary.
 Parse external checkpoint tokens once, preserving spelling/refusal semantics and
 registry-owned namespace/session/phase checks. Migrate the existing release/confirm
 retry owner. The HostInputCustody sum preserves mounted input, binding lease and

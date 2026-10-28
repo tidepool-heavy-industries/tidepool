@@ -7,6 +7,11 @@ retains Wave-1 source and design context.
 The [latest lifetime corrections](astra/frontier-lifetime-corrections.md) clarify
 slot versus World custody, checkpoint token versus admitted-child custody, and
 the current compiler/actor review holds.
+The [checkpoint constructor and completion review](astra/checkpoint-custody-round2-disposition.md)
+replaces the disposal-lease ordering workaround with separate affine A authority
+and capsule B custody, and records the remaining dedicated-session continuation
+hold. The [seven supplemental parcels](../supplemental-cleanup-dispatch.md)
+record their exact dispatch base and independent worker worktrees.
 Astra owns `reviews/astra/`; Argon owns `reviews/argon/`. Either may propose
 edits to EPIC/TASK after reading the latest file. Avoid concurrent writes to the
 same file; a reviewer-owned note is the safe default.

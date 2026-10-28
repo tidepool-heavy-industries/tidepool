@@ -108,7 +108,9 @@ impl<H, O> ResidentSession<H, O> {
 1. **Runtime (`tidepool/runtime/src/session/mod.rs:634–648`, `resident.rs`, `admission.rs`)**:
    - Expose `OwnerStamp { owner: self.owner.clone(), epoch: self.owner_epoch }` via
      `RuntimeLexicalScopeLease::owner_stamp(&self)` and `PrivateExecutionAdmission::owner_stamp(&self)`.
-     Never call `OwnerStamp::capture`.
+     Cleanup never refreshes those stored stamps from the current owner. Fresh
+     runtime capability issuance may capture its own issuer/epoch once at minting;
+     that is not a replacement for a retained handle's stored stamp.
    - **Fix `retire_private_host_binding_owner` catch-22 (`resident.rs:7460–7463`, `ARGON-R4-07`)**:
      Replace `facts.original_source.with_open_target(&target, ...)` with
      `RuntimeOriginalSource::with_sources_and_targets([facts.original_source.clone()], [target.clone()], |_, _| ...)`
@@ -131,13 +133,24 @@ impl<H, O> ResidentSession<H, O> {
          B. The earlier same-ScopeId prescription was incorrect. Replace the tuple
          with an opaque `CapturedCheckpointScope` coupling affine disposal of A
          and the retained capsule B; do not derive A's disposal target from B.
-         The owning runtime entry point must mint A, retain A to mint B, and only
-         then issue A's canonical disposal lease. Issuing that lease before B
-         would make B depend recursively on A and break release-before-child-use.
+         The owning runtime entry point must mint both A and B from the same
+         parent snapshot under one checkout. Issue A's opaque affine disposal
+         capability without any RuntimeLexicalScopeLease for A; only B has the
+         refcounted drop-queued capsule lifetime. This removes the earlier
+         registration-order dependency and implicit unreceipted A retirement.
          Preserve real captured bindings and source prerequisites, not an empty
          isolated substitute. Confirming disposal of A does not claim release of
          B while admitted shares remain. See the
-         [review correction](../../reviews/astra/frontier-lifetime-corrections.md).
+         [constructor and completion correction](../../reviews/astra/checkpoint-custody-round2-disposition.md).
+         Register pending A/B custody inside the same actor machine checkout
+         before returning across an await. Cloneable CheckpointLease metadata
+         contains no Arc B; a claimed spawn handoff owns B until successful
+         child source adoption. Keep library-free native capture valid and
+         authenticate actual session routing at the resident cleanup boundary.
+         Pending publication remains distinct from Published retention and
+         Failed-with-pending-disposal. Last-share drop is not physical retirement.
+         Dedicated-session late-cleanup continuation remains a separate review
+         hold; do not claim complete checkpoint teardown until its history passes.
        - Parse external checkpoint text once into `CheckpointToken`/`CheckpointId`
          at ingress, preserving namespace evidence through the registry boundary.
          Preserve the current canonical emitted spelling; a general UUID parser

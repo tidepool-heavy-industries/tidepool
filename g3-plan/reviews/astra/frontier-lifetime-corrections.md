@@ -36,12 +36,13 @@ Token release retires A; already admitted children keep B and later call
 Haskell children history rely on that behavior.
 
 The corrected opaque capture result authenticates A's affine disposal and B's
-retained capsule together. It does not assert equal ScopeIds. Issuance must mint
-A, retain A to mint B, then issue A's disposal lease. `inherit_source_admission`
-would otherwise attach A's canonical lease as a prerequisite of B and invalidate
-B when A retires. Keep this ordering inside one owning entry point, not as a
-caller convention. Successful disposal of A says nothing about B's final release
-while admitted shares remain.
+retained capsule together. It does not assert equal ScopeIds. The subsequent
+[constructor review](checkpoint-custody-round2-disposition.md) replaces the earlier
+ordering workaround: mint both snapshots from the same parent and give A no
+lexical lease at all. This prevents implicit drop-queued A retirement and a
+canonical A prerequisite on B. Successful disposal of A says nothing about B's
+final release while admitted shares remain. That review also owns metadata/share
+separation, atomic registry registration, and the open late-teardown continuation.
 
 The owning task and subtask now contain this correction. Read-only evidence:
 `/srv/swarm/evidence/inanna/g3-foundations-20261027/checkpoint-custody-audit.md`.
