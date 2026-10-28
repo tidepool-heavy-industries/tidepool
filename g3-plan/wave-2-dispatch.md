@@ -1,5 +1,9 @@
 # Independent implementation dispatch
 
+The independent [P01/P02 buttressing parcels](buttressing-dispatch.md) have
+their own committed base and isolated ownership; their dispatch does not accept
+or expand the phase and runtime checkpoints below.
+
 The coordinator resumed the two parcels below on 2026-10-27. This supersedes
 their historical Draft/pause text, not their accepted contracts. The
 [wave ordering](execution-waves.md) still controls dependencies and review.

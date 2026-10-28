@@ -5,6 +5,12 @@ are authorized as independent parcels. Each uses an isolated checkout of the
 commit containing this contract, with a Sol high implementer. P03 and P04 remain
 sequenced behind their prerequisite integration and explicit ownership release.
 
+Dispatch base: `008938207f604a5d8c556643dc738634cc1712e1`.
+`buttressing_p01` owns checkout `tidepool-g3-p01-20261027`, branch
+`g3/p01-20261027`; `buttressing_p02` owns `tidepool-g3-p02-20261027`, branch
+`g3/p02-20261027`. Both are Sol high. Evidence is retained beneath
+`/srv/swarm/evidence/inanna/g3-buttressing-20261027/{p01,p02}`.
+
 P01 owns only `tidepool/toolchain/src/checked_cell.rs`,
 `tidepool/toolchain/src/declaration_context/source_admission.rs`, and
 `tidepool/toolchain/src/declaration_context.rs`. P02 owns only
