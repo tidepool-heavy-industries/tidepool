@@ -2810,6 +2810,16 @@ tidepool_buildscript_run(
                 runtime_arguments(service_inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
+            rules.append("\n".join([
+                "tidepool_rust_test_cases(",
+                '    name = "rooted_worker_boot_failure_test",',
+                '    binary = ":daemon_integration_binary",',
+                '    exact_tests = ["owned_rooted_worker_rejects_outside_profile_libdir"],',
+                "    expected_count = 1,", "    ignored = True,",
+                "    jobs = 1,", "    timeout = 900,", "    test_rule_timeout_ms = 960000,",
+                runtime_arguments(service_inputs),
+                '    visibility = ["PUBLIC"],', ")", "",
+            ]))
         if package_name == "tidepool-extract-cmd" and target["name"] == "retained_fingerprint":
             NATIVE_TARGETS[package_name]["integration"][target["name"]]["execution_disposition"] = "manual_measurement"
         if package_name == "tidepool-runtime" and target["name"] == "session":

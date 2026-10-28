@@ -1372,6 +1372,34 @@ fn owned_compiler_case_preserves_isolation_and_confirms_cleanup() {
     assert_eq!(report["action"]["exit_code"], 0);
     assert_eq!(report["acquisition"]["status"], "acquired");
     assert_eq!(report["source_settlement"]["status"], "settled");
+    // The owner has completed retirement. Reuse its actual endpoint selection
+    // in a fresh child to check fail-closed binding without stopping a service
+    // that still belongs to a running workload.
+    let stale = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "owned_compiler_case_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("TIDEPOOL_OWNED_COMPILER_CONTROL_ROOT", &root)
+        .env("TIDEPOOL_OWNED_COMPILER_CONTROL_RETIRED", "1")
+        .env(
+            tidepool_extract_cmd::DAEMON_SOCKET_ENV,
+            report["socket_path"].as_str().unwrap(),
+        )
+        .env(
+            tidepool_extract_cmd::REQUIRED_DAEMON_ENDPOINT_ENV,
+            report["endpoint"].as_str().unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        stale.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&stale.stdout),
+        String::from_utf8_lossy(&stale.stderr)
+    );
     let fresh_compiler = root.join("fresh-compiler");
     let fresh = Command::new(&bin)
         .arg("--owned-daemon-run")
@@ -1462,12 +1490,28 @@ fn owned_compiler_case_preserves_isolation_and_confirms_cleanup() {
 #[ignore = "private child of the owned compiler lifecycle acceptance case"]
 #[allow(
     clippy::disallowed_methods,
-    reason = "isolated owned endpoint stop refusal control"
+    reason = "isolated owned compiler lifecycle child"
 )]
 fn owned_compiler_case_child() {
     let root = PathBuf::from(
         std::env::var_os("TIDEPOOL_OWNED_COMPILER_CONTROL_ROOT").expect("owned control parent"),
     );
+    if std::env::var_os("TIDEPOOL_OWNED_COMPILER_CONTROL_RETIRED").is_some() {
+        let error = ExtractCmd::new()
+            .unwrap()
+            .bind()
+            .err()
+            .expect("owned mode cannot fall back after retirement");
+        assert!(error
+            .source
+            .to_string()
+            .contains("direct fallback is forbidden"));
+        return;
+    }
+    if let Some(marker) = std::env::var_os("TIDEPOOL_OWNED_COMPILER_CONTROL_MARKER") {
+        fs::write(marker, b"workload reached").unwrap();
+        return;
+    }
     assert!(
         std::env::var_os("TIDEPOOL_OWNED_COMPILER_CONTROL_FAIL").is_none(),
         "intentional owned compiler child failure"
@@ -1575,21 +1619,112 @@ fn owned_compiler_case_child() {
             .success(),
         "a previous request's Show instance leaked"
     );
-    let stopped = Command::new(&bin)
-        .args(["--stop-daemon", "--socket"])
-        .arg(std::env::var_os(tidepool_extract_cmd::DAEMON_SOCKET_ENV).unwrap())
-        .status()
+}
+
+/// Keep the declared worker and immutable package contract, but ask that real
+/// worker to boot with a libdir outside its retained source profile. Its role
+/// probe succeeds before boot; refusal must happen after source acquisition.
+#[test]
+#[ignore = "requires the declared rooted_worker_boot_failure_test resources"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "actual owned compiler boot refusal control"
+)]
+fn owned_rooted_worker_rejects_outside_profile_libdir() {
+    let (bin, _) = daemon_toolchain();
+    let root = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!(
+            "owned-compiler-boot-refusal-{}",
+            std::process::id()
+        ));
+    fs::create_dir(&root).unwrap();
+    let outside = root.join("outside-profile-libdir");
+    fs::create_dir(&outside).unwrap();
+    assert!(outside.is_absolute());
+    let compiler = root.join("compiler");
+    let marker = root.join("workload-reached");
+    let output = Command::new(&bin)
+        .arg("--owned-daemon-run")
+        .arg(&compiler)
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "owned_compiler_case_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("TIDEPOOL_OWNED_COMPILER_CONTROL_ROOT", &root)
+        .env("TIDEPOOL_OWNED_COMPILER_CONTROL_MARKER", &marker)
+        .env("TIDEPOOL_GHC_LIBDIR", &outside)
+        .env_remove(tidepool_extract_cmd::DAEMON_SOCKET_ENV)
+        .env_remove(tidepool_extract_cmd::REQUIRED_DAEMON_ENDPOINT_ENV)
+        .env_remove("TIDEPOOL_EXTRACT_NO_DAEMON")
+        .output()
         .unwrap();
-    assert!(stopped.success());
-    let error = ExtractCmd::new()
-        .unwrap()
-        .bind()
-        .err()
-        .expect("owned mode cannot fall back after stop");
-    assert!(error
-        .source
-        .to_string()
-        .contains("direct fallback is forbidden"));
+    assert!(!output.status.success());
+    assert!(
+        !marker.exists(),
+        "boot-refused service launched its workload"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(compiler.join("owned-service.json")).unwrap()).unwrap();
+    assert_eq!(report["acquisition"]["status"], "acquired", "{report:#}");
+    assert!(
+        report["endpoint"].is_null(),
+        "boot refusal published readiness"
+    );
+    assert_eq!(report["action"]["status"], "failed");
+    assert!(
+        report["action"]["exit_code"].is_null(),
+        "workload ran before refusal"
+    );
+    assert!(
+        report["service_terminal"]["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|failure| failure.as_str().unwrap().contains("WorkerBoot")),
+        "{report:#}"
+    );
+    let daemon_stderr = fs::read_to_string(compiler.join("daemon.stderr.log")).unwrap();
+    assert!(
+        daemon_stderr.contains("declared compiler libdir is outside retained immutable sources"),
+        "{daemon_stderr}"
+    );
+    assert_eq!(report["daemon_reap"]["status"], "reaped");
+    assert_eq!(report["daemon_reap"]["success"], false);
+    assert_eq!(report["service_terminal"]["workers_retired"], true);
+    assert_eq!(report["service_terminal"]["socket_retired"], true);
+    assert_eq!(report["source_settlement"]["status"], "settled");
+    assert_eq!(report["settlement_failures"], serde_json::json!([]));
+    assert_eq!(report["complete"], true);
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(compiler.join("package-source/receipt.json")).unwrap())
+            .unwrap();
+    let deployment: serde_json::Value = serde_json::from_slice(
+        &fs::read(std::env::var_os("TIDEPOOL_COMPILER_DEPLOYMENT").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let identity_hex = |value: &serde_json::Value| -> String {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|byte| format!("{:02x}", byte.as_u64().unwrap()))
+            .collect()
+    };
+    assert_eq!(
+        receipt["source_id"],
+        identity_hex(&deployment["package_source"]["source_id"])
+    );
+    assert_eq!(
+        receipt["profile_id"],
+        identity_hex(&deployment["package_source"]["supported_profile_id"])
+    );
+    assert_eq!(receipt["service_epoch"], report["daemon_epoch"]);
 }
 
 /// Transport control through the actual frontend/endpoint. The substitute
