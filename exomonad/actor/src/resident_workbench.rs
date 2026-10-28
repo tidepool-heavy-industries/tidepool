@@ -5037,7 +5037,168 @@ impl ResidentWorkbenchTools {
 /// Shared-machine registry shape used by actors. String holes are only the
 /// registry's checkout index; obligation-carrying `ResidentHole` values stay
 /// inside each running segment.
-pub type ActorMachineRegistry<H, O> = SessionRegistry<ResidentSession<H, O>, String>;
+/// The machine store and dedicated-child coordination for one actor run.
+/// All independently constructed access wrappers over this owner observe the
+/// same membership and already-admitted teardown. The generic runtime registry
+/// remains private so it cannot be rewrapped with competing actor state.
+pub struct ActorMachineRegistry<H, O> {
+    sessions: SessionRegistry<ResidentSession<H, O>, String>,
+    /// Sessions `provision_child_session` built — a launch's OWN
+    /// dedicated machine, as opposed to the run's single shared session
+    /// (never a member here, and never torn down). Membership is what makes
+    /// a session id eligible for `ResidentActorRunner::retire_child_session`
+    /// at all.
+    child_sessions: std::sync::Mutex<std::collections::HashSet<tidepool_repr::SessionId>>,
+    /// Dedicated child sessions whose actor has retired but whose machine
+    /// still held at least one live value handle. Each entry owns the one
+    /// cleanup worker and its custody-drop signal until checkout settlement
+    /// removes the entry.
+    pending_child_teardown: std::sync::Mutex<
+        std::collections::HashMap<tidepool_repr::SessionId, Arc<PendingChildTeardown>>,
+    >,
+}
+
+impl<H, O> Default for ActorMachineRegistry<H, O> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<H, O> ActorMachineRegistry<H, O> {
+    pub fn new() -> Self {
+        Self {
+            sessions: SessionRegistry::new(),
+            child_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
+            pending_child_teardown: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub fn insert_idle(
+        &self,
+        id: tidepool_repr::SessionId,
+        machine: Box<ResidentSession<H, O>>,
+    ) -> Option<tidepool_runtime::session::registry::Slot<ResidentSession<H, O>, String>> {
+        self.sessions.insert_idle(id, machine)
+    }
+
+    pub fn try_insert_idle(
+        &self,
+        id: tidepool_repr::SessionId,
+        machine: Box<ResidentSession<H, O>>,
+    ) -> Result<(), Box<ResidentSession<H, O>>> {
+        self.sessions.try_insert_idle(id, machine)
+    }
+
+    pub fn remove(
+        &self,
+        id: tidepool_repr::SessionId,
+        reason: impl Into<String>,
+    ) -> Option<tidepool_runtime::session::registry::Slot<ResidentSession<H, O>, String>> {
+        self.sessions.remove(id, reason)
+    }
+
+    pub fn peek<R>(
+        &self,
+        id: tidepool_repr::SessionId,
+        inspect: impl FnOnce(&ResidentSession<H, O>) -> R,
+    ) -> Option<R> {
+        self.sessions.peek(id, inspect)
+    }
+
+    pub fn kind(
+        &self,
+        id: tidepool_repr::SessionId,
+    ) -> Option<tidepool_runtime::session::registry::SlotKind> {
+        self.sessions.kind(id)
+    }
+
+    pub fn observe_removal(
+        &self,
+        id: tidepool_repr::SessionId,
+    ) -> Result<
+        tidepool_runtime::session::SessionRemovalObserver<'_, ResidentSession<H, O>, String>,
+        tidepool_runtime::session::SessionObservationError,
+    > {
+        self.sessions.observe_removal(id)
+    }
+
+    pub fn checkout_run(
+        &self,
+        id: tidepool_repr::SessionId,
+    ) -> Result<
+        tidepool_runtime::session::registry::Checkout<'_, ResidentSession<H, O>, String>,
+        CheckoutError<String>,
+    > {
+        self.sessions.checkout_run(id)
+    }
+
+    pub async fn checkout_wait(
+        &self,
+        id: tidepool_repr::SessionId,
+        request: tidepool_runtime::session::registry::CheckoutRequest<'_, String>,
+        max_wait: Duration,
+    ) -> Result<
+        tidepool_runtime::session::registry::Checkout<'_, ResidentSession<H, O>, String>,
+        CheckoutError<String>,
+    > {
+        self.sessions.checkout_wait(id, request, max_wait).await
+    }
+
+    pub async fn checkout_queued(
+        &self,
+        id: tidepool_repr::SessionId,
+        request: tidepool_runtime::session::registry::CheckoutRequest<'_, String>,
+    ) -> Result<
+        tidepool_runtime::session::registry::Checkout<'_, ResidentSession<H, O>, String>,
+        CheckoutError<String>,
+    > {
+        self.sessions.checkout_queued(id, request).await
+    }
+
+    fn owns_pending_child_teardown(
+        &self,
+        session_id: tidepool_repr::SessionId,
+        owner: &Arc<PendingChildTeardown>,
+    ) -> bool {
+        self.pending_child_teardown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, owner))
+    }
+
+    /// Complete terminal child cleanup under the same membership/owner lock
+    /// order as retirement admission. An older worker cannot erase a different
+    /// pending owner; terminal checkout settlement may complete the current one.
+    fn finish_child_session_teardown(
+        &self,
+        session_id: tidepool_repr::SessionId,
+        expected_owner: Option<&Arc<PendingChildTeardown>>,
+    ) -> bool {
+        let (removed_child, owner) = {
+            let mut children = self
+                .child_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut pending = self
+                .pending_child_teardown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if expected_owner.is_some_and(|owner| {
+                !pending
+                    .get(&session_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, owner))
+            }) {
+                return false;
+            }
+            (children.remove(&session_id), pending.remove(&session_id))
+        };
+        if let Some(owner) = &owner {
+            owner.wake.notify_one();
+        }
+        removed_child || owner.is_some()
+    }
+}
 
 /// Read-only counters for matched resident performance measurements.
 ///
@@ -5174,21 +5335,6 @@ struct ResidentMachineAccess<H, O> {
     /// so a session's bootstrap install is never a hit, but every later
     /// install on that session, root or child alike, can be.
     image_registry: Option<Arc<tidepool_runtime::session::ImageRegistry>>,
-    /// Sessions `provision_child_session` built — a launch's OWN
-    /// dedicated machine, as opposed to the run's single shared session
-    /// (never a member here, and never torn down). Membership is what makes
-    /// a session id eligible for `ResidentActorRunner::retire_child_session`
-    /// at all.
-    child_sessions: Arc<std::sync::Mutex<std::collections::HashSet<tidepool_repr::SessionId>>>,
-    /// Dedicated child sessions whose actor has retired but whose machine
-    /// still held at least one live value handle. Each entry owns the one
-    /// cleanup worker and its custody-drop signal until checkout settlement
-    /// removes the entry.
-    pending_child_teardown: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<tidepool_repr::SessionId, Arc<PendingChildTeardown>>,
-        >,
-    >,
     // The `compile_blocking` span omits `include_roots` from every line (the
     // full search path is long and rarely changes turn to turn); this tracks
     // the last-logged roots per session so a diagnostic reader still sees
@@ -5260,20 +5406,13 @@ impl<H, O> ResidentMachineAccess<H, O> {
             child_session_factory: None,
             child_bootstrap_program: None,
             image_registry: None,
-            child_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-            pending_child_teardown: Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
             logged_include_roots: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
-    /// Another entry point into the same machine registry, source, and
-    /// carrier cache as `self` — used wherever the runner mints another
-    /// workbench or runner for the same actor rather than an independent
-    /// one, so a carrier built for one turn serves every later turn instead
-    /// of being rebuilt each time a fresh `ResidentActorWorkbench` is
-    /// constructed per call.
+    /// Another access using the same actor registry, source, capabilities,
+    /// child factory, bootstrap program and image registry. Diagnostic roots
+    /// are logged independently by each access.
     fn sharing(&self) -> Self {
         Self {
             machines: Arc::clone(&self.machines),
@@ -5283,54 +5422,8 @@ impl<H, O> ResidentMachineAccess<H, O> {
             child_session_factory: self.child_session_factory.clone(),
             child_bootstrap_program: self.child_bootstrap_program.clone(),
             image_registry: self.image_registry.clone(),
-            child_sessions: Arc::clone(&self.child_sessions),
-            pending_child_teardown: Arc::clone(&self.pending_child_teardown),
             logged_include_roots: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
-    }
-
-    fn owns_pending_child_teardown(
-        &self,
-        session_id: tidepool_repr::SessionId,
-        owner: &Arc<PendingChildTeardown>,
-    ) -> bool {
-        self.pending_child_teardown
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&session_id)
-            .is_some_and(|current| Arc::ptr_eq(current, owner))
-    }
-
-    /// Complete terminal child cleanup under the same membership/owner lock
-    /// order as retirement admission. An older worker cannot erase a different
-    /// pending owner; terminal checkout settlement may complete the current one.
-    fn finish_child_session_teardown(
-        &self,
-        session_id: tidepool_repr::SessionId,
-        expected_owner: Option<&Arc<PendingChildTeardown>>,
-    ) -> bool {
-        let (removed_child, owner) = {
-            let mut children = self
-                .child_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut pending = self
-                .pending_child_teardown
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if expected_owner.is_some_and(|owner| {
-                !pending
-                    .get(&session_id)
-                    .is_some_and(|current| Arc::ptr_eq(current, owner))
-            }) {
-                return false;
-            }
-            (children.remove(&session_id), pending.remove(&session_id))
-        };
-        if let Some(owner) = &owner {
-            owner.wake.notify_one();
-        }
-        removed_child || owner.is_some()
     }
 }
 
@@ -7821,6 +7914,7 @@ impl<H, O> ResidentActorRunner<H, O> {
                 format!("session {session_id} already had a live entry; refusing to overwrite it")
             })?;
         self.access
+            .machines
             .child_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7836,7 +7930,7 @@ impl<H, O> ResidentActorRunner<H, O> {
     /// [`Self::provision_child_session`]'s lifecycle. A no-op,
     /// immediately, for any session that call never built (the run's
     /// shared session in particular is never a member of
-    /// [`ResidentMachineAccess::child_sessions`] and is never removed).
+    /// [`ActorMachineRegistry::child_sessions`] and is never removed).
     ///
     /// The invariant has two parts, and teardown needs both: (a) no live
     /// [`RootCustody`] for this session is held outside it anywhere in the
@@ -7885,6 +7979,7 @@ impl<H, O> ResidentActorRunner<H, O> {
             // pending state after the machine is gone.
             let children = self
                 .access
+                .machines
                 .child_sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7893,6 +7988,7 @@ impl<H, O> ResidentActorRunner<H, O> {
             }
             let mut pending = self
                 .access
+                .machines
                 .pending_child_teardown
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7938,9 +8034,13 @@ impl<H, O> ResidentActorRunner<H, O> {
                     let _ = initial_check_tx.send(Ok(()));
                 }
                 Err(error) => {
-                    let still_owned = access.owns_pending_child_teardown(session_id, &worker_owner);
+                    let still_owned = access
+                        .machines
+                        .owns_pending_child_teardown(session_id, &worker_owner);
                     if still_owned {
-                        access.finish_child_session_teardown(session_id, Some(&worker_owner));
+                        access
+                            .machines
+                            .finish_child_session_teardown(session_id, Some(&worker_owner));
                     }
                     let result = if still_owned { Err(error) } else { Ok(()) };
                     let _ = initial_check_tx.send(result);
@@ -7948,9 +8048,15 @@ impl<H, O> ResidentActorRunner<H, O> {
                 }
             }
 
-            while access.owns_pending_child_teardown(session_id, &worker_owner) {
+            while access
+                .machines
+                .owns_pending_child_teardown(session_id, &worker_owner)
+            {
                 worker_owner.wake.notified().await;
-                if !access.owns_pending_child_teardown(session_id, &worker_owner) {
+                if !access
+                    .machines
+                    .owns_pending_child_teardown(session_id, &worker_owner)
+                {
                     break;
                 }
                 if let Err(error) = access
@@ -7964,7 +8070,9 @@ impl<H, O> ResidentActorRunner<H, O> {
                 {
                     tracing::debug!(session = ?session_id, %error,
                         "deferred child-session cleanup could not check out its machine");
-                    access.finish_child_session_teardown(session_id, Some(&worker_owner));
+                    access
+                        .machines
+                        .finish_child_session_teardown(session_id, Some(&worker_owner));
                     break;
                 }
             }
@@ -8018,7 +8126,9 @@ impl<H, O> ResidentActorRunner<H, O> {
     /// child session with nothing depending on it is removed outright, so
     /// a failed launch never orphans a registered-but-unowned machine.
     fn discard_child_session(&self, session_id: tidepool_repr::SessionId) {
-        self.access.finish_child_session_teardown(session_id, None);
+        self.access
+            .machines
+            .finish_child_session_teardown(session_id, None);
         if self
             .access
             .machines
@@ -9346,7 +9456,8 @@ where
                 tidepool_runtime::session::registry::CheckoutError::Unknown(_)
                     | tidepool_runtime::session::registry::CheckoutError::Retired { .. }
             ) {
-                self.finish_child_session_teardown(session_id, None);
+                self.machines
+                    .finish_child_session_teardown(session_id, None);
             }
             ResidentActorWorkbenchError::Checkout(error)
         })?;
@@ -9410,6 +9521,7 @@ where
                 // Preserve the dedicated-child eligibility policy. This is
                 // another opportunity to drain its existing deferred custody.
                 let pending_owner = child_cleanup
+                    .machines
                     .pending_child_teardown
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -9443,6 +9555,7 @@ where
                         } => {
                             checkout.retire(reason);
                             child_cleanup
+                                .machines
                                 .finish_child_session_teardown(session_id, expected_child.as_ref());
                         }
                     }
@@ -9460,7 +9573,9 @@ where
                     checkout.retire(format!(
                         "machine became unavailable: a resident turn panicked ({message})"
                     ));
-                    child_cleanup.finish_child_session_teardown(session_id, None);
+                    child_cleanup
+                        .machines
+                        .finish_child_session_teardown(session_id, None);
                     tracing::info!(actor = %actor, session = ?session_id,
                         held_ms = held_since.elapsed().as_millis(),
                         "resident machine checkout released (panic)");
@@ -30997,7 +31112,13 @@ pub(crate) mod request_tests {
             .unwrap();
         assert!(lifetime.upgrade().is_none());
         assert!(machines.kind(id).is_none());
-        assert!(!runner.access.child_sessions.lock().unwrap().contains(&id));
+        assert!(!runner
+            .access
+            .machines
+            .child_sessions
+            .lock()
+            .unwrap()
+            .contains(&id));
     }
 
     #[tokio::test]
@@ -31069,13 +31190,25 @@ pub(crate) mod request_tests {
             machines.kind(id),
             Some(tidepool_runtime::session::registry::SlotKind::Idle)
         );
-        assert!(runner.access.child_sessions.lock().unwrap().contains(&id));
+        assert!(runner
+            .access
+            .machines
+            .child_sessions
+            .lock()
+            .unwrap()
+            .contains(&id));
         runner.retire_child_session(id, false).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), dropped.notified())
             .await
             .unwrap();
         assert!(machines.kind(id).is_none());
-        assert!(!runner.access.child_sessions.lock().unwrap().contains(&id));
+        assert!(!runner
+            .access
+            .machines
+            .child_sessions
+            .lock()
+            .unwrap()
+            .contains(&id));
     }
 
     #[tokio::test]
@@ -31149,10 +31282,22 @@ pub(crate) mod request_tests {
                 .compile_view_in(original.lexical_scope)
                 .is_some());
             checkout.restore_suspended(Vec::new());
-            assert!(runner.access.child_sessions.lock().unwrap().contains(&id));
+            assert!(runner
+                .access
+                .machines
+                .child_sessions
+                .lock()
+                .unwrap()
+                .contains(&id));
             drop(original);
             assert!(machines.kind(id).is_none());
-            assert!(!runner.access.child_sessions.lock().unwrap().contains(&id));
+            assert!(!runner
+                .access
+                .machines
+                .child_sessions
+                .lock()
+                .unwrap()
+                .contains(&id));
 
             let task_runner = runner.clone();
             let task_owner = crate::capabilities::CompilerOwnerScope::current().unwrap();
@@ -31190,7 +31335,13 @@ pub(crate) mod request_tests {
                 machines.kind(id).is_none(),
                 "discard custody survives publication before consumer cancellation"
             );
-            assert!(!runner.access.child_sessions.lock().unwrap().contains(&id));
+            assert!(!runner
+                .access
+                .machines
+                .child_sessions
+                .lock()
+                .unwrap()
+                .contains(&id));
         })
         .await
     }
@@ -31611,6 +31762,7 @@ pub(crate) mod request_tests {
             .expect("fresh child session provisions through its real factory");
         assert!(runner
             .access
+            .machines
             .child_sessions
             .lock()
             .unwrap()
@@ -31642,6 +31794,7 @@ pub(crate) mod request_tests {
         );
         assert!(!runner
             .access
+            .machines
             .child_sessions
             .lock()
             .unwrap()
@@ -32879,6 +33032,7 @@ pub(crate) mod request_tests {
         );
         runner
             .access
+            .machines
             .child_sessions
             .lock()
             .unwrap()
@@ -32931,7 +33085,13 @@ pub(crate) mod request_tests {
     ) {
         let (machines, runner, context, root) = child_admission_fixture(preparation_client.clone());
         let id = context.placement.session;
-        runner.access.child_sessions.lock().unwrap().insert(id);
+        runner
+            .access
+            .machines
+            .child_sessions
+            .lock()
+            .unwrap()
+            .insert(id);
         let mut receipt = machines.checkout_run(id).unwrap().detach();
         let session = receipt.machine();
         let lease = session.lease_bindings(&[]);
@@ -32958,13 +33118,315 @@ pub(crate) mod request_tests {
         })
         .await
         .expect("terminal cleanup worker finishes");
-        assert!(!runner.access.child_sessions.lock().unwrap().contains(&id));
         assert!(!runner
             .access
+            .machines
+            .child_sessions
+            .lock()
+            .unwrap()
+            .contains(&id));
+        assert!(!runner
+            .access
+            .machines
             .pending_child_teardown
             .lock()
             .unwrap()
             .contains_key(&id));
+    }
+
+    async fn provisioned_rooted_registry_fixture(
+        client: crate::CompilerPreparationClient,
+    ) -> RootedWorldInputTest {
+        let (session, mut public, source, root) = unadopted_host_mount_fixture_with_effects(
+            |_| {},
+            &[
+                tidepool_mcp::notifications_decl(),
+                tidepool_mcp::sleep_decl(),
+            ],
+            "'[Exomonad.Notifications, Sleep]",
+        );
+        let machines = Arc::new(ActorMachineRegistry::new());
+        let expected_id = public.placement.session;
+        let session = std::sync::Mutex::new(Some(session));
+        let runner = ResidentActorRunner::new(
+            Arc::clone(&machines),
+            source.clone().bind_preparation(client),
+        )
+        .with_child_bootstrap_program(child_bootstrap_fixture())
+        .with_child_session_factory(Arc::new(move |id, _, _| {
+            let session = session
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one child factory call");
+            assert_eq!(id, expected_id);
+            Ok(Box::new(session))
+        }));
+        let provisioned = runner
+            .provision_child_session(
+                public.placement.session,
+                public.placement.resource_scope,
+                None,
+                &[],
+                public.source_dependency(),
+            )
+            .await
+            .expect("real provisioning owns dedicated membership");
+        public.placement.lexical_scope = provisioned.lexical_scope;
+        provisioned.startup_lease.admitted();
+        let files = vec![(
+            "WorldQuestion.hs",
+            "module WorldQuestion where\nknown :: Int\nknown = 0\n",
+        )];
+        let (captured, source_owner) =
+            world_query_test_source_files_with_support(&[files], &source.base_include);
+        public.source_layer = crate::ActorSourceRoots::Complete(captured.clone());
+        let workbench = runner.application_workbench();
+        let answer = installed_world_query(
+            &workbench,
+            public.clone(),
+            captured.clone(),
+            "WorldQuestion",
+            StructuredInspectionKind::Info,
+            tidepool_toolchain::timing::HostWorkObservation::new(),
+        )
+        .await;
+        assert!(matches!(answer.answer(),
+            tidepool_toolchain::compiler_world::WorldAnswer::Info { info, .. }
+            if info.identifier.name == "known"));
+        RootedWorldInputTest {
+            workbench,
+            public,
+            captured,
+            source_owner,
+            fingerprint: answer.provenance().fingerprint.clone(),
+            _root: root,
+        }
+    }
+
+    #[tokio::test]
+    async fn reconstructed_public_host_cleanup_observes_existing_child_teardown() {
+        with_test_compiler_owner(|client| async move {
+            let fixture = provisioned_rooted_registry_fixture(client).await;
+            let (workbench, context) = residency_frontend(&fixture, false).await;
+            let runner = workbench_runner_for_test(&workbench);
+            let id = context.placement.session;
+            let first = workbench
+                .bind_tool_result(context.clone(), "beforeRetirement".into(), "first".into())
+                .await
+                .unwrap();
+            let first_name = first.name().to_owned();
+            drop(first);
+            workbench
+                .wait_for_host_input_retirement_for_test(context.clone(), first_name)
+                .await;
+            assert!(runner
+                .access
+                .machines
+                .child_sessions
+                .lock()
+                .unwrap()
+                .contains(&id));
+            assert!(
+                runner
+                    .access
+                    .machines
+                    .pending_child_teardown
+                    .lock()
+                    .unwrap()
+                    .is_empty(),
+                "public abandonment does not enroll child teardown"
+            );
+
+            let input = workbench
+                .bind_tool_result(context.clone(), "duringRetirement".into(), "second".into())
+                .await
+                .unwrap();
+            assert!(matches!(
+                &input.mounted.as_ref().unwrap().custody,
+                HostInputCustody::Public { .. }
+            ));
+            runner.retire_child_session(id, false).await.unwrap();
+            let owner = runner
+                .access
+                .machines
+                .pending_child_teardown
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .clone();
+            assert!(
+                runner.access.machines.kind(id).is_some(),
+                "the mounted input retains actual custody"
+            );
+            workbench
+                .access
+                .with_machine(context, |session, _, _| {
+                    // Isolate reconstructed callback settlement from the existing
+                    // worker's competing wake. No checkout drives cleanup after Drop.
+                    session.set_custody_cleanup_notifier(Arc::new(|| {}));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            drop(input);
+            assert_child_cleanup_finished(&runner, id, &owner).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reconstructed_parked_abort_observes_existing_child_teardown() {
+        with_test_compiler_owner(|client| async move {
+            let fixture = provisioned_rooted_registry_fixture(client).await;
+            let mut context = fixture.public.clone();
+            context.haskell_effects_alias =
+                "'[Exomonad.Notifications, Exomonad.ActorContext]".into();
+            let (workbench, context) = fixture
+                .workbench
+                .admit_private_cell_for_test(context)
+                .await
+                .unwrap();
+            let (block, _) = suspending_fragment();
+            let step = workbench
+                .begin_cell_for_test(context.clone(), block)
+                .await
+                .unwrap();
+            let ResidentWorkbenchStep::Running { outcome, .. } = step else {
+                panic!(
+                    "expected actual parked continuation: {}",
+                    describe_step(&step)
+                );
+            };
+            let cont_id = outcome.continuation_id().to_owned();
+            drop(outcome);
+            let lease = workbench
+                .access
+                .with_machine(context.clone(), |session, _, _| {
+                    Ok(session.lease_bindings(&[]))
+                })
+                .await
+                .unwrap();
+            let runner = workbench_runner_for_test(&workbench);
+            let id = context.placement.session;
+            runner.retire_child_session(id, false).await.unwrap();
+            let owner = runner
+                .access
+                .machines
+                .pending_child_teardown
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .clone();
+            let guard = ParkedHoleAbortGuard::new(
+                &workbench.access,
+                context.clone(),
+                cont_id,
+                "test reconstructed cleanup of a retired child".into(),
+            );
+            workbench
+                .access
+                .with_machine(context, |session, _, _| {
+                    session.set_custody_cleanup_notifier(Arc::new(|| {}));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            drop(lease);
+            drop(guard);
+            assert_child_cleanup_finished(&runner, id, &owner).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn actor_registry_fresh_runners_share_child_teardown_and_isolate_equal_ids() {
+        with_test_compiler_owner(|client| async move {
+            let id = tidepool_repr::SessionId(813);
+            let machines = Arc::new(ActorMachineRegistry::new());
+            let child_root = std::sync::Mutex::new(None);
+            let runner_a = ResidentActorRunner::new(
+                Arc::clone(&machines),
+                ActorWorkbenchSource::new("", Vec::new()).bind_preparation(client.clone()),
+            )
+            .with_child_bootstrap_program(child_bootstrap_fixture())
+            .with_child_session_factory(Arc::new(move |id, _, _| {
+                let (session, root) = bare_session_at(id);
+                *child_root.lock().unwrap() = Some(root);
+                Ok(Box::new(session))
+            }));
+            let provisioned = runner_a
+                .provision_child_session(
+                    id,
+                    RealmId::fresh(),
+                    None,
+                    &[],
+                    crate::ActorDescriptor::new(
+                        "registry-owned child",
+                        crate::ActorPlacement {
+                            session: id,
+                            resource_scope: RealmId::ROOT,
+                            lexical_scope: ScopeId::ROOT,
+                        },
+                    )
+                    .admit_independent_world()
+                    .source_dependency(),
+                )
+                .await
+                .expect("A provisions the real dedicated child");
+            provisioned.startup_lease.admitted();
+            let mut checkout = machines.checkout_run(id).unwrap();
+            let custody = checkout.machine().lease_bindings(&[]);
+            checkout.restore_suspended(Vec::new());
+
+            // A fresh constructor must recover child coordination from the
+            // registry, without the special access-sharing constructor.
+            let runner_b =
+                ResidentActorRunner::new(Arc::clone(&machines), runner_a.access.source.clone());
+            runner_b.retire_child_session(id, true).await.unwrap();
+            assert!(
+                machines.pending_child_teardown.lock().unwrap().is_empty(),
+                "another live occupant prevents teardown admission"
+            );
+            runner_b.retire_child_session(id, false).await.unwrap();
+            let owner = machines
+                .pending_child_teardown
+                .lock()
+                .unwrap()
+                .get(&id)
+                .expect("B sees A's provisioned child and admits cleanup")
+                .clone();
+            assert!(machines.kind(id).is_some(), "actual custody defers removal");
+            let worker = owner.worker.lock().unwrap().as_ref().unwrap().id();
+            assert!(!owner.worker.lock().unwrap().as_ref().unwrap().is_finished());
+            runner_a.retire_child_session(id, false).await.unwrap();
+            runner_b.retire_child_session(id, false).await.unwrap();
+            assert!(machines.owns_pending_child_teardown(id, &owner));
+            assert_eq!(owner.worker.lock().unwrap().as_ref().unwrap().id(), worker);
+
+            let other = Arc::new(ActorMachineRegistry::new());
+            let (session, _other_root) = bare_session_at(id);
+            other.insert_idle(id, Box::new(session));
+            let other_runner =
+                ResidentActorRunner::new(Arc::clone(&other), runner_a.access.source.clone());
+            other_runner.retire_child_session(id, false).await.unwrap();
+            assert!(
+                other.kind(id).is_some(),
+                "equal IDs do not share membership"
+            );
+            assert!(other.pending_child_teardown.lock().unwrap().is_empty());
+            assert!(machines.owns_pending_child_teardown(id, &owner));
+
+            drop(custody);
+            assert_child_cleanup_finished(&runner_a, id, &owner).await;
+            assert!(
+                other.kind(id).is_some(),
+                "cleanup cannot cross actor registries"
+            );
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -32998,6 +33460,7 @@ pub(crate) mod request_tests {
         );
         let owner = runner
             .access
+            .machines
             .pending_child_teardown
             .lock()
             .unwrap()
@@ -33021,6 +33484,7 @@ pub(crate) mod request_tests {
         runner.retire_child_session(id, false).await.unwrap();
         let owner = runner
             .access
+            .machines
             .pending_child_teardown
             .lock()
             .unwrap()
@@ -33049,6 +33513,7 @@ pub(crate) mod request_tests {
         runner.retire_child_session(id, false).await.unwrap();
         assert!(!runner
             .access
+            .machines
             .pending_child_teardown
             .lock()
             .unwrap()
@@ -33069,6 +33534,7 @@ pub(crate) mod request_tests {
         runner.retire_child_session(id, false).await.unwrap();
         let owner = runner
             .access
+            .machines
             .pending_child_teardown
             .lock()
             .unwrap()
@@ -33102,7 +33568,13 @@ pub(crate) mod request_tests {
         let (_machines, runner, context, _root) =
             child_admission_fixture(preparation_client.clone());
         let id = tidepool_repr::SessionId(context.placement.session.0 + 1);
-        runner.access.child_sessions.lock().unwrap().insert(id);
+        runner
+            .access
+            .machines
+            .child_sessions
+            .lock()
+            .unwrap()
+            .insert(id);
         let retirement = runner.retire_child_session(id, false);
         tokio::pin!(retirement);
         assert!(matches!(
@@ -33111,6 +33583,7 @@ pub(crate) mod request_tests {
         ));
         let owner = runner
             .access
+            .machines
             .pending_child_teardown
             .lock()
             .unwrap()
@@ -33122,6 +33595,7 @@ pub(crate) mod request_tests {
         runner.retire_child_session(id, false).await.unwrap();
         assert!(!runner
             .access
+            .machines
             .pending_child_teardown
             .lock()
             .unwrap()
@@ -33146,6 +33620,7 @@ pub(crate) mod request_tests {
         let owner = Arc::new(PendingChildTeardown::new());
         runner
             .access
+            .machines
             .pending_child_teardown
             .lock()
             .unwrap()
@@ -33153,15 +33628,33 @@ pub(crate) mod request_tests {
         let stale = Arc::new(PendingChildTeardown::new());
         assert!(!runner
             .access
+            .machines
             .finish_child_session_teardown(id, Some(&stale)));
-        assert!(runner.access.child_sessions.lock().unwrap().contains(&id));
-        assert!(runner.access.owns_pending_child_teardown(id, &owner));
         assert!(runner
             .access
+            .machines
+            .child_sessions
+            .lock()
+            .unwrap()
+            .contains(&id));
+        assert!(runner
+            .access
+            .machines
+            .owns_pending_child_teardown(id, &owner));
+        assert!(runner
+            .access
+            .machines
             .finish_child_session_teardown(id, Some(&owner)));
-        assert!(!runner.access.child_sessions.lock().unwrap().contains(&id));
         assert!(!runner
             .access
+            .machines
+            .child_sessions
+            .lock()
+            .unwrap()
+            .contains(&id));
+        assert!(!runner
+            .access
+            .machines
             .pending_child_teardown
             .lock()
             .unwrap()
@@ -33203,6 +33696,7 @@ pub(crate) mod request_tests {
         assert!(
             runner
                 .access
+                .machines
                 .pending_child_teardown
                 .lock()
                 .unwrap()
@@ -33212,6 +33706,7 @@ pub(crate) mod request_tests {
         let owner = Arc::clone(
             runner
                 .access
+                .machines
                 .pending_child_teardown
                 .lock()
                 .unwrap()
@@ -33283,6 +33778,7 @@ pub(crate) mod request_tests {
         let owner = Arc::clone(
             runner
                 .access
+                .machines
                 .pending_child_teardown
                 .lock()
                 .unwrap()
@@ -33342,6 +33838,7 @@ pub(crate) mod request_tests {
         let owner = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if let Some(owner) = inspection_access
+                    .machines
                     .pending_child_teardown
                     .lock()
                     .unwrap()
@@ -33373,6 +33870,7 @@ pub(crate) mod request_tests {
                 .initial_checkout_complete
                 .load(std::sync::atomic::Ordering::Acquire)
                 || !inspection_access
+                    .machines
                     .pending_child_teardown
                     .lock()
                     .unwrap()
