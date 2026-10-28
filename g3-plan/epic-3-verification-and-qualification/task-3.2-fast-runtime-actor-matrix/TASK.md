@@ -132,6 +132,15 @@ new passing tests or releasing the held lifecycle:
   receipt. Exercise both orders of the existing abnormal callback and rejected
   serial completion; retain once-only claims, exact successor ownership and
   terminal publication before workspace projection.
+- Exercise mixed callback custody and uncertain compiler END without revoking
+  the callback's source admission or dropping uncertainty. Preserve the frozen
+  selection across eligible retry, then dispose its terminal custody exactly once.
+- Accept a serial completion into a mailbox that is destroyed before application;
+  retain its cleanup claim. Race staged custody send with receiver shutdown after
+  an Empty observation, and require a settled producer/receiver handoff.
+- Queue lexical release immediately before the final-zero issuer fence; detect
+  lock reentry rather than waiting on a hang. Treat native panic as retained
+  uncertainty on a retired machine, not permission for same-machine mutation retry.
 
 ## Executable gates
 

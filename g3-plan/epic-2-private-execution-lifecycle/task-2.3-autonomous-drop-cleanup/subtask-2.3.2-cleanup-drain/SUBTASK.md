@@ -1,6 +1,7 @@
 # Subtask 2.3.2 — Drain, retire and reap without another checkout
 
 Status: design review; scheduler and dedicated-session removal not released.
+One independent registry destructor-order repair is released below.
 Parent: [task contract](../TASK.md). Current review base: `35079040ef`.
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Use named symbols at the current review base; old line anchors are historical.
@@ -16,6 +17,22 @@ consumer after this release gate is satisfied. Serialize overlapping mechanisms
 with 2.1/2.2; no independent changes to their grant protocol.
 All upstream issuance, format and refusal contracts in the parent are read-only
 unless this parcel explicitly owns their migration.
+
+## Released independent registry repair
+
+At `4f17abf252`, `SessionRegistry::restore_suspended` drops a stale checkout's
+machine while holding `slots.lock()`. Move only that destructor outside the lock,
+preserving the method signature, exact epoch comparison, matching restoration
+and wake behavior. This parcel owns `session/registry.rs` and its unit controls;
+it does not implement scheduler state, removal policy or a new return protocol.
+
+Checkout: `/srv/swarm/checkouts/tidepool-g3-registry-stale-drop-20261028`, based on
+`4f17abf2529736fdeac5af15807f4f031c93a8f4`. Prove the baseline with a generic
+machine destructor observing lock availability. Cover stale removed/replaced
+entries, exactly-once destruction, successor preservation and normal restoration.
+Compile and execute affected registry tests, obtain independent exact-candidate
+review and run joined controls before acceptance. Evidence belongs under
+`/srv/swarm/evidence/inanna/g3-registry-stale-drop-20261028/`.
 
 ## Replacement and deletion gate
 
@@ -93,6 +110,15 @@ does not release EntryCleanupCoordinator. Complete these specific transitions:
   uncertainty with their owner across that removal. Never interpret a successful
   registry removal as a cleanup receipt.
 
+The revised waiting-state distinction (checkout contention versus live obligation
+holder) and explicit blocked-holder wake are accepted design requirements. They
+do not make ResidentMachineAccess canonical: `new` still constructs fresh maps
+for the same machine registry. Choose storage shared through the actual canonical
+anchor, preserving entry epoch and runtime owner identity without a second
+per-wrapper scheduler inventory. Replaced/Unknown is an observation, not discharge
+of a capability. After `Checkout::into_parts`, the surviving blocking receipt
+owner must handle panic/return; borrowed Checkout::drop cannot do it.
+
 ### Shutdown claims must preserve actual owners
 
 Map the real ResidentKernelBehavior fields and owning operations before defining
@@ -110,6 +136,22 @@ of terminal identity before `WorkspaceCustodyOwner::observe_terminal`; cleanup
 confirmation may follow later. Unknown is not permission to mark a lost affine
 claim Settled. Normal shutdown cancellation, serial behavior loss and rejected
 completion delivery must arbitrate the same claim and retain uncertain outcomes.
+
+The retained-handler two-phase split is accepted in principle: release actual
+root-bearing payloads synchronously, then retain pending placement obligations
+until confirmed settlement. The pending owner must survive loss of behavior;
+do not pop on Err, timeout or an uncertain return. A single try_recv on staged
+successor custody is insufficient: a sender can succeed after Empty and before
+receiver destruction. Close or otherwise settle producer admission before draining
+the accepted payload, with exact sender/receiver ownership on both sides.
+
+Workspace transfer already commits in the host binding owner before later ingress
+steps. A later refused/uncertain response does not authorize rollback or arbitrary
+reordering. Preserve the actual transfer receipt and terminal observer. Keeping
+shutdown claims from pointing back through workspace to the same retained exit
+is required, but preserve RetainedActorExit's existing compiler registrations and
+unconfirmed process custody. Host retirement delivery must remain available for
+Unconfirmed cleanup too, not only successful teardown.
 
 ## Dedicated-session removal gate
 
@@ -138,6 +180,15 @@ if a new state is necessary, specify refusal/retry restoration and waiter epochs
 Retained source aliases can enqueue uncertainty under the source-issuance lock
 without another registry checkout. Prove that every such producer is covered by
 finite counted work or a synchronized cutoff before accepting the final-zero cut.
+
+Do not hold `source_issuance.write()` while calling ordinary
+`outstanding_custody`, release draining or `seal_session`: the drain can reach
+`release_lexical_scope_resources -> with_source_transition`, and sealing also
+acquires that write lock. A late lexical drop makes the proposed nesting reachable.
+Specify a non-reentrant owner operation and its check/drain/fence order instead.
+Dropping Box<ResidentSession> before a teardown notification orders destruction;
+it does not by itself confirm detached native/compiler cleanup or erase retained
+uncertainty. See the [bounded adjudication](../../../reviews/astra/runtime-bounded-adjudication-4f17.md).
 
 This is separate from finite compiler-work residency and from activation renderer
 coverage. Preserve token A disposal versus retained capsule B and adopted child C
@@ -182,3 +233,8 @@ then compile its actual consumers and execute the controlled schedules below.
   prove external InvocationWork and runtime cleanup survive both without duplicate
   shutdown. Also cancel after normal shutdown takes a hook/cast/placement claim
   before its receipt. Preserve transferred callbacks and committed receipts.
+- Accept a completion into the mailbox and then destroy that envelope before
+  application. Close staged-successor custody intake at Empty while its sender
+  attempts transfer. Preserve payloads/claims under both race orders.
+- Queue a final lexical release between the first drain and issuer fencing;
+  verify the final-zero operation neither re-enters its lock nor loses uncertainty.

@@ -127,6 +127,12 @@ rejects a blanket release and defines three bounded next review inputs. C1's
 [candidate receipt](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/host-operation-residency/acceptance.json)
 is local evidence, not an additional joined checkpoint.
 
+The [bounded follow-up](reviews/astra/runtime-bounded-adjudication-4f17.md) retains
+the shared lifecycle/removal holds. It releases only stale-machine destruction
+outside the registry lock in `tidepool-g3-registry-stale-drop-20261028`, based on
+`4f17abf252`, with baseline and exact-candidate execution/review pending. No
+scheduler API or broader shutdown machinery is released by that repair.
+
 The runtime binding owner checkpoint `db29c52bc` factors a private infallible
 post-mutation snapshot builder behind validated bind/retire operations. HOST
 transport at `ff2cae304f` carries its actual proof and preflights both public and

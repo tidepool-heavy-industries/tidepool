@@ -89,6 +89,23 @@ before implementation. Resolve these concrete boundaries in the owning API:
   disposal, collection and registry-selected expansion. A literal-only callback
   cannot discriminate this dependency boundary.
 
+The [next bounded review](../../reviews/astra/runtime-bounded-adjudication-4f17.md)
+accepts take-and-restore claim custody, not Table 1A's source-retirement rules.
+Ordinary staging cleanup must preserve held source admission and uncertain
+original/target custody. `RetireSourceAdmission` removes both the canonical record
+and that uncertainty; preserving a heap frame alone does not preserve callback
+compiler admission. Keep callback commitment in ActorDisplays rather than passing
+a new display-specific witness into runtime cleanup. Callback custody and compiler
+uncertainty may coexist and require independent accounting.
+
+Mutable frozen-intent storage is only a candidate for terminal custody extraction:
+preserve the same frozen selection on eligible retry, synchronize extraction with
+the real decision/private lifecycle, and account for all other intent aliases.
+Do not clear it as an ordinary cache. A restored claim after panic retains debt
+and partial-effect evidence; it does not authorize retry on the faulted machine
+that `with_host_machine` retires. Prefix abortion must obey the real checked-item
+phase predicate, not infer permission from cancellation or unconfirmed compiler END.
+
 ## Private issuance versus terminal close
 
 Reuse the existing InvocationWork compiler registration enclosing private

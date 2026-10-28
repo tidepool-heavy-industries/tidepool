@@ -12,6 +12,8 @@ Three Astra-high peers independently checked the proposal and owning source:
 and [shutdown/transfer](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/plan-pair-review/argon-fcef-shutdown.md).
 The coordinator directly checked the decisive source paths. This is source and
 design review, not new execution evidence.
+The [next bounded adjudication](runtime-bounded-adjudication-4f17.md) records
+Argon's revised tables, accepted directions and the isolated registry repair.
 
 ## Release disposition
 

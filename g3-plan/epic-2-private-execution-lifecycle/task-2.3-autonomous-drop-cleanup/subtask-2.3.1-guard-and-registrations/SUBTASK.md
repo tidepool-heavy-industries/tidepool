@@ -55,6 +55,15 @@ that capability after unwinding. Define receipt/partial-effect retention before
 moving the capability through a consuming call. See the
 [release adjudication](../../../reviews/astra/runtime-release-adjudication-fcefec.md).
 
+The later Table 1B does not replace the affine task-envelope contract: current
+OwnedExecution travels through task/completion closures, not as a stored value
+in WorkbenchExecutions. Separate armed-step and armed-finalization guards leave
+handoff gaps unless they transfer the same obligation. Include successful send
+into a subsequently destroyed mailbox, not only SendErr: the envelope must retain
+its cleanup responsibility until application or destruction. Preserve the exact
+once-claim shared with LocalActorState's existing abnormal callback. See the
+[bounded adjudication](../../../reviews/astra/runtime-bounded-adjudication-4f17.md).
+
 Delete cell-terminal ParkedHoleAbortGuard/state. Enumerate non-cell sub-operation and cross-turn handoff callers; retain only narrow hole custody there, with no duplicate owner or normal-return cell cleanup. Do not add another global job registry or last-Arc trigger.
 Use the parent's exact deletion searches plus manual production-caller review.
 No stub, fallback to a competing classifier, or test-only authority bridge counts
