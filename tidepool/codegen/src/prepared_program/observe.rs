@@ -1142,6 +1142,7 @@ fn signed_value(value: usize, bits: u8) -> Result<i64, ObservationFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::descriptor_bridge::{marshal_descriptor_object, DescriptorValue};
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use tidepool_heap::execution_descriptor::ObjectDescriptor;
@@ -1331,6 +1332,109 @@ mod tests {
         assert!(matches!(
             limited,
             Err(ObservationFailure::BudgetExceeded { limit: 1 })
+        ));
+    }
+
+    #[test]
+    fn observes_marshaled_constructor_with_interior_void_and_mixed_fields() {
+        let reps = vec![
+            RuntimeRep::Int(8),
+            RuntimeRep::Void,
+            RuntimeRep::Word(16),
+            RuntimeRep::Float(32),
+            RuntimeRep::Void,
+            RuntimeRep::Float(64),
+        ];
+        let descriptor = Arc::new(
+            ObjectDescriptor::constructor(
+                1,
+                StorageLayout::for_reps(&target(), &reps).unwrap(),
+                None,
+            )
+            .unwrap(),
+        );
+        let values = [
+            DescriptorValue::Bits(0xff_u128.to_le_bytes()),
+            DescriptorValue::Void,
+            DescriptorValue::Bits(0x1234_u128.to_le_bytes()),
+            DescriptorValue::Bits(0x7fc0_0001_u128.to_le_bytes()),
+            DescriptorValue::Void,
+            DescriptorValue::Bits(0x7ff8_0000_0000_0001_u128.to_le_bytes()),
+        ];
+        let mut nursery = vec![0_u64; descriptor.allocation_extent() as usize / 8];
+        unsafe {
+            marshal_descriptor_object(
+                nursery.as_mut_ptr().cast(),
+                nursery.len() * 8,
+                &descriptor,
+                &values,
+            )
+            .unwrap();
+        }
+        let constructors = BTreeMap::from([(
+            descriptor.initial_header_word(),
+            ConstructorObservation {
+                identity: DataConId(137),
+                fields: reps.clone(),
+            },
+        )]);
+        let statics = statics();
+        let heap =
+            ObservationHeap::new(&nursery, &statics, [Arc::clone(&descriptor)], &constructors)
+                .unwrap();
+        let encoded = nursery.as_ptr() as usize | usize::from(descriptor.tag());
+        let result_layout = StorageLayout::for_reps(&target(), &[RuntimeRep::LiftedRef]).unwrap();
+        let result = heap
+            .observe_results(
+                &[encoded as u64],
+                &[RuntimeRep::LiftedRef],
+                &result_layout,
+                16,
+            )
+            .unwrap();
+        let [HaskellValue::Con(identity, fields)] = result.as_slice() else {
+            panic!("marshaled constructor must materialize as a constructor");
+        };
+        assert_eq!(*identity, DataConId(137));
+        assert_eq!(fields.len(), 4);
+        assert!(matches!(
+            &fields[0],
+            HaskellValue::Lit(Literal::LitInt(value)) if *value == -1
+        ));
+        assert!(matches!(
+            &fields[1],
+            HaskellValue::Lit(Literal::LitWord(value)) if *value == 0x1234
+        ));
+        assert!(matches!(
+            &fields[2],
+            HaskellValue::Lit(Literal::LitFloat(value)) if *value == 0x7fc0_0001
+        ));
+        assert!(matches!(
+            &fields[3],
+            HaskellValue::Lit(Literal::LitDouble(value)) if *value == 0x7ff8_0000_0000_0001
+        ));
+
+        let mut mismatched = reps;
+        mismatched[1] = RuntimeRep::Int(8);
+        let bad_constructors = BTreeMap::from([(
+            descriptor.initial_header_word(),
+            ConstructorObservation {
+                identity: DataConId(137),
+                fields: mismatched,
+            },
+        )]);
+        let bad_heap =
+            ObservationHeap::new(&nursery, &statics, [descriptor], &bad_constructors).unwrap();
+        assert!(matches!(
+            bad_heap.observe_results(
+                &[encoded as u64],
+                &[RuntimeRep::LiftedRef],
+                &result_layout,
+                16,
+            ),
+            Err(ObservationFailure::Integrity(
+                DescriptorTraceError::InvalidRange
+            ))
         ));
     }
 
