@@ -1442,13 +1442,11 @@ impl CompiledProgram {
             .collect::<Result<Vec<_>, _>>()?;
         // Evaluated objects are classified by the machine's descriptor space;
         // only thunk state machines require owner-specific generated code.
-        let enter_evaluated = Vec::new();
         entry::emit_prepared_enter(
             &mut pipeline,
             prepared_enter,
             prepared_enter,
             &[],
-            &enter_evaluated,
             prepared_poll,
             prepared_stack_overflow,
             prepared_bad_state,
@@ -1463,7 +1461,6 @@ impl CompiledProgram {
                 function,
                 prepared_enter,
                 std::slice::from_ref(thunk),
-                &enter_evaluated,
                 prepared_poll,
                 prepared_stack_overflow,
                 prepared_bad_state,

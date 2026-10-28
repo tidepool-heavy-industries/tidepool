@@ -31,21 +31,20 @@ pub(super) fn signature() -> ir::Signature {
     signature
 }
 
-/// Emit the program's single lazy-entry state machine. Its input is a managed
+/// Emit lazy-entry dispatch for the supplied local thunks. Its input is a managed
 /// reference produced by checked code (never an arbitrary host address).
-/// Descriptor comparisons are centralized here; Enter sites call this entry.
+/// The runtime resolver handles evaluated objects and thunks from other owners.
 /// Body calls and recursive result entry use the Tail convention without a
-/// Rust bridge. The original thunk stays live in the stack map through both.
+/// Rust bridge. The input reference stays live in the stack map through both.
 #[expect(
     clippy::too_many_arguments,
-    reason = "entry emission independently borrows the code pipeline, thunk and descriptor catalogs, and each generated runtime callee"
+    reason = "entry emission independently borrows the code pipeline, thunk metadata, and each generated runtime callee"
 )]
 pub(super) fn emit_prepared_enter(
     pipeline: &mut crate::pipeline::CodegenPipeline,
     function: FuncId,
     recursive_enter: FuncId,
     thunks: &[ThunkEntry],
-    evaluated: &[Arc<ObjectDescriptor>],
     poll: FuncId,
     stack_overflow: FuncId,
     bad_state: FuncId,
@@ -143,19 +142,6 @@ pub(super) fn emit_prepared_enter(
         .brif(has_environment, local_owner, &[], resolve_owner, &[]);
     builder.switch_to_block(local_owner);
     builder.seal_block(local_owner);
-    for descriptor in evaluated {
-        let next = builder.create_block();
-        let matches = builder.ins().icmp_imm(
-            IntCC::Equal,
-            header,
-            descriptor.initial_header_word() as i64,
-        );
-        builder
-            .ins()
-            .brif(matches, return_value, &[reference.into()], next, &[]);
-        builder.switch_to_block(next);
-        builder.seal_block(next);
-    }
     for thunk in thunks {
         let next = builder.create_block();
         let states = builder.create_block();
