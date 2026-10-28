@@ -2499,21 +2499,23 @@ mod tests {
             .capture_checkpoint_scope(ScopeId::ROOT)
             .unwrap();
         let captured_scope = captured.captured_scope();
-        let token = checkpoints.capture_checkpoint(crate::CheckpointCapture {
-            metadata: crate::CheckpointCaptureMetadata {
-                session: runtime.id,
-                name: "research".into(),
-                issuer: actor,
-                issuer_capabilities: crate::ActorCapabilities::default(),
-                issuer_model: None,
-                issuer_reasoning: None,
-                issuer_source_layer: crate::CheckpointSourceLayer::default(),
-                boundary: boundary.clone(),
-                issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
-            },
-            host_attachment: None,
-            captured,
-        });
+        let token = checkpoints
+            .capture_checkpoint(crate::CheckpointCapture {
+                metadata: crate::CheckpointCaptureMetadata {
+                    session: runtime.id,
+                    name: "research".into(),
+                    issuer: actor,
+                    issuer_capabilities: crate::ActorCapabilities::default(),
+                    issuer_model: None,
+                    issuer_reasoning: None,
+                    issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                    boundary: boundary.clone(),
+                    issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+                },
+                host_attachment: None,
+                captured,
+            })
+            .expect("fixture checkpoint issuer is open");
         for (index, (thread, request, local, original, namespace)) in [
             ("thread", "turn", "call", "call", Some("haskell")),
             ("thread", "turn", "inner", "call", None),
@@ -2591,21 +2593,23 @@ mod tests {
             .capture_checkpoint_scope(ScopeId::ROOT)
             .unwrap();
         let captured_scope = captured.captured_scope();
-        let token = checkpoints.capture_checkpoint(crate::CheckpointCapture {
-            metadata: crate::CheckpointCaptureMetadata {
-                session: runtime.id,
-                name: "research".into(),
-                issuer: actor,
-                issuer_capabilities: crate::ActorCapabilities::default(),
-                issuer_model: None,
-                issuer_reasoning: None,
-                issuer_source_layer: crate::CheckpointSourceLayer::default(),
-                boundary: boundary.clone(),
-                issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
-            },
-            host_attachment: None,
-            captured,
-        });
+        let token = checkpoints
+            .capture_checkpoint(crate::CheckpointCapture {
+                metadata: crate::CheckpointCaptureMetadata {
+                    session: runtime.id,
+                    name: "research".into(),
+                    issuer: actor,
+                    issuer_capabilities: crate::ActorCapabilities::default(),
+                    issuer_model: None,
+                    issuer_reasoning: None,
+                    issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                    boundary: boundary.clone(),
+                    issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+                },
+                host_attachment: None,
+                captured,
+            })
+            .expect("fixture checkpoint issuer is open");
         let owner = WorkbenchExecutions::boundary_abort_owner(&journal, &boundary, || true)
             .unwrap()
             .unwrap();

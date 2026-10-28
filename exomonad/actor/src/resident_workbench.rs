@@ -13743,11 +13743,20 @@ where
                     .map_err(|error| ResidentActorWorkbenchError::Resident(error.into()))?;
                 // Native custody reaches its registry owner before this blocking
                 // checkout can return a result to a cancelled async waiter.
-                Ok(registry.capture_checkpoint(crate::CheckpointCapture {
+                match registry.capture_checkpoint(crate::CheckpointCapture {
                     metadata,
                     host_attachment: None,
                     captured,
-                }))
+                }) {
+                    Ok(token) => Ok(token),
+                    Err(rejected) => {
+                        // Shutdown may already have swept this issuer while the
+                        // async observer was lost. The existing failed slot owns
+                        // retry; this blocking checkout owns the first drain.
+                        rejected.cleanup.retire_in(session)?;
+                        Err(crate::CheckpointRefusal::CaptureFailed.into())
+                    }
+                }
             })
             .await
     }
@@ -17797,25 +17806,27 @@ pub(crate) mod request_tests {
             .unwrap();
         let scope = captured.captured_scope();
         let registry = crate::ActorAdmissionRegistry::new();
-        let token = registry.capture_checkpoint(crate::CheckpointCapture {
-            metadata: crate::CheckpointCaptureMetadata {
-                session: id,
-                name: "nonempty".into(),
-                issuer: context.actor,
-                issuer_capabilities: crate::ActorCapabilities::default(),
-                issuer_model: None,
-                issuer_reasoning: None,
-                issuer_source_layer: crate::CheckpointSourceLayer::default(),
-                boundary: crate::ContextCheckpointBoundary::external(
-                    "thread".into(),
-                    "call".into(),
-                    "call".into(),
-                ),
-                issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
-            },
-            host_attachment: None,
-            captured,
-        });
+        let token = registry
+            .capture_checkpoint(crate::CheckpointCapture {
+                metadata: crate::CheckpointCaptureMetadata {
+                    session: id,
+                    name: "nonempty".into(),
+                    issuer: context.actor,
+                    issuer_capabilities: crate::ActorCapabilities::default(),
+                    issuer_model: None,
+                    issuer_reasoning: None,
+                    issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                    boundary: crate::ContextCheckpointBoundary::external(
+                        "thread".into(),
+                        "call".into(),
+                        "call".into(),
+                    ),
+                    issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+                },
+                host_attachment: None,
+                captured,
+            })
+            .expect("fixture checkpoint issuer is open");
         let cleanup = registry.release_checkpoint(&token, id).unwrap().unwrap();
         let mut empty = Box::pin(runner.retire_checkpoint_cleanup(Vec::new()));
         assert!(

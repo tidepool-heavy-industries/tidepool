@@ -20,21 +20,23 @@ fn capture(
         "request".into(),
         "unfinished-parent".into(),
     );
-    let token = registry.capture_checkpoint(CheckpointCapture {
-        metadata: CheckpointCaptureMetadata {
-            session: runtime.id,
-            name: "capture".into(),
-            issuer: ActorRef::first(crate::ActorId(1)),
-            issuer_capabilities: crate::ActorCapabilities::default(),
-            issuer_model: None,
-            issuer_reasoning: None,
-            issuer_source_layer: crate::CheckpointSourceLayer::default(),
-            boundary: boundary.clone(),
-            issuer_persistence_policy: crate::ActorPersistencePolicy::Durable,
-        },
-        host_attachment: None,
-        captured,
-    });
+    let token = registry
+        .capture_checkpoint(CheckpointCapture {
+            metadata: CheckpointCaptureMetadata {
+                session: runtime.id,
+                name: "capture".into(),
+                issuer: ActorRef::first(crate::ActorId(1)),
+                issuer_capabilities: crate::ActorCapabilities::default(),
+                issuer_model: None,
+                issuer_reasoning: None,
+                issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                boundary: boundary.clone(),
+                issuer_persistence_policy: crate::ActorPersistencePolicy::Durable,
+            },
+            host_attachment: None,
+            captured,
+        })
+        .expect("fixture checkpoint issuer is open");
     (token, original, retained_scope, boundary)
 }
 

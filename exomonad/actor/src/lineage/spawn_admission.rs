@@ -379,30 +379,31 @@ mod tests {
             .session
             .capture_checkpoint_scope(ScopeId::ROOT)
             .unwrap();
-        let token = registry.capture_checkpoint(super::super::CheckpointCapture {
-            metadata: super::super::CheckpointCaptureMetadata {
-                session: runtime.id,
-                name: "exact cut".into(),
-                issuer,
-                issuer_capabilities: crate::ActorCapabilities::default().with_descendant_budget(
-                    crate::DescendantBudget {
-                        maximum_depth: 4,
-                        maximum_active_children,
+        let token = registry
+            .capture_checkpoint(super::super::CheckpointCapture {
+                metadata: super::super::CheckpointCaptureMetadata {
+                    session: runtime.id,
+                    name: "exact cut".into(),
+                    issuer,
+                    issuer_capabilities: crate::ActorCapabilities::default()
+                        .with_descendant_budget(crate::DescendantBudget {
+                            maximum_depth: 4,
+                            maximum_active_children,
+                        }),
+                    issuer_model: None,
+                    issuer_reasoning: None,
+                    issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                    boundary: ContextCheckpointBoundary::Route {
+                        actor_id: issuer.id.0,
+                        incarnation: issuer.incarnation.0,
+                        watch_id: 1,
                     },
-                ),
-                issuer_model: None,
-                issuer_reasoning: None,
-                issuer_source_layer: crate::CheckpointSourceLayer::default(),
-                boundary: ContextCheckpointBoundary::Route {
-                    actor_id: issuer.id.0,
-                    incarnation: issuer.incarnation.0,
-                    watch_id: 1,
+                    issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
                 },
-                issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
-            },
-            host_attachment: None,
-            captured,
-        });
+                host_attachment: None,
+                captured,
+            })
+            .expect("fixture checkpoint issuer is open");
         (token, runtime)
     }
 

@@ -25,21 +25,23 @@ fn capture(
         .session
         .capture_checkpoint_scope(ScopeId::ROOT)
         .unwrap();
-    registry.capture_checkpoint(CheckpointCapture {
-        metadata: CheckpointCaptureMetadata {
-            session: runtime.id,
-            name: "capture".into(),
-            issuer,
-            issuer_capabilities: crate::ActorCapabilities::default(),
-            issuer_model: None,
-            issuer_reasoning: None,
-            issuer_source_layer: crate::CheckpointSourceLayer::default(),
-            boundary,
-            issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
-        },
-        host_attachment: attachment,
-        captured,
-    })
+    registry
+        .capture_checkpoint(CheckpointCapture {
+            metadata: CheckpointCaptureMetadata {
+                session: runtime.id,
+                name: "capture".into(),
+                issuer,
+                issuer_capabilities: crate::ActorCapabilities::default(),
+                issuer_model: None,
+                issuer_reasoning: None,
+                issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                boundary,
+                issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+            },
+            host_attachment: attachment,
+            captured,
+        })
+        .expect("fixture checkpoint issuer is open")
 }
 
 fn capture_with_attachment(
@@ -732,7 +734,16 @@ proptest::proptest! {
 
 #[tokio::test]
 async fn cancelled_capture_waiter_leaves_pending_disposal_in_its_registry_owner() {
-    crate::resident_workbench::with_test_compiler_owner(|client| async move {
+    cancelled_native_capture(false).await;
+}
+
+#[tokio::test]
+async fn cancelled_capture_after_issuer_cutoff_drains_its_late_disposal() {
+    cancelled_native_capture(true).await;
+}
+
+async fn cancelled_native_capture(close_before_capture: bool) {
+    crate::resident_workbench::with_test_compiler_owner(move |client| async move {
         use crate::resident_workbench::{ActorWorkbenchSource, ResidentActorRunner};
         use tidepool_runtime::session::registry::SlotKind;
         let registry = ActorAdmissionRegistry::new();
@@ -755,6 +766,10 @@ async fn cancelled_capture_waiter_leaves_pending_disposal_in_its_registry_owner(
         .session_context(issuer);
         // The real registry lock delays insertion after the native capture owns
         // the machine. Dropping the async observer must not discard its A/B pair.
+        if close_before_capture {
+            registry.fail_issuer_checkpoints(issuer);
+            assert!(registry.failed_checkpoint_cleanup(issuer).is_empty(), "shutdown sweep precedes the native insert");
+        }
         let state = registry.state.lock();
         let mut capture = Box::pin(runner.capture_checkpoint(
             context,
@@ -800,7 +815,71 @@ async fn cancelled_capture_waiter_leaves_pending_disposal_in_its_registry_owner(
             Some(CheckpointRefusal::CaptureFailed)
         );
         runner.retire_checkpoint_cleanup(cleanup).await.unwrap();
-        assert!(!registry.retains_session(runtime.id));
+        assert!(!registry.retains_session(runtime.id), "pending publication is distinct from published retention; late rejected capture has already drained");
+        if close_before_capture {
+            assert_eq!(registry.checkpoint(&token, runtime.id).err(), Some(CheckpointRefusal::CaptureFailed));
+            assert!(registry.failed_checkpoint_cleanup(issuer).is_empty(), "late native owner confirms its own disposal without the lost observer");
+            let scope = registry.state.lock().checkpoints[&token].cleanup.scope();
+            let mut checkout = machines.checkout_run(runtime.id).unwrap();
+            assert!(checkout.machine().compile_view_in(scope).is_none(), "A was physically disposed before this observation checkout");
+            checkout.restore_suspended(Vec::new());
+        } else {
+            registry.fail_issuer_checkpoints(issuer);
+            let cleanup = registry.failed_checkpoint_cleanup(issuer);
+            assert_eq!(cleanup.len(), 1);
+            assert_eq!(registry.checkpoint(&token, runtime.id).err(), Some(CheckpointRefusal::CaptureFailed));
+            runner.retire_checkpoint_cleanup(cleanup).await.unwrap();
+            assert!(!registry.retains_session(runtime.id));
+        }
     })
     .await;
+}
+
+#[test]
+fn late_capture_refusal_retains_disposal_until_its_exact_owner_drains() {
+    let registry = ActorAdmissionRegistry::new();
+    let mut runtime = RuntimeCheckpointFixture::new(SessionId(7));
+    let mut foreign = RuntimeCheckpointFixture::new(SessionId(7));
+    let issuer = ActorRef::first(ActorId(1));
+    registry.fail_issuer_checkpoints(issuer);
+    let captured = runtime
+        .session
+        .capture_checkpoint_scope(ScopeId::ROOT)
+        .unwrap();
+    let scope = captured.captured_scope();
+    let rejected = registry
+        .capture_checkpoint(CheckpointCapture {
+            metadata: CheckpointCaptureMetadata {
+                session: runtime.id,
+                name: "late".into(),
+                issuer,
+                issuer_capabilities: crate::ActorCapabilities::default(),
+                issuer_model: None,
+                issuer_reasoning: None,
+                issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                boundary: boundary("late"),
+                issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+            },
+            host_attachment: None,
+            captured,
+        })
+        .unwrap_err();
+    assert!(registry.retains_session(runtime.id));
+    assert!(matches!(
+        rejected.cleanup.retire_in(&mut foreign.session),
+        Err(
+            crate::resident_workbench::ResidentActorWorkbenchError::Resident(
+                tidepool_runtime::session::ResidentError::CleanupOwnerMismatch
+            )
+        )
+    ));
+    assert_eq!(
+        registry.failed_checkpoint_cleanup(issuer),
+        vec![rejected.cleanup.clone()]
+    );
+    assert!(runtime.session.compile_view_in(scope).is_some());
+    rejected.cleanup.retire_in(&mut runtime.session).unwrap();
+    assert!(runtime.session.compile_view_in(scope).is_none());
+    assert!(registry.failed_checkpoint_cleanup(issuer).is_empty());
+    assert!(!registry.retains_session(runtime.id));
 }

@@ -62,6 +62,8 @@ struct ActorAdmissionsState {
     descendant_limits: HashMap<ActorRef, usize>,
     active: HashSet<ActorRef>,
     checkpoints: HashMap<CheckpointToken, CheckpointRecord>,
+    // Closing issuance and registering a native capture share this owner lock.
+    closed_checkpoint_issuers: HashSet<ActorRef>,
     // Revocation fences admission immediately; retirement remains retryable.
     released_checkpoints: HashMap<CheckpointToken, ReleasedCheckpoint>,
 }
@@ -71,6 +73,11 @@ struct CheckpointRecord {
     retained_capsule: Option<Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>>,
     cleanup: CheckpointCleanup,
     retained_scope: std::sync::Weak<tidepool_runtime::session::RuntimeLexicalScopeLease>,
+}
+
+#[derive(Debug)]
+pub(crate) struct RejectedCheckpointCapture {
+    pub(crate) cleanup: CheckpointCleanup,
 }
 
 struct ReleasedCheckpoint {
@@ -221,7 +228,10 @@ impl ActorAdmissionRegistry {
 
     /// Preserve the token-root disposal and independently retained capsule
     /// issued together by the actual runtime capture owner.
-    pub fn capture_checkpoint(&self, capture: CheckpointCapture) -> CheckpointToken {
+    pub(crate) fn capture_checkpoint(
+        &self,
+        capture: CheckpointCapture,
+    ) -> Result<CheckpointToken, RejectedCheckpointCapture> {
         let CheckpointCapture {
             host_attachment,
             captured,
@@ -249,6 +259,11 @@ impl ActorAdmissionRegistry {
         };
         let (phase, _) = tokio::sync::watch::channel(CheckpointPhase::Pending);
         let mut state = self.state.lock();
+        let closed = state.closed_checkpoint_issuers.contains(&issuer);
+        if closed {
+            phase.send_replace(CheckpointPhase::Failed);
+        }
+        let mut attachment = host_attachment;
         let budget_sponsors = spawn_admission::actor_budget_sponsors(&state, issuer);
         if let Some(limit) = issuer_capabilities.descendants().maximum_active_children {
             state
@@ -272,15 +287,28 @@ impl ActorAdmissionRegistry {
                     session,
                     scope,
                     boundary,
-                    host_attachment: Arc::new(Mutex::new(host_attachment)),
+                    host_attachment: Arc::new(Mutex::new(if closed {
+                        None
+                    } else {
+                        attachment.take()
+                    })),
                     phase,
                 },
-                cleanup,
-                retained_capsule: Some(retained_scope),
+                cleanup: cleanup.clone(),
+                retained_capsule: (!closed).then(|| retained_scope.clone()),
                 retained_scope: retained_observation,
             },
         );
-        token
+        drop(state);
+        // Native capsule and host attachment drops may enqueue cleanup. They
+        // never run under the registry lock or escape with a late rejection.
+        drop(retained_scope);
+        drop(attachment);
+        if closed {
+            Err(RejectedCheckpointCapture { cleanup })
+        } else {
+            Ok(token)
+        }
     }
 
     /// Parse once at the wire ingress. Preserve the established foreign
@@ -562,6 +590,7 @@ impl ActorAdmissionRegistry {
 
     pub fn fail_issuer_checkpoints(&self, issuer: ActorRef) {
         let mut state = self.state.lock();
+        state.closed_checkpoint_issuers.insert(issuer);
         let mut attachments = Vec::new();
         let mut capsules = Vec::new();
         for record in state.checkpoints.values_mut() {
@@ -615,6 +644,7 @@ impl ActorAdmissionRegistry {
     }
 
     pub fn retire_actor(&self, actor: ActorRef) {
+        self.fail_issuer_checkpoints(actor);
         self.state.lock().active.remove(&actor);
     }
 }

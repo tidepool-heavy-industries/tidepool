@@ -654,25 +654,27 @@ mod tests {
             .session
             .capture_checkpoint_scope(tidepool_codegen::scope::ScopeId::ROOT)
             .unwrap();
-        let token = registry.capture_checkpoint(crate::CheckpointCapture {
-            metadata: crate::CheckpointCaptureMetadata {
-                session: runtime.id,
-                name: "captured".into(),
-                issuer,
-                issuer_capabilities: parent.clone(),
-                issuer_model: None,
-                issuer_reasoning: None,
-                issuer_source_layer: crate::CheckpointSourceLayer::default(),
-                boundary: crate::ContextCheckpointBoundary::external(
-                    "thread".into(),
-                    "call".into(),
-                    "call".into(),
-                ),
-                issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
-            },
-            host_attachment: None,
-            captured,
-        });
+        let token = registry
+            .capture_checkpoint(crate::CheckpointCapture {
+                metadata: crate::CheckpointCaptureMetadata {
+                    session: runtime.id,
+                    name: "captured".into(),
+                    issuer,
+                    issuer_capabilities: parent.clone(),
+                    issuer_model: None,
+                    issuer_reasoning: None,
+                    issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                    boundary: crate::ContextCheckpointBoundary::external(
+                        "thread".into(),
+                        "call".into(),
+                        "call".into(),
+                    ),
+                    issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+                },
+                host_attachment: None,
+                captured,
+            })
+            .expect("fixture checkpoint issuer is open");
         let checkpoint = registry
             .checkpoint(&token, tidepool_repr::SessionId(7))
             .unwrap();
