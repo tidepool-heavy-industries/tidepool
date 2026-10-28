@@ -9214,7 +9214,11 @@ tidepool-reuse-error: witness failed\n";
                         if disconnected {
                             action_client.shutdown(std::net::Shutdown::Both).unwrap();
                         }
-                        Ok((code, vec![1], vec![2]))
+                        Ok(ReceivedCompilerDiagnostic {
+                            code,
+                            stdout: vec![1],
+                            stderr: vec![2],
+                        })
                     },
                 );
                 let owned_status = worker.child.try_wait().unwrap();
@@ -9233,7 +9237,10 @@ tidepool-reuse-error: witness failed\n";
                     ));
                     assert!(!retired_status.success());
                 } else {
-                    assert_eq!(result.unwrap(), (code, vec![1], vec![2]));
+                    let response = result.unwrap();
+                    assert_eq!(response.code, code);
+                    assert_eq!(response.stdout, vec![1]);
+                    assert_eq!(response.stderr, vec![2]);
                     assert!(owned_status.is_none());
                 }
                 assert!(other_alive);
