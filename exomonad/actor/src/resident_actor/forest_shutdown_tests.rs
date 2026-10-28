@@ -1954,6 +1954,7 @@ async fn resident_root_serial_owner_panic_retires_requests_without_shutdown() {
         .await
         .unwrap()
         .expect("started actor retains its admitted session context");
+    let capture_session = capture_context.placement.session;
     let checkpoint = forest
         .environment
         .runner
@@ -1961,7 +1962,7 @@ async fn resident_root_serial_owner_panic_retires_requests_without_shutdown() {
             capture_context,
             forest.environment.actor_admissions.clone(),
             crate::CheckpointCaptureMetadata {
-                session: capture_context.placement.session,
+                session: capture_session,
                 name: "pending capture".into(),
                 issuer: actor.identity(),
                 issuer_capabilities: crate::ActorCapabilities::default(),
