@@ -492,11 +492,11 @@ stagedOriginalBindings prepared (StagedOriginalProducts certified _ _ _ _) = do
 
 -- Validation observes an existing certification; it neither admits compiler
 -- Names nor issues a replacement stage/certificate.
-validateStagedNativeInputs :: HscEnv -> StagedOriginalProducts -> StageNativeInputBasis -> IO ()
-validateStagedNativeInputs env (StagedOriginalProducts certified _ _ _ _) basis =
+validateStagedNativeInputs :: StagedOriginalProducts -> StageNativeInputBasis -> IO ()
+validateStagedNativeInputs (StagedOriginalProducts certified _ _ _ _) basis =
   case certifiedTargetContext certified of
     Nothing -> throwIO (PriorNativeInputConflict "staged native certification is unavailable")
-    Just certification -> validatePriorNativeInputs env certification basis >>= either throwIO pure
+    Just certification -> validatePriorNativeInputs certification basis >>= either throwIO pure
 
 validateStagedOriginalProducts :: PreparedPipelineResult -> StagedOriginalProducts -> IO ()
 validateStagedOriginalProducts prepared staged = do
@@ -1410,7 +1410,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
             Nothing | Map.null names -> pure selected
             Nothing -> throwIO (PriorNativeBindingWithoutCertificate (snd (Map.findMin names)))
             Just certification -> do
-              validateStagedNativeInputs env staged selected
+              validateStagedNativeInputs staged selected
               let store = certifiedStageNativeStore certification
                   backed identity = Map.member identity (NativeInventory.certifiedNativeReferences store)
                     || case Map.lookup identity (NativeInventory.certifiedNativeBinderOwners store) of
@@ -1725,8 +1725,7 @@ writeCertifiedProducts kind stageCertificate includes originalInterfaces outDir 
       certified <- encodeCertifiedOriginalProductsWithPrior outDir priorContext (Just originalInterfaces)
         [(path,SHA256.hash bytes) | (path,bytes) <- packageWrites, takeDirectory path == "package-products"]
         capturedPackages packageLinks (pprOriginalReferences prepared) kind retainedProofs emittedSeals reconciled hscEnv sourceRecipe selectedInterfaces finalized
-        [(preparedCandidateOriginal admission,preparedCandidateRoots admission)
-        | admission <- pprCandidateAdmissions prepared]
+        (pprCandidateAdmissions prepared)
         (compilationScope <$> preparedExactCompilation prepared)
         (map moduleProductInput freshProducts) targets validationTargets
         finalDependencies productBytes evidenceBytes

@@ -93,6 +93,7 @@ tests = testGroup "source-boot"
   , testCase "native graph scheduling equality" nativeGraphSchedulingEquality
   , testCase "candidate compact inventory" $ candidateCompactInventory
   , testCase "candidate GHC load" $ candidateGhcLoad
+  , testCase "candidate source uses exact compiler Original" candidateSourceExactOriginal
   , testCase "boot refusal failure isolation" bootRefusalFailureIsolation
   , testCase "SOURCE boot reuse" $ withTiming (withScratch sourceBootReuseAt)
   , testCase "candidate request site siblings" $ candidateRequestSitedSiblings
