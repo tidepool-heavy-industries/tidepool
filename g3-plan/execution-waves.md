@@ -1,5 +1,8 @@
 # Small parcels, explicit dependencies and joined review
 
+The current [shared-foundation sequencing](shared-foundations.md) specifies the
+compiled owner boundaries required before further parallel forks.
+
 Status: the coordinator lifted the implementation pause and dispatched Wave 1
 from `331c7ad23745662803a35000eacf1f0753d9cbdd`. The
 [checkpoint and dispatch ledger](wave-1-checkpoint.md) owns live lane status,
