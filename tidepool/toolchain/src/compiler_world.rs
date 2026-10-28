@@ -6355,6 +6355,11 @@ impl CheckedWorldCellProgram {
         answer_tests::assert_captured_stage_output_refusals(self);
     }
 
+    #[cfg(test)]
+    pub(crate) fn assert_actual_base_world_row_refusals(&self) {
+        answer_tests::assert_actual_base_world_row_refusals(self);
+    }
+
     pub fn compiler_observation(&self) -> &WorldCellCompilerObservation {
         &self.output.compiler_observation
     }
@@ -8605,6 +8610,79 @@ mod answer_tests {
         assert!(!error.definitely_unsubmitted());
         assert!(!error.permits_rebind());
         error
+    }
+
+    pub(super) fn assert_actual_base_world_row_refusals(program: &CheckedWorldCellProgram) {
+        use tidepool_extract_cmd::CompilerResponseRejection as Rejection;
+
+        assert!(tidepool_extract_cmd::CompilerTransactionOrigin::current().is_none());
+        let bytes = std::fs::read(program.directory().path().join("cell-prepared.cbor"))
+            .expect("actual retained visible-binding preparation output");
+        let packet = program
+            .output
+            .validation
+            .inventory
+            .decode_value(&bytes, 8 << 20)
+            .expect("actual retained preparation packet");
+        let fields = answer_array(&packet, 9).expect("actual PREP6 fields");
+        let slots = program.reservation().slots().collect::<Vec<_>>();
+        let stages = decode_world_stages(
+            &fields[8],
+            &slots,
+            &program.output.segments,
+            &program.output.common_files,
+            &program.output.validation.inventory,
+        )
+        .expect("actual visible-binding stages");
+        let output_evidence = program
+            .output
+            .item_proofs
+            .iter()
+            .map(|proof| Arc::clone(&proof.output))
+            .collect::<Vec<_>>();
+        let link = |stages: &[DecodedWorldCellStage], stage_index: usize| {
+            link_world_stage_inputs(
+                &stages[stage_index],
+                stages,
+                &output_evidence,
+                &program.output.captured_files,
+                program.reservation(),
+                &program.output.validation.inventory,
+            )
+        };
+        let (stage_index, input_index) = stages
+            .iter()
+            .enumerate()
+            .find_map(|(stage_index, stage)| {
+                stage
+                    .selected_inputs
+                    .iter()
+                    .position(|input| matches!(input.source, ParsedWorldInputSource::BaseWorld(_)))
+                    .map(|input_index| (stage_index, input_index))
+            })
+            .expect("actual visible binding must issue a BaseWorld input");
+        link(&stages, stage_index).expect("actual BaseWorld input links unchanged");
+        let refuse = |mutate: &dyn Fn(&mut WorldInputRef)| {
+            let mut crossed = stages.clone();
+            mutate(&mut crossed[stage_index].selected_inputs[input_index]);
+            assert_response_rejection(link(&crossed, stage_index), Rejection::ProvenanceMismatch);
+        };
+        refuse(&|input| {
+            let ParsedWorldInputSource::BaseWorld(seal) = &mut input.source else {
+                unreachable!("selected actual BaseWorld input")
+            };
+            let wrong_row = cid::Cid::new_v1(
+                0x71,
+                cid::multihash::Multihash::<64>::wrap(0x12, &[0xa5; 32]).unwrap(),
+            );
+            assert_ne!(seal.cid, wrong_row);
+            seal.cid = wrong_row;
+            seal.encoded = wrong_row.to_bytes();
+        });
+        refuse(&|input| input.symbol.occurrence.push_str("_crossed"));
+        refuse(&|input| input.session_var = input.session_var.wrapping_add(1));
+        refuse(&|input| input.defining_scope = input.defining_scope.wrapping_add(1));
+        refuse(&|input| input.generation = input.generation.wrapping_add(1));
     }
 
     #[test]

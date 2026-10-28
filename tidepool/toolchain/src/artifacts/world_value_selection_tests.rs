@@ -514,7 +514,7 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
     // runtime tests link the production toolchain library. The preparation and
     // admission callbacks below execute synchronously on this thread.
     let controls_before = crate::declaration_context::borrowed_type_admission_control_count();
-    let (prepared, admission) = settle(|| {
+    let ((prepared, checked), admission) = settle(|| {
         let visible = world.with_visible_host_bindings(
             0,
             [
@@ -584,11 +584,12 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
             &[operand.session_var()],
             "the actual authored declaration demands the sealed visible value"
         );
-        prepare_world_cell_program(checked)
+        Ok((prepare_world_cell_program(Arc::clone(&checked))?, checked))
     });
     let program = prepared
         .seal(&admission)
         .expect("actual visible-value declaration END");
+    checked.assert_actual_base_world_row_refusals();
     assert_eq!(program.items().len(), 1);
     assert!(program.items()[0]
         .checked_item()
