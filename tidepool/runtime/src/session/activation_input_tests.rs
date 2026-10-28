@@ -1,6 +1,148 @@
 //! Real parked inputs through thin original-type issuance and affine mounting.
 
 #[test]
+fn retired_observer_panic_preserves_resuspended_frame_for_explicit_abort() {
+    #[derive(Debug)]
+    struct ObserverPanic;
+
+    let fixture = InputFixture::compile(
+        include_str!("fixtures/activation-input-function.hs"),
+        false,
+        SessionId(1911),
+    );
+    let mut resident = fixture.fresh();
+    let hole = fixture.start(&mut resident);
+    let unrelated = fixture.start(&mut resident);
+    let old_id = resident
+        .parked
+        .iter()
+        .find(|entry| entry.name == hole.cont_id())
+        .unwrap()
+        .id;
+    let unrelated_id = resident
+        .parked
+        .iter()
+        .find(|entry| entry.name == unrelated.cont_id())
+        .unwrap()
+        .id;
+    let lexical = resident.mint_isolated_scope_with_lease().unwrap();
+    let scope = lexical.scope();
+    let retained = Arc::downgrade(&lexical);
+    resident
+        .retain_continuation_resource_owner(&hole, lexical)
+        .unwrap();
+    assert_eq!(retained.strong_count(), 1);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    let retiring = hole.cont_id().to_owned();
+    let observer = Arc::new(move |event: ResidentContinuationEvent| {
+        observed.lock().push(event.clone());
+        if event == ResidentContinuationEvent::Retired(retiring.clone()) {
+            std::panic::panic_any(ObserverPanic);
+        }
+    });
+    assert!(resident.continuation_observer.is_none());
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        resident.with_continuation_observer(observer, |resident| {
+            resident.resume_classified(hole.clone(), Ok::<i64, ()>(17), &mut |_| {})
+        })
+    }));
+    let Err(panic) = caught else {
+        panic!("the real Retired observer did not panic");
+    };
+    assert!(panic.is::<ObserverPanic>());
+    assert!(resident.continuation_observer.is_none());
+    assert_eq!(
+        *events.lock(),
+        vec![ResidentContinuationEvent::Retired(
+            hole.cont_id().to_owned()
+        )]
+    );
+
+    // Raw observations precede any cleanup entry. The native successor must
+    // have a resident owner even though the operation never returned its hole.
+    let native = resident.state.parked_ids();
+    assert!(!native.contains(&old_id));
+    assert!(native.contains(&unrelated_id));
+    assert!(!resident.parked.iter().any(|entry| entry.id == old_id));
+    assert!(resident.parked.iter().any(|entry| entry.id == unrelated_id));
+    let successors = native
+        .iter()
+        .copied()
+        .filter(|id| *id != unrelated_id)
+        .collect::<Vec<_>>();
+    assert_eq!(successors.len(), 1);
+    let successor = successors[0];
+    let registered = resident.parked.iter().find(|entry| entry.id == successor);
+    eprintln!(
+        "OBSERVER_PANIC_BASELINE {}",
+        serde_json::json!({
+            "native_frames": native.len(),
+            "resident_frames": resident.parked.len(),
+            "successor_registered": registered.is_some(),
+            "lexical_strong_count": retained.strong_count(),
+            "lexical_scope_live": resident.state.scope_tree().is_live(scope),
+        })
+    );
+    let successor_name = registered
+        .expect("observer panic lost the native successor's resident custody")
+        .name
+        .clone();
+    assert_eq!(retained.strong_count(), 1);
+    assert!(resident.state.scope_tree().is_live(scope));
+
+    // Recovery uses the existing registered name and public abort operation;
+    // it neither invents a hole nor silently resumes after a failed observer.
+    assert!(matches!(
+        resident.abort(&successor_name, "observer panic recovery".into()),
+        Err(ResidentError::Run(crate::RuntimeError::Jit(
+            tidepool_effect::error::EffectError::Handler(_)
+        )))
+    ));
+    assert!(!resident.state.parked_ids().contains(&successor));
+    assert!(!resident.parked.iter().any(|entry| entry.id == successor));
+    assert_eq!(retained.strong_count(), 0);
+    assert!(!resident.state.scope_tree().is_live(scope));
+    assert!(resident.state.parked_ids().contains(&unrelated_id));
+    assert!(resident.parked.iter().any(|entry| entry.id == unrelated_id));
+    assert_eq!(
+        events.lock().len(),
+        1,
+        "the panicking observer was restored away"
+    );
+
+    let normal_events = Arc::new(Mutex::new(Vec::new()));
+    let normal_observed = normal_events.clone();
+    let next = resident.with_continuation_observer(
+        Arc::new(move |event| normal_observed.lock().push(event)),
+        |resident| {
+            resident
+                .resume_classified(unrelated.clone(), Ok::<i64, ()>(18), &mut |_| {})
+                .unwrap()
+        },
+    );
+    let next = suspended(next);
+    assert_eq!(
+        *normal_events.lock(),
+        vec![
+            ResidentContinuationEvent::Retired(unrelated.cont_id().to_owned()),
+            ResidentContinuationEvent::Parked(next.cont_id().to_owned()),
+        ]
+    );
+    assert!(resident.continuation_observer.is_none());
+    assert!(!resident.state.parked_ids().contains(&unrelated_id));
+    assert!(matches!(
+        resident.abort(next.cont_id(), "sibling cleanup".into()),
+        Err(ResidentError::Run(crate::RuntimeError::Jit(
+            tidepool_effect::error::EffectError::Handler(_)
+        )))
+    ));
+    assert_eq!(normal_events.lock().len(), 2);
+    assert!(resident.state.parked_ids().is_empty());
+    assert!(resident.parked.is_empty());
+}
+
+#[test]
 fn abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return() {
     let fixture = InputFixture::compile(
         include_str!("fixtures/activation-input-function.hs"),
