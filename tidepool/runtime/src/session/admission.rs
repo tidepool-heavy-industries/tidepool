@@ -4171,6 +4171,10 @@ impl PreparedCheckedSnapshot {
             let key = session
                 .compile_view_key_in(scope)
                 .expect("prepared capture compiler witness");
+            eprintln!(
+                "CHECKPOINT-DIAGNOSTIC issued-semantic scope={:?} key={:?} snapshot={:?}",
+                scope, key, visibility.source_selection
+            );
             let association = Arc::new(super::inspection::InspectionWorldAssociation {
                 base: super::inspection::InspectionWorldBase {
                     scope,
@@ -5962,10 +5966,11 @@ impl PersistentSession {
             != Some(&association.base.key)
         {
             eprintln!(
-                "CHECKPOINT-DIAGNOSTIC current-private scope={:?} retained={:?} current={:?}",
+                "CHECKPOINT-DIAGNOSTIC current-private scope={:?} retained={:?} current={:?} snapshot={:?}",
                 execution.private_scope(),
                 association.base.key,
-                self.compile_view_key_in(execution.private_scope())
+                self.compile_view_key_in(execution.private_scope()),
+                self.bindings().scope_snapshot(self.scope_tree(), execution.private_scope())
             );
             return Err(SessionError::WorldCellPublicationBaseStale);
         }
