@@ -54,16 +54,35 @@ mod package_runtime_tests;
 /// module name) a later adopt must still match.
 type DeclarationStagingContext = (SourceImports, Vec<String>, Vec<(SessionVarId, String)>);
 
+pub(super) struct PrivateHostBindingCommit {
+    pub(super) snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
+    pub(super) rollback: PrivateHostBindingRollback,
+}
+
+pub(super) struct PrivateHostBindingRollback {
+    pub(super) stamp: super::OwnerStamp,
+    pub(super) scope: ScopeId,
+    pub(super) binding: SessionVarId,
+    pub(super) epoch: u64,
+}
+
 /// One successful native installation and its exact source contribution.
 pub(crate) struct InstalledCertifiedTurn {
     program: ProgramId,
     source_keys: tidepool_codegen::binding_table::SourceScopeAdmission,
     native_sources: NativeSourceCustody,
+    binding_snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
 }
 
 impl InstalledCertifiedTurn {
     pub(crate) fn source_keys(&self) -> &tidepool_codegen::binding_table::SourceScopeAdmission {
         &self.source_keys
+    }
+
+    pub(crate) fn binding_snapshot(
+        &self,
+    ) -> &Arc<tidepool_codegen::binding_table::BindingScopeSnapshot> {
+        &self.binding_snapshot
     }
 
     pub(crate) fn into_parts(
@@ -411,6 +430,29 @@ pub(super) struct CompileViewKey {
 impl CompileViewKey {
     pub(super) fn generation(&self) -> Generation {
         self.tip
+    }
+
+    pub(super) fn matches_revalidated_bindings<
+        E,
+        S: std::borrow::Borrow<tidepool_codegen::binding_table::BindingScopeSnapshot>,
+    >(
+        &self,
+        current: &Self,
+        issued_scope: &tidepool_codegen::binding_table::BindingScopeSnapshot,
+        observe_scope: impl FnOnce() -> Result<S, E>,
+    ) -> Result<bool, E> {
+        if self.library != current.library
+            || self.tip != current.tip
+            || self.compiler_inputs != current.compiler_inputs
+            || self.public_epoch != current.public_epoch
+        {
+            return Ok(false);
+        }
+        self.bindings.matches_revalidated_dependency_snapshot(
+            &current.bindings,
+            issued_scope,
+            observe_scope,
+        )
     }
 }
 
@@ -1027,7 +1069,13 @@ impl PersistentSession {
             &self.scopes,
             scope,
         )?;
-        self.finish_certified_turn_in(scope, bootstrap, staged, admitted_metadata)
+        self.finish_certified_turn_in(
+            scope,
+            bootstrap,
+            staged,
+            admitted_metadata,
+            resolved.snapshot,
+        )
     }
 
     pub(crate) fn install_runtime_target_in(
@@ -1108,6 +1156,7 @@ impl PersistentSession {
         mut bootstrap: Option<PreparedEngine>,
         mut staged: super::prepared::CertifiedTurnInstall,
         admitted_metadata: DataConTable,
+        snapshot: tidepool_codegen::binding_table::BindingScopeSnapshot,
     ) -> Result<InstalledCertifiedTurn, PreparedRuntimeError> {
         let engine = bootstrap
             .as_mut()
@@ -1136,6 +1185,8 @@ impl PersistentSession {
             .map_err(|_| tokens.clone());
         match admitted {
             Ok(keys) => {
+                let binding_snapshot =
+                    Arc::new(keys.scope_snapshot_after_registration(scope, snapshot));
                 let engine = bootstrap
                     .as_mut()
                     .or(self.machine.as_mut())
@@ -1154,6 +1205,7 @@ impl PersistentSession {
                     program: target,
                     source_keys: keys,
                     native_sources,
+                    binding_snapshot,
                 })
             }
             Err(tokens) => {
@@ -1278,6 +1330,23 @@ impl PersistentSession {
             self.release_binding_roots(vec![entry]);
         }
     }
+    pub(super) fn retire_binding_owner_with_scope_snapshot(
+        &mut self,
+        scope: ScopeId,
+        id: SessionVarId,
+    ) -> Result<Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>, SessionError> {
+        let next_epoch = self.prepare_public_visibility_advance(scope)?;
+        let (retired, snapshot) = self
+            .bindings
+            .retire_owner_with_scope_snapshot(&self.scopes, scope, id)
+            .map_err(SessionError::InvalidPublicBindingPromotion)?;
+        if let Some(entry) = retired {
+            self.release_binding_roots(vec![entry]);
+        }
+        self.commit_public_visibility_advance(scope, next_epoch);
+        Ok(snapshot)
+    }
+
     /// The accumulated constructor table.
     pub fn session_table(&self) -> &DataConTable {
         &self.session_table
@@ -1854,6 +1923,11 @@ impl PersistentSession {
             base: InspectionWorldBase {
                 scope,
                 key,
+                binding_snapshot: Arc::new(
+                    self.bindings
+                        .scope_snapshot(self.scope_tree(), scope)
+                        .map_err(SessionError::InvalidPublicBindingPromotion)?,
+                ),
                 owner: self.admission_owner().clone(),
                 epoch: self.admission_owner().epoch(),
                 source: Arc::new(source.clone()),
@@ -1915,6 +1989,46 @@ impl PersistentSession {
                 .source_lease_in(base.scope)
                 .is_ok_and(|lease| base.target.matches(&lease))
             && self.compile_view_key_in(base.scope).as_ref() == Some(&base.key)
+    }
+
+    /// Admit an already-issued World after exact binding-owner revalidation.
+    /// Compiler inspection and cache pairing continue to require the saved key.
+    pub(super) fn retained_world_base_is_current(
+        &self,
+        base: &super::inspection::InspectionWorldBase,
+        source: &super::GenerationArtifactReference,
+        original_source: &Arc<super::RuntimeOriginalSource>,
+    ) -> Result<bool, SessionError> {
+        if !Arc::ptr_eq(&base.owner, self.admission_owner())
+            || base.epoch != self.admission_owner().epoch()
+            || base.source.sha256() != source.sha256()
+            || !base.original_source.matches(original_source)
+            || !self
+                .source_lease_in(base.scope)
+                .is_ok_and(|lease| base.target.matches(&lease))
+        {
+            return Ok(false);
+        }
+        self.retained_world_key_is_current(base.scope, &base.key, &base.binding_snapshot)
+    }
+
+    pub(super) fn retained_world_key_is_current(
+        &self,
+        scope: ScopeId,
+        issued_key: &CompileViewKey,
+        issued_scope: &tidepool_codegen::binding_table::BindingScopeSnapshot,
+    ) -> Result<bool, SessionError> {
+        let Some(current) = self.compile_view_key_in(scope) else {
+            return Ok(false);
+        };
+        if current == *issued_key {
+            return Ok(true);
+        }
+        issued_key
+            .matches_revalidated_bindings(&current, issued_scope, || {
+                self.bindings.scope_snapshot(self.scope_tree(), scope)
+            })
+            .map_err(SessionError::InvalidPublicBindingPromotion)
     }
 
     pub(super) fn install_inspection_world_if_current<A>(
@@ -2510,10 +2624,12 @@ impl PersistentSession {
                 }
                 // This existing owner validates the prospective source selection
                 // and removed observation edges at the actual join boundary.
-                visibility.source_selection = session
-                    .bindings
-                    .prepared_scope_snapshot_in(&session.scopes, scope, origin, Some(changes))
-                    .map_err(SessionError::InvalidPublicBindingPromotion)?;
+                visibility.source_selection = Arc::new(
+                    session
+                        .bindings
+                        .prepared_scope_snapshot_in(&session.scopes, scope, origin, Some(changes))
+                        .map_err(SessionError::InvalidPublicBindingPromotion)?,
+                );
                 prepare(key, visibility, delta)
             },
         )
@@ -2747,7 +2863,7 @@ impl PersistentSession {
             machine_incarnation: self.machine_incarnation,
             bindings,
             source_instances,
-            source_selection,
+            source_selection: Arc::new(source_selection),
         };
         Ok((view.canonicalize(), visibility, retained))
     }
@@ -3053,6 +3169,21 @@ impl PersistentSession {
         &self.scopes
     }
 
+    #[cfg(test)]
+    pub(super) fn exhaust_next_scope_public_visibility_budget(
+        &mut self,
+        remaining: u64,
+    ) -> ScopeId {
+        // Predict only an unissued numeric ID. The real issuer must mint this
+        // exact scope next; no live key or authority may be refreshed here.
+        let anticipated = self.scopes.clone().mint_isolated();
+        assert!(!self.scopes.is_live(anticipated));
+        assert!(!self.public_visibility_epochs.contains_key(&anticipated));
+        self.public_visibility_epochs
+            .insert(anticipated, u64::MAX.checked_sub(remaining).unwrap());
+        anticipated
+    }
+
     pub(super) fn advance_public_visibility(&mut self, scope: ScopeId) {
         let next = self
             .prepare_public_visibility_advance(scope)
@@ -3066,6 +3197,23 @@ impl PersistentSession {
         &mut self,
         scope: ScopeId,
     ) -> Result<u64, SessionError> {
+        self.checked_public_visibility_after(scope, 1)
+    }
+
+    pub(super) fn ensure_public_visibility_capacity(
+        &mut self,
+        scope: ScopeId,
+        advances: u64,
+    ) -> Result<(), SessionError> {
+        self.checked_public_visibility_after(scope, advances)
+            .map(|_| ())
+    }
+
+    fn checked_public_visibility_after(
+        &mut self,
+        scope: ScopeId,
+        advances: u64,
+    ) -> Result<u64, SessionError> {
         let path = self
             .lib
             .as_ref()
@@ -3073,7 +3221,7 @@ impl PersistentSession {
         self.public_visibility_epochs
             .entry(scope)
             .or_default()
-            .checked_add(1)
+            .checked_add(advances)
             .ok_or_else(|| SessionError::RecoveryManifest {
                 path,
                 detail: "public visibility epoch exhausted".into(),
@@ -3119,7 +3267,7 @@ impl PersistentSession {
             machine_incarnation: self.machine_incarnation,
             bindings,
             source_instances,
-            source_selection,
+            source_selection: Arc::new(source_selection),
         })
     }
 
@@ -4032,15 +4180,15 @@ impl PersistentSession {
                 .and_then(|tip| tip.inspection_world.as_ref())
                 .ok_or(SessionError::WorldCellPublicationBaseStale)?;
             let public_custody = public.base.observed_custody()?;
-            if !self.inspection_world_base_is_current(
+            if !self.retained_world_base_is_current(
                 &public.base,
                 &public.base.source,
                 &public_custody.original_source,
-            ) || !self.inspection_world_base_is_current(
+            )? || !self.retained_world_base_is_current(
                 &world.private.base,
                 &world.source,
                 &world.original_source,
-            ) || lib
+            )? || lib
                 .tips
                 .get(&private_scope)
                 .and_then(|tip| tip.inspection_world.as_ref())
@@ -4051,10 +4199,12 @@ impl PersistentSession {
             (
                 super::PublicationViewWitness::World {
                     key: public.base.key.clone(),
+                    binding_snapshot: public.base.binding_snapshot.clone(),
                     logical: *public.world.logical_id(),
                 },
                 super::PublicationViewWitness::World {
                     key: world.private.base.key.clone(),
+                    binding_snapshot: world.private.base.binding_snapshot.clone(),
                     logical: *world.private.world.logical_id(),
                 },
             )
@@ -4218,7 +4368,7 @@ impl PersistentSession {
             .public_visibility_snapshot_in(intent.private_scope())
             .as_ref()
             != Some(intent.private_snapshot())
-            || !intent.private_view_is_current(self)
+            || !intent.private_view_is_current(self)?
         {
             return Err(super::SessionTransitionReason::PreparedValueChanged.into());
         }
@@ -4227,11 +4377,11 @@ impl PersistentSession {
             .get(&intent.private_scope())
             .and_then(|state| state.inspection_world.as_ref());
         if !live.is_some_and(|association| Arc::ptr_eq(association, &world.private))
-            || !self.inspection_world_base_is_current(
+            || !self.retained_world_base_is_current(
                 &world.private.base,
                 &world.source,
                 &world.original_source,
-            )
+            )?
         {
             return Err(super::SessionTransitionReason::PreparedValueChanged.into());
         }
@@ -4341,7 +4491,7 @@ impl PersistentSession {
             || !ticket
                 .semantic
                 .private_view
-                .is_current(self, ticket.private_scope)
+                .is_current(self, ticket.private_scope)?
         {
             return Ok(super::PublicationAttempt::Settled(
                 PublicManifestCommit::Refused {
@@ -4356,7 +4506,7 @@ impl PersistentSession {
             || !ticket
                 .semantic
                 .public_view
-                .is_current(self, ticket.public_scope)
+                .is_current(self, ticket.public_scope)?
         {
             return Ok(match &ticket.intent {
                 super::PublicationIntent::Final(intent) => {
@@ -4456,11 +4606,11 @@ impl PersistentSession {
                 .and_then(|tip| tip.inspection_world.as_ref())
                 .ok_or(SessionError::WorldCellPublicationBaseStale)?;
             let public_custody = public.base.observed_custody()?;
-            if !self.inspection_world_base_is_current(
+            if !self.retained_world_base_is_current(
                 &public.base,
                 &public.base.source,
                 &public_custody.original_source,
-            ) || !public.base.target.matches(&world.target)
+            )? || !public.base.target.matches(&world.target)
             {
                 return Err(SessionError::WorldCellPublicationBaseStale);
             }
@@ -4528,6 +4678,12 @@ impl PersistentSession {
             Some(Arc::new(super::inspection::InspectionWorldAssociation {
                 base: super::inspection::InspectionWorldBase {
                     scope: ticket.public_scope,
+                    binding_snapshot: Arc::new(
+                        self.bindings
+                            .prepared_promotion_projection(self.scope_tree(), &prepared)
+                            .and_then(|projection| projection.scope_snapshot())
+                            .map_err(SessionError::InvalidPublicBindingPromotion)?,
+                    ),
                     key: CompileViewKey {
                         library: self.lib().compile_view_identity,
                         tip: ticket.declaration.as_ref().map_or_else(
@@ -4573,7 +4729,7 @@ impl PersistentSession {
                 if ticket
                     .semantic
                     .public_view
-                    .is_current(self, ticket.public_scope)
+                    .is_current(self, ticket.public_scope)?
                 {
                     Ok(())
                 } else {
@@ -4696,6 +4852,54 @@ impl PersistentSession {
             self.binding_index.on_bind_record(&record);
         }
         Ok(())
+    }
+
+    pub(super) fn bind_in_with_scope_snapshot(
+        &mut self,
+        scope: ScopeId,
+        entry: BindingEntry,
+        stamp: &super::OwnerStamp,
+    ) -> Result<PrivateHostBindingCommit, SessionError> {
+        if !stamp.matches(self.admission_owner())
+            || self.bindings.get(entry.id).is_some()
+            || self.is_stub_module(entry.module)
+        {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        self.ensure_public_visibility_capacity(scope, 2)?;
+        self.admit_source_work_in(scope)?;
+        if !self.scopes.is_live(scope) {
+            return Err(SessionError::DeadScope(scope));
+        }
+        let next_epoch = self.prepare_public_visibility_advance(scope)?;
+        let rollback_epoch = self.checked_public_visibility_after(scope, 2)?;
+        let binding = entry.id;
+        let is_new = self.bindings.get(entry.id).is_none();
+        let record = BindRecord::of(&entry);
+        let (_, snapshot) = self
+            .bindings
+            .bind_in_with_scope_snapshot(&self.scopes, scope, entry)
+            .map_err(|error| match error {
+                tidepool_codegen::binding_table::BindingScopeMutationError::Identity(error) => {
+                    SessionError::InvalidBindingIdentity(error)
+                }
+                tidepool_codegen::binding_table::BindingScopeMutationError::Selection(error) => {
+                    SessionError::InvalidPublicBindingPromotion(error)
+                }
+            })?;
+        if is_new {
+            self.binding_index.on_bind_record(&record);
+        }
+        self.commit_public_visibility_advance(scope, next_epoch);
+        Ok(PrivateHostBindingCommit {
+            snapshot,
+            rollback: PrivateHostBindingRollback {
+                stamp: stamp.clone(),
+                scope,
+                binding,
+                epoch: rollback_epoch,
+            },
+        })
     }
 
     /// Atomically move `entry.name` from this scope's persistent declaration environment to its
@@ -7591,10 +7795,18 @@ mod checkpoint_scope_tests {
                         session.public_visibility_snapshot_in(scope).unwrap(),
                         admitted
                     );
-                    let (program, _, _) = session
+                    let installed = session
                         .install_native_turn_in(scope, &targets.artifacts.table, resolved)
-                        .unwrap()
-                        .into_parts();
+                        .unwrap();
+                    assert_eq!(
+                        installed.binding_snapshot().as_ref(),
+                        &session
+                            .bindings()
+                            .scope_snapshot(session.scope_tree(), scope)
+                            .unwrap(),
+                        "actual native registration agrees with its projected owner proof",
+                    );
+                    let (program, _, _) = installed.into_parts();
                     assert!(session.prepared_mut().unwrap().unpin(program));
                 },
             )
@@ -7832,7 +8044,13 @@ mod checkpoint_scope_tests {
                     let snapshot = session.bindings.scope_snapshot(&session.scopes, b).unwrap();
                     let metadata = session.session_table().clone();
                     assert!(matches!(
-                        session.finish_certified_turn_in(b, None, staged, admitted_metadata),
+                        session.finish_certified_turn_in(
+                            b,
+                            None,
+                            staged,
+                            admitted_metadata,
+                            snapshot.clone()
+                        ),
                         Err(PreparedRuntimeError::SourceScopeAdmission)
                     ));
                     assert_eq!(session.bindings.mutation_revision(), revision);
@@ -10083,6 +10301,7 @@ impl PersistentSession {
                 base: super::inspection::InspectionWorldBase {
                     scope: prepared.scope,
                     key: prepared.prospective_compiler_key()?,
+                    binding_snapshot: prepared.snapshot.source_selection.clone(),
                     owner: self.admission_owner().clone(),
                     epoch: self.admission_owner().epoch(),
                     source: Arc::new(prepared.next.references.source.clone()),
@@ -10107,6 +10326,7 @@ impl PersistentSession {
             hidden,
         )?;
         admitted.base.key = prepared.prospective_compiler_key()?;
+        admitted.base.binding_snapshot = prepared.snapshot.source_selection.clone();
         Ok(admitted)
     }
 

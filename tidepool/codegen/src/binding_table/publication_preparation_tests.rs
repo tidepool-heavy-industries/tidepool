@@ -717,7 +717,13 @@ fn declaration_frozen_support_forks_exact_ids_and_excludes_unaccepted_owners() {
     let publication = table
         .prepare_authored_source_publication_in(&tree, source, public, &[], &[], &[owner.clone()])
         .unwrap();
+    let predicted = table
+        .prepared_promotion_projection(&tree, &publication)
+        .unwrap()
+        .scope_snapshot()
+        .unwrap();
     table.commit_exact_binding_promotion(publication);
+    assert_eq!(table.scope_snapshot(&tree, public).unwrap(), predicted);
     check_domains(&table, &tree, public, &owner);
     assert_eq!(table.lease_count(unrelated), 1);
     table.drain_scope(source);
@@ -1226,6 +1232,7 @@ proptest! {
             let token = table.prepare_binding_publication_removals(token, &removals).unwrap();
             let predicted = table.prepared_promotion_scope_witness(&tree, &token).unwrap();
             let projection = table.prepared_promotion_projection(&tree, &token).unwrap();
+            let predicted_snapshot = projection.scope_snapshot().unwrap();
             prop_assert_eq!(projection.target_scope(), target);
             let projected_changes = projection.visible_changes()
                 .map(|(name, entry)| (name.0.clone(), entry.map(|entry| entry.id)))
@@ -1242,6 +1249,7 @@ proptest! {
             if commit {
                 without_allocations(|| table.commit_exact_binding_promotion(token));
                 prop_assert_eq!(table.scope_witness(&tree, target), Some(predicted));
+                prop_assert_eq!(table.scope_snapshot(&tree, target).unwrap(), predicted_snapshot);
                 prop_assert_eq!(visible(&table, &tree, target).into_iter().collect::<BTreeMap<_, _>>(), expected_visible);
             } else {
                 drop(token);

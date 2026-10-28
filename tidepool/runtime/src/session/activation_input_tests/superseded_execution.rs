@@ -1694,3 +1694,188 @@ fn stale_green_requester_cannot_capture_a_later_parked_root() {
         .is_err());
     resident.close_realm(child_realm);
 }
+
+#[test]
+fn retired_source_host_cleanup_requires_exact_execution_and_reaps_unwind_drops() {
+    let (_root, recipe, mut resident) = session(1898);
+    let first = begin_fixture_execution(&mut resident);
+    let second = begin_fixture_execution(&mut resident);
+    let mut mounted = Vec::new();
+    for (execution, name) in [
+        (&first, "firstCleanupInput"),
+        (&second, "secondCleanupInput"),
+    ] {
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: execution.private_scope(),
+                ..resident.public_context()
+            })
+            .unwrap();
+        let carrier = checked_text_host_carrier(&mut resident, &recipe, execution, name);
+        let binding = SessionVarId::from_extract(carrier.binding().unwrap().var_id);
+        let lease = source_action(&mut resident, |resident, settlement| {
+            resident.mount_private_visible_host_input(
+                execution,
+                &carrier,
+                HostPayload::Text("retained cleanup"),
+                settlement,
+            )
+        })
+        .unwrap();
+        drop(carrier);
+        mounted.push((lease, binding));
+    }
+    let (mut second_lease, second_binding) = mounted.pop().unwrap();
+    let (first_lease, first_binding) = mounted.pop().unwrap();
+    assert_eq!(first.pending_host_count(), 1);
+    assert_eq!(second.pending_host_count(), 1);
+    let first_stamp = first_lease.owner_stamp().clone();
+    let second_stamp = second_lease.owner_stamp().clone();
+    let _proof = retire(&resident);
+    let before_first = resident.public_visibility_snapshot_in(first.private_scope());
+    let before_second = resident.public_visibility_snapshot_in(second.private_scope());
+    let result = resident
+        .with_cleanup_owner(first.session(), &first_stamp, |cleanup| {
+            cleanup.retire_private_host_binding_lease(&first, &mut second_lease)
+        })
+        .unwrap();
+    assert!(matches!(result, Err(ResidentError::CleanupOwnerMismatch)));
+    assert!(second_lease.write().is_some());
+    assert_eq!(first.pending_host_count(), 1);
+    assert_eq!(second.pending_host_count(), 1);
+    assert_eq!(
+        resident.public_visibility_snapshot_in(first.private_scope()),
+        before_first
+    );
+    assert_eq!(
+        resident.public_visibility_snapshot_in(second.private_scope()),
+        before_second
+    );
+    resident
+        .with_cleanup_owner(second.session(), &second_stamp, |cleanup| {
+            cleanup.retire_private_host_binding_lease(&second, &mut second_lease)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(second_lease.write().is_none());
+    assert_eq!(second.pending_host_count(), 0);
+    assert!(resident.state.bindings().get(second_binding).is_none());
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = resident.with_cleanup_owner(first.session(), &first_stamp, move |_| {
+            drop(first_lease);
+            panic!("drop authentic source-retired host custody during cleanup");
+        });
+    }));
+    assert!(unwind.is_err());
+    assert_eq!(first.pending_host_count(), 0);
+    assert!(resident.state.bindings().get(first_binding).is_none());
+    assert!(resident
+        .custody_cleanup
+        .private_host_bindings
+        .lock()
+        .is_empty());
+    assert!(first
+        .original_source()
+        .unwrap()
+        .with_open_source_admission(|| ())
+        .is_err());
+}
+
+#[test]
+fn private_host_epoch_budget_preserves_native_and_binding_rollback() {
+    for remaining in [1, 2, 3] {
+        let (_root, recipe, mut resident) = session(1900 + remaining);
+        let anticipated = resident
+            .state
+            .exhaust_next_scope_public_visibility_budget(remaining);
+        let execution = begin_fixture_execution(&mut resident);
+        let scope = execution.private_scope();
+        assert_eq!(
+            scope, anticipated,
+            "budget premise must precede real issuance"
+        );
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: scope,
+                ..resident.public_context()
+            })
+            .unwrap();
+        let carrier =
+            checked_text_host_carrier(&mut resident, &recipe, &execution, "epochBudgetInput");
+        let binding = SessionVarId::from_extract(carrier.binding().unwrap().var_id);
+        let before = resident.public_visibility_snapshot_in(scope).unwrap();
+        assert_eq!(before.epoch, u64::MAX - remaining);
+        let selected = |resident: &TestSession| {
+            resident
+                .state
+                .bindings()
+                .selected_source_instances_in(resident.state.scope_tree(), scope)
+                .into_iter()
+                .map(|lease| (lease.instance(), lease.value()))
+                .collect::<Vec<_>>()
+        };
+        let selected_before = selected(&resident);
+        let handles = resident.value_handle_count();
+        let result = source_action(&mut resident, |resident, settlement| {
+            resident.mount_private_visible_host_input(
+                &execution,
+                &carrier,
+                HostPayload::Text("epoch-boundary input"),
+                settlement,
+            )
+        });
+        if remaining < 3 {
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!("exhausted budget unexpectedly admitted a host binding"),
+            };
+            assert!(
+                matches!(
+                    error,
+                    ResidentError::Session(SessionError::RecoveryManifest { .. })
+                ),
+                "expected an owning budget refusal, got {error:?}"
+            );
+            let after = resident.public_visibility_snapshot_in(scope).unwrap();
+            assert_eq!(
+                after.epoch,
+                if remaining == 1 {
+                    before.epoch
+                } else {
+                    u64::MAX
+                }
+            );
+            assert_eq!(after.source_instances, before.source_instances);
+            assert_eq!(after.source_selection, before.source_selection);
+            assert_eq!(selected(&resident), selected_before);
+            assert!(resident.state.bindings().get(binding).is_none());
+            assert_eq!(execution.pending_host_count(), 0);
+            assert_eq!(resident.value_handle_count(), handles);
+        } else {
+            let mut lease = result.unwrap();
+            let installed = resident.public_visibility_snapshot_in(scope).unwrap();
+            assert_eq!(installed.epoch, u64::MAX - 1);
+            assert_ne!(installed.source_instances, before.source_instances);
+            assert_ne!(selected(&resident), selected_before);
+            assert!(resident.state.bindings().get(binding).is_some());
+            assert_eq!(execution.pending_host_count(), 1);
+            let selected_installed = selected(&resident);
+            let mounted_handles = resident.value_handle_count();
+            assert!(
+                mounted_handles > handles,
+                "native installation must own fresh roots"
+            );
+            resident
+                .retire_private_host_binding_lease(&mut lease)
+                .unwrap();
+            assert!(lease.write().is_none());
+            assert!(resident.state.bindings().get(binding).is_none());
+            assert_eq!(execution.pending_host_count(), 0);
+            let retired = resident.public_visibility_snapshot_in(scope).unwrap();
+            assert_eq!(retired.epoch, u64::MAX);
+            assert_eq!(retired.source_instances, installed.source_instances);
+            assert_eq!(selected(&resident), selected_installed);
+            assert_eq!(resident.value_handle_count(), mounted_handles - 1);
+        }
+    }
+}

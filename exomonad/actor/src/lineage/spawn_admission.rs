@@ -43,13 +43,13 @@ pub struct SpawnAdmission {
 pub(crate) struct ClaimedSpawn {
     pub path: ActorPath,
     pub authority: SpawnAdmission,
-    pub checkpoint: Option<(CheckpointLease, Option<HostedCheckpointAttachment>)>,
+    pub checkpoint: Option<ClaimedCheckpoint>,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum SpawnClaimError {
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SpawnClaimError {
     #[error("checkpoint refusal: {0:?}")]
-    Checkpoint(CheckpointRefusal),
+    Checkpoint(#[source] CheckpointRefusal),
     #[error("actor {sponsor:?} descendant limit {maximum} is exhausted")]
     DescendantLimit { sponsor: ActorRef, maximum: usize },
 }
@@ -88,7 +88,7 @@ impl ActorAdmissionRegistry {
         &self,
         owner: ActorRef,
         session: SessionId,
-        checkpoint: Option<&str>,
+        checkpoint: Option<&CheckpointToken>,
         maximum_descendants: Option<usize>,
     ) -> Result<ClaimedSpawn, SpawnClaimError> {
         let mut state = self.state.lock();
@@ -107,7 +107,7 @@ impl ActorAdmissionRegistry {
         }
         let mut sponsors = checkpoint
             .as_ref()
-            .map(|(lease, _)| lease.budget_sponsors.clone())
+            .map(|checkpoint| checkpoint.lease().budget_sponsors.clone())
             .unwrap_or_default();
         for sponsor in actor_budget_sponsors(&state, owner) {
             if !sponsors.contains(&sponsor) {
@@ -356,7 +356,13 @@ mod tests {
             .bind(owner, ActorRef::first(crate::ActorId(3)))
             .is_err());
     }
-    fn checkpoint(registry: &ActorAdmissionRegistry, issuer: ActorRef) -> String {
+    fn checkpoint(
+        registry: &ActorAdmissionRegistry,
+        issuer: ActorRef,
+    ) -> (
+        super::super::CheckpointToken,
+        super::super::test_support::RuntimeCheckpointFixture,
+    ) {
         checkpoint_with_limit(registry, issuer, Some(1))
     }
 
@@ -364,25 +370,41 @@ mod tests {
         registry: &ActorAdmissionRegistry,
         issuer: ActorRef,
         maximum_active_children: Option<u16>,
-    ) -> String {
-        registry.capture_checkpoint(
-            "exact cut".into(),
-            issuer,
-            crate::ActorCapabilities::default().with_descendant_budget(crate::DescendantBudget {
-                maximum_depth: 4,
-                maximum_active_children,
-            }),
-            None,
-            None,
-            crate::CheckpointSourceLayer::default(),
-            SessionId(1),
-            ScopeId(1),
-            ContextCheckpointBoundary::Route {
-                actor_id: issuer.id.0,
-                incarnation: issuer.incarnation.0,
-                watch_id: 1,
-            },
-        )
+    ) -> (
+        super::super::CheckpointToken,
+        super::super::test_support::RuntimeCheckpointFixture,
+    ) {
+        let mut runtime = super::super::test_support::RuntimeCheckpointFixture::new(SessionId(1));
+        let captured = runtime
+            .session
+            .capture_checkpoint_scope(ScopeId::ROOT)
+            .unwrap();
+        let token = registry
+            .capture_checkpoint(super::super::CheckpointCapture {
+                metadata: super::super::CheckpointCaptureMetadata {
+                    session: runtime.id,
+                    name: "exact cut".into(),
+                    issuer,
+                    issuer_capabilities: crate::ActorCapabilities::default()
+                        .with_descendant_budget(crate::DescendantBudget {
+                            maximum_depth: 4,
+                            maximum_active_children,
+                        }),
+                    issuer_model: None,
+                    issuer_reasoning: None,
+                    issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                    boundary: ContextCheckpointBoundary::Route {
+                        actor_id: issuer.id.0,
+                        incarnation: issuer.incarnation.0,
+                        watch_id: 1,
+                    },
+                    issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+                },
+                host_attachment: None,
+                captured,
+            })
+            .expect("fixture checkpoint issuer is open");
+        (token, runtime)
     }
 
     #[test]
@@ -390,7 +412,7 @@ mod tests {
         for _ in 0..64 {
             let registry = ActorAdmissionRegistry::new();
             let owner = ActorRef::first(crate::ActorId(1));
-            let token = checkpoint(&registry, owner);
+            let (token, _runtime) = checkpoint(&registry, owner);
             let barrier = Arc::new(std::sync::Barrier::new(2));
             let releasing = registry.clone();
             let release_token = token.clone();
@@ -406,7 +428,12 @@ mod tests {
             task.join().unwrap();
             match admitted {
                 Ok(claim) => {
-                    assert_eq!(claim.checkpoint.unwrap().0.scope, ScopeId(1));
+                    assert_eq!(
+                        claim.checkpoint.unwrap().lease().scope,
+                        registry.state.lock().released_checkpoints[&token]
+                            .cleanup
+                            .scope()
+                    );
                     claim
                         .authority
                         .fail("test releases unstarted reservation".into());
@@ -428,7 +455,7 @@ mod tests {
         let registry = ActorAdmissionRegistry::new();
         let issuer = ActorRef::first(crate::ActorId(1));
         let creator = ActorRef::first(crate::ActorId(2));
-        let token = checkpoint(&registry, issuer);
+        let (token, _runtime) = checkpoint(&registry, issuer);
         assert!(matches!(
             registry.claim_spawn(creator, SessionId(2), Some(&token), None),
             Err(SpawnClaimError::Checkpoint(CheckpointRefusal::WrongSession))
@@ -570,7 +597,7 @@ mod tests {
         let child = ActorRef::first(crate::ActorId(3));
         let grandchild = ActorRef::first(crate::ActorId(4));
         let foreign_creator = ActorRef::first(crate::ActorId(5));
-        let token = checkpoint_with_limit(&registry, issuer, Some(2));
+        let (token, _runtime) = checkpoint_with_limit(&registry, issuer, Some(2));
         let delegated = registry
             .claim_spawn(creator, SessionId(1), Some(&token), None)
             .unwrap();
@@ -585,7 +612,7 @@ mod tests {
             registry.claim_spawn(child, SessionId(1), None, None),
             Err(SpawnClaimError::DescendantLimit { sponsor, maximum: 2 }) if sponsor == issuer
         ));
-        let next_token = checkpoint_with_limit(&registry, child, None);
+        let (next_token, _next_runtime) = checkpoint_with_limit(&registry, child, None);
         registry.release_checkpoint(&token, SessionId(1)).unwrap();
         registry.retire_actor(child);
         let foreign_claim = registry
@@ -720,7 +747,7 @@ mod tests {
             let registry = ActorAdmissionRegistry::new();
             let issuer = ActorRef::first(crate::ActorId(1));
             let root_creator = ActorRef::first(crate::ActorId(2));
-            let token = checkpoint_with_limit(&registry, issuer, Some(maximum));
+            let (token, _runtime) = checkpoint_with_limit(&registry, issuer, Some(maximum));
             let _creator_capture = checkpoint_with_limit(&registry, root_creator, Some(maximum));
             let mut edges = HashMap::<ActorRef, Vec<ActorRef>>::new();
             let mut admissions = Vec::<ModelAdmission>::new();
@@ -740,7 +767,7 @@ mod tests {
                             }).count() >= usize::from(maximum)
                         });
                         let claim = registry.claim_spawn(
-                            creator, SessionId(1), checkpoint.then_some(token.as_str()),
+                            creator, SessionId(1), checkpoint.then_some(&token),
                             Some(usize::from(maximum)),
                         );
                         proptest::prop_assert_eq!(claim.is_err(), exhausted,
@@ -810,7 +837,7 @@ mod tests {
         ) {
             let registry = ActorAdmissionRegistry::new();
             let issuer = ActorRef::first(crate::ActorId(1));
-            let token = checkpoint_with_limit(&registry, issuer, Some(maximum));
+            let (token, _runtime) = checkpoint_with_limit(&registry, issuer, Some(maximum));
             let barrier = Arc::new(std::sync::Barrier::new(contenders + 1));
             let tasks = (0..contenders).map(|index| {
                 let registry = registry.clone();
@@ -822,7 +849,7 @@ mod tests {
                         ActorRef::first(crate::ActorId(index as u64 + 2))
                     } else { issuer };
                     registry.claim_spawn(
-                        owner, SessionId(1), use_checkpoint.then_some(token.as_str()), None,
+                        owner, SessionId(1), use_checkpoint.then_some(&token), None,
                     )
                 })
             }).collect::<Vec<_>>();
@@ -843,12 +870,12 @@ mod tests {
             }
             let owner = if use_checkpoint { ActorRef::first(crate::ActorId(999)) } else { issuer };
             let replacement = registry.claim_spawn(
-                owner, SessionId(1), use_checkpoint.then_some(token.as_str()), None,
+                owner, SessionId(1), use_checkpoint.then_some(&token), None,
             );
             proptest::prop_assert!(replacement.is_ok(), "one failed reservation must free capacity");
             if contenders >= usize::from(maximum) {
                 proptest::prop_assert!(matches!(
-                    registry.claim_spawn(owner, SessionId(1), use_checkpoint.then_some(token.as_str()), None),
+                    registry.claim_spawn(owner, SessionId(1), use_checkpoint.then_some(&token), None),
                     Err(SpawnClaimError::DescendantLimit { .. })
                 ), "remaining live children and replacement retain the sponsor ceiling");
             }

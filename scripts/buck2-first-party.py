@@ -1381,6 +1381,7 @@ RUNTIME_SUPERSEDED_EXECUTION_CASES = ["session::resident::activation_input_tests
     "stale_child_cannot_resume_or_issue_a_descendant_after_immediate_parent_retirement",
     "child_post_native_refusal_releases_result_and_unclassified_frame_custody",
     "stale_green_requester_cannot_capture_a_later_parked_root",
+    "retired_source_host_cleanup_requires_exact_execution_and_reaps_unwind_drops",
 
 )]
 
@@ -2200,6 +2201,8 @@ tidepool_buildscript_run(
                         "resident_workbench::display_callback_tests::filesystem_errors_retain_expandable_display",
                         "resident_workbench::request_tests::scope_live_closure_survives_body_realm_retirement",
                         "resident_workbench::request_tests::green_callback_uses_issued_parent_item_after_parent_return",
+                        "resident_workbench::request_tests::private_input_retirement_refusal_retains_original_cleanup_owner",
+                        "resident_workbench::request_tests::retired_source_private_inputs_retire_through_cleanup_checkout",
                     ]) + "},"] if package_name == "exomonad-actor" else []),
                 '    visibility = ["PUBLIC"],', ")", ""]))
             if package_name == "tidepool-runtime":
@@ -2326,7 +2329,7 @@ tidepool_buildscript_run(
                     ]),
                     ("actor_private_host_custody_test", [
                         "resident_workbench::request_tests::private_input_retirement_refusal_retains_original_cleanup_owner",
-                        "resident_workbench::request_tests::dropped_private_input_retains_refused_cleanup_until_scope_retirement",
+                        "resident_workbench::request_tests::retired_source_private_inputs_retire_through_cleanup_checkout",
                         "resident_workbench::request_tests::original_source_activation_publishes_into_recipient_world_and_replaces_input",
                     ]),
                     ("actor_world_cell_input_test", [

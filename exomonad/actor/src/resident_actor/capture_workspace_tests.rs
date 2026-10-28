@@ -244,8 +244,62 @@ fn capture_capabilities() -> crate::ActorCapabilities {
     .unwrap()
 }
 
+/// Retain the existing source issuer's captured graph through boot and child
+/// admission. This adapter issues no source and delegates exact validation.
+struct CaptureBootSource {
+    selected: crate::CheckpointSourceLayer,
+    owner: crate::ActorSourceLayerResolver,
+}
+
+impl crate::ActorSourceLayers for CaptureBootSource {
+    fn inspection_services(self: Arc<Self>) -> crate::SourceInspectionServices {
+        self.owner.clone().inspection_services()
+    }
+    fn validate_source_authority(
+        &self,
+        source: &crate::CheckpointSourceLayer,
+    ) -> Result<(), String> {
+        self.owner.validate_source_authority(source)
+    }
+    fn freeze_checkpoint_layer(
+        &self,
+        _: tidepool_repr::PrincipalId,
+    ) -> Result<crate::CheckpointSourceLayer, String> {
+        Ok(self.selected.clone())
+    }
+    fn freeze_toolset_layer(
+        &self,
+        _: tidepool_repr::PrincipalId,
+    ) -> Result<crate::CheckpointSourceLayer, String> {
+        Ok(self.selected.clone())
+    }
+    fn toolset_layer_from(
+        &self,
+        source: &crate::CheckpointSourceLayer,
+    ) -> Result<crate::CheckpointSourceLayer, String> {
+        self.owner.toolset_layer_from(source)
+    }
+    fn admit_checkpoint_layer(
+        &self,
+        source: &crate::CheckpointSourceLayer,
+        _: tidepool_repr::PrincipalId,
+        _: &str,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        self.owner.admit_retained_layer(source)
+    }
+    fn stage_reload(
+        self: Arc<Self>,
+        actor: tidepool_repr::PrincipalId,
+        source: &crate::CheckpointSourceLayer,
+        preserve: &[String],
+    ) -> Result<Box<dyn crate::StagedActorSourceReload>, crate::SourceLayerReload> {
+        self.owner.clone().stage_reload(actor, source, preserve)
+    }
+}
+
 struct CaptureFixture {
-    _root: tempfile::TempDir,
+    _root: Arc<tempfile::TempDir>,
+    boot_source: crate::CheckpointSourceLayer,
     forest: ResidentForest<frunk::HNil, tidepool_mcp::CapturedOutput>,
     deployments: mpsc::Receiver<LocalResidentDeployment>,
     workspaces: Arc<PausedWorkspace>,
@@ -285,7 +339,7 @@ impl CaptureFixture {
         );
         let preamble =
             insert_preamble_imports(&preamble, "qualified Tidepool.Model.Selection as Selection");
-        let root = tempfile::tempdir().expect("session root");
+        let root = Arc::new(tempfile::tempdir().expect("session root"));
         let session = tidepool_repr::SessionId(u64::from(std::process::id()) * 10_000 + case);
         let lib = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
             .expect("declaration plane")
@@ -302,10 +356,19 @@ impl CaptureFixture {
             release: tokio::sync::Semaphore::new(permits),
             reject: std::sync::atomic::AtomicBool::new(false),
         });
-        let (forest, deployments) = ResidentForest::new(
-            ActorWorkbenchSource::new(preamble, include).with_installed_effect_support(vec![
-                exomonad_tool::ToolEffectKey::ContextReadWrite,
-            ]),
+        let source = ActorWorkbenchSource::new(preamble, include)
+            .with_installed_effect_support(vec![exomonad_tool::ToolEffectKey::ContextReadWrite]);
+        let (boot_source, source_owner) =
+            crate::resident_workbench::request_tests::generation_source_fixture(
+                &source,
+                root.clone(),
+            );
+        let layers = Arc::new(CaptureBootSource {
+            selected: boot_source.clone(),
+            owner: source_owner,
+        });
+        let (mut forest, deployments) = ResidentForest::new(
+            source,
             session,
             machine,
             Some(workspaces.clone()),
@@ -313,8 +376,10 @@ impl CaptureFixture {
         )
         .await
         .expect("actual run-control owner");
+        forest.set_source_layers(layers);
         Self {
             _root: root,
+            boot_source,
             forest,
             deployments,
             workspaces,
@@ -342,7 +407,7 @@ impl CaptureFixture {
     async fn checkpoint(
         &self,
         issuer: &LocalActorRef,
-        source: crate::CheckpointSourceLayer,
+        source: Option<crate::CheckpointSourceLayer>,
     ) -> (String, tidepool_codegen::scope::ScopeId) {
         assert_committed(
             &run_host_cell(issuer.clone(), "let capturedValue = 41 :: Int".into()).await,
@@ -354,13 +419,6 @@ impl CaptureFixture {
             .await
             .expect("directory context observation")
             .expect("issuer context");
-        let (scope, retained) = self
-            .forest
-            .environment
-            .runner
-            .capture_retained_context_scope(context)
-            .await
-            .expect("real native checkpoint lease");
         let capabilities = self
             .forest
             .environment
@@ -374,56 +432,57 @@ impl CaptureFixture {
         let conversation = capabilities.conversation_permission().unwrap();
         let model = conversation.model().model().clone();
         let reasoning = conversation.efforts()[0];
+        let registry = self.forest.environment.actor_admissions.clone();
         let token = self
             .forest
             .environment
-            .actor_admissions
-            .capture_checkpoint_with_retained_scope(
-                "completed-private".into(),
-                issuer.identity(),
-                capabilities,
-                Some(model),
-                Some(reasoning),
-                source,
-                self.session,
-                scope,
-                ContextCheckpointBoundary::external(
-                    "native-capture".into(),
-                    "capture-request".into(),
-                    "completed-capture".into(),
-                ),
-                None,
-                retained,
-                crate::ActorPersistencePolicy::Ephemeral,
-            );
+            .runner
+            .capture_checkpoint(
+                context,
+                registry.clone(),
+                crate::CheckpointCaptureMetadata {
+                    session: self.session,
+                    name: "completed-private".into(),
+                    issuer: issuer.identity(),
+                    issuer_capabilities: capabilities,
+                    issuer_model: Some(model),
+                    issuer_reasoning: Some(reasoning),
+                    issuer_source_layer: source.unwrap_or_else(|| self.boot_source.clone()),
+                    boundary: ContextCheckpointBoundary::external(
+                        "native-capture".into(),
+                        "capture-request".into(),
+                        "completed-capture".into(),
+                    ),
+                    issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+                },
+            )
+            .await
+            .expect("real native checkpoint capture");
+        let scope = registry.checkpoint(&token, self.session).unwrap().scope;
         self.forest
             .environment
             .actor_admissions
             .settle_checkpoint(&token, self.session, true)
             .expect("checkpoint publication");
-        (token, scope)
+        (token.to_string(), scope)
     }
 
     async fn release_checkpoint(&self, token: &str, scope: tidepool_codegen::scope::ScopeId) {
-        let retired = self
-            .forest
-            .environment
-            .actor_admissions
-            .release_checkpoint(token, self.session)
+        let registry = &self.forest.environment.actor_admissions;
+        let token = registry
+            .parse_checkpoint_token(token)
+            .expect("canonical token");
+        let retired = registry
+            .release_checkpoint(&token, self.session)
             .expect("token release")
-            .expect("original checkpoint root");
-        assert_eq!(retired, scope);
+            .expect("original root");
+        assert_eq!(retired.scope(), scope);
         self.forest
             .environment
             .runner
-            .retire_checkpoint_scopes(self.session, vec![scope])
+            .retire_checkpoint_cleanup(vec![retired])
             .await
-            .expect("original root retirement");
-        self.forest
-            .environment
-            .actor_admissions
-            .confirm_checkpoint_release(token, self.session, scope)
-            .expect("checkpoint release confirmation");
+            .expect("original root retirement and receipt");
     }
 
     async fn workspace_wait(&mut self) -> String {
@@ -563,18 +622,19 @@ async fn stop_reader(child: Box<LocalResidentInstallation>) {
 async fn two_checkpoint_children_remint_after_workspace_wait_token_release_and_issuer_failure() {
     let mut fixture = CaptureFixture::new(184, 0).await;
     let issuer = fixture.parent("checkpoint-issuer").await;
-    let (token, scope) = fixture
-        .checkpoint(&issuer, crate::CheckpointSourceLayer::default())
-        .await;
-    let launcher = fixture.parent("shared-launcher").await;
-    // This binding belongs to the launcher and must not replace the issuer snapshot.
-    assert_committed(
-        &run_host_cell(launcher.clone(), "let capturedValue = 900 :: Int".into()).await,
-    );
+    let (token, scope) = fixture.checkpoint(&issuer, None).await;
+    let first_launcher = fixture.parent("first-launcher").await;
+    let second_launcher = fixture.parent("second-launcher").await;
+    let observer = fixture.parent("checkout-observer").await;
     let mut calls = FuturesUnordered::new();
-    for label in ["first", "second"] {
+    for (label, launcher) in [("first", first_launcher), ("second", second_launcher)] {
+        // Each caller has one pending cell, so their publication bases remain
+        // independent while both children wait on workspace preparation.
+        assert_committed(
+            &run_host_cell(launcher.clone(), "let capturedValue = 900 :: Int".into()).await,
+        );
         calls.push(tokio::spawn(run_host_cell_with_context(
-            launcher.clone(),
+            launcher,
             reader_source(&token, label, "Core.ActorOwned"),
             Some(exomonad_tool::ToolInvocationContext::external(
                 "capture-fixture".into(),
@@ -599,7 +659,7 @@ async fn two_checkpoint_children_remint_after_workspace_wait_token_release_and_i
     .await;
     assert_ne!(first_workspace, second_workspace);
     assert!(calls.iter().all(|call| !call.is_finished()));
-    assert_committed(&run_host_cell(launcher.clone(), "pure (42 :: Int)".into()).await);
+    assert_committed(&run_host_cell(observer, "pure (42 :: Int)".into()).await);
     assert!(calls.iter().all(|call| !call.is_finished()));
     fixture.release_checkpoint(&token, scope).await;
     let stopped = issuer
@@ -658,9 +718,7 @@ async fn two_checkpoint_children_remint_after_workspace_wait_token_release_and_i
 async fn two_captured_readers_reply_before_parent_failure_and_survive_final_checkpoint_release() {
     let mut fixture = CaptureFixture::new(185, 2).await;
     let parent = fixture.parent("private-capture-parent").await;
-    let (token, scope) = fixture
-        .checkpoint(&parent, crate::CheckpointSourceLayer::default())
-        .await;
+    let (token, scope) = fixture.checkpoint(&parent, None).await;
     let source = reader_steps(
         &token,
         &[
@@ -718,7 +776,15 @@ async fn two_captured_readers_reply_before_parent_failure_and_survive_final_chec
         .forest
         .environment
         .actor_admissions
-        .checkpoint(&token, fixture.session)
+        .checkpoint(
+            &fixture
+                .forest
+                .environment
+                .actor_admissions
+                .parse_checkpoint_token(&token)
+                .unwrap(),
+            fixture.session,
+        )
         .expect("completed capture survives cell failure");
     for child in [&first, &second] {
         assert_captured_reader(child).await;
@@ -755,9 +821,7 @@ async fn two_captured_readers_reply_before_parent_failure_and_survive_final_chec
 async fn partial_idle_spawn_failure_cleans_invocation_child_and_preserves_capture() {
     let mut fixture = CaptureFixture::new(186, 1).await;
     let parent = fixture.parent("partial-capture-parent").await;
-    let (token, scope) = fixture
-        .checkpoint(&parent, crate::CheckpointSourceLayer::default())
-        .await;
+    let (token, scope) = fixture.checkpoint(&parent, None).await;
     let mut launch = tokio::spawn(run_host_cell(
         parent.clone(),
         reader_source(&token, "survivor", "Core.ActorOwned"),
@@ -836,7 +900,15 @@ async fn partial_idle_spawn_failure_cleans_invocation_child_and_preserves_captur
         .forest
         .environment
         .actor_admissions
-        .checkpoint(&token, fixture.session)
+        .checkpoint(
+            &fixture
+                .forest
+                .environment
+                .actor_admissions
+                .parse_checkpoint_token(&token)
+                .unwrap(),
+            fixture.session,
+        )
         .expect("completed capture remains admitted");
     assert_captured_reader(&survivor).await;
     fixture
@@ -869,9 +941,7 @@ async fn partial_idle_spawn_failure_cleans_invocation_child_and_preserves_captur
 async fn forged_spec_metadata_cannot_bypass_actual_installation_and_retains_cleanup() {
     let mut fixture = CaptureFixture::new(188, 1).await;
     let parent = fixture.parent("forged-spec-parent").await;
-    let (token, scope) = fixture
-        .checkpoint(&parent, crate::CheckpointSourceLayer::default())
-        .await;
+    let (token, scope) = fixture.checkpoint(&parent, None).await;
     let source =
         include_str!("capture_workspace_forged_spec.hs").replace("CHECKPOINT_TOKEN", &token);
     let reply = run_host_cell(parent.clone(), source).await;
@@ -948,37 +1018,22 @@ impl crate::RetainedSourceLayer for EmptyRetainedSource {
     }
 }
 
-struct EmptySourceAuthority;
-impl crate::SourceInspection for EmptySourceAuthority {}
-
-impl crate::ActorSourceLayers for EmptySourceAuthority {
-    fn inspection_services(self: std::sync::Arc<Self>) -> crate::SourceInspectionServices {
-        crate::SourceInspectionServices::new(self)
-    }
-    fn stage_reload(
-        self: Arc<Self>,
-        _: tidepool_repr::PrincipalId,
-        _: &crate::CheckpointSourceLayer,
-        _: &[String],
-    ) -> Result<Box<dyn crate::StagedActorSourceReload>, crate::SourceLayerReload> {
-        Err(crate::SourceLayerReload::Unavailable(
-            "fixture owns no reload candidate".into(),
-        ))
-    }
-}
-
 #[tokio::test]
 async fn checkpoint_issuer_source_authority_is_checked_before_workspace_effects() {
     let mut fixture = CaptureFixture::new(187, 1).await;
-    fixture
-        .forest
-        .set_source_layers(Arc::new(EmptySourceAuthority));
     let parent = fixture.parent("source-authority-parent").await;
-    // The launcher owns the accepted empty source. Only the checkpoint source
-    // belongs to a different configured issuer, so checking the launcher alone
-    // cannot establish authority for this child.
+    // The launcher keeps the real boot source owner. The checkpoint alone
+    // carries another issuer, which must refuse before workspace effects.
     let foreign = crate::SourceLayerIssuer::default().issue(Arc::new(EmptyRetainedSource));
-    let (token, scope) = fixture.checkpoint(&parent, foreign).await;
+    assert!(fixture
+        .forest
+        .environment
+        .source_layers
+        .as_ref()
+        .unwrap()
+        .validate_source_authority(&foreign)
+        .is_err());
+    let (token, scope) = fixture.checkpoint(&parent, Some(foreign)).await;
     let failure = tokio::time::timeout(
         std::time::Duration::from_secs(240),
         crate::resident_tools::ResidentToolClient::local(parent).dispatch_workbench(
@@ -994,7 +1049,17 @@ async fn checkpoint_issuer_source_authority_is_checked_before_workspace_effects(
     .expect("checkpoint source refusal settles without child readiness")
     .expect_err("foreign checkpoint source refuses this launch");
     assert!(
-        format!("{failure:?}").contains("host did not issue this source authority"),
+        matches!(
+            &failure,
+            crate::resident_tools::ResidentToolError::Invocation(
+                KernelInvocationFailure::Workbench(crate::KernelWorkbenchFailure {
+                    execution_failure_kind: Some(
+                        tidepool_runtime::session::PreparedFailureKind::Language
+                    ),
+                    ..
+                })
+            )
+        ),
         "{failure:?}"
     );
     assert!(
@@ -1013,9 +1078,7 @@ async fn checkpoint_issuer_source_authority_is_checked_before_workspace_effects(
 async fn supplied_child_publication_has_executor_admission_before_consumer_acknowledges() {
     let mut fixture = CaptureFixture::new(194, 1).await;
     let parent = fixture.parent("publication-ready-parent").await;
-    let (token, scope) = fixture
-        .checkpoint(&parent, crate::CheckpointSourceLayer::default())
-        .await;
+    let (token, scope) = fixture.checkpoint(&parent, None).await;
     let gate = InstallationGateGuard::new(fixture.session, true);
     let mut call = tokio::spawn(run_host_cell(
         parent,
@@ -1063,9 +1126,7 @@ async fn supplied_child_publication_has_executor_admission_before_consumer_ackno
 async fn supplied_child_cancelled_before_publication_preserves_first_terminal_and_cleanup() {
     let mut fixture = CaptureFixture::new(195, 1).await;
     let parent = fixture.parent("publication-cancel-parent").await;
-    let (token, scope) = fixture
-        .checkpoint(&parent, crate::CheckpointSourceLayer::default())
-        .await;
+    let (token, scope) = fixture.checkpoint(&parent, None).await;
     let gate = InstallationGateGuard::new(fixture.session, false);
     let parent_id = parent.identity();
     let source = reader_source(&token, "publication-cancel", "Core.ActorOwned");

@@ -281,10 +281,9 @@ pub(super) struct ChildLaunchContinuation {
 
 pub(super) struct ChildLaunchAdmission {
     pub child: crate::start::CapturedChildLaunch,
-    pub checkpoint_admission: Option<(crate::CheckpointLease, Option<HostedCheckpointAttachment>)>,
+    pub checkpoint_admission: Option<crate::lineage::ClaimedCheckpoint>,
     pub spawn_admission: Option<crate::SpawnAdmission>,
     pub inherited_source: Option<crate::CheckpointSourceLayer>,
-    pub retained_checkpoint_scope: Option<Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>>,
     pub invocation_work: Option<Arc<InvocationWork>>,
 }
 
@@ -394,7 +393,6 @@ where
             checkpoint_admission,
             spawn_admission,
             inherited_source,
-            retained_checkpoint_scope,
             invocation_work,
         } = admission?;
         // Keep the issued lease through spawn refusal cleanup as well as in
@@ -417,7 +415,7 @@ where
             .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
         let checkpoint_lease = checkpoint_admission
             .as_ref()
-            .map(|(lease, _)| lease.clone());
+            .map(|checkpoint| checkpoint.lease().clone());
         let actor_reservation = kernel
             .reserve_source_worker_creation(lifetime, descriptor.source_dependency())
             .await
@@ -479,12 +477,12 @@ where
             };
             descriptor = descriptor.with_source_layer(layer);
         }
-        if let Some(retained_scope) = &retained_checkpoint_scope {
+        if let Some(checkpoint) = &checkpoint_admission {
             let scope = environment
                 .runner
                 .remint_checkpoint_child_scope_from_lease(
                     context.clone(),
-                    retained_scope.clone(),
+                    checkpoint.capsule().clone(),
                     descriptor.placement().lexical_scope,
                     continuation.placement_custody.clone(),
                 )
@@ -530,6 +528,8 @@ where
             .runner
             .adopt_final_source_scope(descriptor.session_context(context.actor))
             .await?;
+        let checkpoint_admission =
+            checkpoint_admission.map(crate::lineage::ClaimedCheckpoint::finish_adoption);
         let entry = environment
             .runner
             .transfer_mailbox_value(

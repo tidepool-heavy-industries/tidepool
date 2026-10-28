@@ -592,7 +592,7 @@ async fn terminal_finalization_releases_invocation_reservations_after_model_clea
             ResidentActorWorkbenchError::ActorProtocol("authored callback failed".into()),
         )),
         rejected: true,
-        retire_scopes: None,
+        checkpoint_cleanup: None,
         context_boundary: None,
         control: None,
     };

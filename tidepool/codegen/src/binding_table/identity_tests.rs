@@ -45,6 +45,71 @@ fn assert_indexes(table: &BindingTable) {
 }
 
 #[test]
+fn host_owner_commit_snapshots_follow_leased_and_observed_retirement() {
+    let mut tree = ScopeTree::new();
+    let scope = tree.mint_isolated();
+    let mut table = BindingTable::new();
+    let (first, bound) = table
+        .bind_in_with_scope_snapshot(&tree, scope, entry("first", 1))
+        .unwrap();
+    assert_eq!(*bound, table.scope_snapshot(&tree, scope).unwrap());
+    let retained = tree.mint_isolated();
+    table.seed_detached_scope(&tree, scope, retained);
+    assert_eq!(table.lease_count(first), 1);
+    let (cleanup, leased) = table
+        .retire_owner_with_scope_snapshot(&tree, scope, first)
+        .unwrap();
+    assert!(cleanup.is_none());
+    assert!(table.get(first).is_some());
+    assert_eq!(*leased, table.scope_snapshot(&tree, scope).unwrap());
+
+    let second = table.bind_in(scope, entry("second", 2)).unwrap();
+    let observer = table.bind_in(scope, entry("observer", 3)).unwrap();
+    table.save_observation(second, &[first.var()], 10);
+    table.save_observation(observer, &[second.var()], 10);
+    let (cleanup, observed) = table
+        .retire_owner_with_scope_snapshot(&tree, scope, second)
+        .unwrap();
+    assert_eq!(cleanup.unwrap().id, second);
+    assert!(table.get(second).is_none());
+    assert!(!table.observations.contains_key(&second));
+    assert_eq!(*observed, table.scope_snapshot(&tree, scope).unwrap());
+    assert!(
+        observed.dependencies.contains(&second),
+        "another own root still observes the retired ID"
+    );
+    assert_indexes(&table);
+}
+
+#[test]
+fn host_owner_counter_refusal_preserves_bindings_and_observations() {
+    let mut tree = ScopeTree::new();
+    let scope = tree.mint_isolated();
+    let mut table = BindingTable::new();
+    let existing = table.bind_in(scope, entry("existing", 1)).unwrap();
+    table.save_observation(existing, &[], 10);
+    table.revision = u64::MAX - 1;
+    let before = table.scope_snapshot(&tree, scope).unwrap();
+    let witness = table.scope_witness(&tree, scope);
+    assert!(matches!(
+        table.bind_in_with_scope_snapshot(&tree, scope, entry("refused", 2)),
+        Err(BindingScopeMutationError::Selection(
+            BindingPromotionError::MutationWitnessExhausted { advances: 2, .. }
+        ))
+    ));
+    assert!(table.get(SessionVarId::from_extract(2)).is_none());
+    assert!(matches!(
+        table.retire_owner_with_scope_snapshot(&tree, scope, existing),
+        Err(BindingPromotionError::MutationWitnessExhausted { advances: 2, .. })
+    ));
+    assert!(table.get(existing).is_some());
+    assert!(table.observations.contains_key(&existing));
+    assert_eq!(table.scope_witness(&tree, scope), witness);
+    assert_eq!(table.scope_snapshot(&tree, scope).unwrap(), before);
+    assert_indexes(&table);
+}
+
+#[test]
 fn persistent_membership_roots_share_append_and_unchanged_capture_custody() {
     let mut tree = ScopeTree::new();
     let owner = tree.mint_isolated();
@@ -666,4 +731,97 @@ fn semantic_scope_snapshot_ignores_sibling_cache_changes_but_tracks_transitive_d
     table.save_observation(bid, &[], 10);
     assert_eq!(table.scope_snapshot(&tree, child).unwrap(), captured);
     assert_ne!(table.scope_snapshot(&tree, a).unwrap(), same_roots);
+}
+
+#[test]
+fn dependency_revalidation_requires_exact_edges_even_when_root_union_is_unchanged() {
+    let mut tree = ScopeTree::new();
+    let a = tree.mint_isolated();
+    let b = tree.mint_isolated();
+    let c = tree.mint_isolated();
+    let sibling = tree.mint_isolated();
+    let mut table = BindingTable::new();
+    let aid = table.bind_in(a, entry("a", 201)).unwrap();
+    let bid = table.bind_in(b, entry("b", 202)).unwrap();
+    let cid = table.bind_in(c, entry("c", 203)).unwrap();
+    let sid = table.bind_in(sibling, entry("sibling", 204)).unwrap();
+    table.save_observation(cid, &[], 10);
+    table.save_observation(bid, &[cid.var()], 10);
+    table.save_observation(aid, &[bid.var(), cid.var()], 10);
+    let issued = table.scope_snapshot(&tree, a).unwrap();
+    let cache = table.scope_witness(&tree, a).unwrap();
+    table.save_observation(sid, &[], 10);
+    let current = table.scope_witness(&tree, a).unwrap();
+    let observed = table.scope_snapshot(&tree, a).unwrap();
+    assert_ne!(cache, current);
+    assert_eq!(issued, observed);
+    assert!(cache
+        .matches_revalidated_dependency_snapshot(
+            &current,
+            &issued,
+            || Ok::<_, BindingPromotionError>(observed.clone())
+        )
+        .unwrap());
+
+    assert_eq!(
+        cache.matches_revalidated_dependency_snapshot(&current, &issued, || {
+            Err::<BindingScopeSnapshot, _>(BindingPromotionError::MissingOrForeignSourceInstance)
+        }),
+        Err(BindingPromotionError::MissingOrForeignSourceInstance),
+        "an unavailable semantic observation remains a typed failure",
+    );
+
+    table.save_observation(bid, &[], 10);
+    let current = table.scope_witness(&tree, a).unwrap();
+    let observed = table.scope_snapshot(&tree, a).unwrap();
+    assert_eq!(cache.frames, current.frames);
+    assert_eq!(issued.dependencies, observed.dependencies);
+    assert_ne!(issued, observed);
+    assert!(!cache
+        .matches_revalidated_dependency_snapshot(
+            &current,
+            &issued,
+            || Ok::<_, BindingPromotionError>(observed.clone())
+        )
+        .unwrap());
+}
+
+#[test]
+fn dependency_revalidation_refuses_removed_and_hidden_names_with_retained_roots() {
+    for inherited in [false, true] {
+        let mut tree = ScopeTree::new();
+        let parent = tree.mint_isolated();
+        let scope = tree.mint_isolated();
+        let mut table = BindingTable::new();
+        let owner = if inherited { parent } else { scope };
+        let retained = table.bind_in(owner, entry("retained", 211)).unwrap();
+        if inherited {
+            table.seed_detached_scope(&tree, parent, scope);
+        }
+        let observation = table.bind_in(scope, entry("observation", 212)).unwrap();
+        table.save_observation(observation, &[], 10);
+        let issued = table.scope_snapshot(&tree, scope).unwrap();
+        let cache = table.scope_witness(&tree, scope).unwrap();
+        assert_eq!(
+            table.resolve_in(&tree, scope, "retained").unwrap().id,
+            retained
+        );
+        table.remove_current_in(scope, "retained");
+        assert!(table.resolve_in(&tree, scope, "retained").is_none());
+        let observed = table.scope_snapshot(&tree, scope).unwrap();
+        assert_eq!(
+            issued, observed,
+            "name visibility is separate from retained roots"
+        );
+        // Local frame refusal precedes even a failing semantic observation.
+        assert!(!cache
+            .matches_revalidated_dependency_snapshot(
+                &table.scope_witness(&tree, scope).unwrap(),
+                &issued,
+                || Err::<BindingScopeSnapshot, _>(
+                    BindingPromotionError::MissingOrForeignSourceInstance
+                ),
+            )
+            .unwrap());
+    }
 }

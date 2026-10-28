@@ -50,38 +50,43 @@ async fn nonempty_checkpoint_shutdown_retains_uncertainty_and_retry_authority() 
     let registry = behavior.environment.actor_admissions.clone();
     let mut captures = Vec::new();
     for name in ["pending", "released"] {
-        let (scope, retained) = behavior
+        let token = behavior
             .environment
             .runner
-            .capture_retained_context_scope(source.clone())
+            .capture_checkpoint(
+                source.clone(),
+                registry.clone(),
+                crate::CheckpointCaptureMetadata {
+                    session: id,
+                    name: name.into(),
+                    issuer: actor,
+                    issuer_capabilities: ActorCapabilities::default(),
+                    issuer_model: None,
+                    issuer_reasoning: None,
+                    issuer_source_layer: CheckpointSourceLayer::default(),
+                    boundary: ContextCheckpointBoundary::external(
+                        "checkpoint-shutdown".into(),
+                        name.into(),
+                        "native-capture".into(),
+                    ),
+                    issuer_persistence_policy: ActorPersistencePolicy::Ephemeral,
+                },
+            )
             .await
             .unwrap();
-        let token = registry.capture_checkpoint_with_retained_scope(
-            name.into(),
-            actor,
-            ActorCapabilities::default(),
-            None,
-            None,
-            CheckpointSourceLayer::default(),
-            id,
-            scope,
-            ContextCheckpointBoundary::external(
-                "checkpoint-shutdown".into(),
-                name.into(),
-                "native-capture".into(),
-            ),
-            None,
-            retained,
-            ActorPersistencePolicy::Ephemeral,
-        );
+        let scope = registry.checkpoint(&token, id).unwrap().scope;
         captures.push((token, scope));
     }
     let (pending, pending_scope) = &captures[0];
     let (released, released_scope) = &captures[1];
     registry.settle_checkpoint(released, id, true).unwrap();
     assert_eq!(
-        registry.release_checkpoint(released, id).unwrap(),
-        Some(*released_scope)
+        registry
+            .release_checkpoint(released, id)
+            .unwrap()
+            .unwrap()
+            .scope(),
+        *released_scope
     );
     let checkout = machines.checkout_run(id).unwrap();
     let terminal = ActorTerminal {
@@ -103,12 +108,20 @@ async fn nonempty_checkpoint_shutdown_retains_uncertainty_and_retry_authority() 
         Err(CheckpointRefusal::CaptureFailed)
     ));
     assert_eq!(
-        registry.failed_checkpoint_scopes(actor),
+        registry
+            .failed_checkpoint_cleanup(actor)
+            .iter()
+            .map(|request| (request.session(), request.scope()))
+            .collect::<Vec<_>>(),
         vec![(id, *pending_scope)]
     );
     assert_eq!(
-        registry.pending_release_scopes(id),
-        vec![(released.clone(), *released_scope)]
+        registry
+            .pending_checkpoint_releases(id)
+            .iter()
+            .map(|request| request.scope())
+            .collect::<Vec<_>>(),
+        vec![*released_scope]
     );
     tokio::time::timeout(
         Duration::from_secs(1),
@@ -127,7 +140,7 @@ async fn nonempty_checkpoint_shutdown_retains_uncertainty_and_retry_authority() 
         .await;
     assert_eq!(hook, CleanupComponentOutcome::Confirmed);
     assert_eq!(realm, CleanupComponentOutcome::Confirmed);
-    assert!(registry.pending_release_scopes(id).is_empty());
+    assert!(registry.pending_checkpoint_releases(id).is_empty());
     assert_eq!(registry.release_checkpoint(released, id).unwrap(), None);
     let mut checkout = machines.checkout_run(id).unwrap();
     assert!(checkout.machine().compile_view_in(*pending_scope).is_none());

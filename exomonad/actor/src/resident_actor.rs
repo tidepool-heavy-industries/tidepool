@@ -3405,7 +3405,7 @@ struct WorkbenchFinalization {
     kernel: KernelContext,
     result: Result<KernelStep<WorkbenchResponse>, WorkbenchExecutionFailure>,
     rejected: bool,
-    retire_scopes: Option<Vec<tidepool_codegen::scope::ScopeId>>,
+    checkpoint_cleanup: Option<Vec<crate::lineage::CheckpointCleanup>>,
     context_boundary: Option<crate::ContextCheckpointBoundary>,
     control: Option<Arc<crate::WorkbenchExecutionControl>>,
 }
@@ -3430,7 +3430,7 @@ where
         kernel,
         result,
         rejected,
-        mut retire_scopes,
+        mut checkpoint_cleanup,
         context_boundary,
         control,
     } = finalization;
@@ -3444,21 +3444,19 @@ where
             .is_some_and(|control| control.context_cancellation_requested());
     let context_failed = context_boundary.is_some() && (!cleanup_confirmed || context_cancelled);
     if context_failed {
-        let scopes = environment
-            .actor_admissions
-            .settle_checkpoints(
-                context.actor,
-                context_boundary.as_ref().expect("context boundary"),
-                false,
-            )
-            .into_iter()
-            .filter_map(|(session, scope)| (session == context.placement.session).then_some(scope));
-        retire_scopes.get_or_insert_with(Vec::new).extend(scopes);
+        let scopes = environment.actor_admissions.settle_checkpoints(
+            context.actor,
+            context_boundary.as_ref().expect("context boundary"),
+            false,
+        );
+        checkpoint_cleanup
+            .get_or_insert_with(Vec::new)
+            .extend(scopes);
     }
-    let checkpoint_cleanup_failure = match retire_scopes {
+    let checkpoint_cleanup_failure = match checkpoint_cleanup {
         Some(scopes) => environment
             .runner
-            .retire_context_scopes(context.clone(), scopes)
+            .retire_checkpoint_cleanup(scopes)
             .await
             .err(),
         None => None,
@@ -5886,19 +5884,24 @@ where
                 seed,
                 exit_destination,
             } = child;
-            let checkpoint_preview = descriptor
+            let checkpoint_token = descriptor
                 .checkpoint_token()
+                .map(|token| {
+                    self.environment
+                        .actor_admissions
+                        .parse_checkpoint_token(token)
+                })
+                .transpose()
+                .map_err(ResidentActorWorkbenchError::Checkpoint)?;
+            let checkpoint_preview = checkpoint_token
+                .as_ref()
                 .map(|token| {
                     self.environment
                         .actor_admissions
                         .preview_checkpoint(token, context.placement.session)
                 })
                 .transpose()
-                .map_err(|refusal| {
-                    ResidentActorWorkbenchError::ActorProtocol(format!(
-                        "checkpoint refusal: {refusal:?}"
-                    ))
-                })?;
+                .map_err(ResidentActorWorkbenchError::Checkpoint)?;
             let checkpoint_lease = checkpoint_preview.as_ref().map(|preview| preview.lease());
             if let Some(lease) = checkpoint_lease {
                 if let Some(layers) = &self.environment.source_layers {
@@ -5906,11 +5909,6 @@ where
                         .validate_source_authority(&lease.issuer_source_layer)
                         .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
                 }
-                lease.retained_scope().map_err(|refusal| {
-                    ResidentActorWorkbenchError::ActorProtocol(format!(
-                        "checkpoint retained-scope refusal: {refusal:?}"
-                    ))
-                })?;
             }
             let capabilities = match &spawn {
                 Some(spawn) => self.descriptor.capabilities().admit_model_child(
@@ -5950,23 +5948,20 @@ where
                     .claim_spawn(
                         context.actor,
                         context.placement.session,
-                        descriptor.checkpoint_token(),
+                        checkpoint_token.as_ref(),
                         self.descriptor
                             .capabilities()
                             .descendants()
                             .maximum_active_children
                             .map(usize::from),
                     )
-                    .map_err(|refusal| {
-                        ResidentActorWorkbenchError::ActorProtocol(format!(
-                            "checkpoint refusal: {refusal:?}"
-                        ))
-                    })?;
+                    .map_err(ResidentActorWorkbenchError::SpawnAdmission)?;
                 descriptor = descriptor.with_actor_path(claimed.path);
                 checkpoint_admission = claimed.checkpoint;
                 retained_spawn_admission = Some(claimed.authority.clone());
                 spawn_admission = Some(claimed.authority);
-                if let Some((lease, _)) = &checkpoint_admission {
+                if let Some(checkpoint) = &checkpoint_admission {
+                    let lease = checkpoint.lease();
                     descriptor = descriptor
                         .with_context_parent(lease.issuer)
                         .with_checkpoint_boundary(Some(lease.boundary.clone()));
@@ -5974,15 +5969,6 @@ where
             }
 
             drop(checkpoint_preview);
-            let retained_checkpoint_scope = checkpoint_admission
-                .as_ref()
-                .map(|(lease, _)| lease.retained_scope().cloned())
-                .transpose()
-                .map_err(|refusal| {
-                    ResidentActorWorkbenchError::ActorProtocol(format!(
-                        "checkpoint retained-scope refusal: {refusal:?}"
-                    ))
-                })?;
             let source = effect_owner.admitted_source().cloned().ok_or_else(|| {
                 ResidentActorWorkbenchError::ActorProtocol(
                     "child admission has no captured source capsule".into(),
@@ -6010,7 +5996,6 @@ where
                 checkpoint_admission,
                 spawn_admission,
                 inherited_source,
-                retained_checkpoint_scope,
                 invocation_work: invocation_work.clone(),
             })
         })();
@@ -7384,7 +7369,7 @@ where
                 family,
                 name,
             }) => Box::pin(async move {
-                let result: Result<String, crate::CheckpointRefusal> = async {
+                let result: Result<crate::CheckpointToken, crate::CheckpointRefusal> = async {
                     let capabilities = self.descriptor.capabilities();
                     let issued = capabilities
                         .conversation_permission()
@@ -7433,50 +7418,65 @@ where
                         .admitted_source()
                         .cloned()
                         .ok_or(crate::CheckpointRefusal::CaptureFailed)?;
-                    let (scope, retained_scope) = self
+                    let token = self
                         .environment
                         .runner
-                        .capture_retained_context_scope(context.clone())
+                        .capture_checkpoint(
+                            context.clone(),
+                            self.environment.actor_admissions.clone(),
+                            crate::CheckpointCaptureMetadata {
+                                session: context.placement.session,
+                                name: name.clone(),
+                                issuer: context.actor,
+                                issuer_capabilities: self.descriptor.capabilities().clone(),
+                                issuer_model,
+                                issuer_reasoning,
+                                issuer_source_layer: before,
+                                boundary: boundary.clone(),
+                                issuer_persistence_policy: self.descriptor.persistence_policy(),
+                            },
+                        )
                         .await
                         .map_err(|_| crate::CheckpointRefusal::CaptureFailed)?;
                     let attachment = match effect_owner.publication().capture() {
-                        Some(capture) => match capture.capture(&name, &boundary) {
-                            Ok(attachment) => Some(attachment),
-                            Err(_) => {
-                                self.environment
-                                    .runner
-                                    .retire_context_scopes(context.clone(), vec![scope])
-                                    .await
-                                    .map_err(|_| crate::CheckpointRefusal::CaptureFailed)?;
-                                return Err(crate::CheckpointRefusal::CaptureFailed);
-                            }
-                        },
-                        None => None,
+                        Some(capture) => capture
+                            .capture(&name, &boundary)
+                            .map(Some)
+                            .map_err(|_| crate::CheckpointRefusal::CaptureFailed),
+                        None => Ok(None),
                     };
-                    Ok(self
-                        .environment
-                        .actor_admissions
-                        .capture_checkpoint_with_retained_scope(
-                            name,
-                            context.actor,
-                            self.descriptor.capabilities().clone(),
-                            issuer_model,
-                            issuer_reasoning,
-                            before,
+                    let attached = attachment.and_then(|attachment| {
+                        self.environment.actor_admissions.attach_checkpoint(
+                            &token,
                             context.placement.session,
-                            scope,
-                            boundary,
                             attachment,
-                            retained_scope,
-                            self.descriptor.persistence_policy(),
-                        ))
+                        )
+                    });
+                    if let Err(error) = attached {
+                        let cleanup = self.environment.actor_admissions.settle_checkpoint(
+                            &token,
+                            context.placement.session,
+                            false,
+                        )?;
+                        self.environment
+                            .runner
+                            .retire_checkpoint_cleanup(cleanup.into_iter().collect())
+                            .await
+                            .map_err(|_| crate::CheckpointRefusal::CaptureFailed)?;
+                        return Err(error);
+                    }
+                    Ok(token)
                 }
                 .await;
                 let token = result.as_ref().ok().cloned();
                 let resumed = self
                     .environment
                     .runner
-                    .resume_value(context.clone(), continuation, result)
+                    .resume_value(
+                        context.clone(),
+                        continuation,
+                        result.map(|token: crate::CheckpointToken| token.to_string()),
+                    )
                     .await;
                 if let Some(token) = token {
                     let delivered = checkpoint_capture_delivered(&resumed);
@@ -7484,15 +7484,11 @@ where
                         .environment
                         .actor_admissions
                         .settle_checkpoint(&token, context.placement.session, delivered)
-                        .map_err(|error| {
-                            ResidentActorWorkbenchError::ActorProtocol(format!(
-                                "checkpoint settlement failed: {error:?}"
-                            ))
-                        })?;
-                    if let Some(scope) = retired {
+                        .map_err(ResidentActorWorkbenchError::Checkpoint)?;
+                    if let Some(cleanup) = retired {
                         self.environment
                             .runner
-                            .retire_context_scopes(context.clone(), vec![scope])
+                            .retire_checkpoint_cleanup(vec![cleanup])
                             .await?;
                     }
                 }
@@ -7507,7 +7503,12 @@ where
                 let result: Result<(), crate::CheckpointRefusal> = self
                     .environment
                     .actor_admissions
-                    .checkpoint(&token, context.placement.session)
+                    .parse_checkpoint_token(&token)
+                    .and_then(|token| {
+                        self.environment
+                            .actor_admissions
+                            .checkpoint(&token, context.placement.session)
+                    })
                     .map(|_| ());
                 self.environment
                     .runner
@@ -7523,26 +7524,19 @@ where
                 let result = self
                     .environment
                     .actor_admissions
-                    .release_checkpoint(&token, context.placement.session);
+                    .parse_checkpoint_token(&token)
+                    .and_then(|token| {
+                        self.environment
+                            .actor_admissions
+                            .release_checkpoint(&token, context.placement.session)
+                    });
                 let result: Result<(), crate::CheckpointRefusal> = match result {
-                    Ok(Some(scope)) => {
-                        let cleanup = self
-                            .environment
-                            .runner
-                            .retire_checkpoint_scopes(context.placement.session, vec![scope])
-                            .await;
-                        match cleanup {
-                            Ok(()) => self
-                                .environment
-                                .actor_admissions
-                                .confirm_checkpoint_release(
-                                    &token,
-                                    context.placement.session,
-                                    scope,
-                                ),
-                            Err(_) => Err(crate::CheckpointRefusal::CaptureFailed),
-                        }
-                    }
+                    Ok(Some(cleanup)) => self
+                        .environment
+                        .runner
+                        .retire_checkpoint_cleanup(vec![cleanup])
+                        .await
+                        .map_err(|_| crate::CheckpointRefusal::CaptureFailed),
                     Ok(None) => Ok(()),
                     Err(refusal) => Err(refusal),
                 };
@@ -12132,16 +12126,11 @@ where
                     )
                 }
             };
-        let retire_scopes = if checkpoint_failed {
+        let checkpoint_cleanup = if checkpoint_failed {
             checkpoint_boundary.as_ref().map(|boundary| {
                 self.environment
                     .actor_admissions
                     .settle_checkpoints(context.actor, boundary, false)
-                    .into_iter()
-                    .filter_map(|(session, scope)| {
-                        (session == context.placement.session).then_some(scope)
-                    })
-                    .collect()
             })
         } else {
             None
@@ -12153,7 +12142,7 @@ where
             kernel: kernel.clone(),
             result,
             rejected,
-            retire_scopes,
+            checkpoint_cleanup,
             context_boundary: execution_state
                 .effects
                 .context_binding
@@ -12354,23 +12343,21 @@ where
             return Ok(());
         };
         let mut cleanup = owner.collect_cleanup(|| {
-            let scopes = self
-                .environment
-                .actor_admissions
-                .settle_checkpoints(context.actor, &boundary, false)
-                .into_iter()
-                .filter_map(|(session, scope)| {
-                    (session == context.placement.session).then_some(scope)
-                })
-                .collect();
-            workbench_ledger::BoundaryAbortCleanup { scopes }
+            let scopes = self.environment.actor_admissions.settle_checkpoints(
+                context.actor,
+                &boundary,
+                false,
+            );
+            workbench_ledger::BoundaryAbortCleanup {
+                checkpoints: scopes,
+            }
         });
         self.environment
             .runner
-            .retire_context_scopes(context, cleanup.scopes.clone())
+            .retire_checkpoint_cleanup(cleanup.checkpoints.clone())
             .await
             .map_err(Self::workbench_failure)?;
-        cleanup.scopes.clear();
+        cleanup.checkpoints.clear();
         owner.retain_cleanup(cleanup);
         self.settled_checkpoint_boundaries.push(boundary);
         Ok(())
@@ -12864,15 +12851,7 @@ where
             );
             self.environment
                 .runner
-                .retire_context_scopes(
-                    context.clone(),
-                    retired
-                        .into_iter()
-                        .filter_map(|(session, scope)| {
-                            (session == context.placement.session).then_some(scope)
-                        })
-                        .collect(),
-                )
+                .retire_checkpoint_cleanup(retired)
                 .await
                 .map_err(Self::workbench_failure)?;
             self.settled_checkpoint_boundaries.push(boundary);
@@ -14147,43 +14126,26 @@ where
                 .actor_admissions
                 .fail_issuer_checkpoints(context.actor);
             let session = context.placement.session;
-            let pending_releases = self
+            let mut checkpoint_cleanup = self
                 .environment
                 .actor_admissions
-                .pending_release_scopes(session);
-            let checkpoint_scopes = self
-                .environment
-                .actor_admissions
-                .failed_checkpoint_scopes(context.actor)
-                .into_iter()
-                .filter_map(|(owner, scope)| (owner == session).then_some(scope))
-                .chain(pending_releases.iter().map(|(_, scope)| *scope))
-                .collect::<Vec<_>>();
-            if !checkpoint_scopes.is_empty() {
+                .failed_checkpoint_cleanup(context.actor);
+            checkpoint_cleanup.extend(
+                self.environment
+                    .actor_admissions
+                    .pending_checkpoint_releases(session),
+            );
+            if !checkpoint_cleanup.is_empty() {
                 match tokio::time::timeout_at(
                     deadline,
                     self.environment
                         .runner
-                        .retire_checkpoint_scopes(session, checkpoint_scopes),
+                        .retire_checkpoint_cleanup(checkpoint_cleanup),
                 )
                 .await
                 {
-                    Ok(Ok(())) => {
-                        for (token, scope) in pending_releases {
-                            if let Err(error) = self
-                                .environment
-                                .actor_admissions
-                                .confirm_checkpoint_release(&token, session, scope)
-                            {
-                                retained_errors.push(format!(
-                                    "checkpoint release confirmation failed: {error:?}"
-                                ));
-                            }
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        retained_errors.push(format!("checkpoint cleanup: {error}"));
-                    }
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => retained_errors.push(format!("checkpoint cleanup: {error}")),
                     Err(_) => retained_errors
                         .push("checkpoint cleanup remains pending at actor retirement".into()),
                 }
