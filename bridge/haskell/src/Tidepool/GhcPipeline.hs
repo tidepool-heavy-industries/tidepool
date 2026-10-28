@@ -6916,6 +6916,21 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                           , mi_iface_hash (mi_final_exts iface) /= fingerprint0
                           , MakeModuleFrontend _ <- phase ->
                               pure (Map.insert name (PhaseInstalledOrdinaryHome previous) known)
+                          | name `Map.member` acceptedCandidates
+                          , MakeModuleFrontend summary <- phase
+                          , ms_hsc_src summary == HsSrcFile
+                          , let current = mkNodeKey (ModuleNode [] summary)
+                          , current `Set.member` loadNodes
+                          , current `Set.member` sourceDependents
+                          , mi_iface_hash (mi_final_exts iface) /= fingerprint0
+                          , Just certified <- lookupHpt (hsc_HPT certifiedEnv) name
+                          , sameWorldCellHome previous certified -> do
+                              -- Accepted custody can be passive in Make's HPT.
+                              -- It is not admitted as a current ordinary knot;
+                              -- demanded decoded inputs still hydrate freshly.
+                              emitCount timing ("phase_home_custody.accepted_unadmitted."
+                                ++ unitString (moduleUnit owner) ++ ":" ++ moduleNameString name) 1
+                              pure known
                         _ -> refuseHome ("source_kind." ++ phaseLabel phase) owner
           selectedHomes <- foldM classifySourceDependent admittedHomes (Set.toAscList sourceDependentOwners)
           forM_ (eltsHpt (hsc_HPT validated)) $ \home ->

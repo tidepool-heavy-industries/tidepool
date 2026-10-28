@@ -18,7 +18,7 @@ module Tidepool.ExactHydration
   , hydrateExactScope, hydrateOriginalInterfaces, exactInterfaceSummary
   , HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, selectHydratedInterfaceInputs, hydratedInterfaceProducts, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, admitCheckedValueInterface, admitCheckedValueInputs, closureSelectionInputs
   , PhaseHomeAuthority, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase
-  , installCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase
+  , installCompletedInterfaceInputsForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase
   , advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase
   , HydratedExactInterfaces, hydrateInterfaceInputs, installCompletedInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct
   , exactHomeInstancesFor, withExactHomeInstances
@@ -1730,7 +1730,25 @@ selectPreKnotHome authority environment selected@(VerifiedExactInterface artifac
       admitted = authority >>= Map.lookup (moduleName owner) . phaModuleHomes
       selectAdmitted home = do
         unless (matches home && wantedHash /= fingerprint0) refuse
+        case admitted of
+          Just (PhaseAvailableOrdinaryHome _) -> do
+            timing <- readTimingEnabled
+            emitCount timing ("phase_hydration.available_pre_knot_missing." ++ fst key ++ ":" ++ snd key)
+              (case lookupHpt (hsc_HPT environment) (moduleName owner) of Nothing -> 1; Just _ -> 0)
+          _ -> pure ()
         install home
+      installCompleted home = install $ case (authority,lookupHpt (hsc_HPT environment) (moduleName owner)) of
+        (Just _,Just present) -> home {hm_linkable=hm_linkable present}
+        _ -> clean home
+      freshDecoded = do
+        checkExisting
+        case authority of
+          Nothing -> pure (hscUpdateHPT (\table -> delFromHpt table (moduleName owner)) environment)
+          Just _ -> do
+            timing <- readTimingEnabled
+            emitCount timing ("phase_hydration.unlisted_matching_pre_knot." ++ fst key ++ ":" ++ snd key)
+              (case lookupHpt (hsc_HPT environment) (moduleName owner) of Nothing -> 0; Just _ -> 1)
+            pure environment
   unless (mi_hsc_src iface == HsSrcFile) refuse
   case product' of
     CompletedHomeInterface completed -> do
@@ -1745,21 +1763,20 @@ selectPreKnotHome authority environment selected@(VerifiedExactInterface artifac
             checkExisting
             presentIdentity <- evaluate (hm_iface present) >>= makeStableName
             unless (presentIdentity == expected) refuse
-          install (clean home)
+            checkInstalledInterfaceAllocation key completed present
+          installCompleted home
         _ -> do
           unless (wantedHash /= fingerprint0) refuse
           case admitted of
             Just (PhaseBootHome _) -> refuse
             Just (PhaseInstalledOrdinaryHome present) -> selectAdmitted present
             Just (PhaseAvailableOrdinaryHome present) -> selectAdmitted (clean present)
-            Nothing -> checkExisting >> install (clean home)
+            Nothing -> checkExisting >> installCompleted home
     DecodedCheckedValueInterface {} -> do
       unless (checkedValueOwner artifact) refuse
       case admitted of
         Just _ -> refuse
-        Nothing -> do
-          checkExisting
-          pure (hscUpdateHPT (\table -> delFromHpt table (moduleName owner)) environment)
+        Nothing -> freshDecoded
     DecodedTypeInterface _ -> do
       -- Ordinary Originals can have Session-shaped names. Their typed product
       -- owns ordinary hydration; spelling does not confer checked-value status.
@@ -1769,9 +1786,7 @@ selectPreKnotHome authority environment selected@(VerifiedExactInterface artifac
         Just (PhaseAvailableOrdinaryHome present) -> selectAdmitted (clean present)
         Nothing -> case authority of
           Nothing | wantedHash /= fingerprint0 -> pure environment
-          _ -> do
-            checkExisting
-            pure (hscUpdateHPT (\table -> delFromHpt table (moduleName owner)) environment)
+          _ -> freshDecoded
 
 -- Custody may be broad, but each hydration borrows only the closure selected
 -- by this consumer. Unrelated accumulated homes cannot widen its query HPT.
@@ -1809,11 +1824,14 @@ hydrateInterfaceInputsMaybe authority env inputs@(CapturedInterfaceInputs rows) 
     unless (issuer == (nsUniqChar (hsc_NC env),nsNames (hsc_NC env)))
       (throwIO InterfaceNameCacheMismatch)
   initial <- foldM (selectPreKnotHome authority) env verified
-  let pending = [iface | VerifiedExactInterface _ product' _ _ <- verified,iface <- case product' of
-        DecodedTypeInterface decoded -> [decoded]
-        DecodedCheckedValueInterface _ decoded _ -> [decoded]
-        _ -> []]
-  ordinary <- hydrateOriginalInterfaces initial pending
+  let pending = [(iface,reuse) | VerifiedExactInterface _ product' _ _ <- verified
+        , (iface,reuse) <- case product' of
+            DecodedTypeInterface decoded -> [(decoded,case authority of
+              Just phase | moduleName (mi_module decoded) `Map.notMember` phaModuleHomes phase -> FreshInterfaceDetails
+              _ -> ReuseMatchingDetails)]
+            DecodedCheckedValueInterface _ decoded _ -> [(decoded,FreshInterfaceDetails)]
+            _ -> []]
+  ordinary <- hydrateOriginalInterfacesWithReuse initial pending
   (completed,checked) <- foldM (\(current,captures) selected -> case selected of
     VerifiedExactInterface artifact (DecodedCheckedValueInterface session iface packages) body _ -> do
       capture <- captureHydratedSessionInterface session iface body packages (exactRequirements artifact) current
@@ -1867,9 +1885,17 @@ installCompletedInterfaceInputsForPhase authority closure = do
 -- Broad support can be passive while Make owns a boot home. A demanded
 -- ordinary import cannot consume that shadowed custody.
 restoreHydratedInterfacePhase :: PhaseHomeAuthority -> HydratedExactInterfaces -> IO HydratedExactInterfaces
-restoreHydratedInterfacePhase authority previous@HydratedExactInterfaces {heiClosure=closure@(HydratedInterfaceClosure rows)} = do
+restoreHydratedInterfacePhase authority previous = do
   requireSameHydrationIssuer (heiEnvironment previous) (phaEnvironment authority)
-  (environment,homes) <- foldM select (phaEnvironment authority,Map.empty) (Map.toAscList rows)
+  restoreCompletedInterfaceInputsForPhase authority (heiClosure previous)
+
+restoreCompletedInterfaceInputsForPhase :: PhaseHomeAuthority -> HydratedInterfaceClosure -> IO HydratedExactInterfaces
+restoreCompletedInterfaceInputsForPhase authority closure@(HydratedInterfaceClosure rows) = do
+  let target = phaEnvironment authority
+  forM_ (Map.elems rows) $ \(VerifiedHydratedInterface _ _ _ issuer,_) ->
+    unless (issuer == (nsUniqChar (hsc_NC target),nsNames (hsc_NC target)))
+      (throwIO InterfaceNameCacheMismatch)
+  (environment,homes) <- foldM select (target,Map.empty) (Map.toAscList rows)
   pure HydratedExactInterfaces {heiEnvironment=environment,heiClosure=closure,heiPhaseHomes=homes}
   where
     select (current,homes) (key,(VerifiedHydratedInterface artifact compiler body issuer,_)) = do
@@ -2104,16 +2130,27 @@ hydratedInterfaceProduct owner@HydratedExactInterfaces {heiClosure=closure} arti
 -- Typechecking original compiler interfaces is shared by exact hydration and
 -- producer semantic checks. This issues GHC details, not admitted authority.
 hydrateOriginalInterfaces :: HscEnv -> [ModIface] -> IO HscEnv
-hydrateOriginalInterfaces env loaded = do
+hydrateOriginalInterfaces env loaded =
+  hydrateOriginalInterfacesWithReuse env [(iface,ReuseMatchingDetails) | iface <- loaded]
+
+data InterfaceDetailsReuse = ReuseMatchingDetails | FreshInterfaceDetails
+  deriving Eq
+
+-- The phase selector can require a new details knot for a matching unlisted
+-- interface. Keep its validated incoming code while tying that knot in the
+-- selected dependency environment. Generic callers retain their reuse policy.
+hydrateOriginalInterfacesWithReuse :: HscEnv -> [(ModIface,InterfaceDetailsReuse)] -> IO HscEnv
+hydrateOriginalInterfacesWithReuse env loaded = do
   timing <- readTimingEnabled
   timeDetailPhase timing "exact_scope" "hydrate" $ do
     details <- fixIO $ \recursiveDetails -> do
       let knotted = withDetails recursiveDetails
-      forM pending $ \iface ->
+      forM pending $ \(iface,_) ->
         initIfaceCheck (text "tidepool exact hydration") knotted (typecheckIface iface)
     pure (withDetails details)
   where
-    pending = filter (not . alreadyHydrated) loaded
+    pending = [(iface,reuse) | (iface,reuse) <- loaded
+      , reuse == FreshInterfaceDetails || not (alreadyHydrated iface)]
     alreadyHydrated iface = case lookupHpt (hsc_HPT env) (moduleName (mi_module iface)) of
       -- Thin value interfaces have no content fingerprint. Their verified
       -- captured object must be installed; an older zero-fingerprint HMI
@@ -2123,8 +2160,11 @@ hydrateOriginalInterfaces env loaded = do
         && mi_iface_hash (mi_final_exts (hm_iface home)) == mi_iface_hash (mi_final_exts iface)
       Nothing -> False
     withDetails details = hscUpdateHPT_lazy (\hpt -> foldr
-      (\(iface, detail) table -> addToHpt table (moduleName (mi_module iface))
-        (HomeModInfo iface detail emptyHomeModInfoLinkable))
+      (\((iface,reuse),detail) table -> addToHpt table (moduleName (mi_module iface))
+        (HomeModInfo iface detail (case reuse of
+          ReuseMatchingDetails -> emptyHomeModInfoLinkable
+          FreshInterfaceDetails -> maybe emptyHomeModInfoLinkable hm_linkable
+            (lookupHpt (hsc_HPT env) (moduleName (mi_module iface))))))
       hpt (zipDetails pending details)) env
     -- The loaded interface spine is available before fixIO returns. Ordinary
     -- zip would demand the recursive detail spine while building the HPT;
