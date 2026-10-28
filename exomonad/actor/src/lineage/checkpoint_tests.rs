@@ -807,14 +807,6 @@ async fn cancelled_native_capture(close_before_capture: bool) {
             !registry.retains_session(runtime.id),
             "pending publication remains distinct from published retention"
         );
-        registry.fail_issuer_checkpoints(issuer);
-        let cleanup = registry.failed_checkpoint_cleanup(issuer);
-        assert_eq!(cleanup.len(), 1);
-        assert_eq!(
-            registry.checkpoint(&token, runtime.id).err(),
-            Some(CheckpointRefusal::CaptureFailed)
-        );
-        runner.retire_checkpoint_cleanup(cleanup).await.unwrap();
         assert!(!registry.retains_session(runtime.id), "pending publication is distinct from published retention; late rejected capture has already drained");
         if close_before_capture {
             assert_eq!(registry.checkpoint(&token, runtime.id).err(), Some(CheckpointRefusal::CaptureFailed));

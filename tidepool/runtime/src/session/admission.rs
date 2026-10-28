@@ -7992,3 +7992,63 @@ mod tests {
             .is_err());
     }
 }
+
+#[cfg(test)]
+mod checkpoint_capture_lock_tests {
+    use super::*;
+
+    fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready() {
+            assert!(std::time::Instant::now() < limit, "{description}");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn checkpoint_capture_admits_waiting_source_writer_before_capsule_validation() {
+        let mut session = PersistentSession::new(None, 1024);
+        let owner = session.admission_owner().clone();
+        // Inheritance needs this existing mutex after capture acquires its read
+        // guard. This gates the real issuer without a synthetic capture hook.
+        let custody = owner.lexical_leases.lock();
+        let (captured_tx, captured_rx) = std::sync::mpsc::channel();
+        let capture = std::thread::spawn(move || {
+            let captured = session.capture_checkpoint_scope(ScopeId::ROOT);
+            captured_tx.send(()).unwrap();
+            (session, captured)
+        });
+        wait_until("capture must own its initial source read", || {
+            owner.source_issuance.try_write().is_none()
+        });
+        let writer_owner = owner.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _write = writer_owner.source_issuance.write();
+            entered_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        // A read is otherwise compatible with capture's read. Its refusal
+        // establishes that the writer is queued before inheritance resumes.
+        wait_until("source writer must be queued", || {
+            owner.source_issuance.try_read().is_none()
+        });
+        drop(custody);
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("capture releases its first read before canonical capsule validation");
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        captured_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("capture completes after the writer");
+        let (mut session, captured) = capture.join().unwrap();
+        let mut disposal = captured.unwrap().into_disposal();
+        let receipt = session.retire_checkpoint_scope(&mut disposal).unwrap();
+        assert_eq!(receipt.scopes_retired, 1);
+        session.reap_admission_leases();
+    }
+}
