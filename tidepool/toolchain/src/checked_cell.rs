@@ -2565,12 +2565,13 @@ impl CompletedCheckedItem {
     }
 }
 
-type SettledNativeBinding = (
-    String,
-    tidepool_repr::execution_schema::SymbolIdentity,
-    u64,
-    u64,
-);
+#[derive(Clone, Debug)]
+struct SettledNativeBinding {
+    binder: String,
+    symbol: tidepool_repr::execution_schema::SymbolIdentity,
+    generation: u64,
+    session_var: tidepool_repr::SessionVarId,
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CheckedSettledValues {
@@ -2625,13 +2626,13 @@ impl EarlierItemRuntimeInput<'_> {
         &self.selected.producer
     }
     pub fn identity(&self) -> &tidepool_repr::execution_schema::SymbolIdentity {
-        &self.selected.binding.1
+        &self.selected.binding.symbol
     }
     pub fn generation(&self) -> u64 {
-        self.selected.binding.2
+        self.selected.binding.generation
     }
     pub fn session_var(&self) -> tidepool_repr::SessionVarId {
-        tidepool_repr::SessionVarId::from_extract(self.selected.binding.3)
+        self.selected.binding.session_var
     }
     pub fn defining_scope(&self) -> u64 {
         self.selected
@@ -2661,20 +2662,20 @@ impl CheckedSettledValues {
     ) -> Result<(), CompileError> {
         let actual = actual.into_iter().collect::<Vec<_>>();
         for required in required {
-            let Some((name, identity, generation, identifier)) = self
+            let Some(binding) = self
                 .rows
                 .iter()
                 .map(|selected| &selected.binding)
-                .find(|(_, identity, _, _)| identity == required)
+                .find(|binding| &binding.symbol == required)
             else {
                 continue;
             };
             if !actual.iter().any(
                 |(actual_name, actual_identity, actual_generation, actual_id)| {
-                    *actual_name == name
-                        && *actual_identity == identity
-                        && *actual_generation == *generation
-                        && *actual_id == *identifier
+                    *actual_name == binding.binder
+                        && *actual_identity == &binding.symbol
+                        && *actual_generation == binding.generation
+                        && *actual_id == binding.session_var.raw()
                 },
             ) {
                 return Err(failure(
@@ -3071,9 +3072,9 @@ impl ExactCompiledItem {
                             && producer < consumer
                             && consumer <= inputs.stage_first_ordinal()
                             && row.producer.index() < self.item.index()
-                            && &row.binding.1 == selected.symbol()
-                            && row.binding.2 == selected.generation()
-                            && row.binding.3 == selected.session_var().raw()
+                            && &row.binding.symbol == selected.symbol()
+                            && row.binding.generation == selected.generation()
+                            && row.binding.session_var == selected.session_var()
                             && row
                                 .checked_row
                                 .certified_interface()
@@ -3106,8 +3107,8 @@ impl ExactCompiledItem {
             return Ok(None);
         }
         let selected = self.settled_values.rows.iter().find(|selected| {
-            &selected.binding.1 == leaf.identity()
-                && selected.binding.2 == leaf.generation()
+            &selected.binding.symbol == leaf.identity()
+                && selected.binding.generation == leaf.generation()
                 && leaf.type_artifact()
                     == Some(&selected.checked_row.certified_interface().artifact_id().0)
                 && selected.producer.same_cell(&self.item)
@@ -3442,12 +3443,14 @@ impl ExactCompiledPrefix {
                         };
                         winners.insert(
                             (identity.module.clone(), name.clone()),
-                            (
-                                name,
-                                identity,
-                                item.generation,
-                                u64::try_from(identifier).map_err(failure)?,
-                            ),
+                            SettledNativeBinding {
+                                binder: name,
+                                symbol: identity,
+                                generation: item.generation,
+                                session_var: tidepool_repr::SessionVarId::from_extract(
+                                    u64::try_from(identifier).map_err(failure)?,
+                                ),
+                            },
                         );
                     }
                 }
@@ -3456,7 +3459,7 @@ impl ExactCompiledPrefix {
         self.select_settled_values(winners.into_values().collect())
     }
 
-    pub(crate) fn select_settled_values(
+    fn select_settled_values(
         &self,
         rows: Vec<SettledNativeBinding>,
     ) -> Result<CheckedSettledValues, CompileError> {
@@ -3493,12 +3496,18 @@ impl ExactCompiledPrefix {
         let mut seen = BTreeSet::new();
         let mut selected_rows = Vec::with_capacity(rows.len());
         for binding in rows {
-            let (name, identity, generation, id) = &binding;
+            let SettledNativeBinding {
+                binder: name,
+                symbol: identity,
+                generation,
+                session_var,
+            } = &binding;
+            let id = session_var.raw();
             if identity.unit != "main"
                 || identity.namespace != "value"
                 || identity.record_parent.is_some()
                 || identity.occurrence != *name
-                || !seen.insert((identity.clone(), *generation, *id))
+                || !seen.insert((identity.clone(), *generation, id))
             {
                 return Err(failure(
                     "actual native selection has a duplicate or foreign identity",
@@ -3507,7 +3516,7 @@ impl ExactCompiledPrefix {
             let (producer, expected_id, checked_row) = sealed
                 .get(&(identity.module.as_str(), name.as_str()))
                 .ok_or_else(|| failure("actual native selection has no same-cell sealed binder"))?;
-            if *generation != producer.generation || id != expected_id {
+            if *generation != producer.generation || id != *expected_id {
                 return Err(failure(
                     "actual native selection differs from its sealed binder",
                 ));
