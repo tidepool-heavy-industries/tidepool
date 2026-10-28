@@ -1,5 +1,87 @@
 //! Real parked inputs through thin original-type issuance and affine mounting.
 
+#[test]
+fn abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return() {
+    let fixture = InputFixture::compile(
+        include_str!("fixtures/activation-input-function.hs"),
+        false,
+        SessionId(1910),
+    );
+    let mut resident = fixture.fresh();
+    let hole = fixture.start(&mut resident);
+    let unrelated = fixture.start(&mut resident);
+    let frame_id = resident
+        .parked
+        .iter()
+        .find(|entry| entry.name == hole.cont_id())
+        .unwrap()
+        .id;
+    let unrelated_frame_id = resident
+        .parked
+        .iter()
+        .find(|entry| entry.name == unrelated.cont_id())
+        .unwrap()
+        .id;
+
+    let lexical = resident.mint_isolated_scope_with_lease().unwrap();
+    let scope = lexical.scope();
+    let dropped = Arc::downgrade(&lexical);
+    resident
+        .retain_continuation_resource_owner(&hole, lexical)
+        .unwrap();
+    let unrelated_lexical = resident.mint_isolated_scope_with_lease().unwrap();
+    let unrelated_scope = unrelated_lexical.scope();
+    let retained = Arc::downgrade(&unrelated_lexical);
+    resident
+        .retain_continuation_resource_owner(&unrelated, unrelated_lexical)
+        .unwrap();
+    assert_eq!(
+        dropped.strong_count(),
+        1,
+        "the frame is the sole lexical owner"
+    );
+    assert_eq!(retained.strong_count(), 1);
+
+    assert!(matches!(
+        resident.abort(hole.cont_id(), "prompt lexical release".into()),
+        Err(ResidentError::Run(crate::RuntimeError::Jit(
+            tidepool_effect::error::EffectError::Handler(_)
+        )))
+    ));
+    // These observations do not enter checkout, count handles, or drain any
+    // release queue. The engine and resident records must both have consumed
+    // exactly the aborted frame before its sole owner can have dropped.
+    assert!(!resident.state.parked_ids().contains(&frame_id));
+    assert!(resident.state.parked_ids().contains(&unrelated_frame_id));
+    assert!(!resident
+        .parked
+        .iter()
+        .any(|entry| entry.name == hole.cont_id()));
+    assert!(resident
+        .parked
+        .iter()
+        .any(|entry| entry.name == unrelated.cont_id()));
+    assert_eq!(dropped.strong_count(), 0);
+    assert_eq!(retained.strong_count(), 1);
+    assert!(resident.state.scope_tree().is_live(unrelated_scope));
+    let live_on_return = resident.state.scope_tree().is_live(scope);
+    eprintln!(
+        "PROMPT_REAP_BASELINE {}",
+        serde_json::json!({
+            "aborted_scope": scope.0,
+            "aborted_scope_live_on_return": live_on_return,
+            "aborted_lexical_strong_count": dropped.strong_count(),
+            "unrelated_scope": unrelated_scope.0,
+            "unrelated_scope_live": resident.state.scope_tree().is_live(unrelated_scope),
+            "unrelated_lexical_strong_count": retained.strong_count(),
+        })
+    );
+    assert!(
+        !live_on_return,
+        "abort returned before reaping its released lexical owner"
+    );
+}
+
 #[path = "activation_input_tests/superseded_execution.rs"]
 mod superseded_execution;
 
