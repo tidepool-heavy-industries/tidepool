@@ -3477,7 +3477,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                     , ms_mod_name summary == target, ms_hsc_src summary == HsSrcFile] of
                   [summary] -> pure summary
                   _ -> liftIO (throwIO WorldCellCorrupt)
-                liftIO (restoreWorldCellPrefixFor directory observation summary environment {hsc_mod_graph=graph} prefix)
+                liftIO (restoreWorldCellPrefixFor directory observation importBasis summary environment {hsc_mod_graph=graph} prefix)
               WorldObservationSource {} -> pure environment {hsc_mod_graph=graph}
               WorldCellNameSource {} -> pure environment {hsc_mod_graph=graph}
             ready <- liftIO $ do
@@ -3701,10 +3701,10 @@ sameWorldCellHome left right = mi_module (hm_iface left) == mi_module (hm_iface 
 -- Make supplies a phase-specific dependency environment. Restore the justified
 -- lexical graph there, before rnImports and instance/family lookup, while
 -- retaining every fresh phase node and its current compiler state.
-restoreWorldCellPrefixFor :: CycleInterfaceViews -> SourceGraphObservation -> ModSummary -> HscEnv -> WorldCellPrefix -> IO HscEnv
-restoreWorldCellPrefixFor views observation summary environment prefix = do
+restoreWorldCellPrefixFor :: CycleInterfaceViews -> SourceGraphObservation -> WorldImportBasis -> ModSummary -> HscEnv -> WorldCellPrefix -> IO HscEnv
+restoreWorldCellPrefixFor views observation basis summary environment prefix = do
   ready <- restoreWorldCellPrefixHomes environment prefix
-  demand <- worldCellPrefixLexicalDemand observation summary ready prefix
+  demand <- worldCellPrefixLexicalDemand observation basis summary ready prefix
   case demand of
     Nothing -> pure ready
     Just (selected,lexical) -> do
@@ -3713,10 +3713,19 @@ restoreWorldCellPrefixFor views observation summary environment prefix = do
         >>= either (throwIO . InterfaceCapturedSelectionFailure) pure
       pure (installedLexicalEnvironment installed)
 
-worldCellPrefixLexicalDemand :: SourceGraphObservation -> ModSummary -> HscEnv -> WorldCellPrefix
+worldCellPrefixLexicalDemand :: SourceGraphObservation -> WorldImportBasis -> ModSummary -> HscEnv -> WorldCellPrefix
   -> IO (Maybe (CapturedInterfaceInputs,LexicalInstallInputs))
-worldCellPrefixLexicalDemand observation summary ready (WorldCellPrefix _ (PrefixHomeInterfaces _ captured) graph _ _ _ _ _) = do
-  let originalRetained = mgModSummaries' graph
+worldCellPrefixLexicalDemand observation@(SourceGraphObservation observedGraph _) basis summary ready
+    (WorldCellPrefix _ (PrefixHomeInterfaces _ captured) graph _ _ _ _ _) = do
+  lexical <- either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure
+    (worldImportBasisLexicalFor observedGraph basis)
+  let physicalArtifacts = Map.fromList
+        [(mkModule (stringToUnit (exactUnit artifact)) (mkModuleName (exactModule artifact)),artifact)
+        | WorldQualifiedSourceLexicalImports (WorldQualifiedSourceImports _ _ rows) <- lexical
+        , (artifact,_) <- rows]
+      physicalOwners = Map.keysSet physicalArtifacts
+      observed = Map.fromList [(mkNodeKey node,node) | node <- mgModSummaries' observedGraph]
+      originalRetained = mgModSummaries' graph
       byKey = Map.fromList [(mkNodeKey node,node) | node <- originalRetained]
       roots = [mkNodeKey node | node@(ModuleNode _ current) <- originalRetained
         , mkNodeKey node `Set.member` Set.fromList (sourceImportNodeKeys summary)]
@@ -3737,7 +3746,22 @@ worldCellPrefixLexicalDemand observation summary ready (WorldCellPrefix _ (Prefi
     maybe (throwIO (InterfaceInputMissing
       (unitString (moduleUnit owner),moduleNameString (moduleName owner)))) pure (Map.lookup owner byOwner)
   selected <- either throwIO pure (selectCapturedInterfaceInputs capturedInputs demandedArtifacts)
-  let retained = [node | node <- mgModSummaries' graph,mkNodeKey node `Set.member` demanded]
+  forM_ demandedArtifacts $ \artifact ->
+    forM_ (Map.lookup (mkModule (stringToUnit (exactUnit artifact)) (mkModuleName (exactModule artifact))) physicalArtifacts) $ \physical ->
+      unless (exactSha256 artifact == exactSha256 physical)
+        (throwIO (WorldInputsFailure WorldInputsCorrupt "World prefix physical TYPE differs from its admitted proof"))
+  retained <- forM [node | node <- mgModSummaries' graph,mkNodeKey node `Set.member` demanded] $ \node -> case node of
+    ModuleNode _ retainedSummary | ms_mod retainedSummary `Set.member` physicalOwners -> do
+      current <- maybe (throwIO (WorldInputsFailure WorldInputsCorrupt
+        "World prefix physical owner lacks its issued source observation")) pure (Map.lookup (mkNodeKey node) observed)
+      case current of
+        ModuleNode _ selected | ms_mod selected == ms_mod retainedSummary
+          && ms_hsc_src selected == ms_hsc_src retainedSummary
+          && ms_hs_hash selected == ms_hs_hash retainedSummary -> pure current
+        _ -> throwIO (WorldInputsFailure WorldInputsCorrupt "World prefix physical source differs from its completed source")
+    _ -> pure node
+  let virtualArtifacts = [artifact | artifact <- demandedArtifacts
+        , mkModule (stringToUnit (exactUnit artifact)) (mkModuleName (exactModule artifact)) `Set.notMember` physicalOwners]
       present = Set.fromList (map mkNodeKey (mgModSummaries' (hsc_mod_graph ready)))
       retainedKeys = Set.fromList (map mkNodeKey retained)
       imports = Map.fromList
@@ -3753,14 +3777,14 @@ worldCellPrefixLexicalDemand observation summary ready (WorldCellPrefix _ (Prefi
       current = map addEdges (mgModSummaries' (hsc_mod_graph ready))
       missing = [node | node <- retained, mkNodeKey node `Set.notMember` present]
   pure $ if Set.null demanded then Nothing else Just
-    (selected,CompletedPrefixLexicalInputs observation (mkModuleGraph (current ++ missing)) demandedArtifacts)
+    (selected,CompletedPrefixLexicalInputs observation (mkModuleGraph (current ++ missing)) virtualArtifacts)
 
-restoreWorldCellPrefixForPhase :: CycleInterfaceViews -> SourceGraphObservation -> ModSummary
+restoreWorldCellPrefixForPhase :: CycleInterfaceViews -> SourceGraphObservation -> WorldImportBasis -> ModSummary
   -> WorldCellPrefix -> PhaseHomeAuthority -> IO (PhaseHomeAuthority,HydratedExactInterfaces)
-restoreWorldCellPrefixForPhase views observation summary prefix@(WorldCellPrefix _ (PrefixHomeInterfaces _ captured) _ _ _ _ _ _) authority = do
+restoreWorldCellPrefixForPhase views observation basis summary prefix@(WorldCellPrefix _ (PrefixHomeInterfaces _ captured) _ _ _ _ _ _) authority = do
   support <- restoreCompletedInterfaceInputsForPhase authority captured
   advanced <- advancePhaseHomeAuthority authority support
-  demand <- worldCellPrefixLexicalDemand observation summary (phaEnvironment advanced) prefix
+  demand <- worldCellPrefixLexicalDemand observation basis summary (phaEnvironment advanced) prefix
   case demand of
     Nothing -> pure (advanced,support)
     Just (selected,lexical) -> do
@@ -4811,7 +4835,7 @@ afterLoadPhaseEnvironment plan admitted authority = case pepRegime plan of
             ,ms_mod_name current == wmpTarget world,ms_hsc_src current == HsSrcFile] of
           [current] -> pure current
           _ -> liftIO (throwIO WorldCellCorrupt)
-        fst <$> liftIO (restoreWorldCellPrefixForPhase (wmpViews world) (wmpObservation world) summary prefix authority)
+        fst <$> liftIO (restoreWorldCellPrefixForPhase (wmpViews world) (wmpObservation world) (wmpImportBasis world) summary prefix authority)
       WorldObservationSource {} -> pure authority
       WorldCellNameSource {} -> pure authority
     (importAuthority,_) <- liftIO (restoreWorldImportBasisForPhase (wmpViews world) (wmpObservation world)
@@ -5049,7 +5073,7 @@ beforeWorldModulePhase :: WorldPhasePlan result -> Map.Map (String,String) Canon
 beforeWorldModulePhase plan admitted authority summary = do
   prefixAuthority <- case wmpOperation plan of
     WorldCellSource _ _ prefix _ _ _ -> fst <$> liftIO
-      (restoreWorldCellPrefixForPhase (wmpViews plan) (wmpObservation plan) summary prefix authority)
+      (restoreWorldCellPrefixForPhase (wmpViews plan) (wmpObservation plan) (wmpImportBasis plan) summary prefix authority)
     WorldObservationSource {} -> pure authority
     WorldCellNameSource {} -> pure authority
   (importAuthority,_) <- liftIO (restoreWorldImportBasisForPhase (wmpViews plan) (wmpObservation plan)
@@ -6934,8 +6958,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         candidateKeys = Set.fromList [mkNodeKey (ModuleNode [] (admittedCandidateSummary candidate))
           | candidate <- Map.elems acceptedCandidates]
         loadDependencies = sourceLoadDependencyGraph modGraphRaw
-        candidateDeferred = if loadRequired then Set.empty else
-          reverseDependencyClosure loadDependencies candidateKeys
+        canonicalInterfaceKeys = Set.fromList
+          [mkNodeKey node | node@(ModuleNode _ summary) <- mgModSummaries' (pepLoadGraph originalPlan)
+            , isJust (canonicalOriginalFor summary)
+            , not (backendGeneratesCode (backend (ms_hspp_opts summary)))]
+        candidateDeferred = reverseDependencyClosure loadDependencies
+          ((if loadRequired then Set.empty else candidateKeys) `Set.union` canonicalInterfaceKeys)
         -- SOURCE importers, including transitive users of their types, need
         -- Make to tie their details against the current ordinary homes. Keep
         -- affected dependents and their dependencies in the existing plan.
