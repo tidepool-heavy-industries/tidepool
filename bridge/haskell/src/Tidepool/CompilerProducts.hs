@@ -84,7 +84,7 @@ import Tidepool.CertifiedProducts
   ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, nativeGlobalWitness, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , selectItemPackage, encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
   , issuePackageLinkIndex
-  , PackageLinkIndex, emptyPackageLinkIndex, lookupNativeSourceSeal )
+  , PackageLinkIndex, emptyPackageLinkIndex )
 import Tidepool.OriginalProductRoots
   ( ReconciledOriginalProducts, reconcileOriginalProducts, PriorHomeGroup, PriorOriginalExternalDemand )
 import Tidepool.DependencyEvidence
@@ -860,15 +860,12 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
           (T.pack (originalIfaceSha256 product)) (T.pack (originalProductSha256 product))
         pure (key,originalBinders group,NativeInventory.ExactHomeGroupBacking identity scope product group rows)
     priorSeeds <- fmap concat $ forM (maybe [] pure prior) $ \store ->
-      forM (Map.toAscList (NativeInventory.certifiedNativeGroups store)) $ \(coordinate@(unit,name,version,_),group) -> do
+      forM (Map.toAscList (NativeInventory.certifiedNativeGroups store)) $ \(coordinate,record) -> do
         key <- nativeKey coordinate
-        let seals = NativeInventory.certifiedNativeSourceSeals store
-        identity <- if Map.member (unit,name,version) seals then do
-            (actual,iface,native) <- either (Left . NativeInventoryBackingFailure . show) Right
-              (lookupNativeSourceSeal seals (unit,name,version))
-            Just <$> borrowedIdentity key actual iface native
-          else Right Nothing
-        pure (key,certifiedGroupBinders group,NativeInventory.PriorHomeGroupBacking identity store group)
+        unless (NativeInventory.borrowedGroupKey (NativeInventory.certifiedNativeGroupBacking record) == key)
+          (Left (NativeInventoryGroupConflict key))
+        pure (key,certifiedGroupBinders (NativeInventory.certifiedNativeGroupEvidence record),
+          NativeInventory.PriorHomeGroupBacking store record)
     let currentSeeds = emittedSeeds ++ candidateSeeds ++ exactSeeds
     currentBindings <- foldM (\known (key,binders,_) -> foldM (insertCurrent key) known binders) Map.empty currentSeeds
     priorBindings <- fmap Map.fromList $ forM
@@ -941,7 +938,7 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
     nativeKey (unit,name,version,ordinal) = Execution.NativeGroupKey (Execution.ModuleOwnerKey unit name)
       <$> traverse (shape . Execution.parseSha256Hex) version <*> shape (Execution.checkedGroupOrdinal ordinal)
     borrowedIdentity key version iface native = NativeInventory.BorrowedBackingIdentity key
-      <$> shape (Execution.parseSha256Hex version) <*> shape (Execution.parseSha256Hex iface)
+      <$> (Just <$> shape (Execution.parseSha256Hex version)) <*> shape (Execution.parseSha256Hex iface)
       <*> shape (Execution.parseSha256Hex native)
     emittedModule (ObservedOriginalProduct encoding observation) = do
       let (unit,name,interfaceBytes,groups) = moduleProductInput encoding
@@ -988,7 +985,8 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
         NativeInventory.CandidateHomeGroupBacking _ _ group ->
           backingResult (traverse candidateNativeGlobalWitness (Native.nativeGroupGlobals group)) >>= traverse recordedWitness
         NativeInventory.ExactHomeGroupBacking _ _ _ _ witnesses -> traverse recordedWitness witnesses
-        NativeInventory.PriorHomeGroupBacking _ _ group -> traverse recordedWitness (certifiedGroupGlobals group)
+        NativeInventory.PriorHomeGroupBacking _ group -> traverse recordedWitness
+          (certifiedGroupGlobals (NativeInventory.certifiedNativeGroupEvidence group))
       case Map.lookup key known of
         Just previous -> do
           unless (NativeInventory.admittedGroupBinders previous == binders
@@ -1002,8 +1000,8 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
       Right (Left (NativeInventory.emittedModuleOwner module_,NativeInventory.emittedModuleSeals module_))
     backingIdentity _ (NativeInventory.CandidateHomeGroupBacking identity _ _) = Right (Right identity)
     backingIdentity _ (NativeInventory.ExactHomeGroupBacking identity _ _ _ _) = Right (Right identity)
-    backingIdentity key (NativeInventory.PriorHomeGroupBacking identity _ _) =
-      maybe (Left (NativeInventoryBackingUnavailable key)) (Right . Right) identity
+    backingIdentity _ (NativeInventory.PriorHomeGroupBacking _ group) =
+      Right (Right (NativeInventory.certifiedNativeGroupBacking group))
     classify selected row = do
       owner <- case Execution.recordedInputOwner row of
         Just generation -> Right (NativeInventory.RetainedGenerationInput generation)
@@ -1417,7 +1415,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
                   backed identity = Map.member identity (NativeInventory.certifiedNativeReferences store)
                     || case Map.lookup identity (NativeInventory.certifiedNativeBinderOwners store) of
                       Nothing -> False
-                      Just coordinate -> maybe False (elem identity . certifiedGroupBinders)
+                      Just coordinate -> maybe False (elem identity . certifiedGroupBinders . NativeInventory.certifiedNativeGroupEvidence)
                         (Map.lookup coordinate (NativeInventory.certifiedNativeGroups store))
               forM_ (Map.elems names) $ \identity -> unless (backed identity)
                 (throwIO (PriorNativeBindingWithoutCertificate identity))

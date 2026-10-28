@@ -38,7 +38,6 @@ data NativeInventoryError
   | TargetRootWithoutCurrentGroup !SymbolIdentity
   | NativeInventoryBackingFailure !String
   | NativeInventoryMissingPackageWitness !SymbolIdentity
-  | NativeInventoryBackingUnavailable !NativeGroupKey
   deriving (Eq)
 
 instance Exception NativeInventoryError
@@ -62,7 +61,6 @@ instance Show NativeInventoryError where
   show (TargetRootWithoutCurrentGroup identity) = "target root lacks a current HOME group: " ++ show identity
   show (NativeInventoryBackingFailure reason) = "native inventory backing is invalid: " ++ reason
   show (NativeInventoryMissingPackageWitness identity) = "native input lacks its issued package witness: " ++ show identity
-  show (NativeInventoryBackingUnavailable key) = "native overlap lacks issued backing identity: " ++ show key
 
 basisOriginalBindings :: StageNativeInputBasis -> Map.Map Name SymbolIdentity
 basisOriginalBindings = Map.map fst . inputBasisBindings

@@ -50,11 +50,18 @@ data AdmittedNativeInput
 type NativeGroupCoordinate = (T.Text,T.Text,Maybe T.Text,Word)
 data CertifiedStageNativeStore = CertifiedStageNativeStore
   { certifiedNativeBinderOwners :: !(Map.Map SymbolIdentity NativeGroupCoordinate)
-  , certifiedNativeGroups :: !(Map.Map NativeGroupCoordinate (CertifiedGroupFor WorldOriginalReference))
+  , certifiedNativeGroups :: !(Map.Map NativeGroupCoordinate CertifiedNativeGroup)
   , certifiedNativeReferences :: !(Map.Map SymbolIdentity WorldOriginalReference)
   , certifiedNativeSourceSeals :: !(Map.Map (T.Text,T.Text,Maybe T.Text) (T.Text,T.Text,T.Text))
   , certifiedNativeModuleOwners :: !(Set.Set (T.Text,T.Text))
   }
+
+-- Witness rows and their physical carrier are issued together by successful
+-- certification. An unversioned World carrier still has its actual byte seals.
+data CertifiedNativeGroup = CertifiedNativeGroup
+  { certifiedNativeGroupEvidence :: !(CertifiedGroupFor WorldOriginalReference)
+  , certifiedNativeGroupBacking :: !BorrowedBackingIdentity
+  } deriving (Eq)
 
 data AdmittedNativeModule
   = CandidateNativeModule !AdmittedSourceCandidate
@@ -83,7 +90,7 @@ data EmittedModuleSeals = EmittedModuleSeals
 
 data BorrowedBackingIdentity = BorrowedBackingIdentity
   { borrowedGroupKey :: !NativeGroupKey
-  , borrowedActualVersion :: !Sha256Hex
+  , borrowedActualVersion :: !(Maybe Sha256Hex)
   , borrowedInterfaceSeal :: !Sha256Hex
   , borrowedNativeSeal :: !Sha256Hex
   } deriving (Eq, Ord, Show)
@@ -122,7 +129,7 @@ data AdmittedHomeGroupBacking
   = EmittedHomeGroupBacking !AdmittedEmittedModule !ProjectedGroup
   | CandidateHomeGroupBacking !BorrowedBackingIdentity !AdmittedSourceCandidate !NativeGroupObservation
   | ExactHomeGroupBacking !BorrowedBackingIdentity !ExactScope !ExactProduct !ExactOriginalGroup ![GlobalWitnessFor WorldOriginalReference]
-  | PriorHomeGroupBacking !(Maybe BorrowedBackingIdentity) !CertifiedStageNativeStore !(CertifiedGroupFor WorldOriginalReference)
+  | PriorHomeGroupBacking !CertifiedStageNativeStore !CertifiedNativeGroup
 
 data AdmittedHomeGroup = AdmittedHomeGroup
   { admittedGroupKey :: !NativeGroupKey
