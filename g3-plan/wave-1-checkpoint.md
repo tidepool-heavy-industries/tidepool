@@ -10,10 +10,9 @@ Earlier checkpoints and superseded handoffs remain in Git and retained evidence.
 
 Integration branch: `integration/g2-domain-runtime-20261023` in
 `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`.
-Latest joined source: `a534eed2e0285ff0f0bf0d0776dcb91f631b6d50`.
-Acceptance is partial: the phase join at `ad3b24121366d0b30d02490b588a6375db5abd31`
-compiles but its mixed-Bash execution gate fails; later bounded cleanup checks
-pass at the checkpoints recorded below.
+Latest tested joined source: `6f2d3cefb2cd800334221b5dd79d9bdf7a2aee6b`.
+Bounded phase and cleanup joins pass the checks recorded below. Complete Task 1.3,
+remaining owner migrations and release qualification remain open.
 The original dispatch base `331c7ad23745662803a35000eacf1f0753d9cbdd` committed
 the accepted plan and G2 pointers before worker creation; its production source
 matched planning revision `c07fc9f4674ff8592bd118bbf4ced0691d1e22ec`.
@@ -27,9 +26,10 @@ Implementation authorization remains in effect.
 | Compiler input basis/module eligibility and actor terminal/workspace custody | `e4104e7a1aa3883e6853c53666775ad60d6f3cae` | Owning compiler/actor/host targets compile; 17 native cases and three workflow targets pass; independent joined reviews clear |
 | Genuine rooted service and runtime custody drop ordering | `11b92b86a9b7fae5e91f4f34e76e3c0b0d407d67` | Actor consumer compiles; six runtime cases and two genuine rooted-service cases pass; independent candidate reviews clear |
 | JSONL, worktree identity, compiler response and command queue cleanup | `8dbc6b795024a54cb7a5709d421cb020cbbb50bb`, `94ac499c2ac4cc068ea4e45d118f0940ae5ee91b` | 11 distinct joined cases pass across two checkpoints; independent reviews accepted all four parcels |
-| Closed phase environment and World provenance | `ad3b24121366d0b30d02490b588a6375db5abd31` | Five affected targets compile (463 local actions); first source-boot gate executes eight cases, seven pass and mixed-Bash native-reference equality fails; five direct consumers subsequently pass at `a534eed2e0`; foundation acceptance remains open |
+| Closed phase environment and World provenance | `ad3b24121366d0b30d02490b588a6375db5abd31` | Five affected targets compile (463 local actions); first source-boot gate executes eight cases, seven pass and its mixed-Bash oracle fails; five direct consumers pass at `a534eed2e0`; the independently reviewed oracle repair at `6f2d3cefb2` then passes literal and mixed Bash, including 19 internal mixed controls |
 | Cache-stat ownership and independent request fixture repair | `5df9dbd329` | Registered cache target passes; four Rust request cases and one Haskell wire case pass; old-version negative controls remain intact |
 | Overlay command-resource consumer migration | `a534eed2e0285ff0f0bf0d0776dcb91f631b6d50` | Exact ignored OOM/COW case executes and passes through the public typed client; worker whole-node compilation and independent review passed |
+| Typed operator admission and request construction | `cea4f8aaa3457967e7e69df9db58d5eebe62a61b` | Independent source review; worker library/test/CLI compile and seven controls pass; three joined HTTP/input controls pass |
 
 Counts belong to those exact checkpoints, not a single accumulated release run.
 The last campaign retains one failed activation setup invocation using direct
@@ -54,11 +54,14 @@ Five phase direct-consumer cases pass in [their separate record](/srv/swarm/evid
 Two initial cleanup invocations selected zero tests because their full module names
 were wrong; those failures are retained and excluded from passing counts.
 The phase [merge review](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/merge-review.md),
-`build.log` and `sourceboot.log` retain exact join evidence. The failed assertion
-compares `pprOriginalBindings` with optimized Core command dependencies. The joined
-input-basis migration now carries broader availability there; the selected-output
-consumer must be traced before changing the oracle. This is an investigation,
-not a waived assertion or a passing mixed-input gate.
+`build.log` and `sourceboot.log` retain exact join evidence. The initial failed assertion compared full `pprOriginalBindings` availability with
+optimized Core demand. The test now compares independently traced finalized Core
+reachability with `preparedTargetReferences` from the actual completed World stage
+and authored root, retaining exact equality plus separate custody and Original
+reference checks. [Repair review](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/literal-bash-selected-native-oracle-review.md)
+and [two passing reruns](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/selected-oracle-acceptance.json)
+retain the construction and its limits. This observes selected prepared dependencies,
+not final emitted package certification; the original failure remains recorded.
 
 The genuine boot-refusal case uses the real deployment/profile/worker and proves
 pre-runGhc refusal, no Ready endpoint/workload, and receipted worker/socket/source
@@ -69,8 +72,8 @@ replacement under cleanup obstruction.
 
 | Owner lane | Reviewed frontier | Remaining condition |
 |---|---|---|
-| Compiler inventory 1.1/1.2 | Input basis/module eligibility is joined; TPMCAN12 transport is locally joined and strict candidate census admission is at `b54e674793` | Historical Source imports satisfied by World Original need exact issuer-backed owner/seal evidence absent from the current dependency reply; protocol extension is held for adjudication. Mandatory prior group backing is a separate bounded repair; fresh unversioned World groups remain valid |
-| World/phase environment 1.3 | Candidate `788d40225f` is joined at `ad3b241213`; independent cumulative and conflict reviews accepted source; five targets compile | Resolve the mixed-Bash selected-versus-available oracle with production evidence; direct consumer checks continue. Unlisted-reuse mutation sensitivity and Make failure transport remain unqualified |
+| Compiler inventory 1.1/1.2 | Input basis/module eligibility is joined; TPMCAN12, strict candidate census and mandatory prior backing/DATA-native split compile at `4f594d6ec9`; six focused cases pass in the worker | The conditional Source-to-World proof gap remains held: ordinary histories are refused by earlier candidate gates, while exhaustive reachability is unproved. No protocol extension or cumulative join yet; fresh unversioned World groups remain valid |
+| World/phase environment 1.3 | Candidate `788d40225f` is joined at `ad3b241213`; independent cumulative and conflict reviews accepted source; five targets compile | Mixed-Bash selected-versus-available oracle is repaired and passes; direct consumers pass. Check complete W1-20 fixture premises; unlisted-reuse mutation sensitivity and Make failure transport remain unqualified |
 | Runtime child/checkpoint custody | `d43c9c04d7`: eight native controls and independent review accept snapshot/epoch contracts | Actual delayed-child actor history still fails; resolve binding cache-witness versus semantic World admission through the existing owner without weakening stale-name/dependency refusals |
 | Cleanup-only authority, drop cleanup and dedicated-session teardown | Native drop ordering is joined; broader residency/removal design has source review | Carry counted residency through actual off-checkout compiler work, A/B/C custody and actor placement; prove settlement-before-final-drop and registry removal/waiter exclusion through real histories |
 
