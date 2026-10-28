@@ -1948,21 +1948,36 @@ async fn resident_root_serial_owner_panic_retires_requests_without_shutdown() {
         )
         .unwrap();
     assert_eq!(displays.lock().pending_count(), 1);
-    let checkpoint = forest.environment.actor_admissions.capture_checkpoint(
-        "pending capture".into(),
-        actor.identity(),
-        crate::ActorCapabilities::default(),
-        None,
-        None,
-        crate::CheckpointSourceLayer::default(),
-        forest.session,
-        tidepool_codegen::scope::ScopeId::ROOT,
-        crate::ContextCheckpointBoundary::external(
-            "panic-thread".into(),
-            "panic-call".into(),
-            "panic-call".into(),
-        ),
-    );
+    let capture_context = forest
+        .directory
+        .session_context(actor.identity())
+        .await
+        .unwrap()
+        .expect("started actor retains its admitted session context");
+    let checkpoint = forest
+        .environment
+        .runner
+        .capture_checkpoint(
+            capture_context,
+            forest.environment.actor_admissions.clone(),
+            crate::CheckpointCaptureMetadata {
+                session: capture_context.placement.session,
+                name: "pending capture".into(),
+                issuer: actor.identity(),
+                issuer_capabilities: crate::ActorCapabilities::default(),
+                issuer_model: None,
+                issuer_reasoning: None,
+                issuer_source_layer: crate::CheckpointSourceLayer::default(),
+                boundary: crate::ContextCheckpointBoundary::external(
+                    "panic-thread".into(),
+                    "panic-call".into(),
+                    "panic-call".into(),
+                ),
+                issuer_persistence_policy: crate::ActorPersistencePolicy::Ephemeral,
+            },
+        )
+        .await
+        .unwrap();
     let checkpoint = forest
         .environment
         .actor_admissions
