@@ -7298,12 +7298,7 @@ where
             )?;
             return Err(ResidentError::UnsupportedCheckedTurn);
         };
-        let rollback = (
-            binding_commit.stamp.clone(),
-            binding_commit.scope,
-            binding_commit.binding,
-            binding_commit.rollback_epoch,
-        );
+        let rollback = binding_commit.rollback;
         let binding_snapshot = binding_commit.snapshot;
         let result = facts
             .original_source
@@ -7857,24 +7852,24 @@ where
                 Ok(())
             }
             HostBindingCapture::Private(commit) => {
-                if commit.scope != scope || commit.binding != binding {
+                if commit.rollback.scope != scope || commit.rollback.binding != binding {
                     return Err(ResidentError::ForeignCustody);
                 }
-                self.retire_failed_private_host_binding((
-                    commit.stamp,
-                    commit.scope,
-                    commit.binding,
-                    commit.rollback_epoch,
-                ))
+                self.retire_failed_private_host_binding(commit.rollback)
             }
         }
     }
 
     fn retire_failed_private_host_binding(
         &mut self,
-        rollback: (super::OwnerStamp, ScopeId, SessionVarId, u64),
+        rollback: super::persistent::PrivateHostBindingRollback,
     ) -> Result<(), ResidentError> {
-        let (stamp, scope, binding, epoch) = rollback;
+        let super::persistent::PrivateHostBindingRollback {
+            stamp,
+            scope,
+            binding,
+            epoch,
+        } = rollback;
         if !stamp.matches(self.state.admission_owner())
             || self
                 .state

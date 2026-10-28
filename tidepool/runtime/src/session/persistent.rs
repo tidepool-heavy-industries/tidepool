@@ -55,11 +55,15 @@ mod package_runtime_tests;
 type DeclarationStagingContext = (SourceImports, Vec<String>, Vec<(SessionVarId, String)>);
 
 pub(super) struct PrivateHostBindingCommit {
+    pub(super) snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
+    pub(super) rollback: PrivateHostBindingRollback,
+}
+
+pub(super) struct PrivateHostBindingRollback {
     pub(super) stamp: super::OwnerStamp,
     pub(super) scope: ScopeId,
     pub(super) binding: SessionVarId,
-    pub(super) snapshot: Arc<tidepool_codegen::binding_table::BindingScopeSnapshot>,
-    pub(super) rollback_epoch: u64,
+    pub(super) epoch: u64,
 }
 
 /// One successful native installation and its exact source contribution.
@@ -4888,11 +4892,13 @@ impl PersistentSession {
         }
         self.commit_public_visibility_advance(scope, next_epoch);
         Ok(PrivateHostBindingCommit {
-            stamp: stamp.clone(),
-            scope,
-            binding,
             snapshot,
-            rollback_epoch,
+            rollback: PrivateHostBindingRollback {
+                stamp: stamp.clone(),
+                scope,
+                binding,
+                epoch: rollback_epoch,
+            },
         })
     }
 
