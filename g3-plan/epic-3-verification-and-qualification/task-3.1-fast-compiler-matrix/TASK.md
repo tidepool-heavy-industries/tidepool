@@ -98,6 +98,14 @@ coverage. Retain issuer conflict and malformed-input controls after nominalizati
 Review constructor/export fences with the implementation's first real consumer;
 separate compile/privacy evidence from dynamic authority checks.
 
+Recovery changes live acquisitions even when recorded facts and selection IDs
+are unchanged. A generated history must reopen publication handles from its
+recovered context before positive composition, and independently retain the
+stale-handle refusal. Do not turn equality of durable facts into physical-owner
+substitution. The existing publication-history counterexample and its bounded
+model correction are recorded in the
+[Wave-1 repair review](../../reviews/astra/wave-1-repair-response.md).
+
 ## Exact planned commands
 
 The new prefix is not yet registered; it is required work, not an existing pass:

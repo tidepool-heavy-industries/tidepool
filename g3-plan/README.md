@@ -1,6 +1,9 @@
 # Structural consolidation plan
 
-**Status: Wave-0 design accepted. Implementation and qualification remain paused.**
+**Status: Wave 1 authorized and underway; hosted qualification has not started.**
+The [Wave-1 checkpoint and dispatch ledger](wave-1-checkpoint.md) owns live status.
+Draft/paused headers retained in the accepted task and review documents describe
+the dispatch-base snapshot, not a continuing implementation prohibition.
 This tree is the shared working plan for Astra and Argon. It replaces the active
 instructions in [the first draft](../plans/g2-structural-consolidation-20261026.md).
 The directory name does not defer these repairs until after G2: they are the
@@ -8,7 +11,7 @@ structural work needed to make the current delivery viable. G2 remains unqualifi
 
 Planning source: `c07fc9f4674ff8592bd118bbf4ced0691d1e22ec`.
 Working checkout: `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`,
-HEAD `b3c3fb8ffaaa5700d0460da673ca0a9579fd4d51` (the first plan commit).
+Accepted contract/dispatch base: `331c7ad23745662803a35000eacf1f0753d9cbdd`.
 Source anchors below refer to the planning source; use named symbols after edits.
 Uncommitted worker code is evidence to inspect, not an accepted implementation.
 

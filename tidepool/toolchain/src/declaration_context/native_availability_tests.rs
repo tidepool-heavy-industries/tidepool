@@ -3987,15 +3987,30 @@ fn direct_native_advertisement_follows_canonical_binding_and_keeps_historical_pe
             &validation.inventory,
         )
         .unwrap();
+        let crate::certified_products::PendingImportOwner::Source {
+            owner: native,
+            original_ordinal,
+            binder,
+        } = source_import(&products[winner], 7)
+        else {
+            unreachable!()
+        };
+        let source = crate::certified_products::ReceiptImportOwner::Source {
+            unit: native.unit.clone(),
+            module: native.module.clone(),
+            module_version: Some(native.module_version.clone()),
+            original_ordinal,
+            binder,
+        };
+        let selected_source = receipt.target_source_entry(&source).unwrap();
         assert_eq!(
-            receipt
-                .target_original(products[winner].owner())
-                .unwrap()
-                .unwrap()
-                .descriptor
-                .id,
+            selected_source.entry().descriptor.id,
             entries[winner].descriptor.id
         );
+        assert!(matches!(
+            selected_source.origin(),
+            crate::certified_products::TargetSourceOrigin::SelectedInput
+        ));
         let canonical_only = ArtifactInventory::default();
         let canonical_entry = Arc::new(ArtifactEntry::canonical(
             products[0].module_interface().clone(),

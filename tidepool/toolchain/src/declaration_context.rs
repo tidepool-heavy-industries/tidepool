@@ -1308,17 +1308,37 @@ impl std::fmt::Debug for CompletedNativeProductAvailability {
     }
 }
 
+/// A single validated historical selection; owner and index come from this receipt.
+pub(crate) struct SelectedPriorProduct<'a> {
+    index: usize,
+    product: &'a Arc<CompletedNativeProductAvailability>,
+}
+
+impl<'a> SelectedPriorProduct<'a> {
+    fn new(index: usize, product: &'a Arc<CompletedNativeProductAvailability>) -> Self {
+        Self { index, product }
+    }
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+    pub(crate) fn product(&self) -> &'a Arc<CompletedNativeProductAvailability> {
+        self.product
+    }
+    pub(crate) fn owner(&self) -> &'a tidepool_repr::execution_schema::CachedHomeOwner {
+        self.product.row().original_owner()
+    }
+}
+
 impl CompletedNativeProductAvailability {
     /// Select only a matching nominal coordinate among actual completed
     /// receipts. Retained alternatives are passive until this query chooses.
     pub(crate) fn select_prior<'a>(
         products: impl IntoIterator<Item = (usize, &'a Arc<Self>)>,
-        unit: &str,
-        module: &str,
-        version: Option<&tidepool_repr::execution_schema::ModuleVersion>,
-        reference: Option<PriorNativeProductReference<'_>>,
+        reference: PriorNativeProductReference<'_>,
         operation: Option<&tidepool_repr::execution_schema::InventoryOperation>,
-    ) -> Result<Option<(usize, &'a Arc<Self>)>, crate::certified_products::CertificationError> {
+    ) -> Result<Option<SelectedPriorProduct<'a>>, crate::certified_products::CertificationError>
+    {
+        let (unit, module, version) = reference.module();
         let mut selected: Option<(usize, &Arc<Self>)> = None;
         for (index, product) in products {
             if let Some(operation) = operation {
@@ -1338,7 +1358,7 @@ impl CompletedNativeProductAvailability {
                 )?;
             }
             if version.is_some_and(|version| version != &actual.module_version)
-                || reference.is_some_and(|reference| !reference.matches(product))
+                || !reference.matches(product)
             {
                 continue;
             }
@@ -1352,7 +1372,7 @@ impl CompletedNativeProductAvailability {
                 selected = Some((index, product));
             }
         }
-        Ok(selected)
+        Ok(selected.map(|(index, product)| SelectedPriorProduct::new(index, product)))
     }
 
     pub(crate) fn own_offer(&self) -> &crate::artifact_inventory::IssuedNativeOffer {
@@ -10423,45 +10443,66 @@ impl CompilerArtifactMetadata {
 
 /// A nominal receipt coordinate. HOME annotations carry a physical ordinal;
 /// Source references additionally carry the actual binder and optional version.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PriorNativeProductReference<'a> {
     Source {
+        unit: &'a str,
+        module: &'a str,
         version: Option<&'a tidepool_repr::execution_schema::ModuleVersion>,
         ordinal: u32,
         binder: &'a tidepool_repr::execution_schema::SymbolIdentity,
     },
     Home {
+        unit: &'a str,
+        module: &'a str,
+        version: Option<&'a tidepool_repr::execution_schema::ModuleVersion>,
         ordinal: u32,
     },
 }
 
-impl PriorNativeProductReference<'_> {
-    pub(crate) fn matches(self, receipt: &CompletedNativeProductAvailability) -> bool {
-        let owner = receipt.row().original_owner();
-        let (ordinal, binder) = match self {
+impl<'a> PriorNativeProductReference<'a> {
+    fn module(
+        self,
+    ) -> (
+        &'a str,
+        &'a str,
+        Option<&'a tidepool_repr::execution_schema::ModuleVersion>,
+    ) {
+        match self {
             Self::Source {
+                unit,
+                module,
                 version,
+                ..
+            }
+            | Self::Home {
+                unit,
+                module,
+                version,
+                ..
+            } => (unit, module, version),
+        }
+    }
+    fn matches(self, receipt: &CompletedNativeProductAvailability) -> bool {
+        let owner = receipt.row().original_owner();
+        match self {
+            Self::Source {
+                ordinal, binder, ..
+            } => crate::certified_products::source_entry_contains(
+                receipt.own_offer().original_acquisition(),
+                owner,
                 ordinal,
                 binder,
-            } => {
-                if version.is_some_and(|version| version != &owner.module_version) {
+            ),
+            Self::Home { ordinal, .. } => {
+                let ArtifactPayload::Original(product) =
+                    &receipt.own_offer().original_acquisition().payload
+                else {
                     return false;
-                }
-                (ordinal, Some(binder))
+                };
+                product.original_native().group(ordinal).is_some()
             }
-            Self::Home { ordinal } => (ordinal, None),
-        };
-        let ArtifactPayload::Original(product) =
-            &receipt.own_offer().original_acquisition().payload
-        else {
-            return false;
-        };
-        product
-            .original_native()
-            .group(ordinal)
-            .is_some_and(|group| {
-                binder.is_none_or(|binder| group.group().binders().contains(binder))
-            })
+        }
     }
 }
 
@@ -10533,21 +10574,24 @@ impl<'a> ProductCompilerInputs<'a> {
     /// compiler roles and executable groups remain with their separate issuers.
     pub(crate) fn prior_nominal_source_product(
         &self,
-        owner: &ExactModuleIdentity,
         reference: PriorNativeProductReference<'_>,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<
         Option<&Arc<CompletedNativeProductAvailability>>,
         crate::certified_products::CertificationError,
     > {
+        let (unit, module, _) = reference.module();
+        let owner = ExactModuleIdentity {
+            unit: unit.to_owned(),
+            module: module.to_owned(),
+        };
         let source = self
             .program_support
-            .map(|support| support.physical_product(owner))
+            .map(|support| support.physical_product(&owner))
             .transpose()?
             .flatten();
         WorldStageNativeProducts::prior_product(
             self.prior_native_products,
-            owner,
             reference,
             source,
             operation,
@@ -13022,8 +13066,12 @@ impl PriorProgramSourceWitness<'_> {
             .flatten();
         WorldStageNativeProducts::prior_product(
             Some(self.native_products),
-            &owner,
-            PriorNativeProductReference::Home { ordinal },
+            PriorNativeProductReference::Home {
+                unit,
+                module,
+                version: None,
+                ordinal,
+            },
             source,
             self.operation,
         )
@@ -13747,7 +13795,6 @@ impl WorldStageNativeProducts {
     /// does not consult general custody, issue SOURCE roles, or choose groups.
     fn prior_product<'a>(
         stages: Option<&'a imbl::Vector<Self>>,
-        owner: &ExactModuleIdentity,
         reference: PriorNativeProductReference<'_>,
         source: Option<&'a Arc<CompletedNativeProductAvailability>>,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
@@ -13768,13 +13815,10 @@ impl WorldStageNativeProducts {
                         .flat_map(|stage| stage.products.iter()),
                 )
                 .enumerate(),
-            &owner.unit,
-            &owner.module,
-            None,
-            Some(reference),
+            reference,
             Some(operation),
         )
-        .map(|selected| selected.map(|(_, product)| product))
+        .map(|selected| selected.map(|selected| selected.product()))
     }
 
     pub(crate) fn stage(&self) -> &Arc<crate::compiler_world::CheckedWorldCellStage> {
@@ -13917,8 +13961,12 @@ pub(crate) fn assert_completed_nominal_program_support(
     let inputs = ProductCompilerInputs::from_exact(receiving).with_program_support(Some(&support));
     let carried = inputs
         .prior_nominal_source_product(
-            owner,
-            PriorNativeProductReference::Home { ordinal: blocked },
+            PriorNativeProductReference::Home {
+                unit: &owner.unit,
+                module: &owner.module,
+                version: None,
+                ordinal: blocked,
+            },
             operation,
         )
         .unwrap()
@@ -13957,8 +14005,12 @@ pub(crate) fn assert_completed_nominal_program_support(
     assert!(
         ProductCompilerInputs::from_exact(receiving)
             .prior_nominal_source_product(
-                owner,
-                PriorNativeProductReference::Home { ordinal: blocked },
+                PriorNativeProductReference::Home {
+                    unit: &owner.unit,
+                    module: &owner.module,
+                    version: None,
+                    ordinal: blocked
+                },
                 operation
             )
             .unwrap()
@@ -14067,17 +14119,19 @@ pub(crate) fn assert_world_repeated_source_refusals(
                 };
                 let owner = &entry.descriptor.owner;
                 let reference = PriorNativeProductReference::Source {
+                    unit: &owner.unit,
+                    module: &owner.module,
                     version: None,
                     ordinal,
                     binder,
                 };
                 assert!(receiving
-                    .prior_nominal_source_product(owner, reference, &validation.inventory)
+                    .prior_nominal_source_product(reference, &validation.inventory)
                     .unwrap()
                     .is_none());
                 let receiving = receiving.clone().with_prior_native_products(&history);
                 let selected = receiving
-                    .prior_nominal_source_product(owner, reference, &validation.inventory)
+                    .prior_nominal_source_product(reference, &validation.inventory)
                     .unwrap()
                     .unwrap();
                 assert!(
@@ -14086,8 +14140,12 @@ pub(crate) fn assert_world_repeated_source_refusals(
                 );
                 assert!(receiving
                     .prior_nominal_source_product(
-                        owner,
-                        PriorNativeProductReference::Home { ordinal: u32::MAX },
+                        PriorNativeProductReference::Home {
+                            unit: &owner.unit,
+                            module: &owner.module,
+                            version: None,
+                            ordinal: u32::MAX
+                        },
                         &validation.inventory
                     )
                     .unwrap()
@@ -14096,8 +14154,9 @@ pub(crate) fn assert_world_repeated_source_refusals(
                 wrong_binder.occurrence.push_str("_not_issued");
                 assert!(receiving
                     .prior_nominal_source_product(
-                        owner,
                         PriorNativeProductReference::Source {
+                            unit: &owner.unit,
+                            module: &owner.module,
                             version: None,
                             ordinal,
                             binder: &wrong_binder

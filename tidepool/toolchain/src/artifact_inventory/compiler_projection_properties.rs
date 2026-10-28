@@ -720,6 +720,22 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
                 &crate::declaration_context::ProtectedScaffoldRequirements::default(),
             )
             .unwrap();
+        let InputNativeDecision::IssuedChoices(expected_choices) = output
+            .compiler_inputs()
+            .compiler_source_support()
+            .checked_native_input_decision(
+                catalog.original(0, version).descriptor.id,
+                canonical,
+                product.owner(),
+            )
+            .unwrap()
+        else {
+            panic!("completed original records its exact choices")
+        };
+        assert_eq!(
+            expected_choices.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from(ORDINALS)
+        );
         for support in [&empty, &unchanged] {
             match support
                 .checked_native_input_decision(
@@ -729,9 +745,11 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
                 )
                 .unwrap()
             {
-                InputNativeDecision::IssuedChoices(choices) => assert!(choices.is_empty()),
+                InputNativeDecision::IssuedChoices(choices) => {
+                    assert_eq!(choices, expected_choices)
+                }
                 InputNativeDecision::UnissuedPolicy => {
-                    panic!("Full availability cannot erase an issued empty choice")
+                    panic!("closing a request cannot erase its issued choices")
                 }
             }
         }
@@ -739,13 +757,28 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
             .selected_original_closure(output.issued_artifacts())
             .unwrap();
         let support = empty.certify_original_closure(&closure).unwrap();
-        // The explicit selection consumes all three completed output bodies here;
-        // the later target demand independently selects only its exact closure.
+        // Compiler roles and Full availability retain every fixture body without
+        // selecting executable roots. The actual target below selects its closure.
         let expected = (0..MODULES)
             .flat_map(|module| ORDINALS.map(|ordinal| (module, version, ordinal)))
             .map(|group| catalog.key(group))
             .collect::<BTreeSet<_>>();
-        assert_eq!(support.artifacts().selected_native_groups(), expected);
+        assert!(support.artifacts().selected_native_groups().is_empty());
+        let available = support
+            .native_offers()
+            .iter()
+            .flat_map(|offer| {
+                offer
+                    .issued_group_carriers()
+                    .unwrap()
+                    .into_keys()
+                    .map(|binding| NativeGroupKey {
+                        artifact: binding.binding.artifact(),
+                        original_ordinal: binding.original_ordinal,
+                    })
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(available, expected);
         catalog.assert_projection(
             support.artifacts(),
             support.projection(),
@@ -824,8 +857,10 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
                     &validation.inventory,
                 )
                 .unwrap();
-            let expected = selected_bindings(selected.artifacts())
-                .into_iter()
+            let expected = offered
+                .issued_group_carriers()
+                .unwrap()
+                .into_keys()
                 .filter(|binding| {
                     expected_keys.contains(&NativeGroupKey {
                         artifact: binding.binding.artifact(),
@@ -835,7 +870,7 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
                 .collect::<BTreeSet<_>>();
             assert_eq!(expected.len(), expected_keys.len());
             let initial_bindings = selected_bindings(inputs.artifacts());
-            assert!(expected.is_subset(&initial_bindings));
+            assert!(initial_bindings.is_empty());
             let inventory = inputs.artifacts().inventory();
             let physical = inventory
                 .bind_segment(inputs.artifacts(), vec![], &receipt, &mut validation)
@@ -857,7 +892,8 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
                     &mut validation,
                 )
                 .unwrap();
-            assert_eq!(selected_bindings(target.artifacts()), initial_bindings);
+            assert_eq!(selected_bindings(target.artifacts()), expected);
+            assert!(selected_bindings(inputs.artifacts()).is_empty());
             assert_eq!(target.resolve().unwrap().groups(), &expected);
             assert_eq!(
                 target
@@ -875,6 +911,10 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
                     catalog.generations[version * MODULES]
                 )])
             );
+            let requested_entry = catalog.original(0, 1 - version);
+            let ArtifactPayload::Original(requested_product) = &requested_entry.payload else {
+                unreachable!()
+            };
             let (prepared, observations) = super::tests::source_target_data(&[(
                 catalog.original(0, 1 - version).as_ref(),
                 11,
@@ -895,9 +935,10 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
                 .map(|_| ());
             assert!(
                 matches!(&refused, Err(crate::CompileError::CompilerEvidence(error))
-                if matches!(error.as_ref(), crate::certified_products::CertificationError::Mismatch(
-                    "source module version"
-                ))),
+                if matches!(error.as_ref(), crate::certified_products::CertificationError::SourceOutsideCompilerSelection {
+                    owner: refused_owner, requested_version, original_ordinal: None,
+                } if refused_owner == &owner(0)
+                    && requested_version == &requested_product.owner().module_version)),
                 "a different Original version must refuse at Source owner validation: {refused:?}",
             );
             assert_eq!(inventory.metrics().issued_scope_nodes, before_targets);

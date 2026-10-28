@@ -1,5 +1,7 @@
 """Artifact mutation and runtime selection checks for native qualification."""
 import importlib.util
+import ast
+import re
 import contextlib
 import io
 import errno
@@ -1128,7 +1130,8 @@ class NativeQualificationTests(unittest.TestCase):
                             'test': name,
                             'passed': not (index == affected and mutation == 'failed'),
                             'execution': {'executed_test_count': int(not (index == affected and mutation == 'zero')),
-                                          'exit_code': 0},
+                                          'exit_code': 0, 'process_cleanup_status': 'confirmed',
+                                          'hosted_cleanup_status': 'confirmed', 'compiler_cleanup_status': 'confirmed'},
                         })
                     return subprocess.CompletedProcess(command, 0)
 
@@ -1259,7 +1262,9 @@ class NativeQualificationTests(unittest.TestCase):
                 for index, test in enumerate(qualification.PREPARED_CHILD_TESTS):
                     qualification.write_json(tests / f'case-{index}.json', {
                         'test': test, 'passed': True,
-                        'execution': {'executed_test_count': 1, 'exit_code': 0}})
+                        'execution': {'executed_test_count': 1, 'exit_code': 0,
+                                      'process_cleanup_status': 'confirmed', 'hosted_cleanup_status': 'confirmed',
+                                      'compiler_cleanup_status': 'confirmed'}})
                 return subprocess.CompletedProcess(command, 0)
 
             with patch.object(qualification, 'verify', return_value=descriptor), \
@@ -1297,7 +1302,9 @@ class NativeQualificationTests(unittest.TestCase):
                     for index, test in enumerate(selected):
                         qualification.write_json(output / f'tests/case-{index}.json', {
                             'test': test, 'passed': passed,
-                            'execution': {'executed_test_count': count, 'exit_code': 0 if passed else 101}})
+                            'execution': {'executed_test_count': count, 'exit_code': 0 if passed else 101,
+                                          'process_cleanup_status': 'confirmed', 'hosted_cleanup_status': 'confirmed',
+                                          'compiler_cleanup_status': 'confirmed'}})
                     return subprocess.CompletedProcess(command, 0)
                 with patch.object(qualification, 'verify', return_value=descriptor), \
                      patch.object(qualification.subprocess, 'run', side_effect=execute):
@@ -1398,14 +1405,20 @@ class NativeQualificationTests(unittest.TestCase):
             'actor_host::embedded_recovery_tests::production_persona_crash_preserves_edited_context_without_reinitialization',
             'actor_host::coherent_reload_acceptance_tests::coherent_reload_replaces_the_notebook_and_prompts_without_rewriting_issued_work',
             'actor_host::embedded_recovery_tests::production_coherent_reload_recovers_published_configuration_without_recapturing_draft',
-            'actor_host::embedded_recovery_tests::production_coherent_reload_recovery_refuses_corrupt_selected_installer'])
-        self.assertEqual(cohort['expected_count'], 7)
+            'actor_host::embedded_recovery_tests::production_coherent_reload_recovery_refuses_corrupt_selected_installer',
+            'actor_host::coherent_reload_acceptance_tests::standard_reload_retains_complete_large_source_receipts_after_publication',
+            'actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_binding_without_trailing_units',
+            'actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_declaration_without_trailing_units',
+            'actor_host::coherent_reload_acceptance_tests::reload_rejects_bound_result_without_trailing_units',
+            'actor_host::coherent_reload_acceptance_tests::bindingless_reload_rejects_trailing_effects_without_replaying_reload',
+            'actor_host::startup_context_acceptance_tests::released_root_startup_already_owns_its_source_generation'])
+        self.assertEqual(cohort['expected_count'], 13)
         self.assertFalse(cohort['ignored'])
         self.assertEqual(cohort['max_jobs'], 1)
         self.assertEqual(cohort['compiler_mode'], 'owned-resident')
         shared_history = 'actor_host::startup_persona_acceptance_tests::persona_with_shared_workspace_keeps_effects_and_later_cells_usable'
         crash_history = 'actor_host::embedded_recovery_tests::production_persona_crash_preserves_edited_context_without_reinitialization'
-        for mutation in ('control', 'missing', 'missing_shared_history', 'duplicate', 'zero', 'unknown', 'failed', 'nonzero_exit'):
+        for mutation in ('control', 'missing', 'missing_shared_history', 'duplicate', 'zero', 'unknown', 'failed', 'nonzero_exit', 'unobserved_host'):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 descriptor_path = root / 'qualification.json'
@@ -1425,7 +1438,7 @@ class NativeQualificationTests(unittest.TestCase):
                                                    '/frozen/runner', '/frozen/libtest'])
                     self.assertEqual([command[i + 1] for i, word in enumerate(command)
                                       if word == '--exact'], cohort['tests'])
-                    self.assertEqual(command[command.index('--expected-count') + 1], '7')
+                    self.assertEqual(command[command.index('--expected-count') + 1], '13')
                     self.assertIn('--retain-artifacts', command)
                     self.assertNotIn('--ignored', command)
                     for name, path in resources.items():
@@ -1447,7 +1460,7 @@ class NativeQualificationTests(unittest.TestCase):
                             'execution': {'executed_test_count': count,
                                           'exit_code': 101 if mutation == 'nonzero_exit' else 0,
                                           'process_cleanup_status': 'confirmed',
-                                          'hosted_cleanup_status': 'not_observed' if name == crash_history else 'confirmed',
+                                          'hosted_cleanup_status': 'not_observed' if mutation == 'unobserved_host' and name == crash_history else 'confirmed',
                                           'compiler_cleanup_status': 'confirmed'}})
                     return subprocess.CompletedProcess(command, 0)
 
@@ -1459,11 +1472,71 @@ class NativeQualificationTests(unittest.TestCase):
                 report = json.loads((output / 'report.json').read_text())
                 self.assertEqual(code, int(mutation != 'control'))
                 self.assertEqual(report['behavior_selection_completed'], mutation == 'control')
-                self.assertEqual(report['expected_count'], 7)
-                if mutation == 'control':
+                self.assertEqual(report['expected_count'], 13)
+                if mutation in ('control', 'unobserved_host'):
                     crash = next(record for record in report['tests']
                                  if record['test'] == crash_history)
-                    self.assertEqual(crash['execution']['hosted_cleanup_status'], 'not_observed')
+                    self.assertEqual(crash['execution']['hosted_cleanup_status'],
+                                     'not_observed' if mutation == 'unobserved_host' else 'confirmed')
+
+    def test_reload_and_startup_roster_uses_existing_host_selectors_and_resources(self):
+        root = SCRIPT.parents[2]
+        host = root / 'exomonad/host'
+        rules = {}
+        for node in ast.parse((host / 'BUCK').read_text()).body:
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                fields = {field.arg: field.value for field in node.value.keywords}
+                if isinstance(fields.get('name'), ast.Constant):
+                    rules[fields['name'].value] = fields
+        binary = 'exomonad_host_unit_tests'
+        self.assertEqual(qualification.ARTIFACT_TARGETS['bin/tidepool-tests'], '//exomonad/host:' + binary)
+        self.assertEqual(qualification.programs(Path('/frozen'))['libtest'], '/frozen/bin/tidepool-tests')
+        sources = ast.literal_eval(rules[binary + '_sources']['mapped_srcs'])
+        self.assertEqual(ast.literal_eval(rules[binary]['srcs_filegroup']), ':' + binary + '_sources')
+        required = {
+            'facade_root_startup_source_test': [
+                'actor_host::startup_context_acceptance_tests::released_root_startup_already_owns_its_source_generation'],
+            'facade_reload_default_publication_test': [
+                'actor_host::coherent_reload_acceptance_tests::standard_reload_retains_complete_large_source_receipts_after_publication'],
+            'facade_reload_supersession_test': [
+                'actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_binding_without_trailing_units',
+                'actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_declaration_without_trailing_units',
+                'actor_host::coherent_reload_acceptance_tests::reload_rejects_bound_result_without_trailing_units',
+                'actor_host::coherent_reload_acceptance_tests::bindingless_reload_rejects_trailing_effects_without_replaying_reload'],
+        }
+        cohorts = qualification.cohorts()
+        cohort = cohorts['persona-startup']
+        self.assertFalse(cohort['ignored'])
+        self.assertEqual(cohort['compiler_mode'], 'owned-resident')
+        self.assertEqual(cohort['required_stdlib_mode'], 'catalog-backed')
+        self.assertEqual(cohort['required_startup_mode'], 'prepared')
+        self.assertTrue({'TIDEPOOL_COMPILER_MODULES', 'TIDEPOOL_PREPARED_ROOT_ENTRY',
+                         'EXOMONAD_EMBEDDED_ASSET_ROOT', 'TIDEPOOL_TEST_FIXTURE_ROOT'}
+                        <= set(cohort['required_environment']))
+        for definition in cohorts.values():
+            self.assertEqual(len(definition['tests']), len(set(definition['tests'])))
+            self.assertEqual(definition['expected_count'], len(definition['tests']))
+        for target, names in required.items():
+            rule = rules[target]
+            self.assertEqual(ast.literal_eval(rule['binary']), ':' + binary)
+            self.assertEqual(ast.literal_eval(rule['exact_tests']), names)
+            self.assertFalse(ast.literal_eval(rule['ignored']))
+            self.assertEqual(ast.literal_eval(rule['case_compiler_modes']),
+                             dict.fromkeys(names, 'owned-resident'))
+            self.assertTrue({'TIDEPOOL_EXTRACT', 'TIDEPOOL_EXTRACT_WORKER', 'TIDEPOOL_TEST_FIXTURE_ROOT',
+                             'EXOMONAD_EMBEDDED_ASSET_ROOT', 'TIDEPOOL_COMPILER_DEPLOYMENT',
+                             'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG'}
+                            <= ast.literal_eval(rule['resource_env']).keys())
+            for name in names:
+                with self.subTest(selector=name):
+                    self.assertEqual(sum(definition['tests'].count(name) for definition in cohorts.values()), 1)
+                    self.assertIn(name, cohort['tests'])
+                    _, module, function = name.split('::')
+                    relative = f'src/actor_host/{module}.rs'
+                    self.assertEqual(sources[relative], 'exomonad/host/' + relative)
+                    source = (host / relative).read_text()
+                    self.assertRegex(source, r'#\[tokio::test[^\n]*\]\nasync fn ' + re.escape(function) + r'\(')
+                    self.assertIn('mod ' + module + ';', (host / 'src/actor_host.rs').read_text())
 
     def test_persona_startup_refuses_unmatched_resources_and_parallel_execution(self):
         cohort = qualification.cohorts()['persona-startup']
@@ -1542,6 +1615,8 @@ class NativeQualificationTests(unittest.TestCase):
                         'test': qualification.HARNESS_PERFORMANCE_TESTS[0], 'passed': True,
                         'execution': {'artifact_root': str(root / 'case/artifacts'),
                                       'executed_test_count': count, 'exit_code': 0,
+                                      'process_cleanup_status': 'confirmed', 'hosted_cleanup_status': 'confirmed',
+                                      'compiler_cleanup_status': 'confirmed',
                                       'diagnostic_evidence_complete': diagnostics,
                                       'artifacts_retained_after_success': retained}})
                     return subprocess.CompletedProcess(command, 0)
@@ -2164,6 +2239,98 @@ class NativeQualificationTests(unittest.TestCase):
                     qualification.run_cohort(SimpleNamespace())
                 verify.assert_not_called()
 
+    def test_resident_cohort_requires_reaped_runner_and_each_cleanup_domain(self):
+        missing = object()
+        mutations = [('control', None)]
+        mutations.extend(('runner_reaped', value) for value in (missing, False, None, 1))
+        mutations.extend((domain, value)
+                         for domain in ('process', 'hosted', 'compiler')
+                         for value in (missing, 'unknown', 'unconfirmed', 'not_observed', 'not_started'))
+        for cohort_name, cohort in qualification.cohorts().items():
+            self.assertEqual(cohort['compiler_mode'], 'owned-resident')
+            self.assertIs(cohort['require_confirmed_cleanup'], True)
+            for field, value in mutations:
+                with self.subTest(cohort=cohort_name, field=field, value=value), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    descriptor_path = root / 'descriptor.json'
+                    descriptor_path.write_text('{}')
+                    name = cohort['tests'][0]
+                    descriptor = {
+                        'external_inputs': {'runtime_tools': {'path': '/declared/tools'}},
+                        'cohorts': {cohort_name: cohort},
+                        'programs': {'runner': '/declared/runner', 'libtest': '/declared/libtest'},
+                        'source_oid': 'a' * 40, 'harness_revision': 'b' * 40,
+                        'profile': 'fast-dev', 'stdlib_mode': 'catalog-backed', 'startup_mode': 'prepared',
+                        'environment': {key: '/declared/' + key for key in cohort.get('required_environment', [])},
+                    }
+                    args = SimpleNamespace(jobs=1, service_slice=None, delegated_service=False,
+                                           descriptor=descriptor_path, cohort=cohort_name, output=root / 'out',
+                                           exact_test=[name])
+                    execution = {'status': 'finished', 'executed_test_count': 1, 'exit_code': 0,
+                                 'process_cleanup_status': 'confirmed', 'hosted_cleanup_status': 'confirmed',
+                                 'compiler_cleanup_status': 'confirmed'}
+                    if 'minimum_compiler_workers' in cohort:
+                        execution['compiler_allowances'] = {
+                            'requested_foreground_jobs': cohort.get('required_foreground_jobs'),
+                            'requested_preparation_jobs': cohort.get('required_preparation_jobs'),
+                            'worker_processes': cohort['minimum_compiler_workers']}
+                    owner = {'runner': {'pid': -1, 'start_identity': None}, 'runner_reaped': True,
+                             'runner_exit_code': 0, 'cancellation_requests': [], 'confirmed_interruptions': []}
+                    if field == 'runner_reaped':
+                        if value is missing:
+                            owner.pop(field)
+                        else:
+                            owner[field] = value
+                    elif field != 'control':
+                        key = field + '_cleanup_status'
+                        if value is missing:
+                            execution.pop(key)
+                        else:
+                            execution[key] = value
+                    record = {'test': name, 'passed': True, 'execution': captured_execution(execution)}
+
+                    def run_owned(command, environment, stdout, stderr, receipt_path, *unused):
+                        qualification.write_json(receipt_path.parent / 'tests/case.json', record)
+                        return subprocess.CompletedProcess(command, 0), owner
+
+                    def measurement(*args, **kwargs):
+                        return {'schema': 2, 'assessment': {
+                            'status': 'qualified_frozen_timing' if args[4] else 'insufficient_observations'}}
+
+                    with patch.dict(os.environ, {}, clear=True), \
+                         patch.object(qualification, 'verify', return_value=descriptor), \
+                         patch.object(qualification, 'run_owned_qualification_runner', side_effect=run_owned), \
+                         patch.object(qualification, 'analyze_harness_performance', side_effect=measurement) as analyze:
+                        code = qualification.run_cohort(args)
+                    report = json.loads((args.output / 'report.json').read_text())
+                    retained = json.loads((args.output / 'run-owner.json').read_text())
+                    accepted = field == 'control'
+                    self.assertEqual(code, int(not accepted))
+                    self.assertEqual(report['behavioral_completed'], accepted)
+                    self.assertEqual(report['behavior_selection_completed'], accepted)
+                    self.assertEqual(report['runner_exit_code'], 0)
+                    self.assertEqual(report['executed_test_count'], 1)
+                    self.assertTrue(report['trace_selection_confirmed'])
+                    self.assertTrue(report['compiler_allowance_selection_confirmed'])
+                    self.assertTrue(report['tests'][0]['passed'])
+                    if 'measurement_reporter' in cohort:
+                        self.assertEqual(analyze.call_args.args[4], accepted)
+                        self.assertEqual(report['measurement']['assessment']['status'],
+                                         'qualified_frozen_timing' if accepted else 'insufficient_observations')
+                    else:
+                        analyze.assert_not_called()
+                    self.assertEqual(retained.get('runner_reaped', missing), owner.get('runner_reaped', missing))
+                    expected_process = 'confirmed'
+                    if field == 'runner_reaped':
+                        expected_process = 'unknown'
+                    elif field == 'process':
+                        expected_process = 'unknown' if value in (missing, 'not_observed') else value
+                    self.assertEqual(retained['case_process_cleanup_status'], expected_process)
+                    self.assertNotIn('case_process_cleanup_status', report['tests'][0]['execution'])
+                    for domain in ('process', 'hosted', 'compiler'):
+                        key = domain + '_cleanup_status'
+                        self.assertEqual(retained['case_cleanup'][0][key], execution.get(key))
+
     def test_frozen_cohort_rejects_otherwise_passing_diagnostic_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2184,7 +2351,8 @@ class NativeQualificationTests(unittest.TestCase):
                     output = root / label
                     args = SimpleNamespace(jobs=1, service_slice=None, delegated_service=False,
                                            descriptor=descriptor_path, cohort='m2', output=output)
-                    execution = {'executed_test_count': 1, 'exit_code': 0}
+                    execution = {'executed_test_count': 1, 'exit_code': 0, 'process_cleanup_status': 'confirmed',
+                                 'hosted_cleanup_status': 'confirmed', 'compiler_cleanup_status': 'confirmed'}
                     if marker is not None:
                         execution['startup_diagnostic_seconds'] = marker
                     receipt = {'test': 'suite::works', 'passed': True, 'execution': captured_execution(execution)}
@@ -2671,6 +2839,8 @@ class NativeQualificationTests(unittest.TestCase):
                     qualification.write_json(tests / f'{index}.json', {
                         'test': name, 'passed': True,
                         'execution': {'executed_test_count': 1, 'exit_code': 0,
+                                      'process_cleanup_status': 'confirmed', 'hosted_cleanup_status': 'confirmed',
+                                      'compiler_cleanup_status': 'confirmed',
                                       'compiler_allowances': {'requested_foreground_jobs': receipt_foreground_jobs if receipt_foreground_jobs is not None else foreground_jobs,
                                                               'requested_preparation_jobs': preparation_jobs,
                                                               'worker_processes': receipt_workers if receipt_workers is not None else (compiler_workers or 1)}}})

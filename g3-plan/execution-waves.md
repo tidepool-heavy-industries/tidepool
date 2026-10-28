@@ -1,17 +1,23 @@
 # Small parcels, explicit dependencies and joined review
 
-Status: planning only. **Nothing here dispatches implementation.**
+Status: the coordinator lifted the implementation pause and dispatched Wave 1
+from `331c7ad23745662803a35000eacf1f0753d9cbdd`. The
+[checkpoint and dispatch ledger](wave-1-checkpoint.md) owns live lane status,
+evidence and open interface decisions. The [independent dispatch](wave-2-dispatch.md)
+resumes 2.1.2 and 3.3.1 with first-interface review. Task 1.3 resumes its first
+implementation checkpoint under the [Revision 7 disposition](reviews/astra/wave-1-phase-environment-revision-7-disposition.md).
 Parent: [overall plan](README.md). Current design questions and source corrections:
 [Astra round 3](reviews/astra/round-3-handover.md).
 Latest: [Argon round-5 sign-off](reviews/argon/round-5-crosscheck.md) accepts
 Wave-0 architecture. [Astra round 6](reviews/astra/round-6-type-contract-review.md)
 and [Argon round-6 cross-check](reviews/argon/round-6-crosscheck.md) close the
 bounded Round-6 hygiene contracts (`R6-01`–`R6-04`) and Task 3.4 (`G3-C01`–`G3-C04`).
-Implementation remains paused and all tasks/subtasks remain Draft.
+Those review records preserve the accepted design snapshot; live dispatch status
+supersedes their earlier pause/Draft wording.
 The [correctness enforcement extension](reviews/astra/round-7-correctness-enforcement.md)
 and [Argon round-7 cross-check](reviews/argon/round-7-crosscheck.md) close the
 acceptance laws and the two oracle parcels below (`A7-01`–`A7-05`) without another
-production mechanism; no implementation starts.
+production mechanism.
 
 The objective is short reviewable changes through a real consumer, not maximum
 worker count. Astra-high epic owners retain design/integration responsibility;

@@ -205,6 +205,8 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
     let refusals: [std::cell::Cell<usize>; 7] = std::array::from_fn(|_| std::cell::Cell::new(0));
     let duplicate_refusals = std::cell::Cell::new(0usize);
     let carried_reuses = std::cell::Cell::new(0usize);
+    let stale_publication_refusals = std::cell::Cell::new(0usize);
+    let recovered_publication_composes = std::cell::Cell::new(0usize);
     // One immutable ordinary output issues the publication before any generated
     // history. Mutable demand and recovery never create completion authority.
     let fixture =
@@ -353,6 +355,7 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
             .map(|node| (node.owner.clone(), node.clone())).collect::<BTreeMap<_, _>>();
         let mut demanded = BTreeSet::from([ordinals[initial]]);
         let mut context = original.as_ref().clone();
+        let mut live_publication = Arc::clone(&publication);
         let mut outputs = BTreeMap::new();
         let mut output_producers: BTreeMap<u32, (
             CapturedCompilerStage,
@@ -466,9 +469,17 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
                             .into_keys().collect::<BTreeSet<_>>())
                     } else {
                         prop_assert!(emitted_before && cached_outputs.contains(&ordinal));
-                        let (prior_stage, prior_bindings, _) = output_producers.get(&ordinal)
+                        let (prior_stage, prior_bindings, prior_origin) = output_producers.get(&ordinal)
                             .expect("carried Cached input must retain its actual earlier producer");
-                        let prior = prior_stage.source_selection().target_original(product.owner()).unwrap().unwrap();
+                        let definitions = crate::certified_products::original_native_group_definitions(&product, 0).unwrap();
+                        let export = definitions.export_contracts().next().unwrap().unwrap();
+                        let source = ReceiptImportOwner::Source {
+                            unit: product.owner().unit.clone(), module: product.owner().module.clone(),
+                            module_version: (*prior_origin != ProductOrigin::RetainedCore).then(|| product.owner().module_version.clone()),
+                            original_ordinal: 0, binder: export.identity.clone(),
+                        };
+                        let prior_source = prior_stage.source_selection().target_source_entry(&source).unwrap();
+                        let prior = prior_source.entry();
                         prop_assert_eq!(prior.as_ref(), output.as_ref());
                         let ArtifactPayload::Original(prior_product) = &prior.payload else { unreachable!() };
                         prop_assert_eq!(prior_product.product_bytes(), product.product_bytes());
@@ -523,16 +534,38 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
                 Operation::Compose => {
                     observed[1].set(observed[1].get() + 1);
                     context = context
-                        .with_published_source_originals(&publication)
+                        .with_published_source_originals(&live_publication)
                         .unwrap();
                 }
                 Operation::Recover => {
                     observed[2].set(observed[2].get() + 1);
                     let before = context.artifact_view().clone();
                     let roles = context.compiler_input_roles();
+                    let before_publications = context.published_source_original_selections().unwrap();
+                    prop_assert_eq!(before_publications.len(), 1);
+                    let pre_recovery_publication = Arc::clone(&before_publications[0]);
                     context = restored(&context).unwrap();
                     prop_assert_eq!(context.artifact_view(), &before);
                     prop_assert_eq!(context.compiler_input_roles(), roles);
+                    let reopened = context.published_source_original_selections().unwrap();
+                    prop_assert_eq!(reopened.len(), 1);
+                    prop_assert!(pre_recovery_publication.same_recorded_facts(&reopened[0]));
+                    prop_assert!(!pre_recovery_publication.same_authenticated_selection(&reopened[0]));
+                    let before_refusal = context.clone();
+                    let refusal_graph = context.artifact_view().capture_graph_selection();
+                    let refusal_roles = context.compiler_input_roles();
+                    let stale = context.clone().with_published_source_originals(&pre_recovery_publication)
+                        .map(|_| ());
+                    prop_assert!(matches!(&stale, Err(CompileError::ExtractFailed(detail))
+                        if detail == "artifact inventory: acquired HOME binding has competing physical occurrences"),
+                        "pre-recovery publication remains a distinct acquired owner: {stale:?}");
+                    prop_assert!(context.same_authenticated_context(&before_refusal));
+                    prop_assert_eq!(context.artifact_view().capture_graph_selection(), refusal_graph);
+                    prop_assert_eq!(context.compiler_input_roles(), refusal_roles);
+                    stale_publication_refusals.set(stale_publication_refusals.get() + 1);
+                    live_publication = Arc::clone(&reopened[0]);
+                    context = context.with_published_source_originals(&live_publication).unwrap();
+                    recovered_publication_composes.set(recovered_publication_composes.get() + 1);
                 }
                 Operation::Reopen => {
                     observed[3].set(observed[3].get() + 1);
@@ -778,7 +811,17 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
         "publication carried producer reuses={}",
         carried_reuses.get()
     );
+    eprintln!(
+        "publication acquired lineage stale_composition_refusals={} recovered_compositions={}",
+        stale_publication_refusals.get(),
+        recovered_publication_composes.get(),
+    );
     result.unwrap();
+    assert!(stale_publication_refusals.get() >= configured_cases as usize);
+    assert_eq!(
+        stale_publication_refusals.get(),
+        recovered_publication_composes.get()
+    );
     assert!(duplicate_refusals.get() >= configured_cases as usize);
     assert!(carried_reuses.get() >= configured_cases as usize);
     assert!(refusals

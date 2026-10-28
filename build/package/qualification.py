@@ -85,6 +85,12 @@ PERSONA_STARTUP_TESTS = [
     "actor_host::coherent_reload_acceptance_tests::coherent_reload_replaces_the_notebook_and_prompts_without_rewriting_issued_work",
     "actor_host::embedded_recovery_tests::production_coherent_reload_recovers_published_configuration_without_recapturing_draft",
     "actor_host::embedded_recovery_tests::production_coherent_reload_recovery_refuses_corrupt_selected_installer",
+    "actor_host::coherent_reload_acceptance_tests::standard_reload_retains_complete_large_source_receipts_after_publication",
+    "actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_binding_without_trailing_units",
+    "actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_declaration_without_trailing_units",
+    "actor_host::coherent_reload_acceptance_tests::reload_rejects_bound_result_without_trailing_units",
+    "actor_host::coherent_reload_acceptance_tests::bindingless_reload_rejects_trailing_effects_without_replaying_reload",
+    "actor_host::startup_context_acceptance_tests::released_root_startup_already_owns_its_source_generation",
 ]
 HARNESS_PERFORMANCE_TESTS = [
     "actor_host::context_transaction_acceptance_tests::harness_usecase_performance::production_harness_notebook_usecase_phases",
@@ -212,7 +218,7 @@ def programs(root: Path) -> dict:
 
 def cohorts() -> dict:
     return {"m2": {"tests": M2_TESTS, "expected_count": len(M2_TESTS), "ignored": False, "timeout": 600,
-                   "compiler_mode": "owned-resident",
+                   "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
                    "case_timeouts": {M2_SURVIVAL_TEST: 900, M2_NOMINAL_JOIN_TEST: 900,
                                      M2_CHECKPOINT_RELEASE_TEST: 900,
                                      M2_SELECTED_CODING_TEST: 900}},
@@ -226,9 +232,9 @@ def cohorts() -> dict:
             "unified-regressions": {"tests": UNIFIED_REGRESSION_TESTS,
                                     "expected_count": len(UNIFIED_REGRESSION_TESTS),
                                     "ignored": False, "timeout": 600,
-                                    "compiler_mode": "owned-resident"},
+                                    "compiler_mode": "owned-resident", "require_confirmed_cleanup": True},
             "m1": {"tests": M1_TESTS, "expected_count": 1, "ignored": True, "timeout": 900,
-                   "compiler_mode": "owned-resident"},
+                   "compiler_mode": "owned-resident", "require_confirmed_cleanup": True},
             "response-continuation": {
                 "tests": RESPONSE_CONTINUATION_TESTS, "expected_count": len(RESPONSE_CONTINUATION_TESTS),
                 "ignored": False, "timeout": 900, "compiler_mode": "owned-resident",
@@ -238,7 +244,7 @@ def cohorts() -> dict:
                                          "EXOMONAD_EMBEDDED_ASSET_ROOT", "TIDEPOOL_TEST_FIXTURE_ROOT"]},
             "outer-restart": {
                 "tests": OUTER_RESTART_TESTS, "expected_count": len(OUTER_RESTART_TESTS),
-                "ignored": True, "timeout": 1200, "compiler_mode": "owned-resident",
+                "ignored": True, "timeout": 1200, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
                 "max_jobs": 2, "retain_artifacts": True,
                 "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
                 "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY",
@@ -250,22 +256,22 @@ def cohorts() -> dict:
                 "mode": "model_free_resident_cluster", "case_premises": RESULT_DELIVERY_CASES},
             "prepared-child": {"tests": PREPARED_CHILD_TESTS, "expected_count": len(PREPARED_CHILD_TESTS),
                                "ignored": True, "timeout": 1800,
-                               "compiler_mode": "owned-resident", "max_jobs": 1},
+                               "compiler_mode": "owned-resident", "require_confirmed_cleanup": True, "max_jobs": 1},
             "prepared-child-smoke": {
                 "tests": ["actor_host::prepared_runtime_acceptance::production_prepared_toolset_one_child_executes_original_native_probe"],
                 "expected_count": 1, "ignored": True, "timeout": 1800,
-                "compiler_mode": "owned-resident", "max_jobs": 1,
+                "compiler_mode": "owned-resident", "require_confirmed_cleanup": True, "max_jobs": 1,
                 "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
                 "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY"]},
             "builtin-startup": {
                 "tests": ["actor_host::prepared_runtime_acceptance::production_builtin_toolset_immediate_and_durable_launches_are_fresh"],
                 "expected_count": 1, "ignored": True, "timeout": 1800,
-                "compiler_mode": "owned-resident", "max_jobs": 1,
+                "compiler_mode": "owned-resident", "require_confirmed_cleanup": True, "max_jobs": 1,
                 "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
                 "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY", "TIDEPOOL_PREPARED_BUILTIN_ENTRIES"]},
             "persona-startup": {
                 "tests": PERSONA_STARTUP_TESTS, "expected_count": len(PERSONA_STARTUP_TESTS),
-                "ignored": False, "timeout": 1800, "compiler_mode": "owned-resident",
+                "ignored": False, "timeout": 1800, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
                 "max_jobs": 1, "retain_artifacts": True,
                 "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
                 "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY",
@@ -273,7 +279,7 @@ def cohorts() -> dict:
             "model-call-policy": {
                 "tests": MODEL_CALL_POLICY_TESTS,
                 "expected_count": len(MODEL_CALL_POLICY_TESTS),
-                "ignored": False, "timeout": 900, "compiler_mode": "owned-resident",
+                "ignored": False, "timeout": 900, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
                 "max_jobs": 1, "retain_artifacts": True},
             "persona-release-contracts": {
                 "tests": PERSONA_RELEASE_CONTRACT_TESTS,
@@ -285,7 +291,7 @@ def cohorts() -> dict:
                                          "EXOMONAD_EMBEDDED_ASSET_ROOT", "TIDEPOOL_TEST_FIXTURE_ROOT"]},
             "harness-performance": {"tests": HARNESS_PERFORMANCE_TESTS, "expected_count": 1,
                                     "ignored": True, "timeout": 1800,
-                                    "compiler_mode": "owned-resident", "max_jobs": 1,
+                                    "compiler_mode": "owned-resident", "require_confirmed_cleanup": True, "max_jobs": 1,
                                     "retain_artifacts": True,
                                     "measurement_reporter": HARNESS_PERFORMANCE_REPORTER,
                                     "workload_cohort": "harness-eight-phase",
@@ -295,7 +301,7 @@ def cohorts() -> dict:
                                                              "TIDEPOOL_PREPARED_ROOT_ENTRY"]},
             "harness-performance-three-actor": {
                 "tests": HARNESS_THREE_ACTOR_PERFORMANCE_TESTS, "expected_count": 1,
-                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident",
+                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
                 "max_jobs": 1, "retain_artifacts": True,
                 "measurement_reporter": HARNESS_PERFORMANCE_REPORTER,
                 "workload_cohort": "three-actor-capture",
@@ -303,14 +309,14 @@ def cohorts() -> dict:
                 "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY"]},
             "harness-performance-repeat-launch": {
                 "tests": ["actor_host::context_transaction_acceptance_tests::harness_usecase_performance::production_harness_prepare_once_repeated_launch"], "expected_count": 1,
-                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident",
+                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
                 "max_jobs": 1, "retain_artifacts": True,
                 "measurement_reporter": HARNESS_PERFORMANCE_REPORTER, "workload_cohort": "prepare-once-repeated-launch",
                 "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
                 "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY", "TIDEPOOL_PREPARED_BUILTIN_ENTRIES"]},
             "harness-performance-notebook-reuse": {
                 "tests": ["actor_host::context_transaction_acceptance_tests::harness_usecase_performance::production_harness_notebook_a_a_b_a"], "expected_count": 1,
-                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident",
+                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
                 "max_jobs": 1, "retain_artifacts": True,
                 "measurement_reporter": HARNESS_PERFORMANCE_REPORTER, "workload_cohort": "notebook-a-a-b-a",
                 "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
@@ -318,7 +324,7 @@ def cohorts() -> dict:
                 "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY", "TIDEPOOL_PREPARED_BUILTIN_ENTRIES"]},
             "harness-performance-persona": {
                 "tests": ["actor_host::context_transaction_acceptance_tests::harness_usecase_performance::production_harness_persona_workbench_history"], "expected_count": 1,
-                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident",
+                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
                 "max_jobs": 1, "retain_artifacts": True,
                 "measurement_reporter": HARNESS_PERFORMANCE_REPORTER, "workload_cohort": "persona-workbench",
                 "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
@@ -326,7 +332,7 @@ def cohorts() -> dict:
                 "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY", "TIDEPOOL_PREPARED_BUILTIN_ENTRIES"]},
             "harness-performance-concurrent-children": {
                 "tests": ["actor_host::scripted_three_actor_performance::production_harness_two_children_execute_concurrently"], "expected_count": 1,
-                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident",
+                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
                 "max_jobs": 1, "retain_artifacts": True,
                 "measurement_reporter": HARNESS_PERFORMANCE_REPORTER, "workload_cohort": "two-children-concurrent",
                 "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
@@ -344,7 +350,7 @@ def cohorts() -> dict:
                                          *OFFLINE_COMPILERS]},
             "m3-recursive": {
                 "tests": M3_RECURSIVE_TESTS, "expected_count": len(M3_RECURSIVE_TESTS),
-                "ignored": True, "timeout": 1800, "compiler_mode": "owned-resident",
+                "ignored": True, "timeout": 1800, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
                 "max_jobs": 1, "retain_artifacts": True,
                 "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
                 "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY"]},
@@ -356,7 +362,7 @@ def cohorts() -> dict:
                     "actor_host::documentation_tests::jev_skill_recipe_executes_the_published_packets",
                 ],
                 "expected_count": 4, "ignored": False, "timeout": 1800,
-                "compiler_mode": "owned-resident", "max_jobs": 1,
+                "compiler_mode": "owned-resident", "require_confirmed_cleanup": True, "max_jobs": 1,
                 "retain_artifacts": True,
                 "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
                 "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY"]}}
@@ -3171,7 +3177,34 @@ def _run_cohort(args) -> int:
                 "requested_foreground_jobs": allowances["foreground_jobs"],
                 "requested_preparation_jobs": allowances["preparation_jobs"], "worker_processes": selected_workers}
             for record in records)
-    behavioral_completed = result.returncode == 0 and confirmed
+    case_cleanup = [{
+        "test": record.get("test"),
+        "status": (record.get("execution") or {}).get("status"),
+        "passed": record.get("passed"),
+        "exit_code": (record.get("execution") or {}).get("exit_code"),
+        "executed_test_count": (record.get("execution") or {}).get("executed_test_count"),
+        "process_cleanup_status": (record.get("execution") or {}).get("process_cleanup_status"),
+        "hosted_cleanup_status": (record.get("execution") or {}).get("hosted_cleanup_status"),
+        "compiler_cleanup_status": (record.get("execution") or {}).get("compiler_cleanup_status"),
+        "interrupt_signal": (record.get("execution") or {}).get("interrupt_signal"),
+    } for record in records]
+    cleanup_values = [row["process_cleanup_status"] for row in case_cleanup]
+    if (owner_receipt.get("runner_reaped") is not True or not cleanup_values
+            or any(value in (None, "unknown") for value in cleanup_values)):
+        case_process_cleanup_status = "unknown"
+    elif "unconfirmed" in cleanup_values:
+        case_process_cleanup_status = "unconfirmed"
+    elif all(value == "confirmed" for value in cleanup_values):
+        case_process_cleanup_status = "confirmed"
+    elif all(value == "not_started" for value in cleanup_values):
+        case_process_cleanup_status = "not_started"
+    elif set(cleanup_values) <= {"confirmed", "not_started"}:
+        case_process_cleanup_status = "partial"
+    else:
+        case_process_cleanup_status = "unknown"
+    behavioral_completed = (result.returncode == 0 and confirmed
+                            and owner_receipt.get("runner_reaped") is True
+                            and case_process_cleanup_status == "confirmed")
     measurement = {"schema": 2, "assessment": {
         "kind": "frozen_workload_timing", "status": "not_applicable",
         "reason": "cohort has no measurement scope"}}
@@ -3209,31 +3242,6 @@ def _run_cohort(args) -> int:
               "case_premises": case_premises,
               "compiler_allowance_selection_confirmed": compiler_allowance_selection_confirmed,
               "measurement": measurement, "behavior_selection_completed": completed, "tests": records}
-    case_cleanup = [{
-        "test": record.get("test"),
-        "status": (record.get("execution") or {}).get("status"),
-        "passed": record.get("passed"),
-        "exit_code": (record.get("execution") or {}).get("exit_code"),
-        "executed_test_count": (record.get("execution") or {}).get("executed_test_count"),
-        "process_cleanup_status": (record.get("execution") or {}).get("process_cleanup_status"),
-        "hosted_cleanup_status": (record.get("execution") or {}).get("hosted_cleanup_status"),
-        "compiler_cleanup_status": (record.get("execution") or {}).get("compiler_cleanup_status"),
-        "interrupt_signal": (record.get("execution") or {}).get("interrupt_signal"),
-    } for record in records]
-    cleanup_values = [row["process_cleanup_status"] for row in case_cleanup]
-    if (not owner_receipt["runner_reaped"] or not cleanup_values
-            or any(value in (None, "unknown") for value in cleanup_values)):
-        case_process_cleanup_status = "unknown"
-    elif "unconfirmed" in cleanup_values:
-        case_process_cleanup_status = "unconfirmed"
-    elif all(value == "confirmed" for value in cleanup_values):
-        case_process_cleanup_status = "confirmed"
-    elif all(value == "not_started" for value in cleanup_values):
-        case_process_cleanup_status = "not_started"
-    elif set(cleanup_values) <= {"confirmed", "not_started"}:
-        case_process_cleanup_status = "partial"
-    else:
-        case_process_cleanup_status = "unknown"
     interruption_receipts = []
     for event in owner_receipt.get("confirmed_interruptions", []):
         signal_number = event["signal"]

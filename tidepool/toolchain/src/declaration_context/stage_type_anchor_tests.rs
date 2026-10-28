@@ -290,20 +290,18 @@ pub(super) fn assert_actual_available_prior_source_inputs(
         if expected.is_empty() {
             continue;
         }
-        let (entry, ordinal) = selection
+        let source = selection
             .target_source_entry(reference)
             .expect("actual prior unversioned Source resolves after physical issuance");
+        let entry = source.entry();
+        let ordinal = source.ordinal();
         assert_eq!(ordinal, *original_ordinal);
         assert_eq!(entry.descriptor.id, expected_entry.descriptor.id);
-        let prior = selection
-            .target_prior_produced_group(key, &entry)
-            .unwrap()
-            .expect("actual prior Source retains produced provenance");
+        let crate::certified_products::TargetSourceOrigin::PriorProgram(prior) = source.origin()
+        else {
+            panic!("actual prior Source retains produced provenance")
+        };
         assert_eq!(prior.groups().collect::<BTreeSet<_>>(), expected);
-        assert!(matches!(
-            selection.target_source_origin(key, &entry).unwrap(),
-            crate::certified_products::TargetSourceOrigin::PriorProgram(_)
-        ));
         if matches!(compiler_entry.payload, ArtifactPayload::Canonical(_)) {
             assert!(
                 !selection.permits_native_group(key.artifact, product.owner(), ordinal),
@@ -331,9 +329,7 @@ pub(super) fn assert_actual_available_prior_source_inputs(
         }
         assert!(matches!(
             selection.target_source_entry(&wrong_version),
-            Err(CertificationError::Mismatch(
-                "source module version" | "prior Source module version"
-            ))
+            Err(CertificationError::SourceOutsideCompilerSelection { .. })
         ));
         let mut wrong_binder = reference.clone();
         if let ReceiptImportOwner::Source { binder, .. } = &mut wrong_binder {
@@ -343,6 +339,7 @@ pub(super) fn assert_actual_available_prior_source_inputs(
             selection.target_source_entry(&wrong_binder),
             Err(CertificationError::Mismatch(
                 "target Source exact native membership"
+                    | "unversioned source lacks compiler selection"
             ))
         ));
 
@@ -365,6 +362,7 @@ pub(super) fn assert_actual_available_prior_source_inputs(
             selection.target_source_entry(&wrong_ordinal),
             Err(CertificationError::Mismatch(
                 "target Source exact native membership"
+                    | "unversioned source lacks compiler selection"
             ))
         ));
         assert!(!selection.permits_native_group(
@@ -372,14 +370,6 @@ pub(super) fn assert_actual_available_prior_source_inputs(
             product.owner(),
             absent.original_ordinal
         ));
-        assert!(selection
-            .target_prior_produced_group(absent, &entry)
-            .unwrap()
-            .unwrap()
-            .groups()
-            .next()
-            .is_none());
-
         // The same carried compiler support and availability, without the
         // actual program-source row, cannot manufacture prior-stage origin.
         let carried = CertifiedSourceSelection::from_compiler_inputs(
@@ -393,26 +383,19 @@ pub(super) fn assert_actual_available_prior_source_inputs(
                 "missing cached source version" | "unversioned source lacks compiler selection"
             ))
         ));
-        assert!(carried
-            .target_prior_produced_group(key, &entry)
-            .unwrap()
-            .is_none());
         let initial = CertifiedSourceSelection::from_compiler_inputs(
             inputs.initial.initial_inputs(),
             inputs.initial.operation(),
         )
         .expect("actual initial request selection remains valid");
-        assert!(initial
-            .target_prior_produced_group(key, &entry)
-            .unwrap()
-            .is_none());
+        assert!(matches!(
+            initial.target_source_entry(reference),
+            Err(CertificationError::Mismatch(
+                "missing cached source version" | "unversioned source lacks compiler selection"
+            ))
+        ));
         assert_eq!(
-            selection
-                .target_prior_produced_group(key, &entry)
-                .unwrap()
-                .unwrap()
-                .groups()
-                .collect::<BTreeSet<_>>(),
+            prior.groups().collect::<BTreeSet<_>>(),
             receipt.groups(key).collect::<BTreeSet<_>>()
         );
         exercised += 1;
