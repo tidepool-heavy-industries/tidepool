@@ -10,7 +10,7 @@ Earlier checkpoints and superseded handoffs remain in Git and retained evidence.
 
 Integration branch: `integration/g2-domain-runtime-20261023` in
 `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`.
-Latest tested joined source: `6f2d3cefb2cd800334221b5dd79d9bdf7a2aee6b`.
+Latest tested joined source: `f976c9734242650e98d38dbe6a42afacbb5b82f8`.
 Bounded phase and cleanup joins pass the checks recorded below. Complete Task 1.3,
 remaining owner migrations and release qualification remain open.
 The original dispatch base `331c7ad23745662803a35000eacf1f0753d9cbdd` committed
@@ -30,9 +30,10 @@ Implementation authorization remains in effect.
 | Cache-stat ownership and independent request fixture repair | `5df9dbd329` | Registered cache target passes; four Rust request cases and one Haskell wire case pass; old-version negative controls remain intact |
 | Overlay command-resource consumer migration | `a534eed2e0285ff0f0bf0d0776dcb91f631b6d50` | Exact ignored OOM/COW case executes and passes through the public typed client; worker whole-node compilation and independent review passed |
 | Typed operator admission and request construction | `cea4f8aaa3457967e7e69df9db58d5eebe62a61b` | Independent source review; worker library/test/CLI compile and seven controls pass; three joined HTTP/input controls pass |
+| Checkpoint custody, retained World admission and mixed Bash receipts | `f976c9734242650e98d38dbe6a42afacbb5b82f8` | Twelve native cases pass: abnormal actor retirement, both actual delayed-child histories, four initial World admission controls, Active-frontier refusal/retirement, HOST counter rollback and three release/cancellation controls. One Haskell mixed-Bash leaf passes all 20 internal scenarios, including fresh QQ/Command with source-less selected Text |
 
 Counts belong to those exact checkpoints, not a single accumulated release run.
-The last campaign retains one failed activation setup invocation using direct
+An earlier campaign retains one failed activation setup invocation using direct
 compiler mode; the same case passes with its required owned-resident mode.
 No source or assertion was changed for that correction. Three old-order mutants
 in the custody worker fail their intended assertions. The drop-order guarantee
@@ -53,6 +54,23 @@ and [additional acceptance index](/srv/swarm/evidence/inanna/g3-cleanup-20261028
 Five phase direct-consumer cases pass in [their separate record](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/direct-consumers-acceptance.json); these do not close the mixed-Bash failure.
 Two initial cleanup invocations selected zero tests because their full module names
 were wrong; those failures are retained and excluded from passing counts.
+The latest [joined acceptance index](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/retry/acceptance-index.json)
+retains all four commands, twelve native case reports, their executable hashes,
+and the Haskell artifact hash observed during execution on the frozen source.
+Every native case reports confirmed compiler and process cleanup. Bounded physical
+timing records remain truncated; this is behavioral acceptance, not complete
+performance evidence. The Haskell leaf took 232.75 seconds.
+
+Runtime candidate `9a7b176e50681de40e4948cc50c2a0fb0228bc01` joined at
+`a284009b42b6e16dc29ccec24ca532ed2636b862`; Bash fixture candidate
+`1f1d6b799778c8aa99606faae90a119b3fcac2fa` joined at
+`321da96abc6e726cfd39dd3ef096690c04c47554`. The initial joined actor build
+exposed an unmigrated checkpoint fixture API and executed zero cases. Commits
+`756bfd264702f35ae223459ef723058305c64fb8` and `f976c97342` migrate that fixture
+through its actual runtime capture owner and preserve all original assertions.
+The [independent cumulative review](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/runtime-cumulative-5a-review.md)
+records both the repair and the missed consumer; the original failed build remains
+in the evidence directory.
 The phase [merge review](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/merge-review.md),
 `build.log` and `sourceboot.log` retain exact join evidence. The initial failed assertion compared full `pprOriginalBindings` availability with
 optimized Core demand. The test now compares independently traced finalized Core
@@ -73,9 +91,9 @@ replacement under cleanup obstruction.
 | Owner lane | Reviewed frontier | Remaining condition |
 |---|---|---|
 | Compiler inventory 1.1/1.2 | Input basis/module eligibility is joined; TPMCAN12, strict candidate census and mandatory prior backing/DATA-native split compile at `4f594d6ec9`; six focused cases pass in the worker | The conditional Source-to-World proof gap remains held: ordinary histories are refused by earlier candidate gates, while exhaustive reachability is unproved. No protocol extension or cumulative join yet; fresh unversioned World groups remain valid |
-| World/phase environment 1.3 | Candidate `788d40225f` is joined at `ad3b241213`; independent cumulative and conflict reviews accepted source; five targets compile | Mixed-Bash selected-versus-available oracle is repaired and passes; direct consumers pass. Check complete W1-20 fixture premises; unlisted-reuse mutation sensitivity and Make failure transport remain unqualified |
-| Runtime child/checkpoint custody | Binding-owner and HOST transport checkpoint `b40945048b` compiles; seven binding-owner cases and one runtime counter-boundary case pass at that exact tip, with earlier actual runtime/actor HOST consumers passing at `ff2cae304f` | Captured World admission-pair production `0c4543605c` is reviewed and compiled, joined into the worker at `5a3fe521a7`; actual delayed-child actor execution and new admission controls remain pending. No cumulative integration join yet |
-| Cleanup-only authority, drop cleanup and dedicated-session teardown | Native drop ordering is joined; broader residency/removal design has source review | Carry counted residency through actual off-checkout compiler work, A/B/C custody and actor placement; prove settlement-before-final-drop and registry removal/waiter exclusion through real histories |
+| World/phase environment 1.3 | Closed phase/provenance foundation and corrected W1-20 receipt fixture are joined; twenty internal mixed-input scenarios pass at `f976c97342` | Unlisted-reuse mutation sensitivity and typed Make failure transport remain unqualified. Repeated resident calls are not successor-publication replay; full Task 1.3 remains open |
+| Runtime child/checkpoint custody | Cumulative candidate `9a7b176e50` is joined; actual delayed-child actor 2/2 and runtime admission/release 9/9 pass at `f976c97342` | Runtime foreign-observation-edge fallback with unchanged local frame and nonempty TYPE enrichment remain unqualified; dedicated-session teardown is separate |
+| Cleanup-only authority, drop cleanup and dedicated-session teardown | Restricted checkpoint/HOST cleanup and native drop ordering are joined; broader residency/removal design has source review | The shared Task 2.2 execution lifecycle and continuation token are not implemented. Task 2.3 must migrate the same owner, not add another terminal guard. Counted off-checkout residency, A/B/C and placement transport, final settlement/drain and registry removal still need implementation and real-history acceptance |
 
 The runtime binding owner checkpoint `db29c52bc` factors a private infallible
 post-mutation snapshot builder behind validated bind/retire operations. HOST
@@ -87,20 +105,24 @@ MAX-2 executes installation and rollback, and MAX-3 executes successful mount an
 normal retirement while preserving native custody. It does not force the separate
 immediate postmount failure branch. See [worker evidence and limits](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/host-checkpoint-b409.md).
 
-The three World admission gates now carry the captured association's exact key
-and binding proof through reservation, begin and Ready/HostCarrier checks in the
-compiled candidate `0c4543605c`. Strict compiler-cache equality and the Active
-installed-predecessor route remain distinct. [Independent first-interface review](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/world-admission-pair/first-review.md)
-accepts the source boundary; real unrelated-positive/relevant-negative controls
-and delayed-child execution still own behavioral acceptance.
+The three World admission gates carry the captured association's exact key and
+binding proof through reservation, begin and Ready/HostCarrier checks. Strict
+compiler-cache equality and the Active installed-predecessor route remain
+distinct. [Independent first-interface review](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/world-admission-pair/first-review.md)
+and [test review](/srv/swarm/evidence/inanna/g3-foundations-20261027/cleanup/world-admission-pair/test-review.md)
+are followed by the joined positive/refusal controls above. The own-edge negative
+can change the local frame; it does not substitute for the still-missing foreign
+edge history whose local frame and reachable-ID union remain unchanged.
 
-The W1-20 test-only candidate `6b67cc7f40` adds the missing fresh QQ/Command plus
-source-less selected Text premise. Its first execution failed a new provider-edge
-assertion after compiler completion. The issuer partitions selected physical
-module edges into `SourceSelectedOriginals` evidence and excludes their owners
-from `worldCellExactImports`; the test must respect those receipt domains.
-The failure is retained while the exact output is traced, and the candidate is
-not joined or accepted as passing.
+The first W1-20 receipt fixture failed after compiler completion because it
+queried selected physical module edges through `worldCellExactImports`. The
+corrected joined fixture checks selected edges in `SourceSelectedOriginals`,
+fresh edges in `preparedFreshDependencies`, and fresh-to-selected carried edges
+in `worldCellExactImports`. Fixed source/proof expectations, unique endpoints,
+TYPE/native evidence and complementary absence checks remain intact. See
+[independent repair review](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/w1-20-receipt-domain-repair-review.md)
+and [detection-gap record](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/w1-20-receipt-domain-correction.md).
+The source-less Text control asserts no physical source receipt is fabricated.
 
 The off-checkout residency review additionally requires overlap from each
 checkout-issued carrier into the compiler ticket through both settlement stages.
@@ -115,25 +137,24 @@ before dependent residency transport forks. Read the [shared foundations](shared
 and [frontier reservations](frontier-dispatch.md) with the current dispatch,
 not superseded paused headers in the design archive.
 
-The checkpoint actor diagnostic isolates a dependency revision change while all
-other recorded base fields remain equal. The binding owner documents that a
-changed cache witness requires semantic recomputation, not automatic stale
-admission. A complete repair must preserve inherited/local-frame and visible-name
-changes, exact scoped observation edges, prospective publication, and strict
-compile-cache matching. The failing history and temporary diagnostic revisions
-remain evidence; neither a successful side effect nor eight native passes counts
-as an accepted actor completion.
+The delayed-child histories now reach actual actor completion after parent
+retirement and token release. Their former dependency-revision refusal is repaired
+through semantic binding proof revalidation; strict compiler cache matching remains.
+Token root A's receipted disposal, capsule B's delayed-child lifetime and final
+session removal remain separate. The first two are exercised here; the third is
+not implied by them.
 
-The compiler candidate adapter currently reconstructs native edge owners from
-selected bindings. Its actual candidate issuer evidence is under investigation;
-passing the first target consumer does not establish sealed inventory acceptance.
-The ordered package view must also reach its real downstream consumers before
-the old scans disappear.
+The unjoined inventory candidate carries native census evidence and mandatory
+prior backing, but its Source-to-World authority contract remains under review.
+Passing the first target consumer does not establish sealed inventory acceptance.
+The ordered package view must reach its downstream consumers before the old scans
+disappear.
 
 ## Deletions and verification still required
 
-The diagnostic contract scan at `c2e2ae56ba` read 996 files with no missing inputs
-([report](/srv/swarm/evidence/inanna/g3-phase-joined-20261028/contracts.json)):
+The diagnostic contract scan at `321da96abc6e726cfd39dd3ef096690c04c47554`
+read 999 files with no missing inputs
+([report](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/contracts.json)):
 **G3-C01 = 84, G3-C04 = 17, G3-C02 = 0, G3-C03 = 0; exit 1.**
 These are remaining bounded source matches, not test counts or a passing final gate.
 The concrete inventory and lifecycle migrations own their removal. Do not weaken
@@ -158,8 +179,10 @@ carry independent uncertainty.
 1. **Which failure categories are prevented or detected?** Joined parcels preserve
    exact input provenance, typed causes, terminal/workspace ownership, real service
    boot/refusal evidence and release-before-final-notification ordering. The active
-   parcels address selected phase-home transport, sealed inventory and independent
-   checkpoint lifetimes; their full joined workflows are not accepted yet.
+   phase/runtime joins additionally transport selected phase homes and captured
+   binding proofs, distinguish unrelated revision changes from relevant mutations,
+   and preserve independent checkpoint token/capsule lifetimes through actual
+   delayed-child completion. Sealed inventory and full cleanup remain unfinished.
 2. **Which competing decision routes disappeared?** Exact Rust Source selectors,
    duplicate terminal lookup, typed-error downcast/control-flow detours and bounded
    tuple/parallel-map routes have been removed in accepted parcels. Compiler standing
@@ -167,8 +190,11 @@ carry independent uncertainty.
 3. **What discriminating evidence supports the distinctions?** Exact joined command
    records above, stale/foreign refusal pairs, actual rooted boot receipts, three
    old-order mutants, and the phase worker's genuine separately compiled conflicting
-   dependency. Worker evidence is identified separately from joined execution.
+   dependency. The latest frozen source executes twelve native cases and one
+   mixed-Bash leaf with twenty internal scenarios. Worker evidence remains
+   identified separately from joined execution.
 4. **What remains runtime-checked or unproven?** Authority/epoch/hash/allocation checks
-   remain necessary. Delayed actor completion, off-checkout residency/removal,
+   remain necessary. Foreign-edge fallback, nonempty TYPE enrichment, unlisted-home
+   mutation sensitivity, typed Make failure transport, off-checkout residency/removal,
    complete migration deletion, whole fast matrices and frozen hosted qualification
-   remain open. Tests keep their original semantic obligations and cleanup evidence.
+   remain open. Tests keep their semantic obligations and cleanup evidence.
