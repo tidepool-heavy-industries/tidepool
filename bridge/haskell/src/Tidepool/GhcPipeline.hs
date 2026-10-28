@@ -10209,6 +10209,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                               offset = heldWorldCellStageOffset stage
                               purpose = worldCellStagePurpose stage
                           unless (worldPurposeMatchesStage question offset current purpose) (throwIO CheckedPurposeMismatch)
+                          when (isJust (candidateManifestFor selection)) (throwIO CheckedPurposeMismatch)
                           selected <- readIORef universe
                           bracket (reflectGhc getSession session) (\original -> reflectGhc (setSession original) session) $ \_ -> do
                             result <- reflectGhc (compileHeldWorldCell requireReady producer selected baseEnv timing interpreterAttempt world grant executor

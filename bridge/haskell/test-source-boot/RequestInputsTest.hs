@@ -4283,6 +4283,20 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                     && preparedTypedSegmentSource issued == preparedTypedSegmentSource repeated
                     && preparedTypedSegmentPlan issued == preparedTypedSegmentPlan repeated)
                   (fail "repeated World stage lookup changed its issued rendering")
+                let forbiddenManifest = directory </> "unavailable-module-candidates"
+                forM_
+                  [ ("prepared", void (scopedCompileWorldCell compiler admitted
+                      (PreparedProducts (Just forbiddenManifest)) Set.empty))
+                  , ("segment", void (scopedCompileWorldCell compiler admitted
+                      (PreparedSegmentProducts (preparedTypedSegmentPlan issued)
+                        (Just forbiddenManifest)) Set.empty))
+                  , ("checked", void (scopedCompileWorldCell compiler admitted
+                      (CheckedEnvironmentProducts forbiddenManifest) Set.empty))
+                  ] $ \(label,compileWithCandidates) -> do
+                    refused <- try compileWithCandidates :: IO (Either InputRejection ())
+                    unless (either (\failure -> case failure of
+                        CheckedPurposeMismatch -> True; _ -> False) (const False) refused)
+                      (fail ("World accepted a candidate-bearing " ++ label ++ " selection"))
                 let stagePath = heldWorldCellStagePath stage
                 issuedBytes <- BS.readFile stagePath
                 changed <- (do
