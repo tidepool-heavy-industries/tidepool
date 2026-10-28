@@ -638,20 +638,12 @@ impl PersistentSession {
         }
     }
 
-    #[track_caller]
     pub(super) fn advance_compiler_input_revision(&mut self) {
-        let previous = self.compiler_input_revision;
         self.compiler_input_revision = if self.compiler_input_revision == 0 {
             0
         } else {
             self.compiler_input_revision.checked_add(1).unwrap_or(0)
         };
-        eprintln!(
-            "CHECKPOINT-DIAGNOSTIC input-revision {} -> {} at {}",
-            previous,
-            self.compiler_input_revision,
-            std::panic::Location::caller()
-        );
     }
 
     pub(super) fn is_stub_module(&self, module: SessionModule) -> bool {
@@ -1915,22 +1907,14 @@ impl PersistentSession {
         source: &super::GenerationArtifactReference,
         original_source: &Arc<super::RuntimeOriginalSource>,
     ) -> bool {
-        let current = Arc::ptr_eq(&base.owner, self.admission_owner())
+        Arc::ptr_eq(&base.owner, self.admission_owner())
             && base.epoch == self.admission_owner().epoch()
             && base.source.sha256() == source.sha256()
             && base.original_source.matches(original_source)
             && self
                 .source_lease_in(base.scope)
                 .is_ok_and(|lease| base.target.matches(&lease))
-            && self.compile_view_key_in(base.scope).as_ref() == Some(&base.key);
-        if !current {
-            eprintln!("CHECKPOINT-DIAGNOSTIC stale-world scope={:?} owner={} epoch={} source={} original={} target={} retained={:?} current={:?}",
-                base.scope, Arc::ptr_eq(&base.owner, self.admission_owner()),
-                base.epoch == self.admission_owner().epoch(), base.source.sha256() == source.sha256(),
-                base.original_source.matches(original_source), self.source_lease_in(base.scope).is_ok_and(|lease| base.target.matches(&lease)),
-                base.key, self.compile_view_key_in(base.scope));
-        }
-        current
+            && self.compile_view_key_in(base.scope).as_ref() == Some(&base.key)
     }
 
     pub(super) fn install_inspection_world_if_current<A>(
