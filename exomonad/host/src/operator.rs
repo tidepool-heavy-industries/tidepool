@@ -11,9 +11,7 @@ use axum::{
     Json, Router,
 };
 use exomonad_actor::WorkbenchRequest;
-use exomonad_actor::{
-    ActorExitKind, ActorTerminal, KernelInvocationFailure, KernelMessage, LocalActorRef,
-};
+use exomonad_actor::{ActorExitKind, ActorTerminal, KernelInvocationFailure, LocalActorRef};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -579,13 +577,17 @@ async fn expand_display(
             );
         }
     };
-    submit_message(state, session, move |reply| KernelMessage::ExpandDisplay {
-        request: exomonad_actor::DisplayExpansionRequest {
-            identity: input.identity,
-            key: input.key,
-        },
-        control: None,
-        reply: reply.into(),
+    submit_message(state, session, move |actor, reply| async move {
+        actor
+            .submit_display_expansion(
+                exomonad_actor::DisplayExpansionRequest {
+                    identity: input.identity,
+                    key: input.key,
+                },
+                None,
+                reply.into(),
+            )
+            .await
     })
     .await
 }
@@ -610,34 +612,24 @@ async fn submit(
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request", e.to_string()),
     };
     let request = WorkbenchRequest::from_cell_input(&input.source);
-    submit_invocation(
-        state,
-        session,
-        exomonad_actor::ActorWorkbenchInvocation::unbound(request),
-    )
-    .await
-}
-
-async fn submit_invocation(
-    state: AttachmentState,
-    session: String,
-    invocation: exomonad_actor::ActorWorkbenchInvocation,
-) -> Response {
-    submit_message(state, session, move |reply| KernelMessage::Workbench {
-        invocation,
-        control: None,
-        reply: reply.into(),
+    let invocation = exomonad_actor::ActorWorkbenchInvocation::unbound(request);
+    submit_message(state, session, move |actor, reply| async move {
+        actor.submit_workbench(invocation, None, reply.into()).await
     })
     .await
 }
 
-async fn submit_message(
+async fn submit_message<F>(
     state: AttachmentState,
     session: String,
-    message: impl FnOnce(
+    admit: impl FnOnce(
+        LocalActorRef,
         tokio::sync::oneshot::Sender<exomonad_actor::KernelWorkbenchReply>,
-    ) -> KernelMessage,
-) -> Response {
+    ) -> F,
+) -> Response
+where
+    F: std::future::Future<Output = Result<(), exomonad_actor::KernelCallFailure>>,
+{
     let sessions = state.sessions.lock().await;
     let Some(LocalOperator::Available(actor)) = sessions
         .get(&session)
@@ -652,24 +644,8 @@ async fn submit_message(
     let (reply, receive) = tokio::sync::oneshot::channel();
     let actor = actor.clone();
     drop(sessions);
-    let admitted = match message(reply) {
-        KernelMessage::Workbench {
-            invocation,
-            control,
-            reply,
-        } => actor.submit_workbench(invocation, control, reply).await,
-        KernelMessage::ExpandDisplay {
-            request,
-            control,
-            reply,
-        } => {
-            actor
-                .submit_display_expansion(request, control, reply)
-                .await
-        }
-        _ => unreachable!("operator submits only workbench or display expansion"),
-    };
-    if let Err(failure) = admitted {
+    // Retain this actor handle until terminal reply observation finishes.
+    if let Err(failure) = admit(actor.clone(), reply).await {
         return match failure {
             exomonad_actor::KernelCallFailure::MailboxClosed(_)
             | exomonad_actor::KernelCallFailure::TargetExited(_) => error(
@@ -685,7 +661,7 @@ async fn submit_message(
         };
     }
     // Ractor now owns the request, including when this response future is dropped.
-    match receive.await {
+    let response = match receive.await {
         Ok(Ok(result)) => bounded_response(map_result(result)),
         Ok(Err(KernelInvocationFailure::Workbench(failure))) => {
             bounded_response(map_failure(failure))
@@ -696,7 +672,9 @@ async fn submit_message(
             "unavailable",
             e.to_string(),
         ),
-    }
+    };
+    drop(actor);
+    response
 }
 
 fn invocation_error(failure: KernelInvocationFailure) -> Response {
@@ -977,21 +955,6 @@ pub async fn command(
     action: OperatorAction,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (client, _address) = client_for(socket)?;
-    let url = match &action {
-        OperatorAction::Input(_) => "http://localhost/host/input".to_owned(),
-        OperatorAction::InputStatus(request) => request.url()?.to_string(),
-        OperatorAction::New | OperatorAction::List => "http://localhost/host/operators".to_owned(),
-        OperatorAction::Artifact { .. } => "http://localhost/host/artifacts".to_owned(),
-        OperatorAction::Stop { session } => {
-            let mut url = reqwest::Url::parse("http://localhost/host/operators/")?;
-            url.path_segments_mut()
-                .map_err(|_| "invalid operator URL")?
-                .pop_if_empty()
-                .push(session)
-                .push("stop");
-            url.to_string()
-        }
-    };
     let input_operation = match &action {
         OperatorAction::Input(request) => Some((request.target.run.clone(), request.operation)),
         _ => None,
@@ -1003,20 +966,30 @@ pub async fn command(
         }
     };
     let response = match action {
-        OperatorAction::Input(request) => client.post(url).json(&request),
-        OperatorAction::InputStatus(_) => client.get(url),
-        OperatorAction::List => client.get(url),
+        OperatorAction::Input(request) => client.post("http://localhost/host/input").json(&request),
+        OperatorAction::InputStatus(request) => client.get(request.url()?),
+        OperatorAction::List => client.get("http://localhost/host/operators"),
         OperatorAction::Artifact {
             actor,
             relative_path,
-        } => client.post(url).json(&ArtifactRequest {
-            actor,
-            relative_path,
-        }),
+        } => client
+            .post("http://localhost/host/artifacts")
+            .json(&ArtifactRequest {
+                actor,
+                relative_path,
+            }),
         OperatorAction::New => client
-            .post(url)
+            .post("http://localhost/host/operators")
             .json(&ProvisionRequest::new(service_identity(&client).await?)),
-        OperatorAction::Stop { .. } => client.post(url),
+        OperatorAction::Stop { session } => {
+            let mut url = reqwest::Url::parse("http://localhost/host/operators/")?;
+            url.path_segments_mut()
+                .map_err(|_| "invalid operator URL")?
+                .pop_if_empty()
+                .push(&session)
+                .push("stop");
+            client.post(url)
+        }
     }
     .send()
     .await
@@ -1038,6 +1011,128 @@ pub async fn command(
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn command_preserves_request_mapping_and_only_new_inspects_service() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("operator.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let service = ServiceIdentity {
+            incarnation: Uuid::from_u128(19),
+        };
+        let (sent, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(move |request: axum::extract::Request| {
+            let sent = sent.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let bytes = to_bytes(body, MAX_REQUEST_BYTES).await.unwrap();
+                let body = (!bytes.is_empty())
+                    .then(|| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
+                let identity = parts.uri.path() == "/host/operators/service";
+                sent.send((parts.method, parts.uri, body)).unwrap();
+                Json(if identity {
+                    serde_json::to_value(service).unwrap()
+                } else {
+                    serde_json::json!({})
+                })
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut input = request();
+        input.operation = Uuid::from_u128(31);
+        let operation = input.operation;
+        for (action, method, target, body, preflight) in [
+            (
+                OperatorAction::Input(input),
+                "POST",
+                "/host/input".to_owned(),
+                Some(serde_json::json!({
+                    "operation": operation,
+                    "target": {
+                        "run": "exact-run + & ü",
+                        "actor": "/root",
+                        "incarnation": "exact-incarnation"
+                    },
+                    "text": "ordinary user input"
+                })),
+                false,
+            ),
+            (
+                OperatorAction::InputStatus(InputStatusRequest {
+                    run: "exact-run + & ü".into(),
+                    operation,
+                }),
+                "GET",
+                format!("/host/input/status?run=exact-run+%2B+%26+%C3%BC&operation={operation}"),
+                None,
+                false,
+            ),
+            (
+                OperatorAction::List,
+                "GET",
+                "/host/operators".to_owned(),
+                None,
+                false,
+            ),
+            (
+                OperatorAction::Artifact {
+                    actor: exomonad_actor::ActorRef {
+                        id: exomonad_actor::ActorId(7),
+                        incarnation: exomonad_actor::Incarnation(3),
+                    },
+                    relative_path: PathBuf::from("debug/evidence.json"),
+                },
+                "POST",
+                "/host/artifacts".to_owned(),
+                Some(serde_json::json!({
+                    "actor": {"id": 7, "incarnation": 3},
+                    "relative_path": "debug/evidence.json"
+                })),
+                false,
+            ),
+            (
+                OperatorAction::Stop {
+                    session: "segment/with ?#".into(),
+                },
+                "POST",
+                "/host/operators/segment%2Fwith%20%3F%23/stop".to_owned(),
+                None,
+                false,
+            ),
+            (
+                OperatorAction::New,
+                "POST",
+                "/host/operators".to_owned(),
+                None,
+                true,
+            ),
+        ] {
+            command(&socket, action).await.unwrap();
+            if preflight {
+                let (method, target, body) = observed.recv().await.unwrap();
+                assert_eq!(method, "GET");
+                assert_eq!(target, "/host/operators/service");
+                assert!(body.is_none());
+            }
+            let (actual_method, actual_target, actual_body) = observed.recv().await.unwrap();
+            assert_eq!(actual_method, method);
+            assert_eq!(actual_target.to_string(), target);
+            if preflight {
+                let request: ProvisionRequest =
+                    serde_json::from_value(actual_body.unwrap()).unwrap();
+                assert_eq!(request.service, service);
+                assert!(!request.operation.is_nil());
+            } else {
+                assert_eq!(actual_body, body);
+            }
+            assert!(
+                observed.try_recv().is_err(),
+                "unexpected extra HTTP request"
+            );
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
 
     fn request() -> InputRequest {
         InputRequest {
@@ -1514,25 +1609,62 @@ mod lifecycle_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Semaphore;
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum WorkbenchObservation {
+        Cell(String),
+        Expansion(exomonad_actor::DisplayExpansionRequest),
+    }
+
+    struct WorkbenchProbe {
+        observed: tokio::sync::mpsc::UnboundedSender<WorkbenchObservation>,
+        release: Arc<Semaphore>,
+    }
+
+    impl WorkbenchProbe {
+        fn reply(
+            &self,
+            observation: WorkbenchObservation,
+        ) -> BoxFuture<'_, Result<KernelStep<WorkbenchResponse>, KernelInvocationFailure>> {
+            Box::pin(async move {
+                self.observed.send(observation).unwrap();
+                self.release.acquire().await.unwrap().forget();
+                Ok(KernelStep::Continue(WorkbenchResponse {
+                    status: WorkbenchRunStatus::Committed,
+                    summary: Some("controlled actor reply".into()),
+                    items: Vec::new(),
+                    next_index: 1,
+                    total: 1,
+                    publication: None,
+                }))
+            })
+        }
+    }
+
     pub(super) struct LifecycleBehavior {
         entered: Arc<Semaphore>,
         release: Arc<Semaphore>,
         shutdown_calls: Arc<AtomicUsize>,
         confirmed: bool,
         fail_shutdown: bool,
+        workbench_probe: Option<WorkbenchProbe>,
     }
 
     impl LifecycleBehavior {
         fn workbench<'a>(
             &'a mut self,
             _: &'a KernelContext,
-            _: exomonad_actor::ActorWorkbenchInvocation,
+            invocation: exomonad_actor::ActorWorkbenchInvocation,
             _: Option<Arc<exomonad_actor::WorkbenchExecutionControl>>,
         ) -> BoxFuture<
             'a,
             Result<KernelStep<WorkbenchResponse>, exomonad_actor::KernelInvocationFailure>,
         > {
-            Box::pin(async { panic!("unexpected workbench") })
+            self.workbench_probe
+                .as_ref()
+                .expect("unexpected workbench")
+                .reply(WorkbenchObservation::Cell(
+                    invocation.request().cell_source().unwrap().to_owned(),
+                ))
         }
     }
 
@@ -1590,6 +1722,17 @@ mod lifecycle_tests {
                     })
                 },
             }
+        }
+        fn expand_display<'a>(
+            &'a mut self,
+            _: &'a KernelContext,
+            request: exomonad_actor::DisplayExpansionRequest,
+            _: Option<Arc<exomonad_actor::WorkbenchExecutionControl>>,
+        ) -> BoxFuture<'a, Result<KernelStep<WorkbenchResponse>, KernelInvocationFailure>> {
+            self.workbench_probe
+                .as_ref()
+                .expect("unexpected display expansion")
+                .reply(WorkbenchObservation::Expansion(request))
         }
         fn external_application_failed<'a>(
             &'a mut self,
@@ -1730,11 +1873,139 @@ mod lifecycle_tests {
                 shutdown_calls: calls.clone(),
                 confirmed,
                 fail_shutdown,
+                workbench_probe: None,
             },
             entered,
             release,
             calls,
         )
+    }
+
+    #[tokio::test]
+    async fn workbench_routes_preserve_requests_and_outlive_http_observers() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::{timeout, Duration};
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("operator.sock");
+        let (mut behavior, _, shutdown_release, _) = behavior(true, false);
+        let (sent, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        behavior.workbench_probe = Some(WorkbenchProbe {
+            observed: sent,
+            release: release.clone(),
+        });
+        let (actor, actor_task) = exomonad_actor::spawn_local_actor(None, behavior)
+            .await
+            .unwrap();
+        let (service, client, session) = service_for_actor(socket.clone(), actor.clone()).await;
+
+        let body = serde_json::to_vec(&SubmitRequest {
+            source: "pure \"observer left λ\"".into(),
+        })
+        .unwrap();
+        let mut observer = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        observer
+            .write_all(
+                format!(
+                    "POST /v1/sessions/{session}/submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        observer.write_all(&body).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), observed.recv())
+                .await
+                .unwrap(),
+            Some(WorkbenchObservation::Cell(
+                "pure \"observer left λ\"".into()
+            ))
+        );
+        // Inventory must acquire the session lock while execution is parked.
+        let listed = timeout(
+            Duration::from_secs(3),
+            client.get("http://localhost/host/operators").send(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .json::<Vec<Attachment>>()
+        .await
+        .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session, session);
+        drop(observer);
+        release.add_permits(1);
+
+        // A following operation witnesses progress after the HTTP observer disconnects.
+        let following = client.clone();
+        let url = format!("http://localhost/v1/sessions/{session}/display/expand");
+        let response = tokio::spawn(async move {
+            following
+                .post(url)
+                .json(&DisplayExpansionRequest {
+                    identity: (47, 53, 59),
+                    key: 61,
+                })
+                .send()
+                .await
+                .unwrap()
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(3), observed.recv())
+                .await
+                .unwrap(),
+            Some(WorkbenchObservation::Expansion(
+                exomonad_actor::DisplayExpansionRequest {
+                    identity: (47, 53, 59),
+                    key: 61,
+                }
+            ))
+        );
+        release.add_permits(1);
+        let response = timeout(Duration::from_secs(3), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response: SubmitResponse = response.json().await.unwrap();
+        assert_eq!(response.outcome, Outcome::Completed);
+        assert_eq!(
+            response.receipt.unwrap().structured.unwrap()["summary"],
+            "controlled actor reply"
+        );
+
+        actor.seal_hosted_work().await.unwrap();
+        for target in ["missing", &session] {
+            for (endpoint, payload) in [
+                ("submit", serde_json::json!({"source": "pure ()"})),
+                (
+                    "display/expand",
+                    serde_json::json!({"identity": [67, 71, 73], "key": 79}),
+                ),
+            ] {
+                let response = client
+                    .post(format!("http://localhost/v1/sessions/{target}/{endpoint}"))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
+        assert!(observed.try_recv().is_err());
+        shutdown_release.add_permits(1);
+        let stopped = client
+            .post(format!("http://localhost/host/operators/{session}/stop"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stopped.status(), StatusCode::OK);
+        actor_task.await.unwrap();
+        service.shutdown().await;
     }
 
     #[tokio::test]
