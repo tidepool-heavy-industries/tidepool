@@ -7,7 +7,7 @@ module Tidepool.CertifiedProducts
   , encodeCertifiedOriginalProducts, encodeCertifiedOriginalProductsWithPrior
   , ItemPackageSelection, selectItemPackage, encodeCertifiedItemProductsWithInputs
   , issuePackageLinkIndex
-  , validatePriorNativeInputs, certifiedStageNativeStore, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , resolvePackageGlobal, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
   , PackageOccurrence, PackageLinks, PackageLinkIndex
   , emptyPackageLinks, emptyPackageLinkIndex, encodePackageLinks
@@ -67,7 +67,7 @@ import Tidepool.ExecutionSchema
   ( ConstructorDecl(..), ConstructorId(..), GlobalDecl(..), Group(..)
   , HeapBinding(..), HeapRhs(..), TopBinding(..), ProjectedGroup(..), ProjectedGroupBody(..)
   , ResultContract(..), RuntimeRep(..), Signature(..), SignatureId(..)
-  , SymbolIdentity(..), WireProgram(..), WitnessOwnerFor(..), CertifiedGroupFor(..), GlobalWitnessFor )
+  , SymbolIdentity(..), WireProgram(..), WitnessOwnerFor(..), CertifiedGroupFor(..), GlobalWitnessFor, NativeInputRow(..), evaluationGuarantee, isGuaranteedEvaluated, projectedNativeInputRows, NativeRowError(..), Generation(..) )
 import Tidepool.ExecutionEncode (encodeWireProgram)
 import Tidepool.ExecutionProjection
   ( PreparedPackageTarget, packageTargetName, packageTargetProgram, packageTargetImports
@@ -426,7 +426,7 @@ validateOriginalUseClosure binders groups localBindings witnesses declared = do
       (take 3 (Set.toAscList (actual `Set.difference` declared)))
       (take 3 (Set.toAscList (declared `Set.difference` actual)))))
   where
-    visit seen uses pending ((identity,_,_,_,owner):rest) = case owner of
+    visit seen uses pending (NativeInputRow identity _ _ _ owner:rest) = case owner of
       OriginalBindingOwner reference -> visit seen (Set.insert (reference,identity) uses) pending rest
       SourceOwner unit name version ordinal -> do
         let coordinate = (unit,name,version,ordinal)
@@ -471,8 +471,8 @@ nativeGlobalWitness scope product ordinal index global = do
       Native.NativeOriginalBindingImport{} -> do
         (unit,name,version,targetOrdinal) <- scopeNativeOriginalResolution scope product ordinal index global
         Right (SourceOwner (T.pack unit) (T.pack name) (Just (T.pack version)) targetOrdinal)
-  pure (Native.nativeGlobalIdentity global, Native.nativeGlobalRep global,
-    Native.nativeGlobalSignature global, Native.nativeGlobalEvaluated global, owner)
+  pure (NativeInputRow (Native.nativeGlobalIdentity global) (Native.nativeGlobalRep global)
+    (Native.nativeGlobalSignature global) (evaluationGuarantee (Native.nativeGlobalEvaluated global)) owner)
 
 mergeCertifiedGroupObservations :: Eq reference => Map.Map BinderOwner (CertifiedGroupFor reference)
   -> Map.Map BinderOwner (CertifiedGroupFor reference)
@@ -498,7 +498,7 @@ certifiedGroupWitnesses context coordinate = do
   group <- maybe (Left ("closure lacks certified native group: " ++ show coordinate)) Right
     (Map.lookup coordinate (targetGroupWitnesses context))
   let witnesses = certifiedGroupGlobals group
-  forM_ witnesses $ \(identity,_,_,_,owner) -> case owner of
+  forM_ witnesses $ \(NativeInputRow identity _ _ _ owner) -> case owner of
     SourceOwner unit name version ordinal ->
       validateSourceWitnessOwner context identity (unit,name,version,ordinal)
     _ -> Right ()
@@ -589,9 +589,9 @@ certifiedOriginalExternalDemand context identity = case Map.lookup identity (tar
       | otherwise = do
           witnesses <- certifiedGroupWitnesses context coordinate
           let next = [(childUnit,childName,childVersion,childOrdinal)
-                | (_,_,_,_,SourceOwner childUnit childName childVersion childOrdinal) <- witnesses]
+                | NativeInputRow _ _ _ _ (SourceOwner childUnit childName childVersion childOrdinal) <- witnesses]
               leaves = Set.fromList [symbol
-                | (symbol,_,_,_,owner) <- witnesses
+                | NativeInputRow symbol _ _ _ owner <- witnesses
                 , case owner of PackageOwner _ _ _ -> True; OriginalBindingOwner _ -> True; _ -> False]
               direct = directPackageIdentities witnesses
           visit (Set.insert coordinate seen) (Set.union packages leaves)
@@ -608,7 +608,7 @@ validatePriorHomeGroups context groups = forM_ (Map.toAscList groups) $ \((unit,
 
 directPackageIdentities :: [GlobalWitness] -> [SymbolIdentity]
 directPackageIdentities witnesses =
-  [symbol | (symbol,_,_,_,PackageOwner _ _ _) <- witnesses]
+  [symbol | NativeInputRow symbol _ _ _ (PackageOwner _ _ _) <- witnesses]
 
 data ProductOrigin = FreshProduct | CachedProduct | RetainedCoreProduct deriving (Eq)
 
@@ -773,9 +773,9 @@ encodeOriginalBinding reference =
     ,array [encodeBytes original,encodeBytes originalScope]]
 
 encodeWitness :: Map.Map OwnerCoordinate Word -> GlobalWitness -> Encoding
-encodeWitness coordinates (identity, rep, signature, evaluated, owner) = array
+encodeWitness coordinates (NativeInputRow identity rep signature evaluated owner) = array
   [encodeReceiptIdentity identity, encodeRep rep, maybe encodeNull encodeSignature signature
-  , encodeBool evaluated, encodeCompactOwner coordinates owner]
+  , encodeBool (isGuaranteedEvaluated evaluated), encodeCompactOwner coordinates owner]
 
 encodeCompactOwner :: Map.Map OwnerCoordinate Word -> WitnessOwner -> Encoding
 encodeCompactOwner coordinates owner = case owner of
@@ -1138,7 +1138,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                 [(target, witnesses) | (target, Right witnesses) <- targetRows]
           targetRootsFromWitnesses <- Map.fromList <$> forM targetRowsReady (\(target,witnesses) -> do
             roots <- forM
-              [identity | (identity,_,_,_,PackageOwner _ _ _) <- witnesses]
+              [identity | NativeInputRow identity _ _ _ (PackageOwner _ _ _) <- witnesses]
               (\identity -> maybe
                 (fail ("target package import lacks its occurrence: " ++ show identity))
                 pure
@@ -1161,7 +1161,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
               orderedWitnesses = Map.toAscList witnessIndices
               globalWitnesses = map fst orderedWitnesses
               coordinates = Set.toAscList (Set.fromList
-                [coordinate | (_, _, _, _, owner) <- globalWitnesses
+                [coordinate | NativeInputRow _ _ _ _ owner <- globalWitnesses
                 , Just coordinate <- [ownerCoordinate owner]])
               coordinateIndices = Map.fromList (zip coordinates [0 ..])
               canonicalIndices = Map.fromList
@@ -1293,7 +1293,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                     , targetName == name]
               unless (declared == packageTargetOriginalImports target)
                 (Left "Original use package roots differ from final target")
-              roots <- forM [identity | (identity,_,_,_,PackageOwner _ _ _) <- witnesses] $ \identity ->
+              roots <- forM [identity | NativeInputRow identity _ _ _ (PackageOwner _ _ _) <- witnesses] $ \identity ->
                 maybe (Left "validation target package import lacks its occurrence") Right
                   (Map.lookup identity (Map.findWithDefault Map.empty name (packageLinkIndexTargetOwners packageLinks)))
               validatePackageTargetRoots
@@ -1356,7 +1356,7 @@ retainedInputClosureFromWitnesses :: Map.Map BinderOwner (CertifiedGroupFor refe
 retainedInputClosureFromWitnesses groups = visit Set.empty Set.empty
   where
     visit _ inputs [] = Right inputs
-    visit seen inputs ((identity,_,_,_,owner):pending) = case owner of
+    visit seen inputs (NativeInputRow identity _ _ _ owner:pending) = case owner of
       RetainedOwner generation -> visit seen (Set.insert (identity,generation) inputs) pending
       PackageOwner _ _ _ -> visit seen inputs pending
       -- Hidden retained capture requirements remain with Rust's exact selected
@@ -1433,9 +1433,9 @@ encodeItemPackageSelection selection = array
       array [encodeString "local", encodeWord (fromIntegral occurrence)]
 
 encodeFullWitness :: GlobalWitness -> Encoding
-encodeFullWitness (identity,rep,signature,evaluated,owner) = array
+encodeFullWitness (NativeInputRow identity rep signature evaluated owner) = array
   [encodeReceiptIdentity identity,encodeRep rep,maybe encodeNull encodeSignature signature,
-   encodeBool evaluated,case owner of
+   encodeBool (isGuaranteedEvaluated evaluated),case owner of
     SourceOwner unit name version ordinal -> array [encodeString "source",encodeString unit,
       encodeString name,maybe encodeNull encodeString version,encodeWord ordinal,encodeReceiptIdentity identity]
     RetainedOwner generation -> array [encodeString "retained",encodeReceiptIdentity identity,encodeWord64 generation]
@@ -1540,7 +1540,7 @@ retainedNativeVersions inherited emitted packages products rows = do
       | otherwise = case Map.lookup owner groups of
           Nothing -> Left "native demand graph lacks a promoted group inventory"
           Just owned -> closure (Set.insert owner visited)
-            ([dependency | witnesses <- Map.elems owned,(_,_,_,_,SourceOwner unit name Nothing _) <- witnesses
+            ([dependency | witnesses <- Map.elems owned,NativeInputRow _ _ _ _ (SourceOwner unit name Nothing _) <- witnesses
               , let dependency = (unit,name),Map.member dependency promoted] ++ pending)
     encodeNode owner@(unit,name) = do
       product <- maybe (Left "native demand graph lacks a promoted canonical proof") Right (Map.lookup owner promoted)
@@ -1552,7 +1552,7 @@ retainedNativeVersions inherited emitted packages products rows = do
         pure (array [encodeWord ordinal,list id edges])
       pure (array [encodeString unit,encodeString name,encodeString (productEvidenceSha product),
         encodeString nativeSha,encodeString packageSha,list id encodedGroups])
-    encodeEdge (identity,_,_,_,owner) = case owner of
+    encodeEdge (NativeInputRow identity _ _ _ owner) = case owner of
       SourceOwner unit name version ordinal
         | version == Nothing && Map.member (unit,name) promoted -> Right (array
             [encodeString "local-source",encodeString unit,encodeString name,encodeWord ordinal,encodeReceiptIdentity identity])
@@ -1607,22 +1607,17 @@ certifyLocalPackageExports env resolvePackage packageRef programs = do
 
 freshGroup :: (T.Text,T.Text) -> ProjectedGroup -> Either OriginalInventoryRefusal CandidateGroup
 freshGroup owner group = do
-  let body = projectedBody group
-  globals <- traverse (\global -> do
-    signature <- case globalEntrySignature global of
-      Nothing -> Right Nothing
-      Just (SignatureId index) -> fmap Just $ maybe
-        (Left (MissingFreshSignature owner (fromIntegral (projectedOriginalOrdinal group))
-          (globalIdentity global) index (length (projectedSignatures body)))) Right
-        (at (projectedSignatures body) (fromIntegral index))
-    pure CandidateGlobal
-      { candidateGlobalIdentity = globalIdentity global
-      , candidateGlobalRep = globalRep global
-      , candidateGlobalSignature = signature
-      , candidateGlobalEvaluated = globalRequiredEvaluated global
-      , candidateGlobalGeneration = fromIntegral <$>
-          globalRequiredGeneration global
-      }) (projectedGlobals body)
+  rows <- case projectedNativeInputRows group of
+    Left (MissingNativeInputSignature identity (SignatureId index) count) ->
+      Left (MissingFreshSignature owner (fromIntegral (projectedOriginalOrdinal group)) identity index count)
+    Right values -> Right values
+  let globals = [CandidateGlobal
+        { candidateGlobalIdentity = recordedInputIdentity row
+        , candidateGlobalRep = recordedInputRep row
+        , candidateGlobalSignature = recordedInputSignature row
+        , candidateGlobalEvaluated = isGuaranteedEvaluated (recordedInputEvaluation row)
+        , candidateGlobalGeneration = (\(Generation generation) -> fromIntegral generation) <$> recordedInputOwner row
+        } | row <- rows]
   pure (CandidateGroup (fromIntegral (projectedOriginalOrdinal group))
     (projectedBinders group) globals)
 
@@ -1664,7 +1659,7 @@ encodeGlobalWitness env resolvePackage packageRef references binders homeModules
         | otherwise -> packageOwner resolvePackage packageRef identity
   pure $ do
     owner <- selected
-    Right (identity, rep, signature, evaluated, owner)
+    Right (NativeInputRow identity rep signature (evaluationGuarantee evaluated) owner)
 
 symbolOwner :: SymbolIdentity -> Module
 symbolOwner identity = mkModule (stringToUnit (T.unpack (symbolUnit identity)))

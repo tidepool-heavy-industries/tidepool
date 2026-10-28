@@ -1,6 +1,6 @@
 module SourceBootCases where
 
-import Tidepool.StageNativeInventory (NativeInventoryError(..))
+import Tidepool.StageNativeInventory (NativeInventoryError(..), TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings)
 import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.RequestCompletion (finishCompletion)
 import Tidepool.CompilerRequest
@@ -141,7 +141,7 @@ import Tidepool.CompilerProducts
   , prepareCompilerProjectionContext, prepareOriginalProducts, admitCurrentOriginalProducts, retainPreparedPackageTargets
   , prepareOriginalProductsWithCache, newOriginalProjectionCollector
   , observeOriginalProjectionWithRecovery, prepareOriginalProductsWithWorklist
-  , preparedCurrentOriginalInventory, currentOriginalBinders, currentOriginalBindingsExcept
+  , preparedCurrentOriginalInventory, currentOriginalBinders, currentNativeInventory
   , preparedProductInventory
   , writeCertifiedProductsKeepingWithOriginals, certifiedOriginalProducts
   , validateStagedNativeInputs, stagedOriginalBinders, writeCertifiedSegmentProducts, publishStagedOriginalProducts, stagedOriginalExternalDemand, validateStagedPriorHomeGroups
@@ -3776,7 +3776,23 @@ originalProjectionProductsWithRequest compiler work request = do
     _ -> fail "request-owned original projection changed output intent"
   issued <- maybe (fail "genuine original issuer did not return its inventory") pure
     (preparedCurrentOriginalInventory issuedContext)
-  let importedNames = currentOriginalBindingsExcept issued (Set.fromList [entry,auxiliary])
+  targetScope <- either (fail . show) pure
+    (targetProjectionScope (currentNativeInventory issued) (ExecutableOutputRoots entry [] [auxiliary]))
+  requiredScope <- either (fail . show) pure
+    (targetProjectionScope (currentNativeInventory issued) (ExecutableOutputRoots entry [auxiliary] []))
+  unless (targetOriginalBindings requiredScope == targetOriginalBindings targetScope) $
+    fail "a required additional target did not retain its complete current group"
+  let absent = entry {symbolOccurrence = "absentInventoryTarget"}
+      requireAbsent roots = case targetProjectionScope (currentNativeInventory issued) roots of
+        Left (TargetRootWithoutCurrentGroup identity) | identity == absent -> pure ()
+        _ -> fail "a missing required output root acquired optional-helper semantics"
+  mapM_ requireAbsent [ExecutableOutputRoots absent [] [],ExecutableOutputRoots entry [absent] [],
+    DeclarationOutputRoots [entry,absent]]
+  optionalScope <- either (fail . show) pure
+    (targetProjectionScope (currentNativeInventory issued) (ExecutableOutputRoots entry [] [auxiliary,absent]))
+  unless (targetOriginalBindings optionalScope == targetOriginalBindings targetScope) $
+    fail "an absent optional generated helper changed the actual target scope"
+  let importedNames = targetOriginalBindings targetScope
       importedSymbols = Set.fromList (Map.elems importedNames)
   unless (known `Set.member` importedSymbols && entry `Set.notMember` importedSymbols
       && importedSymbols `Set.isSubsetOf` currentOriginalBinders issued) $
@@ -4694,8 +4710,9 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
               fail "native basis accepted equal symbols with incompatible certified owners"
           inventory <- maybe (fail "candidate original admission did not issue an inventory") pure
             (preparedCurrentOriginalInventory issuedProducts)
-          let imported = currentOriginalBindingsExcept inventory
-                (Set.insert (projectionEntry context) supported)
+          targetScope <- either (fail . show) pure (targetProjectionScope (currentNativeInventory inventory)
+            (ExecutableOutputRoots (projectionEntry context) [] (Set.toAscList supported)))
+          let imported = targetOriginalBindings targetScope
           unless (Map.isSubmapOf actual imported
               && projectionEntry context `Set.notMember` Set.fromList (Map.elems imported)
               && Set.fromList (Map.elems actual) `Set.isSubsetOf` currentOriginalBinders inventory) $

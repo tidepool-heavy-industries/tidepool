@@ -15,6 +15,12 @@ module Tidepool.ExecutionSchema
   , OperationIdentity(..), JsonLayout(..), WiredInErrorKind(..), ForeignConvention(..)
   , TopBinding(..), WireProgram(..), schemaVersion, executionAbiVersion
   , WitnessOwnerFor(..), CertifiedGroupFor(..), GlobalWitnessFor
+  , NativeInputRow(..), EvaluationGuarantee(..), evaluationGuarantee, isGuaranteedEvaluated
+  , NativeRowError(..), projectedNativeInputRows
+  , ExecutableDemandRole(..), Generation(..)
+  , ModuleOwnerKey(..), NativeGroupKey(..), CurrentHomeGroupKey(..)
+  , GroupOrdinal, groupOrdinal, checkedGroupOrdinal, groupOrdinalWord
+  , Sha256Hex, parseSha256Hex, sha256HexText, NativeCoordinateError(..)
   , ProjectedGroup(..), ProjectedGroupBody(..), PackageCodeOwner(..)
   , TypeNodeId(..), TypeGraph, TypeNode, TypeGraphF(..), TypeNodeF(..), TypeEdgeF(..)
   , RootDomain(..), SourceBinderFlag(..), ParameterFlag(..), ForAllFlag(..)
@@ -23,8 +29,10 @@ module Tidepool.ExecutionSchema
   ) where
 
 import Data.ByteString (ByteString)
+import Data.Char (isHexDigit)
 import Data.IntMap.Strict (IntMap)
 import Data.Text (Text)
+import qualified Data.Text as Text
 import Data.Word (Word32, Word64, Word8)
 import GHC.Generics (Generic)
 
@@ -294,7 +302,90 @@ data WitnessOwnerFor reference
   | PackageOwner Text Text Text
   deriving (Eq, Ord)
 
-type GlobalWitnessFor reference = (SymbolIdentity, RuntimeRep, Maybe Signature, Bool, WitnessOwnerFor reference)
+data EvaluationGuarantee = GuaranteedEvaluated | MayRequireEvaluation
+  deriving (Eq, Ord, Show)
+
+evaluationGuarantee :: Bool -> EvaluationGuarantee
+evaluationGuarantee True = GuaranteedEvaluated
+evaluationGuarantee False = MayRequireEvaluation
+
+isGuaranteedEvaluated :: EvaluationGuarantee -> Bool
+isGuaranteedEvaluated GuaranteedEvaluated = True
+isGuaranteedEvaluated MayRequireEvaluation = False
+
+data ExecutableDemandRole = RequiresExecutableDefinition | SatisfiedByRetainedGeneration
+  deriving (Eq, Ord, Show)
+
+-- | The session generation domain, re-exported by Tidepool.Session.
+newtype Generation = Generation Word64 deriving (Eq, Ord, Show)
+
+data ModuleOwnerKey = ModuleOwnerKey
+  { ownerUnit :: !Text
+  , ownerModule :: !Text
+  } deriving (Eq, Ord, Show)
+
+newtype GroupOrdinal = GroupOrdinal Word32 deriving (Eq, Ord, Show)
+
+groupOrdinal :: Word32 -> GroupOrdinal
+groupOrdinal = GroupOrdinal
+
+groupOrdinalWord :: GroupOrdinal -> Word
+groupOrdinalWord (GroupOrdinal ordinal) = fromIntegral ordinal
+
+data NativeCoordinateError = NativeGroupOrdinalOutOfRange !Word | InvalidNativeSha256 !Text
+  deriving (Eq, Show)
+
+checkedGroupOrdinal :: Word -> Either NativeCoordinateError GroupOrdinal
+checkedGroupOrdinal ordinal
+  | ordinal <= fromIntegral (maxBound :: Word32) = Right (GroupOrdinal (fromIntegral ordinal))
+  | otherwise = Left (NativeGroupOrdinalOutOfRange ordinal)
+
+newtype Sha256Hex = Sha256Hex Text deriving (Eq, Ord, Show)
+
+parseSha256Hex :: Text -> Either NativeCoordinateError Sha256Hex
+parseSha256Hex value
+  | Text.length value == 64 && Text.all isHexDigit value = Right (Sha256Hex value)
+  | otherwise = Left (InvalidNativeSha256 value)
+
+sha256HexText :: Sha256Hex -> Text
+sha256HexText (Sha256Hex value) = value
+
+data NativeGroupKey = NativeGroupKey
+  { ngkOwner :: !ModuleOwnerKey
+  , ngkVersion :: !(Maybe Sha256Hex)
+  , ngkOrdinal :: !GroupOrdinal
+  } deriving (Eq, Ord, Show)
+
+data CurrentHomeGroupKey = CurrentHomeGroupKey
+  { chgkOwner :: !ModuleOwnerKey
+  , chgkOrdinal :: !GroupOrdinal
+  } deriving (Eq, Ord, Show)
+
+data NativeInputRow owner = NativeInputRow
+  { recordedInputIdentity :: !SymbolIdentity
+  , recordedInputRep :: !RuntimeRep
+  , recordedInputSignature :: !(Maybe Signature)
+  , recordedInputEvaluation :: !EvaluationGuarantee
+  , recordedInputOwner :: !owner
+  } deriving (Eq, Ord)
+
+type GlobalWitnessFor reference = NativeInputRow (WitnessOwnerFor reference)
+
+data NativeRowError = MissingNativeInputSignature !SymbolIdentity !SignatureId !Int
+  deriving (Eq, Show)
+
+projectedNativeInputRows :: ProjectedGroup -> Either NativeRowError [NativeInputRow (Maybe Generation)]
+projectedNativeInputRows group = traverse row (projectedGlobals body)
+  where
+    body = projectedBody group
+    row global = do
+      signature <- case globalEntrySignature global of
+        Nothing -> Right Nothing
+        Just key@(SignatureId index) -> case drop (fromIntegral index) (projectedSignatures body) of
+          selected:_ -> Right (Just selected)
+          [] -> Left (MissingNativeInputSignature (globalIdentity global) key (length (projectedSignatures body)))
+      pure (NativeInputRow (globalIdentity global) (globalRep global) signature
+        (evaluationGuarantee (globalRequiredEvaluated global)) (Generation <$> globalRequiredGeneration global))
 
 -- The exact group owns its binding membership and ordered dependency facts
 -- together. Current symbol selection is used for roots, not historical edges.

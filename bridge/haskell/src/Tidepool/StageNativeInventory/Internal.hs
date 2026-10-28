@@ -5,10 +5,18 @@ module Tidepool.StageNativeInventory.Internal where
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import qualified Data.ByteString as BS
 import GHC.Types.Name (Name)
 import GHC.Unit.Module (Module)
 import GHC.Unit.Module.ModSummary (ModSummary)
-import Tidepool.ExecutionSchema (SymbolIdentity, CertifiedGroupFor)
+import Tidepool.ExecutionSchema
+  ( SymbolIdentity, CertifiedGroupFor, NativeInputRow, NativeGroupKey, ModuleOwnerKey
+  , GroupOrdinal, Generation, Sha256Hex, ProjectedGroup, GlobalWitnessFor )
+import Tidepool.ExecutionEncode (ModuleProductEncoding)
+import Tidepool.ConstructorIdentity (IssuedConstructor)
+import qualified Tidepool.EffectSchema as Effect
+import Tidepool.FinalizedModuleArtifacts (FinalizedModuleArtifacts)
+import Tidepool.Timing (ProjectionObservation)
 import Tidepool.ExactScope
   ( ExactScope, ExactProduct, ExactOriginalGroup, CanonicalInterfaceProof
   , WorldOriginalReference )
@@ -60,3 +68,97 @@ data StageNativeInputBasis = StageNativeInputBasis
 
 data HomeModuleProjectionScope = HomeModuleProjectionScope
   !StageNativeInputBasis !Module
+
+data EmittedModuleOrigin = CurrentHomeModule | RecoveredHomeModule
+  deriving (Eq, Ord, Show)
+
+data EmittedModuleSeals = EmittedModuleSeals
+  { emittedProvisionalVersion :: !(Maybe Sha256Hex)
+  , emittedInterfaceSeal :: !Sha256Hex
+  , emittedNativeSeal :: !Sha256Hex
+  , emittedPackageSeal :: !Sha256Hex
+  } deriving (Eq, Ord, Show)
+
+data BorrowedBackingIdentity = BorrowedBackingIdentity
+  { borrowedGroupKey :: !NativeGroupKey
+  , borrowedActualVersion :: !Sha256Hex
+  , borrowedInterfaceSeal :: !Sha256Hex
+  , borrowedNativeSeal :: !Sha256Hex
+  } deriving (Eq, Ord, Show)
+
+data AdmittedEmittedModule = AdmittedEmittedModule
+  { emittedModuleOwner :: !ModuleOwnerKey
+  , emittedModuleOrigin :: !EmittedModuleOrigin
+  , emittedModuleEncoding :: !ModuleProductEncoding
+  , emittedModuleSeals :: !EmittedModuleSeals
+  , emittedModulePackageBytes :: !BS.ByteString
+  , emittedModuleCanonicalProof :: !(Maybe CanonicalInterfaceProof)
+  , emittedModuleObservation :: !(Maybe ProjectionObservation)
+  , emittedModuleGroupMetadata :: !(Map.Map GroupOrdinal ([IssuedConstructor], [Effect.YieldSite]))
+  }
+
+data CertifiedPackageOwner = CertifiedPackageOwner
+  { certifiedPackageModule :: !ModuleOwnerKey
+  , certifiedPackageInterfaceSeal :: !Sha256Hex
+  } deriving (Eq, Ord, Show)
+
+data RecordedPackageEvidence
+  = UnresolvedPackageDemand
+  | CertifiedPackageEvidence !CertifiedPackageOwner
+  deriving (Eq, Ord, Show)
+
+data RecordedNativeInputOwner
+  = HomeGroupInput !NativeGroupKey
+  | WorldOriginalInput !WorldOriginalReference
+  | RetainedGenerationInput !Generation
+  | ExternalPackageInput !RecordedPackageEvidence
+  deriving (Eq, Ord)
+
+type RecordedNativeInput = NativeInputRow RecordedNativeInputOwner
+
+data AdmittedHomeGroupBacking
+  = EmittedHomeGroupBacking !AdmittedEmittedModule !ProjectedGroup
+  | CandidateHomeGroupBacking !BorrowedBackingIdentity !AdmittedSourceCandidate !CandidateGroup
+  | ExactHomeGroupBacking !BorrowedBackingIdentity !ExactScope !ExactProduct !ExactOriginalGroup ![GlobalWitnessFor WorldOriginalReference]
+  | PriorHomeGroupBacking !(Maybe BorrowedBackingIdentity) !CertifiedStageNativeStore !(CertifiedGroupFor WorldOriginalReference)
+
+data AdmittedHomeGroup = AdmittedHomeGroup
+  { admittedGroupKey :: !NativeGroupKey
+  , admittedGroupBinders :: ![SymbolIdentity]
+  , admittedGroupInputs :: ![RecordedNativeInput]
+  , admittedGroupBacking :: !AdmittedHomeGroupBacking
+  }
+
+-- Historical edges retain their destination key. This partition describes
+-- the selected namespace only; it is never used to re-resolve those edges.
+data NativeBindingOwner
+  = NativeHomeBinding !NativeGroupKey
+  | NativeWorldBinding !WorldOriginalReference
+  deriving (Eq, Ord)
+
+data StageNativeInventory = StageNativeInventory
+  { inventoryInputBasis :: !StageNativeInputBasis
+  , inventoryGroups :: !(Map.Map NativeGroupKey AdmittedHomeGroup)
+  , inventorySelectedBindings :: !(Map.Map SymbolIdentity NativeBindingOwner)
+  , inventoryCurrentNames :: !(Map.Map Name SymbolIdentity)
+  , inventoryHomeUnits :: !(Set.Set T.Text)
+  , inventoryNativeModules :: !(Set.Set ModuleOwnerKey)
+  , inventoryEmittedModules :: ![AdmittedEmittedModule]
+  , inventoryFinalized :: !FinalizedModuleArtifacts
+  , inventoryGroupMetadata :: !(Map.Map NativeGroupKey ([IssuedConstructor], [Effect.YieldSite]))
+  }
+
+data TargetOutputRoots
+  = ExecutableOutputRoots
+      { executableEntry :: !SymbolIdentity
+      , executableAdditionalEntries :: ![SymbolIdentity]
+      , executableOptionalAuxiliaries :: ![SymbolIdentity]
+      }
+  | DeclarationOutputRoots ![SymbolIdentity]
+  deriving (Eq, Show)
+
+data TargetProjectionScope = TargetProjectionScope
+  !StageNativeInventory !TargetOutputRoots !(Set.Set NativeGroupKey)
+
+data TargetNativeSelection = TargetNativeSelection
+  !TargetProjectionScope !(Set.Set NativeGroupKey) ![SymbolIdentity]

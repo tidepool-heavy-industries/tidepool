@@ -61,8 +61,9 @@ import Tidepool.CompilerProducts
   , prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsWithWorklist
   , prepareCompilerProjectionContext, requireOriginalExecutableGlobals, admitCurrentOriginalProducts, retainPreparedPackageTargets
   , preparedCurrentOriginalInventory, preparedProductInventory, currentOriginalBinders
-  , currentOriginalBindingsExcept, currentReconciledOriginalProducts
+  , currentNativeInventory, currentReconciledOriginalProducts
   , currentOriginalGroupMetadata, lookupStageGroupMetadata )
+import Tidepool.StageNativeInventory (TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings)
 import Tidepool.DiagJson (Diag, InputRejection(..), SourceRejection(..))
 import Tidepool.ExactHydration (ExactIfaceArtifact(..), ExactInterfaceOperations, OriginalInterfaceArtifacts)
 import Tidepool.ImportAdmission (compilationScope)
@@ -794,9 +795,8 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
               [ (owner, Map.fromList
                   [(projectedOriginalOrdinal group, group) | group <- groups])
               | (owner, Right groups) <- preparedModuleProductOutcomes products ]
-            outputRoots = Set.fromList (map (projectionEntry . contextFor) targets
-              ++ projectionAuxiliaryRoots firstContext)
-            originalBindings = currentOriginalBindingsExcept inventory outputRoots
+            outputRoots = ExecutableOutputRoots (projectionEntry (contextFor firstTarget))
+              (map (projectionEntry . contextFor) (tail targets)) (projectionAuxiliaryRoots firstContext)
             admittedOriginalBinders = Set.union externalOriginalBinders (currentOriginalBinders inventory)
             originalProducts =
               [(unitString (moduleUnit owner), moduleNameString (moduleName owner),
@@ -814,6 +814,8 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
                   Just _ -> Right (Just (PriorOriginalExternalDemand (Set.singleton identity) Map.empty))
                   Nothing -> stagedOriginalExternalDemand priorNative identity)
                 seeds
+        scope <- either throwIO pure (targetProjectionScope (currentNativeInventory inventory) outputRoots)
+        let originalBindings = targetOriginalBindings scope
         pure (originalModules,Just productContext,originalBindings,admittedOriginalBinders,
           currentOriginalGroupMetadata inventory,originalPackageGlobals,homeProductGroups,
           currentReconciledOriginalProducts inventory)

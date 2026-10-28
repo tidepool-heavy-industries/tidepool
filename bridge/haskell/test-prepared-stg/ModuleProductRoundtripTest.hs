@@ -62,6 +62,7 @@ import Tidepool.Test.GenuineCandidate
 import Tidepool.Test.CandidateCodec (CandidateCodecCase(..), writeCandidateCodecFixture)
 import Tidepool.OriginalProductRoots (requiredOriginalPackageGlobalsWithRetained)
 import Tidepool.CompilerProducts qualified as Products
+import Tidepool.StageNativeInventory qualified as Inventory
 
 -- Exercise the skinny interface retained for a prepared defining module,
 -- then import it from a new GHC session with its source absent.
@@ -387,8 +388,9 @@ verifyOriginalProductCatalogue work = do
   inventory <- maybe (ioError (userError "catalogue did not issue its current original inventory")) pure
     (Products.preparedCurrentOriginalInventory admitted)
   let targetContext = contextFor "ModuleProductCatalogB" "consumeSafe"
-      currentContext = targetContext { projectionCurrentOriginals =
-        Products.currentOriginalBindingsExcept inventory (Set.singleton (projectionEntry targetContext)) }
+  targetScope <- either (ioError . userError . show) pure (Inventory.targetProjectionScope
+    (Products.currentNativeInventory inventory) (Inventory.ExecutableOutputRoots (projectionEntry targetContext) [] []))
+  let currentContext = targetContext { projectionCurrentOriginals = Inventory.targetOriginalBindings targetScope }
   current <- either (ioError . userError . show) (pure . fst)
     (prepareProjection currentContext originalModules >>= projectSelected)
   let defined = Set.fromList

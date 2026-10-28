@@ -140,13 +140,11 @@ import Codec.CBOR.Write (toStrictByteString)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removeFile, doesFileExist)
 import System.IO (openBinaryTempFile, hClose, hIsClosed)
 import System.FilePath (takeDirectory, (</>), (<.>))
+import Tidepool.ExecutionSchema (Generation(..))
 
 --------------------------------------------------------------------------------
 -- Identifiers
 --------------------------------------------------------------------------------
-
--- | Monotonic per-session generation (= GHCi's @ic_mod_index@). Only ever bumped.
-newtype Generation = Generation Word64 deriving (Eq, Ord, Show)
 
 -- | @Val@ = value-binding ifaces (this Wave). @Lib@ = user decls (Wave 3b).
 data SessionModuleKind = ValMod | LibMod deriving (Eq, Ord, Show)
