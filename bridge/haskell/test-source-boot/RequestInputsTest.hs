@@ -80,26 +80,27 @@ import GHC.Core.DataCon (dataConName, dataConOrigArgTys)
 import GHC.Core.Multiplicity (scaledThing)
 import GHC.Core.TyCo.Compare (eqType)
 import GHC.Core.Ppr ()
-import GHC.Core (flattenBinds)
+import GHC.Core (flattenBinds, maybeUnfoldingTemplate)
 import GHC.Core.FVs (exprSomeFreeVars)
 import GHC.Unit.Module.ModGuts (cg_binds)
 import GHC.Unit.Module.Location (ml_hs_file)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import GHC.Builtin.Types (intTy)
 import GHC.Types.Var (varName, isId)
+import GHC.Types.Id (realIdUnfolding, isDataConWorkId_maybe)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Types.Name (nameModule_maybe, nameOccName)
 import GHC.Types.Name.Set (allUses, elemNameSet)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Unit.Home.ModInfo (lookupHpt, hm_details, hm_iface)
-import GHC.Unit.Module.ModIface (mi_exports)
+import GHC.Unit.Module.ModIface (mi_exports, mi_module)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Driver.Session (DynFlags, importPaths, xopt)
 import GHC.Driver.Env (hsc_units)
 import Control.Monad.IO.Class (liftIO)
 import GHC.Unit.Finder (initFinderCache, addModuleToFinder)
 import GHC.Unit.Finder.Types (FinderCache(..))
-import GHC.Unit.Module (mkModule, mkModuleName)
+import GHC.Unit.Module (mkModule, mkModuleName, moduleUnit)
 import GHC.Unit.Module.Location (ml_hi_file)
 import GHC.Unit.Types (stringToUnit, GenWithIsBoot(..))
 import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
@@ -111,7 +112,7 @@ import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..) )
 import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifact(..), hydrateExactScope
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
-  , generatedTypedSegmentRecipeWithImportRendering)
+  , generatedTypedSegmentRecipeWithImportRendering, hydratedExactInterfaces, hydratedInterfaceProduct)
 import Tidepool.DeclarationJoin (DeclarationExport(..), ExportIdentity(..), interfaceExports, encodeDeclarationExports, normalizeDeclarationExports)
 import Tidepool.ExactScope
   ( ExactScope, SourceSelectedOriginals(..), scopeManifestPath, scopeRequestSha256
@@ -149,7 +150,7 @@ import Tidepool.GhcPipeline
   , scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
   , completedCompilerWorldStage, CompilerRecoveryCaches(..), withCompiledWorldStage
   , completedCompilerResult, completedCompilerWorldCompletion, worldCompilerCompletionInputs
-  , worldCellExactImports, worldCellTypeInterfaces, worldCellSourceSelection, pprOriginalBindings, pprOriginalReferences
+  , worldCellExactImports, worldCellTypeInterfaces, worldCellSelectedInterfaces, worldCellSourceSelection, pprOriginalBindings, pprOriginalReferences
   , heldWorldCellStagePath, heldWorldCellStageTypedSource, heldWorldCellStageOriginal
   , heldWorldCellQuestion, heldWorldCellPlan, heldWorldCellSlots
   , WorldCellRefusal(..), CompilerTransactionFailure(..), emitWorldAcquisitionRejection
@@ -3096,7 +3097,10 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
             let memoRoot = rootB </> "source-memo"
                 freshSource = BS8.unlines
                   ["module CarriedFreshSource where", "import CanonicalPartialFacadeAgain ()"
-                  ,"freshCall :: Int -> Int", "freshCall value = value + 1"]
+                  ,"data FreshToken = FreshToken Int"
+                  ,"{-# INLINE freshCall #-}","freshCall :: Int -> FreshToken"
+                  ,"freshCall value = FreshToken (value + 1)"
+                  ,"freshResult :: FreshToken -> Int","freshResult (FreshToken value) = value"]
             createDirectory memoRoot
             (_,typeParcel) <- writeGenuineMetadataScopeWithContext
               [last facadeNames] [last facadeNames] rootA fixture
@@ -3109,8 +3113,8 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               hPutStrLn stderr "carried source memo control starting"
               memoReference <- scopedEnsureWorld compiler
                 (ExactInputsRequest (worldInputsIdentity memoFacts) (CompleteExactInputs memoPath)) >>= requireReady
-              let source = unlines ["import CarriedFreshSource", "retainedMemo value = freshCall value"
-                    ,"let memoAnswer = retainedMemo 7"]
+              let source = unlines ["import CarriedFreshSource", "{-# INLINE retainedMemo #-}"
+                    ,"retainedMemo value = freshCall value","let memoAnswer = freshResult (retainedMemo 7)"]
                   recipe = WorldCellRecipe source template []
                   directory = memoRoot </> "stages"
               createDirectory directory
@@ -3125,13 +3129,56 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
                 (completed,counters,diagnostics) <- captureDiagnosticsWithCounters
                   [("world.cell.source_frontends.main:CarriedFreshSource",32)
-                  ,("world.cell.prior_source_preparations",128)] (prepareWorldCell request)
+                  ,("world.cell.prior_source_preparations",128)
+                  ,("phase_home.completed_prefix_missing.after_load.main:CarriedFreshSource",128)] (prepareWorldCell request)
                 completions <- either (fail . (("carried source memo refused: " ++) . show)) pure completed
                   `onException` hPutStrLn stderr diagnostics
                 unless (length completions == 3
                     && fmap sum (capturedDiagnosticCounterValues counters "world.cell.source_frontends.main:CarriedFreshSource") == Just 1
                     && maybe False ((> 0) . sum) (capturedDiagnosticCounterValues counters "world.cell.prior_source_preparations"))
                   (fail ("carried source did not retain and reuse its completed source version: " ++ diagnostics))
+                missing <- maybe (fail "completed prefix did not report its ordinary source presence") pure
+                  (capturedDiagnosticCounterValues counters "phase_home.completed_prefix_missing.after_load.main:CarriedFreshSource")
+                unless (sum missing > 0) (fail "completed ordinary source never left the incoming phase HPT")
+                selectedInputs <- maybe (fail "completed prefix observation lost its real World inputs") pure
+                  (preparedCompilationWorldInputs (last completions))
+                let selected = worldCellSelectedInterfaces selectedInputs
+                    retainedOwner = mkModule (stringToUnit "main") (mkModuleName "Tidepool.Session.Lib.G142")
+                artifact <- case [artifact | (artifact,home) <- hydratedExactInterfaces selected
+                    , mi_module (hm_iface home) == retainedOwner] of
+                  [actual] -> pure actual
+                  _ -> fail "completed prefix lacks its unique selected main:Tidepool.Session.Lib.G142"
+                (_,home) <- either fail pure (hydratedInterfaceProduct selected artifact)
+                identifier <- case [value | value <- typeEnvIds (md_types (hm_details home))
+                    , occNameString (nameOccName (varName value)) == "retainedMemo"] of
+                  [actual] -> pure actual
+                  _ -> fail "completed prefix main:Tidepool.Session.Lib.G142 lacks retainedMemo"
+                unless (isJust (maybeUnfoldingTemplate (realIdUnfolding identifier)))
+                  (fail "completed prefix main:Tidepool.Session.Lib.G142.retainedMemo lacks its dependent INLINE unfolding")
+                let inspect seen [] = pure seen
+                    inspect seen (value:pending)
+                      | varName value `Set.member` seen = inspect seen pending
+                      | otherwise = do
+                          let reached = Set.insert (varName value) seen
+                          case isDataConWorkId_maybe value of
+                            Just constructor | occNameString (nameOccName (dataConName constructor)) == "FreshToken" -> do
+                              unless (fmap (moduleNameString . moduleName) (nameModule_maybe (dataConName constructor)) == Just "CarriedFreshSource"
+                                && case map scaledThing (dataConOrigArgTys constructor) of
+                                  [field] -> eqType field intTy
+                                  _ -> False)
+                                (fail "completed prefix dependent unfolding has stale main:CarriedFreshSource.FreshToken fields")
+                              inspect reached pending
+                            _ -> case maybeUnfoldingTemplate (realIdUnfolding value) of
+                              Nothing -> inspect reached pending
+                              Just body -> inspect reached
+                                ([dependency | dependency <- nonDetEltsUniqSet (exprSomeFreeVars isId body)
+                                  , Just owner <- [nameModule_maybe (varName dependency)]
+                                  , moduleUnit owner == stringToUnit "main"] ++ pending)
+                reached <- inspect Set.empty [identifier]
+                unless (any (\name -> occNameString (nameOccName name) == "FreshToken"
+                    && fmap (moduleNameString . moduleName) (nameModule_maybe name) == Just "CarriedFreshSource") (Set.toList reached))
+                  (fail "completed prefix main:Tidepool.Session.Lib.G142.retainedMemo did not force FreshToken(Int)")
+                hPutStrLn stderr ("completed prefix unfolding: main:Tidepool.Session.Lib.G142.retainedMemo -> main:CarriedFreshSource.FreshToken(Int); incoming HPT misses=" ++ show (sum missing))
                 mapM_ (commitPreparedWorldDependencies request) completions
           -- The same text is newly authored in this second World. It must not
           -- borrow the carried import's source-less privilege.
