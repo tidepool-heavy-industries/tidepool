@@ -32571,6 +32571,7 @@ pub(crate) mod tests {
             crate::module_candidates::CandidateBundle {
                 owner,
                 product: crate::module_candidates::CandidateProduct::decode(product_bytes).unwrap(),
+                owned_native_census: recovery.certification_bytes().to_vec(),
                 source,
                 source_sha256: hex(&accepted.source_sha256),
                 iface_path: interface_path,

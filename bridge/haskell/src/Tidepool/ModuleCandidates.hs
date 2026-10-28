@@ -4,6 +4,7 @@ module Tidepool.ModuleCandidates
   ( ModuleCandidate(..), CandidateImport(..), CandidateQualifier(..)
   , CandidateGroup(..), CandidateGlobal(..)
   , CandidateModuleInterface, candidateCertificatePath, candidateCertificateSha256
+  , CandidateNativeCensus, candidateNativeCensusPath, candidateNativeCensusSha256
   , candidateCoreDescriptor
   , CandidateExecutionSource, candidateExecutionSources, candidateOriginalIdentity
   , CapturedCandidateManifest, captureCandidateManifest
@@ -55,7 +56,15 @@ data ModuleCandidate = ModuleCandidate
   , candidateExecutionSource :: Maybe CandidateExecutionSource
   , candidateProducerSha256 :: String
   , candidateInterfaceRequirements :: [(String,String)]
+  , candidateNativeCensus :: CandidateNativeCensus
   , candidateModuleInterface :: CandidateModuleInterface
+  } deriving (Eq, Show)
+
+-- This descriptor retains the issuing native witness. ExactScope separately
+-- authenticates its census against the exact candidate owner and canonical proof.
+data CandidateNativeCensus = CandidateNativeCensus
+  { candidateNativeCensusPath :: FilePath
+  , candidateNativeCensusSha256 :: String
   } deriving (Eq, Show)
 
 -- This decoded descriptor supplies provenance only. ExactScope owns its
@@ -179,8 +188,10 @@ candidateParts candidate =
   ,(InputPackages,candidatePackageImports candidate,candidatePackageImportsSha256 candidate,4*1024*1024)
   ,(InputNative,candidateProductPath candidate,candidateProductSha256 candidate,64*1024*1024)
   ,(InputCertificate,candidateCertificatePath proof,candidateCertificateSha256 proof,4*1024*1024)
-  ,(InputCore,fst core,snd core,32*1024*1024)]
+  ,(InputCore,fst core,snd core,32*1024*1024)
+  ,(InputCensus,candidateNativeCensusPath census,candidateNativeCensusSha256 census,32*1024*1024)]
   where proof = candidateModuleInterface candidate; core = candidateCoreDescriptor proof
+        census = candidateNativeCensus candidate
 
 validateCandidateImages :: String -> [ModuleCandidate] -> [(String,FilePath)] -> [ExecutionSourceRef]
   -> [OriginalInputImage] -> Either String ()
@@ -205,7 +216,7 @@ decodeManifest = do
   magic <- decodeString
   unless (magic == "TPMCAN") (fail "candidate manifest has wrong magic")
   version <- decodeString
-  unless (version == "11" && count == 8)
+  unless (version == "12" && count == 8)
     (fail "unsupported candidate manifest version or framing")
   symbols <- decodeTable decodeIdentity
   globals <- decodeTable (decodeGlobal symbols)
@@ -274,7 +285,7 @@ decodeCandidate :: InventoryTable SymbolIdentity -> InventoryTable CandidateGlob
   -> Integer -> Decoder s (ModuleCandidate, Integer)
 decodeCandidate symbols globals budget = do
   count <- decodeListLen
-  unless (count == 16) (fail "module candidate must have sixteen fields")
+  unless (count == 17) (fail "module candidate must have seventeen fields")
   let text = T.unpack <$> decodeString
   unit <- text
   name <- text
@@ -309,10 +320,19 @@ decodeCandidate symbols globals budget = do
   unless (isAbsolute certificatePath && canonicalDigest certificateSha
       && isAbsolute corePath && canonicalDigest coreSha)
     (fail "invalid candidate canonical descriptor")
-  let descriptor = CandidateModuleInterface certificatePath certificateSha (corePath,coreSha)
+  censusFields <- decodeListLen
+  censusRole <- text
+  unless (censusFields == 3 && censusRole == "native-census")
+    (fail "candidate requires native census evidence")
+  censusPath <- text
+  censusSha <- text
+  unless (isAbsolute censusPath && canonicalDigest censusSha)
+    (fail "invalid candidate native census descriptor")
+  let census = CandidateNativeCensus censusPath censusSha
+      descriptor = CandidateModuleInterface certificatePath certificateSha (corePath,coreSha)
       candidate = ModuleCandidate Nothing unit name source sourceSha interface interfaceSha
         version productSha evidenceSha imports groups packages packageSha productPath Nothing
-        "" requirements descriptor
+        "" requirements census descriptor
   unless (not (null (candidateUnit candidate))
       && not (null (candidateModule candidate))
       && isAbsolute (candidateSource candidate)

@@ -135,6 +135,8 @@ fn candidate_fixture(case: CandidateCase) -> Value {
             certificate_sha256: &[0xaa; 32],
             core: Path::new("/fixture/Core"),
             core_sha256: &[0xaa; 32],
+            census: Path::new("/fixture/census.cbor"),
+            census_sha256: &[0xaa; 32],
         })
     };
     let mut rows = vec![encode_row(

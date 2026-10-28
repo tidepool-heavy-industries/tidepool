@@ -321,7 +321,7 @@ candidateExecutionSourcesTest = withTiming $ withScratch $ \work -> do
     TList fields -> pure (fields !! 7)
     _ -> fail "production original scope has another current envelope"
   parcel <- case offerTerm of
-    TList [TString "TPMCAN",TString "11",_,_,_,value,_,_] -> pure value
+    TList [TString "TPMCAN",TString "12",_,_,_,value,_,_] -> pure value
     _ -> fail "production candidate offer has another current envelope"
   (_,unofferedScopeFixture) <- readScopeCodecFixture unofferedScopePath
   unofferedOriginals <- case scopeCodecField ScopeCodecExecution unofferedScopeFixture of

@@ -2273,3 +2273,56 @@ fn cached_catalog_metadata_uses_captured_owner_and_owned_physical_files() {
         "an incomplete deployment cannot borrow the ordinary physical files"
     );
 }
+
+#[test]
+fn candidate_census_uses_acquired_alias_and_immutable_transport_after_catalog_removal() {
+    use crate::declaration_context::original_inputs::OriginalInputKind as Kind;
+    let fixture = Fixture::with_modules_and_execution(&["Library"], true);
+    let package = Arc::new(fixture.load().unwrap());
+    let scratch = tempfile::tempdir().unwrap();
+    let selected = super::super::super::select_acquired_catalog(
+        &package,
+        &[3; 32],
+        &package.source_selection().include_roots(),
+        scratch.path(),
+    )
+    .unwrap()
+    .unwrap();
+    let bundle = &selected.by_owner[&("u".into(), "Library".into())];
+    assert!(
+        bundle.owned_native_census.is_empty(),
+        "deployment reuses its actual retained record"
+    );
+    let custody = bundle
+        .original_module_interface
+        .catalog_input_custody()
+        .unwrap();
+    let census = custody.transport(Kind::Census).unwrap();
+    let expected = read_owned_slice(census);
+    assert_eq!(bundle.native_census_bytes(), expected);
+    let manifest: ciborium::value::Value =
+        ciborium::de::from_reader(fs::read(&selected.manifest_path).unwrap().as_slice()).unwrap();
+    let fields = manifest.as_array().unwrap();
+    let row = fields[4].as_array().unwrap()[0].as_array().unwrap();
+    let descriptor = row[16].as_array().unwrap();
+    assert_eq!(descriptor[0].as_text(), Some("native-census"));
+    assert_eq!(
+        descriptor[1].as_text(),
+        custody.receiving_alias(Kind::Census).unwrap().to_str()
+    );
+    assert_eq!(
+        descriptor[2].as_text(),
+        Some(super::super::super::hex(census.sha256()).as_str())
+    );
+    assert!(selected
+        .input_transport
+        .iter()
+        .any(|part| part.endpoint() == census.endpoint()
+            && part.offset() == census.offset()
+            && part.len() == census.len()
+            && part.sha256() == census.sha256()));
+    fs::remove_dir_all(&fixture.output).unwrap();
+    fs::remove_dir_all(scratch.path()).unwrap();
+    assert_eq!(read_owned_slice(census), expected);
+    assert_eq!(bundle.native_census_bytes(), expected);
+}
