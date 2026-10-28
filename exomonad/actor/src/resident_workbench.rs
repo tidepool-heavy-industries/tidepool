@@ -33385,6 +33385,121 @@ pub(crate) mod request_tests {
     }
 
     #[tokio::test]
+    async fn green_callback_uses_issued_parent_item_after_parent_return() {
+        with_test_compiler_owner(|preparation_client| async move {
+            let (session, context, mut source, _root) = host_mount_fixture_with_effects(
+                |_| {},
+                &[tidepool_mcp::green_decl(), tidepool_mcp::sleep_decl()],
+                "'[Green, Sleep]",
+            );
+            source
+                .workbench_imports
+                .extend_text("Tidepool.Duration (milliseconds)");
+            let machines = Arc::new(ActorMachineRegistry::new());
+            machines.insert_idle(context.placement.session, Box::new(session));
+            let workbench = ResidentActorWorkbench::new(
+                machines,
+                source.bind_preparation(preparation_client),
+                None,
+            );
+            let (workbench, context) = workbench
+                .admit_private_cell_for_test(context)
+                .await
+                .unwrap();
+            let runner = workbench_runner_for_test(&workbench);
+            let code = include_str!("fixtures/green-child-parent-return.hs");
+            let (_, prepared) = workbench
+                .prepare_cell(context.clone(), code.into())
+                .await
+                .unwrap();
+            let PreparedCell {
+                mut items,
+                dependencies: _dependencies,
+            } = prepared;
+            assert_eq!(items.len(), 1);
+            let step = workbench
+                .begin_prepared_cell_item(
+                    context.clone(),
+                    ParsedBlock {
+                        ordinal: 1,
+                        total: 1,
+                        source: code.into(),
+                    },
+                    items.remove(0),
+                )
+                .await
+                .unwrap();
+            let ResidentWorkbenchStep::Running { fragment, outcome } = step else {
+                panic!("spawn must suspend");
+            };
+            let boundary = runner
+                .capture_boundary(
+                    context.clone(),
+                    (*outcome).into(),
+                    context.placement.resource_scope,
+                )
+                .await
+                .unwrap();
+            let ResidentActorBoundary::Green(crate::resident_actor::green::GreenBoundary::Spawn {
+                continuation,
+                callback,
+            }) = boundary
+            else {
+                panic!("actual AsyncSpawn issuer must capture its callback");
+            };
+            let parent = runner
+                .resume_value(context.clone(), continuation, 73_i64)
+                .await
+                .unwrap();
+            assert!(matches!(parent, ResidentOutcome::Completed { .. }));
+            let body_realm = RealmId::fresh();
+            let child = runner
+                .access
+                .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
+                    session
+                        .run_scoped_child_entry(callback, 73, body_realm, settlement)
+                        .map_err(ResidentActorWorkbenchError::Resident)
+                })
+                .await
+                .unwrap();
+            let boundary = runner
+                .capture_boundary(context.clone(), child, body_realm)
+                .await
+                .unwrap();
+            let ResidentActorBoundary::Sleep { continuation, .. } = boundary else {
+                panic!("child runs after its parent completed");
+            };
+            let child = runner
+                .resume_value(context.clone(), continuation, ())
+                .await
+                .unwrap();
+            let boundary = runner
+                .capture_boundary(context.clone(), child, body_realm)
+                .await
+                .unwrap();
+            assert!(matches!(
+                boundary,
+                ResidentActorBoundary::Green(crate::resident_actor::green::GreenBoundary::Done {
+                    token: 73,
+                    ..
+                })
+            ));
+            runner
+                .close_realm(context.clone(), body_realm)
+                .await
+                .unwrap();
+            assert!(matches!(
+                workbench
+                    .settle_item(context, *fragment, parent)
+                    .await
+                    .unwrap(),
+                ResidentWorkbenchStep::Committed { .. }
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn current_request_cell_compiles_closed_site_evidence() {
         with_test_compiler_owner(
             current_request_cell_compiles_closed_site_evidence_with_preparation_client,
