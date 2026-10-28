@@ -2,7 +2,7 @@ use super::{plan::ProgramPlan, CompileError, Unsupported};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr;
 use std::sync::Arc;
-use tidepool_heap::execution_descriptor::ObjectDescriptor;
+use tidepool_heap::execution_descriptor::{DescriptorLogicalField, ObjectDescriptor};
 use tidepool_heap::static_region::{StaticImage, StaticImageError, StaticRelocation};
 use tidepool_repr::execution_schema::{
     Atom, HeapBinding, HeapRhs, RuntimeRep, ScalarLiteral, ValueId, ValueRef,
@@ -225,25 +225,23 @@ fn initialize_atoms(
     relocations: &mut Vec<StaticRelocation>,
 ) -> Result<(), CompileError> {
     for (logical, (atom, rep)) in atoms.iter().zip(reps).enumerate() {
-        let Some(stored) = descriptor
-            .payload()
-            .logical_to_stored()
-            .get(logical)
-            .and_then(|slot| *slot)
-        else {
-            continue;
+        let (storage, field_offset) = match descriptor.logical_field(logical) {
+            None => return Err(invalid_static_value(plan)),
+            Some(DescriptorLogicalField::Void) => continue,
+            Some(DescriptorLogicalField::Stored {
+                storage,
+                object_offset,
+            }) => (storage, object_offset),
         };
-        let field = &descriptor.payload().fields()[stored as usize];
         let field_offset = object_offset
-            .checked_add(descriptor.payload_base() as usize)
-            .and_then(|offset| offset.checked_add(field.offset() as usize))
+            .checked_add(field_offset as usize)
             .ok_or(CompileError::Static(StaticImageError::Allocation))?;
         initialize_atom(
             plan,
             top_objects,
             words,
             field_offset,
-            field.size() as usize,
+            storage.size() as usize,
             atom,
             *rep,
             relocations,
@@ -262,27 +260,25 @@ fn initialize_captures(
     relocations: &mut Vec<StaticRelocation>,
 ) -> Result<(), CompileError> {
     for (logical, capture) in captures.iter().enumerate() {
-        let Some(stored) = descriptor
-            .payload()
-            .logical_to_stored()
-            .get(logical)
-            .and_then(|slot| *slot)
-        else {
-            continue;
+        let (storage, field_offset) = match descriptor.logical_field(logical) {
+            None => return Err(invalid_static_value(plan)),
+            Some(DescriptorLogicalField::Void) => continue,
+            Some(DescriptorLogicalField::Stored {
+                storage,
+                object_offset,
+            }) => (storage, object_offset),
         };
-        let field = &descriptor.payload().fields()[stored as usize];
         let field_offset = object_offset
-            .checked_add(descriptor.payload_base() as usize)
-            .and_then(|offset| offset.checked_add(field.offset() as usize))
+            .checked_add(field_offset as usize)
             .ok_or(CompileError::Static(StaticImageError::Allocation))?;
         initialize_capture(
             plan,
             top_objects,
             words,
             field_offset,
-            field.size() as usize,
+            storage.size() as usize,
             capture,
-            field.rep(),
+            storage.rep(),
             relocations,
         )?;
     }

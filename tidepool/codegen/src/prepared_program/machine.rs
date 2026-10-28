@@ -596,13 +596,15 @@ impl<'build, 'machine, 'code> ManagedBuilder<'build, 'machine, 'code> {
             .map(|(_, descriptor)| descriptor)
             .ok_or(super::answer::AnswerBuildError::UnknownConstructor(host_id))?;
         Ok(descriptor
-            .payload()
-            .logical_to_stored()
-            .get(logical_index)
-            .map(|stored| {
-                stored
-                    .and_then(|index| descriptor.payload().fields().get(index as usize))
-                    .map_or(RuntimeRep::Void, |field| field.rep())
+            .logical_field(logical_index)
+            .map(|field| match field {
+                tidepool_heap::execution_descriptor::DescriptorLogicalField::Void => {
+                    RuntimeRep::Void
+                }
+                tidepool_heap::execution_descriptor::DescriptorLogicalField::Stored {
+                    storage,
+                    ..
+                } => storage.rep(),
             }))
     }
 

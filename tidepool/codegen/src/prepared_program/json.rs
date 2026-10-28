@@ -11,7 +11,8 @@ use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{Linkage, Module};
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use tidepool_heap::{
-    execution_descriptor::ObjectDescriptor, external_storage::ExternalStorageKind,
+    execution_descriptor::{DescriptorLogicalField, ObjectDescriptor},
+    external_storage::ExternalStorageKind,
 };
 use tidepool_repr::execution_schema::{
     JsonLayout, OperationIdentity, ResultContract, RuntimeRep, Signature,
@@ -369,16 +370,15 @@ impl JsonSink<'_, '_> {
         let left = self.map_slice(&entries[..mid])?;
         let right = self.map_slice(&entries[mid + 1..])?;
         let bin = Arc::clone(&self.d.map_bin);
-        let size = match bin
-            .payload()
-            .logical_to_stored()
-            .first()
-            .and_then(|stored| *stored)
-            .and_then(|stored| bin.payload().fields().get(stored as usize))
-            .map(|field| field.rep())
-        {
-            Some(RuntimeRep::Int(64)) => IntrinsicField::Bits(int_bits(entries.len() as i64)),
-            Some(RuntimeRep::LiftedRef) => {
+        let size = match bin.logical_field(0) {
+            Some(DescriptorLogicalField::Stored { storage, .. })
+                if storage.rep() == RuntimeRep::Int(64) =>
+            {
+                IntrinsicField::Bits(int_bits(entries.len() as i64))
+            }
+            Some(DescriptorLogicalField::Stored { storage, .. })
+                if storage.rep() == RuntimeRep::LiftedRef =>
+            {
                 let boxed = Arc::clone(&self.d.int);
                 IntrinsicField::Node(self.con(
                     &boxed,

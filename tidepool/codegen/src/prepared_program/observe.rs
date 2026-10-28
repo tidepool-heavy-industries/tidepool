@@ -998,15 +998,19 @@ impl ObservationHeap<'_> {
             .try_reserve(observation.fields.len())
             .map_err(|_| ObservationFailure::Integrity(DescriptorTraceError::MetadataAllocation))?;
         for (index, rep) in observation.fields.iter().copied().enumerate() {
-            let Some(stored_index) = logical[index] else {
-                if rep == RuntimeRep::Void {
-                    continue;
-                }
+            let Some(logical_field) = descriptor.logical_field(index) else {
                 return Err(ObservationFailure::Integrity(
                     DescriptorTraceError::InvalidRange,
                 ));
             };
-            let Some(field) = descriptor.payload().fields().get(stored_index as usize) else {
+            let tidepool_heap::execution_descriptor::DescriptorLogicalField::Stored {
+                storage: field,
+                object_offset,
+            } = logical_field
+            else {
+                if rep == RuntimeRep::Void {
+                    continue;
+                }
                 return Err(ObservationFailure::Integrity(
                     DescriptorTraceError::InvalidRange,
                 ));
@@ -1016,13 +1020,12 @@ impl ObservationHeap<'_> {
                     DescriptorTraceError::InvalidRange,
                 ));
             }
-            let offset = descriptor
-                .payload_base()
-                .checked_add(field.offset())
-                .ok_or(ObservationFailure::Integrity(
-                    DescriptorTraceError::InvalidRange,
-                ))? as usize;
-            let word = read_object(object, descriptor, offset, field.size() as usize)?;
+            let word = read_object(
+                object,
+                descriptor,
+                object_offset as usize,
+                field.size() as usize,
+            )?;
             fields.push(ObservationSeed { word, rep });
         }
         Ok((observation.identity, fields))

@@ -23,7 +23,9 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tidepool_heap::execution_descriptor::{EntryMetadata, ObjectDescriptor, ObjectKind};
+use tidepool_heap::execution_descriptor::{
+    DescriptorLogicalField, EntryMetadata, ObjectDescriptor, ObjectKind,
+};
 use tidepool_repr::execution_schema::{
     RuntimeRep, Signature, StorageLayout, TargetDescriptor, ValueId,
 };
@@ -453,7 +455,10 @@ fn emit_pap_owner_adapter(
     let pap_function = load_pap_field(&mut builder, object, source_layout, 0)?;
     let mut flattened = Vec::with_capacity(pending + arguments.len());
     for logical in 0..pending {
-        if source_layout.descriptor.payload().logical_to_stored()[logical + 1].is_none() {
+        let source_field = source_layout.descriptor.logical_field(logical + 1).ok_or(
+            super::CompileError::MissingRepresentation(source_layout.function),
+        )?;
+        if matches!(source_field, DescriptorLogicalField::Void) {
             flattened.push(None);
         } else {
             flattened.push(Some(load_pap_field(
@@ -1058,10 +1063,10 @@ pub(super) fn emit_partial(
     let flags = MemFlags::trusted();
     let header = super::emit::descriptor_header_value(builder, layout.descriptor_slot);
     builder.ins().store(flags, header, object, 0);
-    store_pap_field(builder, object, &layout.descriptor, 0, callee)?;
+    store_pap_field(builder, object, layout, 0, callee)?;
     for (logical, value) in arguments.iter().enumerate() {
         let Some(value) = value else { continue };
-        store_pap_field(builder, object, &layout.descriptor, logical + 1, *value)?;
+        store_pap_field(builder, object, layout, logical + 1, *value)?;
     }
     let tag = builder
         .ins()
@@ -1155,17 +1160,25 @@ fn load_pap_field(
     layout: &PapLayout,
     logical: usize,
 ) -> Result<ir::Value, super::CompileError> {
-    let Some(stored) = layout.descriptor.payload().logical_to_stored()[logical] else {
-        return Err(super::CompileError::MissingRepresentation(layout.function));
+    let (storage, object_offset) = match layout.descriptor.logical_field(logical) {
+        None | Some(DescriptorLogicalField::Void) => {
+            return Err(super::CompileError::MissingRepresentation(layout.function));
+        }
+        Some(DescriptorLogicalField::Stored {
+            storage,
+            object_offset,
+        }) => (storage, object_offset),
     };
-    let field = &layout.descriptor.payload().fields()[stored as usize];
     let value = builder.ins().load(
-        native_type(field.rep())?,
+        native_type(storage.rep())?,
         MemFlags::trusted(),
         object,
-        (layout.descriptor.payload_base() + field.offset()) as i32,
+        object_offset as i32,
     );
-    if matches!(field.rep(), RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef) {
+    if matches!(
+        storage.rep(),
+        RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef
+    ) {
         builder.declare_value_needs_stack_map(value);
     }
     Ok(value)
@@ -1174,20 +1187,18 @@ fn load_pap_field(
 fn store_pap_field(
     builder: &mut FunctionBuilder<'_>,
     object: ir::Value,
-    descriptor: &ObjectDescriptor,
+    layout: &PapLayout,
     logical: usize,
     value: ir::Value,
 ) -> Result<(), super::CompileError> {
-    let Some(stored) = descriptor.payload().logical_to_stored()[logical] else {
-        return Ok(());
+    let object_offset = match layout.descriptor.logical_field(logical) {
+        None => return Err(super::CompileError::MissingRepresentation(layout.function)),
+        Some(DescriptorLogicalField::Void) => return Ok(()),
+        Some(DescriptorLogicalField::Stored { object_offset, .. }) => object_offset,
     };
-    let field = &descriptor.payload().fields()[stored as usize];
-    builder.ins().store(
-        MemFlags::trusted(),
-        value,
-        object,
-        (descriptor.payload_base() + field.offset()) as i32,
-    );
+    builder
+        .ins()
+        .store(MemFlags::trusted(), value, object, object_offset as i32);
     Ok(())
 }
 

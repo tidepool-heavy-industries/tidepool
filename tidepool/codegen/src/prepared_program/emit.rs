@@ -12,7 +12,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Module};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tidepool_heap::execution_descriptor::ObjectDescriptor;
+use tidepool_heap::execution_descriptor::{DescriptorLogicalField, ObjectDescriptor};
 use tidepool_repr::execution_schema::{
     AlternativePattern, Atom, CaseKind, ExprFrame, Group, HeapRhs, JoinId, ResultContract,
     RuntimeRep, Signature, SignatureId, ValueId, ValueRef,
@@ -967,28 +967,30 @@ fn emit_let_group(
                 let declaration = &plan.program.constructors()[constructor.0 as usize];
                 for (logical, (atom, rep)) in fields.iter().zip(&declaration.field_reps).enumerate()
                 {
-                    let Some(stored) = descriptor.payload().logical_to_stored()[logical] else {
-                        continue;
+                    let object_offset = match descriptor.logical_field(logical) {
+                        None => return Err(unsupported(owner, node)),
+                        Some(DescriptorLogicalField::Void) => continue,
+                        Some(DescriptorLogicalField::Stored { object_offset, .. }) => object_offset,
                     };
                     if *rep == RuntimeRep::Void {
                         continue;
                     }
-                    let field = &descriptor.payload().fields()[stored as usize];
                     let value = atom_value(builder, vmctx, values, plan, atom, *rep, owner, node)?;
-                    builder.ins().store(
-                        flags,
-                        value,
-                        object,
-                        (descriptor.payload_base() + field.offset()) as i32,
-                    );
+                    builder
+                        .ins()
+                        .store(flags, value, object, object_offset as i32);
                 }
             }
             HeapRhs::Function { captures, .. } => {
                 for (logical, capture) in captures.iter().enumerate() {
-                    let Some(stored) = descriptor.payload().logical_to_stored()[logical] else {
-                        continue;
+                    let (storage, object_offset) = match descriptor.logical_field(logical) {
+                        None => return Err(unsupported(owner, node)),
+                        Some(DescriptorLogicalField::Void) => continue,
+                        Some(DescriptorLogicalField::Stored {
+                            storage,
+                            object_offset,
+                        }) => (storage, object_offset),
                     };
-                    let field = &descriptor.payload().fields()[stored as usize];
                     let atom = Atom::Ref(capture.clone());
                     let value = atom_value(
                         builder,
@@ -996,24 +998,25 @@ fn emit_let_group(
                         values,
                         plan,
                         &atom,
-                        field.rep(),
+                        storage.rep(),
                         owner,
                         node,
                     )?;
-                    builder.ins().store(
-                        flags,
-                        value,
-                        object,
-                        (descriptor.payload_base() + field.offset()) as i32,
-                    );
+                    builder
+                        .ins()
+                        .store(flags, value, object, object_offset as i32);
                 }
             }
             HeapRhs::Thunk { captures, .. } => {
                 for (logical, capture) in captures.iter().enumerate() {
-                    let Some(stored) = descriptor.payload().logical_to_stored()[logical] else {
-                        continue;
+                    let (storage, object_offset) = match descriptor.logical_field(logical) {
+                        None => return Err(unsupported(owner, node)),
+                        Some(DescriptorLogicalField::Void) => continue,
+                        Some(DescriptorLogicalField::Stored {
+                            storage,
+                            object_offset,
+                        }) => (storage, object_offset),
                     };
-                    let field = &descriptor.payload().fields()[stored as usize];
                     let atom = Atom::Ref(capture.clone());
                     let value = atom_value(
                         builder,
@@ -1021,16 +1024,13 @@ fn emit_let_group(
                         values,
                         plan,
                         &atom,
-                        field.rep(),
+                        storage.rep(),
                         owner,
                         node,
                     )?;
-                    builder.ins().store(
-                        flags,
-                        value,
-                        object,
-                        (descriptor.payload_base() + field.offset()) as i32,
-                    );
+                    builder
+                        .ins()
+                        .store(flags, value, object, object_offset as i32);
                 }
             }
             HeapRhs::Bytes(_) => {
@@ -1190,22 +1190,22 @@ fn emit_case_dispatch(
                     builder.switch_to_block(route);
                     let object = builder.ins().band_imm(scrutinee[0], !7_i64);
                     let descriptor = &plan.constructors[constructor.0 as usize];
-                    let fields = descriptor
-                        .payload()
-                        .logical_to_stored()
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(logical, stored)| stored.map(|stored| (logical, stored)))
-                        .map(|(_, stored)| {
-                            let field = &descriptor.payload().fields()[stored as usize];
-                            Ok(builder.ins().load(
-                                physical_type(field.rep())?,
+                    let mut fields = Vec::with_capacity(descriptor.payload().fields().len());
+                    for logical in 0..descriptor.payload().logical_to_stored().len() {
+                        match descriptor.logical_field(logical) {
+                            None => return Err(unsupported(owner, node)),
+                            Some(DescriptorLogicalField::Void) => {}
+                            Some(DescriptorLogicalField::Stored {
+                                storage,
+                                object_offset,
+                            }) => fields.push(builder.ins().load(
+                                physical_type(storage.rep())?,
                                 MemFlags::trusted(),
                                 object,
-                                (descriptor.payload_base() + field.offset()) as i32,
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, CompileError>>()?;
+                                object_offset as i32,
+                            )),
+                        }
+                    }
                     jump_to(builder, &alternative_blocks[index], fields);
                 }
             }
@@ -1304,22 +1304,24 @@ fn bind_captures(
             }
             return Err(unsupported(owner, node));
         };
-        let Some(stored) = descriptor
-            .payload()
-            .logical_to_stored()
-            .get(logical)
-            .and_then(|slot| *slot)
-        else {
-            continue;
+        let (storage, object_offset) = match descriptor.logical_field(logical) {
+            None => return Err(unsupported(owner, node)),
+            Some(DescriptorLogicalField::Void) => continue,
+            Some(DescriptorLogicalField::Stored {
+                storage,
+                object_offset,
+            }) => (storage, object_offset),
         };
-        let field = &descriptor.payload().fields()[stored as usize];
         let value = builder.ins().load(
-            physical_type(field.rep())?,
+            physical_type(storage.rep())?,
             MemFlags::trusted(),
             environment,
-            (descriptor.payload_base() + field.offset()) as i32,
+            object_offset as i32,
         );
-        if matches!(field.rep(), RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef) {
+        if matches!(
+            storage.rep(),
+            RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef
+        ) {
             builder.declare_value_needs_stack_map(value);
         }
         values.insert(*id, value);
@@ -1460,25 +1462,18 @@ fn emit_construct(
         .iconst(types::I64, descriptor.initial_header_word() as i64);
     builder.ins().store(flags, header, object, 0);
     for (logical, (atom, rep)) in fields.iter().zip(&declaration.field_reps).enumerate() {
-        let Some(stored) = descriptor
-            .payload()
-            .logical_to_stored()
-            .get(logical)
-            .and_then(|slot| *slot)
-        else {
-            continue;
+        let object_offset = match descriptor.logical_field(logical) {
+            None => return Err(unsupported(owner, node)),
+            Some(DescriptorLogicalField::Void) => continue,
+            Some(DescriptorLogicalField::Stored { object_offset, .. }) => object_offset,
         };
         if *rep == RuntimeRep::Void {
             continue;
         }
-        let field = &descriptor.payload().fields()[stored as usize];
         let value = atom_value(builder, vmctx, values, plan, atom, *rep, owner, node)?;
-        builder.ins().store(
-            flags,
-            value,
-            object,
-            (descriptor.payload_base() + field.offset()) as i32,
-        );
+        builder
+            .ins()
+            .store(flags, value, object, object_offset as i32);
     }
     let tag = builder.ins().iconst(types::I64, descriptor.tag() as i64);
     let tagged = builder.ins().bor(object, tag);

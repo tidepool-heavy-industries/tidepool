@@ -7,7 +7,7 @@ use crate::machine_state::{MachineDisposition, MachineState};
 use crate::prepared_control::CallStatus;
 use std::sync::{atomic::AtomicBool, Arc};
 use tidepool_bridge::HaskellValue;
-use tidepool_heap::execution_descriptor::ObjectDescriptor;
+use tidepool_heap::execution_descriptor::{DescriptorLogicalField, ObjectDescriptor};
 use tidepool_repr::execution_schema::ValueId;
 use tidepool_repr::execution_schema::{
     Atom, HeapRhs, ImportOwner, RuntimeRep, Signature, SymbolIdentity, ValueRef,
@@ -319,23 +319,22 @@ fn write_atoms(
     import_slots: &[ImportSlot],
 ) -> Result<(), RuntimeError> {
     for (logical, (atom, rep)) in atoms.iter().zip(reps).enumerate() {
-        let Some(stored) = descriptor
-            .payload()
-            .logical_to_stored()
-            .get(logical)
-            .and_then(|slot| *slot)
-        else {
-            continue;
+        let (storage, address) = match descriptor.logical_field(logical) {
+            None => return Err(crate::host_fns::bad_pointer()),
+            Some(DescriptorLogicalField::Void) => continue,
+            Some(DescriptorLogicalField::Stored {
+                storage,
+                object_offset,
+            }) => (storage, object_offset),
         };
         if *rep == RuntimeRep::Void {
             continue;
         }
-        let field = &descriptor.payload().fields()[stored as usize];
-        let address = descriptor.payload_base() as usize + field.offset() as usize;
+        let address = address as usize;
         let value = match (rep, atom) {
             (RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef, Atom::Ref(ValueRef::Local(id))) => {
                 let value = pointer(*id)?;
-                if field.size() as usize != std::mem::size_of::<usize>() {
+                if storage.size() as usize != std::mem::size_of::<usize>() {
                     return Err(crate::host_fns::bad_pointer());
                 }
                 value.to_ne_bytes().to_vec()
@@ -357,7 +356,7 @@ fn write_atoms(
                 if value == 0 {
                     return Err(crate::host_fns::bad_pointer());
                 }
-                if field.size() as usize != std::mem::size_of::<usize>() {
+                if storage.size() as usize != std::mem::size_of::<usize>() {
                     return Err(crate::host_fns::bad_pointer());
                 }
                 value.to_ne_bytes().to_vec()
@@ -370,7 +369,7 @@ fn write_atoms(
                 .to_vec(),
             (RuntimeRep::Address, Atom::Scalar(literal)) => match literal {
                 tidepool_repr::execution_schema::ScalarLiteral::NullAddress => {
-                    vec![0; field.size() as usize]
+                    vec![0; storage.size() as usize]
                 }
                 tidepool_repr::execution_schema::ScalarLiteral::Bytes(literal) => bytes
                     .get(literal)
@@ -390,7 +389,7 @@ fn write_atoms(
                     | tidepool_repr::execution_schema::ScalarLiteral::Float { bytes, .. } => bytes,
                     _ => return Err(crate::host_fns::bad_pointer()),
                 };
-                if bytes.len() != field.size() as usize {
+                if bytes.len() != storage.size() as usize {
                     return Err(crate::host_fns::bad_pointer());
                 }
                 let mut native = bytes.clone();

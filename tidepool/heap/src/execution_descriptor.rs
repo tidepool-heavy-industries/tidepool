@@ -1,7 +1,7 @@
 use crate::external_storage::{ExternalStorageKind, ExternalStorageValidationError};
 use crate::managed_reference::{constructor_tag as canonical_constructor_tag, DESCRIPTOR_TAG};
 use std::num::NonZeroU32;
-use tidepool_repr::execution_schema::{LayoutError, Signature, StorageLayout};
+use tidepool_repr::execution_schema::{LayoutError, Signature, StorageField, StorageLayout};
 
 /// Prepared objects use a descriptor pointer plus low-bit state in one word.
 /// The original descriptor survives forwarding, so allocation extent never
@@ -76,6 +76,17 @@ pub struct ObjectDescriptor {
     allocation_alignment: u32,
     allocation_extent: u32,
     trace_offsets: Vec<u32>,
+}
+
+/// One logical payload field of a descriptor-owned object. A `Void` field has
+/// no storage; an absent lookup index is outside the logical payload entirely.
+#[derive(Clone, Copy, Debug)]
+pub enum DescriptorLogicalField<'a> {
+    Void,
+    Stored {
+        storage: &'a StorageField,
+        object_offset: u32,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -254,6 +265,29 @@ impl ObjectDescriptor {
 
     pub fn payload(&self) -> &StorageLayout {
         &self.payload
+    }
+
+    /// Resolve a logical field using the descriptor's canonical payload and
+    /// object layout. `None` means an invalid index, distinct from `Void`.
+    pub fn logical_field(&self, index: usize) -> Option<DescriptorLogicalField<'_>> {
+        let stored = self.payload.logical_to_stored().get(index)?;
+        Some(match stored {
+            None => DescriptorLogicalField::Void,
+            Some(stored) => {
+                // StorageLayout only exposes fields produced by for_reps;
+                // each field lies inside payload_size, whose sum with the
+                // payload base was checked in with_tag.
+                let storage = &self.payload.fields()[*stored as usize];
+                let object_offset = self
+                    .payload_base
+                    .checked_add(storage.offset())
+                    .expect("descriptor construction checked payload extent");
+                DescriptorLogicalField::Stored {
+                    storage,
+                    object_offset,
+                }
+            }
+        })
     }
 
     pub fn entry(&self) -> Option<&EntryMetadata> {
@@ -924,5 +958,56 @@ mod tests {
         assert_eq!(second as usize % 8, 0);
         assert_eq!(second, unsafe { first.add(narrow_extent) });
         assert_eq!(copied.bytes_copied, narrow_extent + wide_extent);
+    }
+
+    #[test]
+    fn logical_fields_distinguish_void_from_invalid_and_keep_object_offsets() {
+        let descriptor = ObjectDescriptor::new(
+            ObjectKind::Pap,
+            StorageLayout::for_reps(
+                &target(),
+                &[
+                    RuntimeRep::Void,
+                    RuntimeRep::Word(8),
+                    RuntimeRep::LiftedRef,
+                    RuntimeRep::Float(64),
+                    RuntimeRep::Void,
+                    RuntimeRep::Address,
+                ],
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            descriptor.logical_field(0),
+            Some(DescriptorLogicalField::Void)
+        ));
+        assert!(matches!(
+            descriptor.logical_field(4),
+            Some(DescriptorLogicalField::Void)
+        ));
+        assert!(descriptor.logical_field(6).is_none());
+        for (logical, rep, size, alignment, offset) in [
+            (1, RuntimeRep::Word(8), 1, 1, 8),
+            (2, RuntimeRep::LiftedRef, 8, 8, 16),
+            (3, RuntimeRep::Float(64), 8, 8, 24),
+            (5, RuntimeRep::Address, 8, 8, 32),
+        ] {
+            let Some(DescriptorLogicalField::Stored {
+                storage,
+                object_offset,
+            }) = descriptor.logical_field(logical)
+            else {
+                panic!("logical field {logical} must have storage");
+            };
+            assert_eq!(storage.logical_index(), logical as u32);
+            assert_eq!(storage.rep(), rep);
+            assert_eq!(storage.size(), size);
+            assert_eq!(storage.alignment(), alignment);
+            assert_eq!(object_offset, offset);
+        }
+        assert_eq!(descriptor.trace_offsets(), &[16]);
+        assert_eq!(descriptor.allocation_extent(), 40);
     }
 }

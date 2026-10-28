@@ -1,6 +1,6 @@
 use std::ptr;
 
-use tidepool_heap::execution_descriptor::ObjectDescriptor;
+use tidepool_heap::execution_descriptor::{DescriptorLogicalField, ObjectDescriptor};
 use tidepool_heap::managed_reference::word_valid;
 use tidepool_repr::execution_schema::RuntimeRep;
 
@@ -61,10 +61,14 @@ pub unsafe fn marshal_descriptor_object(
         });
     }
 
-    for (index, (value, stored)) in values.iter().zip(logical).enumerate() {
-        let rep = stored
-            .and_then(|stored| descriptor.payload().fields().get(stored as usize))
-            .map_or(RuntimeRep::Void, |field| field.rep());
+    for (index, value) in values.iter().enumerate() {
+        let rep = match descriptor
+            .logical_field(index)
+            .expect("value count matches descriptor logical fields")
+        {
+            DescriptorLogicalField::Void => RuntimeRep::Void,
+            DescriptorLogicalField::Stored { storage, .. } => storage.rep(),
+        };
         if let DescriptorValue::Managed(pointer) = value {
             if !word_valid(*pointer as usize) {
                 return Err(DescriptorMarshalError::ManagedReference { index });
@@ -74,31 +78,35 @@ pub unsafe fn marshal_descriptor_object(
     }
 
     descriptor.initialize_header(object);
-    for (value, stored) in values.iter().zip(logical) {
-        let Some(field) =
-            stored.and_then(|index| descriptor.payload().fields().get(index as usize))
+    for (index, value) in values.iter().enumerate() {
+        let DescriptorLogicalField::Stored {
+            storage,
+            object_offset,
+        } = descriptor
+            .logical_field(index)
+            .expect("value count matches descriptor logical fields")
         else {
             continue;
         };
-        let destination = object.add(descriptor.payload_base() as usize + field.offset() as usize);
+        let destination = object.add(object_offset as usize);
         match value {
             DescriptorValue::Void => unreachable!("validated stored field cannot be Void"),
             DescriptorValue::Managed(value) => {
                 ptr::copy_nonoverlapping(
                     (*value as usize).to_ne_bytes().as_ptr(),
                     destination,
-                    field.size() as usize,
+                    storage.size() as usize,
                 );
             }
             DescriptorValue::Address(value) => {
                 ptr::copy_nonoverlapping(
                     (*value as usize).to_ne_bytes().as_ptr(),
                     destination,
-                    field.size() as usize,
+                    storage.size() as usize,
                 );
             }
             DescriptorValue::Bits(bytes) => {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), destination, field.size() as usize);
+                ptr::copy_nonoverlapping(bytes.as_ptr(), destination, storage.size() as usize);
             }
         }
     }
@@ -130,19 +138,14 @@ fn validate_value(
     if matches!(
         rep,
         RuntimeRep::LiftedRef | RuntimeRep::UnliftedRef | RuntimeRep::Address
-    ) && descriptor
-        .payload()
-        .logical_to_stored()
-        .get(index)
-        .and_then(|stored| *stored)
-        .and_then(|stored| descriptor.payload().fields().get(stored as usize))
-        .is_some_and(|field| field.size() as usize != size_of::<usize>())
-    {
-        return Err(DescriptorMarshalError::PointerWidth(
-            descriptor.payload().logical_to_stored()[index]
-                .and_then(|stored| descriptor.payload().fields().get(stored as usize))
-                .map_or(0, |field| field.size()),
-        ));
+    ) {
+        if let Some(DescriptorLogicalField::Stored { storage, .. }) =
+            descriptor.logical_field(index)
+        {
+            if storage.size() as usize != size_of::<usize>() {
+                return Err(DescriptorMarshalError::PointerWidth(storage.size()));
+            }
+        }
     }
     Ok(())
 }
