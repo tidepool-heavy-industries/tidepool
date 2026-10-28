@@ -1,11 +1,12 @@
 # Subtask 2.3.2 — Own checkout settlement, cleanup scheduling and shutdown
 
-Status: owned-checkout foundation and bounded common source-action consolidation
-released after the `1a95f9761c` / `96a53dfc47` reviews (production `fe31f3cd6f`).
-New scheduler, ordinary-disposal integration, shutdown ownership and dedicated-
-session removal retain the gates below.
+Status: owned-checkout, common source-action and bounded actor-registry
+consolidation are released for implementation after the `1a95f9761c`,
+`96a53dfc47` and `362b0748f6` reviews (production `fe31f3cd6f`).
+New scheduler, stage/packet ownership, placement retirement and dedicated-session
+removal retain the gates below. Release is not executed acceptance.
 Parent: [task contract](../TASK.md). Coordinate shared mechanisms with 2.2/2.3.1.
-The [current stage/shutdown review](../../../reviews/astra/runtime-stage-shutdown-review-40.md)
+The [current stage/shutdown review](../../../reviews/astra/runtime-stage-shutdown-review-362.md)
 separates accepted directions, source findings and implementation release.
 
 ## Systems to replace
@@ -17,7 +18,7 @@ Repairing each missed branch leaves those ownership dependencies intact.
 
 | Current system | Replacement owner | Old route removed when its consumer migrates |
 |---|---|---|
-| ResidentMachineAccess::new allocates child_sessions and pending_child_teardown; sharing() must remember to copy them | Canonical actor machine registry services, authenticated to the registry incarnation and runtime issuer | Per-wrapper cleanup maps, special sharing discipline, session-id-only cleanup ownership |
+| ResidentMachineAccess::new allocates child_sessions and pending_child_teardown; sharing() must remember to copy them | ActorMachineRegistry owns the generic machine store and existing child state; exact-incarnation debt remains later work | Per-wrapper cleanup maps, allocations and map-copy discipline |
 | Replaceable custody notifier plus separate Drop/teardown tasks | One per-incarnation wake/drain driver over existing runtime queues and actor obligations | Competing notifier installation, one-shot log-and-discard cleanup, independent child retry loop |
 | Checkout::into_parts followed by manual machine/receipt branches | One owned detached checkout through dispatch, operation, drain, inspection and settlement | Naked tuple choreography and operation-only panic coverage |
 | Separate source/gate collection and settlement in lease claims and compiler transactions | One runtime-issued action owning exact source/target and issuer membership | Duplicate admission/settlement loops; no new mirrored pair of aggregate counters |
@@ -125,19 +126,71 @@ continuation actor coverage. Verify a failed extension leaves the previously
 admitted action usable and no delta claim live. Review exact production deletions;
 do not equate a renamed SourceCompilerHolds wrapper with consolidation.
 
-## Canonical coordination and later source accounting
+## Released actor-registry consolidation
 
-The actor registry is the shared allocation across reconstructed workbench,
-runner and cleanup access wrappers. A generic queued-checkout ticket may expose
+The [bounded release review](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/plan-pair-review/argon-362-release.md)
+releases one actor-owned ActorMachineRegistry object containing the private
+generic SessionRegistry and the existing child membership/pending-teardown state.
+Use it through the current provisioning, child retirement, startup discard and
+post-turn cleanup consumers. Delete ResidentMachineAccess's child_sessions and
+pending_child_teardown fields, new() allocations and sharing() map copies.
+Preserve sharing's source, capabilities, handler support, child factory,
+bootstrap, image registry and diagnostic behavior.
+
+Expose only forwarding/access needed by actual callers. No public Deref, raw
+runtime-Arc conversion or rewrapping may create multiple actor coordination owners
+for one machine store. Keep actor state out of runtime SessionRegistryInner.
+Preserve the existing child-state lock order and destructor behavior; no new
+incarnation map, ticket API, scheduler, worker, notifier wiring, retained-debt
+service or removal predicate is released by this parcel.
+
+Migrate provision_child_session, retire_child_session, owns_pending_child_teardown,
+finish_child_session_teardown, startup discard and with_host_machine's pending
+observation/finish together. The existing worker remains the driver. Construct
+and pass the actor owner through the existing forest/runner/workbench boundary;
+do not leave access-wrapper compatibility fields authoritative.
+
+This changes visibility and scheduling: independently reconstructed access can
+now see already-admitted pending child teardown and perform its existing post-turn
+transition sooner. It does not newly enroll teardown from HOST or parked-hole
+callbacks, change dedicated-child eligibility, or bypass a nonzero counted lease.
+The existing outstanding_custody predicate does not account for all source actions
+or uncertain source custody. Its final-removal limitation remains unqualified,
+including when canonical visibility exposes that policy earlier. Do not preserve
+two meanings by allowing only an old wrapper to retire, or claim that cross-wrapper
+tests qualify source-aware removal.
+
+Implement against the independently reviewed F1 candidate or after F1 joins,
+coordinating the few with_host_machine accesses and nearby HOST constructor edits.
+Preserve F1's owned checkout, whole-turn panic boundary and result lifetime.
+Runtime registry files are outside this actor parcel.
+
+Acceptance uses a real provisioned child and real external custody: runner A
+provisions, independently constructed runner B over the same actor registry
+retires, and repeated A/B calls share the existing pending owner/worker. Held
+custody prevents removal; its release permits observed worker completion.
+Exercise actual reconstructed HOST and parked-hole cleanup paths with an existing
+pending teardown, and verify neither can enroll teardown itself. Include the
+shared/no-member path, distinct registries with equal session numbers, final
+binding release, terminal checkout/panic and stale pending-owner controls.
+Compile affected actor/host consumers and independently review the joined result.
+Pointer equality alone is insufficient; future stage/placement matrices are not
+prerequisites for this deliberately bounded ownership migration.
+
+## Later canonical scheduling and source accounting
+
+The consolidated actor registry supplies the shared allocation. A later generic
+queued-checkout ticket may expose
 entry identity, but must authenticate its issuing registry/availability as well
 as SessionId and epoch: two registries can have equal ids and epoch numbers.
 Capture that identity when responsibility is enrolled, before delayed work runs.
 Do not allow generic insertion/removal through an adapter to bypass enrollment
 or retained-debt transfer.
 
-Migrate existing PendingChildTeardown and its one notifier into this owner as the
-first scheduling consumer. Keep dedicated-child eligibility, live actors and
-checkpoint custody separate from drain progress. Distinguish waiting for checkout
+Replace the existing PendingChildTeardown driver/notifier only through its real
+child-retirement consumer when the scheduling protocol is released. Keep
+dedicated-child eligibility, live actors and checkpoint custody separate from
+drain progress. Distinguish waiting for checkout
 from waiting for an obligation holder. Enqueue before wake; retain dirty work
 through Running and check-in; coalesce one driver; park on unchanged blocked debt.
 An old-epoch refusal cannot consume its successor's wake or authority. Removed,
@@ -240,43 +293,56 @@ settlement and full SuspendedCast retain their existing owners and obligations.
 The missing handoffs are extraction from B, not its serial transport:
 
 - Take the armed packet before shutdown_components' first actual await over
-  workbench_executions.invocation_work(). Cancellation must retain the packet and
-  unprocessed tail. InvocationWork remains the external-work owner.
-- Preserve the original pre-extraction policy: every Some(boot), including
+  workbench_executions.invocation_work(). Cancellation retains the packet and
+  unprocessed tail; InvocationWork remains the external-work owner.
+- Preserve pre-extraction boot/staged policy: every Some(boot), including
   Workbench, Prepared, Startup, Entry and Replacement, selects whole-placement
   retirement; independent spawn also selects that path. Only the existing
-  non-staged shared-actor case selects realm-only cleanup. Extraction cannot
-  silently change those discriminators.
-- Carry ownership through transfer_replacement's local ReplacementCustody,
-  oneshot send and failed-send restoration. Close the receiver before try_recv;
-  a buffered accepted payload gets a recipient, and send-after-close restores
-  the same committed custody at the predecessor. Normal extraction and loss use
-  the same bounded settlement operation.
-- Preserve the committed successor relationship when dropping an unsent sender.
-  abort_prepared_replacement is fallible: active actors refuse, and a prepared
-  actor confirms only against its retained cleanup outcome. Keep responsibility
-  through timeout, lost reply or unconfirmed cleanup; do not invent rollback.
+  non-staged shared-actor case selects realm-only cleanup.
+- Normal transfer_replacement sends custody before requesting successor activation.
+  Preserve that order. At shutdown/refused intake, close the receiver before
+  draining it: buffered accepted custody has a recipient; send-after-close
+  restores the same committed custody at the predecessor. Do not introduce an
+  early close into normal activation that prevents its producer from sending.
+- Keep the channel/extraction owner armed through every fallible source and
+  workspace installation step. Receipt of the envelope or taking its fields is
+  not successful installation. Refusal/unwind retains the exact remaining payload
+  and already-committed transfer facts.
+- Dropping an unsent sender retains a pending prepared-successor abort obligation.
+  abort_prepared_replacement can refuse active state, time out or return unconfirmed
+  cleanup. Pending abort is not evidence for a successful retain_successor
+  relationship, completed replacement or rollback. Preserve actual committed
+  successor/workspace evidence separately.
 
-Name and construct the concrete admitted survivor that accepts the affine packet synchronously
-or returns it intact. It must retain responsibility when async dispatch cannot
-start and after actor metadata loss. An armed field's Drop hands off to that
-owner; a one-shot spawned job is insufficient. Order root release and receipt
-handling so the async consumer cannot race unfinished prerequisite destruction.
-RetainedActorExit remains terminal/cleanup evidence and compiler custody, not an
-already implemented payload driver. Do not add a second actor-wide debt registry.
+Select and construct one actor-layer recipient that synchronously accepts the
+exact claim/packet or returns it intact. A typed Retained transfer can be the
+first consumer without placement disposal, but it remains held until its actual
+constructor and lifetime are specified. ResidentForest owns ResidentEnvironment
+outside actor metadata: a recipient there must also define transfer of accepted
+payloads when the forest's last owning reference is released. AgentForget,
+producer loss, dispatch refusal and final forest-owner loss cannot silently
+discard the only claim. No actor payload queue, child map or terminal policy
+belongs in generic runtime SessionRegistryInner.
 
-ChildSessionStartupLease's discard closure currently captures a runner and its
-machine registry. Retaining that lease through a registry-owned coordinator can
-create a cycle. Prove the selected recipient's actual ownership graph; an outside
-recipient with no back edge can retain the existing startup owner. If a back edge
-remains, narrow the capture to downward, exact-incarnation disposal authority while
-preserving once-only admission/discard across startup aliases. Do not require a
-complete future child service solely to remove a hypothetical edge. Do not restore
-ActorMachineRegistry to a bare SessionRegistry or
-copy child_sessions/pending_child_teardown maps into another owner. Moving a
-coordinator to ResidentEnvironment requires its actual back edges and surviving
-consumer to be checked. Weak failure or premature startup-lease consumption cannot
-silently discharge custody.
+Normalize all nested owners before retained intake, not only the top packet:
+accepted ReplacementCustody and buffered PreparedSuccessor/boot receivers can
+contain armed sink-bearing envelopes. Close/drain or transfer them under their
+actual once-only protocol; remove every producer-sink back edge from the stored
+payload before acknowledging acceptance. Keep the one affine claim, not duplicate
+Idle/InFlight copies or a mutex borrow across dispatch. Runtime mutation borrows
+the runtime claim; an actor guard carries it through the blocking checkout and
+restores/retains it according to the actual disposition. RetainedActorExit may
+observe or retain the same slot, but is not already a payload driver. Audit the
+real successor/workspace-to-exit edges before making an exit own the recipient.
+
+ChildSessionStartupLease aliases currently share one last-owner discard action;
+admission disarms every alias. Preserve that behavior. A downward exact-incarnation
+disposal handle can remove the runner/registry back edge, but Weak upgrade failure
+must return or retain the exact TargetUnavailable debt, never silently mark it
+disposed. Registry disappearance is not a physical cleanup receipt. Do not copy
+canonical child maps into startup custody, revert ActorMachineRegistry to an alias,
+or consume startup custody early merely to break a cycle. These recipient and
+startup interfaces are not released by the map-owner consolidation above.
 
 Delete overlapping boot/retained-handler consumption in release_session_state and
 the local mem::take-and-forget loop as this packet replaces them; preserve its
@@ -300,8 +366,13 @@ retires lexical resources; the automatic reaper checks the event scope's canonic
 lease before using it. Placement debt alone does not supply that premise or a
 whole-subtree proof. Inspect the exact realm ledger and canonical lexical/source
 custody, including the root record after lexical resources are gone. The current
-ScopeTree descendant traversal excludes its root; unrelated realm work and
-shared-gate counts cannot substitute for placement-local obligations.
+ScopeTree::descendants_deepest_first traversal excludes its root; unrelated realm
+work and shared-gate counts cannot substitute for placement-local obligations.
+No parked frames and no lexical shares are insufficient: RootCustody can retain
+a native handle rehomed into this realm without a lexical lease. Authenticate
+actual realm-handle holders or an authorized cutoff before releasing those handles.
+Preserve uncertain targets and original-source custody separately; lexical/realm
+retirement alone does not confirm all compiler/source cleanup.
 
 Deferral leaves source gates intact unless their issuing owner has authorized the
 exact cutoff. A placement can inherit a gate, and descendants can own independent
@@ -314,10 +385,16 @@ Use one non-reentrant runtime operation for observation, mutation and receipt.
 Drain outside source_issuance.write; synchronize the exact eligibility observation
 and authorized transition so late uncertainty cannot be erased. Do not call
 ResidentSession::close_realm under that writer: it drains custody and can reenter
-with_source_transition through lexical reaping. A leaf realm operation must retain
-the resident wrapper's parked-hole reconciliation and observer notifications;
-simply bypassing the wrapper loses those effects. Likewise, issuer-locking
-validators/fence helpers cannot run beneath the writer.
+with_source_transition through lexical reaping. Removing that drain is not enough:
+the current reconciliation calls the public continuation observer and drops
+ParkedContinuation.resource_owners, which can contain arbitrary host owners.
+Under the writer, mutate and extract retired entries/events into a local owner;
+release the writer before notifying observers or dropping those owners, and finish
+that handling before completing the receipt. The current actor Retired observer
+only removes a name, but the public observer/holder boundary permits source
+reentry and panic. Preserve reconciliation without calling those effects under
+the writer. Likewise, issuer-locking validators/fence helpers cannot run beneath
+the writer. Observer failure after mutation retains the actual partial outcome.
 
 The runtime outcome must account for both realm and lexical settlement, exact
 remaining debt and partial effects. ScopeRetirement alone cannot confirm the
@@ -332,8 +409,10 @@ mutation retry. Dedicated-session removal retains its separate gate above.
 
 ## Acceptance and deletion evidence
 
-Exercise production entrypoints and require autonomous completion before observer
-checkout. Compile affected cfg(test) and integration consumers. Retain exact
+Use each released parcel's bounded production-entry controls above; the held
+lifecycle matrix is not an extra prerequisite for those parcels. When autonomous
+cleanup is released, require completion before observer checkout. Compile affected
+cfg(test) and integration consumers. Retain exact
 base/tip, commands, nonzero counts, artifact identities and independent review.
 The [3.2 matrix](../../../epic-3-verification-and-qualification/task-3.2-fast-runtime-actor-matrix/TASK.md)
 owns these discriminating histories:
@@ -354,12 +433,16 @@ owns these discriminating histories:
 - Cancel normal shutdown after pre-await extraction; preserve the full packet
   and tail. Exercise every Some(boot) variant, buffered-before-close delivery,
   send-after-close restoration and uncertain prepared-successor abort.
-- Preserve committed workspace transfer through uncertain ingress/delivery;
-  startup aliases before/after admission and dispatch refusal retain exact custody.
+- Preserve committed workspace transfer through uncertain ingress/delivery and
+  fallible installation. Normalize nested armed envelopes before retained intake;
+  startup aliases, Weak target absence, dispatch refusal and forest last-owner
+  transfer retain exact custody. Pending successor abort is not replacement success.
 - Placement refusal/timeout/cancellation through outer settlement; inherited and
   independent descendant gates, callback expansion during deferral, unrelated
   sibling realm, ROOT/dead scope and repeated exact placement. Queue lexical Drop
-  before writer-held mutation; prove no reentry, lost uncertainty or false receipt.
+  before writer-held mutation; move observer/host-owner drops outside the writer.
+  Retain a rehomed RootCustody with no lexical share; prove no premature handle
+  release, lost uncertainty or false receipt.
 
 For every migrated first consumer, review a before/after owner graph and the exact
 removed fields, APIs, workers and fallback routes. New wrappers with the old

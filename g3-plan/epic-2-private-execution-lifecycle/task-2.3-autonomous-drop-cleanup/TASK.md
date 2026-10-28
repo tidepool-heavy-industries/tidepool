@@ -1,12 +1,12 @@
 # Task 2.3 — Autonomous cleanup owned by the execution lifecycle
 
-Status: owned-checkout and common source-action foundations released under 2.3.2;
-HOST custody representation released under 2.3.1. Shared lifecycle, ordinary
+Status: owned-checkout, common source-action and bounded actor registry ownership
+released under 2.3.2; HOST custody representation joined under 2.3.1. Shared lifecycle, ordinary
 abandonment and scheduler retain their separate
 first-consumer gates at production `fe31f3cd6f`. Bounded abort/reap,
 registry and compiler-work repairs are joined; they do not establish autonomous
-whole-cell cleanup. See the [stage/shutdown review](../../reviews/astra/runtime-stage-shutdown-review-40.md)
-and the unchanged [bounded releases](../../reviews/astra/runtime-interface-review-96a53.md).
+whole-cell cleanup. See the [stage/shutdown review](../../reviews/astra/runtime-stage-shutdown-review-362.md)
+and the [earlier bounded releases](../../reviews/astra/runtime-interface-review-96a53.md).
 Parent: [Epic 2](../EPIC.md). Depends on 2.1/2.2 ownership semantics.
 Parcels: [2.3.1 guard ownership](subtask-2.3.1-guard-and-registrations/SUBTASK.md)
 and [2.3.2 drain](subtask-2.3.2-cleanup-drain/SUBTASK.md) share the release gate with

@@ -1,7 +1,7 @@
 # Epic 2 — Private execution lifecycle and terminal cleanup
 
-Status: partial implementation joined; owned-checkout, common source-action and
-HOST custody representation parcels released.
+Status: partial implementation joined; HOST custody representation joined;
+owned-checkout, common source-action and actor registry consolidation released.
 Remaining lifecycle first-consumer contracts stay under review.
 Exact source checkpoints and executed evidence are in the
 [live checkpoint](../wave-1-checkpoint.md). This epic is not accepted as a whole.
@@ -9,14 +9,15 @@ Parent: [overall plan](../README.md).
 
 Checkpoint A/B custody, bounded HOST cleanup, continuation successor custody,
 superseded completion accounting and inspection compiler residency have joined.
-The remaining work is governed by the [stage/shutdown review](../reviews/astra/runtime-stage-shutdown-review-40.md)
-and the unchanged [bounded releases](../reviews/astra/runtime-interface-review-96a53.md):
+The remaining work is governed by the [stage/shutdown review](../reviews/astra/runtime-stage-shutdown-review-362.md)
+and the [earlier bounded releases](../reviews/astra/runtime-interface-review-96a53.md):
 
 | Boundary | Dispatch state | Owner |
 |---|---|---|
 | Finite cell compiler work versus retained facts | Joined and independently accepted at `bdc05191fc`: five targets compiled; 11 cases, including 25 operation histories, passed | 2.2.1 |
 | Activation renderer residency | Separate follow-up; first concrete carrier/consumer review required | 2.2.1 |
 | Shared execution lifecycle and affine abandonment | Design hold on issuer, task-loss transfer and source settlement | 2.2 / 2.3.1 |
+| One actor registry owner | Bounded consolidation released: remove per-access child maps through existing consumers; source-aware removal remains separate | 2.3.2 |
 | Autonomous drain/wakeup | Design hold on canonical epoch owner, no-lost-wake protocol and failure retention | 2.3.2 |
 | Dedicated-session removal | Not qualified by compiler pins or checkpoint release; source-action ownership and queue-to-close proof remain | 2.3.2 |
 

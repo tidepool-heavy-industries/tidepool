@@ -3,8 +3,8 @@
 Status: partial implementation joined at `35079040ef`; shared lifecycle and
 ordinary-abandonment interface held for paired design review. The finite compiler
 work repair in 2.2.1 is joined and independently accepted at `bdc05191fc`.
-The bounded HostInputCustody representation parcel is released separately below.
-See the [stage/shutdown review](../../reviews/astra/runtime-stage-shutdown-review-40.md)
+The bounded HostInputCustody parcel is joined; its remaining joined gate is below.
+See the [stage/shutdown review](../../reviews/astra/runtime-stage-shutdown-review-362.md)
 and [live evidence](../../wave-1-checkpoint.md). Older source anchors below are
 planning context, not evidence that a proposed API exists.
 Parent: [Epic 2](../EPIC.md).
@@ -96,10 +96,15 @@ API before implementation:
   visibility and independently leased backing. Its cleanup authorization remains
   a release gate: under the reviewed source transition, authenticate the original
   runtime owner/admission, recorded scope/epoch and canonical record, exact write
-  and binding/root/generation/association. Current `retire_private_host_binding_owner`
-  requires Open and uses `with_sources_and_targets`, whose issuer checks require
-  the current epoch; it cannot supply old-record cleanup authority. Do not weaken
-  forward admission or reacquire its source read lock under the issuer writer.
+  and binding/root/generation/association. The private lexical record authenticates
+  scope_lease and that lease's own original_source; compiler_basis.original_source
+  belongs to the admitted published World and has its own canonical record. Keep
+  that original, public target and prerequisite custody distinct. Preserve the
+  inspection base's key/binding-snapshot revalidation as well as its owner, epoch,
+  source and target; matching source hashes alone does not validate the selection.
+  Current `retire_private_host_binding_owner` requires Open and current-epoch
+  forward checks. Split the recorded cleanup authorization from those checks;
+  never reacquire their source read lock under the issuer writer.
   The public retirement wrapper drains custody; do not reenter it under claim
   locks. Keep `settle_retired_scope`'s dead-scope contract and pending accounting
   for its actual callers. Completed values are CertifiedPrivateValueWrite records,
@@ -138,37 +143,49 @@ Migrate the actual `CheckedTurnCompletion::settle_captured` and
 `adopt_checked_declaration` entrypoints, including their prechecks: replacing only
 ensure_open/active_terminal leaves lexical/source-issuer and current-predecessor
 checks before terminal settlement. Authenticate the selected ticket/prefix,
-reservation, admission and recorded identity under the reviewed lock order;
-retain current forward checks for Open work. The issued declaration's terminal
-path must install nothing and carry its terminal observation through the actual
-caller. Preserve stronger RuntimeSourceRetirementProof validation and the existing
-RunningCheckedTicket/CheckedCaptureTicket failure fallbacks; refusal does not
-necessarily strand current Active state. This split is a migration requirement,
-not a claimed existing deadlock. Settle the real owner before taking its stage
-under the checked-prefix/private/source lock order. Cancellation or unconfirmed
-compiler END does not authorize abortion of Running/Parked/Capturing.
+reservation, admission and recorded identity under the reviewed lock order.
+RuntimeCheckedItemAdmission.ticket is the real Arc<CheckedItemReservation>;
+a declaration reservation pairs CellPhase::Reserved with PrivateAuthoredProgram::Active.
+Validate that ticket/snapshot and Active prefix allocation, not just a digest or
+Ready phase. Keep full forward checks for Open work and revalidate after unlocking.
+The actor currently reserves, then adopts in a second with_compiler_machine call
+that requests fresh Active compiler admission. An issued-settlement route must
+reach discard/failure even if invocation close refuses that second admission;
+it may settle only the original reservation, not authorize another compiler item.
 
-One externally retained typed claim must own unresolved stage/write custody and
-partial-effect evidence before dispatch, while claimed and after fault. Native
-cleanup borrows it; recoverable refusal restores cleanup-only stage state and the
-same claim's exact custody. Retain that payload through outer checkout settlement,
-including destruction of a faulted session, or transfer it to the named surviving
-recipient before disarming. A Faulted summary, session-local fault queue or source
-uncertainty alone cannot supply that recipient. Do not invoke source-custody
-retention under its own issuer writer lock or retry mutation on the faulted machine.
-A native operation's return is not the outer checkout's settlement receipt.
+Carry a typed terminal-discard result through both value and declaration consumers.
+Current SupersededReturn becomes a Committed step and can allocate after_tool;
+ResidentWorkbenchStep::Superseded is not an existing recipient. Ordinary cleanup
+must end the item/cell without installation, Committed projection, after_tool,
+trailing work or publication, preserving cancellation/failure and committed operation
+receipts. Source-superseded projection still requires its actual validated
+RuntimeSourceRetirementProof, including when CleanupOnly is also present. Preserve
+the existing RunningCheckedTicket/CheckedCaptureTicket failure fallbacks; refusal
+does not necessarily strand current Active state. Settle the real owner before
+taking its stage under checked-prefix/private/source exclusion. Cancellation or
+unconfirmed compiler END does not authorize abortion of Running/Parked/Capturing.
 
-The concrete slot/issuer on the selected surviving terminal owner, bound to the
-exact incarnation, remains a release gate. Proving this transfer does not require
-the complete future registry/scheduler implementation.
-It must survive loss before cleanup dispatch, actor-future/behavior loss and
-replacement/removal with the original incarnation's payload. WorkbenchExecutions
-currently retains InvocationWork; RetainedActorExit retains compiler registrations
-and cleanup outcomes, not InvocationWork or stage debt. An InvocationWork field
-therefore does not already prove this lifetime. Extend the selected terminal owner
-rather than adding a second queue or retaining the payload only in the actor
-future. Settled requires actual discharge or a confirmed transfer, including
-obligations surviving publication.
+Use one external affine PrivateExecutionStageClaim for the capability, exact claimed
+writes and per-write receipts. The stage remains in the admission until taken;
+then the claim owns it once, including compiler_basis and frozen-intent custody.
+No duplicate box or claimed-write inventory belongs in admission. A retained slot
+bound to the original incarnation owns the claim while idle or faulted. Dispatch
+moves that same claim into a blocking-operation guard; the slot records the claim
+in flight without holding its mutex across dispatch or native work. The operation
+borrows the guard's claim. Refusal restores cleanup-only stage state and returns
+the complete claim; dispatch refusal, unwind and outer checkout fault retain it in
+the same surviving slot. Keep detached metadata destruction and source-uncertainty
+retention outside issuer/private/prefix exclusion; never retry a faulted machine.
+
+The selected terminal owner and exact-incarnation retention share that slot, not
+copies of its claim. Enrollment precedes the issuing handoff, and the same payload
+survives actor/behavior loss and registry replacement/removal. RetainedActorExit
+currently holds compiler registrations/outcomes, not stage debt: its new retained
+field and removal handoff must be implemented explicitly. This all-state survivor
+replaces the proposed session-local fault queue and summary-only settlement.
+Disarm only after actual retirement and outer checkout settlement, or confirmed
+transfer of the remaining obligations, including those surviving publication. The concrete issuer/recipient integration remains
+held; proving it does not require the complete future scheduler.
 
 ## Private issuance versus terminal close
 
@@ -274,17 +291,15 @@ pending-operation registry is needed.
 | Dead-scope HOST receipt used as a proposed live-scope cleanup shortcut | Exact terminal staging retirement with original write/admission identity. Use reviewed non-draining binding primitives and preserve World, visibility and metadata updates. Keep settle_retired_scope only for actual dead-scope callers. |
 
 The [HostInputCustody representation parcel](../task-2.3-autonomous-drop-cleanup/subtask-2.3.1-guard-and-registrations/SUBTASK.md#released-hostinputcustody-representation-parcel)
-is **released** independently of stage/lifecycle work. It replaces parallel
-public/private options and no-op callbacks at the actual sole constructor while
-preserving MountedHostInput, BindingLease, the public background-retirement action
-and the private lease's exact write. Current keep_binding already accepts before
-clearing custody; preserve its ordering and refusal behavior. This parcel changes
-neither public-drop nor private-cleanup mechanisms and claims no autonomous cleanup.
+is **joined** at `1b386ecb5e` plus `c71355651c`, independently of stage/lifecycle
+work. Candidate controls passed 14/14 and public replay passed; the joined two-case
+gate is running and is not yet accepted. The sum preserves MountedHostInput,
+BindingLease, exact private writes and existing public/private cleanup mechanisms;
+keep_binding still accepts before disarming. It claims no autonomous cleanup.
 
-The later stage migration must replace PrivateHostMount's whole-stage retention
-with shared admission identity plus exact per-write backing. That change and cell
-cleanup consolidation remain held; a Weak substitution to force a reference count
-to zero is invalid. The released sum must not introduce their new lifecycle owner.
+The held stage migration keeps exact mount admission/backing in the external claim
+and removes execution-owned stage holds on terminal extraction. Surviving admission
+facts must not retain a settled stage. A Weak substitution is not that migration.
 
 ### First coherent consumer
 
