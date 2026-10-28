@@ -403,7 +403,7 @@ impl std::fmt::Display for SpawnErrorCause {
             if cause.kind() == std::io::ErrorKind::NotFound {
                 return write!(
                     f,
-                    "compiler executable not found (set TIDEPOOL_EXTRACT or install the Tidepool compiler tooling): {cause}"
+                    "compiler launch could not find its executable, interpreter, or loader (set TIDEPOOL_EXTRACT or install the Tidepool compiler tooling): {cause}"
                 );
             }
         }
@@ -501,7 +501,7 @@ impl SpawnError {
         }
     }
 
-    /// The binary genuinely wasn't there.
+    /// Launching the compiler reported a missing executable, interpreter, or loader.
     pub fn is_not_found(&self) -> bool {
         matches!(&self.source.inner, SpawnErrorCauseKind::ExecutableLaunch(cause)
             if cause.kind() == std::io::ErrorKind::NotFound)
