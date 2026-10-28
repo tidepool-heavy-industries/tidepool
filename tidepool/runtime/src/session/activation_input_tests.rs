@@ -6997,18 +6997,43 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
         Some(library),
     );
     resident.bootstrap_world(&recipe);
+    let borrowed = resident.state.lib().tips[&resident.public_context().lexical_scope]
+        .inspection_world
+        .as_ref()
+        .unwrap()
+        .clone();
     let execution = begin_fixture_execution(&mut resident);
+    assert!(
+        Arc::ptr_eq(
+            &borrowed,
+            resident.state.lib().tips[&execution.private_scope()]
+                .inspection_world
+                .as_ref()
+                .unwrap()
+        ),
+        "private borrowing preserves the published World association"
+    );
     resident
         .set_run_context(SessionRunContext {
             lexical_scope: execution.private_scope(),
             ..resident.public_context()
         })
         .unwrap();
-    let (bound, compiled, reservation) = compile_checked_binding(
-        &mut resident,
-        &recipe,
-        "pendingPrivate <- pure (41 :: Int)",
-        execution.clone(),
+    let observation = tidepool_toolchain::timing::HostWorkObservation::new();
+    let (bound, compiled, reservation) = observation.scope(|| {
+        compile_checked_binding(
+            &mut resident,
+            &recipe,
+            "pendingPrivate <- pure (41 :: Int)",
+            execution.clone(),
+        )
+    });
+    assert!(
+        observation
+            .snapshot()
+            .get(tidepool_toolchain::timing::HostWorkCounter::WorldBorrowHit)
+            > 0,
+        "private compilation reuses the actual published World"
     );
     let public_before = resident
         .public_visibility_snapshot_in(execution.public_scope())
