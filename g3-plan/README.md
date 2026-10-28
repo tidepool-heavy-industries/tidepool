@@ -1,6 +1,6 @@
 # Structural consolidation plan
 
-**Status: Wave 1 authorized and underway; hosted qualification has not started.**
+**Status: foundations and owner migrations underway; hosted qualification has not started.**
 The [Wave-1 checkpoint and dispatch ledger](wave-1-checkpoint.md) owns live status.
 Draft/paused headers retained in the accepted task and review documents describe
 the dispatch-base snapshot, not a continuing implementation prohibition.
@@ -115,7 +115,7 @@ adds acceptance requirements within the existing architecture:
 These requirements belong to the owning tasks and two small oracle subtasks;
 they do not create another registry, general test framework or broad cleanup epic.
 Wave-0, R6, and R7 ([Argon round-7 cross-check](reviews/argon/round-7-crosscheck.md))
-are accepted. Implementation is still paused.
+are accepted. Implementation is authorized; the live ledger records current lanes.
 
 Proposed hierarchy: Astra-high epic owners, Sol-high task implementers, and
 independent reviewers with sufficient context to challenge the full boundary.
@@ -136,9 +136,8 @@ with evidence. Repair and re-review the affected joined consumers; acceptance
 requires no unresolved findings in the declared scope, not agreement by assertion.
 
 Each task is Draft -> Ready -> Implementing -> In review -> Accepted.
-Blocked questions remain visible. During the current pause all tasks are Draft.
-The coordinator resumes implementation separately after design review; these
-documents do not resume it automatically.
+Blocked questions remain visible. Historical Draft/paused headers record the
+accepted design snapshot; the live ledger and dispatch record implementation status.
 
 ## Shared editing
 
@@ -153,8 +152,8 @@ Latest: [Argon round-5 sign-off](reviews/argon/round-5-crosscheck.md),
 [Argon round-6 cross-check](reviews/argon/round-6-crosscheck.md).
 Wave-0 architecture and the bounded Round-6 hygiene/contract-check refinements
 (`R6-01`–`R6-04`, including Task 3.4's `G3-C01`–`G3-C04` rule table) are accepted.
-They do not lift the pause: task dispatch and implementation require the
-coordinator to lift the pause separately.
+The coordinator subsequently lifted the implementation pause; current dispatch
+and acceptance are recorded in the live ledger.
 The [Round-7 enforcement extension](reviews/astra/round-7-correctness-enforcement.md)
 and [Argon round-7 cross-check](reviews/argon/round-7-crosscheck.md) close the
 correctness gates, oracle parcels (`3.1.1`, `3.2.1`), and C03/runner refinements
@@ -166,9 +165,9 @@ link it from the owning task. Read current contents before editing a shared file
 Keep discussion in reviewer-owned files and the resolved contract in EPIC/TASK.
 Do not maintain a second authoritative plan in chat or another checkout.
 
-No implementation workers, builds or heavy tests are started by this planning
-pass. [Preserved WIP](reviews/astra/paused-work.md) records the stopped work.
-Documentation checks establish only document consistency.
+[Preserved WIP](reviews/astra/paused-work.md) records the earlier planning hold.
+Documentation checks establish only document consistency; current implementation
+and executed evidence are in the live checkpoint ledger.
 
 ## Completion evidence
 
