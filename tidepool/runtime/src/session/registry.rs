@@ -599,6 +599,7 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
     /// removed or replaced while this checkout was outstanding) drops the
     /// machine instead of writing it back.
     fn restore_suspended(&self, id: SessionId, epoch: u64, machine: Box<M>, holes: Vec<H>) {
+        let mut stale_machine = None;
         let mut slots = self.slots.lock();
         let availability = match slots.get_mut(&id) {
             Some(entry) if entry.epoch == epoch => {
@@ -610,11 +611,13 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
                 Some(std::sync::Arc::clone(&entry.availability))
             }
             _ => {
-                drop(machine);
+                stale_machine = Some(machine);
                 None
             }
         };
         drop(slots);
+        // Machine destruction may reenter the registry through resource cleanup.
+        drop(stale_machine);
         if let Some(availability) = availability {
             availability.changed.notify_one();
         }
@@ -876,6 +879,100 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Hole(&'static str);
 
+    struct DropObservedMachine {
+        registry: std::sync::Weak<SessionRegistry<Self, Hole>>,
+        drops: std::sync::Arc<Mutex<Vec<bool>>>,
+        turns: u32,
+    }
+
+    impl Drop for DropObservedMachine {
+        fn drop(&mut self) {
+            let unlocked = self
+                .registry
+                .upgrade()
+                .is_some_and(|registry| registry.slots.try_lock().is_some());
+            self.drops.lock().push(unlocked);
+        }
+    }
+
+    fn drop_observed_machine(
+        registry: &std::sync::Arc<SessionRegistry<DropObservedMachine, Hole>>,
+        drops: &std::sync::Arc<Mutex<Vec<bool>>>,
+        turns: u32,
+    ) -> Box<DropObservedMachine> {
+        Box::new(DropObservedMachine {
+            registry: std::sync::Arc::downgrade(registry),
+            drops: std::sync::Arc::clone(drops),
+            turns,
+        })
+    }
+
+    #[test]
+    fn stale_restore_after_removal_drops_machine_once_outside_slots_lock() {
+        let registry = std::sync::Arc::new(SessionRegistry::new());
+        let drops = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let id = SessionId(54);
+        registry.insert_idle(id, drop_observed_machine(&registry, &drops, 1));
+        let checkout = registry.checkout_run(id).unwrap();
+        drop(registry.remove(id, "test retirement").unwrap());
+        assert!(drops.lock().is_empty());
+
+        checkout.restore_suspended(vec![Hole("stale")]);
+
+        assert_eq!(&*drops.lock(), &[true], "drop must acquire the slots lock");
+        assert_eq!(registry.kind(id), None, "stale restore cannot resurrect");
+        drop(registry);
+        assert_eq!(drops.lock().len(), 1);
+    }
+
+    #[test]
+    fn stale_settlement_after_replacement_drops_once_without_touching_successor() {
+        let registry = std::sync::Arc::new(SessionRegistry::new());
+        let stale_drops = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let successor_drops = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let id = SessionId(55);
+        registry.insert_idle(id, drop_observed_machine(&registry, &stale_drops, 1));
+        let (machine, receipt) = registry.checkout_run(id).unwrap().into_parts();
+        drop(registry.insert_idle(id, drop_observed_machine(&registry, &successor_drops, 99)));
+
+        registry.settle_suspended(receipt, machine, Vec::new());
+
+        assert_eq!(&*stale_drops.lock(), &[true]);
+        assert!(successor_drops.lock().is_empty());
+        assert_eq!(registry.kind(id), Some(SlotKind::Idle));
+        assert_eq!(registry.peek(id, |machine| machine.turns), Some(99));
+        drop(registry.remove(id, "test teardown").unwrap());
+        assert_eq!(&*successor_drops.lock(), &[true]);
+        drop(registry);
+        assert_eq!(stale_drops.lock().len(), 1);
+        assert_eq!(successor_drops.lock().len(), 1);
+    }
+
+    #[test]
+    fn matching_restore_retains_machine_until_removed() {
+        for holes in [Vec::new(), vec![Hole("retained")]] {
+            let registry = std::sync::Arc::new(SessionRegistry::new());
+            let drops = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let id = SessionId(56);
+            registry.insert_idle(id, drop_observed_machine(&registry, &drops, 7));
+            registry
+                .checkout_run(id)
+                .unwrap()
+                .restore_suspended(holes.clone());
+
+            assert!(drops.lock().is_empty());
+            assert_eq!(registry.peek(id, |machine| machine.turns), Some(7));
+            let checkout = registry.checkout_run(id).unwrap();
+            assert_eq!(checkout.holes_at_checkout(), holes);
+            drop(checkout);
+            assert!(drops.lock().is_empty());
+            drop(registry.remove(id, "test teardown").unwrap());
+            assert_eq!(&*drops.lock(), &[true]);
+            drop(registry);
+            assert_eq!(drops.lock().len(), 1);
+        }
+    }
+
     fn err<M, H: Clone + PartialEq + std::fmt::Debug>(
         r: Result<Checkout<'_, M, H>, CheckoutError<H>>,
     ) -> CheckoutError<H> {
@@ -925,13 +1022,10 @@ mod tests {
         let mut cancelled_waiter = Box::pin(cancelled.wait(std::time::Duration::from_secs(30)));
         assert!(poll_pending(cancelled_waiter.as_mut()));
         drop(cancelled_waiter);
-        let (outcome, ()) = tokio::join!(
-            retained.wait(std::time::Duration::from_secs(1)),
-            async {
-                tokio::task::yield_now().await;
-                reg.remove(id, "test retirement").unwrap();
-            },
-        );
+        let (outcome, ()) = tokio::join!(retained.wait(std::time::Duration::from_secs(1)), async {
+            tokio::task::yield_now().await;
+            reg.remove(id, "test retirement").unwrap();
+        },);
         assert_eq!(
             outcome,
             SessionRemovalWait::Removed,
