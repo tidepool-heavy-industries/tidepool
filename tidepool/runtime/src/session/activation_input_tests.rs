@@ -42,6 +42,18 @@ fn abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return() {
     );
     assert_eq!(retained.strong_count(), 1);
 
+    let missing = format!("{}-missing", hole.cont_id());
+    assert!(matches!(
+        resident.abort(&missing, "unknown frame".into()),
+        Err(ResidentError::WrongContinuation { attempted, .. }) if attempted == missing
+    ));
+    assert!(resident.state.parked_ids().contains(&frame_id));
+    assert!(resident.state.parked_ids().contains(&unrelated_frame_id));
+    assert_eq!(dropped.strong_count(), 1);
+    assert_eq!(retained.strong_count(), 1);
+    assert!(resident.state.scope_tree().is_live(scope));
+    assert!(resident.state.scope_tree().is_live(unrelated_scope));
+
     assert!(matches!(
         resident.abort(hole.cont_id(), "prompt lexical release".into()),
         Err(ResidentError::Run(crate::RuntimeError::Jit(
@@ -65,6 +77,20 @@ fn abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return() {
     assert_eq!(retained.strong_count(), 1);
     assert!(resident.state.scope_tree().is_live(unrelated_scope));
     let live_on_return = resident.state.scope_tree().is_live(scope);
+    assert!(matches!(
+        resident.abort(hole.cont_id(), "already consumed frame".into()),
+        Err(ResidentError::WrongContinuation { attempted, pending })
+            if attempted == hole.cont_id()
+                && pending.contains(&unrelated.cont_id().to_owned())
+    ));
+    assert!(resident.state.parked_ids().contains(&unrelated_frame_id));
+    assert!(resident
+        .parked
+        .iter()
+        .any(|entry| entry.name == unrelated.cont_id()));
+    assert_eq!(retained.strong_count(), 1);
+    assert!(resident.state.scope_tree().is_live(unrelated_scope));
+    assert_eq!(resident.state.scope_tree().is_live(scope), live_on_return);
     eprintln!(
         "PROMPT_REAP_BASELINE {}",
         serde_json::json!({
