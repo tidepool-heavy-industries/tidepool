@@ -13,7 +13,7 @@ import Tidepool.Text.Navigation
 import FormViewTest (formViewTests)
 import Tidepool.Test.Runner (TestTree, runTests, testCase, testGroup)
 
-import Control.Exception (evaluate)
+import Control.Exception (ErrorCall(..), evaluate, try)
 import Control.Monad (unless)
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -47,6 +47,8 @@ tests = testGroup "display-tree"
   , testCase "eitherTextViewsRetainRawPagedContentAndConstructor" eitherTextViewsRetainRawPagedContentAndConstructor
   , testCase "nonAsciiTextIsNotNumericallyEscaped" nonAsciiTextIsNotNumericallyEscaped
   , testCase "controlCharactersAreEscaped" controlCharactersAreEscaped
+  , testCase "displayStateOuterConstructorRemainsLazy" displayStateOuterConstructorRemainsLazy
+  , testCase "selectedUndefinedExpansionRemainsLazy" selectedUndefinedExpansionRemainsLazy
   , testCase "independentSiblingsKeepTheirKeys" independentSiblingsKeepTheirKeys
   , testCase "collapsedFieldsRemainLazy" collapsedFieldsRemainLazy
   , testCase "infiniteSequencesHaveBoundedFrontiers" infiniteSequencesHaveBoundedFrontiers
@@ -185,6 +187,37 @@ assertEqual label expected actual =
 
 assertTrue :: String -> Bool -> IO ()
 assertTrue label condition = unless condition (fail label)
+
+displayStateOuterConstructorRemainsLazy :: IO ()
+displayStateOuterConstructorRemainsLazy = do
+  _ <- evaluate (newDisplayState 1 undefined)
+  _ <- evaluate (newDisplayState undefined (TextLeaf "visible"))
+  _ <- evaluate (newDisplayState undefined undefined)
+  let initial = newDisplayState 1 (error "initial display tree")
+  _ <- evaluate initial
+  assertTextDemandFails "initial display tree" (displayStateText initial)
+
+selectedUndefinedExpansionRemainsLazy :: IO ()
+selectedUndefinedExpansionRemainsLazy = do
+  let initial = newDisplayState 0 (error "selected display subtree")
+  case displayStateKeys initial of
+    [(key, _)] -> do
+      case expandDisplayState 1 key initial of
+        Nothing -> fail "retained undefined subtree lost its actual key"
+        Just expanded -> do
+          _ <- evaluate expanded
+          assertTextDemandFails "selected display subtree" (displayStateText expanded)
+      case expandDisplayState 1 (expansionKeyFromNumber (expansionKeyNumber key + 1)) initial of
+        Nothing -> pure ()
+        Just _ -> fail "an absent expansion key was accepted"
+    _ -> fail "zero allowance did not retain exactly the undefined subtree"
+
+assertTextDemandFails :: String -> Text -> IO ()
+assertTextDemandFails expected value = do
+  outcome <- try (evaluate value) :: IO (Either ErrorCall Text)
+  case outcome of
+    Left (ErrorCallWithLocation message _) -> assertEqual "deferred display failure" expected message
+    Right _ -> fail "demanding undefined display text unexpectedly succeeded"
 
 independentSiblingsKeepTheirKeys :: IO ()
 independentSiblingsKeepTheirKeys = do

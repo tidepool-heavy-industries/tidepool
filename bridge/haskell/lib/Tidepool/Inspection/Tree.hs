@@ -185,32 +185,48 @@ expansionKeyFromNumber = ExpansionKey
 
 -- | The visible page and independently retained omitted subtrees. Keeping an
 -- old state is harmless: it has no shared read position or authored effects.
-data DisplayState = DisplayState Text [(ExpansionKey, Text, DisplayTree)] Int Bool
+data DisplayState = DisplayState
+  { stateText :: Text
+  , stateBranches :: [(ExpansionKey, Text, DisplayTree)]
+  , stateNextKey :: Int
+  , stateUnavailable :: Bool
+  }
 
 displayStateText :: DisplayState -> Text
-displayStateText (DisplayState value _ _ _) = value
+displayStateText = stateText
 
 displayStateKeys :: DisplayState -> [(ExpansionKey, Text)]
-displayStateKeys (DisplayState _ branches _ _) = [(key, label) | (key, label, _) <- branches]
+displayStateKeys state = [(key, label) | (key, label, _) <- stateBranches state]
 
 displayStateUnavailable :: DisplayState -> Bool
-displayStateUnavailable (DisplayState _ _ _ unavailable) = unavailable
+displayStateUnavailable = stateUnavailable
 
 newDisplayState :: Int -> DisplayTree -> DisplayState
 newDisplayState budget tree =
-  let (value, branches, next, unavailable) = preview (max 0 budget) 0 1 "value" tree
-  in DisplayState value branches next unavailable
+  let page = preview (max 0 budget) 0 1 "value" tree
+  -- The outer constructor is available before the tree or allowance is demanded.
+  in DisplayState
+    { stateText = stateText page
+    , stateBranches = stateBranches page
+    , stateNextKey = stateNextKey page
+    , stateUnavailable = stateUnavailable page
+    }
 
 -- | Expand exactly one retained subtree, preserving the keys of its siblings.
 -- Invalid or already-consumed keys do not force any retained value.
 expandDisplayState :: Int -> ExpansionKey -> DisplayState -> Maybe DisplayState
-expandDisplayState budget selected (DisplayState _ branches next previouslyUnavailable) = choose [] branches
+expandDisplayState budget selected state = choose [] (stateBranches state)
   where
     choose _ [] = Nothing
     choose prefix ((key, label, tree) : rest)
       | key == selected =
-          let (value, children, nextKey, unavailable) = preview (max 0 budget) 0 next label tree
-          in Just (DisplayState value (reverse prefix ++ children ++ rest) nextKey (previouslyUnavailable || unavailable))
+          let page = preview (max 0 budget) 0 (stateNextKey state) label tree
+          in Just (DisplayState
+            { stateText = stateText page
+            , stateBranches = reverse prefix ++ stateBranches page ++ rest
+            , stateNextKey = stateNextKey page
+            , stateUnavailable = stateUnavailable state || stateUnavailable page
+            })
       | otherwise = choose ((key, label, tree) : prefix) rest
 
 -- | Presentation of a page keeps its notice outside the exact retained suffix.
@@ -246,17 +262,19 @@ boundedNotice budget message
   | otherwise = ""
 
 noticeState :: Int -> DisplayState -> DisplayState
-noticeState budget (DisplayState value branches next unavailable) =
-  DisplayState (value <> if null branches && not unavailable then "" else if unavailable then boundedNotice (T.length (noticeText budget) + 1) "[truncated; some detail unavailable]" else noticeText budget) branches next unavailable
+noticeState budget state = state
+  { stateText = stateText state <> if null (stateBranches state) && not (stateUnavailable state) then "" else if stateUnavailable state then boundedNotice (T.length (noticeText budget) + 1) "[truncated; some detail unavailable]" else noticeText budget }
 
 -- The per-field allowance prevents a large first field from hiding a sibling.
 -- The depth and item caps stop before inspecting collapsed values. Sequence
 -- traversal looks at a bounded prefix, never its length or complete spine.
 -- Branch labels describe the current frontier; pagination never appends its
 -- history to a label and therefore does not exhaust the metadata allowance.
-preview :: Int -> Int -> Int -> Text -> DisplayTree -> (Text, [(ExpansionKey, Text, DisplayTree)], Int, Bool)
+preview :: Int -> Int -> Int -> Text -> DisplayTree -> DisplayState
 preview budget depth next label tree
-  | budget <= 0 || depth >= 2 = ("", [(ExpansionKey next, label, tree)], next + 1, False)
+  | budget <= 0 || depth >= 2 = DisplayState
+      { stateText = "", stateBranches = [(ExpansionKey next, label, tree)]
+      , stateNextKey = next + 1, stateUnavailable = False }
   | otherwise = case tree of
       Constructor name [] -> ordinary (TextLeaf name)
       Constructor name fields
@@ -274,29 +292,41 @@ preview budget depth next label tree
             (nameBranches, following) = case remaining of
               Nothing -> ([], next)
               Just suffix -> ([(ExpansionKey next, "constructor", suffix)], next + 1)
-        in (value, nameBranches ++ [(ExpansionKey following, "fields", Constructor "" fields)], following + 1, unavailable)
+        in DisplayState
+          { stateText = value
+          , stateBranches = nameBranches ++ [(ExpansionKey following, "fields", Constructor "" fields)]
+          , stateNextKey = following + 1, stateUnavailable = unavailable }
     ordinary valueTree =
         let (value, remaining, unavailable) = renderTree budget valueTree
         in case remaining of
-          Nothing -> (value, [], next, unavailable)
-          Just suffix -> (value, [(ExpansionKey next, label, suffix)], next + 1, unavailable)
+          Nothing -> DisplayState
+            { stateText = value, stateBranches = []
+            , stateNextKey = next, stateUnavailable = unavailable }
+          Just suffix -> DisplayState
+            { stateText = value, stateBranches = [(ExpansionKey next, label, suffix)]
+            , stateNextKey = next + 1, stateUnavailable = unavailable }
     children opening closing fields = walk opening [] next False fields
       where
         walk value keys key unavailable pending
           | room value <= 0 =
-              (bounded value closing, keys ++ [(ExpansionKey key, "fields", Constructor "" pending)], key + 1, unavailable)
+              DisplayState
+                { stateText = bounded value closing
+                , stateBranches = keys ++ [(ExpansionKey key, "fields", Constructor "" pending)]
+                , stateNextKey = key + 1, stateUnavailable = unavailable }
           | otherwise = case pending of
-              [] -> (bounded value closing, keys, key, unavailable)
+              [] -> DisplayState
+                { stateText = bounded value closing, stateBranches = keys
+                , stateNextKey = key, stateUnavailable = unavailable }
               (field, child) : rest -> renderChild value keys key unavailable field child rest
         renderChild value keys key unavailable field child rest =
               let prefix = (if value == opening then "" else ", ") <> field <> " = "
                   allowance = max 0 (min 128 (room (value <> prefix)))
-                  (shown, omitted, following, childUnavailable) = preview allowance (depth + 1) key field child
-                  marker = if null omitted then "" else "…"
-                  piece = value <> prefix <> shown <> marker
+                  page = preview allowance (depth + 1) key field child
+                  marker = if null (stateBranches page) then "" else "…"
+                  piece = value <> prefix <> stateText page <> marker
               in if T.length (T.take (room value + 1) prefix) > room value
                 then fieldPrefix value keys key unavailable prefix field child rest
-                else walk piece (keys ++ omitted) following (unavailable || childUnavailable) rest
+                else walk piece (keys ++ stateBranches page) (stateNextKey page) (unavailable || stateUnavailable page) rest
         fieldPrefix value keys key unavailable prefix field child rest =
               let (shown, remaining, prefixUnavailable) = renderTree (room value) (TextLeaf prefix)
                   (prefixKeys, following) = case remaining of
@@ -304,20 +334,29 @@ preview budget depth next label tree
                     Just suffix -> ([(ExpansionKey key, "field name", suffix)], key + 1)
                   childKey = (ExpansionKey following, field, child)
                   restKey = (ExpansionKey (following + 1), "fields", Constructor "" rest)
-              in (bounded (value <> shown) closing, keys ++ prefixKeys ++ [childKey, restKey], following + 2, unavailable || prefixUnavailable)
+              in DisplayState
+                { stateText = bounded (value <> shown) closing
+                , stateBranches = keys ++ prefixKeys ++ [childKey, restKey]
+                , stateNextKey = following + 2, stateUnavailable = unavailable || prefixUnavailable }
         room value = budget - T.length value - T.length closing - 1
         bounded value suffix = T.take budget (value <> suffix)
     sequenceChildren opening closing count items = walk opening [] next False count items
       where
         walk value keys key unavailable index pending
           | index >= 8 || budget - T.length value - T.length closing <= 2 =
-              (T.take budget (value <> "…" <> closing), keys ++ [(ExpansionKey key, "remainder", Sequence opening closing pending)], key + 1, unavailable)
+              DisplayState
+                { stateText = T.take budget (value <> "…" <> closing)
+                , stateBranches = keys ++ [(ExpansionKey key, "remainder", Sequence opening closing pending)]
+                , stateNextKey = key + 1, stateUnavailable = unavailable }
           | otherwise = case pending of
-              [] -> (T.take budget (value <> closing), keys, key, unavailable)
+              [] -> DisplayState
+                { stateText = T.take budget (value <> closing), stateBranches = keys
+                , stateNextKey = key, stateUnavailable = unavailable }
               child : rest -> renderChild value keys key unavailable index child rest
         renderChild value keys key unavailable index child rest =
               let separator = if index == count then "" else ", "
                   allowance = max 0 (min 128 (budget - T.length value - T.length separator - T.length closing - 1))
-                  (shown, omitted, following, childUnavailable) = preview allowance (depth + 1) key ("[" <> T.pack (show index) <> "]") child
-                  marker = if null omitted then "" else "…"
-              in walk (value <> separator <> shown <> marker) (keys ++ omitted) following (unavailable || childUnavailable) (index + 1) rest
+                  page = preview allowance (depth + 1) key ("[" <> T.pack (show index) <> "]") child
+                  marker = if null (stateBranches page) then "" else "…"
+              in walk (value <> separator <> stateText page <> marker) (keys ++ stateBranches page)
+                   (stateNextKey page) (unavailable || stateUnavailable page) (index + 1) rest
