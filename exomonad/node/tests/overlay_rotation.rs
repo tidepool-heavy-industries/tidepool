@@ -267,7 +267,8 @@ fn compare_host_fork_with_view_helper_spawn() {
 #[ignore = "requires a fresh delegated systemd cgroup scope"]
 async fn command_oom_releases_writers_for_cow_publication() {
     use exomonad_node::command_resources::{
-        CommandResourcePolicy, CommandResourceStatus, CommandResources,
+        CommandActorIdentity, CommandResourceClient, CommandResourcePolicy, CommandResourceStatus,
+        CommandResources, CommandRunIdentity,
     };
     let owner = CommandResources::delegated(CommandResourcePolicy {
         general_bytes: 512 * 1024 * 1024,
@@ -276,21 +277,30 @@ async fn command_oom_releases_writers_for_cow_publication() {
         ..Default::default()
     })
     .unwrap();
+    let client = CommandResourceClient::local(
+        owner,
+        CommandRunIdentity::new("overlay-test".into(), 1).unwrap(),
+    )
+    .unwrap();
+    let actor = CommandActorIdentity::new(0, 1);
     let storage = tempfile::tempdir().unwrap();
     let root = storage.path();
     let (mut worker, namespace) = setup(root);
-    owner.submit("overlay", "oom", 64 * 1024 * 1024).unwrap();
-    let CommandResourceStatus::Admitted { cgroup } = owner.wait("overlay", "oom").await.unwrap()
+    client
+        .submit(&actor, "oom", 64 * 1024 * 1024)
+        .await
+        .unwrap();
+    let CommandResourceStatus::Admitted { cgroup } = client.wait(&actor, "oom").await.unwrap()
     else {
         panic!("expected command admission");
     };
-    owner.started("overlay", "oom").unwrap();
+    client.started(&actor, "oom").await.unwrap();
     assert_eq!(
         worker.exchange(&format!("oom {}", cgroup.display())),
         "command-failed"
     );
     assert!(matches!(
-        owner.status("overlay", "oom").unwrap(),
+        client.status(&actor, "oom").await.unwrap(),
         CommandResourceStatus::ResourceExhausted
     ));
     let view = root.join("project/target");
