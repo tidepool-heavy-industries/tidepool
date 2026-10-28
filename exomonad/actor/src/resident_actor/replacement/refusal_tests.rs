@@ -246,13 +246,7 @@ async fn successor_terminal_before_activation_observes_transferred_workspace() {
         .transfer_replacement(&owner.kernel, &successor_context)
         .expect("successful custody send precedes activation");
     assert!(behavior.worktree_custody.is_empty());
-    assert!(successor
-        .shutdown(ActorTerminal::new(
-            ActorExitKind::Completed,
-            "before activation"
-        ))
-        .await
-        .is_ok());
+    successor.address().get_cell().kill();
     successor
         .address()
         .get_cell()
@@ -261,11 +255,11 @@ async fn successor_terminal_before_activation_observes_transferred_workspace() {
         .unwrap();
     assert!(matches!(
         observation.terminals.lock().as_slice(),
-        [(actor, terminal)] if *actor == successor.identity() && terminal.kind == ActorExitKind::Completed
+        [(actor, terminal)] if *actor == successor.identity() && terminal.kind == ActorExitKind::Failed
     ));
     assert_eq!(
         observation.settlements.lock().as_slice(),
-        &[(successor.identity(), true)]
+        &[(successor.identity(), false)]
     );
     drop(behavior);
     owner.finish().await;
@@ -369,7 +363,10 @@ async fn lost_successor_receiver_restores_transferred_workspace_without_predeces
         predecessor,
         &ActorTerminal::new(ActorExitKind::Completed, "predecessor stopped"),
     );
-    assert!(observation.terminals.lock().is_empty());
+    assert!(matches!(
+        observation.terminals.lock().as_slice(),
+        [(actor, terminal)] if *actor == successor.identity() && terminal.kind == ActorExitKind::Failed
+    ));
     drop(behavior);
     assert_eq!(
         observation.settlements.lock().as_slice(),
