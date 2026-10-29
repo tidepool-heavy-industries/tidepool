@@ -6,7 +6,7 @@ import Tidepool.Agent.Contract
 
 agentSpec ::
   ( KnownToolEffects effects
-  , AsyncEffects effects
+  , ConcurrentEffects effects
   ) =>
   AgentSpec (WorkbenchTools effects) effects
 agentSpec = defaultWorkbenchSpec

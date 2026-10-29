@@ -16,7 +16,7 @@ data WorkshopTools mode = WorkshopTools
   { haskell :: mode :- Sync (HaskellCell PersonaEffects)
   , applyDraft :: mode :- Sync (Call ReloadInput (Either ReloadError ReloadOutcome))
   } deriving (Generic)
-agentSpec :: (Subset PersonaEffects (SyncEffects effects), Members '[FsRead, FsWrite] effects)
+agentSpec :: (Subset PersonaEffects (ContextOrderedEffects effects), Members '[FsRead, FsWrite] effects)
   => AgentSpec WorkshopTools effects
 agentSpec = defaultSpec
   { specTools = WorkshopTools

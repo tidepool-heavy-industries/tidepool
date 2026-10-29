@@ -16,8 +16,8 @@ import qualified Data.Text as T
 import GHC.Generics (Generic)
 import Tidepool.Aeson.FromJSON (FromJSON)
 import Tidepool.Agent.Contract
-  ( AgentSpec (..), AsyncEffects, Call, HaskellCell, KnownToolEffects
-  , JsonSchema, Subset, Sync, SyncEffects, (:-), defaultSpec, haskellTool
+  ( AgentSpec (..), ConcurrentEffects, Call, HaskellCell, KnownToolEffects
+  , JsonSchema, Subset, Sync, ContextOrderedEffects, (:-), defaultSpec, haskellTool
   , presentWith, syncTool )
 import qualified Tidepool.Agent.Contract as A
 import qualified Tidepool.Agent.Context as C
@@ -28,15 +28,15 @@ newtype CurateArgs = CurateArgs { proceed :: Bool }
 
 data ContextTools effects mode = ContextTools
   { haskell :: mode :- HaskellCell effects
-  , haskellSync :: mode :- Sync (HaskellCell (SyncEffects effects))
+  , haskellSync :: mode :- Sync (HaskellCell (ContextOrderedEffects effects))
   , curate :: mode :- Sync (Call CurateArgs Text)
   }
   deriving Generic
 
 agentSpec
   :: forall effects.
-     ( KnownToolEffects effects, AsyncEffects effects
-     , Subset effects (SyncEffects effects)
+     ( KnownToolEffects effects, ConcurrentEffects effects
+     , Subset effects (ContextOrderedEffects effects)
      )
   => AgentSpec (ContextTools effects) effects
 agentSpec = defaultSpec
@@ -47,7 +47,7 @@ agentSpec = defaultSpec
       }
   }
 
-curateContext :: CurateArgs -> Eff (SyncEffects effects) Text
+curateContext :: CurateArgs -> Eff (ContextOrderedEffects effects) Text
 curateContext _ = do
   current <- C.getContext
   C.ContextStaged _ <- C.stageContext (C.contextPatch

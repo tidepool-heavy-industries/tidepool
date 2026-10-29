@@ -9,7 +9,7 @@ module Examples.ModelCallWorkflow where
 import Control.Monad.Freer (Eff, Member)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Tidepool.Agent.Contract (AsyncEffects, NoTools (..), SyncEffects, defaultSpec, raiseSync, specTools)
+import Tidepool.Agent.Contract (ConcurrentEffects, NoTools (..), ContextOrderedEffects, defaultSpec, raiseContextOrdered, specTools)
 import qualified Tidepool.Model as Model
 
 noToolsTurn :: Model.Model -> Model.ModelTurn NoTools effects Text
@@ -19,23 +19,23 @@ noToolsTurn model = Model.withModel model
     (Model.textTurn (defaultSpec { specTools = NoTools })
       "Read only the supplied input. Return one concise conclusion and identify missing evidence. Do not claim to have inspected anything outside this input."))
 
-flash :: (Member Model.ModelCall effects, AsyncEffects effects)
+flash :: (Member Model.ModelCall effects, ConcurrentEffects effects)
   => Text -> Eff effects (Model.ModelResult Text)
 flash = Model.invokeModel (noToolsTurn Model.DeepSeekFlash)
 
-pro :: (Member Model.ModelCall effects, AsyncEffects effects)
+pro :: (Member Model.ModelCall effects, ConcurrentEffects effects)
   => Text -> Eff effects (Model.ModelResult Text)
 pro = Model.invokeModel (noToolsTurn Model.DeepSeekPro)
 
 -- Reuse an ordinary base-row program inside a synchronous notebook. Callbacks
 -- would still use that base row; this particular turn offers no callbacks.
-synchronousFlash :: (Member Model.ModelCall effects, AsyncEffects effects)
-  => Text -> Eff (SyncEffects effects) (Model.ModelResult Text)
-synchronousFlash = raiseSync . flash
+synchronousFlash :: (Member Model.ModelCall effects, ConcurrentEffects effects)
+  => Text -> Eff (ContextOrderedEffects effects) (Model.ModelResult Text)
+synchronousFlash = raiseContextOrdered . flash
 
-synchronousPro :: (Member Model.ModelCall effects, AsyncEffects effects)
-  => Text -> Eff (SyncEffects effects) (Model.ModelResult Text)
-synchronousPro = raiseSync . pro
+synchronousPro :: (Member Model.ModelCall effects, ConcurrentEffects effects)
+  => Text -> Eff (ContextOrderedEffects effects) (Model.ModelResult Text)
+synchronousPro = raiseContextOrdered . pro
 
 -- Keep the original ModelResult bound: this presentation includes the receipt
 -- on both success and failure, without converting a typed failure into success.

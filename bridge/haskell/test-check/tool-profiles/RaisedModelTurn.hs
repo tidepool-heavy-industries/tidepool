@@ -14,5 +14,5 @@ retainedTurn = Model.invokeModel (Model.textTurn selectedModel defaultSpec "inst
 
 -- A synchronous cell can reuse an ordinary compiled model program without
 -- lending its context capability to that program's callbacks or hooks.
-synchronousTurn :: Eff (SyncEffects '[ModelCall Model.OpenAI]) (Model.ModelResult Text)
-synchronousTurn = raiseSync retainedTurn
+synchronousTurn :: Eff (ContextOrderedEffects '[ModelCall Model.OpenAI]) (Model.ModelResult Text)
+synchronousTurn = raiseContextOrdered retainedTurn

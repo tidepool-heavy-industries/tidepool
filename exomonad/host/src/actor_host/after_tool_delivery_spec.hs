@@ -7,7 +7,7 @@ import Tidepool.Agent.Contract
 import qualified Tidepool.Command as Cmd
 import qualified Project.Tools as Tools
 
-agentSpec :: (KnownToolEffects effects, AsyncEffects effects, Member Cmd.Commands effects)
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects)
           => AgentSpec (Tools.SpecTools effects) effects
 agentSpec = defaultSpec
   { specTools = Tools.tools

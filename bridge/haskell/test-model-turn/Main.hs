@@ -199,10 +199,10 @@ noToolsExample = do
     handleText _ _ = error "NoTools recipe attempted callback, hook or close"
 
 -- This is the installed Persona notebook row, including its invocation-only
--- effects. A helper fixed to SyncEffects '[ModelCall DeepSeek] cannot inhabit this cell.
+-- effects. A helper fixed to ContextOrderedEffects '[ModelCall DeepSeek] cannot inhabit this cell.
 type ModelPersonaEffects = ModelCall DeepSeek ': Persona.PersonaEffects
 
-personaNotebook :: Eff (SyncEffects ModelPersonaEffects)
+personaNotebook :: Eff (ContextOrderedEffects ModelPersonaEffects)
   (ModelResult Text, ModelResult Text, (Int, Int, Int), (Int, Int, Int))
 personaNotebook = do
   say "before model calls"
@@ -223,10 +223,10 @@ data NotebookEvent
 
 -- Handle the two effects this real-row program is expected to request. Reject
 -- every other Persona effect instead of changing the program to a sparse row.
-runPersonaNotebook :: Eff (SyncEffects ModelPersonaEffects) a -> (a, [NotebookEvent])
+runPersonaNotebook :: Eff (ContextOrderedEffects ModelPersonaEffects) a -> (a, [NotebookEvent])
 runPersonaNotebook = go 1
   where
-    go :: Int -> Eff (SyncEffects ModelPersonaEffects) b -> (b, [NotebookEvent])
+    go :: Int -> Eff (ContextOrderedEffects ModelPersonaEffects) b -> (b, [NotebookEvent])
     go _ (Val value) = (value, [])
     go next (E effect continuation) = case prj @(ModelCall DeepSeek) effect of
       Just request -> let (answer, event) = modelStep request

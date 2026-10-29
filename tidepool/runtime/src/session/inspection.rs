@@ -2570,7 +2570,7 @@ mod tests {
                         queries,
                         effects: Some(&super::super::HaskellTypeSource::from(
                             "Tidepool.Effects.Core.AgentTools ': \
-                 Tidepool.Agent.Contract.SyncEffects \
+                 Tidepool.Agent.Contract.ContextOrderedEffects \
                  (Tidepool.Effects.Core.AgentLaunch ': '[])",
                         )),
                     },

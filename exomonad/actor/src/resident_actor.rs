@@ -4060,7 +4060,7 @@ enum WorkbenchPreflight {
 
 fn admits_reload_plan(selected: Option<&exomonad_tool::EndpointPlan>) -> bool {
     selected.is_some_and(|plan| {
-        plan.scheduling() == exomonad_tool::ToolScheduling::BeforeNextInference
+        plan.scheduling() == exomonad_tool::ToolScheduling::ContextOrdered
             && plan
                 .effect_keys()
                 .contains(&exomonad_tool::ToolEffectKey::Reload)
@@ -4083,7 +4083,7 @@ fn admit_context_authority(
     invocation: Option<&exomonad_tool::ToolInvocationContext>,
 ) -> Result<(), KernelInvocationFailure> {
     if selected.is_none_or(|tool| {
-        tool.scheduling() != exomonad_tool::ToolScheduling::BeforeNextInference
+        tool.scheduling() != exomonad_tool::ToolScheduling::ContextOrdered
             || !tool
                 .effect_keys()
                 .contains(&exomonad_tool::ToolEffectKey::ContextReadWrite)
@@ -10952,7 +10952,7 @@ where
                 .cloned();
             if !cursor.dispatch_initialized {
                 cursor.resident_tool = effects.operation.selected().is_some_and(|call| {
-                    if !matches!(call.selected().endpoint().plan().execution(), exomonad_tool::EndpointExecution::ResidentAsync(_) | exomonad_tool::EndpointExecution::ResidentSync(_)) { return false; }
+                    if !matches!(call.selected().endpoint().plan().execution(), exomonad_tool::EndpointExecution::ResidentConcurrent(_) | exomonad_tool::EndpointExecution::ResidentContextOrdered(_)) { return false; }
                     let tools = call.selected().lease().tools().expect("selected installation retained");
                     tracing::info!(actor = %context.actor, tool = %call.selected().endpoint().plan().name(), spec = %tools.provenance(), "hosted tool call served by an installed spec");
                     true
@@ -12770,10 +12770,11 @@ where
         let actor = kernel.identity();
         let key = control.invocation.clone();
         let execution = Some(control.execution_id(actor));
-        let request = execution.as_ref().map(|execution| {
+        let request = execution.as_ref().and_then(|execution| {
             let arguments = match &invocation.arguments {
                 exomonad_tool::ToolArguments::Raw(text) => serde_json::Value::String(text.clone()),
                 exomonad_tool::ToolArguments::Structured(value) => value.clone(),
+                exomonad_tool::ToolArguments::InvalidFunction(_) => return None,
             };
             let boundary = invocation
                 .context
@@ -12785,9 +12786,11 @@ where
                     incarnation: actor.incarnation.0,
                     execution_id: execution.clone(),
                 });
-            WorkbenchRequest::for_tool(invocation.name.clone(), arguments)
-                .with_execution_id(execution.clone())
-                .with_checkpoint_boundary(boundary)
+            Some(
+                WorkbenchRequest::for_tool(invocation.name.clone(), arguments)
+                    .with_execution_id(execution.clone())
+                    .with_checkpoint_boundary(boundary),
+            )
         });
         if let (Some(execution), Some(request)) = (&execution, &request) {
             match self
@@ -13050,6 +13053,14 @@ where
             let arguments = match invocation.arguments {
                 exomonad_tool::ToolArguments::Raw(text) => serde_json::Value::String(text),
                 exomonad_tool::ToolArguments::Structured(value) => value,
+                exomonad_tool::ToolArguments::InvalidFunction(_) => {
+                    return Err(KernelInvocationFailure::Rejected {
+                        receipts: Vec::new(),
+                        actor: context.actor,
+                        detail: "function arguments must be a JSON object".into(),
+                        diagnostic: None,
+                    })
+                }
             };
             let control = crate::resident_workbench::execution_control().ok_or_else(|| {
                 Self::invocation_failure(
@@ -16155,7 +16166,7 @@ mod tests {
                 output_schema:None,
                 kind:if raw { ToolKind::Raw } else { ToolKind::Call },
                 implementation:if raw {ToolImplementation::HaskellCell} else {ToolImplementation::ResidentHandler},
-                schedule:if sync {ToolScheduling::BeforeNextInference} else {ToolScheduling::Async},
+                schedule:if sync {ToolScheduling::ContextOrdered} else {ToolScheduling::Concurrent},
                 effect_keys:if reload {vec![ToolEffectKey::Reload]} else {Vec::new()},
             };
             let plan = EndpointPlan::admit(declaration);
@@ -16210,7 +16221,7 @@ mod tests {
             kind: ToolKind::Raw,
             name: "ordinary-notebook".into(),
             description: "Selected notebook".into(),
-            schedule: ToolScheduling::BeforeNextInference,
+            schedule: ToolScheduling::ContextOrdered,
             implementation: ToolImplementation::HaskellCell,
             effect_keys: Vec::new(),
         };
@@ -16248,7 +16259,7 @@ mod tests {
         assert!(super::admit_context_authority(actor, Some(&curation), Some(&exact)).is_ok());
         rejected(Some(&curation), None);
         rejected(Some(&curation), Some(&direct));
-        declaration.schedule = ToolScheduling::Async;
+        declaration.schedule = ToolScheduling::Concurrent;
         assert!(EndpointPlan::admit(declaration).is_err());
     }
 

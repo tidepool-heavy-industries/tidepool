@@ -8,12 +8,12 @@ let highModel = case Models.modelSelection currentModel of
 
 let offlineModelLimits = Model.defaultLimits
       { Model.requestLimit = Just 1, Model.toolLimit = Just 0 }
-offlineExplicitReasoning <- A.raiseSync (Model.invokeModel
+offlineExplicitReasoning <- A.raiseContextOrdered (Model.invokeModel
   (Model.withLimits offlineModelLimits
     (Model.withModel highModel
       (Model.textTurn currentModel A.defaultSpec "deepseek-offline-bounded-explicit-high")))
   "deepseek-offline-bounded-explicit-high")
-offlineInheritedReasoning <- A.raiseSync (Model.invokeModel
+offlineInheritedReasoning <- A.raiseContextOrdered (Model.invokeModel
   (Model.withLimits offlineModelLimits
     (Model.textTurn currentModel A.defaultSpec "deepseek-offline-bounded-inherited"))
   "deepseek-offline-bounded-inherited")

@@ -55,14 +55,14 @@ data SpecTools effects mode = SpecTools
 probeBody :: Probe -> Eff effects Text
 probeBody _ = pure "{answer}"
 
-tools :: (KnownToolEffects effects, AsyncEffects effects) => SpecTools effects (AsServerT (Eff effects))
+tools :: (KnownToolEffects effects, ConcurrentEffects effects) => SpecTools effects (AsServerT (Eff effects))
 tools = SpecTools
   {{ probe = presentWith id $ tool "{description}" probeBody
   , notebook = haskellTools
   , reloadSpec = standardReload
   }}
 
-agentSpec :: (KnownToolEffects effects, AsyncEffects effects) => AgentSpec (SpecTools effects) effects
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects) => AgentSpec (SpecTools effects) effects
 agentSpec = defaultSpec {{ specTools = tools }}
 "#
     )
@@ -82,7 +82,7 @@ import qualified Data.Text as T
 import Tidepool.Agent.Contract
 import qualified Project.Tools as Tools
 
-agentSpec :: (KnownToolEffects effects, AsyncEffects effects) => AgentSpec (Tools.SpecTools effects) effects
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects) => AgentSpec (Tools.SpecTools effects) effects
 agentSpec = defaultSpec
   {{ specTools = Tools.tools
   , afterTool = Just noted
@@ -110,7 +110,7 @@ import qualified Data.Text as T
 import Tidepool.Agent.Contract
 import qualified Project.Tools as Tools
 
-agentSpec :: (KnownToolEffects effects, AsyncEffects effects) => AgentSpec (Tools.SpecTools effects) effects
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects) => AgentSpec (Tools.SpecTools effects) effects
 agentSpec = defaultSpec
   {{ specTools = Tools.tools
   , afterTool = Just noted

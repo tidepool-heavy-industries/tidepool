@@ -4,7 +4,7 @@ do
       actualSpec = defaultSpec
         { specTools = CaptureTools
             { ping = presentWith presentDisplay $ tool "Read a value captured by this supplied handler." $ \_ -> pure (handlerLocal + 1)
-            , haskell = haskellTool @'Asynchronous @'[] @'[] "Read the retained checkpoint notebook."
+            , haskell = haskellTool @'Concurrent @'[] @'[] "Read the retained checkpoint notebook."
             }
         }
   let Right prepared = prepareAgentSpec actualSpec

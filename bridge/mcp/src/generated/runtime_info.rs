@@ -21,7 +21,7 @@ pub fn runtime_info_decl() -> crate::EffectDecl {
             "data RuntimeInfoSnapshot = RuntimeInfoSnapshot { runtimeExecutingSpec :: Maybe RuntimeSpec, runtimeExecutingGeneration :: Maybe Int, runtimeConfiguredInference :: RuntimeInference, runtimeStartup :: RuntimeStartup } deriving (Show, Eq)",
             "data RuntimeSpec = RuntimeSpec { runtimeSpecInstall :: Int, runtimeSpecEntry :: Maybe Text, runtimeSpecRevision :: Maybe Text, runtimeSpecSource :: Text, runtimeSpecTools :: [RuntimeTool] } deriving (Show, Eq)",
             "data RuntimeTool = RuntimeTool { runtimeToolName :: Text, runtimeToolSchedule :: RuntimeToolSchedule, runtimeToolEffects :: [Text] } deriving (Show, Eq)",
-            "data RuntimeToolSchedule = RuntimeAsynchronous | RuntimeBeforeNextInference deriving (Show, Eq)",
+            "data RuntimeToolSchedule = RuntimeConcurrent | RuntimeContextOrdered deriving (Show, Eq)",
             "data RuntimeInference = RuntimeInferenceUnavailable | RuntimeConfiguredInference Model Reasoning deriving (Show, Eq)",
             "data RuntimeStartup = RuntimeStartupNotAdmitted | RuntimeStartupObserved InitialContextObservation deriving (Show, Eq)",
             "data RuntimeInfoError = RuntimeInfoUnavailable Text deriving (Show, Eq)\ninstance ToJSON RuntimeInfoError where\n  toJSON e = case e of\n    RuntimeInfoUnavailable detail -> object [\"tag\" .= (\"RuntimeInfoUnavailable\" :: Text), \"detail\" .= detail]\n",

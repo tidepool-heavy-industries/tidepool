@@ -20,7 +20,7 @@ data SpecTools effects mode = SpecTools
   }
   deriving (Generic)
 
-tools :: (KnownToolEffects effects, AsyncEffects effects) => SpecTools effects (AsServerT (Eff effects))
+tools :: (KnownToolEffects effects, ConcurrentEffects effects) => SpecTools effects (AsServerT (Eff effects))
 tools = SpecTools
   { probe = presentWith id $ tool "Answer one fixed question about a topic." answer
   , notebook = haskellTools

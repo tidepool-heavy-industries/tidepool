@@ -206,16 +206,35 @@ impl EmbeddedPolicySnapshot {
         checkpoint_capture: Option<Arc<dyn HostedCheckpointCapture>>,
         context_binding: Option<Arc<dyn HostedContextBinding>>,
     ) -> ResidentToolFuture {
-        let validated = match (self.policy.argument_stage(&name), arguments.clone()) {
-            (exomonad_actor::HostedInputStage::ProviderWire, wire) => Ok(wire),
-            (_, ToolArguments::Structured(value)) => match self.schemas.get(&name) {
+        let validated = match arguments.clone() {
+            ToolArguments::InvalidFunction(_) => Err(ResidentToolError::InvalidInvocation(
+                "function arguments must be a JSON object".into(),
+            )),
+            wire if self.policy.argument_stage(&name)
+                == exomonad_actor::HostedInputStage::ProviderWire =>
+            {
+                Ok(wire)
+            }
+            ToolArguments::Structured(value) => match self.schemas.get(&name) {
                 Some(schema) => schema
                     .decode_arguments(value)
-                    .map(ToolArguments::Structured)
-                    .map_err(|error| ResidentToolError::InvalidInvocation(error.to_string())),
+                    .map_err(|error| ResidentToolError::InvalidInvocation(error.to_string()))
+                    .and_then(|value| match self.declaration(&name) {
+                        Some(HostedTool::Text(declaration)) => value
+                            .get(&declaration.input_field)
+                            .and_then(Value::as_str)
+                            .map(|text| ToolArguments::Raw(text.to_owned()))
+                            .ok_or_else(|| {
+                                ResidentToolError::InvalidInvocation(format!(
+                                    "missing text field {:?}",
+                                    declaration.input_field
+                                ))
+                            }),
+                        _ => Ok(ToolArguments::Structured(value)),
+                    }),
                 None => Ok(ToolArguments::Structured(value)),
             },
-            (_, raw) => Ok(raw),
+            raw => Ok(raw),
         };
         let future = self.policy.dispatch_validated_with_context_boxed(
             ToolInvocation {
@@ -256,7 +275,7 @@ impl EmbeddedPolicySnapshot {
         {
             return Ok(false);
         }
-        if tool.scheduling() != exomonad_tool::ToolScheduling::BeforeNextInference {
+        if tool.scheduling() != exomonad_tool::ToolScheduling::ContextOrdered {
             return Err(ResidentToolError::InvalidInvocation(
                 "ContextReadWrite requires synchronous tool scheduling".into(),
             ));
@@ -587,52 +606,48 @@ fn project_tools(tools: &[HostedTool]) -> Result<EmbeddedToolProjection, String>
     let mut projected = Vec::with_capacity(tools.len());
     let mut schemas = HashMap::new();
     let mut scheduling = HashMap::new();
-    let mut text_fields = HashMap::new();
     for tool in tools {
-        if matches!(tool, HostedTool::Custom(_))
-            && tool.implementation() == exomonad_tool::ToolImplementation::HaskellCell
-        {
-            text_fields.insert(tool.name().to_owned(), "source".to_owned());
-        }
         scheduling.insert(
             tool.name().to_owned(),
             match tool.scheduling() {
-                exomonad_tool::ToolScheduling::Async => harness::provider::ToolScheduling::Async,
-                exomonad_tool::ToolScheduling::BeforeNextInference => {
+                exomonad_tool::ToolScheduling::Concurrent => {
+                    harness::provider::ToolScheduling::Async
+                }
+                exomonad_tool::ToolScheduling::ContextOrdered => {
                     harness::provider::ToolScheduling::BeforeNextInference
                 }
             },
         );
-        projected.push(match tool {
-            HostedTool::Function(declaration) => {
-                let schema =
-                    FunctionToolSchema::new(declaration.input_schema.clone()).map_err(|error| {
-                        format!("invalid tool schema for {}: {error}", declaration.name)
-                    })?;
-                let tool = json!({
-                    "type": "function",
-                    "name": declaration.name,
-                    "description": declaration.description,
-                    "parameters": schema.parameters(),
-                    "strict": true,
-                });
-                schemas.insert(declaration.name.clone(), schema);
-                tool
-            }
-            HostedTool::Custom(declaration) => json!({
-                "type": "custom",
-                "name": declaration.name,
-                "description": declaration.description,
-                "format": { "type": "text" },
-            }),
-        });
+        let (name, description, input_schema) = match tool {
+            HostedTool::Function(declaration) => (
+                &declaration.name,
+                &declaration.description,
+                declaration.input_schema.clone(),
+            ),
+            HostedTool::Text(declaration) => (
+                &declaration.name,
+                &declaration.description,
+                json!({
+                    "type": "object",
+                    "properties": { &declaration.input_field: { "type": "string" } },
+                    "required": [&declaration.input_field],
+                    "additionalProperties": false,
+                }),
+            ),
+        };
+        let schema = FunctionToolSchema::new(input_schema)
+            .map_err(|error| format!("invalid tool schema for {name}: {error}"))?;
+        projected.push(json!({
+            "type": "function",
+            "name": name,
+            "description": description,
+            "parameters": schema.parameters(),
+            "strict": true,
+        }));
+        schemas.insert(name.clone(), schema);
     }
-    let manifest = harness::embedding::EmbeddedToolManifest::with_text_fields(
-        projected,
-        scheduling,
-        text_fields,
-    )
-    .map_err(|error| error.to_string())?;
+    let manifest = harness::embedding::EmbeddedToolManifest::with_scheduling(projected, scheduling)
+        .map_err(|error| error.to_string())?;
     Ok(EmbeddedToolProjection {
         manifest: Arc::new(manifest),
         schemas: Arc::new(schemas),
@@ -653,7 +668,7 @@ mod tests {
     }
     use super::*;
     use exomonad_actor::ResidentToolDispatchFuture;
-    use exomonad_tool::{CustomToolDeclaration, ToolDeclaration, ToolKind};
+    use exomonad_tool::{TextToolDeclaration, ToolDeclaration, ToolKind};
     use std::future::ready;
 
     fn project_model_result(
@@ -1148,6 +1163,7 @@ mod tests {
                     "arguments": match invocation.arguments {
                         ToolArguments::Raw(raw) => json!({"raw": raw}),
                         ToolArguments::Structured(value) => json!({"structured": value}),
+                        ToolArguments::InvalidFunction(_) => panic!("malformed input reached handler"),
                     },
                 }),
             ))))
@@ -1160,7 +1176,8 @@ mod tests {
 
     fn declared_tools() -> Vec<HostedTool> {
         vec![
-            HostedTool::Custom(CustomToolDeclaration {
+            HostedTool::Text(TextToolDeclaration {
+                input_field: "text".into(),
                 schedule: Default::default(),
                 implementation: Default::default(),
                 effect_keys: Vec::new(),
@@ -1180,7 +1197,7 @@ mod tests {
         ]
     }
 
-    fn policy_with_tools(
+    pub(super) fn policy_with_tools(
         marker: &'static str,
         tools: Vec<HostedTool>,
     ) -> Arc<dyn ResidentToolEndpoint> {
@@ -1210,7 +1227,7 @@ mod tests {
         )
     }
 
-    fn issued_context() -> ToolInvocationContext {
+    pub(super) fn issued_context() -> ToolInvocationContext {
         ToolInvocationContext::original(exomonad_tool::OriginalOperation {
             origin: exomonad_tool::ConversationOrigin::External {
                 thread_id: "embedded-run".into(),
@@ -1220,7 +1237,7 @@ mod tests {
         })
     }
 
-    fn issued_value(response: &Value) -> &Value {
+    pub(super) fn issued_value(response: &Value) -> &Value {
         assert_eq!(response["nativeResult"]["version"], 1, "{response}");
         assert_eq!(response["nativeResult"]["kind"], "value", "{response}");
         assert_eq!(
@@ -1235,7 +1252,8 @@ mod tests {
     fn installed_context_authority_follows_pinned_effects_and_schedule() {
         use exomonad_tool::{ToolEffectKey, ToolImplementation, ToolScheduling};
         let tool = |name: &str, schedule, effect_keys| {
-            HostedTool::Custom(CustomToolDeclaration {
+            HostedTool::Text(TextToolDeclaration {
+                input_field: "source".into(),
                 name: name.into(),
                 description: "Selected notebook".into(),
                 schedule,
@@ -1250,7 +1268,7 @@ mod tests {
                 "ordinary",
                 vec![tool(
                     "unusual-notebook",
-                    ToolScheduling::BeforeNextInference,
+                    ToolScheduling::ContextOrdered,
                     vec![],
                 )],
             ),
@@ -1263,7 +1281,7 @@ mod tests {
                 "curation",
                 vec![tool(
                     "unusual-notebook",
-                    ToolScheduling::BeforeNextInference,
+                    ToolScheduling::ContextOrdered,
                     vec![ToolEffectKey::ContextReadWrite],
                 )],
             ),
@@ -1279,10 +1297,10 @@ mod tests {
             policy_with_tools(
                 "async",
                 vec![
-                    tool("ordinary-async", ToolScheduling::Async, vec![]),
+                    tool("ordinary-async", ToolScheduling::Concurrent, vec![]),
                     tool(
                         "invalid-curation",
-                        ToolScheduling::Async,
+                        ToolScheduling::Concurrent,
                         vec![ToolEffectKey::ContextReadWrite],
                     ),
                 ],
@@ -1301,7 +1319,13 @@ mod tests {
     fn installed_haskell_text_fields_reach_function_only_surface_without_name_inference() {
         use exomonad_tool::{ToolImplementation, ToolScheduling};
         let custom = |name: &str, implementation, schedule| {
-            HostedTool::Custom(CustomToolDeclaration {
+            HostedTool::Text(TextToolDeclaration {
+                input_field: if implementation == ToolImplementation::HaskellCell {
+                    "source"
+                } else {
+                    "text"
+                }
+                .into(),
                 name: name.into(),
                 description: "Raw endpoint".into(),
                 implementation,
@@ -1317,17 +1341,17 @@ mod tests {
                     custom(
                         "unusual-notebook",
                         ToolImplementation::HaskellCell,
-                        ToolScheduling::BeforeNextInference,
+                        ToolScheduling::ContextOrdered,
                     ),
                     custom(
                         "async-notebook",
                         ToolImplementation::HaskellCell,
-                        ToolScheduling::Async,
+                        ToolScheduling::Concurrent,
                     ),
                     custom(
                         "haskell_sync",
                         ToolImplementation::ResidentHandler,
-                        ToolScheduling::BeforeNextInference,
+                        ToolScheduling::ContextOrdered,
                     ),
                 ],
             ),
@@ -1341,36 +1365,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(native.tools(), snapshot.tools());
-        let original = native
-            .with_encoding(harness::transport::ToolEncodingProfile::Native)
-            .unwrap();
-        assert_eq!(original.tools(), snapshot.tools());
-        assert!(original
-            .tools()
-            .iter()
-            .all(|tool| tool["type"] == "custom" && tool["format"] == json!({"type":"text"})));
         let encoded = native
-            .with_encoding(harness::transport::ToolEncodingProfile::FunctionOnlyExplicitDelivery)
+            .with_encoding(harness::transport::ToolEncodingProfile::FunctionResults)
             .unwrap();
-        let tool = |name: &str| {
-            encoded
+        assert!(encoded.tools().iter().all(|tool| {
+            tool["type"] == "function"
+                && tool.get("async").is_none()
+                && tool["parameters"]["properties"].get("delivery").is_none()
+        }));
+        for (name, field) in [
+            ("unusual-notebook", "source"),
+            ("async-notebook", "source"),
+            ("haskell_sync", "text"),
+        ] {
+            let tool = encoded
                 .tools()
                 .iter()
                 .find(|tool| tool["name"] == name)
-                .unwrap()
-        };
-        assert_eq!(
-            tool("unusual-notebook")["parameters"],
-            json!({"type":"object","properties":{"source":{"type":"string"}},"required":["source"],"additionalProperties":false})
-        );
-        assert_eq!(
-            tool("async-notebook")["parameters"],
-            json!({"type":"object","properties":{"source":{"type":"string"},"delivery":{"type":"string","enum":["wait","background"]}},"required":["source","delivery"],"additionalProperties":false})
-        );
-        assert_eq!(
-            tool("haskell_sync")["parameters"],
-            json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false})
-        );
+                .unwrap();
+            assert_eq!(
+                tool["parameters"],
+                json!({
+                    "type":"object", "properties":{field:{"type":"string"}},
+                    "required":[field], "additionalProperties":false
+                })
+            );
+        }
     }
 
     #[test]
@@ -1388,10 +1408,11 @@ mod tests {
         assert_eq!(
             snapshot.tools()[0],
             json!({
-                "type": "custom",
+                "type": "function",
                 "name": "haskell",
                 "description": "Run a notebook cell",
-                "format": {"type": "text"},
+                "parameters": {"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false},
+                "strict": true,
                 "async": true,
             })
         );
@@ -1475,7 +1496,7 @@ mod tests {
             for (generation, (count, renamed, reverse, synchronous, integer)) in history.into_iter().enumerate() {
                 let marker = if generation % 2 == 0 { "even" } else { "odd" };
                 let mut tools = (0..count).map(|index| HostedTool::Function(ToolDeclaration {
-                    schedule: if synchronous { exomonad_tool::ToolScheduling::BeforeNextInference } else { exomonad_tool::ToolScheduling::Async },
+                    schedule: if synchronous { exomonad_tool::ToolScheduling::ContextOrdered } else { exomonad_tool::ToolScheduling::Concurrent },
                     implementation: Default::default(),
                     effect_keys: Vec::new(),
                     name: format!("{}_{}", if renamed { "new" } else { "old" }, index),
@@ -1499,7 +1520,7 @@ mod tests {
                     proptest::prop_assert_eq!(names, tools.iter().map(HostedTool::name).collect::<Vec<_>>());
                     for tool in tools {
                         let projected = snapshot.tools().iter().find(|entry| entry["name"] == tool.name()).unwrap();
-                        proptest::prop_assert_eq!(&projected["async"], &json!(tool.scheduling() == exomonad_tool::ToolScheduling::Async));
+                        proptest::prop_assert_eq!(&projected["async"], &json!(tool.scheduling() == exomonad_tool::ToolScheduling::Concurrent));
                         let value = if *integer { json!(17) } else { json!("retained") };
                         let result = runtime.block_on(snapshot.dispatch(tool.name().into(), ToolArguments::Structured(json!({"value":value})), issued_context(), None, None)).unwrap();
                         proptest::prop_assert_eq!(&issued_value(&result)["marker"], &json!(marker));
@@ -1538,119 +1559,6 @@ mod tests {
             .unwrap();
         assert!(changed.tools().is_empty());
         assert!(!first.tools().is_empty());
-    }
-
-    #[tokio::test]
-    async fn installed_builtin_tools_project_strict_schemas_and_preserve_host_omission_defaults() {
-        let campaign = super::super::test_campaign::TestCampaign::start_with_shell().await;
-        campaign
-            .run_scenario(|campaign| {
-                Box::pin(async move {
-                    // Take the real installed declarations, rather than fixtures that copy
-                    // the actor-local schema and can drift from its owner.
-                    let tools = campaign.root_installation.policy.tools().to_vec();
-                    let snapshot = EmbeddedPolicyInstallation::new(
-                        campaign.actor.identity(),
-                        policy_with_tools("builtin-projection", tools),
-                    )
-                    .request_snapshot()
-                    .unwrap();
-                    let encoded = harness::embedding::ToolSurface::from_manifest(
-                        "builtin-projection".into(),
-                        snapshot.manifest(),
-                        Arc::new(UnusedDispatcher),
-                    )
-                    .unwrap()
-                    .with_encoding(
-                        harness::transport::ToolEncodingProfile::FunctionOnlyExplicitDelivery,
-                    )
-                    .unwrap();
-                    let issued_status = encoded
-                        .tools()
-                        .iter()
-                        .find(|tool| tool["name"] == "status")
-                        .unwrap();
-                    assert_eq!(
-                        issued_status["parameters"]["required"],
-                        json!(["arguments", "delivery"])
-                    );
-                    let host_status = snapshot
-                        .tools()
-                        .iter()
-                        .find(|tool| tool["name"] == "status")
-                        .unwrap();
-                    assert_eq!(
-                        issued_status["parameters"]["properties"]["arguments"],
-                        host_status["parameters"]
-                    );
-                    for (name, field) in [("status", "view")] {
-                        let declaration = snapshot
-                            .tools()
-                            .iter()
-                            .find(|tool| tool["name"] == name)
-                            .unwrap();
-                        assert_eq!(declaration["strict"], true);
-                        assert_eq!(
-                            declaration["parameters"]["required"],
-                            json!(["after", "operation", "view"])
-                        );
-                        assert_eq!(declaration["parameters"]["additionalProperties"], false);
-                        assert_eq!(
-                            declaration["parameters"]["properties"][field]["anyOf"][1],
-                            json!({"type":"null"})
-                        );
-                        let result = snapshot
-                            .dispatch(
-                                name.into(),
-                                ToolArguments::Structured(
-                                    json!({(field):null,"operation":null,"after":null}),
-                                ),
-                                issued_context(),
-                                None,
-                                None,
-                            )
-                            .await
-                            .unwrap();
-                        assert_eq!(issued_value(&result)["arguments"]["structured"], json!({}));
-                    }
-                    let bash = snapshot
-                        .tools()
-                        .iter()
-                        .find(|tool| tool["name"] == "bash")
-                        .expect("the installed shell spec exposes bash");
-                    assert_eq!(bash["strict"], true);
-                    let environment = &bash["parameters"]["properties"]["environment"];
-                    let entries = &environment["anyOf"][0];
-                    assert_eq!(entries["type"], "array");
-                    assert_eq!(entries["items"]["type"], "object");
-                    assert_eq!(entries["items"]["required"], json!(["name", "value"]));
-                    assert_eq!(entries["items"]["additionalProperties"], false);
-                    assert_eq!(entries["items"]["properties"]["name"]["type"], "string");
-                    assert_eq!(entries["items"]["properties"]["value"]["type"], "string");
-                    let request = harness::transport::ResponsesRequest {
-                        input: vec![],
-                        instructions: String::new(),
-                        tools: snapshot.manifest.tools().clone(),
-                        tools_allowed: None,
-                        prompt_cache_comparison: None,
-                        model: "test-model".into(),
-                        pinned_effort: harness::model::Effort::Low,
-                        session_id: "builtin-contract".into(),
-                    };
-                    harness::transport::client::request_body(&request).unwrap();
-                    campaign
-                        .actor
-                        .shutdown(exomonad_actor::ActorTerminal {
-                            kind: exomonad_actor::ActorExitKind::Completed,
-                            summary: "builtin schema contract checked".into(),
-                            diagnostic: None,
-                        })
-                        .await
-                        .unwrap();
-                    campaign.observe_hosted_completion().await.unwrap();
-                })
-            })
-            .await;
     }
 
     #[test]
@@ -1842,3 +1750,118 @@ mod tests {
 #[cfg(test)]
 #[path = "embedded_operation_settlement_tests.rs"]
 pub(super) mod operation_settlement_tests;
+
+#[cfg(test)]
+mod installed_owner_tests {
+    use super::tests::{issued_context, issued_value, policy_with_tools};
+    use super::*;
+    #[tokio::test]
+    async fn installed_builtin_tools_project_strict_schemas_and_preserve_host_omission_defaults() {
+        let campaign = super::super::test_campaign::TestCampaign::start_with_shell().await;
+        campaign
+            .run_scenario(|campaign| {
+                Box::pin(async move {
+                    // Take the real installed declarations, rather than fixtures that copy
+                    // the actor-local schema and can drift from its owner.
+                    let tools = campaign.root_installation.policy.tools().to_vec();
+                    let snapshot = EmbeddedPolicyInstallation::new(
+                        campaign.actor.identity(),
+                        policy_with_tools("builtin-projection", tools),
+                    )
+                    .request_snapshot()
+                    .unwrap();
+                    let encoded = harness::embedding::ToolSurface::from_manifest(
+                        "builtin-projection".into(),
+                        snapshot.manifest(),
+                        Arc::new(UnusedDispatcher),
+                    )
+                    .unwrap()
+                    .with_encoding(harness::transport::ToolEncodingProfile::FunctionResults)
+                    .unwrap();
+                    let issued_status = encoded
+                        .tools()
+                        .iter()
+                        .find(|tool| tool["name"] == "status")
+                        .unwrap();
+                    let host_status = snapshot
+                        .tools()
+                        .iter()
+                        .find(|tool| tool["name"] == "status")
+                        .unwrap();
+                    assert_eq!(issued_status["parameters"], host_status["parameters"]);
+                    assert!(issued_status["parameters"]["properties"]
+                        .get("arguments")
+                        .is_none());
+                    assert!(issued_status["parameters"]["properties"]
+                        .get("delivery")
+                        .is_none());
+                    for (name, field) in [("status", "view")] {
+                        let declaration = snapshot
+                            .tools()
+                            .iter()
+                            .find(|tool| tool["name"] == name)
+                            .unwrap();
+                        assert_eq!(declaration["strict"], true);
+                        assert_eq!(
+                            declaration["parameters"]["required"],
+                            json!(["after", "operation", "view"])
+                        );
+                        assert_eq!(declaration["parameters"]["additionalProperties"], false);
+                        assert_eq!(
+                            declaration["parameters"]["properties"][field]["anyOf"][1],
+                            json!({"type":"null"})
+                        );
+                        let result = snapshot
+                            .dispatch(
+                                name.into(),
+                                ToolArguments::Structured(
+                                    json!({(field):null,"operation":null,"after":null}),
+                                ),
+                                issued_context(),
+                                None,
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(issued_value(&result)["arguments"]["structured"], json!({}));
+                    }
+                    let bash = snapshot
+                        .tools()
+                        .iter()
+                        .find(|tool| tool["name"] == "bash")
+                        .expect("the installed shell spec exposes bash");
+                    assert_eq!(bash["strict"], true);
+                    let environment = &bash["parameters"]["properties"]["environment"];
+                    let entries = &environment["anyOf"][0];
+                    assert_eq!(entries["type"], "array");
+                    assert_eq!(entries["items"]["type"], "object");
+                    assert_eq!(entries["items"]["required"], json!(["name", "value"]));
+                    assert_eq!(entries["items"]["additionalProperties"], false);
+                    assert_eq!(entries["items"]["properties"]["name"]["type"], "string");
+                    assert_eq!(entries["items"]["properties"]["value"]["type"], "string");
+                    let request = harness::transport::ResponsesRequest {
+                        input: vec![],
+                        instructions: String::new(),
+                        tools: snapshot.manifest.tools().clone(),
+                        tools_allowed: None,
+                        prompt_cache_comparison: None,
+                        model: "test-model".into(),
+                        pinned_effort: harness::model::Effort::Low,
+                        session_id: "builtin-contract".into(),
+                    };
+                    harness::transport::client::request_body(&request).unwrap();
+                    campaign
+                        .actor
+                        .shutdown(exomonad_actor::ActorTerminal {
+                            kind: exomonad_actor::ActorExitKind::Completed,
+                            summary: "builtin schema contract checked".into(),
+                            diagnostic: None,
+                        })
+                        .await
+                        .unwrap();
+                    campaign.observe_hosted_completion().await.unwrap();
+                })
+            })
+            .await;
+    }
+}

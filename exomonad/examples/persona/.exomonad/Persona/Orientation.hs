@@ -63,8 +63,8 @@ renderRuntime = fmap renderSnapshot <$> E.getRuntimeInfo
       , "Tools: " <> T.intercalate ", " (map renderTool (E.runtimeSpecTools spec))
       ]
     renderTool tool = E.runtimeToolName tool <> " (" <> case E.runtimeToolSchedule tool of
-      E.RuntimeAsynchronous -> "asynchronous)"
-      E.RuntimeBeforeNextInference -> "before next inference)"
+      E.RuntimeConcurrent -> "asynchronous)"
+      E.RuntimeContextOrdered -> "before next inference)"
     renderStartup E.RuntimeStartupNotAdmitted = "not admitted"
     renderStartup (E.RuntimeStartupObserved observed) = case observed of
       C.InitialContextAbsent -> "no initializer declared"

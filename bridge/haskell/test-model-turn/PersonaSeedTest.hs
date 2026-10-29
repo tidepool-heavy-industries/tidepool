@@ -114,8 +114,8 @@ personaSeedTests = testGroup "persona seed"
           "[recent conversation unavailable: ReflectUnbound]" (W.contextUsed selection)
         Left err -> fail (show err)
   , testCase "companion enables commands while helper retains its investigation profile" $ do
-      let companion = toolEffectNames (Proxy @(Contract.SyncEffects CompanionModelEffects))
-          helper = toolEffectNames (Proxy @(Contract.SyncEffects Spec.HelperEffects))
+      let companion = toolEffectNames (Proxy @(Contract.ContextOrderedEffects CompanionModelEffects))
+          helper = toolEffectNames (Proxy @(Contract.ContextOrderedEffects Spec.HelperEffects))
           companionBase = toolEffectNames (Proxy @CompanionModelEffects)
           helperBase = toolEffectNames (Proxy @Spec.HelperEffects)
       mapM_ (\effect -> assertBool ("companion: " ++ show effect) (effect `elem` companion))

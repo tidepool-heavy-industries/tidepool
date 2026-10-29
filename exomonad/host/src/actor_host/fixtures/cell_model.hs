@@ -40,13 +40,13 @@ callbackTurn = textTurn Models.primaryModel (AgentSpec
       pure (Annotated "checked"))
   }) "callback"
 
-callbackCell :: (Member (ModelCall Models.PrimaryModelFamily) effects, AsyncEffects effects, Member Sleep effects, Member Console effects)
+callbackCell :: (Member (ModelCall Models.PrimaryModelFamily) effects, ConcurrentEffects effects, Member Sleep effects, Member Console effects)
              => Eff effects (Either ModelFailure Text, Maybe ModelUsage)
 callbackCell = do
   result <- invokeModel callbackTurn "hello"
   pure (modelOutcome result, fmap invocationUsage (modelReceipt result))
 
-nestedTurn :: (Member (ModelCall Models.PrimaryModelFamily) effects, AsyncEffects effects) => ModelTurn Models.PrimaryModelFamily EchoTools effects Text
+nestedTurn :: (Member (ModelCall Models.PrimaryModelFamily) effects, ConcurrentEffects effects) => ModelTurn Models.PrimaryModelFamily EchoTools effects Text
 nestedTurn = textTurn Models.primaryModel (AgentSpec
   { specTools = EchoTools (presentWith id $ tool "Invoke a nested model in this cell" (\_ -> do
       result <- invokeModel (textTurn Models.primaryModel defaultSpec "nested") "inner"
@@ -54,10 +54,10 @@ nestedTurn = textTurn Models.primaryModel (AgentSpec
   , afterTool = Nothing
   }) "nested-outer"
 
-nestedCell :: (Member (ModelCall Models.PrimaryModelFamily) effects, AsyncEffects effects) => Eff effects (Either ModelFailure Text)
+nestedCell :: (Member (ModelCall Models.PrimaryModelFamily) effects, ConcurrentEffects effects) => Eff effects (Either ModelFailure Text)
 nestedCell = modelOutcome <$> invokeModel nestedTurn "outer"
 
-nestedBudgetCell :: (Member (ModelCall Models.PrimaryModelFamily) effects, AsyncEffects effects) => Eff effects (Either ModelFailure Text)
+nestedBudgetCell :: (Member (ModelCall Models.PrimaryModelFamily) effects, ConcurrentEffects effects) => Eff effects (Either ModelFailure Text)
 nestedBudgetCell = modelOutcome <$> invokeModel
   (withLimits (defaultLimits { requestLimit = Just 1 }) nestedTurn) "outer"
 
@@ -65,14 +65,14 @@ budgetTurn :: ModelTurn Models.PrimaryModelFamily NoTools effects Text
 budgetTurn = withLimits (defaultLimits { requestLimit = Just 1 })
   (textTurn Models.primaryModel defaultSpec "budget")
 
-budgetCell :: (Member (ModelCall Models.PrimaryModelFamily) effects, AsyncEffects effects)
+budgetCell :: (Member (ModelCall Models.PrimaryModelFamily) effects, ConcurrentEffects effects)
            => Eff effects (Int, Either ModelFailure Text)
 budgetCell = do
   results <- replicateM 17 (invokeModel budgetTurn "one")
   let successes = length [() | result <- results, Right _ <- [modelOutcome result]]
   pure (successes, modelOutcome (last results))
 
-parkedCell :: (Member (ModelCall Models.PrimaryModelFamily) effects, AsyncEffects effects) => Eff effects (Either ModelFailure Text)
+parkedCell :: (Member (ModelCall Models.PrimaryModelFamily) effects, ConcurrentEffects effects) => Eff effects (Either ModelFailure Text)
 parkedCell = modelOutcome <$> invokeModel (textTurn Models.primaryModel defaultSpec "parked") "park"
 
 modelCapabilityKeys :: [ActorEffectKey]

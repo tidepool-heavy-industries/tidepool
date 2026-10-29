@@ -14,7 +14,7 @@ import qualified Project.Watchdog as Watchdog
 -- journal-backed nudge hook cannot be installed there. Keep the shared
 -- watchdog baseline until the runtime can supply that effect.
 agentSpec ::
-  ( KnownToolEffects effects, AsyncEffects effects
+  ( KnownToolEffects effects, ConcurrentEffects effects
   , Member Commands effects, Member Console effects, Member Jev effects
   , Member ActorContext effects, Member Notifications effects, Member Reflect effects
   , Member Replies effects, Member BoundWorktree effects

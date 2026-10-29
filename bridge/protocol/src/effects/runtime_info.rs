@@ -81,7 +81,7 @@ pub fn runtime_info() -> Effect {
                 field("runtimeToolSchedule", "schedule", HsType::Named("RuntimeToolSchedule")),
                 field("runtimeToolEffects", "effects", HsType::list(HsType::Text)),
             ], &[]),
-            sum("RuntimeToolSchedule", vec![("RuntimeAsynchronous", vec![]), ("RuntimeBeforeNextInference", vec![])], &[]),
+            sum("RuntimeToolSchedule", vec![("RuntimeConcurrent", vec![]), ("RuntimeContextOrdered", vec![])], &[]),
             sum("RuntimeInference", vec![
                 ("RuntimeInferenceUnavailable", vec![]),
                 ("RuntimeConfiguredInference", vec![HsType::Named("Model"), HsType::Named("Reasoning")]),

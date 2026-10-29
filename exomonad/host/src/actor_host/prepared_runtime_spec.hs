@@ -41,7 +41,7 @@ original :: Int
 original = [capture|{quotation-input}|]
 
 agentSpec
-  :: (KnownToolEffects effects, AsyncEffects effects, Member Replies effects)
+  :: (KnownToolEffects effects, ConcurrentEffects effects, Member Replies effects)
   => AgentSpec (Tools effects) effects
 agentSpec = defaultSpec
   { specTools = Tools

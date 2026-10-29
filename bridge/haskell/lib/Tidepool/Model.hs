@@ -140,7 +140,7 @@ data ModelResult a = ModelResult
 -- cancellation contract and cannot be caught by this wrapper.
 -- Callback and after-tool programs use the ordinary row, even inside a
 -- synchronous notebook. Raise a base-row invocation into the enclosing row.
-invokeModel :: forall modelFamily tools effects a. (KnownFamily modelFamily, Member (ModelCall modelFamily) effects, HasAgentApi tools (Eff effects), AsyncEffects effects)
+invokeModel :: forall modelFamily tools effects a. (KnownFamily modelFamily, Member (ModelCall modelFamily) effects, HasAgentApi tools (Eff effects), ConcurrentEffects effects)
             => ModelTurn modelFamily tools effects a -> Text -> Eff effects (ModelResult a)
 invokeModel turn input = case compileTools (specTools (turnSpec turn)) of
   Left err -> pure (failed (InvalidModelSpec (renderToolCompileError err)))

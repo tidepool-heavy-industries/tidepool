@@ -76,7 +76,7 @@ actorTools state = ActorTools
   }
 
 data ContextNotebook mode = ContextNotebook
-  { contextNotebook :: mode :- Sync (HaskellCell (SyncEffects '[]))
+  { contextNotebook :: mode :- Sync (HaskellCell (ContextOrderedEffects '[]))
   } deriving (Generic)
 
 contextNotebookTools :: ContextNotebook (AsServerT (Eff '[]))
@@ -126,7 +126,7 @@ installedToolContracts = do
   require "one traversal preserves field order"
     (map dtdName declared == ["ordinary", "curate", "raw_curate", "notify_curate", "haskell", "haskell_sync"])
   require "async default and explicit sync scheduling"
-    (map dtdSchedule declared == [Asynchronous, BeforeNextInference, BeforeNextInference, BeforeNextInference, Asynchronous, BeforeNextInference])
+    (map dtdSchedule declared == [Concurrent, ContextOrdered, ContextOrdered, ContextOrdered, Concurrent, ContextOrdered])
   require "native notebook scheduling preserves the same selected row"
     (map dtdEffectKeys (drop 4 declared) == [Just [], Just []])
   let runIndex index = run $ interpret noReload $ runState [] $ reinterpret context $ dispatchAt compiled index (toJSON ("executor" :: Text))
@@ -137,7 +137,7 @@ installedToolContracts = do
   contextCompiled <- either (error . show) pure (compileInstalledTools contextNotebookTools)
   require "context-editing notebooks declare their additional effect explicitly"
     (map (\entry -> (dtdSchedule entry, dtdEffectKeys entry)) (declarations contextCompiled)
-      == [(BeforeNextInference, Just ["ContextReadWrite", "Reload"])])
+      == [(ContextOrdered, Just ["ContextReadWrite", "Reload"])])
   require "native endpoints cannot enter the handler dispatcher"
     (fst (runTool "haskell") == Left (NativeToolInvocation "haskell"))
   require "async compiled handler is lifted into shared dispatcher"
@@ -168,15 +168,15 @@ installedToolContracts = do
     (runTool "raw_curate" == (Right (ToolDispatchSuccess (toJSON ("executor" :: Text)) "selected sync raw"), []))
   require "sync notification preserves selected presentation and context effect"
     (runTool "notify_curate" == (Right (ToolDispatchSuccess (toJSON ()) "selected sync notice"), [Core.CustomModel Core.OpenAIPlan "executor"]))
-  asyncDefault <- either (error . show) pure (compileInstalledTools (specTools (defaultAsyncWorkbenchSpec :: AgentSpec (AsyncHaskellTools '[]) '[])))
+  asyncDefault <- either (error . show) pure (compileInstalledTools (specTools (defaultConcurrentWorkbenchSpec :: AgentSpec (ConcurrentHaskellTools '[]) '[])))
   require "host without context support declares only the async notebook"
     (map (\entry -> (dtdName entry, dtdSchedule entry, dtdImplementation entry, dtdEffectKeys entry)) (declarations asyncDefault)
-      == [("haskell", Asynchronous, NativeHaskellCell, Just [])])
+      == [("haskell", Concurrent, NativeHaskellCell, Just [])])
   actorDefault <- either (error . show) pure (compileInstalledTools
-    (specTools (defaultAsyncWorkbenchSpec :: AgentSpec (AsyncHaskellTools ActorEffects) ActorEffects)))
+    (specTools (defaultConcurrentWorkbenchSpec :: AgentSpec (ConcurrentHaskellTools ActorEffects) ActorEffects)))
   require "default actor notebook reflects form and concurrency effects without sync authority"
     (case declarations actorDefault of
-      [entry] -> dtdName entry == "haskell" && dtdSchedule entry == Asynchronous
+      [entry] -> dtdName entry == "haskell" && dtdSchedule entry == Concurrent
         && dtdImplementation entry == NativeHaskellCell
         && case dtdEffectKeys entry of
           Just keys -> length (filter (== "AskUser") keys) == 1
@@ -353,7 +353,7 @@ tests = testGroup "tool profile contract" $
   , testCase "async row cannot change next effort" $
       compileProfile "AsyncContextEffort" (Rejected ["is not a member of the type-level list"])
   , testCase "async profile cannot declare a sync context effect" $
-      compileProfile "AsyncProfile" (Rejected ["cannot be used by an asynchronous tool"])
+      compileProfile "AsyncProfile" (Rejected ["cannot be used by a concurrent tool"])
   , testCase "notebook profile cannot borrow unsupported command authority" $
       compileProfile "UnsupportedProfile" (Rejected ["No instance for", "Contains Commands"])
   , testCase "concrete sync handler cannot masquerade as empty async profile" $
@@ -361,7 +361,7 @@ tests = testGroup "tool profile contract" $
   , testCase "concrete native notebook cannot borrow another actor command row" $
       compileProfile "ConcreteNativeProfile" (Rejected ["Commands"])
   , testCase "model hook cannot borrow caller sync context authority" $
-      compileProfile "ModelContext" (Rejected ["cannot be used by an asynchronous tool"])
+      compileProfile "ModelContext" (Rejected ["cannot be used by a concurrent tool"])
   ] ++ presentationTests ++ endpointIndexTests ++ quantitiesTests
 
 main :: IO ()

@@ -121,6 +121,10 @@ impl AdmissionGuard for SentinelAdmission {}
 
 #[async_trait::async_trait]
 impl HostActor for AdmissionHost {
+    fn tool_encoding_profile(&self) -> Option<harness::transport::ToolEncodingProfile> {
+        Some(harness::transport::ToolEncodingProfile::FunctionResults)
+    }
+
     fn identity(&self) -> &HostIdentity {
         &self.identity
     }
@@ -197,10 +201,33 @@ impl harness::provider::Provider for SchemaAdmissionDispatcher {
     async fn call(&self, _: &str, _: Value) -> Result<Value, harness::provider::ProviderError> {
         panic!("schema admission dispatch requires an issued operation")
     }
-    async fn call_with_context(
+    async fn complete_call(
         &self,
         name: &str,
-        arguments: Value,
+        input: harness::item::ToolInput,
+        context: harness::provider::CallContext,
+    ) -> harness::provider::ProviderCompletion {
+        let arguments = match input {
+            harness::item::ToolInput::Function(arguments) => ToolArguments::Structured(arguments),
+            harness::item::ToolInput::InvalidFunction { arguments, .. } => {
+                ToolArguments::InvalidFunction(arguments)
+            }
+            harness::item::ToolInput::Custom(_) => {
+                panic!("function contract admitted a custom call")
+            }
+        };
+        let result = self.dispatch_arguments(name, arguments, context).await;
+        harness::provider::ProviderCompletion::unedited(
+            result.map_err(harness::provider::ProviderError::into_tool_failure),
+        )
+    }
+}
+
+impl SchemaAdmissionDispatcher {
+    async fn dispatch_arguments(
+        &self,
+        name: &str,
+        arguments: ToolArguments,
         context: harness::provider::CallContext,
     ) -> Result<Value, harness::provider::ProviderError> {
         let operation = context.operation.as_ref().expect("Engine-issued operation");
@@ -209,7 +236,7 @@ impl harness::provider::Provider for SchemaAdmissionDispatcher {
         self.snapshot
             .dispatch(
                 name.into(),
-                ToolArguments::Structured(arguments),
+                arguments,
                 ToolInvocationContext {
                     origin: exomonad_tool::ToolInvocationOrigin::Model(original),
                     call_id: operation.call.0.clone(),
@@ -467,6 +494,7 @@ struct SchemaRefusalTransport {
     close_timing: NativeCloseTiming,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     successor: tokio::sync::mpsc::UnboundedSender<RequestId>,
+    refusal: RefusalInput,
 }
 
 fn schema_refusal_parameters() -> Value {
@@ -516,10 +544,7 @@ impl harness::engine::ResponsesTransport for SchemaRefusalTransport {
             0 => {
                 let turn = harness::transport::ResponsesTurn {
                     response_id: "schema-refusal".into(),
-                    items: vec![harness::item::Item(json!({
-                        "type":"function_call", "call_id":"schema", "name":"lookup",
-                        "arguments":serde_json::to_string(&schema_refusal_input()).unwrap()
-                    }))],
+                    items: vec![self.refusal.item()],
                     usage: Default::default(),
                 };
                 let mut assembly = harness::transport::sse::ResponseAssembly::default();
@@ -570,6 +595,10 @@ struct AcknowledgedSchemaRefusal {
 
 #[async_trait::async_trait]
 impl HostActor for AcknowledgedSchemaRefusal {
+    fn tool_encoding_profile(&self) -> Option<harness::transport::ToolEncodingProfile> {
+        Some(harness::transport::ToolEncodingProfile::FunctionResults)
+    }
+
     fn identity(&self) -> &HostIdentity {
         self.inner.identity()
     }
@@ -595,6 +624,16 @@ impl HostActor for AcknowledgedSchemaRefusal {
     }
     async fn output_committed(&self, operation: &OperationId) -> Result<(), String> {
         self.inner.output_committed(operation).await?;
+        assert!(
+            self.actor.terminal().get().is_none(),
+            "argument refusal killed actor"
+        );
+        drop(
+            self.actor
+                .admit_transaction()
+                .await
+                .map_err(|error| error.to_string())?,
+        );
         let invocation = ToolInvocationContext {
             origin: exomonad_tool::ToolInvocationOrigin::Model(exomonad_tool::OriginalOperation {
                 origin: exomonad_tool::ConversationOrigin::Embedded {
@@ -698,6 +737,62 @@ async fn acknowledged_schema_refusal_then_native_close_cancels_only_the_successo
 }
 
 async fn schema_refusal_then_native_close(close_timing: NativeCloseTiming) {
+    refusal_then_native_close(close_timing, RefusalInput::AmbiguousSchema).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RefusalInput {
+    AmbiguousSchema,
+    Missing,
+    InvalidJson,
+    NonObject,
+    MissingSource,
+    WrongSource,
+    UnknownTool,
+}
+
+impl RefusalInput {
+    fn item(self) -> harness::item::Item {
+        let mut item = json!({"type":"function_call", "call_id":"schema", "name":"lookup"});
+        match self {
+            Self::AmbiguousSchema => {
+                item["arguments"] = json!(serde_json::to_string(&schema_refusal_input()).unwrap())
+            }
+            Self::Missing => {}
+            Self::InvalidJson => item["arguments"] = json!("{"),
+            Self::NonObject => item["arguments"] = json!("17"),
+            Self::MissingSource => {
+                item["name"] = json!("notebook");
+                item["arguments"] = json!("{}");
+            }
+            Self::WrongSource => {
+                item["name"] = json!("notebook");
+                item["arguments"] = json!("{\"source\":42}");
+            }
+            Self::UnknownTool => {
+                item["name"] = json!("unknown");
+                item["arguments"] = json!("{}");
+            }
+        }
+        harness::item::Item(item)
+    }
+}
+
+#[tokio::test]
+async fn malformed_function_arguments_settle_owned_refusals_and_leave_actor_alive() {
+    for refusal in [
+        RefusalInput::Missing,
+        RefusalInput::InvalidJson,
+        RefusalInput::NonObject,
+        RefusalInput::MissingSource,
+        RefusalInput::WrongSource,
+        RefusalInput::UnknownTool,
+    ] {
+        refusal_then_native_close(NativeCloseTiming::DuringSuccessor, refusal).await;
+    }
+}
+
+async fn refusal_then_native_close(close_timing: NativeCloseTiming, refusal: RefusalInput) {
     // The schema decoder projects optional nulls; overlapping alternatives
     // must refuse this ambiguous input before native argument admission.
     let schema = harness::finalize::FunctionToolSchema::new(schema_refusal_parameters()).unwrap();
@@ -708,16 +803,26 @@ async fn schema_refusal_then_native_close(close_timing: NativeCloseTiming) {
     let (actor, task) = exomonad_actor::spawn_local_actor(None, AdmissionSentinel)
         .await
         .unwrap();
-    let tools = vec![HostedTool::Function(exomonad_tool::ToolDeclaration {
-        schedule: exomonad_tool::ToolScheduling::BeforeNextInference,
-        implementation: Default::default(),
-        effect_keys: Vec::new(),
-        name: "lookup".into(),
-        description: "object input".into(),
-        input_schema: schema_refusal_parameters(),
-        output_schema: None,
-        kind: exomonad_tool::ToolKind::Call,
-    })];
+    let tools = vec![
+        HostedTool::Text(exomonad_tool::TextToolDeclaration {
+            name: "notebook".into(),
+            description: "Haskell input".into(),
+            input_field: "source".into(),
+            schedule: exomonad_tool::ToolScheduling::Concurrent,
+            implementation: exomonad_tool::ToolImplementation::HaskellCell,
+            effect_keys: Vec::new(),
+        }),
+        HostedTool::Function(exomonad_tool::ToolDeclaration {
+            schedule: exomonad_tool::ToolScheduling::ContextOrdered,
+            implementation: Default::default(),
+            effect_keys: Vec::new(),
+            name: "lookup".into(),
+            description: "object input".into(),
+            input_schema: schema_refusal_parameters(),
+            output_schema: None,
+            kind: exomonad_tool::ToolKind::Call,
+        }),
+    ];
     let native_policy: Arc<dyn ResidentToolEndpoint> = Arc::new(
         exomonad_actor::ResidentInteractivePolicy::local_with_tools(actor.clone(), tools),
     );
@@ -760,6 +865,7 @@ async fn schema_refusal_then_native_close(close_timing: NativeCloseTiming) {
                 close_timing,
                 calls: calls.clone(),
                 successor,
+                refusal,
             },
             scheduler.clone(),
             harness::engine::EngineConfig {

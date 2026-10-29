@@ -997,7 +997,7 @@ impl ActorWorkbenchSource {
             if sync_effects_supported(supported_effects) {
                 "Tidepool.Agent.Contract.defaultWorkbenchSpec".into()
             } else {
-                "Tidepool.Agent.Contract.defaultAsyncWorkbenchSpec".into()
+                "Tidepool.Agent.Contract.defaultConcurrentWorkbenchSpec".into()
             }
         });
         let mut imports = SourceImports::default();
@@ -28884,7 +28884,7 @@ let execution = Arc::new(execution);
             let installation =
                 crate::agent_spec::installation_expression("QuotedAgentSpec.agentSpec", &[]);
             let dispatcher_effects = format!(
-                "(Tidepool.Effects.Core.AgentTools ': Tidepool.Agent.Contract.SyncEffects {})",
+                "(Tidepool.Effects.Core.AgentTools ': Tidepool.Agent.Contract.ContextOrderedEffects {})",
                 installation.effect_row,
             );
             let mut imports = source.config.workbench_imports.clone();

@@ -5,5 +5,5 @@ import Tidepool.Agent.ToolEffects (ToolSchedule (..))
 import Tidepool.Effects.Core (ContextReadWrite)
 
 -- Even an enclosing superset cannot authorize an async notebook profile.
-invalid :: HaskellTool 'Asynchronous '[ContextReadWrite] '[ContextReadWrite]
+invalid :: HaskellTool 'Concurrent '[ContextReadWrite] '[ContextReadWrite]
 invalid = haskellTool "Invalid async context notebook"

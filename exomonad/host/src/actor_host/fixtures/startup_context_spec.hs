@@ -20,13 +20,13 @@ import qualified Tidepool.Effects as E
 
 data StartupTools effects mode = StartupTools
   { haskell :: mode :- HaskellCell effects
-  , haskellSync :: mode :- Sync (HaskellCell (SyncEffects effects))
+  , haskellSync :: mode :- Sync (HaskellCell (ContextOrderedEffects effects))
   } deriving Generic
 
 startupWorkbenchSpec
   :: forall effects.
-     ( KnownToolEffects effects, AsyncEffects effects
-     , Subset effects (SyncEffects effects)
+     ( KnownToolEffects effects, ConcurrentEffects effects
+     , Subset effects (ContextOrderedEffects effects)
      )
   => AgentSpec (StartupTools effects) effects
 startupWorkbenchSpec = defaultSpec
@@ -38,8 +38,8 @@ startupWorkbenchSpec = defaultSpec
 
 agentSpec
   :: forall effects.
-     ( KnownToolEffects effects, AsyncEffects effects
-     , Subset effects (SyncEffects effects)
+     ( KnownToolEffects effects, ConcurrentEffects effects
+     , Subset effects (ContextOrderedEffects effects)
      , Members '[FsRead, FsWrite, Jev] effects
      )
   => AgentSpec (StartupTools effects) effects
@@ -77,13 +77,13 @@ prepare input = do
 
 emptySpec
   :: forall effects.
-     (KnownToolEffects effects, AsyncEffects effects, Subset effects (SyncEffects effects))
+     (KnownToolEffects effects, ConcurrentEffects effects, Subset effects (ContextOrderedEffects effects))
   => AgentSpec (StartupTools effects) effects
 emptySpec = (startupWorkbenchSpec @effects)
   { initialContext = Just (const (pure emptyContext)) }
 
 absentSpec
   :: forall effects.
-     (KnownToolEffects effects, AsyncEffects effects, Subset effects (SyncEffects effects))
+     (KnownToolEffects effects, ConcurrentEffects effects, Subset effects (ContextOrderedEffects effects))
   => AgentSpec (StartupTools effects) effects
 absentSpec = startupWorkbenchSpec @effects

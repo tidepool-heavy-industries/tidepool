@@ -97,21 +97,21 @@ impl SurfaceChange {
 
 fn kind_of(tool: &HostedTool) -> ToolKind {
     match tool {
-        HostedTool::Custom(_) => ToolKind::Raw,
+        HostedTool::Text(_) => ToolKind::Raw,
         HostedTool::Function(declaration) => declaration.kind,
     }
 }
 
 fn input_schema(tool: &HostedTool) -> Option<&serde_json::Value> {
     match tool {
-        HostedTool::Custom(_) => None,
+        HostedTool::Text(_) => None,
         HostedTool::Function(declaration) => Some(&declaration.input_schema),
     }
 }
 
 fn output_schema(tool: &HostedTool) -> Option<&serde_json::Value> {
     match tool {
-        HostedTool::Custom(_) => None,
+        HostedTool::Text(_) => None,
         HostedTool::Function(declaration) => declaration.output_schema.as_ref(),
     }
 }
@@ -133,6 +133,11 @@ fn renders_differently(
 
 fn compare_one(active: &HostedTool, candidate: &HostedTool) -> Vec<ToolField> {
     let mut fields = Vec::new();
+    if let (HostedTool::Text(active), HostedTool::Text(candidate)) = (active, candidate) {
+        if active.input_field != candidate.input_field {
+            fields.push(ToolField::InputSchema);
+        }
+    }
     if active.description() != candidate.description() {
         fields.push(ToolField::Description);
     }
@@ -225,7 +230,7 @@ mod properties;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CustomToolDeclaration, ToolDeclaration};
+    use crate::{TextToolDeclaration, ToolDeclaration};
 
     fn function(name: &str, description: &str, input: serde_json::Value) -> HostedTool {
         HostedTool::Function(ToolDeclaration {
@@ -247,7 +252,8 @@ mod tests {
                 "Run the check",
                 serde_json::json!({"type": "object"}),
             ),
-            HostedTool::Custom(CustomToolDeclaration {
+            HostedTool::Text(TextToolDeclaration {
+                input_field: "text".into(),
                 schedule: Default::default(),
                 implementation: Default::default(),
                 effect_keys: Vec::new(),
@@ -258,13 +264,30 @@ mod tests {
     }
 
     #[test]
+    fn text_input_field_changes_refuse_reload() {
+        let active = surface();
+        let mut candidate = surface();
+        let HostedTool::Text(tool) = &mut candidate[1] else {
+            unreachable!()
+        };
+        tool.input_field = "source".into();
+        assert_eq!(
+            compare_surfaces(&active, &candidate),
+            vec![SurfaceChange::Changed {
+                name: "bash".into(),
+                fields: vec![ToolField::InputSchema],
+            }]
+        );
+    }
+
+    #[test]
     fn invocation_contract_changes_refuse_reload() {
         let active = surface();
         let mut candidate = surface();
-        let HostedTool::Custom(tool) = &mut candidate[1] else {
+        let HostedTool::Text(tool) = &mut candidate[1] else {
             unreachable!()
         };
-        tool.schedule = crate::ToolScheduling::BeforeNextInference;
+        tool.schedule = crate::ToolScheduling::ContextOrdered;
         tool.implementation = crate::ToolImplementation::HaskellCell;
         tool.effect_keys = vec![crate::ToolEffectKey::ContextReadWrite];
         assert_eq!(

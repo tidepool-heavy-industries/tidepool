@@ -32,7 +32,7 @@ fn metadata_preflight_tracks_support_and_schema_histories() {
                     name: "research".into(), description: "Research".into(),
                     input_schema: if object { serde_json::json!({"type":"object","properties":{"question":{"type":"string"}},"required":["question"],"additionalProperties":false}) } else { serde_json::json!({"type":"string"}) },
                     output_schema: Some(serde_json::json!({"type":"string"})),
-                    kind: ToolKind::Call, schedule: ToolScheduling::BeforeNextInference,
+                    kind: ToolKind::Call, schedule: ToolScheduling::ContextOrdered,
                     implementation: ToolImplementation::ResidentHandler, effect_keys: keys,
                 };
                 let metadata = serde_json::json!({"tools":[tool],"slots":[],"slotEffectKeys":{}});

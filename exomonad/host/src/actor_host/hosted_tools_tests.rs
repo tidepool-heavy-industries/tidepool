@@ -59,8 +59,8 @@ async fn frozen_tools_dispatch_raw_and_structured_inputs_without_workbench_bindi
     .unwrap();
     assert_eq!(policy.tools().iter().map(HostedTool::name).collect::<Vec<_>>(),
         ["status", "haskell", "haskell_sync", "raw_echo", "repeat_text", "launch", "follow_process", "read_log"]);
-    assert!(matches!(&policy.tools()[1], HostedTool::Custom(_)));
-    assert!(matches!(&policy.tools()[2], HostedTool::Custom(_)));
+    assert!(matches!(&policy.tools()[1], HostedTool::Text(_)));
+    assert!(matches!(&policy.tools()[2], HostedTool::Text(_)));
     let call = |name: &str, arguments| {
         policy.dispatch_json_boxed(ToolInvocation {
             context: None,

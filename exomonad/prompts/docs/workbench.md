@@ -40,15 +40,15 @@ captures retain their independent ownership. The unexecuted suffix is marked not
 run. Publication that already committed survives later cleanup trouble; inspect
 the publication and effect receipts before deciding whether to submit new intent.
 
-The `haskell` tool schedules cells asynchronously by default, and an
-asynchronous-only host may expose no synchronous alternative. When a typed
-agent spec declares a synchronous notebook such as `haskell_sync`, that cell
-waits for completion before its caller continues to the next inference. The
-default notebooks share the same effects; the spec can declare separate effect
-profiles. The pause applies to that caller; independently owned work follows its own
-lifecycle. Only an explicit synchronous profile can include
-`ContextReadWrite`, which provides context
-editing, `setNextModel`, and `setNextReasoning`.
+The `haskell` tool runs cells concurrently with the actor's other work. Every
+model tool call returns its actual result before the next inference. To continue
+while longer work runs, start a command job or a typed actor request and retain
+its handle for later observation. Independent work keeps its own lifecycle.
+
+A spec may also declare `haskell_sync`, which uses the context-ordered profile.
+The default notebooks share the same effects; a spec can select separate effect
+profiles. Only a context-ordered profile can include `ContextReadWrite`, which
+provides context editing, `setNextModel`, and `setNextReasoning`.
 
 An accepted context batch and explicit next-model/effort choices in a synchronous
 cell commit together only when the whole cell succeeds. A terminal transaction

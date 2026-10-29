@@ -26,7 +26,7 @@ data BrowserTools effects mode = BrowserTools
 
 agentSpec
   :: forall effects.
-     (KnownToolEffects effects, AsyncEffects effects)
+     (KnownToolEffects effects, ConcurrentEffects effects)
   => AgentSpec (BrowserTools effects) effects
 agentSpec = defaultSpec
   { specTools = BrowserTools

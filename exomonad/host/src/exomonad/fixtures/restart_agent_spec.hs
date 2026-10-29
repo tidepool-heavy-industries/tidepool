@@ -12,8 +12,8 @@ import qualified Tidepool.Effects.Authored as Files
 import Tidepool.Duration (seconds)
 agentSpec
   :: forall effects.
-     ( KnownToolEffects effects, AsyncEffects effects
-     , Subset effects (SyncEffects effects), Members '[FsRead, FsWrite, Sleep] effects)
+     ( KnownToolEffects effects, ConcurrentEffects effects
+     , Subset effects (ContextOrderedEffects effects), Members '[FsRead, FsWrite, Sleep] effects)
   => AgentSpec (WorkbenchTools effects) effects
 agentSpec = (defaultWorkbenchSpec @effects)
   { initialContext = Just (\_ -> do

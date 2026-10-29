@@ -23,11 +23,11 @@ let selectedLeaf :: Actor.ActorDefinition () Maybe Int
               leaf <- Actor.startActor selectedLeaf ()
               leafExit <- Actor.awaitExit leaf
               wider <- Spawn.spawnSubagent (Spawn.FreshCtx "refused wider child") Spawn.SameDir
-                (Spawn.defaultSpawnOptions currentModel (Contract.defaultAsyncWorkbenchSpec @'[Replies, Commands]))
+                (Spawn.defaultSpawnOptions currentModel (Contract.defaultConcurrentWorkbenchSpec @'[Replies, Commands]))
               duplicate <- Spawn.spawnSubagent (Spawn.FreshCtx "refused duplicate child") Spawn.SameDir
-                (Spawn.defaultSpawnOptions currentModel (Contract.defaultAsyncWorkbenchSpec @'[Replies, Replies]))
+                (Spawn.defaultSpawnOptions currentModel (Contract.defaultConcurrentWorkbenchSpec @'[Replies, Replies]))
               native <- Spawn.spawnSubagent (Spawn.FreshCtx "accepted subset child") Spawn.SameDir
-                (Spawn.defaultSpawnOptions currentModel (Contract.defaultAsyncWorkbenchSpec @'[Replies]))
+                (Spawn.defaultSpawnOptions currentModel (Contract.defaultConcurrentWorkbenchSpec @'[Replies]))
               worker <- case native of
                 Left failure -> error (tshow failure)
                 Right admitted -> pure admitted

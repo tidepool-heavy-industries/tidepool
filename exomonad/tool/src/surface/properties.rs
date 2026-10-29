@@ -78,9 +78,9 @@ impl Record {
             },
             kind: kinds[usize::from(seed.kind)],
             schedule: if seed.before_inference {
-                ToolScheduling::BeforeNextInference
+                ToolScheduling::ContextOrdered
             } else {
-                ToolScheduling::Async
+                ToolScheduling::Concurrent
             },
             implementation: if seed.haskell {
                 ToolImplementation::HaskellCell
@@ -278,7 +278,7 @@ fn expected_fields(a: &Seed, b: &Seed) -> Vec<u8> {
         a.before_inference != b.before_inference,
         a.haskell != b.haskell,
         a.effects != b.effects,
-        input_a != input_b,
+        input_a != input_b || (raw_a && raw_b && a.haskell != b.haskell),
         output_a != output_b,
     ]
     .into_iter()
@@ -375,7 +375,7 @@ fn hosted(rows: &[Record]) -> Result<Vec<HostedTool>, TestCaseError> {
             prop_assert_eq!(declaration.input_schema["type"].as_str(), Some("object"));
             let tool = HostedTool::try_from(declaration)
                 .map_err(|error| TestCaseError::fail(error.to_string()))?;
-            prop_assert_eq!(matches!(tool, HostedTool::Custom(_)), row.seed.kind == 1);
+            prop_assert_eq!(matches!(tool, HostedTool::Text(_)), row.seed.kind == 1);
             Ok(tool)
         })
         .collect()

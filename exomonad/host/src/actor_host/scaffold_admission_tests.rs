@@ -261,13 +261,13 @@ async fn freshly_scaffolded_agent_spec_installs_notebook_and_workspace_tools() {
     round.finish();
 
     for (name, schedule) in [
-        ("haskell", ToolScheduling::Async),
-        ("haskell_sync", ToolScheduling::BeforeNextInference),
+        ("haskell", ToolScheduling::Concurrent),
+        ("haskell_sync", ToolScheduling::ContextOrdered),
     ] {
         let matching: Vec<_> = tools.iter().filter(|tool| tool.name() == name).collect();
         assert_eq!(matching.len(), 1, "expected one {name}: {tools:?}");
         let tool = matching[0];
-        assert!(matches!(tool, HostedTool::Custom(_)), "{tool:?}");
+        assert!(matches!(tool, HostedTool::Text(_)), "{tool:?}");
         assert_eq!(tool.implementation(), ToolImplementation::HaskellCell);
         assert_eq!(tool.scheduling(), schedule);
         for effect in [
@@ -294,7 +294,7 @@ async fn freshly_scaffolded_agent_spec_installs_notebook_and_workspace_tools() {
         );
     }
     let reload = tools.iter().find(|tool| tool.name() == "reload").unwrap();
-    assert_eq!(reload.scheduling(), ToolScheduling::BeforeNextInference);
+    assert_eq!(reload.scheduling(), ToolScheduling::ContextOrdered);
     })).await;
 }
 

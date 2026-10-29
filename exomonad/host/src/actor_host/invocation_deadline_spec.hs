@@ -26,7 +26,7 @@ data LifetimeTools effects mode = LifetimeTools
   }
   deriving Generic
 
-agentSpec :: (KnownToolEffects effects, AsyncEffects effects, Member AgentLaunch effects, Member (SpawnAgent Models.PrimaryModelFamily) effects, Member Cmd.Commands effects)
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member AgentLaunch effects, Member (SpawnAgent Models.PrimaryModelFamily) effects, Member Cmd.Commands effects)
           => AgentSpec (LifetimeTools effects) effects
 agentSpec = defaultSpec
   { specTools = LifetimeTools

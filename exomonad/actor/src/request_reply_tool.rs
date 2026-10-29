@@ -321,7 +321,7 @@ mod tests {
             input_schema: json!({"type":"object","properties":{"result":{"type":"string"}},"required":["result"],"additionalProperties":false}),
             output_schema: None,
             kind: ToolKind::Call,
-            schedule: ToolScheduling::BeforeNextInference,
+            schedule: ToolScheduling::ContextOrdered,
             implementation: ToolImplementation::ResidentHandler,
             effect_keys: keys.clone(),
         };

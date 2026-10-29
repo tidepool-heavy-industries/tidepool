@@ -65,7 +65,7 @@ module Tidepool.Agent.Contract
   , HaskellTool
   , haskellTool
   , HaskellTools (..)
-  , AsyncHaskellTools
+  , ConcurrentHaskellTools
   , haskellTools
   , WorkbenchTools (WorkbenchTools)
   , ReloadInput (..)
@@ -78,13 +78,13 @@ module Tidepool.Agent.Contract
   , reloadHandler
   , reloadPresenter
   , standardReload
-  , asyncHaskellTools
+  , concurrentHaskellTools
   , defaultWorkbenchSpec
-  , defaultAsyncWorkbenchSpec
-  , SyncEffects
-  , raiseSync
+  , defaultConcurrentWorkbenchSpec
+  , ContextOrderedEffects
+  , raiseContextOrdered
   , KnownToolEffects
-  , AsyncEffects
+  , ConcurrentEffects
   , Subset
   , ToolSchedule (..)
   , ToolImplementation (..)
@@ -169,7 +169,7 @@ import Tidepool.Agent.ToolEffects
 -- | A request\/response endpoint.
 data Call input output
 
--- | A native custom tool receiving literal text, with bounded text presentation.
+-- | A text handler receiving one declared string field, with bounded text presentation.
 data RawCall output
 
 -- | A fire-and-forget endpoint. Hosted fields require presented unit-output
@@ -201,8 +201,8 @@ type family mode :- endpoint where
   AsServerT (Eff base) :- Sync (Call input output) = Presented (SyncTool 'CallKind base input output)
   AsServerT (Eff base) :- Sync (Notify input) = Presented (SyncTool 'NotifyKind base input ())
   AsServerT (Eff base) :- Sync (RawCall output) = Presented (SyncRawTool base output)
-  AsServerT (Eff base) :- HaskellCell effects = HaskellTool 'Asynchronous effects base
-  AsServerT (Eff base) :- Sync (HaskellCell effects) = HaskellTool 'BeforeNextInference effects base
+  AsServerT (Eff base) :- HaskellCell effects = HaskellTool 'Concurrent effects base
+  AsServerT (Eff base) :- Sync (HaskellCell effects) = HaskellTool 'ContextOrdered effects base
   AsServerT m :- RawCall output = Presented (RawTool m output)
   AsActorT m state exit :- RawCall output = RawTool m output
   AsServerT m :- Call input output = Presented (Tool 'CallKind m input output)
@@ -296,17 +296,17 @@ presentDisplay = renderToolOutput
 
 -- | A precompiled handler in the canonical synchronous row.
 type role SyncTool nominal nominal representational nominal
-data SyncTool (kind :: ToolKind) base input output = SyncTool Text (input -> Eff (SyncEffects base) output)
+data SyncTool (kind :: ToolKind) base input output = SyncTool Text (input -> Eff (ContextOrderedEffects base) output)
 
-data SyncRawTool base output = SyncRawTool Text (Text -> Eff (SyncEffects base) output)
+data SyncRawTool base output = SyncRawTool Text (Text -> Eff (ContextOrderedEffects base) output)
 
-syncTool :: Text -> (input -> Eff (SyncEffects base) output) -> SyncTool 'CallKind base input output
+syncTool :: Text -> (input -> Eff (ContextOrderedEffects base) output) -> SyncTool 'CallKind base input output
 syncTool = SyncTool
 
-syncNotify :: Text -> (input -> Eff (SyncEffects base) ()) -> SyncTool 'NotifyKind base input ()
+syncNotify :: Text -> (input -> Eff (ContextOrderedEffects base) ()) -> SyncTool 'NotifyKind base input ()
 syncNotify = SyncTool
 
-syncRawTool :: Text -> (Text -> Eff (SyncEffects base) output) -> SyncRawTool base output
+syncRawTool :: Text -> (Text -> Eff (ContextOrderedEffects base) output) -> SyncRawTool base output
 syncRawTool description run = SyncRawTool description run
 
 -- The constructor retains a checked profile, not an executable handler.
@@ -326,24 +326,24 @@ haskellCellDescription :: Text
 haskellCellDescription =
   "Run raw Haskell in this actor's persistent notebook. Compose Kleisli arrows, optics and closures; define local types for agent RPC and control languages, and record actors to interpret them with state, events and Jev-selected continuations. Cells accept declarations, let bindings, effectful <- bindings and expressions. Values persist without automatic rendering; use display value for bounded output. The whole cell typechecks before execution; success publishes declarations and bindings together. Failure before publication installs no names; completed effects remain, so inspect receipts before retrying. Column-1 boundaries split units; keep respond value on one line with nothing after it. When the notebook admits Introspection, use qualified Tidepool.Introspection.info or typeOf for signatures; use doc workbench for composition and cell rules, since doc queries are not Haskell."
 
-asyncHaskellDescription :: Text
-asyncHaskellDescription =
-  "Schedule a cell asynchronously; the next inference need not wait for completion. " <> haskellCellDescription
+concurrentHaskellDescription :: Text
+concurrentHaskellDescription =
+  "Run a cell concurrently with the actor's other work. This model call receives its result before the next inference. " <> haskellCellDescription
 
-syncHaskellDescription :: Text
-syncHaskellDescription =
+contextOrderedHaskellDescription :: Text
+contextOrderedHaskellDescription =
   "Wait for the cell to settle before this actor's next inference. Shares haskell's effects and scope; this endpoint alone grants no context-editing authority. " <> haskellCellDescription
 
 -- | Notebook tools for a host without context-transaction support.
-data AsyncHaskellTools effects mode = AsyncHaskellTools
+data ConcurrentHaskellTools effects mode = ConcurrentHaskellTools
   { haskell :: mode :- HaskellCell effects
   } deriving (Generic)
 
-asyncHaskellTools
-  :: forall effects. (KnownToolEffects effects, AsyncEffects effects)
-  => AsyncHaskellTools effects (AsServerT (Eff effects))
-asyncHaskellTools = AsyncHaskellTools
-  { haskell = HaskellTool asyncHaskellDescription
+concurrentHaskellTools
+  :: forall effects. (KnownToolEffects effects, ConcurrentEffects effects)
+  => ConcurrentHaskellTools effects (AsServerT (Eff effects))
+concurrentHaskellTools = ConcurrentHaskellTools
+  { haskell = HaskellTool concurrentHaskellDescription
   }
 
 -- | Both notebooks use the same effects and resident scope. The synchronous
@@ -354,11 +354,11 @@ data HaskellTools effects mode = HaskellTools
   } deriving (Generic)
 
 haskellTools
-  :: forall effects. (KnownToolEffects effects, AsyncEffects effects)
+  :: forall effects. (KnownToolEffects effects, ConcurrentEffects effects)
   => HaskellTools effects (AsServerT (Eff effects))
 haskellTools = HaskellTools
-  { haskell = HaskellTool asyncHaskellDescription
-  , haskellSync = HaskellTool syncHaskellDescription
+  { haskell = HaskellTool concurrentHaskellDescription
+  , haskellSync = HaskellTool contextOrderedHaskellDescription
   }
 
 -- | An ordinary precompiled synchronous Call handler. Its authored field name
@@ -550,7 +550,7 @@ class LiftTool policy source target where
   liftTool :: Proxy policy -> source value -> target value
 
 instance LiftTool InRow m m where liftTool _ = id
-instance LiftTool (Installed base) (Eff base) (Eff (SyncEffects base)) where liftTool _ = raiseSync
+instance LiftTool (Installed base) (Eff base) (Eff (ContextOrderedEffects base)) where liftTool _ = raiseContextOrdered
 
 class GCompileTools policy (f :: Type -> Type) m result where
   gCompileEntries :: Proxy policy -> f a -> [ToolEntry m result]
@@ -597,7 +597,7 @@ instance
         , entryInputSchema = jsonSchema (Proxy :: Proxy input)
         , entryOutputSchema = jsonSchema (Proxy :: Proxy output)
         , entryKind = endpointKind (Proxy @kind)
-        , entrySchedule = Asynchronous
+        , entrySchedule = Concurrent
         , entryBody = HandlerBody $ \sv -> case fromJSON sv of
             Success input' -> Right (liftTool policy (presentResult <$> h input'))
             Error msg -> Left (InvalidToolInput (toSnakeCase fieldName) (T.pack msg))
@@ -620,7 +620,7 @@ instance
         , entryInputSchema = jsonSchema (Proxy :: Proxy Text)
         , entryOutputSchema = jsonSchema (Proxy :: Proxy output)
         , entryKind = RawKind
-        , entrySchedule = Asynchronous
+        , entrySchedule = Concurrent
         , entryBody = HandlerBody $ \value -> case fromJSON value of
             Success input -> Right (liftTool policy (presentResult <$> h input))
             Error message -> Left (InvalidToolInput (toSnakeCase fieldName) (T.pack message))
@@ -632,11 +632,11 @@ instance
 
 instance
   (KnownEndpointKind kind, Selector s, FromJSON input, JsonSchema input, ToJSON output, JsonSchema output) =>
-  GCompileTools (Installed base) (M1 S s (K1 R (Presented (SyncTool kind base input output)))) (Eff (SyncEffects base)) ToolDispatchSuccess
+  GCompileTools (Installed base) (M1 S s (K1 R (Presented (SyncTool kind base input output)))) (Eff (ContextOrderedEffects base)) ToolDispatchSuccess
   where
   gCompileEntries _ (M1 (K1 (Presented (SyncTool desc run) present))) =
     [ (actorEntry fieldName (endpointKind (Proxy @kind)) desc (jsonSchema (Proxy @output)) (fmap presentResult . run))
-        { entrySchedule = BeforeNextInference }
+        { entrySchedule = ContextOrdered }
     ]
     where
       fieldName = T.pack (selName (M1 Proxy :: M1 S s Proxy ()))
@@ -644,11 +644,11 @@ instance
 
 instance
   (Selector s, ToJSON output, JsonSchema output) =>
-  GCompileTools (Installed base) (M1 S s (K1 R (Presented (SyncRawTool base output)))) (Eff (SyncEffects base)) ToolDispatchSuccess
+  GCompileTools (Installed base) (M1 S s (K1 R (Presented (SyncRawTool base output)))) (Eff (ContextOrderedEffects base)) ToolDispatchSuccess
   where
   gCompileEntries _ (M1 (K1 (Presented (SyncRawTool desc run) present))) =
     [ (actorEntry fieldName RawKind desc (jsonSchema (Proxy @output)) (fmap presentResult . run))
-        { entrySchedule = BeforeNextInference }
+        { entrySchedule = ContextOrdered }
     ]
     where
       fieldName = T.pack (selName (M1 Proxy :: M1 S s Proxy ()))
@@ -779,7 +779,7 @@ actorEntry fieldName kind desc outputSchema run =
     , entryInputSchema = jsonSchema (Proxy :: Proxy input)
     , entryOutputSchema = outputSchema
     , entryKind = kind
-    , entrySchedule = Asynchronous
+    , entrySchedule = Concurrent
     , entryBody = HandlerBody $ \sv -> case fromJSON sv of
         Success input' -> Right (run input')
         Error msg -> Left (InvalidToolInput (toSnakeCase fieldName) (T.pack msg))
@@ -803,15 +803,15 @@ type HasAgentApi tools m =
 -- runs in the superset so async handlers can be raised and sync handlers reused.
 type HasInstalledAgentApi tools effects =
   ( Generic (tools (AsServerT (Eff effects)))
-  , GCompileTools (Installed effects) (Rep (tools (AsServerT (Eff effects)))) (Eff (SyncEffects effects)) ToolDispatchSuccess
+  , GCompileTools (Installed effects) (Rep (tools (AsServerT (Eff effects)))) (Eff (ContextOrderedEffects effects)) ToolDispatchSuccess
   )
 
 compileInstalledTools
   :: forall tools effects. HasInstalledAgentApi tools effects
   => tools (AsServerT (Eff effects))
-  -> Either ToolCompileError (CompiledTools (Eff (SyncEffects effects)))
+  -> Either ToolCompileError (CompiledTools (Eff (ContextOrderedEffects effects)))
 compileInstalledTools value = toCompiledTools <$> compileEntrySet
-  (gCompileEntries (Proxy @(Installed effects)) (from value) :: [ToolEntry (Eff (SyncEffects effects)) ToolDispatchSuccess])
+  (gCompileEntries (Proxy @(Installed effects)) (from value) :: [ToolEntry (Eff (ContextOrderedEffects effects)) ToolDispatchSuccess])
 
 type HasActorApi tools m state exit =
   ( Applicative m
@@ -900,8 +900,8 @@ declarationsToJson decls =
     ]
 
 scheduleText :: ToolSchedule -> Text
-scheduleText Asynchronous = "async"
-scheduleText BeforeNextInference = "before_next_inference"
+scheduleText Concurrent = "concurrent"
+scheduleText ContextOrdered = "context_ordered"
 
 implementationText :: ToolImplementation -> Text
 implementationText ResidentHandler = "resident_handler"
@@ -1090,15 +1090,15 @@ defaultSpec = AgentSpec {specTools = NoTools, afterTool = Nothing, initialContex
 -- | Built-in hosted policy when no workspace spec is supplied. Empty bounded
 -- model specs still use 'defaultSpec'.
 defaultWorkbenchSpec
-  :: (KnownToolEffects effects, AsyncEffects effects)
+  :: (KnownToolEffects effects, ConcurrentEffects effects)
   => AgentSpec (WorkbenchTools effects) effects
 defaultWorkbenchSpec = defaultSpec { specTools = WorkbenchTools haskellTools standardReload }
 
 -- | Hosted default when the runtime supplies only ordinary notebook effects.
-defaultAsyncWorkbenchSpec
-  :: (KnownToolEffects effects, AsyncEffects effects)
-  => AgentSpec (AsyncHaskellTools effects) effects
-defaultAsyncWorkbenchSpec = defaultSpec { specTools = asyncHaskellTools }
+defaultConcurrentWorkbenchSpec
+  :: (KnownToolEffects effects, ConcurrentEffects effects)
+  => AgentSpec (ConcurrentHaskellTools effects) effects
+defaultConcurrentWorkbenchSpec = defaultSpec { specTools = concurrentHaskellTools }
 
 -- | The entry index the retained dispatcher serves an ordinary tool call at.
 toolCallEntry :: Int
@@ -1114,7 +1114,7 @@ initialContextEntry = 2
 -- | One evaluated declaration set coupled to its exact retained dispatcher.
 -- Preparation evaluates schemas and metadata, never tool handlers or slots.
 data PreparedAgentSpec tools effects = PreparedAgentSpec
-  Value (Int -> Eff (AgentTools ': SyncEffects effects) Text)
+  Value (Int -> Eff (AgentTools ': ContextOrderedEffects effects) Text)
 
 type role PreparedAgentSpec nominal nominal
 
@@ -1122,7 +1122,7 @@ preparedAgentSpecMetadata :: PreparedAgentSpec tools effects -> Value
 preparedAgentSpecMetadata (PreparedAgentSpec metadata _) = metadata
 
 installPreparedSpec
-  :: PreparedAgentSpec tools effects -> Eff (AgentTools ': SyncEffects effects) ()
+  :: PreparedAgentSpec tools effects -> Eff (AgentTools ': ContextOrderedEffects effects) ()
 installPreparedSpec (PreparedAgentSpec metadata entry) = send (AgentToolsInstallWith metadata entry)
 
 -- | Install one spec: its declared tool surface and every slot it fills, from
@@ -1134,14 +1134,14 @@ installPreparedSpec (PreparedAgentSpec metadata entry) = send (AgentToolsInstall
 -- Entries 0, 1 and 2 retain the named-call, after-tool and initial-context
 -- protocols. Installed endpoints enter at their certified ordinal plus 3.
 installSpec
-  :: forall effects tools. (HasInstalledAgentApi tools effects, KnownToolEffects effects, AsyncEffects effects)
-  => AgentSpec tools effects -> Eff (AgentTools ': SyncEffects effects) ()
+  :: forall effects tools. (HasInstalledAgentApi tools effects, KnownToolEffects effects, ConcurrentEffects effects)
+  => AgentSpec tools effects -> Eff (AgentTools ': ContextOrderedEffects effects) ()
 installSpec spec = case prepareAgentSpec spec of
   Left problem -> error (T.unpack (renderToolCompileError problem))
   Right prepared -> installPreparedSpec prepared
 
 prepareAgentSpec
-  :: forall effects tools. (HasInstalledAgentApi tools effects, KnownToolEffects effects, AsyncEffects effects)
+  :: forall effects tools. (HasInstalledAgentApi tools effects, KnownToolEffects effects, ConcurrentEffects effects)
   => AgentSpec tools effects -> Either ToolCompileError (PreparedAgentSpec tools effects)
 prepareAgentSpec spec = case compileInstalledTools (specTools spec) of
   Left problem -> Left problem
@@ -1160,12 +1160,12 @@ prepareAgentSpec spec = case compileInstalledTools (specTools spec) of
       resolvedProfile declaration = case dtdEffectKeys declaration of
         Just _ -> declaration
         Nothing -> declaration { dtdEffectKeys = Just $ case dtdSchedule declaration of
-          Asynchronous -> toolEffectNames (Proxy @effects)
-          BeforeNextInference -> toolEffectNames (Proxy @(SyncEffects effects)) }
+          Concurrent -> toolEffectNames (Proxy @effects)
+          ContextOrdered -> toolEffectNames (Proxy @(ContextOrderedEffects effects)) }
       slots = maybe [] (const ["afterTool"]) (afterTool spec)
         ++ maybe [] (const ["initialContext"]) (initialContext spec)
 
-      entry :: Int -> Eff (AgentTools ': SyncEffects effects) Text
+      entry :: Int -> Eff (AgentTools ': ContextOrderedEffects effects) Text
       entry index
         | index == afterToolEntry = runAfterTool (afterTool spec)
         | index == initialContextEntry = runInitialContext (initialContext spec)
@@ -1177,26 +1177,26 @@ prepareAgentSpec spec = case compileInstalledTools (specTools spec) of
 
       runInitialContext
         :: Maybe (StartupInput -> Eff effects ContextSeed)
-        -> Eff (AgentTools ': SyncEffects effects) Text
+        -> Eff (AgentTools ': ContextOrderedEffects effects) Text
       runInitialContext Nothing = error "uninstalled initial-context slot"
       runInitialContext (Just slot) = do
         (_, payload) <- send AgentToolsInputWith
         case fromJSON payload of
           Error message -> error ("initial-context slot input: " ++ message)
           Success startup -> do
-            seed <- raise (raiseSync (slot startup))
+            seed <- raise (raiseContextOrdered (slot startup))
             pure (encodeValue (object
               ["status" .= ("success" :: Text), "output" .= seed, "presentation" .= ("" :: Text)]))
 
       -- Publish semantics before the pure presenter is demanded. The native
       -- invocation retains this result before resuming the same continuation.
-      publishResult :: Either ToolDispatchError ToolDispatchSuccess -> Eff (AgentTools ': SyncEffects effects) Text
+      publishResult :: Either ToolDispatchError ToolDispatchSuccess -> Eff (AgentTools ': ContextOrderedEffects effects) Text
       publishResult (Left problem) = pure (encodeValue (refusalReply problem))
       publishResult (Right (ToolDispatchSuccess output presentation)) = do
         send (AgentToolsPublishResultWith (encodeValue output))
         pure (encodeValue (object ["status" .= ("success" :: Text), "presentation" .= presentation]))
 
-      runToolCall :: CompiledTools (Eff (SyncEffects effects)) -> Eff (AgentTools ': SyncEffects effects) Text
+      runToolCall :: CompiledTools (Eff (ContextOrderedEffects effects)) -> Eff (AgentTools ': ContextOrderedEffects effects) Text
       runToolCall tooling = do
         (name, arguments) <- send AgentToolsInputWith
         result <- raise (dispatch tooling name arguments)
@@ -1207,7 +1207,7 @@ prepareAgentSpec spec = case compileInstalledTools (specTools spec) of
       -- slot itself would have produced.
       runAfterTool
         :: Maybe (ToolCall -> ToolResult -> Eff effects Annotation)
-        -> Eff (AgentTools ': SyncEffects effects) Text
+        -> Eff (AgentTools ': ContextOrderedEffects effects) Text
       runAfterTool Nothing = pure (renderAnnotation NoAnnotation)
       runAfterTool (Just slot) = do
         (_, payload) <- send AgentToolsInputWith
@@ -1215,7 +1215,7 @@ prepareAgentSpec spec = case compileInstalledTools (specTools spec) of
           Error message ->
             pure (renderAnnotation (Abstained (T.pack ("after-tool slot input: " ++ message))))
           Success (AfterToolInput call result) ->
-            renderAnnotation <$> raise (raiseSync (slot call result))
+            renderAnnotation <$> raise (raiseContextOrdered (slot call result))
 
 -- The runtime boundary keeps typed refusal distinct from authored output.
 toolDispatchReply :: Either ToolDispatchError ToolDispatchSuccess -> Value

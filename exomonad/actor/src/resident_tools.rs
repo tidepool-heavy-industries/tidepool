@@ -1979,7 +1979,7 @@ mod tests {
         );
         let tools = project_local_resident_tools(&[valid, raw]).unwrap();
         assert!(matches!(tools[0], HostedTool::Function(_)));
-        assert!(matches!(tools[1], HostedTool::Custom(_)));
+        assert!(matches!(tools[1], HostedTool::Text(_)));
         assert!(tools[0].accepts(&exomonad_tool::ToolArguments::Structured(
             serde_json::json!({})
         )));

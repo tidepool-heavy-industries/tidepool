@@ -7,7 +7,7 @@ import Control.Monad.Freer (Eff, interpret, run)
 import Data.Either (isRight)
 import Data.List (isInfixOf)
 import Numeric.Natural (Natural)
-import Tidepool.Agent.Contract (AgentSpec, AsyncHaskellTools, defaultAsyncWorkbenchSpec)
+import Tidepool.Agent.Contract (AgentSpec, ConcurrentHaskellTools, defaultConcurrentWorkbenchSpec)
 import qualified Tidepool.Actors.Spawn as Spawn
 import qualified Tidepool.Model.Selection as Model
 import qualified Tidepool.Duration as Duration
@@ -35,7 +35,7 @@ probeWire expected requested = case run (interpret host (interpret admin admissi
   where
     options = (Spawn.defaultSpawnOptions
       (Model.openAI "test-catalog" "primary" (Model.OpenAIOptions Model.OpenAILow))
-      (defaultAsyncWorkbenchSpec :: AgentSpec (AsyncHaskellTools '[]) '[]))
+      (defaultConcurrentWorkbenchSpec :: AgentSpec (ConcurrentHaskellTools '[]) '[]))
       { Spawn.spawnLimits = requested }
     admission = Spawn.spawnSubagent (Spawn.FreshCtx "idle") Spawn.SameDir options
     admin :: Core.AgentLaunch a -> Eff '[Core.SpawnAgent Core.OpenAI] a

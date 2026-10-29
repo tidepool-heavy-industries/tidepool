@@ -13,34 +13,34 @@
 -- | Notebook effect profiles. Invocation-only effects have tool witnesses,
 -- while the actor row's witnesses continue to describe delegable effects.
 module Tidepool.Agent.ToolEffects
-  ( SyncEffects, raiseSync, KnownToolEffects, toolEffectNames, AsyncEffects, Subset
+  ( ContextOrderedEffects, raiseContextOrdered, KnownToolEffects, toolEffectNames, ConcurrentEffects, Subset
   , ToolSchedule (..), KnownToolSchedule (toolSchedule), SupportedEffects, ValidToolProfile
   ) where
 
 import Data.Kind (Constraint, Type)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
-import Tidepool.Internal.ActorProfiles (AsyncEffects, SyncEffects, raiseSync)
+import Tidepool.Internal.ActorProfiles (ConcurrentEffects, ContextOrderedEffects, raiseContextOrdered)
 import qualified Tidepool.Internal.ActorProfiles as Catalogue
 import Tidepool.Effects.Row (Subset)
 
 
-data ToolSchedule = Asynchronous | BeforeNextInference
+data ToolSchedule = Concurrent | ContextOrdered
   deriving (Eq, Show)
 
 class KnownToolSchedule (schedule :: ToolSchedule) where
   toolSchedule :: Proxy schedule -> ToolSchedule
 
-instance KnownToolSchedule 'Asynchronous where toolSchedule _ = Asynchronous
-instance KnownToolSchedule 'BeforeNextInference where toolSchedule _ = BeforeNextInference
+instance KnownToolSchedule 'Concurrent where toolSchedule _ = Concurrent
+instance KnownToolSchedule 'ContextOrdered where toolSchedule _ = ContextOrdered
 
 type family SupportedEffects (schedule :: ToolSchedule) (base :: [Type -> Type]) where
-  SupportedEffects 'Asynchronous base = base
-  SupportedEffects 'BeforeNextInference base = SyncEffects base
+  SupportedEffects 'Concurrent base = base
+  SupportedEffects 'ContextOrdered base = ContextOrderedEffects base
 
 type family ValidToolProfile (schedule :: ToolSchedule) (effects :: [Type -> Type]) :: Constraint where
-  ValidToolProfile 'Asynchronous effects = AsyncEffects effects
-  ValidToolProfile 'BeforeNextInference effects = ()
+  ValidToolProfile 'Concurrent effects = ConcurrentEffects effects
+  ValidToolProfile 'ContextOrdered effects = ()
 
 class KnownToolEffects (effects :: [Type -> Type]) where
   toolEffectNames :: Proxy effects -> [Text]

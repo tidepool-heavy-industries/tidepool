@@ -23,7 +23,7 @@ import Jev.Tidepool ()
 import Tidepool.Actors.Exomonad
 import Tidepool.Agent.Context hiding (Model)
 import qualified Tidepool.Agent.Context as C
-import Tidepool.Agent.Contract (AgentSpec, HasInstalledAgentApi, KnownToolEffects, AsyncEffects)
+import Tidepool.Agent.Contract (AgentSpec, HasInstalledAgentApi, KnownToolEffects, ConcurrentEffects)
 import Tidepool.Effects.Core (ContextReadWrite, Jev)
 
 sharedFinding :: Text
@@ -90,7 +90,7 @@ data ContextDelegation
 
 delegateCuratedContext
   :: ( KnownFamily modelFamily, Member (ForkAgent modelFamily) effects, Member AgentLaunch effects, Member Replies effects
-     , KnownEffects childEffects, KnownToolEffects childEffects, AsyncEffects childEffects
+     , KnownEffects childEffects, KnownToolEffects childEffects, ConcurrentEffects childEffects
      , HasInstalledAgentApi tools childEffects
      )
   => Model modelFamily -> AgentSpec tools childEffects

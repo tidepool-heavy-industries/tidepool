@@ -506,7 +506,7 @@ async fn scaffolded_selected_coding_child_preserves_workspace_input_and_effect_r
             assert_eq!(
                 actual_effects,
                 supplied_effects,
-                "the synchronous notebook exposes SyncEffects of the supplied narrow base"
+                "the synchronous notebook exposes ContextOrderedEffects of the supplied narrow base"
             );
             assert!(!child_notebook
                 .effect_keys()

@@ -14,13 +14,13 @@ pub use effects::{
 };
 pub use public_profiles::DEFAULT_ACTOR_EFFECTS;
 
-/// When this invocation must settle relative to the caller's next inference.
+/// Actor execution and context-effect profile; provider result delivery is independent.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolScheduling {
     #[default]
-    Async,
-    BeforeNextInference,
+    Concurrent,
+    ContextOrdered,
 }
 
 /// The installed implementation that receives this tool's input.
@@ -54,10 +54,10 @@ pub struct ToolDeclaration {
 /// Scheduling and implementation cannot be changed independently after admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointExecution {
-    ResidentAsync(ResidentInput),
-    ResidentSync(ResidentInput),
-    HaskellAsync,
-    HaskellSync,
+    ResidentConcurrent(ResidentInput),
+    ResidentContextOrdered(ResidentInput),
+    HaskellConcurrent,
+    HaskellContextOrdered,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,20 +92,20 @@ impl EndpointPlan {
             }
         };
         let execution = match (declaration.implementation, declaration.schedule, input) {
-            (ToolImplementation::ResidentHandler, ToolScheduling::Async, input) => {
-                EndpointExecution::ResidentAsync(input)
+            (ToolImplementation::ResidentHandler, ToolScheduling::Concurrent, input) => {
+                EndpointExecution::ResidentConcurrent(input)
             }
-            (ToolImplementation::ResidentHandler, ToolScheduling::BeforeNextInference, input) => {
-                EndpointExecution::ResidentSync(input)
+            (ToolImplementation::ResidentHandler, ToolScheduling::ContextOrdered, input) => {
+                EndpointExecution::ResidentContextOrdered(input)
             }
-            (ToolImplementation::HaskellCell, ToolScheduling::Async, ResidentInput::Raw) => {
-                EndpointExecution::HaskellAsync
+            (ToolImplementation::HaskellCell, ToolScheduling::Concurrent, ResidentInput::Raw) => {
+                EndpointExecution::HaskellConcurrent
             }
             (
                 ToolImplementation::HaskellCell,
-                ToolScheduling::BeforeNextInference,
+                ToolScheduling::ContextOrdered,
                 ResidentInput::Raw,
-            ) => EndpointExecution::HaskellSync,
+            ) => EndpointExecution::HaskellContextOrdered,
             (ToolImplementation::HaskellCell, _, _) => {
                 return Err(ToolDeclarationError::UnsupportedEndpoint {
                     name: declaration.name,
@@ -117,7 +117,7 @@ impl EndpointPlan {
             .effect_keys
             .iter()
             .any(|key| key.nominal_identity().is_none() || !seen.insert(*key))
-            || (declaration.schedule == ToolScheduling::Async
+            || (declaration.schedule == ToolScheduling::Concurrent
                 && declaration
                     .effect_keys
                     .iter()
@@ -150,22 +150,27 @@ impl EndpointPlan {
 
     pub fn surface(&self) -> HostedTool {
         let implementation = match self.execution {
-            EndpointExecution::ResidentAsync(_) | EndpointExecution::ResidentSync(_) => {
-                ToolImplementation::ResidentHandler
-            }
-            EndpointExecution::HaskellAsync | EndpointExecution::HaskellSync => {
+            EndpointExecution::ResidentConcurrent(_)
+            | EndpointExecution::ResidentContextOrdered(_) => ToolImplementation::ResidentHandler,
+            EndpointExecution::HaskellConcurrent | EndpointExecution::HaskellContextOrdered => {
                 ToolImplementation::HaskellCell
             }
         };
         let kind = match self.execution {
-            EndpointExecution::ResidentAsync(ResidentInput::Call)
-            | EndpointExecution::ResidentSync(ResidentInput::Call) => ToolKind::Call,
-            EndpointExecution::ResidentAsync(ResidentInput::Notify)
-            | EndpointExecution::ResidentSync(ResidentInput::Notify) => ToolKind::Notify,
+            EndpointExecution::ResidentConcurrent(ResidentInput::Call)
+            | EndpointExecution::ResidentContextOrdered(ResidentInput::Call) => ToolKind::Call,
+            EndpointExecution::ResidentConcurrent(ResidentInput::Notify)
+            | EndpointExecution::ResidentContextOrdered(ResidentInput::Notify) => ToolKind::Notify,
             _ => ToolKind::Raw,
         };
         if kind == ToolKind::Raw {
-            HostedTool::Custom(CustomToolDeclaration {
+            HostedTool::Text(TextToolDeclaration {
+                input_field: if implementation == ToolImplementation::HaskellCell {
+                    "source"
+                } else {
+                    "text"
+                }
+                .into(),
                 name: self.name.clone(),
                 description: self.description.clone(),
                 implementation,
@@ -196,12 +201,11 @@ impl EndpointPlan {
     }
     pub fn scheduling(&self) -> ToolScheduling {
         match self.execution {
-            EndpointExecution::ResidentAsync(_) | EndpointExecution::HaskellAsync => {
-                ToolScheduling::Async
+            EndpointExecution::ResidentConcurrent(_) | EndpointExecution::HaskellConcurrent => {
+                ToolScheduling::Concurrent
             }
-            EndpointExecution::ResidentSync(_) | EndpointExecution::HaskellSync => {
-                ToolScheduling::BeforeNextInference
-            }
+            EndpointExecution::ResidentContextOrdered(_)
+            | EndpointExecution::HaskellContextOrdered => ToolScheduling::ContextOrdered,
         }
     }
     pub fn admit_arguments(
@@ -210,17 +214,19 @@ impl EndpointPlan {
     ) -> Result<EndpointArguments, ToolDeclarationError> {
         match (self.execution, arguments) {
             (
-                EndpointExecution::HaskellAsync | EndpointExecution::HaskellSync,
+                EndpointExecution::HaskellConcurrent | EndpointExecution::HaskellContextOrdered,
                 ToolArguments::Raw(source),
             ) => Ok(EndpointArguments::Haskell(source)),
             (
-                EndpointExecution::ResidentAsync(ResidentInput::Raw)
-                | EndpointExecution::ResidentSync(ResidentInput::Raw),
+                EndpointExecution::ResidentConcurrent(ResidentInput::Raw)
+                | EndpointExecution::ResidentContextOrdered(ResidentInput::Raw),
                 ToolArguments::Raw(text),
             ) => Ok(EndpointArguments::Resident(serde_json::Value::String(text))),
             (
-                EndpointExecution::ResidentAsync(ResidentInput::Call | ResidentInput::Notify)
-                | EndpointExecution::ResidentSync(ResidentInput::Call | ResidentInput::Notify),
+                EndpointExecution::ResidentConcurrent(ResidentInput::Call | ResidentInput::Notify)
+                | EndpointExecution::ResidentContextOrdered(
+                    ResidentInput::Call | ResidentInput::Notify,
+                ),
                 ToolArguments::Structured(value @ serde_json::Value::Object(_)),
             ) => Ok(EndpointArguments::Resident(value)),
             _ => Err(ToolDeclarationError::InvalidArguments {
@@ -236,11 +242,11 @@ pub enum EndpointArguments {
     Haskell(String),
 }
 
-/// One raw-text tool whose concrete host transport supplies no argument
-/// object or schema wrapper.
+/// A text handler exposed as one declared string field in a function schema.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CustomToolDeclaration {
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TextToolDeclaration {
+    pub input_field: String,
     pub name: String,
     pub description: String,
     #[serde(default)]
@@ -256,7 +262,7 @@ pub struct CustomToolDeclaration {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostedTool {
-    Custom(CustomToolDeclaration),
+    Text(TextToolDeclaration),
     Function(ToolDeclaration),
 }
 
@@ -304,7 +310,13 @@ impl TryFrom<ToolDeclaration> for HostedTool {
             });
         }
         if declaration.kind == ToolKind::Raw {
-            Ok(Self::Custom(CustomToolDeclaration {
+            Ok(Self::Text(TextToolDeclaration {
+                input_field: if declaration.implementation == ToolImplementation::HaskellCell {
+                    "source"
+                } else {
+                    "text"
+                }
+                .into(),
                 name: declaration.name,
                 description: declaration.description,
                 schedule: declaration.schedule,
@@ -321,7 +333,7 @@ impl HostedTool {
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
-            Self::Custom(tool) => &tool.name,
+            Self::Text(tool) => &tool.name,
             Self::Function(tool) => &tool.name,
         }
     }
@@ -329,7 +341,7 @@ impl HostedTool {
     #[must_use]
     pub fn description(&self) -> &str {
         match self {
-            Self::Custom(tool) => &tool.description,
+            Self::Text(tool) => &tool.description,
             Self::Function(tool) => &tool.description,
         }
     }
@@ -337,7 +349,7 @@ impl HostedTool {
     #[must_use]
     pub fn scheduling(&self) -> ToolScheduling {
         match self {
-            Self::Custom(tool) => tool.schedule,
+            Self::Text(tool) => tool.schedule,
             Self::Function(tool) => tool.schedule,
         }
     }
@@ -345,7 +357,7 @@ impl HostedTool {
     #[must_use]
     pub fn implementation(&self) -> ToolImplementation {
         match self {
-            Self::Custom(tool) => tool.implementation,
+            Self::Text(tool) => tool.implementation,
             Self::Function(tool) => tool.implementation,
         }
     }
@@ -353,7 +365,7 @@ impl HostedTool {
     #[must_use]
     pub fn effect_keys(&self) -> &[ToolEffectKey] {
         match self {
-            Self::Custom(tool) => &tool.effect_keys,
+            Self::Text(tool) => &tool.effect_keys,
             Self::Function(tool) => &tool.effect_keys,
         }
     }
@@ -361,7 +373,7 @@ impl HostedTool {
     #[must_use]
     pub fn accepts(&self, arguments: &ToolArguments) -> bool {
         match self {
-            Self::Custom(_) => tool_arguments_match_kind(ToolKind::Raw, arguments),
+            Self::Text(_) => tool_arguments_match_kind(ToolKind::Raw, arguments),
             Self::Function(_) => tool_arguments_match_kind(ToolKind::Call, arguments),
         }
     }
@@ -392,6 +404,8 @@ fn tool_arguments_match_kind(kind: ToolKind, arguments: &ToolArguments) -> bool 
 pub enum ToolArguments {
     Raw(String),
     Structured(serde_json::Value),
+    /// Original malformed provider arguments, retained until owned refusal.
+    InvalidFunction(Option<serde_json::Value>),
 }
 
 /// Conversation identity supplied by the owning host transport.
@@ -565,42 +579,42 @@ mod tests {
             (
                 ToolKind::Raw,
                 ToolImplementation::ResidentHandler,
-                ToolScheduling::Async,
+                ToolScheduling::Concurrent,
             ),
             (
                 ToolKind::Call,
                 ToolImplementation::ResidentHandler,
-                ToolScheduling::Async,
+                ToolScheduling::Concurrent,
             ),
             (
                 ToolKind::Notify,
                 ToolImplementation::ResidentHandler,
-                ToolScheduling::Async,
+                ToolScheduling::Concurrent,
             ),
             (
                 ToolKind::Raw,
                 ToolImplementation::ResidentHandler,
-                ToolScheduling::BeforeNextInference,
+                ToolScheduling::ContextOrdered,
             ),
             (
                 ToolKind::Call,
                 ToolImplementation::ResidentHandler,
-                ToolScheduling::BeforeNextInference,
+                ToolScheduling::ContextOrdered,
             ),
             (
                 ToolKind::Notify,
                 ToolImplementation::ResidentHandler,
-                ToolScheduling::BeforeNextInference,
+                ToolScheduling::ContextOrdered,
             ),
             (
                 ToolKind::Raw,
                 ToolImplementation::HaskellCell,
-                ToolScheduling::Async,
+                ToolScheduling::Concurrent,
             ),
             (
                 ToolKind::Raw,
                 ToolImplementation::HaskellCell,
-                ToolScheduling::BeforeNextInference,
+                ToolScheduling::ContextOrdered,
             ),
         ];
         for kind in [
@@ -614,7 +628,7 @@ mod tests {
                 ToolImplementation::ResidentHandler,
                 ToolImplementation::HaskellCell,
             ] {
-                for schedule in [ToolScheduling::Async, ToolScheduling::BeforeNextInference] {
+                for schedule in [ToolScheduling::Concurrent, ToolScheduling::ContextOrdered] {
                     let mut raw = declaration(kind, serde_json::json!({"type":"object"}));
                     raw.implementation = implementation;
                     raw.schedule = schedule;
@@ -639,7 +653,7 @@ mod tests {
             assert!(EndpointPlan::admit(raw.clone()).is_err());
         }
         raw.effect_keys = vec![ToolEffectKey::ContextReadWrite];
-        raw.schedule = ToolScheduling::BeforeNextInference;
+        raw.schedule = ToolScheduling::ContextOrdered;
         assert!(EndpointPlan::admit(raw.clone()).is_ok());
         let mut wire = serde_json::to_value(raw).unwrap();
         wire["unexpected"] = serde_json::json!(true);
@@ -658,7 +672,7 @@ mod tests {
             let kind = if raw_input || native { ToolKind::Raw } else if notify { ToolKind::Notify } else { ToolKind::Call };
             let mut wire = declaration(kind, serde_json::json!({"type":"object"}));
             wire.implementation = if native { ToolImplementation::HaskellCell } else { ToolImplementation::ResidentHandler };
-            wire.schedule = if sync { ToolScheduling::BeforeNextInference } else { ToolScheduling::Async };
+            wire.schedule = if sync { ToolScheduling::ContextOrdered } else { ToolScheduling::Concurrent };
             let plan = EndpointPlan::admit(wire).unwrap();
             let text_input = ToolArguments::Raw(text.clone());
             let object_input = ToolArguments::Structured(serde_json::json!({"value": text}));
@@ -681,8 +695,8 @@ mod tests {
                 }
             }
             proptest::prop_assert!(plan.admit_arguments(ToolArguments::Structured(serde_json::Value::Null)).is_err());
-            proptest::prop_assert_eq!(plan.scheduling() == ToolScheduling::BeforeNextInference, sync);
-            proptest::prop_assert_eq!(matches!(plan.execution(), EndpointExecution::HaskellAsync | EndpointExecution::HaskellSync), native);
+            proptest::prop_assert_eq!(plan.scheduling() == ToolScheduling::ContextOrdered, sync);
+            proptest::prop_assert_eq!(matches!(plan.execution(), EndpointExecution::HaskellConcurrent | EndpointExecution::HaskellContextOrdered), native);
         }
     }
 
@@ -719,18 +733,55 @@ mod tests {
         let text = ToolArguments::Raw("literal".into());
         assert!(raw_declaration.accepts_arguments(&text));
         let raw = HostedTool::try_from(raw_declaration).expect("raw text declaration");
-        assert!(matches!(raw, HostedTool::Custom(_)));
+        assert!(matches!(raw, HostedTool::Text(_)));
         assert!(raw.accepts(&text));
+    }
+
+    #[test]
+    fn legacy_custom_and_scheduling_contracts_are_refused() {
+        assert!(serde_json::from_value::<HostedTool>(serde_json::json!({
+            "type":"custom", "name":"old", "description":"legacy"
+        }))
+        .is_err());
+        for schedule in ["async", "before_next_inference"] {
+            let mut wire = serde_json::to_value(declaration(
+                ToolKind::Raw,
+                serde_json::json!({"type":"string"}),
+            ))
+            .unwrap();
+            wire["schedule"] = serde_json::json!(schedule);
+            assert!(serde_json::from_value::<ToolDeclaration>(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_provider_arguments_cannot_enter_any_endpoint() {
+        for native in [false, true] {
+            let mut declaration = declaration(ToolKind::Raw, serde_json::json!({"type":"string"}));
+            if native {
+                declaration.implementation = ToolImplementation::HaskellCell;
+            }
+            let plan = EndpointPlan::admit(declaration).unwrap();
+            for arguments in [
+                None,
+                Some(serde_json::json!("{")),
+                Some(serde_json::json!(17)),
+            ] {
+                assert!(plan
+                    .admit_arguments(ToolArguments::InvalidFunction(arguments))
+                    .is_err());
+            }
+        }
     }
 
     #[test]
     fn raw_projection_preserves_invocation_contract_and_rejects_unknown_effects() {
         let mut declaration = declaration(ToolKind::Raw, serde_json::json!({"type": "string"}));
-        declaration.schedule = ToolScheduling::BeforeNextInference;
+        declaration.schedule = ToolScheduling::ContextOrdered;
         declaration.implementation = ToolImplementation::HaskellCell;
         declaration.effect_keys = vec![ToolEffectKey::ContextReadWrite, ActorEffectKey::Jev.into()];
         let wire = serde_json::to_value(&declaration).unwrap();
-        assert_eq!(wire["schedule"], "before_next_inference");
+        assert_eq!(wire["schedule"], "context_ordered");
         assert_eq!(wire["implementation"], "haskell_cell");
         assert_eq!(
             wire["effectKeys"],

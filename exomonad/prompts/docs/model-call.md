@@ -24,7 +24,7 @@ in signatures; reusable helpers quantify `modelFamily` and state
 In an ordinary asynchronous program, call
 `ModelExample.invokeWithModel model input`. In a synchronous notebook, use
 `synchronousWithModel model input`, which lifts the ordinary program through
-`raiseSync` while retaining the caller's ambient effect row.
+`raiseContextOrdered` while retaining the caller's ambient effect row.
 The shared source module lists its imports and extensions. Load it from the
 selected source root before running the registered cells. Each invocation is
 fresh model work; selecting another admitted choice and invoking again makes

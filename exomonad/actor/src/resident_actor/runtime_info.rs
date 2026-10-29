@@ -114,11 +114,11 @@ where
                         .map(|tool| RuntimeTool {
                             name: tool.name().to_owned(),
                             schedule: match tool.scheduling() {
-                                exomonad_tool::ToolScheduling::Async => {
-                                    RuntimeToolSchedule::RuntimeAsynchronous
+                                exomonad_tool::ToolScheduling::Concurrent => {
+                                    RuntimeToolSchedule::RuntimeConcurrent
                                 }
-                                exomonad_tool::ToolScheduling::BeforeNextInference => {
-                                    RuntimeToolSchedule::RuntimeBeforeNextInference
+                                exomonad_tool::ToolScheduling::ContextOrdered => {
+                                    RuntimeToolSchedule::RuntimeContextOrdered
                                 }
                             },
                             effects: tool

@@ -10,8 +10,8 @@ import Tidepool.Internal.ActorProfiles (ActorEffects)
 import Tidepool.Scope (ScopeOutcome, withScope)
 
 -- Instantiate the spec whose notebook retains the generated general row.
-workspaceSpec :: AgentSpec (AsyncHaskellTools ActorEffects) ActorEffects
-workspaceSpec = defaultAsyncWorkbenchSpec
+workspaceSpec :: AgentSpec (ConcurrentHaskellTools ActorEffects) ActorEffects
+workspaceSpec = defaultConcurrentWorkbenchSpec
 
 scopedSleep :: Eff ActorEffects (ScopeOutcome ())
 scopedSleep = withScope (\_ -> sleep (seconds 3))

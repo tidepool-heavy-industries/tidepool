@@ -6,30 +6,24 @@ use exomonad_tool::{
 };
 use serde_json::Value;
 
-/// Scripted invocations select execution separately from the installed tool's
-/// scheduling declaration. Pending-successor fixtures must opt into async work.
+/// Scripted provider calls use the same flat function contract as production.
 pub(super) fn scripted_tool_call(
     call_id: &str,
     name: &str,
     input: harness::item::ToolInput,
-    execution: harness::item::ToolExecution,
+    _execution: harness::item::ToolExecution,
 ) -> harness::item::Item {
-    let mut call = serde_json::json!({
-        "call_id": call_id,
-        "name": name,
-        "async": execution == harness::item::ToolExecution::Asynchronous,
-    });
-    match input {
-        harness::item::ToolInput::Custom(source) => {
-            call["type"] = serde_json::json!("custom_tool_call");
-            call["input"] = serde_json::json!(source);
+    let arguments = match input {
+        harness::item::ToolInput::Custom(source) => serde_json::json!({"source": source}),
+        harness::item::ToolInput::Function(arguments) => arguments,
+        harness::item::ToolInput::InvalidFunction { .. } => {
+            panic!("use an explicit malformed fixture")
         }
-        harness::item::ToolInput::Function(arguments) => {
-            call["type"] = serde_json::json!("function_call");
-            call["arguments"] = serde_json::json!(serde_json::to_string(&arguments).unwrap());
-        }
-    }
-    harness::item::Item(call)
+    };
+    harness::item::Item(serde_json::json!({
+        "type": "function_call", "call_id": call_id, "name": name,
+        "arguments": serde_json::to_string(&arguments).unwrap(),
+    }))
 }
 
 pub(super) fn haskell_call(
@@ -40,43 +34,30 @@ pub(super) fn haskell_call(
     scripted_tool_call(
         call_id,
         "haskell",
-        harness::item::ToolInput::Custom(source.into()),
+        harness::item::ToolInput::Function(serde_json::json!({"source": source})),
         execution,
     )
 }
 
 #[test]
-fn scripted_calls_preserve_explicit_execution_modes_across_serde() {
+fn scripted_calls_use_direct_function_arguments_and_result_delivery() {
     use harness::item::{Item, ToolExecution, ToolInput};
-    for execution in [ToolExecution::Synchronous, ToolExecution::Asynchronous] {
-        for (name, input) in [
-            (
-                "haskell",
-                ToolInput::Custom("_ <- display (\"quoted λ\" :: Text)\n".into()),
-            ),
-            (
-                "probe",
-                ToolInput::Function(serde_json::json!({"number":40,"delay":60})),
-            ),
-        ] {
-            let item = match &input {
-                ToolInput::Custom(source) => haskell_call("fixture-call", source, execution),
-                ToolInput::Function(_) => {
-                    scripted_tool_call("fixture-call", name, input.clone(), execution)
-                }
-            };
-            assert_eq!(item.0["async"], execution == ToolExecution::Asynchronous);
-            let roundtrip: Item =
-                serde_json::from_slice(&serde_json::to_vec(&item).unwrap()).unwrap();
-            let call = roundtrip
-                .tool_call()
-                .unwrap()
-                .expect("emitted invocation is a real call");
-            assert_eq!(call.call_id.0, "fixture-call");
-            assert_eq!(call.name, name);
-            assert_eq!(call.input, input);
-            assert_eq!(call.execution, execution);
-        }
+    for arguments in [
+        serde_json::json!({"source":"display (\"quoted λ\" :: Text)"}),
+        serde_json::json!({"number":40,"delay":60}),
+    ] {
+        let item = scripted_tool_call(
+            "fixture-call",
+            "probe",
+            ToolInput::Function(arguments.clone()),
+            ToolExecution::Synchronous,
+        );
+        let roundtrip: Item = serde_json::from_slice(&serde_json::to_vec(&item).unwrap()).unwrap();
+        let call = roundtrip.tool_call().unwrap().unwrap();
+        assert_eq!(call.call_id.0, "fixture-call");
+        assert_eq!(call.input, ToolInput::Function(arguments));
+        assert_eq!(call.execution, ToolExecution::Synchronous);
+        assert!(item.0.get("async").is_none());
     }
 }
 
@@ -2180,13 +2161,12 @@ impl HostedScriptRound {
                     ids.insert(*call_id),
                     "distinct calls need distinct identities"
                 );
-                self.assert_advertised(call_id, name, "custom");
+                self.assert_advertised(call_id, name, "function");
                 harness::item::Item(serde_json::json!({
-                    "type": "custom_tool_call",
+                    "type": "function_call",
                     "call_id": call_id,
                     "name": name,
-                    "input": source,
-                    "async": false,
+                    "arguments": serde_json::to_string(&serde_json::json!({"source": source})).unwrap(),
                 }))
             })
             .collect();
@@ -2199,8 +2179,12 @@ impl HostedScriptRound {
             .expect("production provider request remains live");
     }
 
+    pub fn concurrent_call(self, call_id: &str, source: &str) {
+        self.function(call_id, "haskell", serde_json::json!({"source":source}));
+    }
+
     pub fn async_call(self, call_id: &str, source: &str) {
-        self.cell(call_id, source, harness::item::ToolExecution::Asynchronous);
+        self.concurrent_call(call_id, source);
     }
 
     fn cell(self, call_id: &str, source: &str, execution: harness::item::ToolExecution) {
@@ -2217,15 +2201,18 @@ impl HostedScriptRound {
         call_id: &str,
         name: &str,
         source: &str,
-        execution: harness::item::ToolExecution,
+        _execution: harness::item::ToolExecution,
     ) {
         use harness::item::ToolExecution;
-        self.assert_advertised(call_id, name, "custom");
+        self.assert_advertised(call_id, name, "function");
         let call = harness::item::Item(serde_json::json!({
-            "type":"custom_tool_call", "call_id":call_id, "name":name, "input":source,
-            "async": execution == ToolExecution::Asynchronous,
+            "type":"function_call", "call_id":call_id, "name":name,
+            "arguments": serde_json::to_string(&serde_json::json!({"source":source})).unwrap(),
         }));
-        assert_eq!(call.tool_call().unwrap().unwrap().execution, execution);
+        assert_eq!(
+            call.tool_call().unwrap().unwrap().execution,
+            ToolExecution::Synchronous
+        );
         self.reply
             .send(harness::transport::ResponsesTurn {
                 response_id: format!("script-{call_id}"),
@@ -2319,9 +2306,7 @@ impl HostedScriptRound {
             .request
             .input
             .iter()
-            .find(|item| {
-                item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == call_id
-            })
+            .find(|item| item.0["type"] == "function_call_output" && item.0["call_id"] == call_id)
             .unwrap_or_else(|| panic!("{call_id}: actual provider request has no settled output"));
         let value: serde_json::Value =
             serde_json::from_str(output.0["output"].as_str().unwrap()).unwrap();
@@ -2344,9 +2329,7 @@ impl HostedScriptRound {
             .request
             .input
             .iter()
-            .find(|item| {
-                item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == call_id
-            })
+            .find(|item| item.0["type"] == "function_call_output" && item.0["call_id"] == call_id)
             .unwrap_or_else(|| panic!("{call_id}: actual provider request has no failure output"));
         let value: serde_json::Value =
             serde_json::from_str(output.0["output"].as_str().unwrap()).unwrap();
@@ -3913,14 +3896,15 @@ mod tests {
         #[async_trait::async_trait]
         impl Provider for Echo {
             async fn call(&self, _: &str, _: Value) -> Result<Value, ProviderError> {
-                panic!("script selects a custom tool")
+                panic!("script requires issued operation context")
             }
-            async fn call_custom_with_context(
+            async fn call_with_context(
                 &self,
                 name: &str,
-                input: String,
+                arguments: Value,
                 context: CallContext,
             ) -> Result<Value, ProviderError> {
+                let input = arguments["source"].as_str().unwrap().to_owned();
                 assert_eq!(name, "haskell_sync");
                 self.0
                     .send((
@@ -3942,6 +3926,9 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl HostActor for Host {
+            fn tool_encoding_profile(&self) -> Option<harness::transport::ToolEncodingProfile> {
+                Some(harness::transport::ToolEncodingProfile::FunctionResults)
+            }
             fn identity(&self) -> &HostIdentity {
                 &self.identity
             }
@@ -4006,7 +3993,8 @@ mod tests {
             };
             let (observed, mut effects) = tokio::sync::mpsc::unbounded_channel();
             let surface = Arc::new(ToolSurface::new("scripted-operation-control".into(), vec![serde_json::json!({
-                "type":"custom", "name":"haskell_sync", "description":"Echo the issued script input",
+                "type":"function", "name":"haskell_sync", "description":"Echo the issued script input",
+                "parameters":{"type":"object","properties":{"source":{"type":"string"}},"required":["source"],"additionalProperties":false}, "strict":true,
             })], Arc::new(Echo(observed))).unwrap());
             let conversation = Conversation::attach(
                 store.clone(),
@@ -4063,7 +4051,7 @@ mod tests {
                 .request
                 .input
                 .iter()
-                .any(|item| item.0["type"] == "custom_tool_call_output"
+                .any(|item| item.0["type"] == "function_call_output"
                     && item.0["call_id"] == "expected-call"));
             next.finish();
             tokio::time::timeout(Duration::from_secs(5), task)
@@ -4108,10 +4096,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scripted_async_cell_uses_advertised_name_and_typed_execution() {
+    async fn scripted_concurrent_cell_uses_function_schema_and_result_delivery() {
         let (reply, response) = tokio::sync::oneshot::channel();
         let mut request = request();
-        request.tools = vec![serde_json::json!({"type":"custom", "name":"haskell"})].into();
+        request.tools = vec![serde_json::json!({"type":"function", "name":"haskell"})].into();
         HostedScriptRound {
             request,
             reply,
@@ -4122,7 +4110,7 @@ mod tests {
         let response = response.await.unwrap();
         let call = response.items[0].tool_call().unwrap().unwrap();
         assert_eq!(call.name, "haskell");
-        assert_eq!(call.execution, harness::item::ToolExecution::Asynchronous);
+        assert_eq!(call.execution, harness::item::ToolExecution::Synchronous);
     }
 
     #[tokio::test]

@@ -175,7 +175,7 @@ impl InstallationExpression {
         imports.extend_text("qualified Tidepool.Effects.Core\nqualified Tidepool.Agent.Contract");
         tidepool_runtime::session::HaskellTypeSource::new(
             format!(
-                "(Tidepool.Effects.Core.AgentTools ': Tidepool.Agent.Contract.SyncEffects {})",
+                "(Tidepool.Effects.Core.AgentTools ': Tidepool.Agent.Contract.ContextOrderedEffects {})",
                 self.effect_row.expression(),
             ),
             imports,
@@ -261,7 +261,7 @@ mod tests {
         );
         assert_eq!(
             installation.dispatcher_effect_row().expression(),
-            "(Tidepool.Effects.Core.AgentTools ': Tidepool.Agent.Contract.SyncEffects '[Tidepool.Effects.Core.Commands, Tidepool.Effects.Core.Journal])"
+            "(Tidepool.Effects.Core.AgentTools ': Tidepool.Agent.Contract.ContextOrderedEffects '[Tidepool.Effects.Core.Commands, Tidepool.Effects.Core.Journal])"
         );
     }
 

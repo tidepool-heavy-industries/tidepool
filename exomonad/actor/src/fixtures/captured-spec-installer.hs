@@ -22,7 +22,7 @@ data Tools mode = Tools
   }
   deriving Generic
 
-installer :: Text -> Int -> Eff (AgentTools ': SyncEffects '[]) ()
+installer :: Text -> Int -> Eff (AgentTools ': ContextOrderedEffects '[]) ()
 installer captured _ = installSpec @'[] defaultSpec
   { specTools = Tools
       { probe = presentWith id $ rawTool "captured notebook value" $ \_ -> pure captured
@@ -31,12 +31,12 @@ installer captured _ = installSpec @'[] defaultSpec
   , initialContext = Just $ \_ -> pure (contextSection "captured initializer" Nothing captured)
   }
 
-applicationInstaller :: Text -> Int -> Eff (AgentTools ': SyncEffects '[]) ()
+applicationInstaller :: Text -> Int -> Eff (AgentTools ': ContextOrderedEffects '[]) ()
 applicationInstaller captured index = do
   installer captured index
   Agents.installRequestReceiver
 
-duplicateReceiverInstaller :: Text -> Int -> Eff (AgentTools ': SyncEffects '[]) ()
+duplicateReceiverInstaller :: Text -> Int -> Eff (AgentTools ': ContextOrderedEffects '[]) ()
 duplicateReceiverInstaller captured index = do
   installer captured index
   Agents.installRequestReceiver

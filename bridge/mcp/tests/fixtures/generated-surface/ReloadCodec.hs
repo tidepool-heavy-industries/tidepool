@@ -29,7 +29,7 @@ main = do
     Right compiled -> do
       assert (map dtdName (declarations compiled) == ["haskell","haskell_sync","reload"]) "default workbench did not explicitly compose reload exactly once"
       case filter ((== "reload") . dtdName) (declarations compiled) of
-        [declaration] -> assert (dtdSchedule declaration == BeforeNextInference && dtdImplementation declaration == ResidentHandler) "default reload lost ordinary precompiled Sync dispatch"
+        [declaration] -> assert (dtdSchedule declaration == ContextOrdered && dtdImplementation declaration == ResidentHandler) "default reload lost ordinary precompiled Sync dispatch"
         _ -> fail "default reload declaration missing or duplicated"
   let revision = SourceRevision "issued-content" 0 []
       diff = ReloadSurfaceDiff ["added"] ["removed"] ["changed"]

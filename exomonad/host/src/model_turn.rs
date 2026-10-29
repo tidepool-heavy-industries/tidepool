@@ -119,9 +119,9 @@ fn validate_tools(tools: &[exomonad_tool::ToolDeclaration]) -> Result<(), ModelB
                 "bounded model calls do not admit HaskellCell tools",
             ));
         }
-        if tool.schedule == exomonad_tool::ToolScheduling::BeforeNextInference {
+        if tool.schedule == exomonad_tool::ToolScheduling::ContextOrdered {
             return Err(rejected(
-                "bounded model calls do not admit BeforeNextInference tools",
+                "bounded model calls do not admit ContextOrdered tools",
             ));
         }
         if tool
@@ -1012,7 +1012,7 @@ mod tests {
         }
         for (field, value) in [
             ("implementation", json!("haskell_cell")),
-            ("schedule", json!("before_next_inference")),
+            ("schedule", json!("context_ordered")),
             ("effectKeys", json!(["ContextReadWrite"])),
         ] {
             let mut invalid = request(false);

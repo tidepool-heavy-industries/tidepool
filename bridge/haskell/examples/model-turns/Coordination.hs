@@ -44,7 +44,7 @@ data EvidenceTools mode = EvidenceTools
 
 -- For a small decision from a complete packet, prefer Jev. Use this turn when
 -- deciding requires fetching particular evidence and explaining the boundary.
-routeChange :: (KnownFamily modelFamily, Member (ModelCall modelFamily) effects, AsyncEffects effects)
+routeChange :: (KnownFamily modelFamily, Member (ModelCall modelFamily) effects, ConcurrentEffects effects)
             => Model modelFamily -> (Text -> Eff effects Text)
             -> ChangePacket -> Eff effects (ModelResult RoutingDecision)
 routeChange model readRef packet = invokeModel
@@ -71,7 +71,7 @@ data CoordinationTools mode = CoordinationTools
 
 -- A supplied sender enforces the admitted recipients. This turn can inspect,
 -- ask the owner, and report the observed delivery; it cannot widen authority.
-clarifyDependency :: (KnownFamily modelFamily, Member (ModelCall modelFamily) effects, AsyncEffects effects)
+clarifyDependency :: (KnownFamily modelFamily, Member (ModelCall modelFamily) effects, ConcurrentEffects effects)
                   => Model modelFamily -> (Text -> Eff effects Text)
                   -> (Clarification -> Eff effects Delivery)
                   -> Text -> Eff effects (ModelResult Text)
@@ -85,7 +85,7 @@ clarifyDependency model inspect sendQuestion packet = invokeModel
       "Resolve one dependency ambiguity from this packet. Inspect only what is needed, ask at most one concrete question if unresolved, and return the observed state and next owner. Do not invent an acknowledgment."))
   packet
 
-prepareHandoff :: (KnownFamily modelFamily, Member (ModelCall modelFamily) effects, AsyncEffects effects)
+prepareHandoff :: (KnownFamily modelFamily, Member (ModelCall modelFamily) effects, ConcurrentEffects effects)
                => Model modelFamily -> (Text -> Eff effects Text)
                -> Text -> Eff effects (ModelResult Text)
 prepareHandoff model readRef packet = invokeModel
@@ -95,7 +95,7 @@ prepareHandoff model readRef packet = invokeModel
     "Prepare a concise handoff: exact candidate, changed contract, completed checks, unverified behavior, next owner. Preserve evidence references. Inspect missing referenced facts; never turn compiled-only into passed.")
   packet
 
-investigateFailure :: (KnownFamily modelFamily, Member (ModelCall modelFamily) effects, AsyncEffects effects)
+investigateFailure :: (KnownFamily modelFamily, Member (ModelCall modelFamily) effects, ConcurrentEffects effects)
                    => Model modelFamily -> (Text -> Eff effects Text)
                    -> Text -> Eff effects (ModelResult Text)
 investigateFailure model readRef packet = invokeModel

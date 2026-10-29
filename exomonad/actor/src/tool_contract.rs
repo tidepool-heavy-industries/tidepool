@@ -202,7 +202,7 @@ impl SpecValidationError {
                 Self::SpecInterpreterUnavailable(failure.to_string())
             }
             ToolContractError::Ungranted { .. }
-            | ToolContractError::AsyncContext(_)
+            | ToolContractError::ConcurrentContext(_)
             | ToolContractError::CanonicalRow(_) => Self::SpecEffectMismatch(failure.to_string()),
             other => Self::SpecMetadataInvalid(other.to_string()),
         }
@@ -241,7 +241,7 @@ fn admit_spec_metadata_for(
             || !installation.slot_effect_keys.is_empty()
             || installation.tools.iter().any(|tool| {
                 tool.name != crate::request_reply_tool::REPLY_TOOL
-                    || tool.schedule != ToolScheduling::BeforeNextInference
+                    || tool.schedule != ToolScheduling::ContextOrdered
                     || tool.kind != ToolKind::Call
                     || tool.implementation != ToolImplementation::ResidentHandler
             }))
@@ -269,7 +269,7 @@ fn admit_spec_metadata_for(
     // invocation capabilities are supplied by the installed scheduling contract.
     for tool in &mut tools {
         if tool.implementation == ToolImplementation::HaskellCell
-            && tool.schedule == ToolScheduling::BeforeNextInference
+            && tool.schedule == ToolScheduling::ContextOrdered
         {
             let subset = tool
                 .effect_keys
@@ -373,10 +373,12 @@ fn admit_installation_for(
         .into_iter()
         .map(|plan| {
             let execution_effects = match plan.execution() {
-                exomonad_tool::EndpointExecution::ResidentAsync(_)
-                | exomonad_tool::EndpointExecution::ResidentSync(_) => dispatcher_effects.clone(),
-                exomonad_tool::EndpointExecution::HaskellAsync
-                | exomonad_tool::EndpointExecution::HaskellSync => {
+                exomonad_tool::EndpointExecution::ResidentConcurrent(_)
+                | exomonad_tool::EndpointExecution::ResidentContextOrdered(_) => {
+                    dispatcher_effects.clone()
+                }
+                exomonad_tool::EndpointExecution::HaskellConcurrent
+                | exomonad_tool::EndpointExecution::HaskellContextOrdered => {
                     let mut imports = tidepool_runtime::session::SourceImports::default();
                     let names = plan
                         .effect_keys()
@@ -429,8 +431,8 @@ pub enum ToolContractError {
     DuplicateTool(String),
     #[error("tool {tool:?} repeats effect {effect:?}")]
     DuplicateEffect { tool: String, effect: ToolEffectKey },
-    #[error("async tool {0:?} cannot use invocation-only effects")]
-    AsyncContext(String),
+    #[error("concurrent tool {0:?} cannot use invocation-only effects")]
+    ConcurrentContext(String),
     #[error("tool {tool:?} requests an ungranted effect {effect:?}")]
     Ungranted {
         tool: String,
@@ -472,7 +474,7 @@ pub(crate) fn validate_installation(
             return Err(ToolContractError::NativeInput(tool.name.clone()));
         }
         let mut canonical = base.clone();
-        if tool.schedule == ToolScheduling::BeforeNextInference {
+        if tool.schedule == ToolScheduling::ContextOrdered {
             canonical.splice(
                 0..0,
                 ToolEffectKey::ALL
@@ -515,7 +517,7 @@ pub(crate) fn validate_installation(
         }
         validate_row(
             slot,
-            ToolScheduling::Async,
+            ToolScheduling::Concurrent,
             keys,
             admitted_base,
             installed_support,
@@ -540,8 +542,8 @@ fn validate_row(
             });
         }
         match key {
-            key if key.is_invocation_only() && scheduling == ToolScheduling::Async => {
-                return Err(ToolContractError::AsyncContext(name.into()));
+            key if key.is_invocation_only() && scheduling == ToolScheduling::Concurrent => {
+                return Err(ToolContractError::ConcurrentContext(name.into()));
             }
             ToolEffectKey::Actor(effect) if !granted.contains(&effect) => {
                 return Err(ToolContractError::Ungranted {
@@ -594,7 +596,7 @@ mod tests {
         ];
         let keys: Vec<_> = granted.into_iter().map(ToolEffectKey::Actor).collect();
         let installation = SpecInstallation {
-            tools: vec![native(ToolScheduling::Async, keys.clone())],
+            tools: vec![native(ToolScheduling::Concurrent, keys.clone())],
             slots: vec![],
             slot_effect_keys: BTreeMap::new(),
         };
@@ -621,7 +623,7 @@ mod tests {
             input_schema: serde_json::json!({"type":"object","properties":{"result":{"type":"string"}},"required":["result"],"additionalProperties":false}),
             output_schema: None,
             kind: ToolKind::Call,
-            schedule: ToolScheduling::BeforeNextInference,
+            schedule: ToolScheduling::ContextOrdered,
             implementation: ToolImplementation::ResidentHandler,
             effect_keys: keys.clone(),
         };
@@ -640,7 +642,7 @@ mod tests {
             let mut changed = make(declaration.clone());
             match mutation {
                 0 => changed.tools[0].name = "other".into(),
-                1 => changed.tools[0].schedule = ToolScheduling::Async,
+                1 => changed.tools[0].schedule = ToolScheduling::Concurrent,
                 2 => changed.tools[0].kind = ToolKind::Raw,
                 3 => changed.tools[0].implementation = ToolImplementation::HaskellCell,
                 4 => changed.tools[0]
@@ -667,7 +669,7 @@ mod tests {
             slots,
             slot_effect_keys,
         };
-        let valid = native(ToolScheduling::Async, vec![jev.into()]);
+        let valid = native(ToolScheduling::Concurrent, vec![jev.into()]);
         let installed = admit_installation(
             make(valid.clone(), vec![], BTreeMap::new()),
             &[jev],
@@ -793,7 +795,7 @@ mod tests {
     fn legacy_decoded_key_does_not_assert_interpreter_availability() {
         let legacy: ToolEffectKey = serde_json::from_str("\"Forks\"").unwrap();
         for support in [vec![], vec![legacy]] {
-            let selected = native(ToolScheduling::Async, vec![legacy]);
+            let selected = native(ToolScheduling::Concurrent, vec![legacy]);
             assert!(matches!(
                 validate(selected, &[ActorEffectKey::Forks], &support),
                 Err(ToolContractError::Unsupported { effect, .. }) if effect == legacy
@@ -807,15 +809,15 @@ mod tests {
         let jev = ToolEffectKey::Actor(ActorEffectKey::Jev);
         assert_eq!(
             validate(
-                native(ToolScheduling::Async, vec![context]),
+                native(ToolScheduling::Concurrent, vec![context]),
                 &[],
                 &[context]
             ),
-            Err(ToolContractError::AsyncContext("edit".into()))
+            Err(ToolContractError::ConcurrentContext("edit".into()))
         );
         assert_eq!(
             validate(
-                native(ToolScheduling::BeforeNextInference, vec![context]),
+                native(ToolScheduling::ContextOrdered, vec![context]),
                 &[],
                 &[]
             ),
@@ -825,14 +827,14 @@ mod tests {
             })
         );
         assert_eq!(
-            validate(native(ToolScheduling::Async, vec![jev]), &[], &[jev]),
+            validate(native(ToolScheduling::Concurrent, vec![jev]), &[], &[jev]),
             Err(ToolContractError::Ungranted {
                 tool: "edit".into(),
                 effect: ActorEffectKey::Jev
             })
         );
         assert!(validate(
-            native(ToolScheduling::BeforeNextInference, vec![context, jev]),
+            native(ToolScheduling::ContextOrdered, vec![context, jev]),
             &[ActorEffectKey::Jev],
             &[context, jev]
         )
@@ -841,7 +843,7 @@ mod tests {
     #[test]
     fn compiled_metadata_must_match_the_same_installer_row() {
         let jev = ActorEffectKey::Jev;
-        let mut tool = native(ToolScheduling::Async, vec![]);
+        let mut tool = native(ToolScheduling::Concurrent, vec![]);
         tool.implementation = ToolImplementation::ResidentHandler;
         assert_eq!(
             validate(tool.clone(), &[jev], &[jev.into()]),
@@ -855,7 +857,7 @@ mod tests {
         let context = ToolEffectKey::ContextReadWrite;
         assert_eq!(
             validate(
-                native(ToolScheduling::BeforeNextInference, vec![context, context]),
+                native(ToolScheduling::ContextOrdered, vec![context, context]),
                 &[],
                 &[context]
             ),
@@ -888,7 +890,7 @@ mod tests {
             .chain([actor.into()])
             .collect::<Vec<_>>();
         let installation = |keys| SpecInstallation {
-            tools: vec![native(ToolScheduling::BeforeNextInference, keys)],
+            tools: vec![native(ToolScheduling::ContextOrdered, keys)],
             slots: Vec::new(),
             slot_effect_keys: BTreeMap::new(),
         };
@@ -942,11 +944,14 @@ mod tests {
             ToolEffectKey::ContextReadWrite,
             ToolEffectKey::Reload,
         ];
-        let mut async_tool = native(ToolScheduling::Async, vec![ActorEffectKey::Console.into()]);
+        let mut async_tool = native(
+            ToolScheduling::Concurrent,
+            vec![ActorEffectKey::Console.into()],
+        );
         async_tool.implementation = ToolImplementation::ResidentHandler;
         validate(async_tool.clone(), &[ActorEffectKey::Console], &support).unwrap();
         let mut sync_tool = async_tool.clone();
-        sync_tool.schedule = ToolScheduling::BeforeNextInference;
+        sync_tool.schedule = ToolScheduling::ContextOrdered;
         sync_tool.effect_keys.splice(
             0..0,
             [ToolEffectKey::ContextReadWrite, ToolEffectKey::Reload],
@@ -959,7 +964,10 @@ mod tests {
             validate(async_tool, &[ActorEffectKey::Console], &support),
             Err(ToolContractError::CanonicalRow(_))
         ));
-        let selected = native(ToolScheduling::Async, vec![ActorEffectKey::Source.into()]);
+        let selected = native(
+            ToolScheduling::Concurrent,
+            vec![ActorEffectKey::Source.into()],
+        );
         assert!(matches!(
             validate(selected, &[ActorEffectKey::Console], &support),
             Err(ToolContractError::Ungranted { .. })

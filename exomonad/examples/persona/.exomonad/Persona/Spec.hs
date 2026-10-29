@@ -58,7 +58,7 @@ data PersonaTools effects mode = PersonaTools
 -- A Jev/Reflect-using hook needs those effects in this signature's constraints.
 -- Save the implementation in a module, connect it here, then reload. You can
 -- add or replace the hook without adding a new registered tool.
-agentSpec :: (KnownToolEffects effects, AsyncEffects effects, Subset effects (SyncEffects effects), Members '[Commands, FsRead, FsWrite, Console] effects)
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Subset effects (ContextOrderedEffects effects), Members '[Commands, FsRead, FsWrite, Console] effects)
   => AgentSpec (PersonaTools effects) effects
 agentSpec = defaultSpec { specTools = PersonaTools
   { read_file = presentWith presentJson $ syncTool
@@ -80,14 +80,14 @@ agentSpec = defaultSpec { specTools = PersonaTools
 
 -- Optional arrival policy: retain authored memory and describe actual runtime
 -- facts as observed while initialization is running.
-runtimeSpec :: (KnownToolEffects effects, AsyncEffects effects, Subset effects (SyncEffects effects), Members '[Commands, FsRead, FsWrite, Console, RuntimeInfo] effects)
+runtimeSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Subset effects (ContextOrderedEffects effects), Members '[Commands, FsRead, FsWrite, Console, RuntimeInfo] effects)
   => AgentSpec (PersonaTools effects) effects
 runtimeSpec = agentSpec { initialContext = Just Orientation.startupWithRuntime }
 
 data HelperTools effects mode = HelperTools
   { haskell :: mode :- Sync (HaskellCell effects) }
   deriving (Generic)
-helperSpec :: (KnownToolEffects effects, AsyncEffects effects, Subset effects (SyncEffects effects))
+helperSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Subset effects (ContextOrderedEffects effects))
   => AgentSpec (HelperTools effects) effects
 helperSpec = defaultSpec { specTools = HelperTools
   { haskell = haskellTool "Compose an investigation in Haskell. Retain evidence, distinguish uncertainty, and return findings through the typed request. Curate your own context as useful; the companion owns durable memory edits and human-facing forms." } }

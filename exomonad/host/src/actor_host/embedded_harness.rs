@@ -937,6 +937,10 @@ impl EmbeddedHostActor {
 
 #[async_trait::async_trait]
 impl HostActor for EmbeddedHostActor {
+    fn tool_encoding_profile(&self) -> Option<harness::transport::ToolEncodingProfile> {
+        Some(harness::transport::ToolEncodingProfile::FunctionResults)
+    }
+
     fn identity(&self) -> &HostIdentity {
         &self.identity
     }
@@ -1795,14 +1799,19 @@ impl Provider for EmbeddedDispatcher {
             Ok(snapshot) => snapshot,
             Err(error) => return unavailable_context_completion(JobOutput::Completed(Err(error))),
         };
-        let context_read_write = match self.snapshot.context_read_write(name) {
-            Ok(admitted) => admitted,
-            Err(error) => {
-                return unavailable_context_completion(JobOutput::Completed(Err(
-                    provider_tool_error(error, context.operation.as_ref()).into_tool_failure(),
-                )));
-            }
-        };
+        let context_read_write =
+            match if matches!(&input, harness::item::ToolInput::InvalidFunction { .. }) {
+                Ok(false)
+            } else {
+                self.snapshot.context_read_write(name)
+            } {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    return unavailable_context_completion(JobOutput::Completed(Err(
+                        provider_tool_error(error, context.operation.as_ref()).into_tool_failure(),
+                    )));
+                }
+            };
         if context_read_write && snapshot.is_none() {
             return unavailable_context_completion(JobOutput::Completed(Err(
                 "ContextReadWrite requires an exact synchronous context snapshot".into(),
@@ -1948,7 +1957,14 @@ impl Provider for EmbeddedDispatcher {
         }
         let arguments = match input {
             harness::item::ToolInput::Function(arguments) => ToolArguments::Structured(arguments),
-            harness::item::ToolInput::Custom(source) => ToolArguments::Raw(source),
+            harness::item::ToolInput::Custom(_) => {
+                return unavailable_context_completion(JobOutput::Completed(Err(
+                    "Exomonad tools require function calls".into(),
+                )));
+            }
+            harness::item::ToolInput::InvalidFunction { arguments, .. } => {
+                ToolArguments::InvalidFunction(arguments)
+            }
         };
         let authority = binding
             .as_ref()
@@ -2041,16 +2057,6 @@ impl Provider for EmbeddedDispatcher {
         context: CallContext,
     ) -> Result<Value, ProviderError> {
         self.dispatch(name, ToolArguments::Structured(arguments), context, None)
-            .await
-    }
-
-    async fn call_custom_with_context(
-        &self,
-        name: &str,
-        input: String,
-        context: CallContext,
-    ) -> Result<Value, ProviderError> {
-        self.dispatch(name, ToolArguments::Raw(input), context, None)
             .await
     }
 }

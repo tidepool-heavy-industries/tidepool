@@ -955,7 +955,7 @@ fn render(effects: &[NominalEffect]) -> Vec<GeneratedFile> {
         "-- ",
         "Nominal effect identities and profiles",
     ));
-    hs.push_str("module Tidepool.Internal.ActorProfiles\n  ( ActorEffects, CatalogueEffects, CatalogueToolEffects, ToolEffectKey (..), actorEffectName, toolEffectName\n  , KnownToolEffect (knownToolEffectName), AsyncEffects, SyncEffects, raiseSync ) where\n\nimport Control.Monad.Freer (Eff, raise)\nimport Data.Kind (Constraint, Type)\nimport Data.Proxy (Proxy (..))\nimport Data.Text (Text)\nimport GHC.TypeLits (ErrorMessage (..), TypeError)\nimport Tidepool.Effects.Core (ActorEffectKey (..), ToolEffectKey (..))\nimport Tidepool.Effects.Row (KnownEffect, KnownEffects (knownEffects), effectKeys)\n");
+    hs.push_str("module Tidepool.Internal.ActorProfiles\n  ( ActorEffects, CatalogueEffects, CatalogueToolEffects, ToolEffectKey (..), actorEffectName, toolEffectName\n  , KnownToolEffect (knownToolEffectName), ConcurrentEffects, ContextOrderedEffects, raiseContextOrdered ) where\n\nimport Control.Monad.Freer (Eff, raise)\nimport Data.Kind (Constraint, Type)\nimport Data.Proxy (Proxy (..))\nimport Data.Text (Text)\nimport GHC.TypeLits (ErrorMessage (..), TypeError)\nimport Tidepool.Effects.Core (ActorEffectKey (..), ToolEffectKey (..))\nimport Tidepool.Effects.Row (KnownEffect, KnownEffects (knownEffects), effectKeys)\n");
     hs.push_str(&imports(effects));
     hs.push_str("\n\ntype ActorEffects =\n  '[");
     hs.push_str(
@@ -1003,21 +1003,21 @@ fn render(effects: &[NominalEffect]) -> Vec<GeneratedFile> {
     for effect in &invocation {
         hs.push_str(&format!("\ninstance {{-# OVERLAPPING #-}} KnownToolEffect {} where\n  knownToolEffectName _ = toolEffectName {}\n", effect.identity.haskell_name, effect.constructor));
     }
-    hs.push_str("\ntype SyncEffects effects = ");
+    hs.push_str("\ntype ContextOrderedEffects effects = ");
     for effect in &invocation {
         hs.push_str(&format!("{} ': ", effect.identity.haskell_name));
     }
     hs.push_str("effects\n");
-    hs.push_str("\nraiseSync :: Eff effects a -> Eff (SyncEffects effects) a\nraiseSync = ");
+    hs.push_str("\nraiseContextOrdered :: Eff effects a -> Eff (ContextOrderedEffects effects) a\nraiseContextOrdered = ");
     for _ in &invocation {
         hs.push_str("raise . ");
     }
     hs.push_str("id\n");
-    hs.push_str("\ntype family AsyncEffects (effects :: [Type -> Type]) :: Constraint where\n  AsyncEffects '[] = ()\n");
+    hs.push_str("\ntype family ConcurrentEffects (effects :: [Type -> Type]) :: Constraint where\n  ConcurrentEffects '[] = ()\n");
     for effect in &invocation {
-        hs.push_str(&format!("  AsyncEffects ({} ': effects) =\n    TypeError ('Text \"{} cannot be used by an asynchronous tool, model callback, or hook.\")\n", effect.identity.haskell_name, effect.identity.haskell_name));
+        hs.push_str(&format!("  ConcurrentEffects ({} ': effects) =\n    TypeError ('Text \"{} cannot be used by a concurrent tool, model callback, or hook.\")\n", effect.identity.haskell_name, effect.identity.haskell_name));
     }
-    hs.push_str("  AsyncEffects (effect ': effects) = AsyncEffects effects\n");
+    hs.push_str("  ConcurrentEffects (effect ': effects) = ConcurrentEffects effects\n");
     let mut row = "{-# LANGUAGE DataKinds #-}\n{-# LANGUAGE FlexibleInstances #-}\n{-# LANGUAGE GADTs #-}\n{-# LANGUAGE KindSignatures #-}\n{-# LANGUAGE MultiParamTypeClasses #-}\n{-# LANGUAGE RoleAnnotations #-}\n{-# LANGUAGE ScopedTypeVariables #-}\n{-# LANGUAGE TypeApplications #-}\n{-# LANGUAGE TypeOperators #-}\n{-# LANGUAGE UndecidableInstances #-}\n".to_owned();
     row.push_str(&crate::gen::header("-- ", "Effect row witnesses"));
     row.push_str("module Tidepool.Effects.Row\n  ( EffectWitness, Effects, KnownEffect (effectWitness), KnownEffects (knownEffects)\n  , effectKeys, Subset\n  ) where\n\nimport Data.Kind (Type)\nimport Tidepool.Effects.Core (ActorEffectKey (..), FamilyWitness (..), KnownFamily (familyWitness))\n");
@@ -1282,7 +1282,7 @@ mod tests {
                     .contains("ContextReadWrite ': Reload ': InvocationProbe ': effects"));
                 assert!(file
                     .contents
-                    .contains("AsyncEffects (InvocationProbe ': effects)"));
+                    .contains("ConcurrentEffects (InvocationProbe ': effects)"));
                 assert!(file
                     .contents
                     .contains("Example.Invocation (InvocationProbe)"));

@@ -36,7 +36,7 @@ answer _ = do
   _ <- Cmd.observe (Cmd.Observation Cmd.UntilFinished 8192) (Cmd.completedJob job)
   pure (either (const "") id (Cmd.stdout job))
 
-agentSpec :: (KnownToolEffects effects, AsyncEffects effects, Member Cmd.Commands effects, Member Console effects)
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects, Member Console effects)
   => AgentSpec (RetentionTools effects) effects
 agentSpec = defaultSpec { specTools = RetentionTools
   { notebook = haskellTools

@@ -15,7 +15,7 @@ data RetainedShellTools effects mode = RetainedShellTools
   deriving (Generic)
 
 agentSpec
-  :: (KnownToolEffects effects, AsyncEffects effects, Member Cmd.Commands effects)
+  :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects)
   => AgentSpec (RetainedShellTools effects) effects
 agentSpec = defaultSpec
   { specTools = RetainedShellTools

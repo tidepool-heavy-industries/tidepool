@@ -65,7 +65,7 @@ import GHC.Generics (Generic)
 import Numeric.Natural (Natural)
 import Prelude
 import Tidepool.Agent.Contract
-  ( AgentSpec, HasInstalledAgentApi, KnownToolEffects, AsyncEffects, SyncEffects, installSpec
+  ( AgentSpec, HasInstalledAgentApi, KnownToolEffects, ConcurrentEffects, ContextOrderedEffects, installSpec
   , PreparedAgentSpec, prepareAgentSpec, preparedAgentSpecMetadata, installPreparedSpec
   , renderToolCompileError )
 import Tidepool.Agent.Launch hiding (workspaceWire)
@@ -209,7 +209,7 @@ defaultValidatedSpawnOptions model validated = SpawnOptions (ValidatedSpawnSpec 
 validateAgentSpec
   :: forall tools childEffects effects.
      (Member AgentLaunch effects, HasInstalledAgentApi tools childEffects,
-      KnownEffects childEffects, KnownToolEffects childEffects, AsyncEffects childEffects)
+      KnownEffects childEffects, KnownToolEffects childEffects, ConcurrentEffects childEffects)
   => AgentSpec tools childEffects -> Eff effects (Either SpecValidationError (ValidatedAgentSpec tools childEffects))
 validateAgentSpec spec = case prepareAgentSpec spec of
   Left failure -> pure (Left (SpecPreparationFailed (renderToolCompileError failure)))
@@ -227,7 +227,7 @@ validatePreparedSpec prepared = do
 spawnSubagent
   :: forall mode modelFamily tools childEffects effects.
      ( KnownFamily modelFamily, Member (SpawnEffect mode modelFamily) effects, Member AgentLaunch effects, HasInstalledAgentApi tools childEffects
-     , KnownEffects childEffects, KnownToolEffects childEffects, AsyncEffects childEffects )
+     , KnownEffects childEffects, KnownToolEffects childEffects, ConcurrentEffects childEffects )
   => SpawnContext mode modelFamily -> Workspace -> SpawnOptions modelFamily tools childEffects
   -> Eff effects (Either SpawnError AgentRef)
 spawnSubagent context workspace options = do
@@ -258,7 +258,7 @@ spawnSubagent context workspace options = do
       pure $ case admitted of
         Left failure -> Left (spawnError failure)
         Right (actor, incarnation, tree) -> Right (admittedAgent actor incarnation tree)
-    entry :: PreparedAgentSpec tools childEffects -> Int -> Eff (Core.AgentTools ': SyncEffects childEffects) ()
+    entry :: PreparedAgentSpec tools childEffects -> Int -> Eff (Core.AgentTools ': ContextOrderedEffects childEffects) ()
     entry prepared _ = do
       installPreparedSpec prepared
       installRequestReceiver
@@ -286,7 +286,7 @@ contextWire (FreshCtx prompt) = FreshSpawn prompt
 replaceSpec
   :: forall tools childEffects effects.
      ( Member AgentLaunch effects, HasInstalledAgentApi tools childEffects
-     , KnownEffects childEffects, KnownToolEffects childEffects, AsyncEffects childEffects )
+     , KnownEffects childEffects, KnownToolEffects childEffects, ConcurrentEffects childEffects )
   => AgentRef -> AgentSpec tools childEffects
   -> Eff effects (Either SpecReplacementError ())
 replaceSpec agent spec = send (AgentLaunchReplaceSpecWith

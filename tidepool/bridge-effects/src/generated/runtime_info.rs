@@ -71,8 +71,8 @@ pub struct RuntimeTool {
 
 #[derive(ToHaskell, FromHaskell, Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeToolSchedule {
-    RuntimeAsynchronous,
-    RuntimeBeforeNextInference,
+    RuntimeConcurrent,
+    RuntimeContextOrdered,
 }
 
 /// Configured admitted inference, not the effective Store selection or any pending context edit.

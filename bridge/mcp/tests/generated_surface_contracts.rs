@@ -171,7 +171,7 @@ fn compiled_default_actor_row_matches_generated_rust_order() {
         ),
         named("ToolNominals", tools.iter().copied().map(nominal).collect()),
         named(
-            "SyncEffects",
+            "ContextOrderedEffects",
             tools
                 .iter()
                 .filter(|key| key.is_invocation_only())

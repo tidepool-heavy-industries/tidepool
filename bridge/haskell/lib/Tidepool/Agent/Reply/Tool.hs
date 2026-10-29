@@ -41,7 +41,7 @@ replyToolInstaller
   :: forall result
    . (FromJSON result, JsonSchema result, WorkbenchDisplay result)
   => Replies.Reply result
-  -> Either Text (Value, Int -> Eff (AgentTools ': SyncEffects '[Replies.Replies]) ())
+  -> Either Text (Value, Int -> Eff (AgentTools ': ContextOrderedEffects '[Replies.Replies]) ())
 replyToolInstaller handle =
   case prepareAgentSpec $ defaultSpec
         { specTools = ReplyTools $ presentWith (const "Reply accepted.") $

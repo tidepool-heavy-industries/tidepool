@@ -11,7 +11,7 @@ module Tidepool.Actors.Workbench
 
 import Control.Monad.Freer (Eff)
 import Tidepool.Agent.Contract
-  ( SyncEffects, defaultWorkbenchSpec, defaultAsyncWorkbenchSpec, installSpec )
+  ( ContextOrderedEffects, defaultWorkbenchSpec, defaultConcurrentWorkbenchSpec, installSpec )
 import Tidepool.Effects.Core (AgentTools)
 import Tidepool.Internal.ActorProfiles (ActorEffects)
 import Tidepool.Inspection ()
@@ -19,10 +19,10 @@ import Tidepool.Inspection ()
 -- | Build-owned hosted installers for the standard ordered actor row. Their
 -- dispatchers are immutable code; every installation still creates actor-local
 -- policy state through 'AgentToolsInstallWith'.
-type BuiltinDispatcherEffects = AgentTools ': SyncEffects ActorEffects
+type BuiltinDispatcherEffects = AgentTools ': ContextOrderedEffects ActorEffects
 
 installDefaultWorkbench :: Eff BuiltinDispatcherEffects ()
 installDefaultWorkbench = installSpec @ActorEffects defaultWorkbenchSpec
 
 installDefaultAsyncWorkbench :: Eff BuiltinDispatcherEffects ()
-installDefaultAsyncWorkbench = installSpec @ActorEffects defaultAsyncWorkbenchSpec
+installDefaultAsyncWorkbench = installSpec @ActorEffects defaultConcurrentWorkbenchSpec
