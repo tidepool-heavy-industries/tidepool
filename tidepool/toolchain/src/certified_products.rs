@@ -15585,197 +15585,206 @@ pub(crate) mod tests {
         .is_err());
     }
 
-    #[test]
-    #[ignore = "requires an exact retained original declaration packet"]
-    fn retained_original_package_validation_cost() {
-        use std::time::Instant;
+    mod measurements {
+        use super::*;
 
-        fn io_counters() -> (u64, u64) {
-            let counters = std::fs::read_to_string("/proc/thread-self/io").unwrap();
-            let value = |key: &str| {
-                counters
-                    .lines()
-                    .find_map(|line| line.strip_prefix(key))
-                    .unwrap()
-                    .trim()
-                    .parse::<u64>()
-                    .unwrap()
-            };
-            (value("rchar:"), value("syscr:"))
-        }
+        #[test]
+        #[ignore = "requires an exact retained original declaration packet"]
+        fn retained_original_package_validation_cost() {
+            use std::time::Instant;
 
-        let root = PathBuf::from(std::env::var_os("TIDEPOOL_PACKAGE_VALIDATION_PACKET").unwrap());
-        let receipt_bytes = std::fs::read(root.join("certified-products.cbor")).unwrap();
-        let product_bytes = std::fs::read(root.join("module-products.cbor")).unwrap();
-        let receipt = decode_receipt(&receipt_bytes).unwrap();
-        let requirements = crate::prepared_artifact::production_requirements().unwrap();
-        let products = parse_module_products(
-            &product_bytes,
-            &requirements,
-            crate::module_candidates::product_decode_limits(),
-        )
-        .unwrap();
-        let home_modules: BTreeSet<_> = receipt
-            .modules
-            .iter()
-            .map(|module| (&module.unit, &module.module))
-            .collect();
-        let mut imports = Vec::new();
-        let mut all_globals = 0;
-        for accepted in &receipt.modules {
-            let product = matching_product(&products, &accepted.unit, &accepted.module).unwrap();
-            assert_eq!(product.groups.len(), accepted.groups.len());
-            for (group, accepted) in product.groups.iter().zip(&accepted.groups) {
-                assert_eq!(group.original_ordinal(), accepted.original_ordinal);
-                assert_eq!(group.globals().len(), accepted.globals.len());
-                for (declaration, accepted) in group.globals().iter().zip(&accepted.globals) {
-                    all_globals += 1;
-                    let import = validate_global_witness(
-                        declaration,
-                        group.definitions().signatures(),
-                        accepted,
-                    )
-                    .unwrap();
-                    if let ReceiptImportOwner::Package { unit, module, .. } = &import {
-                        // Source/import resolution is outside this package-I/O measurement.
-                        // Preserve the same home-to-package refusal before selecting this row.
-                        assert!(!home_modules.contains(&(unit, module)));
-                        imports.push(import);
+            fn io_counters() -> (u64, u64) {
+                let counters = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+                let value = |key: &str| {
+                    counters
+                        .lines()
+                        .find_map(|line| line.strip_prefix(key))
+                        .unwrap()
+                        .trim()
+                        .parse::<u64>()
+                        .unwrap()
+                };
+                (value("rchar:"), value("syscr:"))
+            }
+
+            let root =
+                PathBuf::from(std::env::var_os("TIDEPOOL_PACKAGE_VALIDATION_PACKET").unwrap());
+            let receipt_bytes = std::fs::read(root.join("certified-products.cbor")).unwrap();
+            let product_bytes = std::fs::read(root.join("module-products.cbor")).unwrap();
+            let receipt = decode_receipt(&receipt_bytes).unwrap();
+            let requirements = crate::prepared_artifact::production_requirements().unwrap();
+            let products = parse_module_products(
+                &product_bytes,
+                &requirements,
+                crate::module_candidates::product_decode_limits(),
+            )
+            .unwrap();
+            let home_modules: BTreeSet<_> = receipt
+                .modules
+                .iter()
+                .map(|module| (&module.unit, &module.module))
+                .collect();
+            let mut imports = Vec::new();
+            let mut all_globals = 0;
+            for accepted in &receipt.modules {
+                let product =
+                    matching_product(&products, &accepted.unit, &accepted.module).unwrap();
+                assert_eq!(product.groups.len(), accepted.groups.len());
+                for (group, accepted) in product.groups.iter().zip(&accepted.groups) {
+                    assert_eq!(group.original_ordinal(), accepted.original_ordinal);
+                    assert_eq!(group.globals().len(), accepted.globals.len());
+                    for (declaration, accepted) in group.globals().iter().zip(&accepted.globals) {
+                        all_globals += 1;
+                        let import = validate_global_witness(
+                            declaration,
+                            group.definitions().signatures(),
+                            accepted,
+                        )
+                        .unwrap();
+                        if let ReceiptImportOwner::Package { unit, module, .. } = &import {
+                            // Source/import resolution is outside this package-I/O measurement.
+                            // Preserve the same home-to-package refusal before selecting this row.
+                            assert!(!home_modules.contains(&(unit, module)));
+                            imports.push(import);
+                        }
                     }
                 }
             }
-        }
-        assert!(imports.len() >= 100);
-        let unique_paths: BTreeSet<_> = receipt
-            .packages
-            .values()
-            .map(|witness| &witness.selected_path)
-            .collect();
-        let unique_bytes: u64 = unique_paths
-            .iter()
-            .map(|path| std::fs::metadata(path).unwrap().len())
-            .sum();
-        for count in [1, 10, 100, imports.len()] {
-            let before = io_counters();
-            let started = Instant::now();
-            let mut validation = PackageInterfaceValidation::default();
-            let sources = SourceGroupMap::new();
-            for import in &imports[..count] {
-                resolve_receipt_owner_with_validation(
-                    import.clone(),
-                    &sources,
-                    None,
-                    &receipt.packages,
-                    &mut validation,
-                )
-                .unwrap();
-            }
-            let elapsed = started.elapsed();
-            let after = io_counters();
-            println!(
-                "PACKAGE_VALIDATION_COST {}",
-                serde_json::json!({
-                    "packet_receipt_sha256": hex(&sha(&receipt_bytes)),
-                    "packet_product_sha256": hex(&sha(&product_bytes)),
-                    "modules": receipt.modules.len(), "all_globals": all_globals,
-                    "package_globals": imports.len(), "selected_globals": count,
-                    "unique_package_paths": unique_paths.len(), "unique_package_bytes": unique_bytes,
-                    "nanoseconds": elapsed.as_nanos(), "thread_rchar": after.0-before.0,
-                    "thread_read_syscalls": after.1-before.1,
-                    "qualification": "actual original package-owner validation only; decode and other owner checks excluded"
-                })
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "requires an exact retained original declaration packet"]
-    fn retained_original_source_module_lookup_cost() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let root = PathBuf::from(std::env::var_os("TIDEPOOL_PACKAGE_VALIDATION_PACKET").unwrap());
-        let receipt_bytes = std::fs::read(root.join("certified-products.cbor")).unwrap();
-        let product_bytes = std::fs::read(root.join("module-products.cbor")).unwrap();
-        let receipt = decode_receipt(&receipt_bytes).unwrap();
-        let products = parse_module_products(
-            &product_bytes,
-            &crate::prepared_artifact::production_requirements().unwrap(),
-            crate::module_candidates::product_decode_limits(),
-        )
-        .unwrap();
-        // Only exact source-key membership is measured; no source-owner capability
-        // is constructed from this worker receipt or used to install a program.
-        let mut keys = BTreeMap::<(String, String, u32, SymbolIdentity), ()>::new();
-        for accepted in &receipt.modules {
-            let product = matching_product(&products, &accepted.unit, &accepted.module).unwrap();
-            for group in &product.groups {
-                for binder in group.binders() {
-                    assert!(keys
-                        .insert(
-                            (
-                                accepted.unit.clone(),
-                                accepted.module.clone(),
-                                group.original_ordinal(),
-                                binder.clone()
-                            ),
-                            ()
-                        )
-                        .is_none());
-                }
-            }
-        }
-        let setup_started = Instant::now();
-        let mut index = SourceModuleIndex::default();
-        for (unit, module, _, _) in keys.keys() {
-            index.insert(unit, module);
-        }
-        let setup = setup_started.elapsed();
-        let queries: Vec<_> = receipt
-            .modules
-            .iter()
-            .flat_map(|module| &module.groups)
-            .flat_map(|group| &group.globals)
-            .filter_map(|global| match &global.owner {
-                ReceiptImportOwner::Package { unit, module, .. } => Some((unit, module)),
-                _ => None,
-            })
-            .collect();
-        assert!(queries.len() >= 100);
-        for count in [1, 10, 100, queries.len()] {
-            for algorithm in ["flat_source_keys", "indexed_source_modules"] {
+            assert!(imports.len() >= 100);
+            let unique_paths: BTreeSet<_> = receipt
+                .packages
+                .values()
+                .map(|witness| &witness.selected_path)
+                .collect();
+            let unique_bytes: u64 = unique_paths
+                .iter()
+                .map(|path| std::fs::metadata(path).unwrap().len())
+                .sum();
+            for count in [1, 10, 100, imports.len()] {
+                let before = io_counters();
                 let started = Instant::now();
-                for (unit, module) in &queries[..count] {
-                    let (unit, module) = black_box((*unit, *module));
-                    let exists = if algorithm == "flat_source_keys" {
-                        keys.keys().any(|(home_unit, home_module, _, _)| {
-                            home_unit == unit && home_module == module
-                        })
-                    } else {
-                        index.contains(unit, module)
-                    };
-                    assert!(!black_box(exists));
+                let mut validation = PackageInterfaceValidation::default();
+                let sources = SourceGroupMap::new();
+                for import in &imports[..count] {
+                    resolve_receipt_owner_with_validation(
+                        import.clone(),
+                        &sources,
+                        None,
+                        &receipt.packages,
+                        &mut validation,
+                    )
+                    .unwrap();
                 }
                 let elapsed = started.elapsed();
+                let after = io_counters();
                 println!(
-                    "SOURCE_MODULE_LOOKUP_COST {}",
+                    "PACKAGE_VALIDATION_COST {}",
                     serde_json::json!({
                         "packet_receipt_sha256": hex(&sha(&receipt_bytes)),
                         "packet_product_sha256": hex(&sha(&product_bytes)),
-                        "algorithm": algorithm, "source_keys": keys.len(), "queries": count,
-                        "indexed_units": index.0.len(), "indexed_modules": index.0.values().map(BTreeSet::len).sum::<usize>(),
-                        "index_setup_nanoseconds": setup.as_nanos(), "nanoseconds": elapsed.as_nanos(),
-                        "qualification": "exact captured source-key predicate only; flat map omits unused owner values; not full validation or prefix latency"
+                        "modules": receipt.modules.len(), "all_globals": all_globals,
+                        "package_globals": imports.len(), "selected_globals": count,
+                        "unique_package_paths": unique_paths.len(), "unique_package_bytes": unique_bytes,
+                        "nanoseconds": elapsed.as_nanos(), "thread_rchar": after.0-before.0,
+                        "thread_read_syscalls": after.1-before.1,
+                        "qualification": "actual original package-owner validation only; decode and other owner checks excluded"
                     })
                 );
             }
         }
-        for (unit, modules) in &index.0 {
-            for module in modules {
-                assert!(keys.keys().any(
-                    |(home_unit, home_module, _, _)| home_unit == unit && home_module == module
-                ));
-                assert!(index.contains(unit, module));
+
+        #[test]
+        #[ignore = "requires an exact retained original declaration packet"]
+        fn retained_original_source_module_lookup_cost() {
+            use std::hint::black_box;
+            use std::time::Instant;
+
+            let root =
+                PathBuf::from(std::env::var_os("TIDEPOOL_PACKAGE_VALIDATION_PACKET").unwrap());
+            let receipt_bytes = std::fs::read(root.join("certified-products.cbor")).unwrap();
+            let product_bytes = std::fs::read(root.join("module-products.cbor")).unwrap();
+            let receipt = decode_receipt(&receipt_bytes).unwrap();
+            let products = parse_module_products(
+                &product_bytes,
+                &crate::prepared_artifact::production_requirements().unwrap(),
+                crate::module_candidates::product_decode_limits(),
+            )
+            .unwrap();
+            // Only exact source-key membership is measured; no source-owner capability
+            // is constructed from this worker receipt or used to install a program.
+            let mut keys = BTreeMap::<(String, String, u32, SymbolIdentity), ()>::new();
+            for accepted in &receipt.modules {
+                let product =
+                    matching_product(&products, &accepted.unit, &accepted.module).unwrap();
+                for group in &product.groups {
+                    for binder in group.binders() {
+                        assert!(keys
+                            .insert(
+                                (
+                                    accepted.unit.clone(),
+                                    accepted.module.clone(),
+                                    group.original_ordinal(),
+                                    binder.clone()
+                                ),
+                                ()
+                            )
+                            .is_none());
+                    }
+                }
+            }
+            let setup_started = Instant::now();
+            let mut index = SourceModuleIndex::default();
+            for (unit, module, _, _) in keys.keys() {
+                index.insert(unit, module);
+            }
+            let setup = setup_started.elapsed();
+            let queries: Vec<_> = receipt
+                .modules
+                .iter()
+                .flat_map(|module| &module.groups)
+                .flat_map(|group| &group.globals)
+                .filter_map(|global| match &global.owner {
+                    ReceiptImportOwner::Package { unit, module, .. } => Some((unit, module)),
+                    _ => None,
+                })
+                .collect();
+            assert!(queries.len() >= 100);
+            for count in [1, 10, 100, queries.len()] {
+                for algorithm in ["flat_source_keys", "indexed_source_modules"] {
+                    let started = Instant::now();
+                    for (unit, module) in &queries[..count] {
+                        let (unit, module) = black_box((*unit, *module));
+                        let exists = if algorithm == "flat_source_keys" {
+                            keys.keys().any(|(home_unit, home_module, _, _)| {
+                                home_unit == unit && home_module == module
+                            })
+                        } else {
+                            index.contains(unit, module)
+                        };
+                        assert!(!black_box(exists));
+                    }
+                    let elapsed = started.elapsed();
+                    println!(
+                        "SOURCE_MODULE_LOOKUP_COST {}",
+                        serde_json::json!({
+                            "packet_receipt_sha256": hex(&sha(&receipt_bytes)),
+                            "packet_product_sha256": hex(&sha(&product_bytes)),
+                            "algorithm": algorithm, "source_keys": keys.len(), "queries": count,
+                            "indexed_units": index.0.len(), "indexed_modules": index.0.values().map(BTreeSet::len).sum::<usize>(),
+                            "index_setup_nanoseconds": setup.as_nanos(), "nanoseconds": elapsed.as_nanos(),
+                            "qualification": "exact captured source-key predicate only; flat map omits unused owner values; not full validation or prefix latency"
+                        })
+                    );
+                }
+            }
+            for (unit, modules) in &index.0 {
+                for module in modules {
+                    assert!(keys
+                        .keys()
+                        .any(|(home_unit, home_module, _, _)| home_unit == unit
+                            && home_module == module));
+                    assert!(index.contains(unit, module));
+                }
             }
         }
     }

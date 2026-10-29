@@ -364,6 +364,45 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         with self.assertRaises(TypeError):
             namespace["tidepool_rust_test_cases"](name="old", binary=":binary", execution_contract=":contract", case_compiler_modes={"case": "direct"})
 
+    def test_toolchain_parent_and_retained_input_families_are_exclusive(self):
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        contract = self.family_contract("tidepool/toolchain", "tidepool_toolchain_unit_tests_binary")
+        spec = importlib.util.spec_from_file_location("family_policy_control", GENERATOR.parent.parent / "build/rust/execution-contract.py")
+        owner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(owner)
+        for name, expected in {
+            "module_candidates::fixture_packets::published_fixture_intent_refuses_malformed_or_combined_selections": "owned",
+            "module_candidates::fixture_packets::packet_helpers::source_boot_published_candidate_packet_producer": "packet_helpers",
+            "module_candidates::fixture_packets::process_helpers::source_boot_candidate_packet_producer": "process_helpers",
+            "recovery_artifacts::tests::process_helpers::materialization_sync_fault_child": "process_helpers",
+            "certified_products::tests::measurements::retained_original_package_validation_cost": "retained_diagnostics",
+            "module_candidates::codec_measurement::retained_record_codec_measurement": "retained_diagnostics",
+            "checked_cell::tests::external_vectors::canonical_input_witness_matches_haskell_original_and_preview": "retained_diagnostics",
+            "artifacts::world_value_selection_tests::active_only::real_world_reference_history_restores_same_owner_and_rejects_crossed_ready": "active_only",
+        }.items():
+            choices = [family for family, policy in contract["families"].items() if owner.family_matches(policy, name)]
+            self.assertEqual(choices, [expected], name)
+        self.assertEqual(contract["families"]["packet_helpers"]["compiler"], "owned-rooted")
+        self.assertEqual(contract["families"]["process_helpers"]["disposition"], "support_process")
+        self.assertEqual(contract["families"]["retained_diagnostics"]["disposition"], "manual_measurement")
+        self.assertEqual(contract["families"]["active_only"]["env"]["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"], "0")
+        self.assertNotRegex((self.root / "tidepool/toolchain/BUCK").read_text(), r" = [0-9]+_[0-9]+")
+
+    def test_runtime_measurement_modes_preserve_ordinary_neighbors(self):
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        families = self.family_contract("tidepool/runtime", "tidepool_runtime_unit_tests")["families"]
+        self.assertEqual(families["direct_measurements"]["compiler"], "portable")
+        self.assertEqual(families["durable_measurements"]["compiler"], "owned-rooted")
+        self.assertEqual(families["packet_replay"]["disposition"], "manual_measurement")
+        active = families["active_only"]
+        self.assertEqual(active["env"]["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"], "0")
+        self.assertEqual(active["env"]["TIDEPOOL_TEST_TRACE_PROFILE"], "full")
+        for name in ("direct_measurements", "durable_measurements", "packet_replay"):
+            for module in families[name]["members"]["modules"]:
+                self.assertIn(module, families["owned"]["members"]["exclude_modules"])
+
     def test_runtime_haskell_reads_are_resources_outside_rust_source_groups(self):
         paths = ["exomonad/host/src/actor_host/runtime.hs",
                  "exomonad/examples/workspace/.exomonad/Runtime.hs",
@@ -409,7 +448,7 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         ))
         result = self.generate()
         self.assertEqual(result.returncode, 0, result.stderr)
-        target = self.rule("tidepool/extract-cmd", "tidepool_extract_cmd_unit_tests")
+        target = self.rule("tidepool/extract-cmd", "tidepool_extract_cmd_ordinary_tests")
         self.assertEqual(target["resource_env"]["TIDEPOOL_FRESH_DECLARED_PATH"],
                          "$(location :fresh_fixture)")
         self.assertNotIn("TIDEPOOL_FRESH_DECLARED_PATH", target.get("env", {}))
@@ -543,12 +582,12 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertIn("//build/package:compiler_deployment", owner["resources"])
         for name in ("build_products_frontend", "response_cleanup"):
             self.assertNotIn("TIDEPOOL_EXTRACT_WORKER", self.rule("tidepool/extract-cmd", name).get("resource_env", {}))
-        frontend = self.rule("tidepool/extract-cmd", "build_products_frontend")
+        frontend = self.rule("tidepool/extract-cmd", "build_products_frontend_ordinary_tests")
         self.assertEqual(frontend["resource_env"]["TIDEPOOL_TEST_PYTHON"], "$(exe toolchains//:python)")
         self.assertIn("toolchains//:python", frontend["resources"])
         self.assertEqual(frontend["resource_env"]["TIDEPOOL_TEST_WORKER_FIXTURE"], "$(exe :build_products_worker_fixture)")
         self.assertIn(":build_products_worker_fixture", frontend["resources"])
-        unit=self.rule("tidepool/extract-cmd", "tidepool_extract_cmd_unit_tests")
+        unit=self.rule("tidepool/extract-cmd", "tidepool_extract_cmd_ordinary_tests")
         self.assertEqual(unit["resource_env"]["TIDEPOOL_TEST_WORKER_FIXTURE"], "$(exe :build_products_worker_fixture)")
         self.assertIn(":build_products_worker_fixture", unit["resources"])
         fixture=self.rule("tidepool/extract-cmd", "build_products_worker_fixture", "tidepool_rust_binary")
@@ -1280,7 +1319,7 @@ source = "git+https://example.invalid/tokio-tungstenite?rev=aaaaaaaaaaaaaaaaaaaa
     def test_toolchain_unit_target_declares_legacy_and_v4_join_fixtures(self):
         result = self.generate()
         self.assertEqual(result.returncode, 0, result.stderr)
-        runner = self.rule("tidepool/toolchain", "tidepool_toolchain_unit_tests", "tidepool_rust_isolated_test")
+        runner = self.rule("tidepool/toolchain", "tidepool_toolchain_owned_tests", "tidepool_rust_test_cases")
         self.assertEqual(runner['resource_env']['TIDEPOOL_CATALOG_TEST_PYTHON'], '$(exe toolchains//:python)')
         self.assertEqual(runner['resource_env']['TIDEPOOL_CATALOG_QUALIFICATION_SCRIPT'],
                          '$(location //build/package:qualification_script)')
@@ -1363,8 +1402,8 @@ source = "git+https://example.invalid/tokio-tungstenite?rev=aaaaaaaaaaaaaaaaaaaa
     def test_catalog_resources_reach_the_generated_delegated_child_command(self):
         result = self.generate()
         self.assertEqual(result.returncode, 0, result.stderr)
-        generated = self.rule("tidepool/toolchain", "tidepool_toolchain_unit_tests",
-                              "tidepool_rust_isolated_test")
+        generated = self.rule("tidepool/toolchain", "tidepool_toolchain_owned_tests",
+                              "tidepool_rust_test_cases")
         wrappers = []
         namespace, _ = profile_rules("fast-dev")
         namespace.update({
@@ -1374,7 +1413,7 @@ source = "git+https://example.invalid/tokio-tungstenite?rev=aaaaaaaaaaaaaaaaaaaa
             "read_root_config": lambda *_: "/declared/compiler",
             "test_source_requirements": lambda **_kwargs: None,
         })
-        namespace["tidepool_rust_isolated_test"](**generated)
+        namespace["tidepool_rust_test_cases"](**generated)
         wrapper = wrappers.pop()
         args = wrapper["args"]
         declared = [args[index + 1] for index, value in enumerate(args)

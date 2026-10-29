@@ -1297,47 +1297,51 @@ fn real_cached_home_world_item_admits_its_package_roots() {
     );
 }
 
-#[test]
-#[ignore = "requires the declared rooted compiler service; toolchain_world_reference_history_test owns it"]
-fn real_world_reference_history_restores_same_owner_and_rejects_crossed_ready() {
-    use crate::host_work::HostWorkCounter as Counter;
-    assert_eq!(
-        std::env::var("TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES").as_deref(),
-        Ok("0")
-    );
-    let observation = crate::host_work::HostWorkObservation::new();
-    observation.scope(|| {
-        let ((endpoint, world, _), _) = settle(open_empty_world);
-        let initial = observation.snapshot();
-        assert_eq!(initial.get(Counter::WorldEnsureResidentProbe), 0);
-        assert_eq!(initial.get(Counter::WorldEnsureComplete), 1);
-        assert!(matches!(world.last_admission_residency().unwrap(), Some(tidepool_extract_cmd::WorldResidency::ActiveOnly(_))));
-        let logical_world = *world.logical_id();
-        for _ in 0..2 {
-            let before = observation.snapshot();
-            settle(|| {
-                let answer = crate::compiler_world::query_public_module(&endpoint, &world,
-                    crate::compiler_world::PublicModuleQuestion::structured_type(
-                        "Data.List".into(), tidepool_extract_cmd::InspectionNamespace::Value, "map".into()))?;
-                assert!(Arc::ptr_eq(answer.world(), &world));
-                assert!(matches!(answer.answer(), crate::compiler_world::WorldAnswer::Type { .. }), "actual query answer: {:?}", answer.answer());
-                Ok(())
-            });
-            let after = observation.snapshot();
-            assert_eq!(after.get(Counter::WorldEnsureResidentProbe), before.get(Counter::WorldEnsureResidentProbe) + 1);
-            assert_eq!(after.get(Counter::WorldEnsureNeedsAcquisition), before.get(Counter::WorldEnsureNeedsAcquisition) + 1);
-            assert_eq!(after.get(Counter::WorldEnsureComplete), before.get(Counter::WorldEnsureComplete) + 1);
-            assert_eq!(world.logical_id(), &logical_world);
+mod active_only {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the declared rooted compiler service; toolchain_world_reference_history_test owns it"]
+    fn real_world_reference_history_restores_same_owner_and_rejects_crossed_ready() {
+        use crate::host_work::HostWorkCounter as Counter;
+        assert_eq!(
+            std::env::var("TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES").as_deref(),
+            Ok("0")
+        );
+        let observation = crate::host_work::HostWorkObservation::new();
+        observation.scope(|| {
+            let ((endpoint, world, _), _) = settle(open_empty_world);
+            let initial = observation.snapshot();
+            assert_eq!(initial.get(Counter::WorldEnsureResidentProbe), 0);
+            assert_eq!(initial.get(Counter::WorldEnsureComplete), 1);
             assert!(matches!(world.last_admission_residency().unwrap(), Some(tidepool_extract_cmd::WorldResidency::ActiveOnly(_))));
-        }
-        let crossed = settle_compiler_transaction_cancellable(
-            CompilerTransactionCancellation::new(), |_| {},
-            || crate::compiler_world::assert_actual_world_reference_pairing(&world, endpoint.identity()));
-        assert!(crossed.action().is_ok(), "actual response mutation control: {:?}", crossed.action());
-        assert!(matches!(crossed.close(), CompilerTransactionClose::Retired(evidence)
-            if evidence.reason == tidepool_extract_cmd::CompilerTransactionCloseReason::FailedRequest),
-            "crossed response must poison its actual transaction: {:?}", crossed.close());
-    });
+            let logical_world = *world.logical_id();
+            for _ in 0..2 {
+                let before = observation.snapshot();
+                settle(|| {
+                    let answer = crate::compiler_world::query_public_module(&endpoint, &world,
+                        crate::compiler_world::PublicModuleQuestion::structured_type(
+                            "Data.List".into(), tidepool_extract_cmd::InspectionNamespace::Value, "map".into()))?;
+                    assert!(Arc::ptr_eq(answer.world(), &world));
+                    assert!(matches!(answer.answer(), crate::compiler_world::WorldAnswer::Type { .. }), "actual query answer: {:?}", answer.answer());
+                    Ok(())
+                });
+                let after = observation.snapshot();
+                assert_eq!(after.get(Counter::WorldEnsureResidentProbe), before.get(Counter::WorldEnsureResidentProbe) + 1);
+                assert_eq!(after.get(Counter::WorldEnsureNeedsAcquisition), before.get(Counter::WorldEnsureNeedsAcquisition) + 1);
+                assert_eq!(after.get(Counter::WorldEnsureComplete), before.get(Counter::WorldEnsureComplete) + 1);
+                assert_eq!(world.logical_id(), &logical_world);
+                assert!(matches!(world.last_admission_residency().unwrap(), Some(tidepool_extract_cmd::WorldResidency::ActiveOnly(_))));
+            }
+            let crossed = settle_compiler_transaction_cancellable(
+                CompilerTransactionCancellation::new(), |_| {},
+                || crate::compiler_world::assert_actual_world_reference_pairing(&world, endpoint.identity()));
+            assert!(crossed.action().is_ok(), "actual response mutation control: {:?}", crossed.action());
+            assert!(matches!(crossed.close(), CompilerTransactionClose::Retired(evidence)
+                if evidence.reason == tidepool_extract_cmd::CompilerTransactionCloseReason::FailedRequest),
+                "crossed response must poison its actual transaction: {:?}", crossed.close());
+        });
+    }
 }
 
 #[test]

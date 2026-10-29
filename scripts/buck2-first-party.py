@@ -747,6 +747,7 @@ class RuntimeInputs:
     resource_env: dict[str, str] = field(default_factory=dict)
     resources: list[str] = field(default_factory=list)
     haskell_worker: bool = False
+    companion_executables: dict[str, str] = field(default_factory=dict)
 
 
 def test_runtime_inputs(package_name, target_name, unit=False):
@@ -755,6 +756,10 @@ def test_runtime_inputs(package_name, target_name, unit=False):
     resource_env = inputs.resource_env
     resources = inputs.resources
     fixture_names = []
+    if package_name == "exomonad-worktree" and target_name == "worktree":
+        inputs.companion_executables["exomonad-view-helper"] = "//exomonad/node:view_helper_fixture"
+    if package_name == "exomonad-node" and target_name == "overlay_rotation":
+        inputs.companion_executables["exomonad-view-helper"] = ":view_helper_fixture"
     if package_name == "tidepool-atomic-write" and target_name == "strict_directory":
         resource_env["TIDEPOOL_DIRECTORY_FAULT_LIBRARY"] = "$(location :directory_fault_shared)"
         resources.append(":directory_fault_shared")
@@ -922,6 +927,8 @@ def runtime_arguments(inputs: RuntimeInputs):
         lines.append("    },")
     if inputs.haskell_worker:
         lines.append("    haskell_worker = True,")
+    if inputs.companion_executables:
+        lines.append("    companion_executables = " + repr(inputs.companion_executables) + ",")
     return "\n".join(lines)
 
 
@@ -1129,9 +1136,19 @@ def unit_families(package, target):
         pure = ["failclass", "render", "span_blocking", "session::render", "session::binding_table"]
         fresh = "session::resident::exact_recovery_acceptance_tests"
         child = fresh + "::process_helpers"
+        active_only = "session::resident::activation_input_tests::world_disposal_history"
+        active_inputs = rooted_runtime_inputs(base)
+        active_inputs.env.update({"TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES": "0", "TIDEPOOL_TEST_TRACE_PROFILE": "full"})
+        direct_measurements = "session::turn::scaling_tests::direct_measurements"
+        durable_measurements = "session::turn::scaling_tests::durable_measurements"
+        packet_replay = "session::turn::compiler_packet_replay"
         return {
             "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure}),
-            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_modules": ["session::render", "session::binding_table", fresh]}, delegated=True),
+            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_modules": ["session::render", "session::binding_table", fresh, active_only, direct_measurements, durable_measurements, packet_replay]}, delegated=True),
+            "active_only": TestFamily(CompilerOwnership.OWNED_ROOTED, active_inputs, {"modules": [active_only]}, delegated=True),
+            "direct_measurements": TestFamily(CompilerOwnership.PORTABLE, base, {"modules": [direct_measurements]}, FamilyDisposition.MANUAL),
+            "durable_measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": [durable_measurements]}, FamilyDisposition.MANUAL, True),
+            "packet_replay": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": [packet_replay]}, FamilyDisposition.MANUAL),
             "fresh_process": TestFamily(CompilerOwnership.ROOTED, rooted_runtime_inputs(base), {"modules": [fresh], "exclude_modules": [child]}),
             "process_helpers": TestFamily(CompilerOwnership.ROOTED, rooted_runtime_inputs(base), {"modules": [child]}, FamilyDisposition.SUPPORT),
         }
@@ -1142,10 +1159,73 @@ def unit_families(package, target):
             "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure}),
             "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": owned, "exclude_modules": ["resident_actor::commands::render::tests"]}, delegated=True),
         }
+    if package == "tidepool-extract-cmd":
+        helper = "process::tests::process_helpers"
+        modules = ["daemon", "endpoint", "frontend", "native_demand", "package_source", "process", "request", "resources", "service", "tests"]
+        return {
+            "ordinary": TestFamily(CompilerOwnership.NONE, base, {"modules": modules, "exclude_modules": [helper]}),
+            "process_helpers": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": [helper]}, FamilyDisposition.SUPPORT),
+        }
+    if package == "tidepool-handlers":
+        live = ["handlers::llm::tests::live_tests", "handlers::jev::tests::live_tests", "handlers::web::tests::live_tests"]
+        return {
+            "ordinary": TestFamily(CompilerOwnership.PORTABLE, base, {"modules": ["handlers", "tests"], "exclude_modules": live}),
+            "live": TestFamily(CompilerOwnership.PORTABLE, base, {"modules": live}, FamilyDisposition.MANUAL),
+        }
+    if package == "tidepool-codegen":
+        manual = "prepared_program::foreign_apply_tests::measurements"
+        modules = ["binding_table", "descriptor_bridge", "entry_abi", "host_fns", "machine_state", "native_stack", "old_space", "pipeline", "prepared_program", "resource_ledger", "scope", "stack_map", "suspension"]
+        return {
+            "ordinary": TestFamily(CompilerOwnership.NONE, base, {"modules": modules, "exclude_modules": [manual]}),
+            "measurements": TestFamily(CompilerOwnership.NONE, base, {"modules": [manual]}, FamilyDisposition.MANUAL),
+        }
+    if package == "exomonad-node":
+        manual = ["host_command::tests::measurements", "command_resources::tests::measurements"]
+        modules = ["copy_admission", "host_command", "inbox", "mount_namespace", "network", "process_boundary", "process_supervisor", "systemd_slice", "tmux", "command_resources"]
+        return {
+            "ordinary": TestFamily(CompilerOwnership.NONE, base, {"modules": modules, "exclude_modules": manual}),
+            "measurements": TestFamily(CompilerOwnership.NONE, base, {"modules": manual}, FamilyDisposition.MANUAL),
+        }
     if package == "tidepool-testing":
         return {"ordinary": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"all": True})}
     if package == "tidepool-toolchain":
-        return {"owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"all": True})}
+        owned_modules = [
+            "activation_preview", "artifact_inventory", "artifacts", "cache", "cell_plan",
+            "certified_products", "checked_cell", "compile_input", "compiler_world", "host_work",
+            "declaration_context", "declaration_join", "diag", "digest", "exact_context",
+            "execution_source", "failclass", "module_candidates", "owned_input_arena", "paths",
+            "prepared_artifact", "recovery_artifacts", "source_bundle", "timing", "toolchain",
+            "turn_observations",
+        ]
+        helpers = [
+            "module_candidates::fixture_packets::process_helpers",
+            "module_candidates::fixture_packets::codec",
+            "recovery_artifacts::tests::process_helpers",
+        ]
+        manual = [
+            "certified_products::tests::measurements", "recovery_artifacts::tests::measurements",
+            "module_candidates::codec_measurement", "module_candidates::tests::retained_diagnostics",
+            "checked_cell::tests::external_vectors",
+        ]
+        packet_helpers = "module_candidates::fixture_packets::packet_helpers"
+        packet_inputs = RuntimeInputs(
+            env={"TIDEPOOL_KEEP_TEST_LOGS": "1"},
+            resource_env={key: value for key, value in rooted_runtime_inputs(base).resource_env.items()
+                          if key in {"TIDEPOOL_EXTRACT", "TIDEPOOL_EXTRACT_WORKER", "TIDEPOOL_PRELUDE_DIR", "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT", "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"}},
+            resources=["//build/package:compiler_service_deployment", "//bridge/haskell:facade_embedded_sources"],
+            haskell_worker=True,
+        )
+        active_only = "artifacts::world_value_selection_tests::active_only"
+        active_inputs = rooted_runtime_inputs(base)
+        active_inputs.env["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"] = "0"
+        return {
+            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base),
+                                {"modules": owned_modules, "exclude_modules": [*helpers, *manual, active_only, packet_helpers]}),
+            "active_only": TestFamily(CompilerOwnership.OWNED_ROOTED, active_inputs, {"modules": [active_only]}),
+            "process_helpers": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": helpers}, FamilyDisposition.SUPPORT),
+            "packet_helpers": TestFamily(CompilerOwnership.OWNED_ROOTED, packet_inputs, {"modules": [packet_helpers]}, FamilyDisposition.SUPPORT),
+            "retained_diagnostics": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": manual}, FamilyDisposition.MANUAL),
+        }
     compiler = CompilerOwnership.PORTABLE if base.haskell_worker else CompilerOwnership.NONE
     return {"ordinary": TestFamily(compiler, base, {"all": True})}
 
@@ -1167,7 +1247,7 @@ def execution_family_arguments(binary, family_name, family):
     return "\n".join([
         "    execution_contract = " + json.dumps(":" + contract_label(binary)) + ",",
         "    execution_family = " + json.dumps(family_name) + ",",
-        runtime_arguments(RuntimeInputs(resource_env=family.inputs.resource_env, resources=sorted(set(family.inputs.resources)), haskell_worker=family.inputs.haskell_worker)),
+        runtime_arguments(RuntimeInputs(resource_env=family.inputs.resource_env, resources=sorted(set(family.inputs.resources)), haskell_worker=family.inputs.haskell_worker, companion_executables=family.inputs.companion_executables)),
     ])
 
 
@@ -1197,8 +1277,27 @@ def homogeneous_execution_setup(package, directory, binary, target, unit=False):
         rooted = rooted_runtime_inputs(inputs)
         families = {
             "portable": TestFamily(CompilerOwnership.PORTABLE, inputs, {"root_module": True}),
+            "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": ["native_fairness", "compiler_inputs"], "exclude_modules": ["native_fairness::measurements"]}),
+            "measurements": TestFamily(CompilerOwnership.ROOTED, rooted, {"modules": ["native_fairness::measurements"]}, FamilyDisposition.MANUAL),
             "rooted": TestFamily(CompilerOwnership.ROOTED, rooted, {"modules": ["rooted_controls"], "exclude_modules": ["rooted_controls::process_helpers"]}),
             "process_helpers": TestFamily(CompilerOwnership.ROOTED, rooted, {"modules": ["rooted_controls::process_helpers"]}, FamilyDisposition.SUPPORT),
+        }
+        label = register_families(package, directory, binary, families)
+        FAMILY_BASE_TARGETS.add((label, target))
+        return "    execution_contract = " + json.dumps(":" + contract_label(binary)) + ","
+    if package == "tidepool-extract-cmd" and target == "build_products_frontend":
+        families = {
+            "ordinary": TestFamily(CompilerOwnership.NONE, inputs, {"root_module": True}),
+            "process_helpers": TestFamily(CompilerOwnership.NONE, inputs, {"modules": ["process_helpers"]}, FamilyDisposition.SUPPORT),
+        }
+        label = register_families(package, directory, binary, families)
+        FAMILY_BASE_TARGETS.add((label, target))
+        return "    execution_contract = " + json.dumps(":" + contract_label(binary)) + ","
+    if package == "exomonad-node" and target == "overlay_rotation":
+        families = {
+            "ordinary": TestFamily(CompilerOwnership.NONE, inputs, {"root_module": True}),
+            "delegated": TestFamily(CompilerOwnership.NONE, inputs, {"modules": ["delegated_tests"]}, delegated=True),
+            "measurements": TestFamily(CompilerOwnership.NONE, inputs, {"modules": ["measurements"]}, FamilyDisposition.MANUAL),
         }
         label = register_families(package, directory, binary, families)
         FAMILY_BASE_TARGETS.add((label, target))
@@ -1234,7 +1333,7 @@ def test_family_rules(package, directory):
         ]))
         targets = {}
         for family_name, family in families.items():
-            target = binary.removeprefix(":").removesuffix("_unit_tests").removesuffix("_binary") + "_" + family_name + "_tests"
+            target = binary.removeprefix(":").removesuffix("_binary").removesuffix("_unit_tests") + "_" + family_name + "_tests"
             if len(families) == 1 and any(key[0] == label for key in FAMILY_BASE_TARGETS):
                 target = next(key[1] for key in FAMILY_BASE_TARGETS if key[0] == label)
             else:
@@ -1631,10 +1730,6 @@ tidepool_buildscript_run(
     for target in selected_tests:
         deps = dev_deps + ([":" + libraries[0]["name"]] if libraries else [])
         extra = homogeneous_execution_setup(package_name, CURRENT_DIR, ":" + target["name"] + "_binary", target["name"], unit=False)
-        if package_name == "exomonad-worktree" and target["name"] == "worktree":
-            extra += '\n    companion_executables = {"exomonad-view-helper": "//exomonad/node:view_helper_fixture"},'
-        if package_name == "exomonad-node" and target["name"] == "overlay_rotation":
-            extra += '\n    companion_executables = {"exomonad-view-helper": ":view_helper_fixture"},'
         rules.append(
             render_rule(
                 "tidepool_rust_isolated_test",

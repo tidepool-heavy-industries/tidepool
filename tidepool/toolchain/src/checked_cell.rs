@@ -8190,31 +8190,34 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires original Haskell canonical input producer vectors"]
-    fn canonical_input_witness_matches_haskell_original_and_preview() {
+    mod external_vectors {
         use super::*;
-        let root = std::env::var_os("TIDEPOOL_CANONICAL_INPUT_FIXTURE")
-            .expect("exact producer vector directory");
-        let root = std::path::Path::new(&root);
-        let witness = |name| {
-            CanonicalInputTypeWitness::from_bytes(&std::fs::read(root.join(name)).unwrap()).unwrap()
-        };
-        let original = witness("original-input.cbor");
-        let preview = witness("preview-input.cbor");
-        assert_eq!(original, preview);
-        assert_eq!(original.commitment(), preview.commitment());
-        assert_eq!(witness("alpha-first.cbor"), witness("alpha-second.cbor"));
-        assert_ne!(
-            witness("original-owner.cbor"),
-            witness("changed-owner.cbor")
-        );
-        assert_ne!(
-            witness("forward-function.cbor"),
-            witness("backward-function.cbor")
-        );
-    }
 
+        #[test]
+        #[ignore = "requires original Haskell canonical input producer vectors"]
+        fn canonical_input_witness_matches_haskell_original_and_preview() {
+            let root = std::env::var_os("TIDEPOOL_CANONICAL_INPUT_FIXTURE")
+                .expect("exact producer vector directory");
+            let root = std::path::Path::new(&root);
+            let witness = |name| {
+                CanonicalInputTypeWitness::from_bytes(&std::fs::read(root.join(name)).unwrap())
+                    .unwrap()
+            };
+            let original = witness("original-input.cbor");
+            let preview = witness("preview-input.cbor");
+            assert_eq!(original, preview);
+            assert_eq!(original.commitment(), preview.commitment());
+            assert_eq!(witness("alpha-first.cbor"), witness("alpha-second.cbor"));
+            assert_ne!(
+                witness("original-owner.cbor"),
+                witness("changed-owner.cbor")
+            );
+            assert_ne!(
+                witness("forward-function.cbor"),
+                witness("backward-function.cbor")
+            );
+        }
+    }
     #[test]
     fn host_interface_certification_consumes_only_receipt_sealed_capture() {
         use super::{array, hash, text, CapturedValueInterfaceOutput, Value};

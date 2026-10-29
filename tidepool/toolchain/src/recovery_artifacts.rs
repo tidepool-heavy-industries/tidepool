@@ -4307,69 +4307,72 @@ mod tests {
         ));
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "fault-injection child; invoked by materialization_modes_preserve_durable_sync"]
-    fn materialization_sync_fault_child() {
-        let root = PathBuf::from(std::env::var_os("MATERIALIZATION_FAULT_ROOT").unwrap());
-        let mode = match std::env::var("MATERIALIZATION_FAULT_MODE")
-            .unwrap()
-            .as_str()
-        {
-            "scratch" => MaterializationMode::Scratch,
-            "durable" => MaterializationMode::Durable,
-            other => panic!("unknown materialization mode {other}"),
-        };
-        let digest: [u8; 32] = Sha256::digest(b"owned").into();
-        let operation = std::env::var("MATERIALIZATION_OPERATION").unwrap();
-        let result = if operation == "copy" {
-            materialize_copy(&root.join("value"), b"owned", &digest, mode)
-                .map_err(|error| error.to_string())
-        } else {
-            use crate::declaration_context::ExactDeclarationContext;
-            use crate::declaration_join::ExactModuleIdentity;
-            let producer = b"materialization-test-producer";
-            let value = Arc::new(
-                CertifiedValueInterface::from_checked_compilation(
-                    Sha256::digest(producer).into(),
-                    ExactModuleIdentity {
-                        unit: "main".into(),
-                        module: "Tidepool.Session.Val.G1".into(),
-                    },
-                    b"owned".to_vec(),
-                    package_witness("main", "Tidepool.Session.Val.G1", &digest, Vec::new()),
-                    Vec::new(),
-                )
-                .unwrap(),
-            );
-            let empty = Arc::new(ExactDeclarationContext::new(&[], &[], Vec::new()).unwrap());
-            let context = Arc::new(
-                (*empty)
-                    .clone()
-                    .extend_program_value_interface(value)
+    mod process_helpers {
+        use super::*;
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "fault-injection child; invoked by materialization_modes_preserve_durable_sync"]
+        fn materialization_sync_fault_child() {
+            let root = PathBuf::from(std::env::var_os("MATERIALIZATION_FAULT_ROOT").unwrap());
+            let mode = match std::env::var("MATERIALIZATION_FAULT_MODE")
+                .unwrap()
+                .as_str()
+            {
+                "scratch" => MaterializationMode::Scratch,
+                "durable" => MaterializationMode::Durable,
+                other => panic!("unknown materialization mode {other}"),
+            };
+            let digest: [u8; 32] = Sha256::digest(b"owned").into();
+            let operation = std::env::var("MATERIALIZATION_OPERATION").unwrap();
+            let result = if operation == "copy" {
+                materialize_copy(&root.join("value"), b"owned", &digest, mode)
+                    .map_err(|error| error.to_string())
+            } else {
+                use crate::declaration_context::ExactDeclarationContext;
+                use crate::declaration_join::ExactModuleIdentity;
+                let producer = b"materialization-test-producer";
+                let value = Arc::new(
+                    CertifiedValueInterface::from_checked_compilation(
+                        Sha256::digest(producer).into(),
+                        ExactModuleIdentity {
+                            unit: "main".into(),
+                            module: "Tidepool.Session.Val.G1".into(),
+                        },
+                        b"owned".to_vec(),
+                        package_witness("main", "Tidepool.Session.Val.G1", &digest, Vec::new()),
+                        Vec::new(),
+                    )
                     .unwrap(),
-            );
-            match operation.as_str() {
-                "request" => context
-                    .prepare_compilation(&root.join("request"), producer)
-                    .map(|_| ()),
-                "public" => context.materialize(&root).map(|_| ()),
-                "inspection" => {
-                    let directory = tempfile::tempdir_in(&root).unwrap();
-                    context.materialize_scratch(&directory).map(|_| ())
+                );
+                let empty = Arc::new(ExactDeclarationContext::new(&[], &[], Vec::new()).unwrap());
+                let context = Arc::new(
+                    (*empty)
+                        .clone()
+                        .extend_program_value_interface(value)
+                        .unwrap(),
+                );
+                match operation.as_str() {
+                    "request" => context
+                        .prepare_compilation(&root.join("request"), producer)
+                        .map(|_| ()),
+                    "public" => context.materialize(&root).map(|_| ()),
+                    "inspection" => {
+                        let directory = tempfile::tempdir_in(&root).unwrap();
+                        context.materialize_scratch(&directory).map(|_| ())
+                    }
+                    other => panic!("unknown operation {other}"),
                 }
-                other => panic!("unknown operation {other}"),
+                .map_err(|error| error.to_string())
+            };
+            let expected_ok = std::env::var("MATERIALIZATION_EXPECT_OK").unwrap() == "yes";
+            assert_eq!(result.is_ok(), expected_ok, "{result:?}");
+            if expected_ok && operation == "copy" {
+                assert_eq!(fs::read(root.join("value")).unwrap(), b"owned");
+                assert_eq!(fs::read_dir(root).unwrap().count(), 1);
             }
-            .map_err(|error| error.to_string())
-        };
-        let expected_ok = std::env::var("MATERIALIZATION_EXPECT_OK").unwrap() == "yes";
-        assert_eq!(result.is_ok(), expected_ok, "{result:?}");
-        if expected_ok && operation == "copy" {
-            assert_eq!(fs::read(root.join("value")).unwrap(), b"owned");
-            assert_eq!(fs::read_dir(root).unwrap().count(), 1);
         }
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     #[allow(
@@ -4422,7 +4425,7 @@ mod tests {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "recovery_artifacts::tests::materialization_sync_fault_child",
+                    "recovery_artifacts::tests::process_helpers::materialization_sync_fault_child",
                     "--ignored",
                     "--nocapture",
                 ])
@@ -4453,73 +4456,77 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires an exact retained original declaration packet"]
-    fn retained_original_durable_copy_cost() {
-        use std::time::Instant;
+    mod measurements {
+        use super::*;
 
-        fn io_counters() -> (u64, u64, u64) {
-            let counters = fs::read_to_string("/proc/thread-self/io").unwrap();
-            let value = |key: &str| {
-                counters
-                    .lines()
-                    .find_map(|line| line.strip_prefix(key))
-                    .unwrap()
-                    .trim()
-                    .parse::<u64>()
-                    .unwrap()
-            };
-            (value("wchar:"), value("syscw:"), value("write_bytes:"))
-        }
+        #[test]
+        #[ignore = "requires an exact retained original declaration packet"]
+        fn retained_original_durable_copy_cost() {
+            use std::time::Instant;
 
-        let packet = PathBuf::from(std::env::var_os("TIDEPOOL_PACKAGE_VALIDATION_PACKET").unwrap());
-        for (name, repetitions) in [
-            ("original.hi", vec![1, 10, 100]),
-            ("module-products.cbor", vec![2]),
-        ] {
-            let bytes = fs::read(packet.join(name)).unwrap();
-            let digest: [u8; 32] = Sha256::digest(&bytes).into();
-            for count in repetitions {
-                let root = tempfile::tempdir().unwrap();
-                let destination = root.path().join(name);
-                let creation_before = io_counters();
-                let creation_started = Instant::now();
-                durable_copy(&destination, &bytes, &digest).unwrap();
-                let creation_elapsed = creation_started.elapsed();
-                let creation_after = io_counters();
-                println!(
-                    "DURABLE_COPY_CREATE_COST {}",
-                    serde_json::json!({
-                        "artifact": name, "artifact_sha256": hex(&digest), "artifact_bytes": bytes.len(),
-                        "following_existing_repetitions": count, "nanoseconds": creation_elapsed.as_nanos(),
-                        "thread_wchar": creation_after.0-creation_before.0, "thread_write_syscalls": creation_after.1-creation_before.1,
-                        "thread_write_bytes": creation_after.2-creation_before.2,
-                        "qualification": "first creation plus full verification and durability, measured separately from reuse"
-                    })
-                );
-                let before = io_counters();
-                let started = Instant::now();
-                for _ in 0..count {
+            fn io_counters() -> (u64, u64, u64) {
+                let counters = fs::read_to_string("/proc/thread-self/io").unwrap();
+                let value = |key: &str| {
+                    counters
+                        .lines()
+                        .find_map(|line| line.strip_prefix(key))
+                        .unwrap()
+                        .trim()
+                        .parse::<u64>()
+                        .unwrap()
+                };
+                (value("wchar:"), value("syscw:"), value("write_bytes:"))
+            }
+
+            let packet =
+                PathBuf::from(std::env::var_os("TIDEPOOL_PACKAGE_VALIDATION_PACKET").unwrap());
+            for (name, repetitions) in [
+                ("original.hi", vec![1, 10, 100]),
+                ("module-products.cbor", vec![2]),
+            ] {
+                let bytes = fs::read(packet.join(name)).unwrap();
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                for count in repetitions {
+                    let root = tempfile::tempdir().unwrap();
+                    let destination = root.path().join(name);
+                    let creation_before = io_counters();
+                    let creation_started = Instant::now();
                     durable_copy(&destination, &bytes, &digest).unwrap();
+                    let creation_elapsed = creation_started.elapsed();
+                    let creation_after = io_counters();
+                    println!(
+                        "DURABLE_COPY_CREATE_COST {}",
+                        serde_json::json!({
+                            "artifact": name, "artifact_sha256": hex(&digest), "artifact_bytes": bytes.len(),
+                            "following_existing_repetitions": count, "nanoseconds": creation_elapsed.as_nanos(),
+                            "thread_wchar": creation_after.0-creation_before.0, "thread_write_syscalls": creation_after.1-creation_before.1,
+                            "thread_write_bytes": creation_after.2-creation_before.2,
+                            "qualification": "first creation plus full verification and durability, measured separately from reuse"
+                        })
+                    );
+                    let before = io_counters();
+                    let started = Instant::now();
+                    for _ in 0..count {
+                        durable_copy(&destination, &bytes, &digest).unwrap();
+                    }
+                    let elapsed = started.elapsed();
+                    let after = io_counters();
+                    assert_eq!(fs::read(&destination).unwrap(), bytes);
+                    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+                    println!(
+                        "DURABLE_COPY_COST {}",
+                        serde_json::json!({
+                            "artifact": name, "artifact_sha256": hex(&digest), "artifact_bytes": bytes.len(),
+                            "existing_repetitions": count, "nanoseconds": elapsed.as_nanos(),
+                            "thread_wchar": after.0-before.0, "thread_write_syscalls": after.1-before.1,
+                            "thread_write_bytes": after.2-before.2,
+                            "qualification": "actual captured payload; first publication excluded, exact existing path reused; no compiler/native authority issued"
+                        })
+                    );
                 }
-                let elapsed = started.elapsed();
-                let after = io_counters();
-                assert_eq!(fs::read(&destination).unwrap(), bytes);
-                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
-                println!(
-                    "DURABLE_COPY_COST {}",
-                    serde_json::json!({
-                        "artifact": name, "artifact_sha256": hex(&digest), "artifact_bytes": bytes.len(),
-                        "existing_repetitions": count, "nanoseconds": elapsed.as_nanos(),
-                        "thread_wchar": after.0-before.0, "thread_write_syscalls": after.1-before.1,
-                        "thread_write_bytes": after.2-before.2,
-                        "qualification": "actual captured payload; first publication excluded, exact existing path reused; no compiler/native authority issued"
-                    })
-                );
             }
         }
     }
-
     #[test]
     fn materialization_modes_existing_payload_refuses_wrong_digest_bytes_and_symlink() {
         for mode in [MaterializationMode::Scratch, MaterializationMode::Durable] {

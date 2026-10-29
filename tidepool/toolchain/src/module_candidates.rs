@@ -3248,70 +3248,74 @@ pub(crate) mod tests {
     use proptest::strategy::ValueTree;
     use proptest::test_runner::{Config, FileFailurePersistence, TestRunner};
 
-    #[test]
-    #[ignore = "requires retained Core record input and fresh output directory"]
-    fn retained_core_candidate_production_emitter() {
-        let input = PathBuf::from(
-            std::env::var_os("TIDEPOOL_CANDIDATE_RECORD_INPUT").expect("retained Core record"),
-        );
-        let output = PathBuf::from(
-            std::env::var_os("TIDEPOOL_CANDIDATE_RECORD_OUTPUT").expect("fresh output directory"),
-        );
-        assert!(!output.exists(), "diagnostic output must be fresh");
-        let input_bytes = fs::read(&input).unwrap();
-        assert!(input_bytes.len() <= RECORD_LIMIT + HEADER_LIMIT + 12);
-        let record = read_record_path(&input).expect("authenticated production record");
-        assert_eq!(record.unit, "main");
-        assert_eq!(record.module, "Tidepool.Effects.Core");
-        let endpoint = record.endpoint.clone();
-        let include = record.include.clone();
-        let original_products = record.products.clone();
-        let original_interface = record.interface.clone();
-        let original_packages = record.package_imports.clone();
-        let original_version = version_hash(&record);
-        // Ordinary selection exercises the production emitter without asserting
-        // that this single vertex closes an exact-context candidate graph.
-        let selected = select_records(
-            &endpoint,
-            &include,
-            &output,
-            vec![(record, CandidateOrigin::Ordinary)],
-        )
-        .expect("production candidate selection");
-        assert_eq!(selected.by_owner.len(), 1);
-        let bundle = &selected.by_owner[&("main".into(), "Tidepool.Effects.Core".into())];
-        assert_eq!(bundle.product.groups.len(), 6037);
-        assert!(!generation_dependent(&bundle.product));
-        assert_eq!(bundle.owner.module_version.0, original_version);
-        assert_eq!(bundle.product.bytes(), original_products);
-        assert_eq!(fs::read(&bundle.iface_path).unwrap(), original_interface);
-        assert_eq!(
-            fs::read(&bundle.package_imports_path).unwrap(),
-            original_packages
-        );
-        let original_product_path =
-            output.join(format!("candidate-{}.tpmod", hex(&original_version)));
-        assert_eq!(fs::read(&original_product_path).unwrap(), original_products);
-        assert_eq!(fs::read(&input).unwrap(), input_bytes);
-        fs::write(
-            output.join("emitter-result.json"),
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "scope": "production ordinary emitter; not exact closure or worker admission",
-                "record": input,
-                "record_sha256": sha(&input_bytes),
-                "manifest": selected.manifest_path,
-                "module": bundle.owner.module,
-                "group_rows": bundle.product.groups.len(),
-                "module_version": hex(&original_version),
-                "products": {"path": original_product_path, "bytes": original_products.len(), "sha256": sha(&original_products)},
-                "interface": {"path": bundle.iface_path, "bytes": original_interface.len(), "sha256": sha(&original_interface)},
-                "packages": {"path": bundle.package_imports_path, "bytes": original_packages.len(), "sha256": sha(&original_packages)}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    }
+    mod retained_diagnostics {
+        use super::*;
 
+        #[test]
+        #[ignore = "requires retained Core record input and fresh output directory"]
+        fn retained_core_candidate_production_emitter() {
+            let input = PathBuf::from(
+                std::env::var_os("TIDEPOOL_CANDIDATE_RECORD_INPUT").expect("retained Core record"),
+            );
+            let output = PathBuf::from(
+                std::env::var_os("TIDEPOOL_CANDIDATE_RECORD_OUTPUT")
+                    .expect("fresh output directory"),
+            );
+            assert!(!output.exists(), "diagnostic output must be fresh");
+            let input_bytes = fs::read(&input).unwrap();
+            assert!(input_bytes.len() <= RECORD_LIMIT + HEADER_LIMIT + 12);
+            let record = read_record_path(&input).expect("authenticated production record");
+            assert_eq!(record.unit, "main");
+            assert_eq!(record.module, "Tidepool.Effects.Core");
+            let endpoint = record.endpoint.clone();
+            let include = record.include.clone();
+            let original_products = record.products.clone();
+            let original_interface = record.interface.clone();
+            let original_packages = record.package_imports.clone();
+            let original_version = version_hash(&record);
+            // Ordinary selection exercises the production emitter without asserting
+            // that this single vertex closes an exact-context candidate graph.
+            let selected = select_records(
+                &endpoint,
+                &include,
+                &output,
+                vec![(record, CandidateOrigin::Ordinary)],
+            )
+            .expect("production candidate selection");
+            assert_eq!(selected.by_owner.len(), 1);
+            let bundle = &selected.by_owner[&("main".into(), "Tidepool.Effects.Core".into())];
+            assert_eq!(bundle.product.groups.len(), 6037);
+            assert!(!generation_dependent(&bundle.product));
+            assert_eq!(bundle.owner.module_version.0, original_version);
+            assert_eq!(bundle.product.bytes(), original_products);
+            assert_eq!(fs::read(&bundle.iface_path).unwrap(), original_interface);
+            assert_eq!(
+                fs::read(&bundle.package_imports_path).unwrap(),
+                original_packages
+            );
+            let original_product_path =
+                output.join(format!("candidate-{}.tpmod", hex(&original_version)));
+            assert_eq!(fs::read(&original_product_path).unwrap(), original_products);
+            assert_eq!(fs::read(&input).unwrap(), input_bytes);
+            fs::write(
+                output.join("emitter-result.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "scope": "production ordinary emitter; not exact closure or worker admission",
+                    "record": input,
+                    "record_sha256": sha(&input_bytes),
+                    "manifest": selected.manifest_path,
+                    "module": bundle.owner.module,
+                    "group_rows": bundle.product.groups.len(),
+                    "module_version": hex(&original_version),
+                    "products": {"path": original_product_path, "bytes": original_products.len(), "sha256": sha(&original_products)},
+                    "interface": {"path": bundle.iface_path, "bytes": original_interface.len(), "sha256": sha(&original_interface)},
+                    "packages": {"path": bundle.package_imports_path, "bytes": original_packages.len(), "sha256": sha(&original_packages)}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }
     #[test]
     #[ignore = "requires matched Haskell worker and Rust frontend"]
     #[serial_test::serial]
