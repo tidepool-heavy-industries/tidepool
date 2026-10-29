@@ -15,10 +15,8 @@ results into a text or JSON protocol.
 Installed handlers choose their model-facing text with `presentWith`: use `id`
 for `Text`, `presentJson` for JSON, or `presentDisplay` for an existing
 `Display` rendering. The structured result remains separate for hooks and
-programmatic callers. The example
-workspace's [Shell presenter](examples/workspace/.exomonad/Project/Shell.hs)
-receives typed command observations and retained output. This is the example for
-presenting tool results inside the tool itself.
+programmatic callers. The example workspace's
+[shell tools](../.exomonad/workspace/Project/Shell.hs) assemble the command record.
 
 An after-tool hook observes a completed call; it does not rewrite that tool's
 result. Keep presentation in the typed tool seam and recurring coordination in

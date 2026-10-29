@@ -203,7 +203,7 @@ worktree evidence. `settledResponse` returns the same result inside
 
 The short request fence above shows only successful admission and reply. In the
 example workspace's optional Project package,
-[`Project.WorkflowExamples`](../examples/workspace/.exomonad/Project/WorkflowExamples.hs)
+[`Project.WorkflowExamples`](../../.exomonad/workspace/Project/WorkflowExamples.hs)
 shows how `admitCandidates` retains admissions in `candidateAdmissions` and the
 checkpoint-release outcome in `candidateCheckpointRelease`.
 `awaitCandidates` returns either `CandidateObservationFailed AwaitError` or

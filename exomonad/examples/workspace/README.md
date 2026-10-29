@@ -23,8 +23,8 @@ and recipe data used by native tests come from that same recorded commit.
 
 [`AgentSpec.hs`](.exomonad/AgentSpec.hs) composes the records in
 [`Project/Tools.hs`](../../../.exomonad/workspace/Project/Tools.hs). The shell record uses
-[`Project/Shell.hs`](../../../.exomonad/workspace/Project/Shell.hs) to present typed command
-observations and retained output. These presenters are part of their tools.
+[`Project/Shell.hs`](../../../.exomonad/workspace/Project/Shell.hs) to assemble the shell
+record.
 Every installed function tool chooses its model-facing text explicitly:
 `presentWith id` for `Text`, `presentWith presentJson` for JSON, or
 `presentWith presentDisplay` for an existing `Display` rendering.

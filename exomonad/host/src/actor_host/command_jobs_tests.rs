@@ -1991,8 +1991,8 @@ async fn command_skill_examples_execute_in_the_resident_workbench() {
         .run_scenario(|campaign| {
             Box::pin(async move {
                 let skill = include_str!(
-        "../../../../exomonad/examples/workspace/.exomonad/skills/exomonad-command/SKILL.md"
-    );
+                    "../../../../.exomonad/workspace/skills/exomonad-command/SKILL.md"
+                );
                 let mut examples = skill
                     .split("```haskell\n")
                     .skip(1)
