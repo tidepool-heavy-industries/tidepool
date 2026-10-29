@@ -373,42 +373,22 @@ where
                 Ok(observation) => observation,
                 Err(stop) => {
                     let error = match stop {
-                        CommandObservationStop::Cancelled => {
-                            if let Some(control) = control {
-                                environment
-                                    .runner
-                                    .abort_cancelled_live(context.clone(), continuation, control)
-                                    .await
-                            } else {
-                                let abort = environment
-                                    .runner
-                                    .abort_live(context.clone(), continuation)
-                                    .await;
-                                ResidentActorWorkbenchError::ActorProtocol(
-                                    "cancelled observation has no execution control".into(),
-                                )
-                                .after_abort(abort)
-                            }
+                        CommandObservationStop::Cancelled(control) => {
+                            environment
+                                .runner
+                                .abort_cancelled_live(context.clone(), continuation, control)
+                                .await
                         }
-                        CommandObservationStop::Retired(terminal) => {
-                            if let Some(control) = control {
-                                environment
-                                    .runner
-                                    .abort_retired_live(
-                                        context.clone(),
-                                        continuation,
-                                        control,
-                                        terminal,
-                                    )
-                                    .await
-                            } else {
-                                let abort = environment
-                                    .runner
-                                    .abort_live(context.clone(), continuation)
-                                    .await;
-                                ResidentActorWorkbenchError::RetiredBeforeAdmission(terminal)
-                                    .after_abort(abort)
-                            }
+                        CommandObservationStop::Retired { terminal, control } => {
+                            environment
+                                .runner
+                                .abort_retired_live(
+                                    context.clone(),
+                                    continuation,
+                                    control,
+                                    terminal,
+                                )
+                                .await
                         }
                         CommandObservationStop::UnselectedWake(reason) => {
                             let abort = environment
@@ -601,17 +581,20 @@ pub(super) fn waits_for_completion(request: &CommandsReq) -> bool {
     )
 }
 
-enum CommandObservationStop {
-    Cancelled,
-    Retired(crate::ActorTerminal),
+enum CommandObservationStop<'a> {
+    Cancelled(&'a crate::WorkbenchExecutionControl),
+    Retired {
+        terminal: crate::ActorTerminal,
+        control: &'a crate::WorkbenchExecutionControl,
+    },
     UnselectedWake(String),
 }
 
-async fn wait_for_observation<F: std::future::Future>(
+async fn wait_for_observation<'a, F: std::future::Future>(
     kernel: &KernelContext,
-    control: Option<&crate::WorkbenchExecutionControl>,
+    control: Option<&'a crate::WorkbenchExecutionControl>,
     waiting: F,
-) -> Result<F::Output, CommandObservationStop> {
+) -> Result<F::Output, CommandObservationStop<'a>> {
     let Some(control) = control else {
         return Ok(waiting.await);
     };
@@ -622,13 +605,13 @@ async fn wait_for_observation<F: std::future::Future>(
                 Ok(observation)
             } else {
                 Err(match control.cancellation_cause() {
-                    Some(_) => CommandObservationStop::Cancelled,
+                    Some(_) => CommandObservationStop::Cancelled(control),
                     None => CommandObservationStop::UnselectedWake(control.interruption_detail("command observation")),
                 })
             }
         }
-        _ = control.wait_for_cancellation() => Err(CommandObservationStop::Cancelled),
-        terminal = kernel.wait_requested_shutdown() => Err(CommandObservationStop::Retired(terminal)),
+        _ = control.wait_for_cancellation() => Err(CommandObservationStop::Cancelled(control)),
+        terminal = kernel.wait_requested_shutdown() => Err(CommandObservationStop::Retired { terminal, control }),
     }
 }
 
