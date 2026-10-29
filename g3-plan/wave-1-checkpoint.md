@@ -86,8 +86,14 @@ Baseline and 6f source share the native-to-Rejected conversion; this establishes
 pre-existing policy, not baseline execution or regression attribution. Approved
 follow-up 84c82a7c9b deletes that conversion, cell-rejection fallback capability
 and dead string-advice plumbing. Native failures use the existing typed
-failed-unit/partial-prefix owner regardless of effect boundary; compile/check
-failures remain Rejected. Verification is pending; the follow-up is unaccepted.
+failed-unit receipt owner regardless of effect boundary; compile/check failures
+remain Rejected. Failed cells keep new bindings/declarations unpublished, preserve
+prior public state and output/effect receipts, and allow a next cell after ordinary
+settlement. Completed private-binding receipts are execution evidence, not public
+publication; strict runtime refusal remains. Independently committed display/
+callback publications, including earlier in the same cell, retain their backing.
+The host oracle notebook_failed_cells_preserve_public_state_and_receipts from
+c730 is source-joined at a605; execution and acceptance remain pending.
 
 The [bootstrap carrier review](/srv/swarm/evidence/inanna/g3-cleanup-options-20261028/constructor-identity/bootstrap-basis-first-review.md)
 and [producer-to-World trace](/srv/swarm/evidence/inanna/g3-cleanup-options-20261028/constructor-identity/bootstrap-world-handoff.md)

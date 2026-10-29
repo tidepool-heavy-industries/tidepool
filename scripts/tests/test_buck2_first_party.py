@@ -1171,6 +1171,7 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
                 'resident_workbench::request_tests::dropping_the_task_that_holds_an_armed_parked_hole_guard_aborts_the_hole',
                 'resident_workbench::request_tests::private_input_retirement_refusal_retains_original_cleanup_owner',
                 'resident_workbench::request_tests::public_host_input_acceptance_and_abandonment_preserve_owned_bindings',
+                'resident_actor::commands::retention_tests::native_abort_refusals_and_unselected_waits_keep_original_outcomes',
                 'resident_workbench::request_tests::reconstructed_parked_abort_observes_existing_child_teardown',
                 'resident_workbench::request_tests::reconstructed_public_host_cleanup_observes_existing_child_teardown',
                 'resident_workbench::request_tests::retired_source_private_inputs_retire_through_cleanup_checkout',

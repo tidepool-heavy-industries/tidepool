@@ -31,8 +31,10 @@ The remaining closure direction is deliberately small: InvocationWork owns enrol
 work; an affine task obligation covers zero-hole loss; runtime private enrollment
 occurs inside checkout; close before retiring exact pending HOST custody. The
 original PublicationDecision remains the only commit arbiter. Publication does
-not discharge unrelated cleanup, and failed suffix cleanup must preserve published
-callback/display backing.
+not discharge unrelated cleanup. A failed cell keeps its new bindings unpublished
+and preserves prior public state. Independently committed callback/display
+publications retain their backing, including before later failure in the same cell;
+completed private-binding receipts do not imply cell-binding publication.
 
 No new generic lifecycle state machine, orphan queue or retry scheduler is released.
 The [Task 2.2 first-interface gate](task-2.2-actor-execution-authority/TASK.md) remains mandatory before broad migration.

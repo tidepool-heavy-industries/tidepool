@@ -13,17 +13,17 @@ smallest missing history rather than a second lifecycle simulator.
 | History | Required observable distinction |
 |---|---|
 | Startup and refresh | Actual Exomonad/Persona startup and refresh select the intended source/spec/tools. The first World carries the host-issued bootstrap Original selection without exposing synthetic scaffold binders or weakening constructor identity checks |
-| Multiple cells and file effects | Real read/write effects and successive cells work; a settled ordinary error permits a subsequent successful cell without transparent replay |
+| Multiple cells and file effects | Real read/write effects and successive cells work; a failed cell leaves new bindings/declarations unpublished, preserves prior public state and output/effect receipts, and permits a subsequent successful cell after ordinary settlement without replay. Pending host oracle: notebook_failed_cells_preserve_public_state_and_receipts |
 | Helpers and typed requests | Start, typed request/reply and finish settle through their actual owners; parent completion does not prematurely free a still-legitimate helper/callback |
 | Bounded reload and refusal | Source reload succeeds within its supported contract; invalid reload refuses without partial publication, trailing work or loss of usable prior state |
 | AgentSpec replacement | Equal-surface ReplaceSpec remains usable; incompatible surface refuses. This is distinct from deleted replaceActor/R.replace |
-| Cancellation evidence | Output-only and mixed-effect cancellation preserve output, operations, bindings and the actual issued cancellation cause (existing Unknown only when unavailable); no trailing item/after_tool; once settled, next cell succeeds |
+| Cancellation evidence | Output-only and mixed-effect cancellation preserve output, operations, completed private-binding receipts and the actual issued cancellation cause (existing Unknown only when unavailable); no trailing item/after_tool; once settled, next cell succeeds |
 | Fused start | Exact Reserved owner covers pre-return/post-issuance failure with a sibling prefix retained; post-commit error preserves committed progress; ordinary declarations/values still start |
 | Zero-hole loss and late enrollment | Dropping before first park/after last resume closes the actual owner; late blocking completion joins/refuses without losing its exact payload |
 | Pending HOST | Private enrollment occurs inside checkout; closure precedes exact pending retirement; failed acceptance/refusal retains real custody and cannot be hidden by later reconciliation |
 | Post-publication loss | The original PublicationDecision is bound at slot birth; committed/Unknown receipts and durability obligations survive waiter/task loss. Terminal frozen-intent extraction preserves published backing and does not duplicate publication |
 | Closing versus issued work | Reach Closing with a real already-issued ticket. Observe its permitted settlement or typed refusal with actual partial effects/output/custody retained; closing new work alone cannot certify that ticket settled |
-| Published callback and failed suffix | A display/callback published before suffix failure remains usable with its original source/native backing; cleanup of the failed cell cannot revoke it |
+| Published callback and failed suffix | A display/callback whose separate publication committed remains usable with its original source/native backing, including before a later item fails in the same cell; cleanup cannot revoke it. This does not publish the failed cell's new bindings/declarations |
 | Exact parked refusal | Lexical death/same-owner epoch, replacement machine same-name frame and equal-id foreign registry distinguish valid disposal from refusal; no stale owner consumes a live replacement frame |
 | Observer independence | Inspect raw state before another checkout/getter can clean it; realm first-callback panic leaves native/resident metadata coherent and preserves sibling ownership |
 | Handler failure | A record handler failure retires the affected actor and settles pending requests/finish honestly; no paused repair or seamless replacement route remains |

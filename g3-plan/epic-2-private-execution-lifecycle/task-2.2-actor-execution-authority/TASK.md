@@ -19,7 +19,8 @@ recorded. This is not complete same-SHA hosted/core qualification.
 ## Released cancellation cause and actor evidence
 
 Use workbench_failure_from_active_unit to preserve current operations, effect
-output and recovered bindings exactly once. Output-only cancellation needs a real
+output and completed private-binding receipts exactly once. Those receipts record
+execution; they do not establish public binding publication. Output-only cancellation needs a real
 Stopped receipt rather than empty NotRun. Preserve the actual issued
 WorkbenchCancellationCause in InvocationCancelled(Cause). Unknown is an existing
 variant for unavailable attribution; it must not replace a known issued cause.
@@ -28,9 +29,14 @@ unrelated errors instead of mapping them to cancellation. The candidate carrier
 migration remains pending acceptance; this is not a claim that it is joined.
 Cooperative RequestCancelled acknowledgment is not the abandonment terminal.
 
-A settled ordinary failure/cancellation must permit the next cell. It must not
-run trailing items, allocate after_tool or erase already committed/uncertain
-operations. Test output-only and mixed-effect cancellation and a successful next
+A failed cell keeps its new bindings and declarations unpublished and preserves
+prior public state. A settled ordinary failure/cancellation must permit the next
+cell. It must not run trailing items, allocate after_tool or erase completed output
+and committed/uncertain effect receipts. Preserve strict runtime publication refusal;
+completed private execution is not permission to publish a failed binding prefix.
+This cell-binding rule does not revoke independently committed display/callback
+publications or their backing, including those emitted before a later item fails
+in the same cell; their separate publication authority remains unchanged. Test output-only and mixed-effect cancellation and a successful next
 cell through the production consumer, with a matched old-path failure.
 
 Runtime capture-settlement facts/output transport is part of the pending
@@ -47,8 +53,9 @@ native-to-Rejected conversion before next-cell assertions. Baseline source share
 that conversion; no baseline execution or regression attribution is established.
 Approved follow-up 84c82a7c9b deletes the conversion, cell-rejection fallback
 capability and dead string-advice plumbing: native errors use the existing typed
-failed-unit/partial-prefix owner regardless of effect boundary; compile/check
-failures remain Rejected. This follow-up is verifying and unaccepted. It carries CellCheckCause::{Compiler, SourceAdmission,
+failed-unit receipt owner regardless of effect boundary; compile/check failures
+remain Rejected. The failed cell publishes no new bindings: retained output,
+effects and completed private-binding receipts are execution evidence only. This follow-up is verifying and unaccepted. It carries CellCheckCause::{Compiler, SourceAdmission,
 Session} and one owning failure-facts implementation across runtime/actor consumers. Keep the primary operation cause separate from aggregate cleanup failure,
 physical machine disposition, output/partial effects and fallback authority.
 Nested cleanup errors must not overwrite the primary failure or turn a refused
