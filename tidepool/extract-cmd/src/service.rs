@@ -57,6 +57,7 @@ pub(crate) enum ServiceMessage {
     Boot { epoch: [u8; 32] },
     Acquisition { outcome: AcquisitionObservation },
     Ready { endpoint: String },
+    StopRequested,
     Terminal { observation: ServiceTerminal },
 }
 #[derive(Serialize, Deserialize)]
@@ -120,6 +121,7 @@ pub(crate) struct ServicePump {
     epoch: Option<[u8; 32]>,
     acquisition: Option<AcquisitionObservation>,
     endpoint: Option<String>,
+    stop_requested: bool,
     terminal: Option<ServiceTerminal>,
     ended: bool,
     broken: bool,
@@ -142,6 +144,7 @@ impl ServicePump {
             epoch: None,
             acquisition: None,
             endpoint: None,
+            stop_requested: false,
             terminal: None,
             ended: false,
             broken: false,
@@ -159,6 +162,9 @@ impl ServicePump {
     }
     pub fn terminal(&self) -> Option<&ServiceTerminal> {
         self.terminal.as_ref()
+    }
+    pub fn stop_requested(&self) -> bool {
+        self.stop_requested
     }
     pub fn poll(&mut self) -> io::Result<()> {
         if self.broken {
@@ -268,6 +274,11 @@ impl ServicePump {
                     }
                     self.endpoint = Some(endpoint);
                 }
+                ServiceMessage::StopRequested
+                    if self.endpoint.is_some() && !self.stop_requested =>
+                {
+                    self.stop_requested = true;
+                }
                 ServiceMessage::Terminal { observation }
                     if self.epoch == Some(observation.epoch) =>
                 {
@@ -331,7 +342,8 @@ impl Observation {
         }
     }
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct OwnedServiceReport {
     pub schema: u32,
     pub kind: String,
@@ -393,6 +405,298 @@ impl OwnedServiceReport {
     }
 }
 
+/// Validated observations from one frontend owner. Reading or cloning this
+/// report confers no source-release or process-retirement authority.
+#[derive(Clone, Debug)]
+pub struct OwnedCompilerServiceReport {
+    pub socket_path: Option<PathBuf>,
+    report: OwnedServiceReport,
+}
+
+impl OwnedCompilerServiceReport {
+    fn acquisition_succeeded(&self) -> bool {
+        match &self.report.acquisition {
+            AcquisitionObservation::NotConfigured => true,
+            AcquisitionObservation::Acquired { publication, .. } => publication.is_empty(),
+            _ => false,
+        }
+    }
+    pub fn is_ready(&self) -> bool {
+        let r = &self.report;
+        r.action.status == ObservationStatus::Running
+            && r.daemon_reap.status == ObservationStatus::Pending
+            && r.service_terminal.is_none()
+            && r.daemon_epoch.is_some()
+            && r.daemon_pid.is_some()
+            && r.endpoint.is_some()
+            && r.producer.is_some()
+            && r.socket_path.is_some()
+            && r.publication_failures.is_empty()
+            && r.settlement_failures.is_empty()
+            && self.acquisition_succeeded()
+    }
+
+    pub fn matches_endpoint(&self, identity: &crate::CompilerIdentity) -> bool {
+        let r = &self.report;
+        r.endpoint.as_deref() == Some(identity.to_hex().as_str())
+            && r.producer.as_deref() == Some(identity.producer_hex().as_str())
+            && match (&r.acquisition, identity.package_source_association()) {
+                (AcquisitionObservation::NotConfigured, None) => true,
+                (AcquisitionObservation::Acquired { .. }, Some(source)) => {
+                    r.daemon_epoch.as_deref()
+                        == Some(crate::endpoint::hex(source.service_epoch()).as_str())
+                }
+                _ => false,
+            }
+    }
+
+    /// Terminal owner publication, including retained or failed settlement.
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self.report.action.status,
+            ObservationStatus::Exited | ObservationStatus::Failed
+        ) && self.report.daemon_reap.status != ObservationStatus::Pending
+            && self.report.artifact_retention.status != ObservationStatus::Pending
+    }
+
+    pub fn same_service_as(&self, other: &Self) -> bool {
+        let (a, b) = (&self.report, &other.report);
+        a.owner_directory == b.owner_directory
+            && a.operation == b.operation
+            && a.daemon_epoch.is_some()
+            && a.daemon_epoch == b.daemon_epoch
+            && a.daemon_pid.is_some()
+            && a.daemon_pid == b.daemon_pid
+            && a.endpoint.is_some()
+            && a.endpoint == b.endpoint
+            && a.producer == b.producer
+            && a.socket_path == b.socket_path
+    }
+
+    /// Successful action and positively observed retirement are independent of
+    /// schema-2 `complete`, which also permits a fully settled failed startup.
+    pub fn is_retired_successfully(&self) -> bool {
+        let r = &self.report;
+        let successful_exit = |o: &Observation, status| {
+            o.status == status
+                && o.exit_code == Some(0)
+                && o.success == Some(true)
+                && o.signal.is_none()
+                && o.failure.is_none()
+        };
+        r.complete
+            && self.is_finished()
+            && r.endpoint.is_some()
+            && r.socket_path.is_some()
+            && successful_exit(&r.action, ObservationStatus::Exited)
+            && successful_exit(&r.daemon_reap, ObservationStatus::Reaped)
+            && r.service_terminal
+                .as_ref()
+                .is_some_and(|t| t.workers_retired && t.socket_retired && t.failures.is_empty())
+            && matches!(r.artifact_retention.status, ObservationStatus::Removed)
+            && r.artifact_retention.failure.is_none()
+            && r.source_settlement.failure.is_none()
+            && self.acquisition_succeeded()
+    }
+}
+
+/// Read a bounded, private, exact-owner schema-2 record without following a
+/// final symlink. This decoder never constructs `CompleteServiceRetirement`.
+pub fn read_owned_compiler_service_report(owner: &Path) -> io::Result<OwnedCompilerServiceReport> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let private = |metadata: &std::fs::Metadata| {
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0
+    };
+    if !owner.is_absolute() || std::fs::canonicalize(owner)? != owner {
+        return Err(invalid("owned service report owner must be canonical"));
+    }
+    let metadata = std::fs::metadata(owner)?;
+    if !metadata.is_dir() || !private(&metadata) {
+        return Err(invalid("owned service report owner must be private"));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(owner.join(REPORT))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !private(&metadata) || metadata.len() > LIMIT {
+        return Err(invalid(
+            "owned service report must be a private regular file within 16 MiB",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(invalid("owned service report grew beyond 16 MiB"));
+    }
+    let report: OwnedServiceReport = serde_json::from_slice(&bytes)?;
+    validate_report(&report, owner)?;
+    Ok(OwnedCompilerServiceReport {
+        socket_path: report.socket_path.clone(),
+        report,
+    })
+}
+
+fn digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_report(r: &OwnedServiceReport, owner: &Path) -> io::Result<()> {
+    use ObservationStatus::*;
+    let normalized = |p: &Path| {
+        p.is_absolute()
+            && !p
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            && p.components().collect::<PathBuf>().as_os_str() == p.as_os_str()
+    };
+    if r.schema != 2
+        || r.kind != "owned-compiler-service"
+        || r.owner_directory != owner
+        || !digest(&r.operation)
+        || [&r.daemon_epoch, &r.producer, &r.endpoint]
+            .into_iter()
+            .flatten()
+            .any(|v| !digest(v))
+        || r.daemon_pid == Some(0)
+        || r.socket_path.as_ref().is_some_and(|p| !normalized(p))
+    {
+        return Err(invalid(
+            "owned service report has invalid identity or owner",
+        ));
+    }
+    for (o, allowed) in [
+        (&r.action, &[NotStarted, Running, Exited, Failed][..]),
+        (
+            &r.daemon_reap,
+            &[NotStarted, Pending, Reaped, Unconfirmed][..],
+        ),
+        (
+            &r.source_settlement,
+            &[Pending, Settled, NotConfigured, Retained][..],
+        ),
+        (
+            &r.artifact_retention,
+            &[Pending, Removed, Failed, Retained][..],
+        ),
+    ] {
+        if !allowed.contains(&o.status)
+            || (!matches!(o.status, Exited | Reaped)
+                && (o.exit_code.is_some() || o.success.is_some() || o.signal.is_some()))
+            || o.signal.is_some_and(|signal| signal <= 0)
+            || (o.success == Some(true) && (o.exit_code != Some(0) || o.signal.is_some()))
+        {
+            return Err(invalid("owned service report has invalid observation"));
+        }
+    }
+    let reference = |r: &ServiceReference| {
+        if normalized(&r.path) {
+            Ok(())
+        } else {
+            Err(invalid("invalid service reference"))
+        }
+    };
+    let attempt = match &r.acquisition {
+        AcquisitionObservation::NotConfigured => None,
+        AcquisitionObservation::Acquired {
+            attempt,
+            receipt,
+            profile,
+            ..
+        } => {
+            reference(receipt)?;
+            reference(profile)?;
+            if receipt.path != owner.join("package-source/receipt.json") {
+                return Err(invalid("foreign source receipt"));
+            }
+            Some(attempt)
+        }
+        AcquisitionObservation::Refused { attempt, .. } => Some(attempt),
+        AcquisitionObservation::Unknown { attempt, .. } => attempt.as_ref(),
+    };
+    if let Some(attempt) = attempt {
+        reference(attempt)?;
+        if attempt.path != owner.join("compiler-service-source.attempt.json") {
+            return Err(invalid("foreign source attempt"));
+        }
+    }
+    if let Some(t) = &r.service_terminal {
+        if r.daemon_epoch.as_deref() != Some(crate::endpoint::hex(&t.epoch).as_str()) {
+            return Err(invalid("foreign service terminal"));
+        }
+    }
+    let acquisition_complete = match &r.acquisition {
+        AcquisitionObservation::NotConfigured => r.source_settlement.status == NotConfigured,
+        AcquisitionObservation::Acquired { publication, .. }
+        | AcquisitionObservation::Refused { publication, .. } => {
+            publication.is_empty() && r.source_settlement.status == Settled
+        }
+        AcquisitionObservation::Unknown { .. } => false,
+    };
+    if r.complete
+        && (!r
+            .service_terminal
+            .as_ref()
+            .is_some_and(|t| t.workers_retired && t.socket_retired)
+            || r.daemon_reap.status != Reaped
+            || r.daemon_reap.exit_code.is_none()
+            || r.daemon_pid.is_none()
+            || !r.settlement_failures.is_empty()
+            || !r.publication_failures.is_empty()
+            || !acquisition_complete)
+    {
+        return Err(invalid(
+            "service completeness lacks matching settlement observations",
+        ));
+    }
+    Ok(())
+}
+
+/// Request STOP only from the exact epoch recorded by the selected frontend.
+/// An acknowledgement is not retirement: await a matching successful report.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "bounded synchronous STOP request"
+)]
+pub fn request_owned_compiler_service_stop(report: &OwnedCompilerServiceReport) -> io::Result<()> {
+    if !report.is_ready() {
+        return Err(invalid("selected service is not ready for STOP"));
+    }
+    let epoch = report
+        .report
+        .daemon_epoch
+        .as_deref()
+        .ok_or_else(|| invalid("missing service epoch"))?;
+    let mut bytes = [0; 32];
+    for (out, pair) in bytes.iter_mut().zip(epoch.as_bytes().chunks_exact(2)) {
+        *out = u8::from_str_radix(std::str::from_utf8(pair).map_err(io::Error::other)?, 16)
+            .map_err(io::Error::other)?;
+    }
+    let mut request = crate::daemon::StopRequest::start_epoch(
+        report
+            .report
+            .socket_path
+            .as_ref()
+            .ok_or_else(|| invalid("missing service socket"))?,
+        &bytes,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !request.poll()? {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "service STOP acknowledgement unconfirmed",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 /// Affine authority produced from the authenticated child observation and the
 /// actual owned daemon reap. This type deliberately has no decoder/serializer.
 pub(crate) struct CompleteServiceRetirement {
@@ -433,6 +737,89 @@ pub(crate) fn instant_deadline(absolute: u64) -> io::Result<Instant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn successful_retirement_requires_success_beyond_complete() {
+        use std::os::unix::fs::PermissionsExt;
+        use ObservationStatus::*;
+        let owner = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut r = OwnedServiceReport::new(owner.path().to_owned(), [1; 32], false);
+        let identity = crate::CompilerIdentity::daemon([3; 32], [4; 32], [2; 32]);
+        r.daemon_epoch = Some(crate::endpoint::hex(&[2; 32]));
+        r.daemon_pid = Some(1234);
+        r.endpoint = Some(identity.to_hex());
+        r.producer = Some(identity.producer_hex());
+        r.socket_path = Some(owner.path().join("compiler.sock"));
+        r.action = Observation {
+            exit_code: Some(0),
+            success: Some(true),
+            ..Observation::state(Exited)
+        };
+        r.daemon_reap = Observation {
+            exit_code: Some(0),
+            success: Some(true),
+            ..Observation::state(Reaped)
+        };
+        r.service_terminal = Some(ServiceTerminal {
+            epoch: [2; 32],
+            workers_retired: true,
+            socket_retired: true,
+            failures: vec![],
+        });
+        r.artifact_retention = Observation::state(Removed);
+        r.complete = true;
+        r.publish().unwrap();
+        let accepted = read_owned_compiler_service_report(owner.path()).unwrap();
+        assert!(accepted.is_retired_successfully());
+        assert!(accepted.is_finished());
+        assert!(!accepted.is_ready());
+        for failure in ["daemon-exit", "terminal", "action"] {
+            let mut failed = r.clone();
+            match failure {
+                "daemon-exit" => {
+                    failed.daemon_reap.exit_code = Some(37);
+                    failed.daemon_reap.success = Some(false);
+                }
+                "terminal" => failed
+                    .service_terminal
+                    .as_mut()
+                    .unwrap()
+                    .failures
+                    .push("worker failure".into()),
+                "action" => {
+                    failed.action.exit_code = Some(17);
+                    failed.action.success = Some(false);
+                }
+                _ => unreachable!(),
+            }
+            failed.publish().unwrap();
+            let failed = read_owned_compiler_service_report(owner.path()).unwrap();
+            assert!(
+                failed.report.complete,
+                "complete remains independent: {failure}"
+            );
+            assert!(failed.is_finished());
+            assert!(!failed.is_retired_successfully(), "{failure}");
+            assert!(accepted.same_service_as(&failed));
+        }
+        let mut draining = r.clone();
+        draining.complete = false;
+        draining.daemon_reap = Observation::state(Pending);
+        draining.artifact_retention = Observation::state(Pending);
+        draining.publish().unwrap();
+        assert!(
+            !read_owned_compiler_service_report(owner.path())
+                .unwrap()
+                .is_finished(),
+            "STOP acknowledgement does not finish the owner"
+        );
+        r.service_terminal.as_mut().unwrap().epoch = [9; 32];
+        r.publish().unwrap();
+        assert!(
+            read_owned_compiler_service_report(owner.path()).is_err(),
+            "foreign terminal must refuse"
+        );
+    }
     fn child(code: u8) -> crate::process::OwnedChild {
         let mut command = crate::process::command(
             std::env::var_os("TIDEPOOL_TEST_BASH").expect("declared test Bash"),

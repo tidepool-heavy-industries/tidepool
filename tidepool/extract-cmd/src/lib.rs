@@ -68,6 +68,10 @@ pub use request::{
     WorldNonRetentionReason, WorldQueryQuestion, WorldQueryRequest, WorldRealizationRef,
     WorldResidency,
 };
+pub use service::{
+    read_owned_compiler_service_report, request_owned_compiler_service_stop,
+    OwnedCompilerServiceReport,
+};
 
 /// Verify that `socket` is served by a compatible resident compiler daemon.
 ///
@@ -144,6 +148,24 @@ pub fn persistent_daemon_arguments(
         OsString::from("--log-path"),
         log.as_os_str().to_owned(),
     ]);
+    args
+}
+
+/// Start the frontend's persistent service owner without a finite workload.
+/// The owner directory must be fresh; the selected socket and log are explicit.
+pub fn owned_daemon_serve_arguments(
+    owner: &Path,
+    socket: &Path,
+    log: &Path,
+    run_id: &str,
+    workers: usize,
+    rss_ceiling_mb: Option<u64>,
+    allowances: CompilerJobAllowances,
+) -> Vec<OsString> {
+    let mut args =
+        persistent_daemon_arguments(socket, log, run_id, workers, rss_ceiling_mb, allowances);
+    args[0] = "--owned-daemon-serve".into();
+    args.insert(1, owner.as_os_str().to_owned());
     args
 }
 

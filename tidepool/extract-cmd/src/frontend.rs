@@ -47,6 +47,12 @@ pub fn run(args: Vec<OsString>) -> Result<u8, FrontendError> {
     if args.first().is_some_and(|arg| arg == "--owned-daemon-run") {
         return owned_daemon_run(&args[1..]);
     }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--owned-daemon-serve")
+    {
+        return owned_daemon_serve(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "--daemon") {
         let config = parse_daemon(&args[1..])?;
         // Named binding: dropping the guard would close the trace appender's
@@ -154,7 +160,11 @@ impl OwnedServiceStartup {
             .control
             .lock()
             .map_err(|_| io::Error::other("service carrier lock poisoned"))?;
-        let deadline = if matches!(&message, crate::service::ServiceMessage::Terminal { .. }) {
+        let deadline = if matches!(
+            &message,
+            crate::service::ServiceMessage::Terminal { .. }
+                | crate::service::ServiceMessage::StopRequested
+        ) {
             std::time::Instant::now() + std::time::Duration::from_secs(5)
         } else {
             self.deadline
@@ -405,11 +415,18 @@ impl OwnedServiceRun {
             }
         }
         self.publish();
-        let mut stop = if self.daemon.is_some() {
-            self.report
-                .socket_path
+        let mut stop = if self.daemon.is_some()
+            && !self
+                .pump
                 .as_ref()
-                .map(|socket| daemon::StopRequest::start(socket))
+                .is_some_and(|pump| pump.stop_requested() || pump.terminal().is_some())
+        {
+            self.report.socket_path.as_ref().map(|socket| {
+                match self.pump.as_ref().and_then(|pump| pump.epoch()) {
+                    Some(epoch) => daemon::StopRequest::start_epoch(socket, &epoch),
+                    None => daemon::StopRequest::start(socket),
+                }
+            })
         } else {
             None
         };
@@ -601,8 +618,15 @@ struct OwnedInvocation<'a> {
     root: &'a OsStr,
     workers: usize,
     allowances: crate::CompilerJobAllowances,
-    program: &'a OsStr,
-    child_args: &'a [OsString],
+    action: OwnedAction<'a>,
+}
+
+enum OwnedAction<'a> {
+    Workload {
+        program: &'a OsStr,
+        child_args: &'a [OsString],
+    },
+    Serve(DaemonConfig),
 }
 
 fn parse_owned_invocation(args: &[OsString]) -> Result<OwnedInvocation<'_>, FrontendError> {
@@ -653,8 +677,45 @@ fn parse_owned_invocation(args: &[OsString]) -> Result<OwnedInvocation<'_>, Fron
         root,
         workers: workers.map_or(1, std::num::NonZeroUsize::get),
         allowances,
-        program,
-        child_args,
+        action: OwnedAction::Workload {
+            program,
+            child_args,
+        },
+    })
+}
+
+fn owned_daemon_serve(args: &[OsString]) -> Result<u8, FrontendError> {
+    let (root, options) = args.split_first().ok_or_else(|| {
+        FrontendError::Usage(
+            "--owned-daemon-serve ROOT --socket SOCKET --log-path LOG --run-id ID [OPTIONS]".into(),
+        )
+    })?;
+    let mut config = parse_daemon(options)?;
+    if !config.socket.is_absolute()
+        || !config
+            .log_path
+            .as_ref()
+            .is_some_and(|path| path.is_absolute())
+        || config.run_id.is_none()
+        || config.rotate_after.is_some()
+        || config.request_deadline_secs.is_some()
+        || config.watch_stamp.is_some()
+    {
+        return Err(FrontendError::Usage(
+            "owned service requires absolute socket and log paths and an explicit run ID".into(),
+        ));
+    }
+    config.persistent = true;
+    owned_daemon(OwnedInvocation {
+        root,
+        workers: config.workers.unwrap_or(1),
+        allowances: crate::CompilerJobAllowances {
+            foreground: config.foreground_jobs.and_then(std::num::NonZeroUsize::new),
+            preparation: config
+                .preparation_jobs
+                .and_then(std::num::NonZeroUsize::new),
+        },
+        action: OwnedAction::Serve(config),
     })
 }
 
@@ -665,13 +726,20 @@ fn parse_owned_invocation(args: &[OsString]) -> Result<OwnedInvocation<'_>, Fron
     reason = "bounded synchronous owned compiler readiness and acknowledged shutdown"
 )]
 fn owned_daemon_run(args: &[OsString]) -> Result<u8, FrontendError> {
+    owned_daemon(parse_owned_invocation(args)?)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "synchronous compiler owner readiness, action and retirement"
+)]
+fn owned_daemon(invocation: OwnedInvocation<'_>) -> Result<u8, FrontendError> {
     let OwnedInvocation {
         root,
         workers,
         allowances,
-        program,
-        child_args,
-    } = parse_owned_invocation(args)?;
+        action: owned_action,
+    } = invocation;
     for key in crate::package_source::BOOT_ENV {
         if std::env::var_os(key).is_some() {
             return Err(FrontendError::Usage(format!(
@@ -755,23 +823,33 @@ fn owned_daemon_run(args: &[OsString]) -> Result<u8, FrontendError> {
         drop(selected_worker);
         let cache = root.join("cache");
         std::fs::create_dir(&cache).map_err(FrontendError::Io)?;
-        owner.socket_directory = Some(OwnedSocketDirectory::create().map_err(FrontendError::Io)?);
-        let socket = owner
-            .socket_directory
-            .as_ref()
-            .unwrap()
-            .0
-            .join("compiler.sock");
+        let (socket, log, run_id, rss) = match &owned_action {
+            OwnedAction::Serve(config) => (
+                config.socket.clone(),
+                config.log_path.clone().unwrap(),
+                config.run_id.as_deref().unwrap(),
+                config.rss_ceiling_mb,
+            ),
+            OwnedAction::Workload { .. } => {
+                owner.socket_directory =
+                    Some(OwnedSocketDirectory::create().map_err(FrontendError::Io)?);
+                (
+                    owner
+                        .socket_directory
+                        .as_ref()
+                        .unwrap()
+                        .0
+                        .join("compiler.sock"),
+                    root.join("compiler.log"),
+                    "isolated-qualification",
+                    Some(crate::SESSION_WORKER_RSS_CEILING_MB),
+                )
+            }
+        };
         owner.report.socket_path = Some(socket.clone());
         let daemon_log = File::create(root.join("daemon.stderr.log")).map_err(FrontendError::Io)?;
-        let arguments = crate::persistent_daemon_arguments(
-            &socket,
-            &root.join("compiler.log"),
-            "isolated-qualification",
-            workers,
-            Some(crate::SESSION_WORKER_RSS_CEILING_MB),
-            allowances,
-        );
+        let arguments =
+            crate::persistent_daemon_arguments(&socket, &log, run_id, workers, rss, allowances);
         let mut command = owned_timing_command(&frontend, profile);
         let (mut owner_control, daemon_control) =
             std::os::unix::net::UnixStream::pair().map_err(FrontendError::Io)?;
@@ -873,6 +951,52 @@ fn owned_daemon_run(args: &[OsString]) -> Result<u8, FrontendError> {
         }
         owner.report.producer = Some(identity.producer_hex());
         owner.report.endpoint = Some(identity.to_hex());
+        owner.report.action =
+            crate::service::Observation::state(crate::service::ObservationStatus::Running);
+        owner.publish();
+        let (program, child_args) = match &owned_action {
+            OwnedAction::Workload {
+                program,
+                child_args,
+            } => (*program, *child_args),
+            OwnedAction::Serve(_) => loop {
+                owner.poll();
+                if owner.carrier_broken {
+                    return Err(FrontendError::Daemon(
+                        "owned service control carrier failed while serving".into(),
+                    ));
+                }
+                if owner
+                    .pump
+                    .as_ref()
+                    .is_some_and(|pump| pump.stop_requested())
+                {
+                    owner.report.action = crate::service::Observation {
+                        exit_code: Some(0),
+                        success: Some(true),
+                        ..crate::service::Observation::state(
+                            crate::service::ObservationStatus::Exited,
+                        )
+                    };
+                    return Ok(0);
+                }
+                if owner.report.service_terminal.is_some()
+                    || owner
+                        .daemon
+                        .as_mut()
+                        .unwrap()
+                        .0
+                        .try_wait()
+                        .map_err(FrontendError::Io)?
+                        .is_some()
+                {
+                    return Err(FrontendError::Daemon(
+                        "compiler service terminated without an orderly STOP request".into(),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            },
+        };
         let evidence = OwnedCompilerEvidence {
             identity: &identity,
             epoch: &binding.epoch,
@@ -1997,8 +2121,15 @@ mod tests {
             args.extend(["--", "/selected/child", "--child-option"].map(OsString::from));
             let invocation = parse_owned_invocation(&args).unwrap();
             assert_eq!(invocation.root, OsStr::new("/tmp/owned"));
-            assert_eq!(invocation.program, OsStr::new("/selected/child"));
-            assert_eq!(invocation.child_args, &[OsString::from("--child-option")]);
+            let OwnedAction::Workload {
+                program,
+                child_args,
+            } = invocation.action
+            else {
+                panic!("expected workload")
+            };
+            assert_eq!(program, OsStr::new("/selected/child"));
+            assert_eq!(child_args, &[OsString::from("--child-option")]);
             let arguments = crate::persistent_daemon_arguments(
                 Path::new("/tmp/owned.sock"),
                 Path::new("/tmp/compiler.jsonl"),
@@ -2078,7 +2209,8 @@ mod tests {
             proptest::prop_assert_eq!(config.workers, Some(workers));
             proptest::prop_assert_eq!(config.foreground_jobs, Some(foreground as usize));
             proptest::prop_assert_eq!(config.preparation_jobs, Some(preparation as usize));
-            proptest::prop_assert_eq!(invocation.child_args, &[OsString::from("--foreground-jobs"), OsString::from("child-owned")]);
+            let OwnedAction::Workload { child_args, .. } = invocation.action else { panic!("expected workload") };
+            proptest::prop_assert_eq!(child_args, &[OsString::from("--foreground-jobs"), OsString::from("child-owned")]);
         }
     }
 

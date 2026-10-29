@@ -9,6 +9,160 @@ use std::path::Path;
 use std::process::Command;
 use tidepool_extract_cmd::{ExtractCmd, ResolvedExtractBin};
 
+struct PersistentOwner(std::process::Child);
+impl Drop for PersistentOwner {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_persistent_owner(directory: &Path, name: &str, socket: &Path) -> PersistentOwner {
+    let frontend = env!("CARGO_BIN_EXE_tidepool-extract");
+    let mut command = Command::new(frontend);
+    for key in [
+        "TIDEPOOL_EXTRACT_DAEMON_SOCKET",
+        "TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT",
+        "TIDEPOOL_EXTRACT_NO_DAEMON",
+        "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PID",
+        "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PRODUCER",
+        "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_EPOCH",
+        "TIDEPOOL_OWNED_COMPILER_SERVICE",
+    ] {
+        command.env_remove(key);
+    }
+    command
+        .env("TIDEPOOL_EXTRACT", frontend)
+        .env("TIDEPOOL_EXTRACT_WORKER", worker_fixture())
+        .env("TIDEPOOL_GHC_LIBDIR", "unused-by-fixture")
+        .env("TIDEPOOL_COMPILER_DEPLOYMENT", "persistent-fixture")
+        .args(tidepool_extract_cmd::owned_daemon_serve_arguments(
+            &directory.join(name),
+            socket,
+            &directory.join(format!("{name}.log")),
+            name,
+            1,
+            Some(1024),
+            tidepool_extract_cmd::CompilerJobAllowances::default(),
+        ))
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(directory.join(format!("{name}.stderr"))).unwrap());
+    PersistentOwner(command.spawn().unwrap())
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "bounded actual owner observation"
+)]
+fn wait_persistent_report(
+    owner: &Path,
+    ready: bool,
+) -> tidepool_extract_cmd::OwnedCompilerServiceReport {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    loop {
+        match tidepool_extract_cmd::read_owned_compiler_service_report(owner) {
+            Ok(report)
+                if if ready {
+                    report.is_ready()
+                } else {
+                    report.is_finished()
+                } =>
+            {
+                return report
+            }
+            Ok(report) => assert!(
+                !ready || !report.is_finished(),
+                "owner failed before readiness: {report:?}"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("owner observation failed: {error}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "owner report deadline: {}",
+            owner.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn persistent_owner_serves_until_exact_stop_and_fences_a_reused_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("compiler.sock");
+    let mut prior = None;
+    for name in ["first", "successor"] {
+        let root = dir.path().join(name);
+        let mut owner = spawn_persistent_owner(dir.path(), name, &socket);
+        let live = wait_persistent_report(&root, true);
+        assert!(!live.is_finished());
+        assert!(!live.is_retired_successfully());
+        let endpoint = tidepool_extract_cmd::preflight_compiler_daemon(&socket).unwrap();
+        assert!(live.matches_endpoint(&endpoint));
+        if let Some(prior) = &prior {
+            assert!(!live.same_service_as(prior));
+            assert!(
+                tidepool_extract_cmd::request_owned_compiler_service_stop(prior).is_err(),
+                "stale STOP must refuse the successor"
+            );
+            assert!(live.matches_endpoint(
+                &tidepool_extract_cmd::preflight_compiler_daemon(&socket).unwrap()
+            ));
+        }
+        let input = dir.path().join("Expr.hs");
+        fs::write(&input, "alpha").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_tidepool-extract"))
+            .arg("--connect")
+            .arg(&socket)
+            .arg(&input)
+            .arg("--build-products-dir")
+            .arg(dir.path().join("products"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}; daemon: {}",
+            String::from_utf8_lossy(&output.stderr),
+            fs::read_to_string(root.join("daemon.stderr.log")).unwrap_or_default()
+        );
+        assert!(
+            owner.0.try_wait().unwrap().is_none(),
+            "no-workload service remains owned after a request"
+        );
+        tidepool_extract_cmd::request_owned_compiler_service_stop(&live).unwrap();
+        let retired = wait_persistent_report(&root, false);
+        assert!(live.same_service_as(&retired));
+        assert!(retired.is_retired_successfully(), "{retired:?}");
+        assert!(owner.0.wait().unwrap().success());
+        assert!(!root.join("cache").exists());
+        assert!(!socket.exists());
+        prior = Some(live);
+    }
+}
+
+#[test]
+fn persistent_owner_daemon_loss_retains_unconfirmed_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("compiler.sock");
+    let root = dir.path().join("lost");
+    let mut owner = spawn_persistent_owner(dir.path(), "lost", &socket);
+    let live = wait_persistent_report(&root, true);
+    let raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("owned-service.json")).unwrap()).unwrap();
+    assert_eq!(
+        unsafe { libc::kill(raw["daemon_pid"].as_u64().unwrap() as i32, libc::SIGKILL) },
+        0
+    );
+    let retired = wait_persistent_report(&root, false);
+    assert!(live.same_service_as(&retired));
+    assert!(!retired.is_retired_successfully());
+    assert!(!owner.0.wait().unwrap().success());
+    let raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("owned-service.json")).unwrap()).unwrap();
+    assert_eq!(raw["complete"], false);
+    assert!(root.join("cache").exists());
+}
+
 fn worker_fixture() -> std::path::PathBuf {
     std::env::var_os("TIDEPOOL_TEST_WORKER_FIXTURE")
         .map(std::path::PathBuf::from)
@@ -265,23 +419,32 @@ fn frame_path(bytes: &mut Vec<u8>, path: &Path) {
     reason = "real owned frontend/provider refusal and post-acquisition settlement controls"
 )]
 fn configured_startup_failures_retain_acquisition_and_settle_exact_owner() {
-    configured_startup_controls(&["preboot-refusal", "profile-failure"]);
+    configured_startup_controls(&["preboot-refusal", "profile-failure"], false);
+}
+
+#[test]
+fn configured_persistent_startup_failures_are_finished_but_not_successful() {
+    configured_startup_controls(&["preboot-refusal", "profile-failure"], true);
 }
 
 #[test]
 #[ignore = "requires the maintained expected-runner-refusal control"]
 fn configured_source_release_refusal_is_retained() {
-    configured_startup_controls(&["release-refusal"]);
+    configured_startup_controls(&["release-refusal"], false);
 }
 
 #[allow(
     clippy::disallowed_methods,
     reason = "actual configured frontend/provider process controls"
 )]
-fn configured_startup_controls(modes: &[&str]) {
+fn configured_startup_controls(modes: &[&str], persistent: bool) {
     let temporary = tempfile::tempdir().unwrap();
     let retained_directory = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT").map(|root| {
-        std::path::PathBuf::from(root).join("owned-compiler-control-configured-source")
+        std::path::PathBuf::from(root).join(if persistent {
+            "owned-compiler-control-persistent-configured-source"
+        } else {
+            "owned-compiler-control-configured-source"
+        })
     });
     if let Some(directory) = &retained_directory {
         fs::create_dir(directory).unwrap();
@@ -343,7 +506,7 @@ fn configured_startup_controls(modes: &[&str]) {
         ] {
             command.env_remove(key);
         }
-        let output = command
+        command
             .env("TIDEPOOL_EXTRACT", frontend)
             .env("TIDEPOOL_EXTRACT_WORKER", &worker)
             .env("TIDEPOOL_GHC_LIBDIR", "unused-by-fixture")
@@ -352,15 +515,27 @@ fn configured_startup_controls(modes: &[&str]) {
             .env(
                 "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256",
                 hex(&sha256(&config)),
-            )
-            .arg("--owned-daemon-run")
-            .arg(&owner)
-            .arg("--")
-            .arg(std::env::var_os("TIDEPOOL_TEST_BASH").unwrap())
-            .args(["-c", r#"printf ran > "$1""#, "fixture"])
-            .arg(&marker)
-            .output()
-            .unwrap();
+            );
+        if persistent {
+            command.args(tidepool_extract_cmd::owned_daemon_serve_arguments(
+                &owner,
+                &directory.join("compiler.sock"),
+                &directory.join(format!("{mode}.log")),
+                mode,
+                1,
+                Some(1024),
+                tidepool_extract_cmd::CompilerJobAllowances::default(),
+            ));
+        } else {
+            command
+                .arg("--owned-daemon-run")
+                .arg(&owner)
+                .arg("--")
+                .arg(std::env::var_os("TIDEPOOL_TEST_BASH").unwrap())
+                .args(["-c", r#"printf ran > "$1""#, "fixture"])
+                .arg(&marker);
+        }
+        let output = command.output().unwrap();
         fs::write(
             directory.join(format!("{mode}.frontend.stdout")),
             &output.stdout,
@@ -381,6 +556,12 @@ fn configured_startup_controls(modes: &[&str]) {
         );
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(owner.join("owned-service.json")).unwrap()).unwrap();
+        let observation = tidepool_extract_cmd::read_owned_compiler_service_report(&owner).unwrap();
+        assert!(observation.is_finished());
+        assert!(
+            !observation.is_retired_successfully(),
+            "completed refusal is not a successful service"
+        );
         assert_eq!(report["schema"], 2);
         assert_eq!(report["action"]["status"], "failed");
         assert_eq!(report["daemon_reap"]["status"], "reaped");

@@ -1469,6 +1469,7 @@ fn owned_compiler_case_preserves_isolation_and_confirms_cleanup() {
         failed_compiler.join("cache").exists(),
         "failed child diagnostics must be retained"
     );
+    owned_persistent_rooted_service(&bin, &stdlib_lib_dir(), &root);
     let refused = Command::new(&bin)
         .args([
             OsString::from("--owned-daemon-run"),
@@ -1484,6 +1485,102 @@ fn owned_compiler_case_preserves_isolation_and_confirms_cleanup() {
         .unwrap();
     assert!(!refused.status.success());
     assert!(!root.join("refused").exists());
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "bounded real rooted persistent service acceptance"
+)]
+fn owned_persistent_rooted_service(bin: &Path, lib: &Path, root: &Path) {
+    let owner = root.join("persistent-compiler");
+    let socket = unique_socket_path("owned-persistent");
+    let mut command = Command::new(bin);
+    command
+        .args(tidepool_extract_cmd::owned_daemon_serve_arguments(
+            &owner,
+            &socket,
+            &root.join("persistent-compiler.log"),
+            "rooted-persistent-control",
+            1,
+            Some(tidepool_extract_cmd::SESSION_WORKER_RSS_CEILING_MB),
+            Default::default(),
+        ))
+        .env_remove(tidepool_extract_cmd::DAEMON_SOCKET_ENV)
+        .env_remove(tidepool_extract_cmd::REQUIRED_DAEMON_ENDPOINT_ENV)
+        .env_remove("TIDEPOOL_EXTRACT_NO_DAEMON")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            fs::File::create(root.join("persistent.frontend.stderr.log")).unwrap(),
+        ));
+    let mut handle = DaemonHandle {
+        child: command.spawn().unwrap(),
+        socket: socket.clone(),
+        logs: owner.clone(),
+        ready: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let live = loop {
+        match tidepool_extract_cmd::read_owned_compiler_service_report(&owner) {
+            Ok(report) if report.is_ready() => break report,
+            Ok(report) => assert!(!report.is_finished(), "{report:?}"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("persistent owner observation failed: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "persistent service readiness expired"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let endpoint = preflight_compiler_daemon(&socket).unwrap();
+    assert!(
+        endpoint.package_source_association().is_some(),
+        "actual persistent compiler must acquire its configured source"
+    );
+    assert!(live.matches_endpoint(&endpoint));
+    let source = root.join("PersistentControl.hs");
+    fs::write(
+        &source,
+        "module PersistentControl where\nimport Tidepool.Prelude\nresult :: Int\nresult = 42\n",
+    )
+    .unwrap();
+    let output = Command::new(bin)
+        .arg("--connect")
+        .arg(&socket)
+        .arg(&source)
+        .arg("--output-dir")
+        .arg(root.join("persistent-result"))
+        .args(["--target", "result", "--include"])
+        .arg(lib)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(root
+        .join("persistent-result/result.prepared.cbor")
+        .is_file());
+    assert!(handle.child.try_wait().unwrap().is_none());
+    tidepool_extract_cmd::request_owned_compiler_service_stop(&live).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let report = tidepool_extract_cmd::read_owned_compiler_service_report(&owner).unwrap();
+        assert!(live.same_service_as(&report));
+        if report.is_finished() {
+            assert!(report.is_retired_successfully(), "{report:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "persistent service settlement expired"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(handle.child.wait().unwrap().success());
+    assert!(!owner.join("cache").exists());
+    assert!(!socket.exists());
 }
 
 #[test]

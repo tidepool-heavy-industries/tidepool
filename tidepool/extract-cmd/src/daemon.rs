@@ -87,6 +87,7 @@ const REQUEST: &[u8; 8] = b"TPDRQ002";
 /// it does on a watched-stamp change. Unaccepted backlog clients receive an
 /// explicit `REJECTED` and may safely rebind.
 const STOP: &[u8; 8] = b"TPDST001";
+const STOP_EPOCH: &[u8; 8] = b"TPDST002";
 const STOP_ACK: u8 = 1;
 pub(crate) const TRANSACTION: &[u8; 8] = b"TPDTR006";
 // Direct v3 exit0 confirms checked worker/scratch close, independently of
@@ -1784,9 +1785,18 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct StopRequest {
     stream: UnixStream,
     written: usize,
+    request: Vec<u8>,
 }
 impl StopRequest {
     pub(crate) fn start(path: &Path) -> io::Result<Self> {
+        Self::start_request(path, STOP.to_vec())
+    }
+    pub(crate) fn start_epoch(path: &Path, epoch: &[u8; 32]) -> io::Result<Self> {
+        let mut request = STOP_EPOCH.to_vec();
+        request.extend_from_slice(epoch);
+        Self::start_request(path, request)
+    }
+    fn start_request(path: &Path, request: Vec<u8>) -> io::Result<Self> {
         use std::os::fd::FromRawFd;
         use std::os::unix::ffi::OsStrExt;
         let bytes = path.as_os_str().as_bytes();
@@ -1819,11 +1829,15 @@ impl StopRequest {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { stream, written: 0 })
+        Ok(Self {
+            stream,
+            written: 0,
+            request,
+        })
     }
     pub(crate) fn poll(&mut self) -> io::Result<bool> {
-        while self.written < STOP.len() {
-            match self.stream.write(&STOP[self.written..]) {
+        while self.written < self.request.len() {
+            match self.stream.write(&self.request[self.written..]) {
                 Ok(0) => return Err(io::Error::other("STOP write closed")),
                 Ok(n) => self.written += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
@@ -3576,7 +3590,26 @@ fn serve_workers(
                 );
                 continue;
             }
-            if &kind == STOP {
+            if &kind == STOP || &kind == STOP_EPOCH {
+                if &kind == STOP_EPOCH {
+                    let expected = match read_exact_or_crash(&mut connection, 32) {
+                        Ok(expected) => expected,
+                        Err(_) => continue,
+                    };
+                    if expected != *epoch {
+                        log_reject_failure(
+                            run_id,
+                            "stale epoch (STOP)",
+                            write_rejected(&mut connection, "daemon boot epoch changed"),
+                        );
+                        continue;
+                    }
+                }
+                if let Some(owner) = owner {
+                    if let Err(error) = owner.send(crate::service::ServiceMessage::StopRequested) {
+                        break 'accept Err(FrontendError::Io(error));
+                    }
+                }
                 tracing::info!(run_id, "compiler daemon stopping on request");
                 log_send_failure(run_id, "stop ack", connection.write_all(&[STOP_ACK]));
                 log_send_failure(run_id, "stop ack flush", connection.flush());
