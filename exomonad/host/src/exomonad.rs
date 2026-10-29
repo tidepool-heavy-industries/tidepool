@@ -4882,6 +4882,7 @@ mod tests {
         let selected = std::collections::BTreeMap::from([
             ("TIDEPOOL_TEST_TRACE_PROFILE".into(), "full".into()),
             ("TIDEPOOL_TIMING".into(), "0".into()),
+            ("TIDEPOOL_LOG".into(), "trace".into()),
         ]);
         let launch = compiler_daemon_launch(
             Path::new("/tmp/workspace"),
@@ -4945,7 +4946,10 @@ mod tests {
             "run-1",
             log_path,
             &CompilerConfig::default(),
-            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::from([(
+                "TIDEPOOL_TEST_TRACE_PROFILE".into(),
+                "minimal".into(),
+            )]),
         )
         .unwrap();
 
@@ -4967,6 +4971,7 @@ mod tests {
             [
                 "--owned-daemon-serve",
                 "/tmp/run/compiler-owners/selected",
+                "--persistent",
                 "--socket",
                 "/tmp/run/compiler.sock",
                 "--workers",
