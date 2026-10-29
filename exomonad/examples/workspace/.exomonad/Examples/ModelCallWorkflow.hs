@@ -12,30 +12,22 @@ import qualified Data.Text as Text
 import Tidepool.Agent.Contract (ConcurrentEffects, NoTools (..), ContextOrderedEffects, defaultSpec, raiseContextOrdered, specTools)
 import qualified Tidepool.Model as Model
 
-noToolsTurn :: Model.Model -> Model.ModelTurn NoTools effects Text
-noToolsTurn model = Model.withModel model
-  (Model.withLimits (Model.defaultLimits
+noToolsTurn :: Model.Model modelFamily -> Model.ModelTurn modelFamily NoTools effects Text
+noToolsTurn model = Model.withLimits (Model.defaultLimits
     { Model.requestLimit = Just 1, Model.toolLimit = Just 0 })
-    (Model.textTurn (defaultSpec { specTools = NoTools })
-      "Read only the supplied input. Return one concise conclusion and identify missing evidence. Do not claim to have inspected anything outside this input."))
+    (Model.textTurn model (defaultSpec { specTools = NoTools })
+      "Read only the supplied input. Return one concise conclusion and identify missing evidence. Do not claim to have inspected anything outside this input.")
 
-flash :: (Member Model.ModelCall effects, ConcurrentEffects effects)
-  => Text -> Eff effects (Model.ModelResult Text)
-flash = Model.invokeModel (noToolsTurn Model.DeepSeekFlash)
-
-pro :: (Member Model.ModelCall effects, ConcurrentEffects effects)
-  => Text -> Eff effects (Model.ModelResult Text)
-pro = Model.invokeModel (noToolsTurn Model.DeepSeekPro)
+-- Pass the exact typed selection whose model-call permission was granted.
+invokeWithModel :: (Model.KnownFamily modelFamily, Member (Model.ModelCall modelFamily) effects, ConcurrentEffects effects)
+  => Model.Model modelFamily -> Text -> Eff effects (Model.ModelResult Text)
+invokeWithModel model = Model.invokeModel (noToolsTurn model)
 
 -- Reuse an ordinary base-row program inside a synchronous notebook. Callbacks
 -- would still use that base row; this particular turn offers no callbacks.
-synchronousFlash :: (Member Model.ModelCall effects, ConcurrentEffects effects)
-  => Text -> Eff (ContextOrderedEffects effects) (Model.ModelResult Text)
-synchronousFlash = raiseContextOrdered . flash
-
-synchronousPro :: (Member Model.ModelCall effects, ConcurrentEffects effects)
-  => Text -> Eff (ContextOrderedEffects effects) (Model.ModelResult Text)
-synchronousPro = raiseContextOrdered . pro
+synchronousWithModel :: (Model.KnownFamily modelFamily, Member (Model.ModelCall modelFamily) effects, ConcurrentEffects effects)
+  => Model.Model modelFamily -> Text -> Eff (ContextOrderedEffects effects) (Model.ModelResult Text)
+synchronousWithModel model = raiseContextOrdered . invokeWithModel model
 
 -- Keep the original ModelResult bound: this presentation includes the receipt
 -- on both success and failure, without converting a typed failure into success.

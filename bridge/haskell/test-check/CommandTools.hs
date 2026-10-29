@@ -47,7 +47,9 @@ runCommands action =
           else if milliseconds == -1 then Right finishedStatus else Right Cmd.CommandRunning
       CommandRenderWith key view -> do
         record (Rendered key view)
-        pure (Right (Core.RenderedObservation (Core.CommandObservationView "job-issued" finishedStatus (Just 700000) (Just 90000) 2 False "native bounded display")))
+        pure (Right (case view of
+          Core.RenderCommandObservation _ _ -> Core.RenderedObservation (Core.CommandObservationView "job-issued" finishedStatus (Just 700000) (Just 90000) 2 False "native bounded display")
+          Core.RenderCommandPage stream offset _ -> Core.RenderedPage (Core.CommandPageView key stream offset 27 27 8 90000 10 0 False 8 True 1 False "native bounded page")))
       CommandInputWith key text -> record (InputSubmitted key text) >> pure (Right ())
       CommandFinishInputWith _ _ -> pure (Left (Cmd.CommandInputAcceptedCloseUnconfirmed "EOF not confirmed"))
       CommandCloseInputWith _ -> pure (Right ())
@@ -101,8 +103,12 @@ tests = testGroup "command tools"
       let (_, events) = runCommands (Tools.writeInput (Tools.WriteInput "job-issued" Nothing Nothing (Just 250) (Just 1024)))
        in check "polling sent input" (events == [Rendered "job-issued" (Core.RenderCommandObservation 250 1024)])
   , testCase "page request preserves stream and original byte offset" $
-      let (_, events) = runCommands (Tools.readRetained (Tools.ReadOutput "job-issued" (Just Tools.Stderr) (Just 17) (Just 1024)))
-       in check "page cursor changed" (events == [Rendered "job-issued" (Core.RenderCommandPage Cmd.Stderr 17 1024)])
+      let (view, events) = runCommands (Tools.readRetained (Tools.ReadOutput "job-issued" (Just Tools.Stderr) (Just 17) (Just 1024)))
+       in check "page cursor or native facts changed" (events == [Rendered "job-issued" (Core.RenderCommandPage Cmd.Stderr 17 1024)]
+            && Tools.presentation view == "native bounded page"
+            && case Tools.facts view of
+                 Tools.OutputPage "job-issued" Tools.OutputStderr 17 27 27 8 90000 10 0 False 8 True 1 False -> True
+                 _ -> False)
   , testCase "accepted cancellation survives a later observation failure" $
       let (view, _) = runCommands (Tools.cancelRetained (Tools.CancelCommand "cancel-job" Nothing (Just 1024)))
        in check "cancellation acknowledgment lost" (case Tools.facts view of

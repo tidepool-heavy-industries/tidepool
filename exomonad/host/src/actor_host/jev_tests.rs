@@ -380,7 +380,7 @@ async fn template_bash_over_budget_native_view_bounds_work_and_preserves_endpoin
             invoked_policy.as_ref(),
             "bash",
             serde_json::json!({
-                "cmd": "seq 1 5000",
+                "cmd": "seq 1 100000",
                 "workdir": null,
                 "environment": null,
                 "memory_mib": null,
@@ -393,10 +393,10 @@ async fn template_bash_over_budget_native_view_bounds_work_and_preserves_endpoin
         )
         .await
     });
-    let command_output = (1..=5000)
+    let command_output = (1..=100000)
         .map(|line| format!("λ-{line}\n"))
         .collect::<String>();
-    let command_stderr = (1..=1000)
+    let command_stderr = (1..=20000)
         .map(|line| format!("err-{line}\n"))
         .collect::<String>();
     let commands = TestCommands::completed_streams(&command_output, &command_stderr);
@@ -404,8 +404,10 @@ async fn template_bash_over_budget_native_view_bounds_work_and_preserves_endpoin
         request = backend_request(campaign) => request,
         result = &mut invoked => panic!("bash completed before requesting its command backend: {result:?}"),
     };
+    let resumed_at = std::time::Instant::now();
     request.supply(Ok(commands.clone()));
     let response = invoked.await.unwrap();
+    let resumed_elapsed = resumed_at.elapsed();
     assert_eq!(response["status"], "committed", "{response}");
     let output = response["items"][0]["output"].as_str().unwrap();
     assert!(
@@ -438,6 +440,8 @@ async fn template_bash_over_budget_native_view_bounds_work_and_preserves_endpoin
     assert_eq!(response["items"][0]["value"]["stdout_end"], command_output.len());
     assert_eq!(response["items"][0]["value"]["stderr_end"], command_stderr.len());
     assert_eq!(response["items"][0]["value"]["complete"], false);
+    eprintln!("native command presentation: retained_bytes={} display_bytes={} backend_output_budget={} post_backend_dispatch_ms={}",
+        command_output.len() + command_stderr.len(), output.len(), budgets[0], resumed_elapsed.as_millis());
 })).await;
 }
 

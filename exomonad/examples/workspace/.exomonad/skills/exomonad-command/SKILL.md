@@ -29,9 +29,9 @@ Call `bash` with:
 {"cmd":"git status --short"}
 ```
 
-With the workspace's selecting presenter (`Project.Shell`), use `focus` to name
-the evidence needed from a large build, test, log or diff. It selects relevant
-sections and names omissions; recover other ranges with retained-output reads:
+With the workspace's optional `Project.Shell.afterTool` hook, use `focus` to
+name the evidence needed from a build, test, log or diff. It can select relevant
+chunks of the bounded display; inspect other ranges with retained-output reads:
 
 ```json
 {"cmd":"cargo test -p my_crate --lib","memory_mib":4096,"focus":"the failing test, its assertion and panic message"}

@@ -165,9 +165,46 @@ pub enum CommandRenderRequest {
     ToHaskell, FromHaskell, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
 )]
 #[haskell(module = "Tidepool.Effects.Core")]
-pub struct RenderedCommand {
-    pub facts: serde_json::Value,
+pub struct CommandObservationView {
+    pub job: String,
+    pub status: CommandStatus,
+    pub stdout_end: Option<i64>,
+    pub stderr_end: Option<i64>,
+    pub payload_lines: i64,
+    pub complete: bool,
     pub text: String,
+}
+
+#[derive(
+    ToHaskell, FromHaskell, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+#[haskell(module = "Tidepool.Effects.Core")]
+pub struct CommandPageView {
+    pub job: String,
+    pub stream: CommandStream,
+    pub start: i64,
+    pub end: i64,
+    pub next: i64,
+    pub retained_start: i64,
+    pub available_end: i64,
+    pub shown_bytes: i64,
+    pub omitted_bytes: i64,
+    pub finished: bool,
+    pub lost_bytes: i64,
+    pub lossy: bool,
+    pub payload_lines: i64,
+    pub complete: bool,
+    pub text: String,
+}
+
+#[derive(
+    ToHaskell, FromHaskell, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+pub enum RenderedCommand {
+    #[haskell(module = "Tidepool.Effects.Core")]
+    RenderedObservation(CommandObservationView),
+    #[haskell(module = "Tidepool.Effects.Core")]
+    RenderedPage(CommandPageView),
 }
 
 #[derive(

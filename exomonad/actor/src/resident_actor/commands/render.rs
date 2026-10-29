@@ -16,7 +16,7 @@ pub(super) async fn render(
         CommandRenderRequest::RenderCommandObservation(milliseconds, bytes) => {
             let budget = budget(bytes)?;
             let status = jobs.wait(owner, key, milliseconds).await?;
-            let output = jobs.output(owner, key, budget.min(16 * 1024)).await;
+            let output = jobs.output(owner, key, budget).await;
             Ok(observation(key, &status, output, budget))
         }
         CommandRenderRequest::RenderCommandPage(stream, offset, bytes) => {
