@@ -79,7 +79,12 @@ pub(super) enum PersonaSpec {
 impl PersonaSpec {
     fn facade(self) -> String {
         let value = match self {
-            Self::Companion => "agentSpec",
+            Self::Companion => {
+                return tidepool_testing::fixture_source(
+                    "exomonad/examples/persona/.exomonad/AgentSpec.hs",
+                )
+                .to_owned()
+            }
             Self::Runtime => "runtimeSpec",
             Self::Helper => "helperSpec",
         };

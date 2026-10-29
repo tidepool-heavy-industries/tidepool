@@ -61,9 +61,8 @@ fn configure_startup(config: &mut super::ActorHostConfig, entry: &str, memory: &
     std::fs::write(authored.join("state/startup-memory.txt"), memory).unwrap();
 }
 
-fn user_texts(request: &ResponsesRequest) -> Vec<&str> {
-    request
-        .input
+fn user_texts(input: &[harness::item::Item]) -> Vec<&str> {
+    input
         .iter()
         .filter(|item| item.0["type"] == "message" && item.0["role"] == "user")
         .map(|item| {
@@ -78,6 +77,15 @@ pub(super) async fn assert_request_user_texts(
     host: &HostedTestRuntime,
     actor: exomonad_actor::ActorRef,
     request: &ResponsesRequest,
+    expected_bodies: &[&str],
+) {
+    assert_input_user_texts(host, actor, &request.input, expected_bodies).await;
+}
+
+pub(super) async fn assert_input_user_texts(
+    host: &HostedTestRuntime,
+    actor: exomonad_actor::ActorRef,
+    input: &[harness::item::Item],
     expected_bodies: &[&str],
 ) {
     let binding = host.context.binding(actor).unwrap();
@@ -97,8 +105,8 @@ pub(super) async fn assert_request_user_texts(
             .map(|(_, _, item)| item.0["content"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(&user_texts(request)[1..], &expected_bodies[1..]);
-    assert_eq!(user_texts(request), user_bodies(&projected.history));
+    assert_eq!(&user_texts(input)[1..], &expected_bodies[1..]);
+    assert_eq!(user_texts(input), user_bodies(&projected.history));
     let retained = host
         .context
         .forest
@@ -878,7 +886,7 @@ async fn fresh_children_initialize_idle_and_captured_children_skip_the_hook() {
             parent.assert_authored_value(&host.runtime.store(), &origin, "startup-child-activate", "True");
             parent.finish();
             let activated = next_hosted_script_round(&mut requests, &mut pending, &path).await;
-            let texts = user_texts(&activated.request);
+            let texts = user_texts(&activated.request.input);
             assert_eq!(texts[0], "fresh-caller-seed");
             let binding = host.context.binding(child("startup-fresh").actor).unwrap();
             let store = host.context.runtime.store();
