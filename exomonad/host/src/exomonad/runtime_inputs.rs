@@ -218,7 +218,9 @@ impl RunRuntimeInputs {
         {
             return Err(RuntimeInputError::InvalidProjection("host executable"));
         }
-        validate_environment(&self.environment, |name| std::env::var_os(name))
+        validate_environment(&self.run_root, &self.environment, |name| {
+            std::env::var_os(name)
+        })
     }
 
     pub async fn retain(root: &Path) -> Result<Self, RuntimeInputError> {
@@ -313,9 +315,17 @@ impl RunRuntimeInputs {
 }
 
 fn validate_environment(
+    run_root: &Path,
     selected: &BTreeMap<RuntimeVariable, String>,
     read: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<(), RuntimeInputError> {
+    if read("TIDEPOOL_EXTRACT_DAEMON_SOCKET").as_deref()
+        != Some(run_root.join("compiler.sock").as_os_str())
+    {
+        return Err(RuntimeInputError::InvalidProjection(
+            "TIDEPOOL_EXTRACT_DAEMON_SOCKET",
+        ));
+    }
     for name in FORBIDDEN_OVERRIDES {
         if read(name).is_some() {
             return Err(RuntimeInputError::AmbientOverride(name));
@@ -457,22 +467,53 @@ mod tests {
 
     #[test]
     fn matching_selected_inputs_do_not_admit_ambient_authority_overrides() {
+        let root = Path::new("/run");
         let selected = BTreeMap::from([(RuntimeVariable::Frontend, "/run/bin/compiler".into())]);
         let matching = |key: &str| {
+            if key == "TIDEPOOL_EXTRACT_DAEMON_SOCKET" {
+                return Some(root.join("compiler.sock").into_os_string());
+            }
             selected
                 .iter()
                 .find(|(k, _)| k.name() == key)
                 .map(|(_, value)| std::ffi::OsString::from(value))
         };
-        assert!(validate_environment(&selected, matching).is_ok());
+        assert!(validate_environment(root, &selected, matching).is_ok());
         assert!(matches!(
-            validate_environment(&selected, |_| None),
+            validate_environment(root, &selected, |key| {
+                if key == "TIDEPOOL_EXTRACT" {
+                    None
+                } else {
+                    matching(key)
+                }
+            }),
             Err(RuntimeInputError::InvalidProjection("TIDEPOOL_EXTRACT"))
         ));
         for name in FORBIDDEN_OVERRIDES {
-            assert!(matches!(validate_environment(&selected, |key| {
+            assert!(matches!(validate_environment(root, &selected, |key| {
                 if key == *name { Some("override".into()) } else { matching(key) }
             }), Err(RuntimeInputError::AmbientOverride(actual)) if actual == *name));
         }
+    }
+
+    #[test]
+    fn host_requires_its_run_owned_compiler_socket() {
+        let root = Path::new("/run/current");
+        let selected = BTreeMap::new();
+        for socket in [None, Some("/run/another/compiler.sock")] {
+            assert!(matches!(
+                validate_environment(root, &selected, |_| socket.map(Into::into)),
+                Err(RuntimeInputError::InvalidProjection(
+                    "TIDEPOOL_EXTRACT_DAEMON_SOCKET"
+                ))
+            ));
+        }
+        assert!(
+            validate_environment(root, &selected, |key| {
+                (key == "TIDEPOOL_EXTRACT_DAEMON_SOCKET")
+                    .then(|| root.join("compiler.sock").into_os_string())
+            })
+            .is_ok()
+        );
     }
 }
