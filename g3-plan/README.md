@@ -1,11 +1,11 @@
 # Reliable interactive Exomonad core
 
-Status: implementation continues on a narrowed, approved scope. The bounded
-notebook lifecycle includes its actual interactive-activation issuer; interface
-review and execution acceptance remain required before broader migration. The [live checkpoint](wave-1-checkpoint.md) owns exact candidate,
-executed and joined evidence; this file owns product scope. The owning tasks
-release individual parcels. Historical reviews and dispatch files do not expand
-that scope or override a current hold.
+Status: delivery is blocked; the integrated core has not passed its hosted
+acceptance. Stop expanding cleanup while establishing the usable product path.
+This file owns scope; [delivery gates](execution-waves.md) own work order; the
+[live checkpoint](wave-1-checkpoint.md) owns exact source and execution evidence.
+Owning tasks preserve mechanism contracts. Historical reviews do not release
+additional work or override these gates.
 
 ## Intended outcome
 
@@ -43,14 +43,20 @@ removed as part of this scope decision.
 | [Epic 2](epic-2-private-execution-lifecycle/EPIC.md) | Fused starts, terminal evidence, replacement deletion and bounded notebook execution closure |
 | [Epic 3](epic-3-verification-and-qualification/EPIC.md) | Same-SHA core histories, scoped adversarial joined audit, existing frozen qualifier and a real bounded live Persona run |
 
-Fused start, root-helper deletion, typed normal shutdown and realm reconciliation
-have bounded joined evidence in the checkpoint. Physical-abort/cause, failure-facts,
-stateful replacement deletion and lifecycle candidates remain pending their actual
-execution/acceptance gates. The bootstrap Original-selection carrier under
-[Task 1.1](epic-1-compiler-inventory/task-1.1-inventory-and-projection/TASK.md) is a
-source-reviewed repair for the current real host qualification blocker; its
-component and host evidence remain separate in the checkpoint.
-Source review, compilation, executed controls and joined acceptance are separate.
+Abort/cancellation, failure classification, atomic lifecycle enrollment and
+stateful replacement deletion are integrated. The completed typed-startup and
+paired-program-facts refactors are also integrated; their remaining joined checks
+are closeout work, not new cleanup lanes. Component passes do not establish a
+working host. Two fresh hosted controls abort during startup before their scenario
+assertions; the test-versus-delivered stack contract needs verification.
+
+The bootstrap Original-selection carrier under
+[Task 1.1](epic-1-compiler-inventory/task-1.1-inventory-and-projection/TASK.md)
+remains unjoined with unresolved original host failures. Preserve exact compiler
+identity; do not prescribe merging this candidate before its evidence supports
+that decision. The next milestone is actual startup, multiple cells and a typed
+helper request/finish on the integrated candidate, followed by the remaining core
+histories and frozen/live acceptance.
 
 ## Bounded notebook execution closure
 
@@ -63,9 +69,10 @@ source, callback, compiler and machine backing according to their distinct owner
 
 [Task 2.2](epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/TASK.md)
 owns the bounded slot/enrollment/closure contract and its actual activation issuer.
-The checkpoint records current WIP and remaining acceptance gates. Root review of its first actual interface and consumer is
-required before broad migration; release is not execution acceptance. Do not expand
-it into a second lifecycle registry or a generic retry service.
+The checkpoint records integrated source and remaining acceptance gates. Reopen
+the mechanism only for a concrete core failure. Any broader migration requires
+review of its actual issuer and consumer; do not expand it into a second lifecycle
+registry or a generic retry service.
 
 Eager completed-value/per-write reclamation, generalized fault-retry/orphan
 scheduling and transparent live notebook recovery are deferred. Deferral does
@@ -99,9 +106,13 @@ issuers and consumers and the cumulative diff; a passing count or worker report
 alone is not acceptance. Test authority through production constructors, with
 independent failure or mutation controls where they distinguish the repair.
 
+Every new implementation parcel must name the failing core behavior it unblocks,
+its owning boundary, and the test or real run that will distinguish the repair.
+An unobserved path is not automatically unsupported. Bring a genuine capability,
+cost or isolation tradeoff to the user before changing supported behavior.
+
 The pre-narrowing plan/WIP is retained in the
 [scope-change snapshot](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/plan-pair-review/core-scope-before/manifest.json),
-prior commits and [review history](reviews/README.md). Only the current task scopes
-and checkpoint dispatch authorize new work. Keep one writer per mechanism and
-separate checkouts for implementation. No commit of this reconciliation occurs
-until the coordinator reviews the concrete document diff.
+prior commits and [review history](reviews/README.md). Keep one writer per mechanism
+and separate checkouts for implementation. Preserve existing WIP and exact failed
+artifacts while reconciling the plan.

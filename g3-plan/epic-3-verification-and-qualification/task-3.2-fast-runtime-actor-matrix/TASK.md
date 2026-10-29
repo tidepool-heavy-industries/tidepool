@@ -4,6 +4,21 @@ Status: required core histories not yet accepted as a joined set. Component and
 prior joined receipts stay in the [checkpoint](../../wave-1-checkpoint.md).
 Parent: [Epic 3](../EPIC.md). No invented selector is a passing test.
 
+## Order of execution
+
+Follow the [delivery gates](../../execution-waves.md): close integrated checks,
+verify actual host startup, then ordinary multi-cell/file/helper behavior before
+the failure and lifecycle histories below. Map each row now to an existing exact
+selector or a missing observable; do not wait for final freezing to discover
+coverage gaps. Keep source-specific component receipts separate from the final
+same-source hosted set. Early useful-path success does not waive any row.
+
+The dc935 failed-cell and two-request cases started but aborted on native stack
+overflow before scenario assertions. Their completed execution counts are absent;
+they are not failed semantic assertions. Record the actual host profile/runtime
+and stack policy: plain current-thread libtest, explicit 8 MiB hosted tests and
+the CLI's multithreaded runtime do not establish interchangeable evidence.
+
 ## Core histories and oracles
 
 Execute these through actual production constructors/consumers on one integrated
@@ -12,7 +27,7 @@ smallest missing history rather than a second lifecycle simulator.
 
 | History | Required observable distinction |
 |---|---|
-| Startup and refresh | Actual Exomonad/Persona startup and refresh select the intended source/spec/tools. The first World carries the host-issued bootstrap Original selection without exposing synthetic scaffold binders or weakening constructor identity checks |
+| Startup and refresh | Actual Exomonad/Persona startup and refresh select the intended source/spec/tools. The first World preserves exact admitted bootstrap definition identity without exposing synthetic scaffold binders or weakening constructor checks. Qualification establishes this relationship; it does not require merging an unqualified candidate by name |
 | Multiple cells and file effects | Real read/write effects and successive cells work; a failed cell leaves new bindings/declarations unpublished, preserves prior public state and output/effect receipts, and permits a subsequent successful cell after ordinary settlement without replay. Pending host oracle: notebook_failed_cells_preserve_public_state_and_receipts |
 | Helpers and typed requests | Start, typed request/reply and finish settle through their actual owners; parent completion does not prematurely free a still-legitimate helper/callback |
 | Bounded reload and refusal | Source reload succeeds within its supported contract; invalid reload refuses without partial publication, trailing work or loss of usable prior state |

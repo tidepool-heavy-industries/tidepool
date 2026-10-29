@@ -1,8 +1,8 @@
 # Interactive core integration checkpoint
 
-Implementation has resumed for the [approved reliable interactive core](README.md).
-This file owns exact candidate, executed and joined status. Current owning tasks
-control dispatch. Full historical G3 inventory/performance/matrix completion is
+Work follows the [delivery gates](execution-waves.md) for the
+[approved reliable interactive core](README.md). This file owns exact candidate,
+executed and joined status. Full historical G3 inventory/performance/matrix completion is
 deferred unless a reachable core defect requires a bounded repair; the narrowed
 core itself is not yet qualified.
 
@@ -10,26 +10,67 @@ core itself is not yet qualified.
 
 Integration: `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`, branch
 `integration/g2-domain-runtime-20261023`, HEAD
-`267193e71a2f3cc9af12c0d4e5a4b665fa753bec`. The source/build hold is released.
-Fused start has bounded joined acceptance; the current abort/facts/lifecycle,
-replacement-deletion and bootstrap-basis candidates retain the gates below.
-The documentation reconciliation preserves the prior WIP and protected Argon audit.
-A scope/release decision is not implementation or execution acceptance.
+`c1a61ae15e` (code before this checkpoint update). The accepted cleanup candidates
+are integrated. Their source-specific checks remain distinct from hosted release
+acceptance. New cleanup expansion is stopped while the delivery blockers below
+are resolved.
 
-| Active lane | Exact state | Remaining gate |
+| Active lane | Integrated or candidate source | Current evidence and remaining gate |
 |---|---|---|
-| Fused checked-item start | Candidate c4cdcf8f2c515c7130eadb6691427c2f2f56db1a accepted and joined at 267193e71a | Joined runtime/actor targets compile and 2/2 discriminating controls pass with declared owned-resident defaults and confirmed cleanup; broader same-SHA hosted/core gate remains open |
-| Physical abort and cancellation cause | Candidate fc6a5621 production source-clear; test compilation failed on private access, no executed pass | Repairing test calls and adding NoWinningCancellation; unaccepted. One physical Result<()>; all 48 Resident callers migrated, old string adapter gone. One helper owns acknowledgment from actual control cause plus physical Ok, without a result/bool pair or caller protocol |
-| Failure facts | Candidate 6f129ca304: runtime 3/3 and actor 16/16 pass; host production/cfg(test) compile and typed CellCheckCause positive/negative compile pair pass | Named host case: 1 executed, 0 passed at native-to-Rejected conversion; next-cell assertions not reached. Follow-up 84c82a7c9b is verifying, unaccepted; see policy correction below |
-| Named standing Tools output | Separate bounded reporting follow-up open | Generic Kernel failure still drops retained output; machine fencing is independent. No global output-loss-fixed claim |
-| Root-helper deletion and typed normal shutdown | Candidate b6d76bbf joined as 519e323787 and 88d7ea1f91 | Eight D1 components pass at joined 84ded634c9 with the five-target compile gate; no all-exit/cancellation or physical-cleanup claim |
-| Stateful replacement deletion | Candidate eb37 source-accepted; worktree 4/4, ReplaceSpec-fence 1/1, ordinary custody 2/2 and notebook 5/5 pass; host cfg(test) and actor integration compile | Service selection has ten cases and no passes: authentic constructor-category failures plus fixed-fixture staleness. Real hosted ReplaceSpec/reload/recipes await bootstrap fix; no host acceptance |
-| Lifecycle / atomic issue and enroll | WIP library compiles; runtime partial-birth store-fault control passes | Source-reviewed successor-safe opaque token on existing native resource_owners is still being refined; actual tests remain pending. Activation guard is affine outside Arc facts; short retirement claim in final checkout, then native birth outside lock. Final lifecycle tests/acceptance pending |
-| Bootstrap compiler basis | WIP on isolated base 94062db00d; source-reviewed, actor/host consumers compile, actual owner control 1/1 passes with process/compiler cleanup confirmed | Hosted two-case qualification pending. Host DRIVER_MODULE issues PublishedSourceOriginalSelection; intact ResidentRootProgram through fresh RootPreparationDraft, install then stage/publish within same source transaction before durable seal/actor issue; recovery unchanged |
-| Realm reconciliation | Candidate 95517d0e6b joined at 6150ff83c6 | Realm/resuspension 2/2 pass at 84ded634c9; realm case contains two histories. Diagnostic limit retained; no placement/physical-disposal qualification |
-| Canonical actor registry | Joined e1df9c988a; six joined controls and closeout independently accepted | Exact-e1df bounded evidence; directory resource hashes incomplete, no later-HEAD or final-removal acceptance |
-| OwnedCheckout | Joined 8122ecd0aa; independently accepted 59/59 bounded passes | Preserve exact scope; not full lifecycle/native removal acceptance |
-| Core release qualification | Not accepted; real host bootstrap identity blocker remains | Same-SHA production matrix, scoped joined audit, existing frozen qualifier and bounded live Persona still required |
+| Physical abort and cancellation cause | Integrated bf18d24ae0, 80948a905c and issuer-control simplification bc9b4df76c | Exact-22a actor/runtime controls pass. Follow-up 489d has actor compilation, exact native control and independent acceptance; joined hosted acceptance remains open |
+| Failure facts and failed-cell reporting | Integrated a6059867e0; host oracle and publication-policy docs at 8e72861028 | Sole facts owner and typed failed-unit receipts integrated. Actor and runtime controls pass at 22a. Fresh dc935 hosted failed-cell/next-cell case aborted during common startup with stack overflow, before its assertions |
+| Lifecycle / atomic issue and enroll | Integrated 223f3c938e plus test-owner/compiler-mode repair 22a5b36af1 | Actor run includes zero-hole loss, successor transfer, retained private payload and activation controls. Runtime six-case selection passed at 22a; no full lifecycle, physical-removal or same-SHA core acceptance |
+| Stateful replacement deletion | Source integrated through dfb2ece9e2 | Prior isolated worktree, custody, notebook and ReplaceSpec-fence evidence remains bounded. Real hosted ReplaceSpec/reload/recipes are not accepted; bootstrap's original host failures remain unresolved |
+| Bootstrap compiler basis | Held outside integration | Actual owner control 1/1 passed. Both original host cases failed with InterfacePhaseHomeConflict. Full/minimal diagnostic passes neither explain nor replace those failures; hosted qualification remains blocked |
+| Typed startup failure | Candidate 1da11d652a integrated as de241ba1d2 | Actor/host consumers compile and nine candidate controls pass. Fresh dc935 host binary compiles, but both selected cases abort with stack overflow during common startup; causality is unresolved |
+| Paired installed-program facts | Accepted 1c3defc765 + 9f339fd8d5 integrated as 4bc9fbdbb0 + c1a61ae15e | Runtime library/test compilation and three actual candidate controls pass; exact-case compiler declaration verified. Integrated consumer checks remain pending; no full zero-root or support graph-equivalence claim |
+| Named standing Tools output | Separate bounded reporting follow-up open | Generic Kernel failure still drops retained output; independent machine fencing is unchanged. No global output-preservation claim |
+| Earlier joined foundations | Fused start, C/D1 normal shutdown, realm reconciliation, canonical registry and OwnedCheckout | Their source-specific receipts below remain valid within scope; they do not qualify this HEAD or substitute for current hosted checks |
+| Core release qualification | Not accepted | Same-SHA production matrix, scoped joined audit, existing frozen qualifier and bounded live Persona still required |
+
+The [joined cleanup evidence](/srv/swarm/evidence/inanna/g3-three-cleanups-joined-20261028)
+retains the exact selections, logs and individual reports. At 22a5,
+[joined actor execution](/srv/swarm/evidence/inanna/g3-three-cleanups-joined-20261028/joined-actor-tests.log)
+finished with 28 passed, zero failed and exit 0. The separate
+[runtime six-case run](/srv/swarm/evidence/inanna/g3-three-cleanups-joined-20261028/joined-runtime-tests.log)
+finished with six passed, zero failed and exit 0. The indexed
+[joined actor receipt](/srv/swarm/evidence/inanna/g3-three-cleanups-joined-20261028/joined-actor-acceptance.json)
+and [runtime receipt](/srv/swarm/evidence/inanna/g3-three-cleanups-joined-20261028/joined-runtime-acceptance.json)
+bind those results to 22a5; they do not qualify a later revision. [Typed startup candidate evidence](/srv/swarm/evidence/inanna/g3-typed-startup-failure-20261028)
+and [paired-facts candidate evidence](/srv/swarm/evidence/inanna/g3-paired-program-facts-20261028)
+remain separate from the integration run.
+
+## Immediate delivery questions
+
+1. Why do both fresh dc935 host smokes overflow the native Rust stack during
+   initial-generation World completion? Both cores identify the same instruction
+   in `ResidentMachineAccess::with_machine_wait` through
+   `complete_actor_generation_world`. The compiler had returned successfully;
+   neither failed-cell nor two-request scenario assertions ran. The retained
+   [core frames](/srv/swarm/evidence/inanna/g3-delivery-assessment-20261028/core-frames.json)
+   show cumulative finite poll-stack usage, including a 514,896-byte caller stack
+   delta in stabilize_program; the fault is in with_machine_wait's entry probe.
+   This proves the libtest overflow, not separately compiled CLI behavior or
+   attribution to a recent change. Verify the actual delivered runtime/profile;
+   some Persona tests explicitly use a larger stack.
+   [Exact products and reports](/srv/swarm/evidence/inanna/g3-delivery-assessment-20261028/host-stack-overflow-evidence.json).
+2. Which phase-home invariant rejects the held bootstrap carrier during
+   imports-only World planning? Existing failures identify ToolEffects and Row,
+   but the canonical failure catcher drops InterfaceInputFailure and the current
+   diagnostic covers only one refusal site. Preserve typed failure/phase evidence
+   and distinguish metadata mismatch from changed HMI/details allocation, without
+   weakening either check. Diagnostic passes alone do not close this question.
+3. Once startup works, do typed helper requests, failed-cell nonpublication,
+   cancellation, retained displays, source reload and shutdown pass together on
+   one integrated revision? Prove ordinary multi-cell and helper success first,
+   then exercise supported failure/recovery boundaries. An early matched,
+   explicitly unqualified bundle is permitted when the actual CLI probe needs it.
+4. Does one matched frozen bundle support bounded live Persona interaction and
+   explicit same-run restart? No current-source frozen/live acceptance exists.
+   Preserve protected WIP and use a clean recorded release checkout. Measure
+   scratch requirements before bundle assembly. Basic Persona uses installed
+   AgentSpec/workbench dispatch; the standing Tools reporting gap is separate but
+   remains an open supported-route obligation.
 
 Shared-machine mode remains the production default. Dedicated capability comparison
 is deferred; no mode removal is authorized. Eager completed-value/per-write
@@ -80,32 +121,23 @@ six runtime controls, actor controls, five notebook cases and guard-negative kil
 Its intended mutants, initial wrong-mode failure and corrected graph invocation
 remain identified; there is no aggregate “18 green” or full hosted/core claim.
 
-The failed 6f host case stopped at line 37: it expected a native error/publication
-but received Rejected with a compile-layer dynamic-pattern-match diagnostic.
-Baseline and 6f source share the native-to-Rejected conversion; this establishes
-pre-existing policy, not baseline execution or regression attribution. Approved
-follow-up 84c82a7c9b deletes that conversion, cell-rejection fallback capability
-and dead string-advice plumbing. Native failures use the existing typed
-failed-unit receipt owner regardless of effect boundary; compile/check failures
+Native failures use the typed failed-unit receipt owner; compile/check failures
 remain Rejected. Failed cells keep new bindings/declarations unpublished, preserve
 prior public state and output/effect receipts, and allow a next cell after ordinary
 settlement. Completed private-binding receipts are execution evidence, not public
 publication; strict runtime refusal remains. Independently committed display/
 callback publications, including earlier in the same cell, retain their backing.
-The host oracle notebook_failed_cells_preserve_public_state_and_receipts from
-c730 is source-joined at a605; execution and acceptance remain pending.
+The integrated host oracle notebook_failed_cells_preserve_public_state_and_receipts
+still requires its actual hosted execution result.
 
-The [bootstrap carrier review](/srv/swarm/evidence/inanna/g3-cleanup-options-20261028/constructor-identity/bootstrap-basis-first-review.md)
+The bounded bootstrap carrier remains under
+[Task 1.1](epic-1-compiler-inventory/task-1.1-inventory-and-projection/TASK.md).
+Its [qualification status](/srv/swarm/evidence/inanna/g3-bootstrap-world-basis-20261028/qualification-status.json)
+separates the owner pass, two original host failures and diagnostic-only passes.
+The [carrier review](/srv/swarm/evidence/inanna/g3-cleanup-options-20261028/constructor-identity/bootstrap-basis-first-review.md)
 and [producer-to-World trace](/srv/swarm/evidence/inanna/g3-cleanup-options-20261028/constructor-identity/bootstrap-world-handoff.md)
-identify the real selected-bootstrap-Original transport gap behind constructor
-identity drift on first-World recompilation. The bounded repair belongs to
-[Task 1.1](epic-1-compiler-inventory/task-1.1-inventory-and-projection/TASK.md), with
-[current implementation evidence](/srv/swarm/evidence/inanna/g3-bootstrap-world-basis-20261028).
-Its actual owner control passes at WIP binary c9c2123d146abd73d6eb2a9dacb4e744b390f1a36b03bd6d00ff4028104b7ad7:
-selected source custody, unchanged authored imports, missing-root refusal,
-fork/isolation, conflicting-family and stale-publication refusal. Actual hosted
-World identity preservation remains pending. Do not weaken decoding, infer identity from
-spelling or call this a general multiworld decoder repair.
+retain the source evidence. Keep strict constructor identity and runtime refusal;
+do not infer resolution from a changed diagnostic run or weaken decoding.
 
 Native closure verification is bounded: no new work, exact continuations/pending
 HOST and exact restored checkout. The last capability may queue the ordinary

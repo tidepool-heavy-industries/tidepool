@@ -1,7 +1,7 @@
 # Task 1.1 — Input basis, inventory and projection scopes
 
-Status: one bounded bootstrap compiler-basis repair is active because it blocks
-real core host qualification. Broader inventory/projection migration and full
+Status: the bounded bootstrap compiler-basis candidate is held outside integration
+with unresolved original hosted failures. Broader inventory/projection migration and full
 historical matrices remain deferred. Parent: [Epic 1](../EPIC.md).
 The [checkpoint](../../wave-1-checkpoint.md) owns exact execution status.
 
@@ -23,7 +23,14 @@ authenticated recovered context or reintroduce retired source on reload.
 
 The constructor_identity_issuer lane is isolated on base 94062db00d. Its
 carrier/API propagation has source review; the checkpoint owns current compilation
-and component execution evidence. Actual hosted qualification remains pending.
+and component execution evidence. Its owner control passes, but both original
+hosted checks fail with InterfacePhaseHomeConflict during imports-only World
+planning. Changed-worker diagnostic passes do not resolve those failures.
+Retain typed InterfaceInputFailure and phase/refusal-branch evidence at the
+existing catch owner, preserving evaluation order and strict identity checks.
+Use the resulting distinction to select a repair and verify it against the
+relevant integrated source. Merging this particular candidate is not itself a
+core acceptance criterion. Actual hosted qualification remains pending.
 [Producer/World trace](/srv/swarm/evidence/inanna/g3-cleanup-options-20261028/constructor-identity/bootstrap-world-handoff.md)
 and [first carrier review](/srv/swarm/evidence/inanna/g3-cleanup-options-20261028/constructor-identity/bootstrap-basis-first-review.md)
 retain the actual handoff and limits; current products belong in the

@@ -4,7 +4,7 @@ Status: OwnedCheckout and canonical actor registry are joined. Registry's six
 joined controls and closeout are independently accepted at e1df9c988a. Realm
 candidate 95517d0e6b joined at 6150ff83c6; its realm/resuspension cases and eight D1
 cases pass at joined 84ded634c9, alongside five target compilations. These bounded
-passes do not accept the pending implementation candidates.
+passes do not establish current hosted core acceptance.
 Exact artifacts and limitations live in the [checkpoint](../../../wave-1-checkpoint.md).
 Parent: [Task 2.3](../TASK.md).
 
@@ -41,10 +41,9 @@ placement disposal from this bounded joined gate.
 
 ## Released canonical physical abort result
 
-Candidate fc6a5621 is production-source-clear; test compilation failed on private
-access. Test-call repairs and NoWinningCancellation are pending verification;
-no executed pass is established.
-It uses one physical Result<()> and migrates all 48 Resident callers away from the
+The physical abort and cancellation migration is integrated, with bounded
+exact-22a actor/runtime passes and the later issuer-control follow-up recorded in
+the checkpoint. It uses one physical Result<()> and migrates Resident callers away from the
 old string adapter. One helper combines the actual control cause with physical Ok
 to own acknowledgment; no result/bool pair or caller-maintained protocol remains.
 

@@ -4,8 +4,8 @@ Status: joined foundations remain accepted within their recorded scope. Broader
 inventory, target-demand, projection/certification and performance work is deferred
 from the [interactive core](../README.md) unless a reachable core defect requires
 a bounded repair. The bootstrap Original-selection carrier in
-[Task 1.1](task-1.1-inventory-and-projection/TASK.md) is now such an active repair:
-source-reviewed, with actual host qualification still pending. The checkpoint
+[Task 1.1](task-1.1-inventory-and-projection/TASK.md) is such a bounded candidate:
+held outside integration with unresolved original host failures. The checkpoint
 owns its current component evidence. This does not
 reopen the broader inventory program or accept this epic as a whole.
 

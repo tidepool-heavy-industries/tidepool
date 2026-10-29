@@ -1,8 +1,9 @@
 # Task 2.2 — Settled cells and minimal execution closure
 
-Status: fused start is accepted and joined at 267193e71a. Physical-abort/cause,
-failure-facts and lifecycle candidates remain under their final verification gates;
-component compilation or early controls do not accept those lanes. Parent: [Epic 2](../EPIC.md).
+Status: fused start, physical-abort/cause, failure facts and atomic lifecycle
+enrollment are integrated. Exact-22a bounded actor/runtime checks pass; later
+joined consumers and actual hosted core acceptance remain open. New work follows
+the [delivery gates](../../execution-waves.md). Parent: [Epic 2](../EPIC.md).
 Exact evidence stays in the [checkpoint](../../wave-1-checkpoint.md).
 
 ## Joined fused checked-item start
@@ -25,8 +26,8 @@ Stopped receipt rather than empty NotRun. Preserve the actual issued
 WorkbenchCancellationCause in InvocationCancelled(Cause). Unknown is an existing
 variant for unavailable attribution; it must not replace a known issued cause.
 Do not invent another enum or prescribe an optional None carrier. Preserve
-unrelated errors instead of mapping them to cancellation. The candidate carrier
-migration remains pending acceptance; this is not a claim that it is joined.
+unrelated errors instead of mapping them to cancellation. The carrier migration
+is integrated; preserve its actual hosted execution gate separately.
 Cooperative RequestCancelled acknowledgment is not the abandonment terminal.
 
 A failed cell keeps its new bindings and declarations unpublished and preserves
@@ -39,24 +40,21 @@ publications or their backing, including those emitted before a later item fails
 in the same cell; their separate publication authority remains unchanged. Test output-only and mixed-effect cancellation and a successful next
 cell through the production consumer, with a matched old-path failure.
 
-Runtime capture-settlement facts/output transport is part of the pending
-failure-facts candidate below. Earlier real runtime capture controls are evidence
+Runtime capture-settlement facts/output transport is integrated in the
+failure-facts owner below. Real runtime capture controls are evidence
 for that consumer, not acceptance of every output path. Preserve true cause,
 native disposition and partial evidence; never forge success.
 
 ## Released failure-facts consolidation
 
-Candidate 6f129ca304 (base 84ded634c9) passes runtime 3/3 and actor 16/16; host
-production/cfg(test) compile and the typed CellCheckCause positive/negative compile
-pair pass. Its named host case executed once with zero passes, stopping at the
-native-to-Rejected conversion before next-cell assertions. Baseline source shares
-that conversion; no baseline execution or regression attribution is established.
-Approved follow-up 84c82a7c9b deletes the conversion, cell-rejection fallback
-capability and dead string-advice plumbing: native errors use the existing typed
-failed-unit receipt owner regardless of effect boundary; compile/check failures
-remain Rejected. The failed cell publishes no new bindings: retained output,
-effects and completed private-binding receipts are execution evidence only. This follow-up is verifying and unaccepted. It carries CellCheckCause::{Compiler, SourceAdmission,
-Session} and one owning failure-facts implementation across runtime/actor consumers. Keep the primary operation cause separate from aggregate cleanup failure,
+The integrated owner removes native-to-Rejected conversion, cell-rejection
+fallback capability and dead string-advice plumbing. Native errors use the typed
+failed-unit receipt owner; compile/check failures remain Rejected. The failed
+cell publishes no new bindings: output, effects and completed private-binding
+receipts are execution evidence only. CellCheckCause::{Compiler, SourceAdmission,
+Session} and the sole failure-facts implementation feed runtime/actor consumers.
+The hosted failed-cell/next-cell oracle remains unaccepted: its fresh dc935 run
+aborted during startup before these assertions. Keep the primary operation cause separate from aggregate cleanup failure,
 physical machine disposition, output/partial effects and fallback authority.
 Nested cleanup errors must not overwrite the primary failure or turn a refused
 fallback into permission. Derive policy from typed facts at the owning boundary,
@@ -119,14 +117,13 @@ These are first-interface gates before broad migration, not executed acceptance.
 Preserve separate source/callback/compiler/machine lifetimes throughout.
 No generic orphan queue, retry service or actor-wide recovery framework is released.
 
-### Current lifecycle WIP and activation handoff
+### Integrated activation handoff
 
-The library compiles and the runtime partial-birth recovery-store fault control
-passes; lifecycle tests and acceptance remain pending. The first source review
-found a standing marker transfer gap. The WIP is refining a successor-safe opaque
-token on existing native resource_owners for the actual handoff; the first transfer
-review is not final. Re-review that exact transfer and execute its controls before
-acceptance.
+The joined lifecycle uses a successor-safe opaque token on existing native
+resource_owners. Exact-22a controls include partial-birth refusal, zero-hole loss,
+successor transfer, retained private payload and activation. Preserve those
+bounded receipts without claiming current-source hosted acceptance or reopening
+the completed first-interface work.
 
 The activation guard is affine outside Arc-shared facts. Its short retirement claim
 occurs inside the actual final checkout, and native birth begins only after the

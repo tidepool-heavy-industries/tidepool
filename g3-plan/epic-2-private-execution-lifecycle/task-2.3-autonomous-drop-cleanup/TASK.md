@@ -1,19 +1,19 @@
 # Task 2.3 — Delete replacement machinery and close core obligations
 
-Status: stateful replacement deletion candidate eb37 is source-accepted but its
-host qualification is blocked below. Normal-reporting/helper parcels are joined;
-physical abort and lifecycle candidates remain pending verification under [Task 2.2](../task-2.2-actor-execution-authority/TASK.md).
+Status: replacement deletion, normal reporting, root-helper deletion, physical
+abort and bounded lifecycle work are integrated. Remaining work is joined
+consumer qualification and repairs justified by actual core failures, under the
+[delivery gates](../../execution-waves.md) and [Task 2.2](../task-2.2-actor-execution-authority/TASK.md).
 Parent: [Epic 2](../EPIC.md). Evidence: [checkpoint](../../wave-1-checkpoint.md).
 
 ## Released stateful actor replacement deletion
 
-Candidate eb37 has four passing worktree controls and one ReplaceSpec-fence control.
-Host cfg(test) compiles and ordinary custody controls pass 2/2; the five notebook
-controls are underway. The ten service controls have no passes: authentic bootstrap constructor-category
-failures and fixed-fixture staleness are retained separately. Real hosted ReplaceSpec,
-reload and recipes remain pending the bounded
-[bootstrap compiler-basis repair](../../epic-1-compiler-inventory/task-1.1-inventory-and-projection/TASK.md).
-Source acceptance is not host or joined execution acceptance.
+The deletion is integrated through dfb2ece9e2. Prior worktree, ReplaceSpec-fence,
+ordinary custody and notebook controls have bounded receipts in the checkpoint.
+Hosted ReplaceSpec, reload and recipes remain unaccepted. Preserve the original
+bootstrap failures separately from changed-worker diagnostic passes; the
+[bootstrap carrier](../../epic-1-compiler-inventory/task-1.1-inventory-and-projection/TASK.md)
+is held, not an accepted dependency. Source acceptance is not hosted acceptance.
 
 Delete seamless stateful replacement and paused record-handler repair. The owning
 surface spans Tidepool.Actor replaceActor/its sited forms, Tidepool.Actor.Record
@@ -71,8 +71,8 @@ or library-caller custody.
 
 [Subtask 2.3.2](subtask-2.3.2-cleanup-drain/SUBTASK.md) owns deletion of the abort
 string adapter and migration of every caller to the canonical physical Result.
-It must preserve genuine refusal/failure rather than infer success from frame
-absence. This explicit lane remains pending implementation acceptance.
+It preserves genuine refusal/failure rather than inferring success from frame
+absence. The migration is integrated; current hosted acceptance remains open.
 
 ## Bounded notebook closure boundary
 
@@ -83,8 +83,8 @@ The current InvocationWork and original PublicationDecision remain their owners.
 Close before retiring exact pending HOST obligations, and preserve late completion,
 callback/source backing and typed refusal. The joint source audit released the notebook-only graph in Task 2.2: canonical
 native leaf slot, in-checkout enrollment, runtime Closing and existing cleanup_lock
-normal/lost-task ownership. First-interface review is required before broad
-migration; implementation and joined acceptance remain outstanding.
+normal/lost-task ownership. Those bounded mechanisms are integrated; any broader
+migration still requires interface review. Hosted core acceptance remains open.
 
 Ordinary settled failure/cancel permits a new cell. Native integrity failure uses
 explicit restart of the same durable run without uncertain effect replay. Remove

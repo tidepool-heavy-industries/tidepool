@@ -1,7 +1,7 @@
 # Subtask 3.3.2 — Audit the actual core roster
 
-Status: bounded exact-candidate audit when discovery and qualification evidence
-exist. Parent: [Task 3.3](../TASK.md).
+Status: map existing registered core coverage before qualification, then audit
+the exact candidate's discovery and executed receipts. Parent: [Task 3.3](../TASK.md).
 
 Map each required core scenario to its actual cohort, selector, binary, resource
 contract and executed receipt. Inspect the descriptor-owned discovery results,

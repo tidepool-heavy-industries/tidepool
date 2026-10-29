@@ -1,9 +1,8 @@
 # Subtask 2.3.1 — Minimal task closure and private enrollment
 
-Status: lifecycle WIP compiles as a library and its runtime partial-birth store-fault
-control passes. The actual handoff now refines a successor-safe opaque token on
-existing native resource_owners; the first standing-marker transfer review is not
-final. Lifecycle tests and acceptance remain pending.
+Status: atomic enrollment and the successor-safe activation token are integrated.
+Bounded actor/runtime controls pass at 22a5; actual hosted core acceptance remains
+open. Preserve this contract without reopening completed interface work.
 Parent: [Task 2.3](../TASK.md). The exact release gate is in
 [Task 2.2](../../task-2.2-actor-execution-authority/TASK.md).
 
@@ -27,7 +26,7 @@ Issuance and private enrollment are atomic inside the owning machine checkout
 before the operation can escape. Notebook admission uses the current InvocationWork
 phase. The activation guard is affine outside Arc facts; its short RetainedActorExit
 retirement claim occurs in the actual final checkout, with native birth after the
-claim lock is released. The real marker/permit transfer still needs accepted tests. The closure cut precedes retirement of exact pending HOST obligations.
+claim lock is released. The closure cut precedes retirement of exact pending HOST obligations.
 A late blocking completion must enroll into the same closed owner or return its
 exact payload to a real recipient; it cannot silently become unowned. The gate
 must name that issuer, payload, surviving recipient, normal disarm, progress and

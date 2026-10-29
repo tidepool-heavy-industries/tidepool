@@ -5,6 +5,13 @@ The [core matrix](../task-3.2-fast-runtime-actor-matrix/TASK.md) and
 [scoped joined audit](../task-3.4-migration-contract-checks/TASK.md) define the
 required product behavior; full historical G3 matrices are not prerequisites.
 
+The [delivery gates](../../execution-waves.md) permit an early, explicitly
+unqualified matched bundle when needed to probe the actual CLI startup path.
+Use the intended delivery profile and ordinary runtime/thread policy. A hosted
+libtest using an explicitly larger stack cannot substitute for that observation.
+Measure build/scratch cost first; freezing a candidate does not accept it. Final
+qualification still uses the exact bundle after all code repairs.
+
 ## One qualification owner
 
 Use build/package/qualification.py, its declared frozen bundle/runner and
@@ -15,7 +22,8 @@ ambient compiler/libtest/browser paths. Rebuild/refreeze after source changes.
 
 [3.3.1](subtask-3.3.1-frozen-cohort-contract/SUBTASK.md) owns the existing frozen
 contract; [3.3.2](subtask-3.3.2-roster-audit/SUBTASK.md) maps actual core requirements
-to that candidate's cohorts/consumers. Source registration is not execution.
+to cohorts/consumers before the run, then reconciles final descriptor discovery
+and receipts. Source registration is not execution.
 
 Use one integrated SHA/source/profile/compiler/assets contract for final core
 startup/refresh, notebook, helper, reload/refusal, callback and explicit restart

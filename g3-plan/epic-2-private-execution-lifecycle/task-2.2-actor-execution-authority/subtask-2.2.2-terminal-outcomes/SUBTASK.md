@@ -1,8 +1,8 @@
 # Subtask 2.2.2 — Preserve terminal evidence and commit authority
 
-Status: bounded return accounting and fused start joined. Physical-abort/cause and
-failure-facts candidates remain pending final verification under [Task 2.2](../TASK.md);
-lifecycle WIP is compiled but not accepted.
+Status: return accounting, fused start, physical abort/cause, failure facts and
+bounded lifecycle enrollment are integrated under [Task 2.2](../TASK.md).
+Source-specific component passes remain distinct from hosted core acceptance.
 
 Use the original Arc<PublicationDecision> for commit/cancellation arbitration.
 Do not replace it with a lifecycle phase or a second commit lock. A published
@@ -32,7 +32,7 @@ None/Active/CleanupOnly/Settled mirror or speculative stage fault queue is autho
 
 Test actual output-only and mixed-effect cancellation, post-publication loss,
 callback-after-failed-suffix, successful next cell and unsafe-native refusal. Keep
-proof-authenticated supersession separate. The pending facts candidate carries
+proof-authenticated supersession separate. The integrated facts owner carries
 typed compiler/source-admission/session causes and runtime capture failure facts;
 its final same-candidate pipeline must preserve primary versus aggregate cleanup
 failure, machine disposition, delivery and actual fallback veto.

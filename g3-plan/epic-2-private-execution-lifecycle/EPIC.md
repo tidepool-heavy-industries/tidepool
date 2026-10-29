@@ -1,8 +1,9 @@
 # Epic 2 — Reliable cells and minimal execution closure
 
-Status: bounded foundations and fused start joined; core implementation continues.
-Notebook closure and its actual activation issuer have WIP compilation/control
-evidence, with corrected-interface review and lifecycle acceptance still pending. Parent: [core scope](../README.md).
+Status: fused start, failure facts, abort/cancellation, bounded notebook closure
+and replacement deletion are integrated. Their bounded checks do not establish
+hosted core acceptance. Reopen implementation only for a concrete delivery
+failure under the [delivery gates](../execution-waves.md). Parent: [core scope](../README.md).
 Exact source and evidence: [live checkpoint](../wave-1-checkpoint.md).
 
 ## Active owners
@@ -10,8 +11,8 @@ Exact source and evidence: [live checkpoint](../wave-1-checkpoint.md).
 | Task | Responsibility and gate |
 |---|---|
 | [2.1 Runtime authority](task-2.1-runtime-checked-return/TASK.md) | Preserve exact checked return, source and child/callback ownership used by the core; repair reachable failures through their real issuers |
-| [2.2 Actor execution](task-2.2-actor-execution-authority/TASK.md) | Joined fused start; pending failure-facts/cause and bounded closure candidates on existing InvocationWork and PublicationDecision |
-| [2.3 Cleanup and deletion](task-2.3-autonomous-drop-cleanup/TASK.md) | Joined root-helper deletion/normal reporting; replacement candidate host qualification blocked on bootstrap basis; physical abort/closure candidates pending |
+| [2.2 Actor execution](task-2.2-actor-execution-authority/TASK.md) | Preserve joined fused start, failure facts/cause and bounded closure; qualify actual hosted consumers and the remaining standing-tool reporting path |
+| [2.3 Cleanup and deletion](task-2.3-autonomous-drop-cleanup/TASK.md) | Preserve integrated deletion, normal reporting and physical abort; prove surviving helper, reload, callback and cleanup behavior |
 
 The production default remains shared-machine mode. Dedicated capability comparison
 is deferred and no mode removal is authorized. Handler failure retires the affected
@@ -27,7 +28,7 @@ source reload, equal-surface AgentSpec ReplaceSpec and the existing helpers/type
 request lifecycle. Do not replace deleted actor replacement with another hidden
 handoff/replay path.
 
-The remaining closure direction is deliberately small: InvocationWork owns enrolled
+The integrated closure contract is deliberately small: InvocationWork owns enrolled
 work; an affine task obligation covers zero-hole loss; runtime private enrollment
 occurs inside checkout; close before retiring exact pending HOST custody. The
 original PublicationDecision remains the only commit arbiter. Publication does
@@ -37,7 +38,7 @@ publications retain their backing, including before later failure in the same ce
 completed private-binding receipts do not imply cell-binding publication.
 
 No new generic lifecycle state machine, orphan queue or retry scheduler is released.
-The [Task 2.2 first-interface gate](task-2.2-actor-execution-authority/TASK.md) remains mandatory before broad migration.
+The [Task 2.2 interface contract](task-2.2-actor-execution-authority/TASK.md) remains mandatory for any broader migration.
 Eager completed-value/per-write reclamation and transparent notebook recovery are
 deferred. Existing source/callback/compiler/machine lifetime distinctions remain.
 
