@@ -94,40 +94,6 @@ impl CallbackExecution {
             scope: None,
         }
     }
-
-    /// Replacement transfers the captured code and source, never the original
-    /// actor's installation or notebook publication authority.
-    pub(crate) fn transferred(
-        &self,
-        context: crate::ActorSessionContext,
-    ) -> Result<Self, crate::mount::ActorCompileViewError> {
-        self.admit_activation()?;
-        let snapshot = self.snapshot.as_ref().map(|snapshot| {
-            crate::resident_workbench::ActorRequestSnapshot::SourceCallback(
-                crate::resident_workbench::InstalledToolLease::source_callback_custody(
-                    context.actor,
-                    snapshot.installation().source().clone(),
-                    snapshot.source_dependency().clone(),
-                ),
-            )
-        });
-        let mut context = match &snapshot {
-            Some(snapshot) => context.with_issued_source(snapshot.installation().source())?,
-            None => context,
-        };
-        context.source_dependency = self.source_dependency().clone();
-        let scope = self.scope.clone().or_else(|| {
-            self.snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.generation())
-                .map(|generation| generation.scope().clone())
-        });
-        Ok(Self {
-            context,
-            snapshot,
-            scope,
-        })
-    }
 }
 
 #[derive(Clone)]
@@ -157,14 +123,13 @@ pub struct SourceDelivery {
     pub(crate) event: SourceEvent,
 }
 
-/// One destination shared by an actor's source connections. The guard owns
-/// the set independently of the actor identity currently receiving its events.
+/// One exact destination shared by an actor's source connections.
 #[derive(Clone)]
 struct SourceDestination(Arc<crate::kernel::LifecycleHandle>);
 
 impl SourceDestination {
     fn identity(&self) -> ActorRef {
-        self.0.source_recipient()
+        self.0.identity()
     }
 
     fn same_connections(&self, other: &Self) -> bool {
@@ -342,25 +307,6 @@ impl ActorSourceConnections {
 
     pub(crate) fn destination(&self) -> crate::LifecycleHandle {
         (*self.recipient.0).clone()
-    }
-
-    pub(crate) fn handoff_observers(&mut self, successor: ActorRef) {
-        for (_, command) in &mut self.commands {
-            command.handoff(successor);
-        }
-    }
-
-    /// The predecessor selects forwarding before subscriptions change owner.
-    /// Publications follow the same ordered path across every handoff.
-    pub(crate) async fn handoff(
-        &mut self,
-        grant: crate::local_actor::run_control::ReplacementIngressGrant,
-    ) -> Result<(), crate::KernelCallFailure> {
-        self.recipient.0.retarget_sources(grant.clone()).await?;
-        for (_, command) in &mut self.commands {
-            command.handoff(grant.successor());
-        }
-        Ok(())
     }
 }
 
@@ -582,24 +528,16 @@ pub(crate) mod tests {
         pub(crate) async fn spawn(
             &self,
             events: mpsc::UnboundedSender<SourceDelivery>,
-            predecessor: Option<ActorRef>,
         ) -> (
             LocalActorRef,
             ractor::ActorRef<KernelMessage>,
             ractor::concurrency::JoinHandle<()>,
         ) {
-            let reservation = match predecessor {
-                Some(predecessor) => self
-                    .directory
-                    .reserve_successor(predecessor, crate::Incarnation::FIRST)
-                    .await
-                    .unwrap(),
-                None => self
-                    .directory
-                    .reserve(crate::Incarnation::FIRST)
-                    .await
-                    .unwrap(),
-            };
+            let reservation = self
+                .directory
+                .reserve(crate::Incarnation::FIRST)
+                .await
+                .unwrap();
             let identity = reservation.identity();
             let lifecycle = reservation.lifecycle().clone();
             let terminal = reservation.terminal().clone();
@@ -654,7 +592,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn route_registration_and_transfer_keep_original_activation_authority() {
+    async fn route_registration_keeps_original_activation_authority() {
         crate::resident_workbench::with_test_compiler_owner(|preparation| async move {
             use crate::request::routes::{RouteRegistrationError, RouteState, WatchRoute};
             use crate::resident_workbench::{ActorRequestSnapshot, InstalledToolLease};
@@ -663,10 +601,7 @@ pub(crate) mod tests {
 
             let fixture = DirectoryFixture::start().await;
             let (events, _) = mpsc::unbounded_channel();
-            let (old, old_address, old_task) = fixture.spawn(events, None).await;
-            let (events, _) = mpsc::unbounded_channel();
-            let (successor, new_address, new_task) =
-                fixture.spawn(events, Some(old.identity())).await;
+            let (old, old_address, old_task) = fixture.spawn(events).await;
             let (runner, context, _root, mut callbacks) =
                 captured_routes(preparation, old.identity(), 3).await;
             let original = context.source_dependency().source_lease().unwrap();
@@ -680,8 +615,8 @@ pub(crate) mod tests {
             let registry = RequestRegistry::default();
             let mut register = || {
                 let (registration, entry, mut execution) = callbacks.pop().unwrap();
-                // This is the same source-only snapshot emitted by callback
-                // transfer: no selected generation metadata can recover A.
+                // A source-only callback snapshot has no selected generation
+                // metadata from which to reconstruct the issuing scope.
                 execution.snapshot = Some(ActorRequestSnapshot::SourceCallback(
                     InstalledToolLease::source_callback_custody(
                         context.actor,
@@ -726,11 +661,6 @@ pub(crate) mod tests {
                 .take_route(old.identity(), running)
                 .unwrap()
                 .is_none());
-            registry.transfer_owner(old.identity(), &successor);
-            assert!(registry
-                .take_route(old.identity(), queued)
-                .unwrap()
-                .is_none());
             let fence = original.source_admission().fence().unwrap();
             assert!(matches!(
                 registry.register_watch_route(old.identity(), label, plan, late),
@@ -738,26 +668,22 @@ pub(crate) mod tests {
                     SourceAdmissionError::Closed { .. }
                 ))
             ));
-            assert_eq!(
-                registry.list_routes(successor.identity()),
-                vec![running, queued]
-            );
+            assert_eq!(registry.list_routes(old.identity()), vec![running, queued]);
             assert!(matches!(
-                registry.take_route(successor.identity(), queued),
+                registry.take_route(old.identity(), queued),
                 Err(SourceAdmissionError::Closed { .. })
             ));
             assert!(registry
-                .take_route(successor.identity(), queued)
+                .take_route(old.identity(), queued)
                 .unwrap()
                 .is_none());
-            let _ =
-                registry.finish_route(successor.identity(), queued, Err("source closed".into()));
+            let _ = registry.finish_route(old.identity(), queued, Err("source closed".into()));
             assert!(matches!(
-                registry.observe_route(successor.identity(), queued),
+                registry.observe_route(old.identity(), queued),
                 Ok(RouteState::Failed(_))
             ));
             assert!(registry
-                .take_route(successor.identity(), running)
+                .take_route(old.identity(), running)
                 .unwrap()
                 .is_none());
             {
@@ -770,7 +696,7 @@ pub(crate) mod tests {
                     ));
                 }
             }
-            // Placement is recipient-owned; the original source/scope survives.
+            // Callback relocation preserves its issuing source and scope.
             let recipient = crate::ActorDescriptor::new(
                 "recipient",
                 crate::ActorPlacement {
@@ -780,9 +706,9 @@ pub(crate) mod tests {
                 },
             )
             .admit_independent_world()
-            .session_context(successor.identity());
+            .session_context(old.identity());
             let relocated = started.execution().relocated(recipient.clone());
-            assert_eq!(relocated.context.actor, successor.identity());
+            assert_eq!(relocated.context.actor, old.identity());
             assert_eq!(relocated.context.placement, recipient.placement);
             assert_eq!(relocated.context.source_imports, context.source_imports);
             assert_eq!(relocated.context.source_layer, context.source_layer);
@@ -795,7 +721,7 @@ pub(crate) mod tests {
             assert!(relocated.admit_activation().is_err());
             assert_eq!(fence.pending_claims(), 0);
             let mut execution_recipient = context.clone();
-            execution_recipient.actor = successor.identity();
+            execution_recipient.actor = old.identity();
             let admitted_context = started
                 .execution()
                 .relocated(execution_recipient)
@@ -845,7 +771,7 @@ pub(crate) mod tests {
                             })
                             .unwrap();
                         let transient = registry
-                            .register_transient_watch(successor.identity(), plan)
+                            .register_transient_watch(old.identity(), plan)
                             .unwrap();
                         runner
                             .resume_value(
@@ -862,7 +788,7 @@ pub(crate) mod tests {
                             .resume_watch_observation(
                                 admitted_context.clone(),
                                 poll.continuation,
-                                registry.observe_watch(successor.identity(), poll.watch),
+                                registry.observe_watch(old.identity(), poll.watch),
                             )
                             .await
                             .unwrap()
@@ -884,7 +810,7 @@ pub(crate) mod tests {
                     ResidentActorBoundary::WatchRelease(release) => {
                         counts[3] += 1;
                         registry
-                            .release_transient_watch(successor.identity(), release.watch)
+                            .release_transient_watch(old.identity(), release.watch)
                             .unwrap();
                         runner
                             .resume_value(
@@ -915,18 +841,16 @@ pub(crate) mod tests {
                 "admitted route must finish its bounded public read protocol"
             );
             assert!(registry
-                .finish_route(successor.identity(), running, Ok(()))
+                .finish_route(old.identity(), running, Ok(()))
                 .is_none());
             assert_eq!(
-                registry.observe_route(successor.identity(), running),
+                registry.observe_route(old.identity(), running),
                 Ok(RouteState::Completed)
             );
             assert_eq!(fence.pending_claims(), 0);
             drop(runner);
             old_address.stop(None);
-            new_address.stop(None);
             old_task.await.unwrap();
-            new_task.await.unwrap();
         })
         .await;
     }
@@ -1070,60 +994,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_handoff_preserves_connection_without_recapturing_current_state() {
-        let fixture = DirectoryFixture::start().await;
-        let registry = Arc::new(RequestRegistry::default());
-        let (old_send, mut old_events) = mpsc::unbounded_channel();
-        let (old, old_address, old_task) = fixture.spawn(old_send, None).await;
-        let (new_send, mut new_events) = mpsc::unbounded_channel();
-        let (successor, new_address, new_task) =
-            fixture.spawn(new_send, Some(old.identity())).await;
-        let mut sources = registry
-            .attach_sources(actor(100), old.clone(), &[])
-            .unwrap();
-        sources.attach_lifecycle(0, &old);
-        assert!(matches!(
-            receive(&mut old_events).await.event,
-            SourceEvent::Lifecycle(crate::ActorLifecycle::Live)
-        ));
-        let grant = fixture
-            .directory
-            .replacement_ingress_grant(old.identity(), successor.identity())
-            .await
-            .unwrap();
-        old.lifecycle()
-            .begin_replacement(grant.clone())
-            .await
-            .unwrap();
-        sources.handoff(grant).await.unwrap();
-        old.terminal().publish_paused("failed".into());
-        let paused = receive(&mut new_events).await;
-        assert_eq!(paused.target, SourceTarget::Lifecycle(old.identity()));
-        assert!(
-            matches!(paused.event, SourceEvent::Lifecycle(crate::ActorLifecycle::Paused(detail)) if detail == "failed")
-        );
-        drop(sources);
-        old.terminal()
-            .publish(crate::ActorTerminal {
-                kind: crate::ActorExitKind::Completed,
-                summary: "done".into(),
-                diagnostic: None,
-            })
-            .unwrap();
-        old_address.stop(None);
-        new_address.stop(None);
-        old_task.await.unwrap();
-        new_task.await.unwrap();
-        assert!(old_events.try_recv().is_err());
-        assert!(new_events.try_recv().is_err());
-    }
-
-    #[tokio::test]
     async fn sources_close_once_in_order_and_detach_without_discarding_sent_events() {
         let fixture = DirectoryFixture::start().await;
         let registry = Arc::new(RequestRegistry::default());
         let (send, mut events) = mpsc::unbounded_channel();
-        let (recipient, address, task) = fixture.spawn(send, None).await;
+        let (recipient, address, task) = fixture.spawn(send).await;
         let request = registry.reserve_native(actor(100), actor(101));
         registry
             .mark_queued(actor(100), actor(101), request)
@@ -1169,7 +1044,7 @@ pub(crate) mod tests {
         let fixture = DirectoryFixture::start().await;
         let registry = Arc::new(RequestRegistry::default());
         let (send, mut events) = mpsc::unbounded_channel();
-        let (recipient, address, task) = fixture.spawn(send, None).await;
+        let (recipient, address, task) = fixture.spawn(send).await;
         let owner = actor(100);
         let target = actor(101);
         let request = registry.reserve_native(owner, target);
@@ -1219,7 +1094,7 @@ pub(crate) mod tests {
         let fixture = DirectoryFixture::start().await;
         let registry = Arc::new(RequestRegistry::default());
         let (send, mut events) = mpsc::unbounded_channel();
-        let (recipient, address, task) = fixture.spawn(send, None).await;
+        let (recipient, address, task) = fixture.spawn(send).await;
         let owner = actor(100);
         let target = actor(101);
         let operation = crate::request::RequestReservationOwner::Route(crate::WatchId(1));
@@ -1282,241 +1157,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn replacement_moves_request_and_watch_authority_without_changing_target() {
-        let fixture = DirectoryFixture::start().await;
-        let registry = RequestRegistry::default();
-        let (send, _) = mpsc::unbounded_channel();
-        let (successor, address, task) = fixture.spawn(send, None).await;
-        let predecessor = actor(100);
-        let target = actor(101);
-        let request = registry.reserve_native(predecessor, target);
-        registry.mark_queued(predecessor, target, request).unwrap();
-        registry.present(target, request).unwrap();
-        let (watch, _) = registry.register_watch(predecessor, vec![request]).unwrap();
-        registry.transfer_owner(predecessor, &successor);
-        assert!(matches!(
-            registry.observe_response(predecessor, request),
-            Ok(super::super::ResponseObservation::Pending(_))
-        ));
-        assert!(matches!(
-            registry.observe_watch(predecessor, watch),
-            Ok(super::super::WatchObservation::Pending(_))
-        ));
-        assert_eq!(registry.state.lock().requests[&request].target, target);
-        let mut reply_claim_request = Some(registry.begin_reply(target, request).unwrap());
-        let notices = crate::request::test_support::complete_optional_reply(
-            &registry,
-            &mut reply_claim_request,
-            None,
-        );
-        assert!(notices
-            .iter()
-            .all(|notice| notice.owner == successor.identity()));
-        assert_eq!(
-            registry.observe_response(successor.identity(), request),
-            Ok(super::super::ResponseObservation::Ready)
-        );
-        assert!(matches!(
-            registry.observe_watch(successor.identity(), watch),
-            Ok(super::super::WatchObservation::Ready(_))
-        ));
-        address.stop(None);
-        task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn source_handoff_preserves_connections_and_never_recaptures_settlements() {
-        let fixture = DirectoryFixture::start().await;
-        let registry = Arc::new(RequestRegistry::default());
-        let (old_send, mut old_events) = mpsc::unbounded_channel();
-        let (old, old_address, old_task) = fixture.spawn(old_send, None).await;
-        let (new_send, mut new_events) = mpsc::unbounded_channel();
-        let (successor, new_address, new_task) =
-            fixture.spawn(new_send, Some(old.identity())).await;
-        let requests = (0..3)
-            .map(|_| {
-                let request = registry.reserve_native(actor(100), actor(101));
-                registry
-                    .mark_queued(actor(100), actor(101), request)
-                    .unwrap();
-                registry.present(actor(101), request).unwrap();
-                request
-            })
-            .collect::<Vec<_>>();
-        let bindings = requests
-            .iter()
-            .enumerate()
-            .map(|(slot, request)| (slot, *request, RequestSourceKind::Settlement))
-            .collect::<Vec<_>>();
-        let mut sources = registry
-            .attach_sources(actor(100), old.clone(), &bindings)
-            .unwrap();
-        let settle = |request| {
-            let mut reply_claim_request = Some(registry.begin_reply(actor(101), request).unwrap());
-            crate::request::test_support::complete_optional_reply(
-                &registry,
-                &mut reply_claim_request,
-                None,
-            );
-        };
-        settle(requests[0]);
-        assert_eq!(receive(&mut old_events).await.slot, 0);
-        let grant = fixture
-            .directory
-            .replacement_ingress_grant(old.identity(), successor.identity())
-            .await
-            .unwrap();
-        assert!(
-            matches!(sources.handoff(grant.clone()).await, Err(crate::KernelCallFailure::TargetUnavailable(actor)) if actor == old.identity())
-        );
-        settle(requests[1]);
-        assert_eq!(receive(&mut old_events).await.slot, 1);
-        old.lifecycle()
-            .begin_replacement(grant.clone())
-            .await
-            .unwrap();
-        sources.handoff(grant).await.unwrap();
-        settle(requests[2]);
-        assert_eq!(receive(&mut new_events).await.slot, 2);
-        assert_ne!(old.identity(), successor.identity());
-        {
-            let state = registry.state.lock();
-            for request in &requests {
-                let connections = &state.requests[request].sources;
-                assert_eq!(connections.len(), 1);
-                assert_eq!(connections[0].recipient.identity(), successor.identity());
-            }
-        }
-        drop(sources);
-        assert!(registry
-            .state
-            .lock()
-            .requests
-            .values()
-            .all(|record| record.sources.is_empty()));
-        old_address.stop(None);
-        new_address.stop(None);
-        old_task.await.unwrap();
-        new_task.await.unwrap();
-        assert!(old_events.try_recv().is_err());
-        assert!(new_events.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn repeated_handoff_keeps_original_source_path_and_ordered_settlements() {
-        eprintln!("source-order stage: start directory");
-        let fixture = DirectoryFixture::start().await;
-        eprintln!("source-order stage: directory started");
-        let registry = Arc::new(RequestRegistry::default());
-        let (first_send, mut first_events) = mpsc::unbounded_channel();
-        let (first, first_address, first_task) = fixture.spawn(first_send, None).await;
-        eprintln!("source-order stage: A registered {:?}", first.identity());
-        let (second_send, mut second_events) = mpsc::unbounded_channel();
-        let (second, second_address, second_task) =
-            fixture.spawn(second_send, Some(first.identity())).await;
-        eprintln!("source-order stage: B registered {:?}", second.identity());
-        let (third_send, mut third_events) = mpsc::unbounded_channel();
-        let (third, third_address, third_task) =
-            fixture.spawn(third_send, Some(second.identity())).await;
-        eprintln!("source-order stage: C registered {:?}", third.identity());
-        let fixture_started = std::time::Instant::now();
-        eprintln!("source-order stage: compile real request wrappers");
-        let requests = (0..4)
-            .map(|_| {
-                let request = registry.reserve_native(actor(100), actor(101));
-                registry
-                    .mark_queued(actor(100), actor(101), request)
-                    .unwrap();
-                registry.present(actor(101), request).unwrap();
-                request
-            })
-            .collect::<Vec<_>>();
-        eprintln!(
-            "source-order stage: request wrappers prepared; setup_elapsed={:?}",
-            fixture_started.elapsed()
-        );
-        let protocol_started = std::time::Instant::now();
-        let bindings = requests
-            .iter()
-            .enumerate()
-            .map(|(slot, request)| (slot, *request, RequestSourceKind::Settlement))
-            .collect::<Vec<_>>();
-        let mut sources = registry
-            .attach_sources(actor(100), first.clone(), &bindings)
-            .unwrap();
-        let original_destination = sources.recipient.clone();
-        let settle = |request| {
-            let mut claim = Some(registry.begin_reply(actor(101), request).unwrap());
-            crate::request::test_support::complete_optional_reply(&registry, &mut claim, None);
-        };
-        eprintln!("source-order stage: settle first publication");
-        settle(requests[0]);
-        eprintln!("source-order stage: first publication queued");
-        assert_eq!(receive(&mut first_events).await.slot, 0);
-        for (predecessor, successor) in [(&first, &second), (&second, &third)] {
-            eprintln!(
-                "source-order stage: acquire {:?}->{:?} grant",
-                predecessor.identity(),
-                successor.identity()
-            );
-            let grant = fixture
-                .directory
-                .replacement_ingress_grant(predecessor.identity(), successor.identity())
-                .await
-                .unwrap();
-            eprintln!("source-order stage: grant issued");
-            predecessor
-                .lifecycle()
-                .begin_replacement(grant.clone())
-                .await
-                .unwrap();
-            eprintln!("source-order stage: predecessor closed");
-            sources.handoff(grant).await.unwrap();
-            eprintln!("source-order stage: source handoff acknowledged");
-        }
-        assert!(sources.recipient.same_connections(&original_destination));
-        assert_eq!(sources.recipient.0.identity(), first.identity());
-        assert_eq!(sources.recipient.identity(), third.identity());
-        for request in &requests[1..] {
-            settle(*request);
-        }
-        eprintln!("source-order stage: three publications queued");
-        for slot in 1..4 {
-            let delivery = receive(&mut third_events).await;
-            assert_eq!(delivery.slot, slot);
-            assert!(
-                matches!(&delivery.event, SourceEvent::Settled(Ok(root)) if crate::request::test_support::force(root) == 41)
-            );
-        }
-        assert!(first_events.try_recv().is_err());
-        assert!(second_events.try_recv().is_err());
-        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let request = crate::MailboxValue::probe(tidepool_repr::SessionId(7), Arc::clone(&dropped));
-        assert!(matches!(
-            first.cast(actor(100), request).await,
-            Err(crate::KernelCallFailure::MailboxClosed(identity)) if identity == first.identity()
-        ));
-        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
-        drop(sources);
-        first_address.stop(None);
-        second_address.stop(None);
-        third_address.stop(None);
-        eprintln!("source-order stage: joining collectors");
-        first_task.await.unwrap();
-        second_task.await.unwrap();
-        third_task.await.unwrap();
-        eprintln!(
-            "source-order stage: collectors joined; protocol_elapsed={:?}",
-            protocol_started.elapsed()
-        );
-    }
-
-    #[tokio::test]
     async fn source_attachment_validates_the_whole_list_before_capturing_anything() {
         let fixture = DirectoryFixture::start().await;
         let registry = Arc::new(RequestRegistry::default());
         let (send, mut events) = mpsc::unbounded_channel();
-        let (recipient, address, task) = fixture.spawn(send, None).await;
+        let (recipient, address, task) = fixture.spawn(send).await;
         let own = registry.reserve_native(actor(100), actor(101));
         registry.mark_queued(actor(100), actor(101), own).unwrap();
         registry.present(actor(101), own).unwrap();
@@ -1566,7 +1211,7 @@ pub(crate) mod tests {
         let fixture = DirectoryFixture::start().await;
         let registry = Arc::new(RequestRegistry::default());
         let (send, mut events) = mpsc::unbounded_channel();
-        let (recipient, address, task) = fixture.spawn(send, None).await;
+        let (recipient, address, task) = fixture.spawn(send).await;
         let owner = actor(100);
         let target = actor(101);
         let settled = registry.reserve_native(owner, target);
@@ -1606,7 +1251,7 @@ pub(crate) mod tests {
         let fixture = DirectoryFixture::start().await;
         let registry = Arc::new(RequestRegistry::default());
         let (send, mut events) = mpsc::unbounded_channel();
-        let (recipient, address, task) = fixture.spawn(send, None).await;
+        let (recipient, address, task) = fixture.spawn(send).await;
         let owner = actor(100);
         let impostor = actor(102);
         let request = registry.reserve(owner, actor(101));
@@ -1623,11 +1268,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn dynamic_request_connection_survives_pause_and_detaches_on_drop() {
+    async fn dynamic_request_connection_receives_settlement_and_detaches_on_drop() {
         let fixture = DirectoryFixture::start().await;
         let registry = Arc::new(RequestRegistry::default());
         let (send, mut events) = mpsc::unbounded_channel();
-        let (recipient, address, task) = fixture.spawn(send, None).await;
+        let (recipient, address, task) = fixture.spawn(send).await;
         let owner = actor(100);
         let target = actor(101);
         let request = registry.reserve_native(owner, target);
@@ -1637,12 +1282,10 @@ pub(crate) mod tests {
             .attach_sources(owner, recipient.clone(), &[])
             .unwrap();
 
-        // Attachment before publication receives the future settlement. A
-        // paused owner retains its connection until explicit retirement.
+        // Attachment before publication receives the future settlement.
         sources
             .attach_request(0, request, RequestSourceKind::Settlement, owner)
             .unwrap();
-        recipient.terminal().publish_paused("handler failed".into());
         assert_eq!(registry.state.lock().requests[&request].sources.len(), 1);
         let mut reply_claim_request = Some(registry.begin_reply(target, request).unwrap());
         crate::request::test_support::complete_optional_reply(
@@ -1671,100 +1314,5 @@ pub(crate) mod tests {
         assert!(registry.state.lock().requests[&request].sources.is_empty());
         address.stop(None);
         task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn dynamic_connection_handoff_keeps_queued_event_without_replay() {
-        let fixture = DirectoryFixture::start().await;
-        let registry = Arc::new(RequestRegistry::default());
-        let (old_send, mut old_events) = mpsc::unbounded_channel();
-        let (old, old_address, old_task) = fixture.spawn(old_send, None).await;
-        let (new_send, mut new_events) = mpsc::unbounded_channel();
-        let (successor, new_address, new_task) =
-            fixture.spawn(new_send, Some(old.identity())).await;
-        let owner = actor(100);
-        let target = actor(101);
-        let before = registry.reserve_native(owner, target);
-        let after = registry.reserve_native(owner, target);
-        for request in [before, after] {
-            registry.mark_queued(owner, target, request).unwrap();
-            registry.present(target, request).unwrap();
-        }
-        let mut sources = registry.attach_sources(owner, old.clone(), &[]).unwrap();
-        sources
-            .attach_request(0, before, RequestSourceKind::Settlement, owner)
-            .unwrap();
-        sources
-            .attach_request(1, after, RequestSourceKind::Settlement, owner)
-            .unwrap();
-        let mut reply_claim_before = Some(registry.begin_reply(target, before).unwrap());
-        crate::request::test_support::complete_optional_reply(
-            &registry,
-            &mut reply_claim_before,
-            None,
-        );
-        let grant = fixture
-            .directory
-            .replacement_ingress_grant(old.identity(), successor.identity())
-            .await
-            .unwrap();
-        old.lifecycle()
-            .begin_replacement(grant.clone())
-            .await
-            .unwrap();
-        sources.handoff(grant).await.unwrap();
-        let queued = receive(&mut old_events).await;
-        assert_eq!(queued.slot, 0);
-        assert!(
-            matches!(&queued.event, SourceEvent::Settled(Ok(root)) if crate::request::test_support::force(root) == 41)
-        );
-        let mut reply_claim_after = Some(registry.begin_reply(target, after).unwrap());
-        crate::request::test_support::complete_optional_reply(
-            &registry,
-            &mut reply_claim_after,
-            None,
-        );
-        let subsequent = receive(&mut new_events).await;
-        assert_eq!(subsequent.slot, 1);
-        assert!(
-            matches!(&subsequent.event, SourceEvent::Settled(Ok(root)) if crate::request::test_support::force(root) == 41)
-        );
-        assert!(old_events.try_recv().is_err());
-        assert!(new_events.try_recv().is_err());
-        drop(sources);
-        old_address.stop(None);
-        new_address.stop(None);
-        old_task.await.unwrap();
-        new_task.await.unwrap();
-    }
-    #[tokio::test]
-    async fn closed_predecessor_refuses_source_handoff_to_issued_successor() {
-        let fixture = DirectoryFixture::start().await;
-        let registry = Arc::new(RequestRegistry::default());
-        let (old_send, _) = mpsc::unbounded_channel();
-        let (old, old_address, old_task) = fixture.spawn(old_send, None).await;
-        let (new_send, _) = mpsc::unbounded_channel();
-        let (successor, new_address, new_task) =
-            fixture.spawn(new_send, Some(old.identity())).await;
-        let grant = fixture
-            .directory
-            .replacement_ingress_grant(old.identity(), successor.identity())
-            .await
-            .unwrap();
-        let mut sources = registry
-            .attach_sources(actor(100), old.clone(), &[])
-            .unwrap();
-        old.lifecycle().close().await.unwrap();
-        assert!(
-            matches!(old.lifecycle().begin_replacement(grant.clone()).await,
-            Err(crate::KernelCallFailure::MailboxClosed(actor)) if actor == old.identity())
-        );
-        assert!(matches!(sources.handoff(grant).await,
-            Err(crate::KernelCallFailure::TargetUnavailable(actor)) if actor == old.identity()));
-        assert_eq!(sources.recipient.identity(), old.identity());
-        old_address.stop(None);
-        new_address.stop(None);
-        old_task.await.unwrap();
-        new_task.await.unwrap();
     }
 }

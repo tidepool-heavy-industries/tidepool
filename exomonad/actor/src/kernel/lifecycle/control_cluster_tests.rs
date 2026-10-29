@@ -692,10 +692,7 @@ async fn startup_source_snapshot_keeps_fifo_and_releases_on_failed_readiness() {
             ));
             assert_eq!(crate::request::test_support::force(&snapshot), 41);
             for (slot, event) in [
-                (
-                    1,
-                    SourceEvent::Lifecycle(crate::ActorLifecycle::Paused("update".into())),
-                ),
+                (1, SourceEvent::Lifecycle(crate::ActorLifecycle::Live)),
                 (2, SourceEvent::ProgressClosed),
                 (3, SourceEvent::Settled(Ok(snapshot.clone()))),
             ] {
@@ -723,9 +720,7 @@ async fn startup_source_snapshot_keeps_fifo_and_releases_on_failed_readiness() {
                     "source update, closure and result keep the existing ingress FIFO"
                 );
                 match (slot, observed.event) {
-                    (1, SourceEvent::Lifecycle(crate::ActorLifecycle::Paused(detail))) => {
-                        assert_eq!(detail, "update")
-                    }
+                    (1, SourceEvent::Lifecycle(crate::ActorLifecycle::Live)) => {}
                     (2, SourceEvent::ProgressClosed) => {}
                     (3, SourceEvent::Settled(Ok(value))) => assert!(Arc::ptr_eq(&value, &snapshot)),
                     _ => panic!("source event changed across startup"),

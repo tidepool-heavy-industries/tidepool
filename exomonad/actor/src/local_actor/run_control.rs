@@ -388,24 +388,6 @@ struct OwnedResource {
     dependency: Option<SourceDependency>,
 }
 
-#[derive(Clone)]
-pub(crate) struct ReplacementIngressGrant {
-    predecessor: ActorRef,
-    successor: ActorRef,
-    successor_handle: crate::kernel::LifecycleHandle,
-}
-impl ReplacementIngressGrant {
-    pub(crate) fn predecessor(&self) -> ActorRef {
-        self.predecessor
-    }
-    pub(crate) fn successor(&self) -> ActorRef {
-        self.successor
-    }
-    pub(crate) fn successor_handle(&self) -> &crate::kernel::LifecycleHandle {
-        &self.successor_handle
-    }
-}
-
 /// Issued only after every sealed run population has confirmed settlement.
 /// It authorizes release of one exact retained lifecycle owner.
 pub(crate) struct RunRetirementGrant {
@@ -491,7 +473,6 @@ enum ReservationPurpose {
     ExistingInput,
     Root,
     Worker { parent: ActorRef },
-    Replacement { predecessor: ActorRef },
 }
 enum ReservationPhase {
     Creating,
@@ -911,25 +892,9 @@ pub(super) enum RunControlMessage {
         incarnation: crate::Incarnation,
         reply: oneshot::Sender<Result<ActorReservation, DirectoryError>>,
     },
-    ReserveSuccessor {
-        predecessor: ActorRef,
-        incarnation: crate::Incarnation,
-        dependency: Option<SourceDependency>,
-        reply: oneshot::Sender<Result<ActorReservation, DirectoryError>>,
-    },
-    ReplacementIngressGrant {
-        predecessor: ActorRef,
-        successor: ActorRef,
-        reply: oneshot::Sender<Result<ReplacementIngressGrant, DirectoryError>>,
-    },
     Children {
         actor: ActorRef,
         reply: oneshot::Sender<Vec<LocalActorRef>>,
-    },
-    TransferChildren {
-        predecessor: ActorRef,
-        successor: ActorRef,
-        reply: oneshot::Sender<Result<(), DirectoryError>>,
     },
     RetainChildCleanup {
         actor: ActorRef,
@@ -1108,26 +1073,11 @@ fn reserve_actor(
     }
     let planned_ownership = match &purpose {
         ReservationPurpose::Worker { parent } => SpawnOwnership::Supervised(*parent),
-        ReservationPurpose::Replacement { predecessor } => {
-            state.entries[predecessor].spawn_ownership
-        }
         ReservationPurpose::Root | ReservationPurpose::ExistingInput => SpawnOwnership::Independent,
     };
     if let SpawnOwnership::Supervised(parent) = planned_ownership {
         if !state.entries.contains_key(&parent) {
             let _ = reply.send(Err(DirectoryError::Unauthorized { actor: parent }));
-            return;
-        }
-    }
-    if let ReservationPurpose::Replacement { predecessor } = &purpose {
-        if state
-            .worker_transfers
-            .values()
-            .any(|transfer| transfer.child == *predecessor)
-        {
-            let _ = reply.send(Err(DirectoryError::LifetimeTransitionPending {
-                actor: *predecessor,
-            }));
             return;
         }
     }
@@ -1163,12 +1113,9 @@ fn begin_reservation_after(
     dependency: Option<SourceDependency>,
     reply: oneshot::Sender<Result<ActorReservation, DirectoryError>>,
 ) {
-    let affected = match &purpose {
-        ReservationPurpose::Replacement { predecessor } => Some(*predecessor),
-        _ => match planned_ownership {
-            SpawnOwnership::Supervised(parent) => Some(parent),
-            SpawnOwnership::Independent => None,
-        },
+    let affected = match planned_ownership {
+        SpawnOwnership::Supervised(parent) => Some(parent),
+        SpawnOwnership::Independent => None,
     };
     if let Some(actor) = affected.and_then(|actor| state.retirement_blocks_link(&[actor], &[])) {
         let _ = reply.send(Err(DirectoryError::LifetimeTransitionPending { actor }));
@@ -1684,52 +1631,6 @@ impl Actor for RunControl {
                     reply,
                 );
             }
-            RunControlMessage::ReserveSuccessor {
-                predecessor,
-                incarnation,
-                dependency,
-                reply,
-            } => {
-                reserve_actor(
-                    state,
-                    Some(predecessor),
-                    incarnation,
-                    ReservationPurpose::Replacement { predecessor },
-                    dependency,
-                    reply,
-                );
-            }
-            RunControlMessage::ReplacementIngressGrant {
-                predecessor,
-                successor,
-                reply,
-            } => {
-                let result = if state.phase != RunPhase::Running {
-                    Err(DirectoryError::Closed)
-                } else if !state.entries.contains_key(&predecessor)
-                    || !state.entries.contains_key(&successor)
-                    || !state.reservations.get(&successor).is_some_and(|record| matches!(record.purpose, ReservationPurpose::Replacement { predecessor: issued } if issued == predecessor))
-                {
-                    Err(DirectoryError::Unauthorized { actor: successor })
-                } else if let Some(record) = state.reservations.get(&successor) {
-                    if matches!(record.purpose, ReservationPurpose::Replacement { predecessor: issued } if issued == predecessor)
-                    {
-                        match record.lifecycle.clone() {
-                            Some(successor_handle) => Ok(ReplacementIngressGrant {
-                                predecessor,
-                                successor,
-                                successor_handle,
-                            }),
-                            None => Err(DirectoryError::Unavailable),
-                        }
-                    } else {
-                        Err(DirectoryError::Unauthorized { actor: successor })
-                    }
-                } else {
-                    Err(DirectoryError::Unauthorized { actor: successor })
-                };
-                let _ = reply.send(result);
-            }
             RunControlMessage::Children { actor, reply } => {
                 let _ = reply.send(
                     state
@@ -1739,69 +1640,6 @@ impl Actor for RunControl {
                         .map(|entry| entry.actor.clone())
                         .collect(),
                 );
-            }
-            RunControlMessage::TransferChildren {
-                predecessor,
-                successor,
-                reply,
-            } => {
-                let affected_actor = state.retirement_blocks_link(&[predecessor, successor], &[])
-                        .or_else(|| state.entries.iter().find_map(|(actor, entry)| {
-                            (entry.spawn_ownership == SpawnOwnership::Supervised(predecessor))
-                                .then(|| state.retirement_blocks_link(&[*actor], &[entry.actor.address().get_id()]))
-                                .flatten()
-                        }))
-                        .or_else(|| state.resources.iter().find_map(|(id, resource)| {
-                            matches!(resource.owner, ResourceOwner::Owned(ResourceLifetime::Actor(owner)) if owner == predecessor)
-                                .then(|| state.retirement_blocks_link(&[], &[*id]))
-                                .flatten()
-                        }));
-                let pending = affected_actor.or_else(|| {
-                    state
-                        .pending_child_link(predecessor)
-                        .or_else(|| state.pending_child_link(successor))
-                });
-                let result = if let Some(actor) = pending {
-                    Err(DirectoryError::LifetimeTransitionPending { actor })
-                } else if !state.entries.contains_key(&predecessor)
-                    || !state.entries.contains_key(&successor)
-                {
-                    Err(DirectoryError::Unauthorized { actor: successor })
-                } else {
-                    let source = state.entries[&predecessor].actor.address().get_cell();
-                    let target = state.entries[&successor].actor.address().get_cell();
-                    for entry in state.entries.values_mut() {
-                        if entry.spawn_ownership == SpawnOwnership::Supervised(predecessor) {
-                            entry.actor.address().get_cell().link(target.clone());
-                            entry.spawn_ownership = SpawnOwnership::Supervised(successor);
-                            if let Some(authority) = entry.authority.as_mut() {
-                                if authority.supervisor_parent == Some(predecessor) {
-                                    authority.supervisor_parent = Some(successor);
-                                }
-                            }
-                        }
-                    }
-                    for resource in state.resources.values_mut() {
-                        if matches!(resource.owner, ResourceOwner::Owned(ResourceLifetime::Actor(owner)) if owner == predecessor)
-                        {
-                            resource.resource.cell.link(target.clone());
-                            resource.owner =
-                                ResourceOwner::Owned(ResourceLifetime::Actor(successor));
-                        }
-                    }
-                    if let Some(outcome) = state.child_cleanup.remove(&predecessor) {
-                        let prior = state
-                            .child_cleanup
-                            .remove(&successor)
-                            .unwrap_or(crate::CleanupComponentOutcome::Confirmed);
-                        state
-                            .child_cleanup
-                            .insert(successor, combine_cleanup(prior, outcome));
-                    }
-                    let _ = source;
-                    Ok(())
-                };
-                let _ = reply.send(result);
             }
             RunControlMessage::RetainChildCleanup { actor, outcome } => {
                 let prior = state
@@ -3054,49 +2892,12 @@ impl RunControlClient {
         })
         .await?
     }
-    pub(crate) async fn reserve_successor(
-        &self,
-        predecessor: ActorRef,
-        incarnation: crate::Incarnation,
-    ) -> Result<ActorReservation, DirectoryError> {
-        self.ask(|reply| RunControlMessage::ReserveSuccessor {
-            predecessor,
-            incarnation,
-            dependency: None,
-            reply,
-        })
-        .await?
-    }
-    pub(crate) async fn replacement_ingress_grant(
-        &self,
-        predecessor: ActorRef,
-        successor: ActorRef,
-    ) -> Result<ReplacementIngressGrant, DirectoryError> {
-        self.ask(|reply| RunControlMessage::ReplacementIngressGrant {
-            predecessor,
-            successor,
-            reply,
-        })
-        .await?
-    }
     pub(crate) async fn children(
         &self,
         actor: ActorRef,
     ) -> Result<Vec<LocalActorRef>, DirectoryError> {
         self.ask(|reply| RunControlMessage::Children { actor, reply })
             .await
-    }
-    pub(crate) async fn transfer_children(
-        &self,
-        predecessor: ActorRef,
-        successor: ActorRef,
-    ) -> Result<(), DirectoryError> {
-        self.ask(|reply| RunControlMessage::TransferChildren {
-            predecessor,
-            successor,
-            reply,
-        })
-        .await?
     }
     pub(crate) fn retain_child_cleanup(
         &self,

@@ -46,21 +46,22 @@ fn binding_fault_child() {
     let prior = table
         .bind(&other, &other_agent, WorkspaceAccess::ReadWrite, 1)
         .unwrap();
-    let mut transferred = None;
     if operation == "bind" {
         fs::write(&arm, "armed").unwrap();
         table
             .bind(&id, &agent, WorkspaceAccess::ReadWrite, 2)
             .expect_err("uncertain bind returns no lease");
-    } else if operation == "transfer" {
-        let mut lease = table
+    } else if operation == "recover" {
+        let lease = table
             .bind(&id, &agent, WorkspaceAccess::ReadWrite, 2)
             .unwrap();
+        drop(table);
+        table = BindingTable::open(&anchor, relative).unwrap();
         fs::write(&arm, "armed").unwrap();
         table
-            .transfer(&mut lease, &AgentRef::from_raw("agent-two"), 3)
-            .expect_err("uncertain transfer retains custody without granting authority");
-        transferred = Some(lease);
+            .recover_active(&id, &agent, &AgentRef::from_raw("agent-two"), 3)
+            .expect_err("uncertain recovery grants no custody");
+        drop(lease);
     } else {
         let lease = table
             .bind(&id, &agent, WorkspaceAccess::ReadWrite, 2)
@@ -95,7 +96,7 @@ fn binding_fault_child() {
         "uncertainty refuses diagnostics too"
     );
     assert!(table.active_for_agent(&agent).is_none());
-    if let Some(lease) = &mut transferred {
+    if operation == "recover" {
         assert_eq!(rows[1]["state"], "Active");
         assert_eq!(rows[1]["agent"], "agent-two");
         assert_eq!(rows[1]["predecessor"], "agent-one");
@@ -103,8 +104,8 @@ fn binding_fault_child() {
             .active_for_agent(&AgentRef::from_raw("agent-two"))
             .is_none());
         table
-            .transfer(lease, &agent, 4)
-            .expect_err("uncertain transfer cannot be retried");
+            .recover_active(&id, &agent, &AgentRef::from_raw("agent-two"), 4)
+            .expect_err("uncertain recovery cannot be retried");
     }
     assert!(matches!(
         table.bind(&id, &agent, WorkspaceAccess::ReadWrite, 3),
@@ -121,10 +122,10 @@ fn binding_fault_child() {
     );
     drop(table);
     let mut table = BindingTable::open(&anchor, relative).unwrap();
-    if operation == "bind" || operation == "transfer" {
+    if operation == "bind" || operation == "recover" {
         assert!(table.membership(&id, &agent).is_none());
         assert_eq!(table.participants(&id).unwrap().count(), 1);
-        let holder = if operation == "transfer" {
+        let holder = if operation == "recover" {
             AgentRef::from_raw("agent-two")
         } else {
             agent.clone()
@@ -153,12 +154,6 @@ fn binding_fault_child() {
             .unwrap();
         lease.release(&mut table).unwrap();
     }
-    if let Some(lease) = transferred {
-        assert_eq!(table.participants(&id).unwrap().count(), 0);
-        lease
-            .release(&mut table)
-            .expect_err("reopen cannot revive a transfer receipt");
-    }
     // Another previously active row is retained; no lease is manufactured on reopen.
     assert!(matches!(
         table.bind(&other, &other_agent, WorkspaceAccess::ReadWrite, 6),
@@ -172,7 +167,7 @@ fn binding_public_paths_fence_uncertain_custody_until_reopen() {
     let library = std::env::var_os("EXOMONAD_BINDING_DIRECTORY_FAULT_LIBRARY")
         .map(PathBuf::from)
         .expect("native test runner must supply the declared binding fault library");
-    for operation in ["bind", "settle", "transfer", "reopen"] {
+    for operation in ["bind", "settle", "recover", "reopen"] {
         for kind in ["open", "sync"] {
             let root = temp.path().join(format!("{operation}-{kind}/new/deep"));
             let log = temp.path().join(format!("{operation}-{kind}.hits"));

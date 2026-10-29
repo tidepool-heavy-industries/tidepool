@@ -42,14 +42,11 @@ impl CommandCleanupTransfer {
             if *probe != self.probe {
                 return Err(CommandError::CommandUnauthorized);
             }
-            let mut authority = Vec::new();
             let mut membership = Vec::new();
             for owner in &self.owners {
-                let actor = owner.owner.lock();
-                if *actor != self.caller {
+                if owner.owner() != self.caller {
                     return Err(CommandError::CommandUnauthorized);
                 }
-                authority.push(actor);
                 let marker = owner.cleanup_owner.lock();
                 if *marker != self.expected {
                     return Err(CommandError::CommandUnauthorized);
@@ -234,8 +231,8 @@ impl CommandBackendRequest {
 }
 
 struct Shared {
-    /// The controlling actor; replacement moves it to the successor.
-    owner: Mutex<ActorRef>,
+    /// The exact actor that controls the command.
+    owner: ActorRef,
     cleanup_owner: Mutex<ResourceCleanupOwner>,
     phase: watch::Sender<CommandStatus>,
     backend: Mutex<Option<Arc<BoundedBackend>>>,
@@ -260,7 +257,7 @@ struct Shared {
 }
 impl Shared {
     fn owner(&self) -> ActorRef {
-        *self.owner.lock()
+        self.owner
     }
 
     // Checked again by the serialized control worker, since earlier queued EOF
@@ -459,13 +456,6 @@ pub struct CommandConnection {
     observer: ActorRef,
 }
 impl CommandConnection {
-    pub(crate) fn handoff(&mut self, successor: ActorRef) {
-        let mut observers = self.shared.observers.lock();
-        Self::release(&mut observers, self.observer);
-        *observers.entry(successor).or_default() += 1;
-        self.observer = successor;
-    }
-
     fn release(observers: &mut HashMap<ActorRef, usize>, observer: ActorRef) {
         if let Some(count) = observers.get_mut(&observer) {
             *count -= 1;
@@ -580,7 +570,7 @@ impl CommandJobs {
         });
         let shared = Arc::new(Shared {
             cleanup_owner: Mutex::new(ResourceCleanupOwner::Actor),
-            owner: Mutex::new(parent.identity()),
+            owner: parent.identity(),
             phase: watch::channel(CommandStatus::CommandQueued).0,
             backend: Mutex::new(None),
             input: Mutex::new(spec.input.clone()),
@@ -676,10 +666,10 @@ impl CommandJobs {
         let mut authority = Vec::new();
         let mut membership = Vec::new();
         for (_, shared) in &pair {
-            authority.push(shared.owner.lock());
+            authority.push(shared.owner());
             membership.push(shared.cleanup_owner.lock());
         }
-        if authority.windows(2).any(|pair| *pair[0] != *pair[1])
+        if authority.windows(2).any(|pair| pair[0] != pair[1])
             || membership.windows(2).any(|pair| *pair[0] != *pair[1])
         {
             return Err(CommandError::CommandUnauthorized);
@@ -721,17 +711,6 @@ impl CommandJobs {
             .shared(id)?
             .owner_notice_armed
             .swap(true, std::sync::atomic::Ordering::AcqRel))
-    }
-
-    /// A replaced actor's jobs belong to its successor: control, cleanup
-    /// probes and later settlements follow the actor, not the incarnation.
-    pub(crate) fn transfer_owner(&self, predecessor: ActorRef, successor: ActorRef) {
-        for entry in self.entries.lock().values() {
-            let mut owner = entry.shared.owner.lock();
-            if *owner == predecessor {
-                *owner = successor;
-            }
-        }
     }
 
     /// The actor that controls a job.
@@ -1666,7 +1645,7 @@ mod bounded_backend_tests {
     fn test_shared(status: CommandStatus, backend: Option<Arc<dyn CommandBackend>>) -> Shared {
         Shared {
             cleanup_owner: Mutex::new(ResourceCleanupOwner::Actor),
-            owner: Mutex::new(ActorRef::first(ActorId(1))),
+            owner: ActorRef::first(ActorId(1)),
             phase: watch::channel(status).0,
             backend: Mutex::new(backend.map(|backend| Arc::new(BoundedBackend(backend)))),
             input: Mutex::new(CommandInput::ClosedInput),

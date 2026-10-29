@@ -4149,22 +4149,6 @@ impl RunControlClient {
         Ok(receiver.await.map_err(|_| DirectoryError::Unavailable)??)
     }
 
-    pub(crate) async fn reserve_source_successor(
-        &self,
-        dependency: &SourceDependency,
-        predecessor: ActorRef,
-        incarnation: crate::Incarnation,
-    ) -> Result<ActorReservation, GenerationDirectoryError> {
-        let receiver =
-            self.source_enqueue(dependency, |reply| RunControlMessage::ReserveSuccessor {
-                predecessor,
-                incarnation,
-                dependency: Some(dependency.clone()),
-                reply,
-            })?;
-        Ok(receiver.await.map_err(|_| DirectoryError::Unavailable)??)
-    }
-
     pub(crate) async fn reserve_source_actor(
         &self,
         dependency: &SourceDependency,

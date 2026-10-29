@@ -11,7 +11,6 @@ struct Active {
     worktree: usize,
     access: WorkspaceAccess,
     authorized: bool,
-    predecessor: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -31,17 +30,9 @@ enum Operation {
     Recover {
         actor: usize,
     },
-    Transfer {
-        actor: usize,
-        successor: usize,
-    },
     StaleSettle {
         receipt: usize,
         completed: bool,
-    },
-    StaleTransfer {
-        receipt: usize,
-        successor: usize,
     },
 }
 
@@ -53,9 +44,7 @@ impl Operation {
             Self::Complete { .. } => 2,
             Self::Reopen => 3,
             Self::Recover { .. } => 4,
-            Self::Transfer { .. } => 5,
-            Self::StaleSettle { .. } => 6,
-            Self::StaleTransfer { .. } => 7,
+            Self::StaleSettle { .. } => 5,
         }
     }
 }
@@ -77,12 +66,8 @@ fn operation() -> impl Strategy<Value = Operation> {
         (0usize..4).prop_map(|actor| Operation::Complete { actor }),
         Just(Operation::Reopen),
         (0usize..4).prop_map(|actor| Operation::Recover { actor }),
-        (0usize..4, 0usize..4)
-            .prop_map(|(actor, successor)| Operation::Transfer { actor, successor }),
         (0usize..8, any::<bool>())
             .prop_map(|(receipt, completed)| Operation::StaleSettle { receipt, completed }),
-        (0usize..8, 0usize..4)
-            .prop_map(|(receipt, successor)| Operation::StaleTransfer { receipt, successor }),
     ]
 }
 
@@ -132,32 +117,35 @@ fn stale_receipts_cannot_mutate_reopened_memberships() {
     enum Action {
         Release,
         Complete,
-        Transfer,
     }
     for recovery in [
         Custody::FreshPeer,
         Custody::RecoverPredecessor,
         Custody::ReclaimSuccessor,
     ] {
-        for transferred in [false, true] {
-            if matches!(recovery, Custody::ReclaimSuccessor) && !transferred {
+        for recovered in [false, true] {
+            if matches!(recovery, Custody::ReclaimSuccessor) && !recovered {
                 continue;
             }
-            for action in [Action::Release, Action::Complete, Action::Transfer] {
+            for action in [Action::Release, Action::Complete] {
                 let storage = tempfile::tempdir().unwrap();
                 let anchor = DirectoryAnchor::open_existing(storage.path()).unwrap();
                 let tree = worktree(0);
                 let mut table = BindingTable::open(&anchor, "bindings").unwrap();
-                let mut stale = table
+                let stale = table
                     .bind(&tree, &agent(0), WorkspaceAccess::ReadOnly, 1)
                     .unwrap();
-                if transferred {
-                    table.transfer(&mut stale, &agent(1), 2).unwrap();
+                if recovered {
+                    drop(table);
+                    table = BindingTable::open(&anchor, "bindings").unwrap();
+                    table
+                        .recover_active(&tree, &agent(0), &agent(1), 2)
+                        .unwrap();
                 }
                 let predecessor = agent(if matches!(recovery, Custody::ReclaimSuccessor) {
                     0
                 } else {
-                    usize::from(transferred)
+                    usize::from(recovered)
                 });
                 let successor = agent(if matches!(recovery, Custody::ReclaimSuccessor) {
                     1
@@ -166,8 +154,8 @@ fn stale_receipts_cannot_mutate_reopened_memberships() {
                 });
                 drop(table);
                 let mut table = BindingTable::open(&anchor, "bindings").unwrap();
-                // Align the new owner's generation with a transferred old lease.
-                let peer = transferred.then(|| {
+                // Reuse a generation number under a distinct table owner.
+                let peer = recovered.then(|| {
                     table
                         .bind(&worktree(1), &agent(4), WorkspaceAccess::ReadOnly, 3)
                         .unwrap()
@@ -187,11 +175,10 @@ fn stale_receipts_cannot_mutate_reopened_memberships() {
                 let result = match action {
                     Action::Release => stale.release(&mut table),
                     Action::Complete => stale.complete(&mut table),
-                    Action::Transfer => table.transfer(&mut stale, &agent(3), 4),
                 };
                 assert!(
                     matches!(result, Err(WorktreeError::StorageFailure { .. })),
-                    "foreign receipt must refuse: recovery={recovery:?}, transferred={transferred}, action={action:?}"
+                    "foreign receipt must refuse: recovery={recovery:?}, recovered={recovered}, action={action:?}"
                 );
                 assert_eq!(std::fs::read(&path).unwrap(), bytes);
                 assert_eq!(
@@ -277,7 +264,7 @@ fn replay(history: &[Operation]) {
     let mut active = BTreeMap::<usize, Active>::new();
     let mut leases = BTreeMap::new();
     let mut stale = Vec::new();
-    let mut support = [0usize; 9]; // eight operations and maximum peers on one tree
+    let mut support = [0usize; 7]; // six operations and maximum peers on one tree
 
     // Every generated history begins with a witness for shared membership,
     // the per-actor workspace limit, settlement isolation, and restart custody.
@@ -297,16 +284,8 @@ fn replay(history: &[Operation]) {
             tree: 1,
             access: WorkspaceAccess::ReadWrite,
         },
-        Operation::Transfer {
-            actor: 1,
-            successor: 2,
-        },
         Operation::Reopen,
-        Operation::Recover { actor: 2 },
-        Operation::StaleTransfer {
-            receipt: 0,
-            successor: 3,
-        },
+        Operation::Recover { actor: 1 },
         Operation::StaleSettle {
             receipt: 0,
             completed: false,
@@ -316,7 +295,7 @@ fn replay(history: &[Operation]) {
             receipt: 0,
             completed: true,
         },
-        Operation::Release { actor: 2 },
+        Operation::Release { actor: 1 },
         Operation::Complete { actor: 0 },
     ];
     ops.extend_from_slice(history);
@@ -343,7 +322,6 @@ fn replay(history: &[Operation]) {
                             worktree: tree_index,
                             access,
                             authorized: true,
-                            predecessor: None,
                         },
                     );
                     leases.insert(actor_index, lease);
@@ -380,7 +358,7 @@ fn replay(history: &[Operation]) {
                 let actor = agent(actor_index);
                 match active.get_mut(&actor_index) {
                     Some(membership) if !membership.authorized => {
-                        let predecessor_index = membership.predecessor.unwrap_or(actor_index);
+                        let predecessor_index = actor_index;
                         let wrong_index = (0..4)
                             .find(|candidate| {
                                 *candidate != predecessor_index && *candidate != actor_index
@@ -424,41 +402,6 @@ fn replay(history: &[Operation]) {
                     }
                 }
             }
-            Operation::Transfer {
-                actor: actor_index,
-                successor: successor_index,
-            } => {
-                let Some(membership) = active.get(&actor_index).copied() else {
-                    check_model(&table, &active);
-                    continue;
-                };
-                if !membership.authorized {
-                    check_model(&table, &active);
-                    continue;
-                }
-                if active.contains_key(&successor_index) {
-                    let before = durable_bytes(storage.path());
-                    let lease = leases.get_mut(&actor_index).expect("authorized lease");
-                    assert!(table.transfer(lease, &agent(successor_index), 100).is_err());
-                    assert_eq!(durable_bytes(storage.path()), before);
-                } else {
-                    let mut lease = leases.remove(&actor_index).expect("authorized lease");
-                    table
-                        .transfer(&mut lease, &agent(successor_index), 100)
-                        .expect("transfer membership to available exact actor");
-                    active.remove(&actor_index);
-                    active.insert(
-                        successor_index,
-                        Active {
-                            worktree: membership.worktree,
-                            access: membership.access,
-                            authorized: true,
-                            predecessor: Some(actor_index),
-                        },
-                    );
-                    leases.insert(successor_index, lease);
-                }
-            }
             Operation::StaleSettle { receipt, completed } => {
                 if !stale.is_empty() {
                     let before = durable_bytes(storage.path());
@@ -472,19 +415,8 @@ fn replay(history: &[Operation]) {
                     assert_eq!(durable_bytes(storage.path()), before);
                 }
             }
-            Operation::StaleTransfer { receipt, successor } => {
-                if !stale.is_empty() {
-                    let before = durable_bytes(storage.path());
-                    let index = receipt % stale.len();
-                    assert!(matches!(
-                        table.transfer(&mut stale[index], &agent(successor), 100),
-                        Err(WorktreeError::StorageFailure { .. })
-                    ));
-                    assert_eq!(durable_bytes(storage.path()), before);
-                }
-            }
         }
-        support[8] = support[8].max(
+        support[6] = support[6].max(
             (0..3)
                 .map(|tree| table.participants(&worktree(tree)).unwrap().count())
                 .max()
@@ -494,54 +426,62 @@ fn replay(history: &[Operation]) {
     }
     assert!(support[0] > 0 && support[1] > 0 && support[2] > 0);
     assert!(support[3] > 0 && support[4] > 0 && support[5] > 0);
-    assert!(support[6] > 0 && support[7] > 0);
     assert!(
-        support[8] >= 2,
+        support[6] >= 2,
         "the history must exercise shared membership"
     );
 }
 
 #[test]
-fn transferred_successor_recovery_preserves_a_reattached_predecessor_peer() {
-    let mut history = [
-        Operation::Attach {
-            actor: 0,
-            tree: 0,
-            access: WorkspaceAccess::ReadOnly,
-        },
-        Operation::Transfer {
-            actor: 0,
-            successor: 3,
-        },
-        Operation::Reopen,
-        Operation::Attach {
-            actor: 0,
-            tree: 0,
-            access: WorkspaceAccess::ReadOnly,
-        },
-        Operation::Attach {
-            actor: 0,
-            tree: 0,
-            access: WorkspaceAccess::ReadOnly,
-        },
-        Operation::Recover { actor: 3 },
-    ];
-    // Replay the minimized failing history, then distinguish the independent
-    // peer's access from the transferred successor's retained read-only grant.
-    replay(&history);
-    history[3] = Operation::Attach {
-        actor: 0,
-        tree: 0,
-        access: WorkspaceAccess::ReadWrite,
-    };
-    replay(&history);
-    let mut reopened_peer = history[..5].to_vec();
-    reopened_peer.extend([
-        Operation::Reopen,
-        Operation::Recover { actor: 3 },
-        Operation::Recover { actor: 0 },
-    ]);
-    replay(&reopened_peer);
+fn recovered_successor_preserves_a_reattached_predecessor_peer() {
+    for access in [WorkspaceAccess::ReadOnly, WorkspaceAccess::ReadWrite] {
+        for reopen_peer in [false, true] {
+            let storage = tempfile::tempdir().unwrap();
+            let anchor = DirectoryAnchor::open_existing(storage.path()).unwrap();
+            let tree = worktree(0);
+            let mut table = BindingTable::open(&anchor, "bindings").unwrap();
+            drop(
+                table
+                    .bind(&tree, &agent(0), WorkspaceAccess::ReadOnly, 1)
+                    .unwrap(),
+            );
+            drop(table);
+            let mut table = BindingTable::open(&anchor, "bindings").unwrap();
+            drop(
+                table
+                    .recover_active(&tree, &agent(0), &agent(3), 2)
+                    .unwrap(),
+            );
+            drop(table);
+            let mut table = BindingTable::open(&anchor, "bindings").unwrap();
+            let mut peer = Some(table.bind(&tree, &agent(0), access, 3).unwrap());
+            assert!(table.bind(&tree, &agent(0), access, 3).is_err());
+            if reopen_peer {
+                drop(peer.take());
+                drop(table);
+                table = BindingTable::open(&anchor, "bindings").unwrap();
+            }
+            let successor = table
+                .recover_active(&tree, &agent(0), &agent(3), 4)
+                .unwrap();
+            if reopen_peer {
+                peer = Some(
+                    table
+                        .recover_active(&tree, &agent(0), &agent(0), 4)
+                        .unwrap(),
+                );
+            }
+            assert_eq!(table.membership(&tree, &agent(0)).unwrap().access(), access);
+            assert_eq!(
+                table.membership(&tree, &agent(3)).unwrap().access(),
+                WorkspaceAccess::ReadOnly
+            );
+            assert_eq!(table.participants(&tree).unwrap().count(), 2);
+            successor.release(&mut table).unwrap();
+            assert!(table.membership(&tree, &agent(0)).is_some());
+            peer.unwrap().release(&mut table).unwrap();
+        }
+    }
 }
 
 proptest! {

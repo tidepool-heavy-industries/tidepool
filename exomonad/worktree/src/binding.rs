@@ -160,8 +160,8 @@ impl Binding {
 }
 
 /// Move-only lease for one active binding generation issued by one table owner.
-/// Settlement consumes the receipt; transfer updates it to the successor's
-/// generation. A stale receipt cannot settle a later occupant of the same worktree.
+/// Settlement consumes the receipt. A stale receipt cannot settle a later
+/// occupant of the same worktree.
 ///
 /// Dropping this receipt leaves its row active. Only explicit settlement can
 /// attest release; a panic or lost owner cannot manufacture cleanup evidence.
@@ -345,48 +345,6 @@ impl BindingTable {
             generation,
             owner: Arc::clone(&self.owner),
         })
-    }
-
-    /// Move a live lease to a replacement actor without opening an unbound
-    /// interval. Both history rows are published in the same atomic file write.
-    /// An uncertain write retains the receipt but fences all table authority.
-    pub fn transfer(
-        &mut self,
-        lease: &mut ActiveBinding,
-        successor: &AgentRef,
-        now_ms: i64,
-    ) -> Result<(), WorktreeError> {
-        let previous = self.active_index(lease)?;
-        if self.bindings.iter().any(|entry| {
-            entry.binding.state() == BindingState::Active && entry.binding.agent() == successor
-        }) {
-            return Err(WorktreeError::WorktreeAuthorityDenied(
-                "successor already has an active workspace attachment".into(),
-            ));
-        }
-        let access = self.bindings[previous].binding.access();
-        let generation = self.next_generation;
-        self.next_generation += 1;
-        let predecessor = self.bindings[previous].binding.agent().clone();
-        self.bindings[previous].binding.state = BindingState::Released;
-        let mut binding = Binding::new(
-            lease.worktree.clone(),
-            successor.clone(),
-            BindingState::Active,
-            access,
-            now_ms,
-        );
-        binding.predecessor = Some(predecessor);
-        self.bindings.push(BindingEntry {
-            binding,
-            generation: Some(generation),
-        });
-        lease.generation = generation;
-        if let Err(error) = self.persist(&lease.worktree) {
-            self.write_uncertain = true;
-            return Err(error);
-        }
-        Ok(())
     }
 
     /// The exact worktree currently owned by `agent`, if any. Actor admission

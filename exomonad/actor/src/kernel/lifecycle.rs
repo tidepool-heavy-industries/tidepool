@@ -16,8 +16,6 @@ use super::{HostedCellPublications, HostedCellSlot, KernelCallFailure, KernelMes
 use crate::{ActorRef, ActorRuntimeObservationHandle, ActorTerminal, RetainedActorExit};
 
 pub(crate) mod resident;
-mod transfer;
-pub(crate) use transfer::ReplacementIngressError;
 
 /// Whether the exact lifecycle owner accepted the published generation message.
 /// Acceptance does not establish that its handler has executed.
@@ -63,9 +61,7 @@ pub struct LifecycleSnapshot {
     pub(crate) provider_initial: Option<(u64, resident::ProviderInitialTestStage)>,
     executor: Option<RactorRef<KernelMessage>>,
     pub owner_available: bool,
-    source_forward: Option<LifecycleHandle>,
     pub native_settlement: NativeSettlement,
-    pub transfer_unconfirmed: Option<String>,
     pub phase: LifecyclePhase,
     pub transactions: usize,
     pub ingress: usize,
@@ -112,7 +108,6 @@ pub(super) struct LifecycleState {
     pub(super) phase: LifecyclePhase,
     executor: Option<RactorRef<KernelMessage>>,
     hosted_sealed: bool,
-    source_forward: Option<LifecycleHandle>,
     operation_sequence: u64,
     retirement_requested: bool,
     owner_available: bool,
@@ -122,7 +117,6 @@ pub(super) struct LifecycleState {
     provider: Option<NativeProvider>,
     pending: BTreeMap<u64, PendingOperation>,
     pub(super) resident: Option<resident::ResidentState>,
-    transfer: transfer::TransferState,
     observations: watch::Sender<LifecycleSnapshot>,
     tasks: BTreeMap<u64, tokio::task::JoinHandle<()>>,
 }
@@ -188,14 +182,6 @@ pub(super) enum LifecycleCommand {
         delivery: crate::SourceDelivery,
         reply: Option<RpcReplyPort<Result<(), KernelCallFailure>>>,
     },
-    BeginReplacement {
-        grant: crate::local_actor::run_control::ReplacementIngressGrant,
-        reply: RpcReplyPort<Result<(), KernelCallFailure>>,
-    },
-    RetargetSources {
-        grant: crate::local_actor::run_control::ReplacementIngressGrant,
-        reply: RpcReplyPort<Result<(), KernelCallFailure>>,
-    },
     TransactionReleased(u64),
     IngressReleased(u64),
     AttachProvider {
@@ -231,7 +217,6 @@ pub(super) enum LifecycleCommand {
         outcome: Result<bool, String>,
     },
     Resident(Box<resident::ResidentCommand>),
-    Transfer(Box<transfer::TransferCommand>),
 }
 
 pub(super) enum ProviderOutcome {
@@ -463,9 +448,7 @@ impl LifecycleHandle {
             provider_initial: None,
             executor: None,
             owner_available: true,
-            source_forward: None,
             native_settlement: NativeSettlement::Confirmed,
-            transfer_unconfirmed: None,
             phase: LifecyclePhase::Starting,
             transactions: 0,
             ingress: 0,
@@ -521,7 +504,6 @@ impl LifecycleHandle {
         loop {
             let snapshot = observe.borrow_and_update().clone();
             if !snapshot.owner_available
-                || snapshot.transfer_unconfirmed.is_some()
                 || matches!(
                     snapshot.native_settlement,
                     NativeSettlement::NeedsAttention(_)
@@ -636,41 +618,6 @@ impl LifecycleHandle {
             delivery,
             reply: None,
         })
-    }
-
-    pub(crate) fn source_recipient(&self) -> ActorRef {
-        let mut recipient = self.clone();
-        loop {
-            let next = recipient.observations.borrow().source_forward.clone();
-            match next {
-                Some(next) => recipient = next,
-                None => return recipient.identity,
-            }
-        }
-    }
-
-    pub(crate) async fn begin_replacement(
-        &self,
-        grant: crate::local_actor::run_control::ReplacementIngressGrant,
-    ) -> Result<(), KernelCallFailure> {
-        let (send, receive) = tokio::sync::oneshot::channel();
-        self.send(LifecycleCommand::BeginReplacement {
-            grant,
-            reply: send.into(),
-        })?;
-        self.receive(receive).await?
-    }
-
-    pub(crate) async fn retarget_sources(
-        &self,
-        grant: crate::local_actor::run_control::ReplacementIngressGrant,
-    ) -> Result<(), KernelCallFailure> {
-        let (send, receive) = tokio::sync::oneshot::channel();
-        self.send(LifecycleCommand::RetargetSources {
-            grant,
-            reply: send.into(),
-        })?;
-        self.receive(receive).await?
     }
 
     /// Consume the run owner's exact finalization authority and await owner exit.
@@ -795,8 +742,7 @@ impl LifecycleHandle {
         let mut observe = self.observations.clone();
         loop {
             let snapshot = observe.borrow_and_update().clone();
-            if snapshot.transfer_unconfirmed.is_some()
-                || !snapshot.owner_available
+            if !snapshot.owner_available
                 || matches!(
                     snapshot.native_settlement,
                     NativeSettlement::NeedsAttention(_)
@@ -928,7 +874,6 @@ impl LifecycleState {
         !self.transactions.is_empty()
             || !self.ingress.is_empty()
             || !self.pending.is_empty()
-            || self.transfer.has_pending()
             || self
                 .resident
                 .as_ref()
@@ -964,12 +909,9 @@ impl LifecycleState {
                 .and_then(resident::provider_initial_pending_for_test),
             executor: self.executor.clone(),
             owner_available: self.owner_available,
-            source_forward: self.source_forward.clone(),
             native_settlement: self.native_settlement.clone(),
-            transfer_unconfirmed: self.transfer.unconfirmed.clone(),
             phase: self.phase,
             transactions: self.transactions.len()
-                + self.transfer.pending_count()
                 + self
                     .pending
                     .values()
@@ -1005,9 +947,6 @@ impl LifecycleState {
     }
 
     fn ingress_refusal(&self, kind: IngressKind) -> Option<KernelCallFailure> {
-        if self.transfer.unconfirmed.is_some() {
-            return Some(KernelCallFailure::TargetUnavailable(self.identity));
-        }
         if self
             .resident
             .as_ref()
@@ -1091,9 +1030,6 @@ impl LifecycleState {
     }
 
     fn provider_error(&self) -> Option<NativeProviderStartError> {
-        if let Some(detail) = &self.transfer.unconfirmed {
-            return Some(NativeProviderStartError::Native(detail.clone()));
-        }
         if let Some(detail) = self
             .resident
             .as_ref()
@@ -1129,7 +1065,6 @@ impl Actor for LifecycleCoordinator {
             phase: LifecyclePhase::Starting,
             executor: None,
             hosted_sealed: false,
-            source_forward: None,
             operation_sequence: 0,
             retirement_requested: false,
             owner_available: true,
@@ -1139,7 +1074,6 @@ impl Actor for LifecycleCoordinator {
             provider: None,
             pending: BTreeMap::new(),
             resident: None,
-            transfer: transfer::TransferState::default(),
             observations: arguments.observations,
             tasks: BTreeMap::new(),
         })
@@ -1201,8 +1135,7 @@ impl Actor for LifecycleCoordinator {
                     && grant.lifecycle().address.get_id() == myself.get_id();
                 let settled = !state.retirement_pending()
                     && state.tasks.is_empty()
-                    && matches!(state.native_settlement, NativeSettlement::Confirmed)
-                    && state.transfer.unconfirmed.is_none();
+                    && matches!(state.native_settlement, NativeSettlement::Confirmed);
                 let retired = state.phase == LifecyclePhase::Retired
                     && state.executor.as_ref().is_some_and(|executor| {
                         executor.get_status() == ractor::ActorStatus::Stopped
@@ -1267,7 +1200,6 @@ impl Actor for LifecycleCoordinator {
                         if state.owner_available
                             && resident_confirmed
                             && matches!(state.native_settlement, NativeSettlement::Confirmed)
-                            && state.transfer.unconfirmed.is_none()
                             && cleanup.actor() == state.identity
                             && if state.resident.is_some() {
                                 cleanup.is_confirmed()
@@ -1300,45 +1232,10 @@ impl Actor for LifecycleCoordinator {
                 let _ = reply.send(result);
             }
             LifecycleCommand::Source { delivery, reply } => {
-                // Cast directly along the selected chain: spawning per-event tasks
-                // would reorder publications relative to the replacement fence.
-                if let Some(next) = &state.source_forward {
-                    let _ = next
-                        .address
-                        .cast(LifecycleCommand::Source { delivery, reply });
-                } else {
-                    let result = state.enqueue(&myself, KernelMessage::Source(delivery), false);
-                    if let Some(reply) = reply {
-                        let _ = reply.send(result);
-                    }
+                let result = state.enqueue(&myself, KernelMessage::Source(delivery), false);
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
                 }
-            }
-            LifecycleCommand::BeginReplacement { grant, reply } => {
-                let result = if grant.predecessor() != state.identity
-                    || state.phase != LifecyclePhase::Open
-                {
-                    Err(KernelCallFailure::MailboxClosed(state.identity))
-                } else {
-                    state.source_forward = Some(grant.successor_handle().clone());
-                    state.phase = LifecyclePhase::Closing;
-                    state.enqueue(&myself, KernelMessage::ReplacementFence, true)
-                };
-                state.publish();
-                let _ = reply.send(result);
-            }
-            LifecycleCommand::RetargetSources { grant, reply } => {
-                // Keep the forwarding path intact. Shortening A→B→C to A→C
-                // can overtake an earlier event still in B's mailbox.
-                let current = state
-                    .source_forward
-                    .as_ref()
-                    .map_or(state.identity, LifecycleHandle::source_recipient);
-                let result = if current == grant.successor() {
-                    Ok(())
-                } else {
-                    Err(KernelCallFailure::TargetUnavailable(state.identity))
-                };
-                let _ = reply.send(result);
             }
             LifecycleCommand::Enqueue {
                 message,
@@ -1403,7 +1300,6 @@ impl Actor for LifecycleCoordinator {
             LifecycleCommand::ResourceAdmission(reply) => {
                 let startup = state.phase == LifecyclePhase::Starting
                     && matches!(state.native_settlement, NativeSettlement::Confirmed)
-                    && state.transfer.unconfirmed.is_none()
                     && state
                         .resident
                         .as_ref()
@@ -1650,7 +1546,6 @@ impl Actor for LifecycleCoordinator {
                 }
             }
             LifecycleCommand::Resident(command) => resident::handle(state, &myself, *command),
-            LifecycleCommand::Transfer(command) => transfer::handle(state, &myself, *command),
         }
         if state.retirement_requested
             && !state.retirement_pending()
