@@ -1,11 +1,19 @@
 # Task 2.3 — Delete replacement machinery and close core obligations
 
-Status: stateful replacement deletion and the bounded normal-reporting/helper
-parcels are released. Bounded notebook closure is released with a first-interface
-gate before broad migration under [Task 2.2](../task-2.2-actor-execution-authority/TASK.md).
+Status: stateful replacement deletion candidate eb37 is source-accepted but its
+host qualification is blocked below. Normal-reporting/helper parcels are joined;
+physical abort and lifecycle candidates remain pending verification under [Task 2.2](../task-2.2-actor-execution-authority/TASK.md).
 Parent: [Epic 2](../EPIC.md). Evidence: [checkpoint](../../wave-1-checkpoint.md).
 
 ## Released stateful actor replacement deletion
+
+Candidate eb37 has four passing worktree controls and one ReplaceSpec-fence control.
+Host cfg(test) compiles and ordinary custody controls pass 2/2; the five notebook
+controls are underway. The ten service controls have no passes: authentic bootstrap constructor-category
+failures and fixed-fixture staleness are retained separately. Real hosted ReplaceSpec,
+reload and recipes remain pending the bounded
+[bootstrap compiler-basis repair](../../epic-1-compiler-inventory/task-1.1-inventory-and-projection/TASK.md).
+Source acceptance is not host or joined execution acceptance.
 
 Delete seamless stateful replacement and paused record-handler repair. The owning
 surface spans Tidepool.Actor replaceActor/its sited forms, Tidepool.Actor.Record

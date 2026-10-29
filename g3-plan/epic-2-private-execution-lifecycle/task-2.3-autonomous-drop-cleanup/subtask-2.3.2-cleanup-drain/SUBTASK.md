@@ -41,6 +41,13 @@ placement disposal from this bounded joined gate.
 
 ## Released canonical physical abort result
 
+Candidate fc6a5621 is production-source-clear; test compilation failed on private
+access. Test-call repairs and NoWinningCancellation are pending verification;
+no executed pass is established.
+It uses one physical Result<()> and migrates all 48 Resident callers away from the
+old string adapter. One helper combines the actual control cause with physical Ok
+to own acknowledgment; no result/bool pair or caller-maintained protocol remains.
+
 Delete the abort string adapter and migrate all callers to the canonical physical
 Result. Successful physical abort must not be encoded as a synthetic handler-error
 string, nor inferred by re-querying frame absence after a potentially failed abort.

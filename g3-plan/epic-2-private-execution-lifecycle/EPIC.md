@@ -1,8 +1,8 @@
 # Epic 2 — Reliable cells and minimal execution closure
 
-Status: bounded foundations joined; core implementation resumed. Notebook-only
-closure is released after joint source audit, with first-interface review required
-before broad migration and acceptance still unproven. Parent: [core scope](../README.md).
+Status: bounded foundations and fused start joined; core implementation continues.
+Notebook closure and its actual activation issuer have WIP compilation/control
+evidence, with corrected-interface review and lifecycle acceptance still pending. Parent: [core scope](../README.md).
 Exact source and evidence: [live checkpoint](../wave-1-checkpoint.md).
 
 ## Active owners
@@ -10,8 +10,8 @@ Exact source and evidence: [live checkpoint](../wave-1-checkpoint.md).
 | Task | Responsibility and gate |
 |---|---|
 | [2.1 Runtime authority](task-2.1-runtime-checked-return/TASK.md) | Preserve exact checked return, source and child/callback ownership used by the core; repair reachable failures through their real issuers |
-| [2.2 Actor execution](task-2.2-actor-execution-authority/TASK.md) | Released fused start, cancellation evidence and bounded notebook closure on existing InvocationWork and PublicationDecision |
-| [2.3 Cleanup and deletion](task-2.3-autonomous-drop-cleanup/TASK.md) | Released stateful replacement deletion, unused root helpers and typed normal shutdown; exact pending HOST/parked closure only after the lifecycle graph is reviewed |
+| [2.2 Actor execution](task-2.2-actor-execution-authority/TASK.md) | Joined fused start; pending failure-facts/cause and bounded closure candidates on existing InvocationWork and PublicationDecision |
+| [2.3 Cleanup and deletion](task-2.3-autonomous-drop-cleanup/TASK.md) | Joined root-helper deletion/normal reporting; replacement candidate host qualification blocked on bootstrap basis; physical abort/closure candidates pending |
 
 The production default remains shared-machine mode. Dedicated capability comparison
 is deferred and no mode removal is authorized. Handler failure retires the affected

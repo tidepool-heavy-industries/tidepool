@@ -1,34 +1,20 @@
 # Task 2.2 — Settled cells and minimal execution closure
 
-Status: fused-start WIP, actor cancellation evidence and bounded notebook-only
-execution closure are released. Joint source audit established the initial
-ownership graph; first-interface/root review is required before broad migration.
-Acceptance remains unproven. Lifecycle worker base: 6150ff83c6. Parent: [Epic 2](../EPIC.md).
-Exact accepted evidence stays in the [checkpoint](../../wave-1-checkpoint.md).
+Status: fused start is accepted and joined at 267193e71a. Physical-abort/cause,
+failure-facts and lifecycle candidates remain under their final verification gates;
+component compilation or early controls do not accept those lanes. Parent: [Epic 2](../EPIC.md).
+Exact evidence stays in the [checkpoint](../../wave-1-checkpoint.md).
 
-## Released fused checked-item start
+## Joined fused checked-item start
 
-Fuse begin_prepared_cell_item reservation and selected declaration adoption or
-sealed value decode/native start into one with_compiler_machine source transaction.
-There is no off-checkout compilation between them. Preserve forward authority,
-initial source admission and the existing settlement callback; repeated source
-admission extends the same action. Preserve empty/prologue declaration semantics.
-Delete second/third checkout and cross-checkout reservation transport; add no
-separate issued-declaration cleanup service.
-
-The exact runtime failure owner begins when CellPhase::Reserved is installed,
-before complete_native_transition can fail or unwind and before admission returns
-to the actor. Cover later adoption, decode/rejection and native-start handoff.
-Fail only the exact still-Reserved ticket/snapshot and its authored Active prefix;
-run fallback outside owning locks. Preserve running/capture guards and last-prefix
-fallback. A declaration can advance the library/prefix before durable completion
-returns Err: preserve that progress and uncertainty, never roll it back or fail a
-newer reservation. Outer checkout fault still retires the unsafe machine.
-
-Tests retain another real prefix alias across pre-return failure, post-reservation
-refusal/unwind and post-commit error. Pair them with declaration/value success,
-suspension/resumption, ordinary source settlement and published callback controls.
-Fusion removes the inter-checkout race, not every post-issuance refusal.
+Candidate c4cdcf8f2c515c7130eadb6691427c2f2f56db1a is accepted and joined at
+267193e71a. Admission and declaration adoption or sealed value start now share one
+source transaction; preserve that deletion of the inter-checkout window. Runtime
+owns exact Reserved failure before admission returns, preserves post-commit and
+Running/Parked progress, and retains the original source/settlement authority.
+The two joined discriminating controls pass after runtime/actor compilation;
+isolated runtime, actor, notebook and guard-negative evidence remain separately
+recorded. This is not complete same-SHA hosted/core qualification.
 
 ## Released cancellation cause and actor evidence
 
@@ -47,15 +33,23 @@ run trailing items, allocate after_tool or erase already committed/uncertain
 operations. Test output-only and mixed-effect cancellation and a successful next
 cell through the production consumer, with a matched old-path failure.
 
-Runtime ticket.settle error-output transport is a distinct small follow-up: its
-actual typed carrier and actor receiver must be reviewed before implementation.
-Actor receipt repair cannot recover output already dropped in runtime. Preserve
-the true cause, native disposition and partial evidence; never forge success.
+Runtime capture-settlement facts/output transport is part of the pending
+failure-facts candidate below. Earlier real runtime capture controls are evidence
+for that consumer, not acceptance of every output path. Preserve true cause,
+native disposition and partial evidence; never forge success.
 
 ## Released failure-facts consolidation
 
-One owning failure-facts implementation must serve the full runtime/actor consumer
-sweep. Keep the primary operation cause separate from aggregate cleanup failure,
+Candidate 6f129ca304 (base 84ded634c9) passes runtime 3/3 and actor 16/16; host
+production/cfg(test) compile and the typed CellCheckCause positive/negative compile
+pair pass. Its named host case executed once with zero passes, stopping at the
+native-to-Rejected conversion before next-cell assertions. Baseline source shares
+that conversion; no baseline execution or regression attribution is established.
+Approved follow-up 84c82a7c9b deletes the conversion, cell-rejection fallback
+capability and dead string-advice plumbing: native errors use the existing typed
+failed-unit/partial-prefix owner regardless of effect boundary; compile/check
+failures remain Rejected. This follow-up is verifying and unaccepted. It carries CellCheckCause::{Compiler, SourceAdmission,
+Session} and one owning failure-facts implementation across runtime/actor consumers. Keep the primary operation cause separate from aggregate cleanup failure,
 physical machine disposition, output/partial effects and fallback authority.
 Nested cleanup errors must not overwrite the primary failure or turn a refused
 fallback into permission. Derive policy from typed facts at the owning boundary,
@@ -67,8 +61,13 @@ callers use the canonical facts. Preserve operation error versus cleanup error,
 usable versus unsafe machine, and actual issuer authority for fallback. Test
 ordinary failure plus cleanup failure, nested aggregate failure, unavailable
 attribution, physical abort failure, and a denied fallback that must stay denied.
-The runtime ticket.settle output-loss carrier remains an open obligation in that
-consumer sweep; actor cancellation output repair alone does not settle it.
+Require the final candidate to preserve actual cleanup-fallback veto and typed
+delivery through the real consumers. Do not sum earlier controls into a final pass.
+
+Named standing Tools still lose retained output through the generic Kernel failure
+path. Keep this as a separate bounded reporting follow-up: carry already-retained
+output through its actual response consumer, without changing machine fencing or
+unsafe-machine decisions. The facts/capture repair is not a global output-loss fix.
 
 ## Bounded notebook closure and first-interface gate
 
@@ -98,8 +97,9 @@ Outer OwnedCheckout settlement confirms native results. A native fault retires
 the machine; a generic unresolved actor-local slot closes the affected actor and
 retains its obligation instead of pretending that summary or absence is success.
 
-This release is notebook-only. Review the first concrete diff and real consumer
-with the coordinator before broad migration. The review must verify actual issuer,
+This release is bounded to notebook execution and its actual interactive-activation
+issuer, not a generic actor-wide lifecycle. Review the corrected interface and real
+consumers with the coordinator before acceptance or broader migration. The review must verify actual issuer,
 leaf payload, no upward cycles, closure/late-enrollment cuts, surviving recipient,
 cleanup progress, refusal and partial-birth/native-fault behavior. In particular,
 review terminal frozen-intent extraction and all actual intent aliases: release
@@ -112,17 +112,26 @@ These are first-interface gates before broad migration, not executed acceptance.
 Preserve separate source/callback/compiler/machine lifetimes throughout.
 No generic orphan queue, retry service or actor-wide recovery framework is released.
 
-### Interactive activation issuer: permit contract under review
+### Current lifecycle WIP and activation handoff
 
-Issue-and-enroll must also account for the real interactive activation issuer.
-Its existing RetainedActorExit claim boundary is distinct from notebook
-InvocationWork. Specify the actual permit, enrollment and refusal transfer before
-calling this issuer covered. claim_before_shutdown only orders a synchronous
-control claim against retirement; its callback may not run native work under the
-shutdown lock. Native issuance begins after that lock is released and therefore
-needs an explicit permit/settlement contract, not a long critical section or a
-fresh lookup after issuance. This contract remains under review; notebook progress
-is not acceptance of the second issuer and no new general framework is authorized.
+The library compiles and the runtime partial-birth recovery-store fault control
+passes; lifecycle tests and acceptance remain pending. The first source review
+found a standing marker transfer gap. The WIP is refining a successor-safe opaque
+token on existing native resource_owners for the actual handoff; the first transfer
+review is not final. Re-review that exact transfer and execute its controls before
+acceptance.
+
+The activation guard is affine outside Arc-shared facts. Its short retirement claim
+occurs inside the actual final checkout, and native birth begins only after the
+claim lock is released. Preserve that sequencing through existing RetainedActorExit
+and notebook InvocationWork ownership; do not run native work under
+claim_before_shutdown or replace the real permit with a delayed lookup.
+
+Confirmed native closure means new work is closed, exact continuations and pending
+HOST obligations are settled, and the exact restored checkout is witnessed. It does
+not promise that every lexical root is immediately zero: the last capability can
+queue the ordinary reaper. Preserve callback/source backing and test the receipt's
+actual contract; eager completed-value reclamation remains deferred.
 
 ## Closure and native-fault policy
 

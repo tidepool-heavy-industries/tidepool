@@ -10,25 +10,26 @@ core itself is not yet qualified.
 
 Integration: `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`, branch
 `integration/g2-domain-runtime-20261023`, HEAD
-`84ded634c9ecb089baba6202513aa587297b3388`. The source/build hold is released after all joined runs settled
-and exact product capture completed; current implementation candidates remain pending.
+`267193e71a2f3cc9af12c0d4e5a4b665fa753bec`. The source/build hold is released.
+Fused start has bounded joined acceptance; the current abort/facts/lifecycle,
+replacement-deletion and bootstrap-basis candidates retain the gates below.
 The documentation reconciliation preserves the prior WIP and protected Argon audit.
 A scope/release decision is not implementation or execution acceptance.
 
 | Active lane | Exact state | Remaining gate |
 |---|---|---|
-| Fused checked-item start | WIP released; one checkout and runtime exact Reserved failure ownership | First interface/candidate review, affected consumers, then joined histories; post-commit error must not rewind progress |
-| Cancellation cause/output | Actor evidence repair released | Candidate InvocationCancelled(Cause) preserves the actual issued WorkbenchCancellationCause; existing Unknown only for unavailable attribution. No trailing/after_tool; next-cell control required; runtime ticket.settle output-loss carrier remains open |
-| Root-helper deletion and typed normal shutdown | Independently accepted candidate b6d76bbfcc64a8c2e8112dfb7a5fdd85d4cf0a50 joined as 519e323787 (helper deletion) and 88d7ea1f91 (typed normal reporting) | Candidate 8/8 component cases pass; the eight D1 cases also pass at joined 84ded634c9 with five affected target compilations. No all-exit/cancellation or physical-cleanup claim |
-| Stateful replacement deletion | Full deletion approved | Remove replaceActor/R.replace and paused record-handler repair through actual generated/authored/production consumers; handler failure retires actor; preserve reload and equal-surface ReplaceSpec |
-| Notebook-only closure | Released after joint source audit; worker simplify_private_lifecycle at base 6150ff83c6 | First-interface/root review before broad migration; original decision bound at birth, terminal frozen-intent extraction, issued-work refusal, native leaf slot/partial birth, late enrollment and exact pending HOST/native-fault controls; acceptance unproven |
-| Realm reconciliation | Candidate 95517d0e6b44a55adff77b339d215b2b17cf094a independently accepted, joined at 6150ff83c6 | Realm plus resuspension execute 2/2 at joined 84ded634c9; realm case contains two histories. Realm diagnostic limit retained; no placement or physical-disposal qualification |
-| Canonical actor registry | Joined e1df9c988aa8e3966592c131da155b4484b7cf0e; six joined controls and closeout independently accepted | Exact-e1df bounded evidence only; directory resource hashes remain incomplete, no later-HEAD or final-removal acceptance |
-| OwnedCheckout | Joined 8122ecd0aa, independently accepted 59/59 bounded passes | Preserve exact scope; not full lifecycle/native removal acceptance |
-| Canonical physical abort Result | Explicitly approved deletion lane; implementation candidate pending | Delete string adapter and migrate all callers; genuine physical refusal/failure must remain visible |
-| One failure-facts implementation | Explicitly approved runtime/actor consumer sweep; candidate pending | Preserve primary versus aggregate cleanup failure, disposition and fallback authority; remove duplicate classifiers/adapters |
-| Atomic issue and enroll | Approved owning-checkout lane using current notebook InvocationWork phase | Interactive activation's existing RetainedActorExit boundary needs an actual permit contract; claim_before_shutdown forbids native work under its lock; that contract remains under review |
-| Core release qualification | Not accepted | Same-SHA production matrix, scoped adversarial joined audit, existing frozen qualifier and actual bounded live Persona |
+| Fused checked-item start | Candidate c4cdcf8f2c515c7130eadb6691427c2f2f56db1a accepted and joined at 267193e71a | Joined runtime/actor targets compile and 2/2 discriminating controls pass with declared owned-resident defaults and confirmed cleanup; broader same-SHA hosted/core gate remains open |
+| Physical abort and cancellation cause | Candidate fc6a5621 production source-clear; test compilation failed on private access, no executed pass | Repairing test calls and adding NoWinningCancellation; unaccepted. One physical Result<()>; all 48 Resident callers migrated, old string adapter gone. One helper owns acknowledgment from actual control cause plus physical Ok, without a result/bool pair or caller protocol |
+| Failure facts | Candidate 6f129ca304: runtime 3/3 and actor 16/16 pass; host production/cfg(test) compile and typed CellCheckCause positive/negative compile pair pass | Named host case: 1 executed, 0 passed at native-to-Rejected conversion; next-cell assertions not reached. Follow-up 84c82a7c9b is verifying, unaccepted; see policy correction below |
+| Named standing Tools output | Separate bounded reporting follow-up open | Generic Kernel failure still drops retained output; machine fencing is independent. No global output-loss-fixed claim |
+| Root-helper deletion and typed normal shutdown | Candidate b6d76bbf joined as 519e323787 and 88d7ea1f91 | Eight D1 components pass at joined 84ded634c9 with the five-target compile gate; no all-exit/cancellation or physical-cleanup claim |
+| Stateful replacement deletion | Candidate eb37 source-accepted; worktree 4/4, ReplaceSpec-fence 1/1, ordinary custody 2/2 and notebook 5/5 pass; host cfg(test) and actor integration compile | Service selection has ten cases and no passes: authentic constructor-category failures plus fixed-fixture staleness. Real hosted ReplaceSpec/reload/recipes await bootstrap fix; no host acceptance |
+| Lifecycle / atomic issue and enroll | WIP library compiles; runtime partial-birth store-fault control passes | Source-reviewed successor-safe opaque token on existing native resource_owners is still being refined; actual tests remain pending. Activation guard is affine outside Arc facts; short retirement claim in final checkout, then native birth outside lock. Final lifecycle tests/acceptance pending |
+| Bootstrap compiler basis | WIP on isolated base 94062db00d; source-reviewed, actor/host consumers compile, actual owner control 1/1 passes with process/compiler cleanup confirmed | Hosted two-case qualification pending. Host DRIVER_MODULE issues PublishedSourceOriginalSelection; intact ResidentRootProgram through fresh RootPreparationDraft, install then stage/publish within same source transaction before durable seal/actor issue; recovery unchanged |
+| Realm reconciliation | Candidate 95517d0e6b joined at 6150ff83c6 | Realm/resuspension 2/2 pass at 84ded634c9; realm case contains two histories. Diagnostic limit retained; no placement/physical-disposal qualification |
+| Canonical actor registry | Joined e1df9c988a; six joined controls and closeout independently accepted | Exact-e1df bounded evidence; directory resource hashes incomplete, no later-HEAD or final-removal acceptance |
+| OwnedCheckout | Joined 8122ecd0aa; independently accepted 59/59 bounded passes | Preserve exact scope; not full lifecycle/native removal acceptance |
+| Core release qualification | Not accepted; real host bootstrap identity blocker remains | Same-SHA production matrix, scoped joined audit, existing frozen qualifier and bounded live Persona still required |
 
 Shared-machine mode remains the production default. Dedicated capability comparison
 is deferred; no mode removal is authorized. Eager completed-value/per-write
@@ -70,6 +71,42 @@ cleanup and the eight shutdown components report not_observed. The realm diagnos
 capture remains incomplete (scratch_without_capture_marker_count=2); complete
 stdout/stderr and required cleanup are retained. This is bounded joined verification,
 not a hosted bundle, final-removal or new implementation-candidate acceptance.
+
+[Fused joined receipt](/srv/swarm/evidence/inanna/g3-fused-checked-start-20261028/joined-267193e71a/acceptance.json)
+(SHA-256 486309a5d56fb7d0d5724a0bad229125d01a6cc275b5dfedcdab3664fe36c5e4)
+records exact 267193e71a, two compiled targets, two executed/passing discriminating
+cases and twelve retained products. Isolated candidate evidence separately retains
+six runtime controls, actor controls, five notebook cases and guard-negative kills.
+Its intended mutants, initial wrong-mode failure and corrected graph invocation
+remain identified; there is no aggregate “18 green” or full hosted/core claim.
+
+The failed 6f host case stopped at line 37: it expected a native error/publication
+but received Rejected with a compile-layer dynamic-pattern-match diagnostic.
+Baseline and 6f source share the native-to-Rejected conversion; this establishes
+pre-existing policy, not baseline execution or regression attribution. Approved
+follow-up 84c82a7c9b deletes that conversion, cell-rejection fallback capability
+and dead string-advice plumbing. Native failures use the existing typed
+failed-unit/partial-prefix owner regardless of effect boundary; compile/check
+failures remain Rejected. Verification is pending; the follow-up is unaccepted.
+
+The [bootstrap carrier review](/srv/swarm/evidence/inanna/g3-cleanup-options-20261028/constructor-identity/bootstrap-basis-first-review.md)
+and [producer-to-World trace](/srv/swarm/evidence/inanna/g3-cleanup-options-20261028/constructor-identity/bootstrap-world-handoff.md)
+identify the real selected-bootstrap-Original transport gap behind constructor
+identity drift on first-World recompilation. The bounded repair belongs to
+[Task 1.1](epic-1-compiler-inventory/task-1.1-inventory-and-projection/TASK.md), with
+[current implementation evidence](/srv/swarm/evidence/inanna/g3-bootstrap-world-basis-20261028).
+Its actual owner control passes at WIP binary c9c2123d146abd73d6eb2a9dacb4e744b390f1a36b03bd6d00ff4028104b7ad7:
+selected source custody, unchanged authored imports, missing-root refusal,
+fork/isolation, conflicting-family and stale-publication refusal. Actual hosted
+World identity preservation remains pending. Do not weaken decoding, infer identity from
+spelling or call this a general multiworld decoder repair.
+
+Native closure verification is bounded: no new work, exact continuations/pending
+HOST and exact restored checkout. The last capability may queue the ordinary
+lexical reaper; immediate zero of all lexical roots is not its receipt. Eager
+completed-value reclamation remains deferred. The unresolved named Tools output
+path likewise prevents a global output-preservation claim without changing the
+separate unsafe-machine fence.
 
 ## Retained acceptance history
 

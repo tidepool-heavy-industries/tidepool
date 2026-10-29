@@ -1,7 +1,8 @@
 # Subtask 2.2.2 — Preserve terminal evidence and commit authority
 
-Status: bounded return accounting joined; cancellation cause/output parcel
-released under [Task 2.2](../TASK.md). Bounded notebook closure is released with first-interface review there.
+Status: bounded return accounting and fused start joined. Physical-abort/cause and
+failure-facts candidates remain pending final verification under [Task 2.2](../TASK.md);
+lifecycle WIP is compiled but not accepted.
 
 Use the original Arc<PublicationDecision> for commit/cancellation arbitration.
 Do not replace it with a lifecycle phase or a second commit lock. A published
@@ -25,12 +26,12 @@ None/Active/CleanupOnly/Settled mirror or speculative stage fault queue is autho
 
 Test actual output-only and mixed-effect cancellation, post-publication loss,
 callback-after-failed-suffix, successful next cell and unsafe-native refusal. Keep
-proof-authenticated supersession separate. Runtime settlement-error output needs
-its own typed carrier review rather than an invented successful terminal result.
+proof-authenticated supersession separate. The pending facts candidate carries
+typed compiler/source-admission/session causes and runtime capture failure facts;
+its final same-candidate pipeline must preserve primary versus aggregate cleanup
+failure, machine disposition, delivery and actual fallback veto.
 
-The released failure-facts lane belongs to the parent task: one implementation and
-a full runtime/actor consumer migration. Preserve primary cause versus aggregate
-cleanup failure, machine disposition and fallback authority. Remove parallel
-classifiers/adapters; neither a cleanup failure nor an error string authorizes a
-fallback. Runtime settlement-error output remains explicitly open until its typed
-carrier reaches the actual terminal consumer.
+Named standing Tools retain a separate output-loss defect at generic Kernel failure
+reporting. Fix that response transport without changing the independent machine
+fence. Neither earlier runtime capture controls nor actor-matrix passes establish
+that all output paths are fixed. Exact state/evidence belongs to the checkpoint.

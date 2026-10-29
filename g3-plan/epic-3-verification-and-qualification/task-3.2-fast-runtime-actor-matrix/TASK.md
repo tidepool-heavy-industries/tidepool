@@ -12,7 +12,7 @@ smallest missing history rather than a second lifecycle simulator.
 
 | History | Required observable distinction |
 |---|---|
-| Startup and refresh | Actual Exomonad/Persona startup and refresh select the intended source/spec/tools, not merely a healthy process |
+| Startup and refresh | Actual Exomonad/Persona startup and refresh select the intended source/spec/tools. The first World carries the host-issued bootstrap Original selection without exposing synthetic scaffold binders or weakening constructor identity checks |
 | Multiple cells and file effects | Real read/write effects and successive cells work; a settled ordinary error permits a subsequent successful cell without transparent replay |
 | Helpers and typed requests | Start, typed request/reply and finish settle through their actual owners; parent completion does not prematurely free a still-legitimate helper/callback |
 | Bounded reload and refusal | Source reload succeeds within its supported contract; invalid reload refuses without partial publication, trailing work or loss of usable prior state |
@@ -30,7 +30,9 @@ smallest missing history rather than a second lifecycle simulator.
 | Native fault and restart | Unsafe native state refuses continuation; explicit restart of the same durable run preserves committed outcomes and refuses uncertain-effect replay |
 | Canonical abort result | Physical success/failure reaches every caller without synthetic handler-error strings or absence-based success; preserve stale/foreign refusal and sibling state |
 | Failure facts | One implementation preserves primary versus aggregate cleanup cause, native disposition and fallback authority across all runtime/actor consumers; denied fallback stays denied |
-| Atomic issuance/enrollment | Notebook phase orders issue plus enroll inside checkout; refusal leaves no issued-but-unenrolled payload. Interactive activation must prove its actual RetainedActorExit permit without native work under claim_before_shutdown's lock |
+| Atomic issuance/enrollment | Notebook phase orders issue plus enroll inside checkout; refusal leaves no issued-but-unenrolled payload. Activation's affine guard stays outside Arc facts, transfers the standing marker at the actual handoff, and claims retirement in the final checkout before native birth outside the lock |
+| Confirmed native closure | No new work, exact continuation/pending HOST settlement and exact restored checkout are witnessed. Do not demand immediate zero of every lexical root; last-capability ordinary reaper work and deferred eager reclamation are distinct |
+| Named standing Tools output | Generic Kernel failure must preserve the retained output through its reporting consumer; this separate follow-up cannot weaken or substitute for the independent machine fence |
 | Normal shutdown reporting | Typed forest observations preserve original run/application owning errors for finished/unfinished applications; clean success remains clean |
 
 Lifecycle-dependent histories verify the bounded notebook-only graph released in

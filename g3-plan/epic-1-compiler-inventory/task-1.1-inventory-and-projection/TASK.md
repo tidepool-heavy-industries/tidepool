@@ -1,8 +1,43 @@
 # Task 1.1 — Input basis, inventory and projection scopes
 
-Status: deferred from the reliable interactive core unless a reachable core defect
-requires a bounded repair. Preserve joined authority and evidence; no further
-migration or full-matrix prerequisite is dispatched here. See the [current scope](../../README.md).
+Status: one bounded bootstrap compiler-basis repair is active because it blocks
+real core host qualification. Broader inventory/projection migration and full
+historical matrices remain deferred. Parent: [Epic 1](../EPIC.md).
+The [checkpoint](../../wave-1-checkpoint.md) owns exact execution status.
+
+## Active bootstrap Original-selection carrier
+
+Actual host controls expose constructor-family drift when authentic bootstrap Core
+is recompiled for the first World without the bootstrap's selected Original rows.
+Keep the existing decoder/identity checks strict. This repair transports authority
+from its real issuer; it does not normalize constructor names or infer selection
+from installed native code, source spelling or matching bytes.
+
+The bounded source-reviewed carrier uses host from_source_root(DRIVER_MODULE) to
+issue the existing PublishedSourceOriginalSelection. Carry the intact
+ResidentRootProgram through fresh RootPreparationDraft. Install native startup,
+then stage and publish that exact selection in the same source transaction before
+durable sealing and actor issuance. Do not publish a partial root or expose the
+synthetic bootstrap scaffold. Recovery remains unchanged; do not overwrite its
+authenticated recovered context or reintroduce retired source on reload.
+
+The constructor_identity_issuer lane is isolated on base 94062db00d. Its
+carrier/API propagation has source review; the checkpoint owns current compilation
+and component execution evidence. Actual hosted qualification remains pending.
+[Producer/World trace](/srv/swarm/evidence/inanna/g3-cleanup-options-20261028/constructor-identity/bootstrap-world-handoff.md)
+and [first carrier review](/srv/swarm/evidence/inanna/g3-cleanup-options-20261028/constructor-identity/bootstrap-basis-first-review.md)
+retain the actual handoff and limits; current products belong in the
+[implementation evidence directory](/srv/swarm/evidence/inanna/g3-bootstrap-world-basis-20261028).
+The [constructor-identity directory](/srv/swarm/evidence/inanna/g3-constructor-identity-issuer-20261028)
+remains diagnostic evidence.
+
+Compile actual actor/host cfg(test) consumers, then prove the first World carries
+the exact selected canonical interface/Core closure through a real hosted root.
+Exercise actual typed record reply/cast, lifecycle/source handling, ReplaceSpec,
+reload and recipes; preserve conflict/refusal, compiler-close and cancellation
+behavior before actor issue. Check that synthetic scaffold binders stay outside
+authored visibility and authenticated recovery remains intact. No accepted host
+qualification or general multiworld decoder fix follows from source review alone.
 
 ## Deferred design and retained checkpoint
 

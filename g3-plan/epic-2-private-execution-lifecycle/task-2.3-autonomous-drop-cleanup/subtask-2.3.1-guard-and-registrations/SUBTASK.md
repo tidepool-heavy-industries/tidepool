@@ -1,8 +1,9 @@
 # Subtask 2.3.1 — Minimal task closure and private enrollment
 
-Status: bounded notebook-only implementation released after joint source audit;
-first-interface/root review required before broad migration. Worker base 6150ff83c6.
-Acceptance is unproven.
+Status: lifecycle WIP compiles as a library and its runtime partial-birth store-fault
+control passes. The actual handoff now refines a successor-safe opaque token on
+existing native resource_owners; the first standing-marker transfer review is not
+final. Lifecycle tests and acceptance remain pending.
 Parent: [Task 2.3](../TASK.md). The exact release gate is in
 [Task 2.2](../../task-2.2-actor-execution-authority/TASK.md).
 
@@ -24,9 +25,9 @@ existing serial behavior box rather than adding a generic parallel turn guard.
 
 Issuance and private enrollment are atomic inside the owning machine checkout
 before the operation can escape. Notebook admission uses the current InvocationWork
-phase; the interactive activation issuer's RetainedActorExit permit contract remains
-under review in Task 2.2. A boolean claim is not permission for native work under
-the shutdown lock. The closure cut precedes retirement of exact pending HOST obligations.
+phase. The activation guard is affine outside Arc facts; its short RetainedActorExit
+retirement claim occurs in the actual final checkout, with native birth after the
+claim lock is released. The real marker/permit transfer still needs accepted tests. The closure cut precedes retirement of exact pending HOST obligations.
 A late blocking completion must enroll into the same closed owner or return its
 exact payload to a real recipient; it cannot silently become unowned. The gate
 must name that issuer, payload, surviving recipient, normal disarm, progress and
@@ -44,7 +45,10 @@ paths share InvocationWork.cleanup and cleanup_lock; the actor record retains wo
 and Forget refuses unresolved obligations. Outer OwnedCheckout confirms native
 results. Native fault retires the machine; unresolved actor-local work closes the
 affected actor while retaining the obligation. Review the real constructor and
-consumer before expanding the migration; no accepted cleanup result is inferred.
+consumer before acceptance; no accepted cleanup result is inferred. Confirmed native
+closure covers no new work, exact continuation/pending HOST settlement and exact
+restored checkout, not immediate zero lexical roots. The last capability may queue
+the ordinary reaper; eager completed-value reclamation remains deferred.
 
 ## Limits and acceptance
 

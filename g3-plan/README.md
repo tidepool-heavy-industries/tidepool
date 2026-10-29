@@ -1,8 +1,8 @@
 # Reliable interactive Exomonad core
 
-Status: implementation resumed on a narrowed, approved scope. A bounded notebook-
-only lifecycle parcel is released after joint source audit; its first interface
-must be reviewed before broader migration, and acceptance remains unproven. The [live checkpoint](wave-1-checkpoint.md) owns exact candidate,
+Status: implementation continues on a narrowed, approved scope. The bounded
+notebook lifecycle includes its actual interactive-activation issuer; interface
+review and execution acceptance remain required before broader migration. The [live checkpoint](wave-1-checkpoint.md) owns exact candidate,
 executed and joined evidence; this file owns product scope. The owning tasks
 release individual parcels. Historical reviews and dispatch files do not expand
 that scope or override a current hold.
@@ -43,11 +43,14 @@ removed as part of this scope decision.
 | [Epic 2](epic-2-private-execution-lifecycle/EPIC.md) | Fused starts, terminal evidence, replacement deletion and bounded notebook execution closure |
 | [Epic 3](epic-3-verification-and-qualification/EPIC.md) | Same-SHA core histories, scoped adversarial joined audit, existing frozen qualifier and a real bounded live Persona run |
 
-Ready independent lanes are fused-start WIP, cancellation cause/output evidence,
-unused root-helper deletion and typed normal shutdown reporting, bounded joined
-verification of realm reconciliation, full stateful replacement deletion and the
-notebook-only closure parcel under its first-interface gate. Ready does not mean built, executed or accepted. The
-checkpoint retains the exact state of each lane.
+Fused start, root-helper deletion, typed normal shutdown and realm reconciliation
+have bounded joined evidence in the checkpoint. Physical-abort/cause, failure-facts,
+stateful replacement deletion and lifecycle candidates remain pending their actual
+execution/acceptance gates. The bootstrap Original-selection carrier under
+[Task 1.1](epic-1-compiler-inventory/task-1.1-inventory-and-projection/TASK.md) is a
+source-reviewed repair for the current real host qualification blocker; its
+component and host evidence remain separate in the checkpoint.
+Source review, compilation, executed controls and joined acceptance are separate.
 
 ## Bounded notebook execution closure
 
@@ -59,8 +62,8 @@ and closure precedes retirement of the exact pending HOST obligations. Preserve
 source, callback, compiler and machine backing according to their distinct owners.
 
 [Task 2.2](epic-2-private-execution-lifecycle/task-2.2-actor-execution-authority/TASK.md)
-owns the reviewed notebook-only slot/enrollment/closure contract. The initial worker
-is based on 6150ff83c6. Root review of its first actual interface and consumer is
+owns the bounded slot/enrollment/closure contract and its actual activation issuer.
+The checkpoint records current WIP and remaining acceptance gates. Root review of its first actual interface and consumer is
 required before broad migration; release is not execution acceptance. Do not expand
 it into a second lifecycle registry or a generic retry service.
 
