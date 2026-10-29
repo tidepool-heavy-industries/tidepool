@@ -656,7 +656,7 @@ fn project_tools(tools: &[HostedTool]) -> Result<EmbeddedToolProjection, String>
 
 #[cfg(test)]
 mod tests {
-    struct UnusedDispatcher;
+    pub(super) struct UnusedDispatcher;
     #[async_trait::async_trait]
     impl harness::provider::Provider for UnusedDispatcher {
         async fn call(&self, _: &str, _: Value) -> Result<Value, harness::provider::ProviderError> {
@@ -1753,7 +1753,7 @@ pub(super) mod operation_settlement_tests;
 
 #[cfg(test)]
 mod installed_owner_tests {
-    use super::tests::{issued_context, issued_value, policy_with_tools};
+    use super::tests::{issued_context, issued_value, policy_with_tools, UnusedDispatcher};
     use super::*;
     #[tokio::test]
     async fn installed_builtin_tools_project_strict_schemas_and_preserve_host_omission_defaults() {
