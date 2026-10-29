@@ -3110,6 +3110,37 @@ class IsolatedLibtestTests(unittest.TestCase):
             self.assertIn('stale members.', errors)
             execute.assert_not_called()
 
+    def test_portable_derives_direct_marker_and_scrubs_ambient_daemon_coordinates(self):
+        resources = self.owned_service_resources()
+        for compiler in ('none', 'portable', 'rooted', 'owned-rooted'):
+            selected = resources if compiler in ('rooted', 'owned-rooted') else {}
+            with self.subTest(compiler=compiler), patch.dict(os.environ, {
+                    'TIDEPOOL_EXTRACT_NO_DAEMON': 'ambient',
+                    'TIDEPOOL_EXTRACT_DAEMON_SOCKET': '/ambient/compiler.sock',
+                    'TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT': 'ambient', **selected}):
+                runner.resolve_resource_environment(selected)
+                requirement = runner.execution_contract.validate_requirement(self.requirement(compiler, resources=selected))
+                environment = runner.project_family_environment(requirement, selected)
+            self.assertEqual(environment.get('TIDEPOOL_EXTRACT_NO_DAEMON'), '1' if compiler == 'portable' else None)
+            self.assertNotIn('TIDEPOOL_EXTRACT_DAEMON_SOCKET', environment)
+            self.assertNotIn('TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT', environment)
+
+    def test_real_portable_child_observes_derived_direct_marker_without_ambient_socket(self):
+        observed = Path(self.tmp.name) / 'portable-selection.json'
+        self.binary.write_text('#!' + sys.executable + '\n' +
+            'import json,os,pathlib\n' +
+            f'pathlib.Path({str(observed)!r}).write_text(json.dumps({{key:os.environ.get(key) for key in ["TIDEPOOL_EXTRACT_NO_DAEMON","TIDEPOOL_EXTRACT_DAEMON_SOCKET","TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT"]}}))\n' +
+            'print("test result: ok. 1 passed; 0 failed; 0 ignored;")\n')
+        self.binary.chmod(0o700)
+        with patch.dict(os.environ, {'TIDEPOOL_EXTRACT_NO_DAEMON': 'ambient',
+                'TIDEPOOL_EXTRACT_DAEMON_SOCKET': '/ambient/compiler.sock',
+                'TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT': 'ambient'}):
+            passed, stdout, stderr = runner.run_one(str(self.binary), 'portable_child', False, 2,
+                execution_requirement=self.requirement('portable'))
+        self.assertTrue(passed, (stdout, stderr))
+        self.assertEqual(json.loads(observed.read_text()), {'TIDEPOOL_EXTRACT_NO_DAEMON': '1',
+            'TIDEPOOL_EXTRACT_DAEMON_SOCKET': None, 'TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT': None})
+
     def test_known_compiler_source_environment_is_scrubbed_unless_explicitly_bound(self):
         keys = ('TIDEPOOL_PRELUDE_DIR', 'TIDEPOOL_HASKELL_ACTORS_DIR', 'TIDEPOOL_GHC')
         for selected in (False, True):

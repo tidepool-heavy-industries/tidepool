@@ -1450,6 +1450,8 @@ def project_family_environment(requirement, declared_resources, declared_environ
     for key in set(declared_resources) | execution_contract.COMPILER_ENV:
         if key not in selected_resources:
             environment.pop(key, None)
+    if requirement['compiler'] == 'portable':
+        environment['TIDEPOOL_EXTRACT_NO_DAEMON'] = '1'
     if 'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG' in selected_resources:
         # The digest was validated against this declared path before discovery.
         environment['TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256'] = os.environ[
