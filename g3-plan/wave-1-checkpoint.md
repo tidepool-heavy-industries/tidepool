@@ -8,10 +8,13 @@ integrated Exomonad/Persona design; the complete interactive core is unqualified
 
 Integration branch: `integration/g2-domain-runtime-20261023` in
 `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`.
-Reviewed runtime repairs reach `f5ad57ab4263678eaf5f95a3df3144d2f6c2bb17`.
-Joined test/fixture follow-ups reach `d0f1456004bd79d89a4ef7d47d8e22f259f80f0b`.
-The actual Persona run below used the production runtime at `f5ad57ab42`;
-the later joined notebook cohort used `d0f1456004`.
+The current source checkpoint is `34ad4d08fa8c9254670039df2ba8e2c99da7894c`.
+It joins the function-result contract, native command presentation and migrated
+fixture/resource consumers. Final joined native build and execution are pending.
+The last actual Persona run used production runtime
+`f5ad57ab4263678eaf5f95a3df3144d2f6c2bb17`; the notebook and compiler-environment
+cohorts below used `d0f1456004bd79d89a4ef7d47d8e22f259f80f0b`.
+Those earlier results do not qualify the changed current runtime.
 
 Fresh runs capture source and compile automatically. Same-run reopening verifies
 retained runtime/compiler/source inputs. Prepared catalog/workspace deployment is
@@ -46,6 +49,13 @@ the final tmux argv-order fixture correction. Both executed through the producti
 host test target; the report is in
 `compiler-environment/joined-d0-closeout` under the evidence directory below.
 
+At Harness `94ae2fee0a89f5de46a97bc9a35ebe17d025309c`, 85 focused tests passed
+with exit 0 using the fast-dev default profile; its production library also built.
+The component evidence reports no live provider calls or deployment. Owning lanes
+also report 20 tool tests, 44 Haskell tests plus two auxiliary controls, one
+installer control and 16 renderer Haskell tests passing on their recorded
+candidates. These are component results, not joined production acceptance.
+
 Private operator evidence is retained under
 `/srv/swarm/evidence/inanna/persona-reliability-wave-20261029`:
 
@@ -60,6 +70,10 @@ Private operator evidence is retained under
 - `joined-production/actor-d0f1456004bd-20261029T181908Z/01-summary.json` retains
   the exact notebook command, source, counts, artifacts and per-case reports.
 
+Current component receipts are retained in `function-results-harness/final-evidence.json`,
+`shared-tools/` and `native-presentation/` under that directory. They retain their
+own source, profile, commands and execution counts.
+
 These private paths locate operator evidence; they are not public reproduction
 artifacts. Historical receipts remain bound to their original source and profile.
 Earlier fast-dev stack failures and the held bootstrap Original-selection
@@ -68,24 +82,29 @@ not retroactively qualify them.
 
 ## Publication boundary and pending work
 
-At the publication investigation, canonical GitHub main was
-`545d9950e5c3c3940f5b6bf84dfc5d16d6b1a89d`, an ancestor of `d0f1456004` with 5,079
-additional commits. Fast-forward publication preserves that history; this bounded
-checkpoint investigation did not review all intervening commits.
+At this inspection, canonical GitHub main is
+`545d9950e5c3c3940f5b6bf84dfc5d16d6b1a89d`, an ancestor of `34ad4d08fa` with
+5,112 additional commits. Fast-forward publication preserves that history; this
+bounded checkpoint investigation did not review all intervening commits. Main
+has not yet been pushed to this source checkpoint.
 
-Harness pin `1893773e14b02b3015d99ba63114decfd3223949` is publicly advertised on
-`fix/compaction-qualified-model-input-20261019`. Shared-workspace pin
-`c72b1a8f134811c0cb6d115ff62d7a789b2924c1` matches the gitlink and generated source
-descriptor. That exact dependency is now published on the canonical
-`exomonad-default-workspace` repository's `delivery/persona-reliability-20261029`
-branch. The active implementation changes both dependencies; publish their final
-reviewed revisions and recheck matched pins before pushing Tidepool main.
+The selected dependencies are publicly advertised on their canonical repositories:
 
-The active reliability wave replaces the outer tool envelope with direct function
-arguments and owner-settled refusals, bounds native command presentation, and
-consolidates fixture preparation and test resources. Candidate component checks
-pass; these changes are not yet joined or qualified as one runtime. Early main
-publication requires the joined refusal, subsequent-call and cancellation checks.
+- Harness `94ae2fee0a89f5de46a97bc9a35ebe17d025309c` on
+  `exomonad-harness` branch `delivery/persona-function-results-20261029`.
+- Shared workspace `c8cc39f7bf6d05c60af9ed19ea94e6da9340cd84` on
+  `exomonad-default-workspace` branch `delivery/persona-reliability-20261029`;
+  the gitlink and generated source descriptor agree.
+
+The active wave's direct function arguments, owner-settled refusals, bounded
+native command presentation and fixture/resource migrations are joined in source.
+Scoped source review and component checks are clear; joined production build,
+declared-family execution and actual workflow qualification remain pending.
+Early main publication requires the joined refusal, subsequent-call and
+cancellation controls. Recheck exact dependency pins, candidate containment and
+fresh canonical main ancestry before publication; cached integration status alone
+does not establish remote freshness or candidate inclusion.
+
 The full coding/helper/reload task, deterministic 100-command history, strict
 same-run restart and observed normal stop remain local core acceptance gates.
 Preserve exact effects and never replay uncertain work. Broader historical

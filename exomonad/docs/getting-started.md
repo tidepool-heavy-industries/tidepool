@@ -240,8 +240,13 @@ credential_file = "/absolute/private/path/chatgpt.json"
 This uses `https://api.openai.com/v1/responses`, with full request history,
 `store = false`, and `stream = true`. The credential record belongs to Exomonad;
 existing Codex credentials do not grant this flow's ChatGPT plan permission.
-Async declarations are preserved on the public route; account-specific live
-async behavior still needs an authenticated trial.
+Exomonad uses function tools with direct arguments: notebook cells receive a
+`source` string, and authored raw handlers use their declared text field. Each
+provider call receives its actual result before the next inference; the provider
+does not select a `delivery` mode or receive an `async` declaration. Independent
+calls may execute concurrently under their host scheduling rules. A background
+command returns its existing job launch receipt; completion arrives separately.
+Live provider workflows require their own executed acceptance evidence.
 
 Configure `[launch.embedded]` with `listen`, `credential_file`, and optional
 `compaction_input_tokens` (default 500000). This is the reported input-token
@@ -397,6 +402,13 @@ full. `EXOMONAD_TRACE=info` leaves content out. The directory is ignored by Git.
 Run startup, restart and stop take a per-run administrative lock. An overlapping operation refuses immediately; the launched host uses its separate lifetime lease.
 
 Use `exomonad restart --run-id <run>` to reopen the same run with its retained source, configuration and runtime products. It verifies and reuses the selected live compiler service. A successor compiler epoch is admitted only after the predecessor has a successful complete retirement receipt. Missing or inaccessible owner evidence, an unexpected endpoint, and unconfirmed compiler-owner loss refuse restart and retain evidence for inspection; automatic recovery from compiler loss is unsupported. `init --recreate` creates a fresh run after orderly retirement of the previous one.
+
+Runs admitted under the previous outer tool-envelope contract cannot resume
+under the function-result contract. This is an installed-contract refusal even
+when the lifecycle journal is version 5. Preserve the old run and its owner
+evidence; use its matching retained runtime for inspection and orderly cleanup,
+then start a fresh run from the preserved authored source and memory. Runs
+admitted under the current contract retain the same-run restart path above.
 
 After restart, operator workbench IDs belong to the previous host service and
 cannot be reused. The proxy preserves and refuses its old Pending or Ready
