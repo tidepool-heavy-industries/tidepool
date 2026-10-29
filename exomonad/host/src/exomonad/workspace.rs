@@ -292,13 +292,15 @@ impl FrozenWorkspace {
         let generated = tidepool_mcp::ensure_effects_module(
             &crate::actor_host::exomonad_effect_declarations(),
         )?;
+        let generated_root = PathBuf::from(format!("generated/{capture}"));
+        let orchestration = generated_root.join("orchestration");
         capture_sources(
             &generated.orchestration,
-            Path::new("orchestration"),
+            &orchestration,
             &directory,
             &mut files,
         )?;
-        let runtime_orchestration = directory.join("orchestration");
+        let runtime_orchestration = directory.join(orchestration);
         for entry in config
             .haskell
             .checks
@@ -377,14 +379,15 @@ impl FrozenWorkspace {
             &config.haskell.modules,
             &prompts,
         );
-        let resources_path = PathBuf::from("resources/Exomonad/Workspace.hs");
+        let resources_root = generated_root.join("resources");
+        let resources_path = resources_root.join("Exomonad/Workspace.hs");
         if include.iter().any(|root| generates_workspace_module(root)) {
             return Err(
                 "Exomonad.Workspace and Exomonad.Models are reserved for generated interfaces"
                     .into(),
             );
         }
-        std::fs::create_dir_all(directory.join("resources/Exomonad"))?;
+        std::fs::create_dir_all(directory.join(&resources_root).join("Exomonad"))?;
         tidepool_atomic_write::write_durable(
             &directory.join(&resources_path),
             resources.as_bytes(),
@@ -395,11 +398,11 @@ impl FrozenWorkspace {
         );
         if let Some(catalog) = &model_catalog {
             let source = catalog.render_haskell_models()?;
-            let path = PathBuf::from("resources/Exomonad/Models.hs");
+            let path = resources_root.join("Exomonad/Models.hs");
             tidepool_atomic_write::write_durable(&directory.join(&path), source.as_bytes())?;
             files.insert(path, blake3::hash(source.as_bytes()).to_hex().to_string());
         }
-        include.push(directory.join("resources"));
+        include.push(directory.join(resources_root));
         let frozen = Self {
             version: 12,
             identity,
@@ -1593,6 +1596,44 @@ mod tests {
     }
 
     #[test]
+    fn capture_retry_isolates_generated_modules_left_before_selection_publication() {
+        let project = catalog_project();
+        let run = tempfile::tempdir().unwrap();
+        let first = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
+        let abandoned_models = first.workspace_resources().join("Exomonad/Models.hs");
+        assert!(abandoned_models.is_file());
+        // Reproduce the durable filesystem prefix of an interruption after
+        // generated modules were written but before selection publication.
+        // No active source or actor has been admitted for this capture.
+        std::fs::remove_file(run.path().join("workspace/selection.json")).unwrap();
+        std::fs::write(
+            project.path().join(".exomonad/config.toml"),
+            "[defaults]\nmodel = 'gpt-6-sol'\n[haskell]\nsource_roots = ['.']\n",
+        )
+        .unwrap();
+        let retried = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
+        assert!(retried.model_catalog.is_none());
+        assert_ne!(retried.workspace_resources(), first.workspace_resources());
+        assert_ne!(
+            retried.runtime_orchestration(),
+            first.runtime_orchestration()
+        );
+        assert!(
+            abandoned_models.is_file(),
+            "retry retains the interrupted attempt's evidence"
+        );
+        assert!(retried.include.iter().all(|root| !root.join("Exomonad/Models.hs").exists()),
+            "the actual selected include roots must not expose the abandoned generated model module");
+        super::super::source::SourceLayer::new(run.path())
+            .ensure_active(&retried)
+            .unwrap();
+        assert_eq!(
+            FrozenWorkspace::reopen(run.path()).unwrap().identity(),
+            retried.identity()
+        );
+    }
+
+    #[test]
     fn frozen_model_catalog_and_generated_bytes_survive_reopen_and_launch_edits() {
         let project = catalog_project();
         let run = tempfile::tempdir().unwrap();
@@ -1602,7 +1643,9 @@ mod tests {
         let bytes = std::fs::read(&generated).unwrap();
         assert_eq!(bytes, catalog.render_haskell_models().unwrap().as_bytes());
         assert_eq!(
-            selected.files[Path::new("resources/Exomonad/Models.hs")],
+            selected.files[generated
+                .strip_prefix(run.path().join("workspace"))
+                .unwrap()],
             blake3::hash(&bytes).to_hex().to_string()
         );
         assert_eq!(catalog.primary, "argon");
@@ -1688,7 +1731,13 @@ mod tests {
         std::fs::write(&generated, "module Exomonad.Models where\n").unwrap();
         let error = FrozenWorkspace::reopen(run.path()).unwrap_err().to_string();
         assert!(
-            error.contains("frozen workspace input changed: resources/Exomonad/Models.hs"),
+            error.contains(&format!(
+                "frozen workspace input changed: {}",
+                generated
+                    .strip_prefix(run.path().join("workspace"))
+                    .unwrap()
+                    .display()
+            )),
             "{error}"
         );
         std::fs::write(&generated, original).unwrap();
