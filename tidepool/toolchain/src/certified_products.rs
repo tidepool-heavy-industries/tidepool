@@ -32970,7 +32970,7 @@ pub(crate) mod tests {
 
     fn published_candidate_handoff(exact_mode: bool, recompile_fresh: bool) {
         use crate::module_candidates::{
-            prepare_publication, publish_prepared, select, CandidateVersionOrigin,
+            prepare_publication, publish_prepared, select_configured, CandidateVersionOrigin,
         };
         let root = tempfile::tempdir().unwrap();
         let input = root.path().join("Target.hs");
@@ -33218,7 +33218,9 @@ pub(crate) mod tests {
         );
         publish_prepared(publication).unwrap();
         let scratch = root.path().join("offer");
-        let selected = select(&producer, &include, &scratch).unwrap();
+        let selected = select_configured(&producer, &include, &scratch)
+            .unwrap()
+            .unwrap();
         let bundle = selected
             .by_owner
             .get(&(accepted.unit.clone(), accepted.module.clone()))
@@ -33589,7 +33591,9 @@ pub(crate) mod tests {
                 );
                 publish_prepared(publication).unwrap();
                 let fixture =
-                    select(&producer, &include, &root.path().join("two-owner-offer")).unwrap();
+                    select_configured(&producer, &include, &root.path().join("two-owner-offer"))
+                        .unwrap()
+                        .unwrap();
                 assert_eq!(fixture.by_owner.len(), 2);
                 let manifest = std::fs::read(&fixture.manifest_path).unwrap();
                 std::fs::write(output.join("module-candidates.cbor"), &manifest).unwrap();
@@ -33638,15 +33642,21 @@ pub(crate) mod tests {
             crate::module_candidates::test_candidate_graph_path(&producer, original_graph.digest());
         let graph_bytes = std::fs::read(&graph_path).unwrap();
         std::fs::remove_file(&graph_path).unwrap();
-        let missing = select(&producer, &include, &root.path().join("missing-offer")).unwrap();
+        let missing = select_configured(&producer, &include, &root.path().join("missing-offer"))
+            .unwrap()
+            .unwrap();
         assert!(missing.by_owner.is_empty());
         assert!(missing.contextual_native_availability.is_empty());
         std::fs::write(&graph_path, b"tampered").unwrap();
-        let tampered = select(&producer, &include, &root.path().join("tampered-offer")).unwrap();
+        let tampered = select_configured(&producer, &include, &root.path().join("tampered-offer"))
+            .unwrap()
+            .unwrap();
         assert!(tampered.by_owner.is_empty());
         assert!(tampered.contextual_native_availability.is_empty());
         std::fs::write(&graph_path, graph_bytes).unwrap();
-        let restored = select(&producer, &include, &root.path().join("restored-offer")).unwrap();
+        let restored = select_configured(&producer, &include, &root.path().join("restored-offer"))
+            .unwrap()
+            .unwrap();
         assert_eq!(restored.by_owner.len(), 1);
         let restored =
             &restored.by_owner[&(selected_owner.unit.clone(), selected_owner.module.clone())];
@@ -35524,7 +35534,8 @@ None,
             prior.push(current.clone());
             if nonempty {
                 use crate::module_candidates::{
-                    prepare_publication, publish_prepared, select, CandidateVersionOrigin,
+                    prepare_publication, publish_prepared, select_configured,
+                    CandidateVersionOrigin,
                 };
                 unsafe {
                     std::env::set_var("TIDEPOOL_COMPILE_CACHE_DIR", directory.join("cache"));
@@ -35542,7 +35553,9 @@ None,
                 );
                 publish_prepared(publication).unwrap();
                 let candidate =
-                    select(&producer, &include, &directory.join("cached-offer")).unwrap();
+                    select_configured(&producer, &include, &directory.join("cached-offer"))
+                        .unwrap()
+                        .unwrap();
                 let bundle = &candidate.by_owner[&("main".into(), "Fresh".into())];
                 assert_eq!(bundle.owner, owner);
                 let cached_support = current_support
