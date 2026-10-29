@@ -425,6 +425,9 @@ fn driver_sources_use_run_captured_libraries() {
     );
     let selected =
         crate::exomonad::workspace::FrozenWorkspace::capture(project.path(), run.path()).unwrap();
+    crate::exomonad::source::SourceLayer::new(run.path())
+        .ensure_active(&selected)
+        .unwrap();
     let sources = driver_sources(
         Path::new("unused-live-actors"),
         Some(&selected),
@@ -482,6 +485,9 @@ fn driver_sources_keep_policy_private_and_preserve_explicit_public_modules() {
                 .unwrap();
         assert!(selected.provides_module("ConfiguredSpec"));
         assert!(selected.provides_module("AgentSpec"));
+        crate::exomonad::source::SourceLayer::new(run.path())
+            .ensure_active(&selected)
+            .unwrap();
         let sources = driver_sources(
             Path::new("unused-live-actors"),
             Some(&selected),
@@ -538,6 +544,9 @@ fn runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec
     let invalid =
         crate::exomonad::workspace::FrozenWorkspace::capture(project.path(), invalid_run.path())
             .unwrap();
+    crate::exomonad::source::SourceLayer::new(invalid_run.path())
+        .ensure_active(&invalid)
+        .unwrap();
     let bootstrap = tidepool_testing::with_settlement(|settlement| {
         compile_driver(
             Path::new("unused-live-actors"),

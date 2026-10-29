@@ -19,12 +19,21 @@ The first entrypoint failure exposed Buck moving a path-bound compiler record;
 the owning action now has a fixed local output and cannot upload those records
 to a cross-checkout cache. Strict verification is unchanged. The first host test
 harness compile exposed stale test callers; their repairs are integrated but
-the selected sixteen controls have not yet executed. The actual Persona source
+the selected sixteen controls executed: fifteen passed, and one direct compiler
+fixture failed because it had captured source without publishing the accepted
+source layer. After repairing that fixture and two analogous callers, three of
+four focused controls passed; the native bootstrap control now reaches compilation
+and requires an owned package-service profile. Its runner-resource migration is
+pending. The lost-publication refusal oracle passes unchanged. The actual Persona source
 check reached compiler admission and exposed the next production composition gap:
 the launcher uses direct/raw daemon endpoints, while the rooted declaration requires
 the existing owned service's acquisition and readiness association. Fresh source
 publication before workspace checking is repaired at d1a965e885. The owned service
-integration is in progress; no live workflow pass is established. The accepted cleanup
+integration is in progress. A diagnostic using the actual production host beneath
+the existing finite compiler owner compiled Persona's source and all selected
+AgentSpec profiles, with action/daemon exit 0, worker/socket retirement and source
+release confirmed. This does not qualify the public CLI dispatch or live actor
+workflow. The accepted cleanup
 candidates are integrated. Their source-specific checks remain distinct from hosted release
 acceptance. New cleanup expansion is stopped while the delivery blockers below
 are resolved.
@@ -40,7 +49,7 @@ are resolved.
 | Paired installed-program facts | Accepted 1c3defc765 + 9f339fd8d5 integrated as 4bc9fbdbb0 + c1a61ae15e | Runtime library/test compilation and three actual candidate controls pass; exact-case compiler declaration verified. Integrated consumer checks remain pending; no full zero-root or support graph-equivalence claim |
 | Named standing Tools output | Separate bounded reporting follow-up open | Generic Kernel failure still drops retained output; independent machine fencing is unchanged. No global output-preservation claim |
 | Earlier joined foundations | Fused start, C/D1 normal shutdown, realm reconciliation, canonical registry and OwnedCheckout | Their source-specific receipts below remain valid within scope; they do not qualify this HEAD or substitute for current hosted checks |
-| Source-only startup and retained run | Integrated through d1a965e885 | Production local runtime builds; actual published-wrapper control passed 1/1 at 9590b580cc. Fresh capture/strict reopen and final-path run input retention are implemented. Selected host controls await execution after test-caller repairs. Actual source check refuses a direct endpoint without rooted service association; owned service launch/stop integration is in progress. Persona launch/restart remains unqualified |
+| Source-only startup and retained run | Integrated through d1a965e885 | Production local runtime builds; actual published-wrapper control passed 1/1 at 9590b580cc. Fresh capture/strict reopen and final-path run input retention are implemented. Host controls executed 15 passed/1 failed; missing accepted-source fixture setup is being repaired without weakening strict reopen. Actual source check refuses a direct endpoint without rooted service association; owned service launch/stop integration is in progress. Persona launch/restart remains unqualified |
 | Local core qualification | Not accepted | Same-SHA local CLI/core histories, scoped joined audit and actual Persona DeepSeek Flash/high coding run with memory/helper/shell/reload/restart required; portable frozen bundle deferred |
 
 The [joined cleanup evidence](/srv/swarm/evidence/inanna/g3-three-cleanups-joined-20261028)
