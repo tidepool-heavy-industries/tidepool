@@ -4549,6 +4549,8 @@ mod tests {
                 .is_none_or(|source| invocation.request().cell_source() == Some(source))
             {
                 self.owned_successor_gate.clone()
+            } else {
+                None
             };
             let successor_panics = self.owned_successor_panics;
             let actor = context.identity;

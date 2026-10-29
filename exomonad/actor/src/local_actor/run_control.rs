@@ -15,14 +15,14 @@ pub(crate) use startup::{
 };
 mod generation;
 #[cfg(test)]
-pub(crate) use generation::assert_confirmed_publication_notifies_once;
-#[cfg(test)]
-pub(crate) use generation::assert_source_registration_retirement_projection;
-#[cfg(test)]
 pub(crate) use generation::GenerationCompilerOwner;
 pub(crate) use generation::GenerationPopulation;
 #[cfg(test)]
 pub(crate) use generation::GenerationRetirementNativeControl;
+#[cfg(test)]
+pub(crate) use generation::{
+    assert_confirmed_publication_notifies_once, assert_source_registration_retirement_projection,
+};
 pub(crate) use generation::{CommittedGenerationSupersession, InitialGenerationPublicationError};
 #[cfg(test)]
 pub(crate) use generation::{

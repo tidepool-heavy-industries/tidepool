@@ -166,15 +166,6 @@ impl CapturedSourceRegistration {
     pub(crate) fn resume_deferred(&self) -> SourceRedispatchOutcome {
         resume_slot(&self.slot)
     }
-    #[cfg(test)]
-    pub(super) fn resume_deferred_after_source_observation(
-        &self,
-        observe: impl FnOnce(),
-    ) -> SourceRegistrationObservation {
-        let _ = resume_slot_observed(&self.slot, observe);
-        self.observation()
-    }
-
     /// Drop only this registration and settle each retained logical input once.
     pub(crate) fn close(&self) -> SourceRegistrationObservation {
         let source = match &*self.slot.state.lock() {
@@ -356,21 +347,6 @@ impl SourceSlots {
                     dependency: relation,
                     cutoff: dependency.clone(),
                 })
-            })
-            .collect()
-    }
-    pub(super) fn claim_sources(
-        &self,
-    ) -> Result<
-        Vec<crate::resident_workbench::generation_admission::SourceClaim>,
-        crate::resident_workbench::generation_admission::GenerationAdmissionError,
-    > {
-        self.bindings()
-            .into_iter()
-            .flatten()
-            .map(|source| {
-                source.execution.source_dependency().source_lease()?;
-                source.execution.source_dependency().claim()
             })
             .collect()
     }

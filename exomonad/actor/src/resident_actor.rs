@@ -30,7 +30,11 @@ mod drain_wait;
 mod forest_shutdown_tests;
 pub(crate) mod forms;
 mod generation_inventory;
+#[cfg(test)]
+mod retirement_controls_tests;
 pub(crate) mod source_slots;
+#[cfg(test)]
+mod source_slots_tests;
 #[cfg(test)]
 pub(crate) use generation_inventory::assert_owner_observation_contract;
 pub(crate) use generation_inventory::{GenerationWorkObservations, ResidentGenerationInventory};
@@ -10137,7 +10141,6 @@ where
                                 &boundary,
                                 ResidentActorBoundary::Form { .. }
                                     | ResidentActorBoundary::Start(_)
-                                    | ResidentActorBoundary::Replace { .. }
                                     | ResidentActorBoundary::Outbound(_)
                                     | ResidentActorBoundary::RequestReservation(_)
                                     | ResidentActorBoundary::RegisterReplyTool { .. }

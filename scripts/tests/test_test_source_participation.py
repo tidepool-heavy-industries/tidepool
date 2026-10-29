@@ -58,7 +58,6 @@ class DepInfoTests(unittest.TestCase):
             "exomonad/actor/src/request/fixtures/request-signature-progress.hs",
             "exomonad/actor/src/request/fixtures/result-receiver.hs",
             "exomonad/actor/src/request/fixtures/result-request.hs",
-            "exomonad/actor/src/resident_workbench/replacement_inputs.hs",
             "exomonad/actor/src/fixtures/prepared-instance-agent-spec.hs",
             "exomonad/actor/src/fixtures/prepared-instance-provider.hs",
             "exomonad/actor/src/fixtures/request-alias-borrow.hs",

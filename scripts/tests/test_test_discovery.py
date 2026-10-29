@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("test_source_ownership", SCRIPTS / "test_source_ownership.py")
@@ -11,6 +12,22 @@ spec.loader.exec_module(finder)
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_deleted_owned_source_is_rejected_before_compilation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = root / "src/control.rs"
+            module.parent.mkdir()
+            metadata = {"workspace_members": ["component"], "packages": [{
+                "id": "component", "name": "component",
+                "manifest_path": str(root / "Cargo.toml"), "targets": []}]}
+            with patch.dict(finder.TEST_ONLY_SOURCES, {"component": frozenset({"src/control.rs"})}):
+                self.assertEqual(finder.registration_errors(metadata, root), [
+                    "component: registered test-only source is missing: src/control.rs"])
+                module.write_text("#[test] fn control() {}\n")
+                self.assertEqual(finder.registration_errors(metadata, root), [])
+                module.unlink()
+                self.assertEqual(len(finder.registration_errors(metadata, root)), 1)
+
     def test_nested_suite_registration_refuses_unowned_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -80,6 +80,8 @@ TEST_ONLY_MODULES = _ownership_table("modules", (
         'exomonad/actor/src/request/sequence_tests.rs',
         'exomonad/actor/src/request/test_support.rs',
         'exomonad/actor/src/resident_actor/capture_workspace_tests.rs',
+        'exomonad/actor/src/resident_actor/source_slots_tests.rs',
+        'exomonad/actor/src/resident_actor/retirement_controls_tests.rs',
         'exomonad/actor/src/resident_actor/checkpoint_shutdown_tests.rs',
         'exomonad/actor/src/resident_actor/forest_shutdown_tests.rs',
         'exomonad/actor/src/resident_actor/green_runtime_tests.rs',
@@ -88,7 +90,6 @@ TEST_ONLY_MODULES = _ownership_table("modules", (
         'exomonad/actor/src/resident_actor/jev_form_runtime_tests/recording.rs',
         'exomonad/actor/src/resident_actor/jev_form_runtime_tests/composed.rs',
         'exomonad/actor/src/resident_actor/owned_workbench/model_tests.rs',
-        'exomonad/actor/src/resident_actor/replacement/refusal_tests.rs',
         'exomonad/actor/src/resident_actor/scope_runtime_tests.rs',
         'exomonad/actor/src/resident_tools/cancellation_history_tests.rs',
         'exomonad/actor/src/resident_workbench/activation_preview_tests.rs',
@@ -97,7 +98,6 @@ TEST_ONLY_MODULES = _ownership_table("modules", (
         'exomonad/actor/src/resident_workbench/failure_diagnostic_tests.rs',
         'exomonad/actor/src/resident_workbench/tool_dispatch_tests.rs',
         'exomonad/actor/src/resident_workbench/display_callback_tests.rs',
-        'exomonad/actor/src/resident_workbench/replacement_input_tests.rs',
     })),
     ('tidepool-runtime', frozenset({
         'tidepool/runtime/src/retained_core_receive_tests.rs',
@@ -158,12 +158,12 @@ TEST_ONLY_FIXTURES = _ownership_table("fixtures", (
         'exomonad/actor/src/resident_actor/jev_form_runtime_tests/composed.hs',
         'exomonad/actor/src/request/fixtures/result-receiver.hs',
         'exomonad/actor/src/request/fixtures/result-request.hs',
-        'exomonad/actor/src/resident_workbench/replacement_inputs.hs',
         'exomonad/actor/src/fixtures/prepared-instance-agent-spec.hs',
         'exomonad/actor/src/fixtures/prepared-instance-provider.hs',
         'exomonad/actor/src/fixtures/request-alias-borrow.hs',
         'exomonad/actor/src/local_actor/failure_origin.hs',
         'exomonad/actor/src/resident_actor/capture_workspace_child.hs',
+        'exomonad/actor/src/resident_actor/source_slots_inputs.hs',
         'exomonad/actor/src/resident_workbench/display_callback_immediate.hs',
     })),
     ('tidepool-extract-cmd', frozenset({
@@ -427,7 +427,7 @@ def integration_target_sources(targets):
     return result, unknown
 
 
-def registration_errors(metadata, _root):
+def registration_errors(metadata, root):
     """Report missing suite roots, unresolved modules, and orphan test files."""
     from pathlib import Path
     errors = []
@@ -435,6 +435,9 @@ def registration_errors(metadata, _root):
     for package in metadata["packages"]:
         if package["id"] not in members:
             continue
+        for source in sorted(TEST_ONLY_SOURCES.get(package["name"], ())):
+            if not (Path(root) / source).is_file():
+                errors.append(f"{package['name']}: registered test-only source is missing: {source}")
         package_root = Path(package["manifest_path"]).parent
         tests = package_root / "tests"
         if not (tests / "suites").is_dir():

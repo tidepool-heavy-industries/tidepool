@@ -1009,9 +1009,6 @@ pub(super) fn handle(
 fn owner_observation_refusal(state: &LifecycleState) -> Option<ActorPublicOwnerRefusal> {
     // Closing does not establish that previously owned work settled. Preserve
     // uncertainty before classifying an otherwise confirmed retirement.
-    if let Some(detail) = &state.transfer.unconfirmed {
-        return Some(ActorPublicOwnerRefusal::Unsettled(detail.clone()));
-    }
     if let super::NativeSettlement::NeedsAttention(detail) = &state.native_settlement {
         return Some(ActorPublicOwnerRefusal::Unsettled(detail.clone()));
     }

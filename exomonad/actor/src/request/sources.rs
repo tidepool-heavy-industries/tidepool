@@ -305,9 +305,6 @@ impl ActorSourceConnections {
         self.recipient.send(delivery)
     }
 
-    pub(crate) fn destination(&self) -> crate::LifecycleHandle {
-        (*self.recipient.0).clone()
-    }
 }
 
 impl Drop for ActorSourceConnections {

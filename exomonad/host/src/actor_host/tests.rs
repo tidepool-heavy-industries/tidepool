@@ -2471,33 +2471,31 @@ async fn stateful_handler_failure_after_effect_retires_without_replay() {
         assert_eq!(item["status"], "committed", "{setup:?}");
     }
     assert_eq!(test_campaign::committed_display_text(&setup), "True");
+    let server = campaign.forest.inspect_host_graph().await.unwrap().into_iter()
+        .find(|node| node.label == "retained-state").unwrap();
     let failed =
         dispatch_haskell_script(root.as_ref(), "cast server (Counter (-1) (const ()))").await;
     assert_eq!(failed["status"], "committed", "{failed:?}");
-    let notice = campaign
-        .next_deployment(
-            "stateful-handler failure notice",
-            Duration::from_secs(120),
-            |event| match event {
-                LocalResidentDeployment::NotificationSend(command) => Ok(command),
-                other => Err(other),
-            },
-        )
-        .await;
-    assert_eq!(notice.target(), campaign.actor.identity());
-    assert!(
-        notice.message().contains("handler-probe"),
-        "{}",
-        notice.message()
-    );
+    let retired = campaign.next_deployment(
+        "failed stateful actor retirement", Duration::from_secs(120),
+        |event| match event {
+            LocalResidentDeployment::Retired { actor, terminal } if actor == server.actor => Ok(terminal),
+            other => Err(other),
+        }).await;
+    assert_eq!(retired.kind, exomonad_actor::ActorExitKind::Failed);
+    assert!(retired.summary.contains("handler-probe"), "{retired:?}");
     let finished = campaign.drive_actor_output(&store, dispatch_haskell_script(root.as_ref(),
         "failedExit <- awaitExit server\neffects <- call sink (Counter 0 id)\ndisplay (case failedExit of { Failed _ -> effects == 1; _ -> False })")).await;
     assert_eq!(finished["status"], "committed", "{finished:?}");
     assert_eq!(test_campaign::committed_display_text(&finished), "True");
     let rejected = dispatch_haskell_script_result(root.as_ref(), "call server (Counter 0 id)").await;
     assert!(rejected.is_err(), "retired actor refuses new input: {rejected:?}");
-    campaign.assert_no_deployment("duplicate failure notice", |event| {
-        matches!(event, LocalResidentDeployment::NotificationSend(_))
+    let still_available = campaign.drive_actor_output(&store, dispatch_haskell_script(root.as_ref(),
+        "effectsAfter <- call sink (Counter 0 id)\ndisplay (effectsAfter == 1)")).await;
+    assert_eq!(still_available["status"], "committed", "{still_available:?}");
+    assert_eq!(test_campaign::committed_display_text(&still_available), "True");
+    campaign.assert_no_deployment("duplicate failed retirement", |event| {
+        matches!(event, LocalResidentDeployment::Retired { actor, .. } if *actor == server.actor)
     });
 })).await;
 }
