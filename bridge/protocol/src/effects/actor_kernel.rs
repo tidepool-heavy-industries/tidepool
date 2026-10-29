@@ -32,7 +32,6 @@ fn actor_lifecycle() -> TypeDef {
                     fields: VariantFields::Positional(Vec::new()),
                     doc: &[],
                 },
-                text("ActorPaused"),
                 text("ActorFinished"),
                 text("ActorFailed"),
                 text("ActorCancelled"),

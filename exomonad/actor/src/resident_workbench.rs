@@ -31,8 +31,6 @@ pub(crate) mod compiler_query;
 #[cfg(test)]
 mod display_callback_tests;
 pub(crate) mod generation_admission;
-#[cfg(test)]
-mod replacement_input_tests;
 pub(crate) mod request;
 mod structured_introspection;
 pub(crate) mod to_haskell;
@@ -6887,10 +6885,6 @@ pub(crate) enum ResidentActorBoundary {
         continuation: ResidentHole,
         request: crate::generated::commands::CommandsReq,
     },
-    Replace {
-        target: crate::ActorRef,
-        candidate: crate::ResidentActorStart,
-    },
     Drain {
         continuation: ResidentHole,
         target: crate::ActorRef,
@@ -6923,11 +6917,6 @@ pub(crate) enum ResidentActorBoundary {
     Wait(ResidentWaitRequest),
     Poll(crate::wait::ResidentPollRequest),
     Receive(InstalledReceiver),
-    Checkpoint {
-        continuation: ResidentHole,
-        site: u64,
-        value: RootCustody,
-    },
     ToolAwait(crate::resident_tools::ResidentToolAwait),
     ToolReply(crate::resident_tools::ResidentToolReply),
     AgentSession(crate::ResidentInteractiveSession),
@@ -7177,7 +7166,6 @@ impl ResidentActorBoundary {
                 "release context checkpoint"
             }
             Self::Start(_) => "startActor",
-            Self::Replace { .. } => "replaceActor",
             Self::ReplaceSpec { .. } => "replaceSpec",
             Self::Outbound(ResidentOutbound::Call { .. }) => "call",
             Self::Outbound(ResidentOutbound::TryCall { .. }) => "tryCall",
@@ -7187,7 +7175,6 @@ impl ResidentActorBoundary {
             Self::Wait(_) => "awaitExit",
             Self::Poll(_) => "pollExit",
             Self::Receive(_) => "receive",
-            Self::Checkpoint { .. } => "state checkpoint",
             Self::ToolAwait(_) => "agent tool await",
             Self::ToolReply(_) => "agent tool reply",
             Self::AgentSession(_) => "agent session",
@@ -7240,12 +7227,6 @@ impl ResidentActorBoundary {
             Self::WatchRelease(_) => "release watch observation",
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum BoundaryCapture {
-    Execution,
-    Replacement,
 }
 
 #[derive(Clone, Copy)]
@@ -7492,7 +7473,6 @@ impl ResidentRequest {
             Self::Actor(crate::generated::actor::ActorReq::ActorCastWith(..)) => "cast",
             Self::Actor(crate::generated::actor::ActorReq::ActorTryCastWith(..)) => "tryCast",
             Self::Actor(crate::generated::actor::ActorReq::ActorDrainWith(..)) => "drainActor",
-            Self::Actor(crate::generated::actor::ActorReq::ActorReplaceWith(..)) => "replaceActor",
             Self::ActorKernel(
                 crate::generated::actor_kernel::ActorKernelReq::ActorInstallShutdownWith(..),
             ) => "installShutdown",
@@ -7553,9 +7533,6 @@ impl ResidentRequest {
             | Self::ActorLocal(
                 crate::generated::actor_local::ActorLocalReq::ActorReceiveStatefulWith(..),
             ) => "receive",
-            Self::ActorLocal(
-                crate::generated::actor_local::ActorLocalReq::ActorCheckpointWith(..),
-            ) => "state checkpoint",
             Self::AgentTools(
                 crate::generated::agent_tools::AgentToolsReq::AgentToolsInstallWith(..),
             ) => "agent tool installation",
@@ -7695,7 +7672,7 @@ impl<H, O> ResidentActorRunner<H, O> {
     /// Whether this host can give a launch its own dedicated machine at
     /// all: both [`Self::with_child_session_factory`] and
     /// [`Self::with_child_bootstrap_program`] were installed.
-    /// `try_start_child`/`replacement.rs`'s matching resolution consult
+    /// `try_start_child`'s placement resolution consults
     /// this before calling [`Self::provision_child_session`], so a host
     /// that never opted into per-actor machines (most test harnesses
     /// included) still runs every launch on the session that admitted it,
@@ -7759,7 +7736,7 @@ impl<H, O> ResidentActorRunner<H, O> {
     /// [`Self::spawn_child_session`], but the one runtime-owned operation
     /// that gives an eligible `SelectedContext` launch a genuinely running
     /// machine of its own (`crate::start::child_session_eligibility`;
-    /// called by `try_start_child`/`replacement.rs`'s matching resolution
+    /// called by `try_start_child`'s matching resolution
     /// once the checkout that captured the launch has long since been
     /// released): construct the private session, bootstrap it (install the
     /// same compiled program the root itself bootstrapped with — required
@@ -14008,27 +13985,6 @@ where
         outcome: ResidentOutcome,
         actor_realm: RealmId,
     ) -> Result<ResidentActorBoundary, ResidentActorWorkbenchError> {
-        self.capture_boundary_mode(context, outcome, actor_realm, BoundaryCapture::Execution)
-            .await
-    }
-
-    pub(crate) async fn capture_replacement_boundary(
-        &self,
-        context: crate::ActorSessionContext,
-        outcome: ResidentOutcome,
-        actor_realm: RealmId,
-    ) -> Result<ResidentActorBoundary, ResidentActorWorkbenchError> {
-        self.capture_boundary_mode(context, outcome, actor_realm, BoundaryCapture::Replacement)
-            .await
-    }
-
-    async fn capture_boundary_mode(
-        &self,
-        context: crate::ActorSessionContext,
-        outcome: ResidentOutcome,
-        actor_realm: RealmId,
-        mode: BoundaryCapture,
-    ) -> Result<ResidentActorBoundary, ResidentActorWorkbenchError> {
         let (hole, request) = match outcome {
             ResidentOutcome::Completed { .. }
             | ResidentOutcome::BindingsCommitted { .. }
@@ -14036,16 +13992,6 @@ where
                 return Ok(ResidentActorBoundary::Completed);
             }
             ResidentOutcome::Deferred { hole, work, .. } => {
-                if matches!(mode, BoundaryCapture::Replacement) {
-                    let reason = "replacement staging cannot execute external effects".to_owned();
-                    let (_, consumed) = self.abort_live(context, hole, reason.clone()).await;
-                    if !consumed {
-                        return Err(ResidentActorWorkbenchError::ActorProtocol(
-                            "replacement external effect could not be retired".into(),
-                        ));
-                    }
-                    return Err(ResidentActorWorkbenchError::ActorProtocol(reason));
-                }
                 return Ok(ResidentActorBoundary::External {
                     continuation: hole,
                     work,
@@ -14058,17 +14004,6 @@ where
         self.access
             .with_continuation_machine(context, move |session, context, source, settlement| {
                 let decoded = ResidentRequest::decode(&request, session.data_con_table())?;
-                if matches!(mode, BoundaryCapture::Replacement)
-                    && !matches!(&decoded, ResidentRequest::ActorLocal(
-                        crate::generated::actor_local::ActorLocalReq::ActorCheckpointWith(..)
-                        | crate::generated::actor_local::ActorLocalReq::ActorReceiveWith(..)
-                        | crate::generated::actor_local::ActorLocalReq::ActorReceiveStatefulWith(..)
-                    ))
-                {
-                    return Err(ResidentActorWorkbenchError::ActorProtocol(format!(
-                        "replacement staging cannot execute `{}`", decoded.operation()
-                    )));
-                }
                 if let ResidentRequest::ActorLocal(local) = &decoded {
                     if let Some((owner, target)) = attached_source_target(local)? {
                         let entry = session.live_payload_handle_owned_by(
@@ -14443,19 +14378,6 @@ where
                         OutboundKind::TryCast,
                         actor_realm,
                     ),
-                    ResidentRequest::Actor(crate::generated::actor::ActorReq::ActorReplaceWith(target, ..)) => {
-                        let target = crate::wait::decode_address(target.0, target.1)?;
-                        let table = session.data_con_table().clone();
-                        crate::ResidentActorStart::capture(
-                            session,
-                            hole,
-                            &request,
-                            &table,
-                            context,
-                            &source.base_include, settlement)
-                        .map(|candidate| ResidentActorBoundary::Replace { target, candidate })
-                        .map_err(ResidentActorWorkbenchError::StartCapture)
-                    }
                     ResidentRequest::Actor(crate::generated::actor::ActorReq::ActorDrainWith(target)) => {
                         Ok(ResidentActorBoundary::Drain {
                             continuation: hole,
@@ -14488,33 +14410,10 @@ where
                         Ok(ResidentActorBoundary::ActorLocalContext(hole)),
                     ResidentRequest::ActorLocal(
                         crate::generated::actor_local::ActorLocalReq::ActorReceiveWith(site, _),
-                    )
-                    | ResidentRequest::ActorLocal(
-                        crate::generated::actor_local::ActorLocalReq::ActorReceiveStatefulWith(site, _),
-                    ) => capture_receiver_boundary(session, hole, site, actor_realm),
+                    ) => capture_receiver_boundary(session, hole, site, actor_realm, crate::mailbox::ReceiverMode::Message),
                     ResidentRequest::ActorLocal(
-                        crate::generated::actor_local::ActorLocalReq::ActorCheckpointWith(site, _),
-                    ) => {
-                        let site = u64::try_from(site).map_err(|_| {
-                            ResidentActorWorkbenchError::ActorProtocol("negative checkpoint site".into())
-                        })?;
-                        if session.parked_realm(&hole) != Some(actor_realm) {
-                            return Err(ResidentActorWorkbenchError::ActorProtocol(
-                                "checkpoint escaped its actor program".into(),
-                            ));
-                        }
-                        let value = session
-                            .live_payload_handle_owned_by(hole.cont_id(), actor_realm)
-                            ?
-                            .ok_or_else(|| ResidentActorWorkbenchError::ActorProtocol(
-                                "checkpoint carried no state".into(),
-                            ))?;
-                        Ok(ResidentActorBoundary::Checkpoint {
-                            continuation: hole,
-                            site,
-                            value,
-                        })
-                    }
+                        crate::generated::actor_local::ActorLocalReq::ActorReceiveStatefulWith(site, _),
+                    ) => capture_receiver_boundary(session, hole, site, actor_realm, crate::mailbox::ReceiverMode::Stateful),
                     ResidentRequest::ActorLocal(
                         crate::generated::actor_local::ActorLocalReq::ActorLocalAttachProgressSourceWith(..)
                         | crate::generated::actor_local::ActorLocalReq::ActorLocalAttachSettlementSourceWith(..)
@@ -15217,9 +15116,6 @@ where
                     .with_compiler_machine(context.clone(), move |session, _, _, settlement| {
                         let value = match event {
                             crate::ActorLifecycle::Live => LifecycleAnswer::Live,
-                            crate::ActorLifecycle::Paused(detail) => {
-                                LifecycleAnswer::Paused(detail)
-                            }
                             crate::ActorLifecycle::Exited(terminal) => {
                                 LifecycleAnswer::Exited(terminal)
                             }
@@ -16504,33 +16400,6 @@ where
             .await
     }
 
-    /// Stage the caller's replacement entry and the predecessor's borrowed
-    /// checkpoint in the resolved successor placement. Their issuing sessions
-    /// remain independent, including when the successor shares either machine.
-    pub(crate) async fn prepare_replacement_inputs(
-        &self,
-        context: crate::ActorSessionContext,
-        entry: crate::MailboxValue,
-        predecessor: tidepool_repr::SessionId,
-        checkpoint: Arc<RootCustody>,
-    ) -> Result<(RootCustody, Arc<RootCustody>), ResidentActorWorkbenchError> {
-        let destination = context.placement.session;
-        let owner = context.placement.resource_scope;
-        let entry = self
-            .transfer_mailbox_value(context, entry, destination, owner)
-            .await?
-            .into_custody();
-        let checkpoint = if predecessor == destination {
-            checkpoint
-        } else {
-            Arc::new(
-                self.import_shared_custody(checkpoint, predecessor, destination, owner)
-                    .await?,
-            )
-        };
-        Ok((entry, checkpoint))
-    }
-
     /// Move a rooted value from one resident session's machine to another,
     /// owned by `owner` on the destination. Decomposes through
     /// [`crate::MailboxValue::into_transfer`] first -- a `Runtime` custody
@@ -17084,6 +16953,7 @@ fn capture_receiver_boundary<H, O>(
     hole: ResidentHole,
     site: i64,
     actor_realm: RealmId,
+    mode: crate::mailbox::ReceiverMode,
 ) -> Result<ResidentActorBoundary, ResidentActorWorkbenchError>
 where
     H: DispatchEffect<O> + Send,
@@ -17108,6 +16978,7 @@ where
         })?;
     Ok(ResidentActorBoundary::Receive(InstalledReceiver {
         site,
+        mode,
         continuation: hole,
         handler: Arc::new(handler),
     }))

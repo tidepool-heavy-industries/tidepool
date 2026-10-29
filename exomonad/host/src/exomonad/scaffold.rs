@@ -65,7 +65,7 @@ checks = [
   "Project.RebaseRouterChecks.facts",
   "Project.FieldNotesChecks.policy",
   "Project.ReviewFlowChecks.lateCandidate",
-  "Project.ReviewFlowChecks.replacement",
+  "Project.ReviewFlowChecks.reviewerProgress",
   "Project.ReviewFlowChecks.sourcePreflight",
   "Project.ReviewFlowChecks.emptyFindings",
   "Project.CheckedReviewChecks.selectionMismatch",

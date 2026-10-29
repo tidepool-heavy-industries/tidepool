@@ -13,16 +13,14 @@ collector <- startActor collectorDefinition []
 first <- call collector (ReadLifecycle id)
 display (first == [ActorLive])
 -- STAGE --
-collector2 <- replaceActor collector collectorDefinition
--- STAGE --
 drainActor worker
 workerExit <- awaitExit worker
-events <- call collector2 (ReadLifecycle id)
+events <- call collector (ReadLifecycle id)
 display (case events of { [ActorLive, ActorFinished _] -> True; _ -> False })
 -- STAGE --
 late <- startActor collectorDefinition []
 lateEvents <- call late (ReadLifecycle id)
 display (case lateEvents of { [ActorFinished _] -> True; _ -> False })
 -- STAGE --
-drainActor collector2
+drainActor collector
 drainActor late

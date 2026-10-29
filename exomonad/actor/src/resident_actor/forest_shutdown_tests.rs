@@ -1274,7 +1274,7 @@ async fn host_stop_interrupts_live_incarnation_without_replacing_explicit_retire
 }
 
 #[tokio::test]
-async fn host_graph_retains_paused_owner_lifecycle_and_recorded_exit() {
+async fn host_graph_retains_live_owner_lifecycle_and_recorded_exit() {
     let fixture = Fixture::new().await;
     let forest = &fixture.forest;
     let placement = forest
@@ -1305,21 +1305,6 @@ async fn host_graph_retains_paused_owner_lifecycle_and_recorded_exit() {
         snapshot().await.lifecycle,
         Some(crate::ActorLifecycle::Live)
     );
-    // The graph reads the same retained owner used by failed handler publication.
-    actor
-        .terminal()
-        .publish_paused("retained handler input".into());
-    let paused = snapshot().await;
-    assert_eq!(
-        paused.lifecycle,
-        Some(crate::ActorLifecycle::Paused(
-            "retained handler input".into()
-        ))
-    );
-    assert!(paused.terminal().is_none());
-    let encoded = serde_json::to_value(&paused).unwrap();
-    assert_eq!(encoded["lifecycle"]["Paused"], "retained handler input");
-    assert!(encoded.get("terminal").is_none());
     let terminal = ActorTerminal::new(ActorExitKind::Cancelled, "test finished");
     actor.shutdown(terminal.clone()).await.unwrap();
     task.await.unwrap();

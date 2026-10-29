@@ -48,9 +48,6 @@ module Tidepool.Actor
   , call
   , cast
   , drainActor
-  , replaceActor
-  , replaceActorSited
-  , replaceActorWithSite
   , receive
   , serve
   , ActorExit (..)
@@ -169,49 +166,6 @@ startUnitActorSited
   -> ActorDefinition startup api exit -> startup -> Eff effs (ActorRef api exit)
 startUnitActorSited = startActorWithSite
 
--- | Replace a stateful handler using its committed state. The runtime retains
--- queued inputs and source positions; initialization is never rerun.
-{-# OPAQUE replaceActor #-}
-replaceActor
-  :: forall state protocol effs. Member Actor effs
-  => ActorRef protocol state
-  -> ActorDefinition state protocol state
-  -> Eff effs (ActorRef protocol state)
-replaceActor = replaceActorSited (error "replaceActor: extractor must assign a typed site")
-
-{-# OPAQUE replaceActorSited #-}
-replaceActorSited
-  :: forall state protocol effs. Member Actor effs
-  => RequestSite '[state] (ActorRef protocol state)
-  -> ActorRef protocol state -> ActorDefinition state protocol state -> Eff effs (ActorRef protocol state)
-replaceActorSited = replaceActorWithSite
-
-{-# OPAQUE replaceActorWithSite #-}
-replaceActorWithSite
-  :: forall state protocol reply effs. Member Actor effs
-  => RequestSite '[state] reply
-  -> ActorRef protocol state -> ActorDefinition state protocol state -> Eff effs (ActorRef protocol state)
-replaceActorWithSite site (ActorRef previousId previousIncarnation) definition@ActorDefinitionInternal
-  { internalLabel = actorLabel
-  , internalEffectProfile = profile
-  , internalOnShutdown = shutdownAction
-  , internalReplacement = replacement
-  } = case replacement of
-    Nothing -> error "replaceActor requires a stateful definition"
-    Just install -> do
-      let shutdownEntry reasonCode =
-            raiseKernel (shutdownAction (decodeShutdownReason reasonCode))
-          entry committed = do
-            send (ActorInstallShutdownWith 0 shutdownEntry)
-            mapM_ installSource (actorSources definition)
-            send ActorReadyWith
-            result <- raiseKernel (install committed)
-            send (ActorPublishExitWith result site)
-      (actorId, incarnation) <- send (ActorReplaceWith
-        (previousId, previousIncarnation) site entry actorLabel (profileCode profile)
-        (toJSON (modelPermissionRequests (actorModelPermissions definition))))
-      pure (ActorRef actorId incarnation)
-
 decodeShutdownReason :: Int -> ShutdownReason
 decodeShutdownReason 0 = ShutdownCompleted
 decodeShutdownReason 1 = ShutdownFailed
@@ -258,11 +212,8 @@ cast (ActorRef actorId incarnation) request =
 
 -- | Close an owned stateful actor's sources and mailbox and request completion
 -- of accepted messages. Returns after admission closes; 'awaitExit' observes
--- the final state. A paused handler needs repair before draining. Once a
--- drain has been requested, a handler failure ends the actor as 'Failed'
--- instead of pausing it: draining means "finish what you accepted, then
--- exit", and a caller who wants a failure to pause for replacement must
--- replace before draining.
+-- the final state. A handler failure ends the actor as 'Failed'; accepted
+-- external effects are not replayed.
 drainActor
   :: Member Actor effs
   => ActorRef protocol state
@@ -330,7 +281,7 @@ serveSited site state step =
   receiveSited @state site (step state) >>= \next -> serveSited site next step
 
 -- | Define a mailbox actor with retained state. Each successful message commits
--- its reply and next state together; a failed handler pauses for replacement.
+-- its reply and next state together; a failed handler retires the actor.
 stateful
   :: Member (ActorLocal protocol) effs
   => Text
@@ -346,7 +297,6 @@ stateful actorLabel profile step = ActorDefinitionInternal
   , internalWorkspace = Nothing
   , internalModelPermissions = noModelPermissions
   , internalSources = []
-  , internalReplacement = Just (statefulLoop step)
   }
 
 statefulLoop
@@ -356,7 +306,6 @@ statefulLoop
   -> state
   -> Eff effs state
 statefulLoop step state = do
-  send @(ActorLocal protocol) (ActorCheckpointWith 0 state)
   next <- send @(ActorLocal protocol) (ActorReceiveStatefulWith 0 kernelHandler)
   case next of
     Nothing -> pure state

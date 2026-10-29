@@ -130,25 +130,6 @@ pub fn actor_local() -> Effect {
                 errors: None,
                 handling: HandlingClass::Actor,
             },
-            Verb {
-                ctor: "ActorCheckpointWith",
-                method: "actor_checkpoint_with",
-                args: vec![
-                    Arg {
-                        name: "site",
-                        ty: HsType::Int,
-                        rust: RustBinding::Derived,
-                    },
-                    Arg {
-                        name: "state",
-                        ty: HsType::Var("state"),
-                        rust: RustBinding::HaskellValue,
-                    },
-                ],
-                ret: HsType::Unit,
-                errors: None,
-                handling: HandlingClass::Actor,
-            },
         ],
         helpers: Vec::new(),
         polymorphism: Polymorphism::None,

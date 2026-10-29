@@ -63,12 +63,12 @@ fn typed_self_event_sink_compiles_against_generated_actor_local_effect() {
 }
 
 #[tokio::test]
-async fn attached_lifecycle_event_uses_successor_handler_and_actor_cleans_up() {
+async fn attached_lifecycle_event_uses_handler_and_actor_cleans_up() {
     run_record_case(include_str!("record_dynamic_sources/run.hs"), 811).await;
 }
 
 #[tokio::test]
-async fn failed_handler_retains_attached_source_through_replacement() {
+async fn failed_handler_retires_with_attached_source() {
     run_record_case(
         include_str!("record_dynamic_sources/run_failed_handler.hs"),
         812,

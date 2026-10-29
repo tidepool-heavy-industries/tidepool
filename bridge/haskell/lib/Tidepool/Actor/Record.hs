@@ -29,7 +29,7 @@ module Tidepool.Actor.Record
   , Send, Request, EventHandler, EventSource, EventSink, AttachmentError (..)
   , on, progress, progressSited, settlement, settlementSited, lifecycle, command, attach
   , get, gets, put, modify'
-  , start, startSited, client, send, trySend, call, finish, finishSited, replace, replaceSited
+  , start, startSited, client, send, trySend, call, finish, finishSited
   , definition, withWorkspace, withModelPermissions
   , self, sender, ActorInputOrigin (..)
   , LocalEffects, Forwarding, forwardResult, forwardResultSited, forwardingExit
@@ -123,9 +123,9 @@ data AttachmentError
   | AttachmentPartial Int Text
   deriving (Show, Eq)
 
--- | Each successful connection remains installed through handler failure and
--- actor replacement. A composite source reports how many connections were
--- installed if a later component is refused.
+-- | Each successful connection remains installed until actor retirement.
+-- A composite source reports how many connections were installed if a later
+-- component is refused.
 attach
   :: Member (ActorLocal (Message api)) effects
   => EventSink api event -> EventSource event -> Eff effects (Either AttachmentError ())
@@ -340,7 +340,7 @@ definition
 definition label profile record = ActorSpec label profile record noModelPermissions Nothing
 
 -- | Select an opaque workspace grant for startup. Its actual access is
--- inherited by the new actor; behavior replacement keeps the existing attachment.
+-- inherited by the new actor.
 withWorkspace :: Core.WorkspaceHandle -> ActorSpec api effects -> ActorSpec api effects
 withWorkspace workspace spec = spec { specWorkspace = Just workspace }
 
@@ -428,20 +428,6 @@ finishSited :: forall exit api effects. (ActorState api ~ exit, Member Actor eff
   => RequestSite '[exit] (ActorExit exit)
   -> ActorHandle api -> Eff effects (ActorExit exit)
 finishSited site ActorHandle { actorRef = ref } = Actor.drainActor ref >> Actor.awaitExitSited site ref
-
-{-# OPAQUE replace #-}
-replace
-  :: forall exit api effects parent. (ActorState api ~ exit, Derive api effects, Member Actor parent)
-  => ActorHandle api -> ActorSpec api effects -> Eff parent (ActorHandle api)
-replace = replaceSited (error "replace: extractor must assign a typed site")
-
-{-# OPAQUE replaceSited #-}
-replaceSited
-  :: forall exit api effects parent. (ActorState api ~ exit, Derive api effects, Member Actor parent)
-  => RequestSite '[exit] (ActorHandle api)
-  -> ActorHandle api -> ActorSpec api effects -> Eff parent (ActorHandle api)
-replaceSited site ActorHandle { actorRef = ref } spec =
-  let (actor, _) = lower spec in ActorHandle <$> Actor.replaceActorWithSite site ref actor
 
 -- A settlement source publishes exactly once. This actor has no public input
 -- endpoint, so after forwarding that value there is no accepted tail to lose.

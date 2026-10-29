@@ -16,7 +16,6 @@ pub fn actor_local_decl() -> crate::EffectDecl {
             "ActorLocalAttachLifecycleSourceWith :: ((Int, Int), (Int, Int)) -> (Int -> Eff sourceEffs ()) -> ActorLocal api (Either Text ())",
             "ActorReceiveWith :: RequestSite '[] next -> (forall result. api result -> Eff handlerEffs ()) -> ActorLocal api next",
             "ActorReceiveStatefulWith :: Int -> (forall result. api result -> Eff handlerEffs ()) -> ActorLocal api (Maybe state)",
-            "ActorCheckpointWith :: Int -> state -> ActorLocal api ()",
         ],
         type_defs: &[
             "data ActorInputOrigin = ActorStartup | ActorMessageFrom (Int, Int) | ActorProgressFrom Int | ActorSettlementFrom Int | ActorCommandFrom Text | ActorLifecycleFrom (Int, Int) deriving (Show, Eq)",

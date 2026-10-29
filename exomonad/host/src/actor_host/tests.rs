@@ -1103,36 +1103,6 @@ async fn actor_sources_capture_current_then_deliver_every_publication_and_settle
     for item in installed["items"].as_array().unwrap() {
         assert_eq!(item["status"], "committed", "{installed:?}");
     }
-    let rejected = dispatch_haskell_script_result(
-        root.as_ref(),
-        &tidepool_testing::fixture_source(
-            "exomonad/host/src/actor_host/source_replacement_rejected.hs",
-        ),
-    )
-    .await
-    .expect_err("replacement cannot change the source graph");
-    let exomonad_actor::ResidentToolError::Invocation(
-        exomonad_actor::KernelInvocationFailure::Workbench(failure),
-    ) = rejected else {
-        panic!("replacement refusal must retain admitted runtime receipts: {rejected:?}");
-    };
-    assert!(failure.diagnostic.as_ref().is_none_or(|diagnostic| {
-        diagnostic.phase == tidepool_toolchain::failclass::Phase::Run
-    }), "{failure:?}");
-    assert!(failure.receipts.iter().any(|receipt| {
-        receipt.status == tidepool_runtime::session::WorkbenchItemStatus::Rejected
-            && receipt.operations.iter().any(|operation| operation.effect == "replaceActor")
-    }), "runtime replacement dispatch must precede refusal: {failure:?}");
-    assert!(
-        failure.detail.contains("removed a startup source"),
-        "{failure:?}"
-    );
-    let replaced = dispatch_haskell_script(
-        root.as_ref(),
-        "collector2 <- replaceActor collector collectorDefinition",
-    )
-    .await;
-    assert_eq!(replaced["status"], "committed", "{replaced:?}");
     let published = dispatch_haskell_script(child.policy.as_ref(), "reportProgress (ProgressNote 2 (* sessionInput))\nreportProgress (ProgressNote 3 (subtract sessionInput))\nrespond (42 :: Int)").await;
     assert_eq!(published["status"], "replied", "{published:?}");
     let settled = dispatch_haskell_script(root.as_ref(), "settled <- watch Nothing (result answer)").await;
@@ -1141,7 +1111,7 @@ async fn actor_sources_capture_current_then_deliver_every_publication_and_settle
     let store = super::display_output::open_run_store(campaign.session_root.path()).unwrap();
     let collected = campaign.drive_actor_output(&store, dispatch_haskell_script(
         root.as_ref(),
-        "drainActor collector2\nresult <- awaitExit collector2\ndisplay (case result of { Completed values -> reverse values == [13, 30, -7, -1, 42]; _ -> False })",
+        "drainActor collector\nresult <- awaitExit collector\ndisplay (case result of { Completed values -> reverse values == [13, 30, -7, -1, 42]; _ -> False })",
     )
     ).await;
     assert_eq!(collected["status"], "committed", "{collected:?}");
@@ -2486,7 +2456,7 @@ async fn stateful_actor_drains_accepted_messages_into_its_retained_exit() {
 }
 
 #[tokio::test]
-async fn stateful_handler_failure_after_effect_pauses_without_replay_or_closing_mailbox() {
+async fn stateful_handler_failure_after_effect_retires_without_replay() {
     let campaign = test_campaign::TestCampaign::start().await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let root = campaign.root_installation.policy.clone();
@@ -2520,37 +2490,20 @@ async fn stateful_handler_failure_after_effect_pauses_without_replay_or_closing_
         "{}",
         notice.message()
     );
-    let rejected = dispatch_haskell_script_result(root.as_ref(), "drainActor server")
-        .await
-        .expect_err("paused drain must reject");
-    assert!(
-        rejected
-            .to_string()
-            .contains("replace a failed handler first"),
-        "{rejected:?}"
-    );
-    let queued = campaign.drive_actor_output(&store, dispatch_haskell_script(root.as_ref(), "cast server (Counter 5 (const ()))\npaused <- pollExit server\neffects <- call sink (Counter 0 id)\ndisplay (case paused of { Nothing -> effects == 1; _ -> False })")).await;
-    assert_eq!(queued["status"], "committed", "{queued:?}");
-    for item in queued["items"].as_array().unwrap() {
-        assert_eq!(item["status"], "committed", "{queued:?}");
-    }
-    assert_eq!(test_campaign::committed_display_text(&queued), "True");
-    campaign.assert_no_deployment("duplicate failure notice", |_| true);
-    let repaired = campaign.drive_actor_output(&store, dispatch_haskell_script(
-        root.as_ref(),
-        &tidepool_testing::fixture_source("exomonad/host/src/actor_host/stateful_replacement.hs"),
-    )
-    ).await;
-    assert_eq!(repaired["status"], "committed", "{repaired:?}");
-    for item in repaired["items"].as_array().unwrap() {
-        assert_eq!(item["status"], "committed", "{repaired:?}");
-    }
-    assert_eq!(test_campaign::committed_display_text(&repaired), "True");
+    let finished = campaign.drive_actor_output(&store, dispatch_haskell_script(root.as_ref(),
+        "failedExit <- awaitExit server\neffects <- call sink (Counter 0 id)\ndisplay (case failedExit of { Failed _ -> effects == 1; _ -> False })")).await;
+    assert_eq!(finished["status"], "committed", "{finished:?}");
+    assert_eq!(test_campaign::committed_display_text(&finished), "True");
+    let rejected = dispatch_haskell_script_result(root.as_ref(), "call server (Counter 0 id)").await;
+    assert!(rejected.is_err(), "retired actor refuses new input: {rejected:?}");
+    campaign.assert_no_deployment("duplicate failure notice", |event| {
+        matches!(event, LocalResidentDeployment::NotificationSend(_))
+    });
 })).await;
 }
 
 #[tokio::test]
-async fn lifecycle_sources_follow_replacement_and_capture_retained_exit() {
+async fn lifecycle_sources_capture_live_and_retained_exit() {
     let campaign = test_campaign::TestCampaign::start().await;
     campaign
         .run_scenario(|campaign| {
@@ -2575,7 +2528,7 @@ async fn lifecycle_sources_follow_replacement_and_capture_retained_exit() {
                     for item in result["items"].as_array().unwrap() {
                         assert_eq!(item["status"], "committed", "stage {stage}: {result:?}");
                     }
-                    if matches!(stage, 2 | 4 | 5) {
+                    if matches!(stage, 2 | 3 | 4) {
                         assert_eq!(test_campaign::committed_display_text(&result), "True");
                         displayed_stages += 1;
                     }
@@ -2585,71 +2538,6 @@ async fn lifecycle_sources_follow_replacement_and_capture_retained_exit() {
                     eprintln!("lifecycle fixture stage {stage} completed");
                 }
                 assert_eq!(displayed_stages, 3);
-            })
-        })
-        .await;
-}
-
-#[tokio::test]
-async fn stateful_replacement_rejects_changed_state_and_protocol_types() {
-    let campaign = test_campaign::TestCampaign::start().await;
-    campaign.run_scenario(|campaign| Box::pin(async move {
-    let root = campaign.root_installation.policy.clone();
-    let imports =
-        dispatch_haskell_script(root.as_ref(), "import Tidepool.Actor hiding (Source)").await;
-    assert_eq!(imports["status"], "committed", "{imports:?}");
-    for (script, expected_types) in [
-        (
-            "invalidReplacement <- replaceActor (undefined :: ActorRef ((,) Int) Int) (stateful \"wrong-state\" (Selected (knownEffects @'[])) (\\state (_, reply) -> pure (reply, state)) :: ActorDefinition Bool ((,) Int) Bool)",
-            ["Int", "Bool"],
-        ),
-        (
-            "invalidReplacement <- replaceActor (undefined :: ActorRef ((,) Int) Int) (stateful \"wrong-protocol\" (Selected (knownEffects @'[])) (\\state (_, reply) -> pure (reply, state)) :: ActorDefinition Int ((,) Bool) Int)",
-            ["Int", "Bool"],
-        ),
-    ] {
-        let result = dispatch_haskell_script_result(root.as_ref(), script).await;
-        let diagnostic = match result {
-            Ok(value) => value.to_string(),
-            Err(error) => error.to_string(),
-        };
-        assert!(diagnostic.contains("Couldn't match"), "{diagnostic}");
-        for ty in expected_types {
-            assert!(diagnostic.contains(ty), "{diagnostic}");
-        }
-        assert!(
-            !diagnostic.contains("Variable not in scope"),
-            "{diagnostic}"
-        );
-    }
-})).await;
-}
-
-#[tokio::test]
-async fn stateful_replacement_preserves_owned_children() {
-    let campaign = test_campaign::TestCampaign::start().await;
-    campaign
-        .run_scenario(|campaign| {
-            Box::pin(async move {
-                let policy = campaign.root_installation.policy.clone();
-                let store =
-                    super::display_output::open_run_store(campaign.session_root.path()).unwrap();
-                let ownership = campaign
-                    .drive_actor_output(
-                        &store,
-                        dispatch_haskell_script(
-                            policy.as_ref(),
-                            &tidepool_testing::fixture_source(
-                                "exomonad/host/src/actor_host/stateful_replacement_tree.hs",
-                            ),
-                        ),
-                    )
-                    .await;
-                assert_eq!(ownership["status"], "committed", "{ownership:?}");
-                for item in ownership["items"].as_array().unwrap() {
-                    assert_eq!(item["status"], "committed", "{ownership:?}");
-                }
-                assert_eq!(test_campaign::committed_display_text(&ownership), "True");
             })
         })
         .await;

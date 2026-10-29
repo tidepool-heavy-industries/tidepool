@@ -827,11 +827,11 @@ async fn issued_provider_lease_keeps_retired_executor_owner_alive_until_exact_se
 }
 
 #[tokio::test]
-async fn active_provider_turn_does_not_join_the_staged_replacement_transaction_drain() {
+async fn active_provider_turn_does_not_join_the_actor_transaction_drain() {
     let fixture = NativeFixture::start().await;
     let held = admitted_provider_turn(&fixture).await;
-    // ReplacementFence uses this exact transaction drain before adopting staged custody.
-    // A provider round can await that adoption; its external lease cannot join this drain.
+    // A provider round has a separate external-work lease; closing actor
+    // transaction admission must not wait for that independently settled lease.
     let transaction = fixture.actor.admit_transaction().await.unwrap();
     fixture.actor.lifecycle().close().await.unwrap();
     drop(transaction);

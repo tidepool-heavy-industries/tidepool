@@ -12,8 +12,15 @@ use crate::ActorRef;
 /// handler consumes the next protocol request. Applications borrow the handler
 /// so cancellation can retain this exact receiver and its captured state.
 /// Sharing the Rust owner does not duplicate its machine root.
+#[derive(Clone, Copy)]
+pub(crate) enum ReceiverMode {
+    Message,
+    Stateful,
+}
+
 #[derive(Clone)]
 pub(crate) struct InstalledReceiver {
+    pub(crate) mode: ReceiverMode,
     pub(crate) site: u64,
     pub(crate) continuation: ResidentHole,
     pub(crate) handler: Arc<RootCustody>,

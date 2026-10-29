@@ -64,7 +64,6 @@ pub(crate) async fn before_publication_attempt() {
 mod provider_initial_tests;
 #[cfg(test)]
 mod provider_owner_tests;
-mod replacement;
 mod request_wait;
 pub(crate) mod root_preparation;
 pub use root_preparation::{ResidentRootAdmission, ResidentRootPreparationFailure};
@@ -2390,7 +2389,6 @@ enum ResidentBoot {
     Prepared(Box<ResidentOutcome>),
     Startup(root_preparation::RootStartupCode),
     Entry(RootCustody),
-    Replacement(Box<replacement::PreparedSuccessor>),
 }
 
 /// A lightweight, cloneable record of a typed request presented to this
@@ -2444,7 +2442,6 @@ enum ResidentStanding {
     Tools(crate::resident_tools::ResidentToolAwait),
     Interactive(crate::interactive_session::ResidentInteractiveAwait),
     Terminal,
-    Paused(PausedHandler),
 }
 
 impl ResidentStanding {
@@ -2461,30 +2458,8 @@ impl ResidentStanding {
             Self::Tools(_) => ("tools", None),
             Self::Interactive(awaiting) => ("interactive", Some(awaiting.request.request)),
             Self::Terminal => ("terminal", None),
-            Self::Paused(_) => ("paused", None),
         }
     }
-}
-
-struct PausedHandler {
-    checkpoint: StateCheckpoint,
-    input: RetainedActorInput,
-    detail: String,
-}
-
-struct CommittedActorState {
-    checkpoint: StateCheckpoint,
-    input: Option<RetainedActorInput>,
-}
-
-struct StateCheckpoint {
-    site: u64,
-    value: Arc<RootCustody>,
-}
-
-enum RetainedActorInput {
-    Mailbox(Arc<RootCustody>),
-    Source(crate::SourceDelivery),
 }
 
 #[derive(Clone, tidepool_bridge_derive::ToHaskell)]
@@ -2505,15 +2480,6 @@ enum ActorInputOrigin {
 
 fn actor_address(actor: ActorRef) -> (i64, i64) {
     (actor.id.0 as i64, actor.incarnation.0 as i64)
-}
-
-impl std::fmt::Debug for RetainedActorInput {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Mailbox(value) => formatter.debug_tuple("Mailbox").field(value).finish(),
-            Self::Source(delivery) => formatter.debug_tuple("Source").field(delivery).finish(),
-        }
-    }
 }
 
 struct WorkbenchExecutionFailure {
@@ -3269,8 +3235,6 @@ impl WorkspaceCustodyState {
 }
 
 pub struct ResidentKernelBehavior<H, O> {
-    replacement_transfer: Option<replacement::ReplacementTransfer>,
-    retained_replacements: Vec<replacement::RetainedHandler>,
     descriptor: ActorDescriptor,
     environment: ResidentEnvironment<H, O>,
     boot: Option<ResidentBoot>,
@@ -3286,11 +3250,9 @@ pub struct ResidentKernelBehavior<H, O> {
     lifecycle: Option<crate::LifecycleHandle>,
     standing: ResidentStanding,
     shutdown_hook: Option<RootCustody>,
-    committed: Option<CommittedActorState>,
     admitted_checkpoint: Option<(crate::CheckpointLease, Option<HostedCheckpointAttachment>)>,
     child_session_startup: Option<crate::resident_workbench::ChildSessionStartupLease>,
     child_placement_custody: Option<child_launch::ChildPlacementCustody>,
-    pending_checkpoint: Option<StateCheckpoint>,
     input_origin: ActorInputOrigin,
     sources: source_slots::SourceSlots,
     static_source_count: usize,
@@ -4314,8 +4276,6 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         launch_worktrees: Vec<String>,
     ) -> Self {
         Self {
-            replacement_transfer: None,
-            retained_replacements: Vec::new(),
             descriptor,
             environment,
             boot: Some(boot),
@@ -4331,11 +4291,9 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             lifecycle: None,
             standing: ResidentStanding::Boot,
             shutdown_hook: None,
-            committed: None,
             admitted_checkpoint: None,
             child_session_startup: None,
             child_placement_custody: None,
-            pending_checkpoint: None,
             input_origin: ActorInputOrigin::ActorStartup,
             sources: source_slots::SourceSlots::default(),
             static_source_count: 0,
@@ -5031,7 +4989,6 @@ impl<H, O> ResidentKernelBehavior<H, O> {
                 ("request-active", Some(awaiting.request.request))
             }
             ResidentStanding::Terminal => ("terminal", None),
-            ResidentStanding::Paused(_) => ("handler-paused", None),
         };
         let requests = self.environment.requests.status_for(actor);
         let records = self.environment.actors.lock().clone();
@@ -5282,19 +5239,6 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             || "workspace mapping: unavailable (no hosted launch observation)".to_owned(),
             crate::ActorWorkspaceObservation::orientation,
         );
-        let failure = match &self.standing {
-            ResidentStanding::Paused(failure) => {
-                let input = match &failure.input {
-                    RetainedActorInput::Mailbox(_) => "mailbox",
-                    RetainedActorInput::Source(_) => "source",
-                };
-                format!(
-                    "\n  handler failure: {}; retained state site={} input={input}",
-                    failure.detail, failure.checkpoint.site,
-                )
-            }
-            _ => String::new(),
-        };
         // Discovery is implicit, so the resolved rule and file are reported
         // rather than left to be guessed. A concise view stays concise; every
         // wider view names the spec that is actually live.
@@ -5359,7 +5303,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
             _ => String::new(),
         };
         let status = format!(
-            "{current}{failure}{spec}{after_tool}\n  {workspace}\n  deadlines: [{}]\nactors:\n{roster_text}{revisions}",
+            "{current}{spec}{after_tool}\n  {workspace}\n  deadlines: [{}]\nactors:\n{roster_text}{revisions}",
             requests
                 .deadlines
                 .iter()
@@ -5685,12 +5629,9 @@ where
         self.prepared_request_receiver.take();
         self.request_receiver_scope.take();
         self.shutdown_hook.take();
-        self.committed.take();
         self.admitted_checkpoint.take();
-        self.pending_checkpoint.take();
         self.accepted_settlement.take();
         self.boot.take();
-        std::mem::take(&mut self.retained_replacements);
         // Issued requests may retain their installation past actor retirement.
         // Their RootCustody keeps the compiled handler live until the last
         // request releases its lease.
@@ -5712,7 +5653,7 @@ where
     fn active_workbench(&self) -> Option<crate::ResidentActorWorkbench<H, O>> {
         let live_standing = !matches!(
             self.standing,
-            ResidentStanding::Terminal | ResidentStanding::Paused(_) | ResidentStanding::Boot
+            ResidentStanding::Terminal | ResidentStanding::Boot
         );
         if let Some(outstanding) = self
             .outstanding_interactive
@@ -7556,74 +7497,6 @@ where
                 self.resolve_outbound(kernel, context, effect_owner, ancestry, outbound)
                     .await
             }),
-            ResidentActorBoundary::Replace { target, candidate } => Box::pin(async move {
-                let authorized = target != context.actor
-                    && kernel
-                        .authorize_control(target)
-                        .await
-                        .map_err(ResidentActorWorkbenchError::Directory)?;
-                let actor = if authorized {
-                    kernel
-                        .resolve(target)
-                        .await
-                        .map_err(ResidentActorWorkbenchError::Directory)?
-                } else {
-                    None
-                }
-                .filter(|actor| actor.terminal().get().is_none());
-                let Some(actor) = actor else {
-                    let placement = candidate.child.descriptor.placement();
-                    drop(candidate);
-                    self.environment
-                        .runner
-                        .retire_root_placement(placement)
-                        .await?;
-                    return Err(ResidentActorWorkbenchError::ActorProtocol(
-                        if authorized {
-                            "replacement target is unavailable"
-                        } else {
-                            "actor replacement is not authorized"
-                        }
-                        .into(),
-                    ));
-                };
-                let crate::ResidentActorStart { parent_hole, child } = candidate;
-                let placement = child.descriptor.placement();
-                let successor = match actor
-                    .replace(crate::ActorReplacementDefinition { child })
-                    .await
-                {
-                    Ok(successor) => successor,
-                    Err(error) => {
-                        // A failed send never transferred the candidate. A lost
-                        // reply may follow cutover and must retain its owned handle.
-                        if matches!(error, crate::KernelInvocationFailure::ActorExited(_)) {
-                            if let Err(cleanup) = self
-                                .environment
-                                .runner
-                                .retire_root_placement(placement)
-                                .await
-                            {
-                                return Err(ResidentActorWorkbenchError::ActorProtocol(format!(
-                                    "{error}; replacement candidate cleanup failed: {cleanup}"
-                                )));
-                            }
-                        }
-                        return Err(ResidentActorWorkbenchError::ActorProtocol(
-                            error.to_string(),
-                        ));
-                    }
-                };
-                let identity = successor.identity();
-                self.environment
-                    .runner
-                    .resume_value(
-                        context.clone(),
-                        parent_hole,
-                        (identity.id.0 as i64, identity.incarnation.0 as i64),
-                    )
-                    .await
-            }),
             ResidentActorBoundary::Drain {
                 continuation,
                 target,
@@ -8378,9 +8251,7 @@ where
                                 }
                             }
                         }
-                        if let Some(committed) = &mut self.committed {
-                            committed.input = None;
-                        }
+
                         self.set_standing(context.actor, ResidentStanding::Terminal);
                         return Ok(KernelStep::Stop {
                             output: (),
@@ -8388,20 +8259,6 @@ where
                         });
                     }
                     ResidentActorBoundary::Receive(receiver) => {
-                        if let Some(checkpoint) = self.pending_checkpoint.take() {
-                            if checkpoint.site != receiver.site {
-                                return Err(ResidentActorWorkbenchError::ActorProtocol(
-                                    "checkpoint and receiver sites differ".into(),
-                                ));
-                            }
-                            self.committed = Some(CommittedActorState {
-                                checkpoint,
-                                input: None,
-                            });
-                        }
-                        if let Some(committed) = &mut self.committed {
-                            committed.input = None;
-                        }
                         self.input_origin = ActorInputOrigin::ActorStartup;
                         if let Some(outstanding) = &self.outstanding_interactive {
                             // The receive loop is advancing to its next native
@@ -8425,26 +8282,6 @@ where
                         }
                         self.set_standing(context.actor, ResidentStanding::Receiving(receiver));
                         return Ok(KernelStep::Continue(()));
-                    }
-                    ResidentActorBoundary::Checkpoint {
-                        continuation,
-                        site,
-                        value,
-                    } => {
-                        if self.pending_checkpoint.is_some() {
-                            return Err(ResidentActorWorkbenchError::ActorProtocol(
-                                "actor staged two states before installing its receiver".into(),
-                            ));
-                        }
-                        self.pending_checkpoint = Some(StateCheckpoint {
-                            site,
-                            value: Arc::new(value),
-                        });
-                        outcome = self
-                            .environment
-                            .runner
-                            .resume_unit(context.clone(), continuation)
-                            .await?;
                     }
                     ResidentActorBoundary::ToolAwait(awaiting) => {
                         if let Some(prepared) = prepared_installation.take() {
@@ -9567,13 +9404,6 @@ where
         context: &ActorSessionContext,
         boot: ResidentBoot,
     ) -> Result<InitializationPhase, ResidentActorWorkbenchError> {
-        let boot = match boot {
-            ResidentBoot::Replacement(prepared) => {
-                self.boot = Some(ResidentBoot::Replacement(prepared));
-                return Ok(InitializationPhase::Settled(KernelStep::Continue(())));
-            }
-            boot => boot,
-        };
         if let Some(terminal) = kernel.requested_shutdown() {
             return Ok(InitializationPhase::Settled(KernelStep::Stop {
                 output: (),
@@ -9657,9 +9487,6 @@ where
             .await?;
         let mut installation = None;
         let outcome = match boot {
-            ResidentBoot::Replacement(_) => {
-                unreachable!("replacement bootstrap parks before initialization")
-            }
             ResidentBoot::Workbench => unreachable!("workbench returned before native bootstrap"),
             ResidentBoot::Prepared(outcome) => *outcome,
             ResidentBoot::Startup(entry) => {
@@ -9900,11 +9727,7 @@ where
             )
             .await?;
         let request = Arc::new(request.into_custody());
-        if let Some(committed) = &mut self.committed {
-            if committed.input.is_none() {
-                committed.input = Some(RetainedActorInput::Mailbox(Arc::clone(&request)));
-            }
-        }
+
         let handler_realm = RealmId::fresh();
         let mut outcome = self
             .environment
@@ -10003,6 +9826,7 @@ where
             site,
             continuation: receiver_continuation,
             handler: _handler,
+            mode: _,
         } = receiver;
         let reply = self
             .environment
@@ -12384,62 +12208,6 @@ where
         })
     }
 
-    fn replacement_staged(&self) -> bool {
-        matches!(self.boot, Some(ResidentBoot::Replacement(_)))
-    }
-    fn discard_replacement<'a>(
-        &'a mut self,
-        definition: crate::ActorReplacementDefinition,
-    ) -> futures_util::future::BoxFuture<'a, Result<(), KernelBehaviorError>> {
-        Box::pin(async move {
-            let placement = definition.child.descriptor.placement();
-            drop(definition);
-            self.environment
-                .runner
-                .retire_root_placement(placement)
-                .await
-                .map_err(Self::workbench_failure)
-        })
-    }
-    fn replace<'a>(
-        &'a mut self,
-        kernel: &'a KernelContext,
-        definition: crate::ActorReplacementDefinition,
-    ) -> futures_util::future::BoxFuture<'a, Result<LocalActorRef, KernelBehaviorError>> {
-        Box::pin(
-            self.environment
-                .compiler_lifecycle_scope(kernel)
-                .scope(async move {
-                    self.prepare_successor(kernel, definition)
-                        .await
-                        .map_err(Self::workbench_failure)
-                }),
-        )
-    }
-
-    fn commit_replacement(
-        &mut self,
-        predecessor: &KernelContext,
-        successor: &KernelContext,
-    ) -> Result<(), KernelBehaviorError> {
-        self.transfer_replacement(predecessor, successor)
-            .map_err(Self::workbench_failure)
-    }
-
-    fn replacement_retired(&mut self, context: &KernelContext, terminal: &ActorTerminal) {
-        self.publish_retired(context.identity(), terminal.clone());
-    }
-
-    fn activate_replacement<'a>(
-        &'a mut self,
-        kernel: &'a KernelContext,
-    ) -> futures_util::future::BoxFuture<'a, Result<KernelStep<()>, KernelBehaviorError>> {
-        Box::pin(async move {
-            self.activate_successor(kernel.identity())
-                .map_err(Self::workbench_failure)
-        })
-    }
-
     fn source<'a>(
         &'a mut self,
         kernel: &'a KernelContext,
@@ -12487,9 +12255,7 @@ where
                     let context = source.execution.activation_context();
                     self.actor_callback_execution = Some(source.execution.clone());
                     let delivery = self.environment.requests.accept_source_delivery(admitted.delivery.clone());
-                    if let Some(committed) = &mut self.committed {
-                        committed.input = Some(RetainedActorInput::Source(delivery.clone()));
-                    }
+
                     let message = self
                         .environment
                         .runner
@@ -12516,15 +12282,29 @@ where
     }
 
     fn begin_drain(&mut self) -> Result<(), KernelBehaviorError> {
-        if self.committed.is_none()
-            || matches!(
-                self.standing,
-                ResidentStanding::Paused(_) | ResidentStanding::Terminal
-            )
+        let receiver = match &self.standing {
+            ResidentStanding::Receiving(receiver) => Some(receiver),
+            ResidentStanding::Terminal => None,
+            _ => self
+                .suspended_cast
+                .as_ref()
+                .map(|cast| &cast.receiver)
+                .or_else(|| {
+                    match self
+                        .pending_program
+                        .as_ref()
+                        .map(|program| &program.resumption)
+                    {
+                        Some(ActorResumption::ReceiveAgain(cast)) => Some(&cast.receiver),
+                        _ => None,
+                    }
+                }),
+        };
+        if !receiver
+            .is_some_and(|receiver| matches!(receiver.mode, crate::mailbox::ReceiverMode::Stateful))
         {
             return Err(KernelBehaviorError {
-                detail: "drain requires a live stateful actor; replace a failed handler first"
-                    .into(),
+                detail: "drain requires a live stateful actor".into(),
                 diagnostic: None,
             });
         }
@@ -12569,57 +12349,6 @@ where
                     .map_err(Self::workbench_failure)
                 }),
         )
-    }
-
-    fn pause_failed_handler<'a>(
-        &'a mut self,
-        kernel: &'a KernelContext,
-        detail: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, bool> {
-        Box::pin(async move {
-            if matches!(self.standing, ResidentStanding::Paused(_)) {
-                return true;
-            }
-            let Some(mut committed) = self.committed.take() else {
-                return false;
-            };
-            let Some(input) = committed.input.take() else {
-                self.committed = Some(committed);
-                return false;
-            };
-            let checkpoint = committed.checkpoint;
-            self.pending_checkpoint = None;
-            let failure = PausedHandler {
-                checkpoint,
-                input,
-                detail: detail.to_owned(),
-            };
-            tracing::debug!(
-                actor = ?kernel.identity(),
-                committed_state = ?failure.checkpoint.value,
-                failed_input = ?failure.input,
-                detail = %failure.detail,
-                "retaining paused handler custody"
-            );
-            self.set_standing(kernel.identity(), ResidentStanding::Paused(failure));
-            kernel
-                .lifecycle()
-                .retained_terminal()
-                .publish_paused(detail.to_owned());
-            let parent = match kernel.supervisor_identity().await {
-                Ok(parent) => parent,
-                Err(error) => {
-                    tracing::error!(actor = ?kernel.identity(), %error, "paused handler supervisor observation unavailable");
-                    return true;
-                }
-            };
-            self.notify_supervisor(
-            kernel.identity(),
-            parent,
-            format!("{:?} handler paused: {detail}. State/input/queue retained; no replay. Replace actor or stop.", kernel.identity()),
-        );
-            true
-        })
     }
 
     fn observe_exit(&mut self, kernel: &KernelContext) {
@@ -13802,9 +13531,6 @@ where
         kernel: &'a KernelContext,
     ) -> futures_util::future::BoxFuture<'a, Result<KernelStep<()>, KernelBehaviorError>> {
         Box::pin(self.environment.compiler_lifecycle_scope(kernel).scope(async move {
-            if matches!(self.standing, ResidentStanding::Paused(_)) {
-                return Ok(KernelStep::Continue(()));
-            }
             let context = self.context(kernel.identity());
             if self.root_startup.is_none()
                 && ((self.descriptor.checkpoint_boundary().is_none()
@@ -14064,7 +13790,6 @@ where
                     provider_cleanup_errors.push(error.to_string());
                 }
             }
-            let staged_replacement = self.replacement_staged();
             let staged_placement = self.boot.is_some();
             self.sources.close_connections();
             self.sources.clear();
@@ -14110,8 +13835,6 @@ where
             } else {
                 Confirmed
             };
-            self.pending_checkpoint = None;
-            self.committed = None;
             self.outstanding_interactive = None;
             self.set_standing(context.actor, ResidentStanding::Terminal);
             self.boot = None;
@@ -14165,27 +13888,9 @@ where
                 }
                 drop(suspended);
             }
-            for retained in std::mem::take(&mut self.retained_replacements) {
-                let placement = retained.placement;
-                drop(retained);
-                if let Err(error) = self
-                    .environment
-                    .runner
-                    .retire_root_placement_wait(
-                        placement,
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    )
-                    .await
-                {
-                    retained_errors.push(error.to_string());
-                }
-            }
             // Realm retirement obtains its own exclusive checkout. A failed hook
             // does not skip this safe cleanup; it also never becomes success.
-            let realm_result = if staged_replacement
-                || staged_placement
-                || kernel.spawn_ownership().is_independent()
-            {
+            let realm_result = if staged_placement || kernel.spawn_ownership().is_independent() {
                 self.environment
                     .runner
                     .retire_root_placement_wait(

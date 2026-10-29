@@ -249,14 +249,6 @@ impl SourceSlots {
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    pub(super) fn binding(&self, slot: usize) -> Option<SourceBinding> {
-        let slot = self.0.lock().slots.get(slot)?.clone();
-        let state = slot.state.lock();
-        match &*state {
-            SourceSlotState::Open(open) => Some(open.binding.clone()),
-            SourceSlotState::Closed { .. } => None,
-        }
-    }
     pub(super) fn bindings(&self) -> Vec<Option<SourceBinding>> {
         let slots = self.0.lock().slots.clone();
         slots
@@ -532,80 +524,7 @@ impl SourceSlots {
         let _ = resume_slot(&slot);
         SourceDeliveryAdmission::Deferred(slot.identity.clone())
     }
-    pub(super) async fn handoff(
-        &self,
-        grant: crate::local_actor::run_control::ReplacementIngressGrant,
-    ) -> Result<(), crate::KernelCallFailure> {
-        let destination = self
-            .0
-            .lock()
-            .connections
-            .as_ref()
-            .map(ActorSourceConnections::destination);
-        if let Some(destination) = destination {
-            destination.retarget_sources(grant.clone()).await?;
-        }
-        let state = self.0.lock();
-        for slot in &state.slots {
-            if let SourceSlotState::Open(open) = &mut *slot.state.lock() {
-                if let Some(connection) = &mut open.connection {
-                    connection.handoff_observers(grant.successor());
-                }
-            }
-        }
-        Ok(())
-    }
 
-    /// Replacement already holds its actual source and lifecycle admission.
-    /// Transfer the same slot so captures can reobserve its current binding.
-    pub(super) fn adopt_replacement(
-        &self,
-        previous: &Self,
-        bindings: Vec<Option<SourceBinding>>,
-    ) -> Result<(), String> {
-        let mut old = previous.0.lock();
-        if old.slots.len() != bindings.len() {
-            return Err("replacement changed stable source slots".into());
-        }
-        if old.slots.iter().zip(&bindings).any(|(slot, binding)| {
-            matches!(&*slot.state.lock(), SourceSlotState::Open(_)) && binding.is_none()
-        }) {
-            return Err("replacement removed a live source slot".into());
-        }
-        let mut state = self.0.lock();
-        if !state.slots.is_empty() {
-            return Err("replacement recipient already owns source slots".into());
-        }
-        state
-            .owner
-            .ok_or("replacement recipient source owner is unavailable")?;
-        let mut discarded = Vec::new();
-        for (slot, binding) in old.slots.drain(..).zip(bindings) {
-            {
-                let mut slot_state = slot.state.lock();
-                match (&mut *slot_state, binding) {
-                    (SourceSlotState::Open(open), Some(binding)) => {
-                        discarded.push(std::mem::replace(&mut open.binding, binding));
-                        open.resume_failure = None;
-                    }
-                    (SourceSlotState::Closed { .. }, binding) => discarded.extend(binding),
-                    (SourceSlotState::Open(_), None) => {
-                        unreachable!("live replacement binding validated above")
-                    }
-                }
-            }
-            state.slots.push(slot);
-        }
-        state.connections = old.connections.take();
-        drop(state);
-        drop(old);
-        drop(discarded);
-        let slots = self.0.lock().slots.clone();
-        for slot in slots {
-            let _ = resume_slot(&slot);
-        }
-        Ok(())
-    }
     pub(super) fn close_connections(&self) {
         let (connections, subscriptions) = {
             let mut state = self.0.lock();

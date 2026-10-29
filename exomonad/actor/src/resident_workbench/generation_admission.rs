@@ -3014,7 +3014,7 @@ mod tests {
     }
 
     #[test]
-    fn source_callback_transfer_keeps_dependency_without_generation_metadata() {
+    fn source_callback_keeps_dependency_without_generation_metadata() {
         let mut session = History::new();
         let dependency = generation(&mut session, NotebookGenerationId::INITIAL, None);
         let actor = crate::ActorRef::first(crate::ActorId(71));
@@ -3039,25 +3039,16 @@ mod tests {
             )),
             scope: None,
         };
-        let recipient = crate::ActorDescriptor::new("recipient", placement)
-            .admit_independent_world()
-            .session_context(crate::ActorRef::first(crate::ActorId(72)));
-        let transferred = execution.transferred(recipient).unwrap();
-        assert!(transferred
-            .snapshot
-            .as_ref()
-            .unwrap()
-            .generation()
-            .is_none());
-        assert!(transferred
+        assert!(execution.snapshot.as_ref().unwrap().generation().is_none());
+        assert!(execution
             .source_dependency()
             .generation()
             .unwrap()
             .same_owner(&dependency));
         dependency.fence().unwrap();
-        assert!(transferred.admit_activation().is_err());
+        assert!(execution.admit_activation().is_err());
         assert!(from_context.admit_activation().is_err());
-        assert!(transferred
+        assert!(execution
             .activation_context()
             .source_dependency()
             .claim()
@@ -3065,7 +3056,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_child_replacement_preserves_external_parent_only() {
+    fn child_generation_publication_preserves_external_parent_only() {
         let mut session = History::new();
         let parent = generation(&mut session, NotebookGenerationId::INITIAL, None);
         let child = generation(

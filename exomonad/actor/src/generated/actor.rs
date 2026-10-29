@@ -36,12 +36,4 @@ pub enum ActorReq {
     ActorCastWith((i64, i64), tidepool_bridge::HaskellValue),
     ActorTryCastWith((i64, i64), tidepool_bridge::HaskellValue),
     ActorDrainWith((i64, i64)),
-    ActorReplaceWith(
-        (i64, i64),
-        i64,
-        tidepool_bridge::HaskellValue,
-        String,
-        crate::ActorEffectProfileWire,
-        tidepool_bridge::HaskellValue,
-    ),
 }

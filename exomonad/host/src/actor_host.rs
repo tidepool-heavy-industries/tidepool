@@ -354,45 +354,6 @@ struct ActorWorkspaceCustody {
 }
 
 impl exomonad_actor::WorkspaceCustody for ActorWorkspaceCustody {
-    fn transfer_to(
-        &self,
-        successor: ActorRef,
-    ) -> Result<Arc<dyn exomonad_actor::WorkspaceCustody>, WorkspaceAdmissionError> {
-        let state = self.state.lock();
-        if state.process_possible || state.terminal.is_some() {
-            return Err(WorkspaceAdmissionError {
-                detail: "workspace transfer requires a live actor with no possible native process"
-                    .into(),
-            });
-        }
-        let mut binding = self.binding.lock();
-        let lease = binding.as_mut().ok_or_else(|| WorkspaceAdmissionError {
-            detail: "workspace custody was already transferred".into(),
-        })?;
-        self.bindings
-            .lock()
-            .transfer(
-                lease,
-                &WorktreePrincipal::exact_actor(
-                    &self.runtime,
-                    successor.id.0,
-                    successor.incarnation.0,
-                ),
-                current_time_ms(),
-            )
-            .map_err(|error| WorkspaceAdmissionError {
-                detail: error.to_string(),
-            })?;
-        Ok(Arc::new(Self {
-            runtime: self.runtime.clone(),
-            bindings: self.bindings.clone(),
-            binding: Mutex::new(binding.take()),
-            actor: successor,
-            state: Mutex::new(WorkspaceCustodyState::default()),
-            workspace: self.workspace.clone(),
-            inheritance_notice: self.inheritance_notice.clone(),
-        }))
-    }
     fn actor_stopped(&self, terminal: &exomonad_actor::ActorTerminal) {
         // Observation is monotonic: duplicate notifications cannot replace the
         // first exact terminal or confuse "not completed" with "still active".

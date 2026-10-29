@@ -327,43 +327,6 @@ pub fn actor() -> Effect {
                 errors: None,
                 handling: HandlingClass::Actor,
             },
-            Verb {
-                ctor: "ActorReplaceWith",
-                method: "actor_replace_with",
-                args: vec![
-                    Arg {
-                        name: "actor",
-                        ty: address_type(),
-                        rust: RustBinding::Path("(i64, i64)"),
-                    },
-                    exit_site(HsType::Var("siteReply")),
-                    Arg {
-                        name: "entry",
-                        ty: HsType::func(
-                            HsType::Var("exit"),
-                            HsType::app(
-                                HsType::app(HsType::Named("Eff"), HsType::Var("childEffs")),
-                                HsType::Unit,
-                            ),
-                        ),
-                        rust: RustBinding::HaskellValue,
-                    },
-                    Arg {
-                        name: "label",
-                        ty: HsType::Text,
-                        rust: RustBinding::Derived,
-                    },
-                    Arg {
-                        name: "profile",
-                        ty: HsType::Named("ActorEffectProfile"),
-                        rust: RustBinding::Path("crate::ActorEffectProfileWire"),
-                    },
-                    Arg { name: "model_grants", ty: HsType::Value, rust: RustBinding::JsonValue },
-                ],
-                ret: address_type(),
-                errors: None,
-                handling: HandlingClass::Actor,
-            },
         ],
         // The public wrappers thread protected sites from their authored calls.
         helpers: Vec::new(),
@@ -381,20 +344,18 @@ mod tests {
     #[test]
     fn actor_entries_remain_the_field_two_live_payload() {
         let effect = actor();
-        for constructor in ["ActorStartWith", "ActorReplaceWith"] {
-            let verb = effect
-                .verbs
+        let verb = effect
+            .verbs
+            .iter()
+            .find(|verb| verb.ctor == "ActorStartWith")
+            .unwrap();
+        assert!(matches!(verb.args[2].rust, RustBinding::HaskellValue));
+        assert_eq!(
+            verb.args
                 .iter()
-                .find(|verb| verb.ctor == constructor)
-                .unwrap();
-            assert!(matches!(verb.args[2].rust, RustBinding::HaskellValue));
-            assert_eq!(
-                verb.args
-                    .iter()
-                    .filter(|argument| matches!(argument.rust, RustBinding::HaskellValue))
-                    .count(),
-                1
-            );
-        }
+                .filter(|argument| matches!(argument.rust, RustBinding::HaskellValue))
+                .count(),
+            1
+        );
     }
 }

@@ -1821,9 +1821,6 @@ def facade_test_cases(binary):
         ("facade_recipe_source_capture_test", [
             "exomonad::workspace::source_capture_tests::background_command_recipe_capture_records_seven_cells_without_validating_assertions",
         ], capture_recipe_inputs.env, capture_recipe_inputs.resource_env, capture_recipe_inputs.resources, True, False, 600),
-        ("facade_inherited_counter_test", [
-            "actor_host::tests::stateful_replacement_preserves_owned_children",
-        ], host_env, host_paths, host_resources, True, False, 600),
         ("facade_selected_nominal_membrane_test", [
             "actor_host::documentation_tests::selected_nominal_capture_excludes_ambient_sibling_from_native_notebook",
         ], host_env, host_paths, host_resources, True, False, 600),
@@ -1854,10 +1851,8 @@ def facade_test_cases(binary):
         ("facade_exact_actor_effects_tests", ["actor_host::tests::" + name for name in (
             "haskell_mailbox_preserves_state_and_opaque_replies_across_calls",
             "stateful_actor_drains_accepted_messages_into_its_retained_exit",
-            "stateful_handler_failure_after_effect_pauses_without_replay_or_closing_mailbox",
-            "lifecycle_sources_follow_replacement_and_capture_retained_exit",
-            "stateful_replacement_preserves_owned_children",
-            "stateful_replacement_rejects_changed_state_and_protocol_types",
+            "stateful_handler_failure_after_effect_retires_without_replay",
+            "lifecycle_sources_capture_live_and_retained_exit",
             "actor_sources_capture_current_then_deliver_every_publication_and_settlement",
             "record_actor_explains_invalid_state_shapes",
         )], host_env, host_paths, host_resources, True, False, 600),

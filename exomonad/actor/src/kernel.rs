@@ -586,23 +586,10 @@ pub enum KernelMessage {
         definition: Box<crate::SpecReplacementDefinition>,
         reply: RpcReplyPort<Result<(), crate::SpecReplacementError>>,
     },
-    Replace {
-        definition: Box<crate::ActorReplacementDefinition>,
-        reply: RpcReplyPort<Result<LocalActorRef, KernelInvocationFailure>>,
-    },
     Drain {
         reply: RpcReplyPort<Result<(), KernelBehaviorError>>,
     },
     DrainFence,
-    ReplacementFence,
-    AbortReplacement {
-        reply: RpcReplyPort<Result<(), KernelBehaviorError>>,
-    },
-    ActivateReplacement {
-        backlog: std::collections::VecDeque<KernelMessage>,
-        draining: bool,
-        reply: RpcReplyPort<Result<(), KernelBehaviorError>>,
-    },
     Source(crate::SourceDelivery),
     RouteReady {
         watch: crate::WatchId,
@@ -693,13 +680,9 @@ impl KernelMessage {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Admitted(_) => "Admitted",
-            Self::Replace { .. } => "Replace",
             Self::ReplaceSpec { .. } => "ReplaceSpec",
             Self::Drain { .. } => "Drain",
             Self::DrainFence => "DrainFence",
-            Self::ReplacementFence => "ReplacementFence",
-            Self::AbortReplacement { .. } => "AbortReplacement",
-            Self::ActivateReplacement { .. } => "ActivateReplacement",
             Self::Source(_) => "Source",
             Self::RouteReady { .. } => "RouteReady",
             Self::SealHostedWork { .. } => "SealHostedWork",
@@ -726,19 +709,9 @@ impl std::fmt::Debug for KernelMessage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Admitted(_) => formatter.write_str("Admitted"),
-            Self::Replace { .. } => formatter.write_str("Replace"),
             Self::ReplaceSpec { .. } => formatter.write_str("ReplaceSpec"),
             Self::Drain { .. } => formatter.write_str("Drain"),
             Self::DrainFence => formatter.write_str("DrainFence"),
-            Self::ReplacementFence => formatter.write_str("ReplacementFence"),
-            Self::AbortReplacement { .. } => formatter.write_str("AbortReplacement"),
-            Self::ActivateReplacement {
-                backlog, draining, ..
-            } => formatter
-                .debug_struct("ActivateReplacement")
-                .field("backlog", &backlog.len())
-                .field("draining", draining)
-                .finish(),
             Self::Source(delivery) => formatter.debug_tuple("Source").field(delivery).finish(),
             Self::RouteReady { watch } => formatter.debug_tuple("RouteReady").field(watch).finish(),
             Self::SealHostedWork { .. } => formatter.write_str("SealHostedWork"),
@@ -1169,34 +1142,6 @@ impl LocalActorRef {
             .map(|_| execution)
     }
 
-    pub(crate) async fn abort_prepared_replacement(&self) -> Result<(), KernelBehaviorError> {
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        self.lifecycle
-            .control(KernelMessage::AbortReplacement {
-                reply: reply.into(),
-            })
-            .await
-            .map_err(|error| KernelBehaviorError {
-                detail: format!("prepared actor {:?}: {error}", self.identity),
-                diagnostic: None,
-            })?;
-        receive.await.map_err(|_| KernelBehaviorError {
-            detail: format!(
-                "prepared actor {:?} cleanup outcome unavailable",
-                self.identity
-            ),
-            diagnostic: None,
-        })?
-    }
-    pub(crate) async fn fence_replacement(&self) -> Result<(), KernelBehaviorError> {
-        self.lifecycle
-            .close_with_fence(KernelMessage::ReplacementFence)
-            .await
-            .map_err(|error| KernelBehaviorError {
-                detail: error.to_string(),
-                diagnostic: None,
-            })
-    }
     /// Close admission after behavior validation. This acknowledges the fence;
     /// the retained terminal reports completion after accepted work is handled.
     pub async fn drain(&self) -> Result<(), KernelInvocationFailure> {
@@ -1229,25 +1174,6 @@ impl LocalActorRef {
             crate::SpecReplacementError::Failed(
                 "spec replacement outcome unavailable; inspect target before retrying".into(),
             )
-        })?
-    }
-
-    pub(crate) async fn replace(
-        &self,
-        definition: crate::ActorReplacementDefinition,
-    ) -> Result<Self, KernelInvocationFailure> {
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        self.lifecycle
-            .control(KernelMessage::Replace {
-                definition: Box::new(definition),
-                reply: reply.into(),
-            })
-            .await
-            .map_err(|failure| self.control_admission_failure(failure))?;
-        receive.await.map_err(|_| KernelInvocationFailure::Failed { receipts: Vec::new(),
-            actor: self.identity,
-            detail: "replacement outcome unavailable; inspect retained actor state before further action".into(),
-            diagnostic: None,
         })?
     }
 

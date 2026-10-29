@@ -1,4 +1,4 @@
-//! Capture of a public Haskell actor launch or replacement entry.
+//! Capture of a public Haskell actor launch entry.
 //!
 //! The child entry is an existentially row-typed Haskell closure. Rust never
 //! decodes that row: it claims the request's declared live payload and later
@@ -92,11 +92,6 @@ pub struct ResidentActorStart {
     pub(crate) child: CapturedChildLaunch,
 }
 
-/// Rooted replacement recipe admitted by the controlling resident actor.
-pub struct ActorReplacementDefinition {
-    pub(crate) child: CapturedChildLaunch,
-}
-
 pub(crate) struct CapturedChildLaunch {
     pub requested_effects: Vec<crate::ActorEffectKey>,
     pub model_permissions: Vec<tidepool_bridge_effects::ModelGrantRequest>,
@@ -180,9 +175,6 @@ impl ResidentActorStart {
             match ActorReq::from_value(request, table)? {
                 ActorReq::ActorStartWith(label, site, _, profile, permissions, workspace) => {
                     (label, site, profile, permissions, workspace)
-                }
-                ActorReq::ActorReplaceWith(_, site, _, label, profile, permissions) => {
-                    (label, site, profile, permissions, None)
                 }
                 _ => return Err(ActorStartCaptureError::UnexpectedRequest),
             };

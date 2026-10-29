@@ -8,53 +8,102 @@ use std::time::Duration;
 use tidepool_runtime::session::SessionRemovalWait;
 
 #[tokio::test]
-async fn fresh_context_typed_exit_and_replacement_retain_callable_value() {
+async fn fresh_context_typed_exit_retains_callable_value() {
     let campaign = TestCampaign::start_with_child_sessions().await;
-    campaign.run_scenario(|campaign| Box::pin(async move {
-        let root = campaign.root_installation.policy.clone();
-        let root_id = campaign.actor.identity();
-        let root_session = campaign.forest.actor_session(root_id).await.unwrap().unwrap();
-        let installed = dispatch_haskell_script(root.as_ref(),
-            &tidepool_testing::fixture_source("exomonad/host/src/actor_host/fresh_callable_exit_setup.hs")).await;
-        assert_eq!(installed["status"], "committed", "{installed}");
-        let predecessor = campaign.forest.inspect_host_graph().await.unwrap().into_iter()
-            .find(|node| node.label == "fresh-callable-exit").unwrap();
-        let predecessor_session = campaign.forest.actor_session(predecessor.actor).await.unwrap().unwrap();
-        assert_ne!(predecessor_session, root_session, "typed exit crosses actual machines");
-        let replaced = dispatch_haskell_script(root.as_ref(),
-            "callableExitSuccessor <- replaceActor callableExitActor callableExitDefinition").await;
-        assert_eq!(replaced["status"], "committed", "{replaced}");
-        let successor = campaign.forest.inspect_host_graph().await.unwrap().into_iter()
-            .find(|node| node.label == "fresh-callable-exit" && node.actor != predecessor.actor).unwrap();
-        let successor_session = campaign.forest.actor_session(successor.actor).await.unwrap().unwrap();
-        assert_ne!(successor_session, root_session);
-        assert_ne!(successor_session, predecessor_session, "replacement owns a fresh machine");
-        let observation_owner = campaign.forest.clone();
-        let mut successor_teardown = observation_owner
-            .observe_session_removal(successor_session)
-            .expect("successor's exact session epoch is admitted");
-        let store = display_output::open_run_store(campaign.session_root.path()).unwrap();
-        let previous = campaign.drive_actor_output(&store, dispatch_haskell_script(root.as_ref(),
-            "previousExit <- awaitExit callableExitActor\ndisplay (case previousExit of { Cancelled _ -> True; _ -> False })")).await;
-        assert_eq!(retained_committed_display_text(&store, &actor_output_origin(&super::runtime_namespace(campaign.session_root.path()), campaign.actor.identity()), &previous), "True", "{previous}");
-        let drained = dispatch_haskell_script(root.as_ref(), "drainActor callableExitSuccessor").await;
-        assert_eq!(drained["status"], "committed", "{drained}");
-        campaign.next_deployment("callable successor retirement", Duration::from_secs(120),
-            |event| match event {
-                LocalResidentDeployment::Retired { actor, terminal } if actor == successor.actor => Ok(terminal),
-                other => Err(other),
-            }).await;
-        assert_eq!(
-            successor_teardown.wait(Duration::from_secs(120)).await,
-            SessionRemovalWait::Removed,
-            "successor teardown completes after actor retirement"
-        );
-        assert_eq!(campaign.forest.session_state_of(successor_session),
-            tidepool_runtime::session::ResidentSessionState::Gone);
-        let returned = campaign.drive_actor_output(&store, dispatch_haskell_script(root.as_ref(),
-            &tidepool_testing::fixture_source("exomonad/host/src/actor_host/fresh_callable_exit_read.hs"))).await;
-        assert_eq!(retained_committed_display_text(&store, &actor_output_origin(&super::runtime_namespace(campaign.session_root.path()), campaign.actor.identity()), &returned), "True", "{returned}");
-    })).await;
+    campaign
+        .run_scenario(|campaign| {
+            Box::pin(async move {
+                let root = campaign.root_installation.policy.clone();
+                let root_id = campaign.actor.identity();
+                let root_session = campaign
+                    .forest
+                    .actor_session(root_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let installed = dispatch_haskell_script(
+                    root.as_ref(),
+                    &tidepool_testing::fixture_source(
+                        "exomonad/host/src/actor_host/fresh_callable_exit_setup.hs",
+                    ),
+                )
+                .await;
+                assert_eq!(installed["status"], "committed", "{installed}");
+                let typed_actor = campaign
+                    .forest
+                    .inspect_host_graph()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|node| node.label == "fresh-callable-exit")
+                    .unwrap();
+                let actor_session = campaign
+                    .forest
+                    .actor_session(typed_actor.actor)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(
+                    actor_session, root_session,
+                    "typed exit crosses actual machines"
+                );
+                let observation_owner = campaign.forest.clone();
+                let mut actor_teardown = observation_owner
+                    .observe_session_removal(actor_session)
+                    .expect("actor's exact session epoch is admitted");
+                let store = display_output::open_run_store(campaign.session_root.path()).unwrap();
+                let drained =
+                    dispatch_haskell_script(root.as_ref(), "drainActor callableExitActor").await;
+                assert_eq!(drained["status"], "committed", "{drained}");
+                campaign
+                    .next_deployment(
+                        "callable actor retirement",
+                        Duration::from_secs(120),
+                        |event| match event {
+                            LocalResidentDeployment::Retired { actor, terminal }
+                                if actor == typed_actor.actor =>
+                            {
+                                Ok(terminal)
+                            }
+                            other => Err(other),
+                        },
+                    )
+                    .await;
+                assert_eq!(
+                    actor_teardown.wait(Duration::from_secs(120)).await,
+                    SessionRemovalWait::Removed,
+                    "actor teardown completes after actor retirement"
+                );
+                assert_eq!(
+                    campaign.forest.session_state_of(actor_session),
+                    tidepool_runtime::session::ResidentSessionState::Gone
+                );
+                let returned = campaign
+                    .drive_actor_output(
+                        &store,
+                        dispatch_haskell_script(
+                            root.as_ref(),
+                            &tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/fresh_callable_exit_read.hs",
+                            ),
+                        ),
+                    )
+                    .await;
+                assert_eq!(
+                    retained_committed_display_text(
+                        &store,
+                        &actor_output_origin(
+                            &super::runtime_namespace(campaign.session_root.path()),
+                            campaign.actor.identity()
+                        ),
+                        &returned
+                    ),
+                    "True",
+                    "{returned}"
+                );
+            })
+        })
+        .await;
 }
 
 #[tokio::test]

@@ -210,9 +210,9 @@ pub use runtime_observation::{
     TrackedMessageObservation, TrackedMessageState,
 };
 pub use start::{
-    ActorEffectKeyWire, ActorEffectProfileWire, ActorReplacementDefinition, ActorStartCaptureError,
-    ArgonEffort, Backend, DeepSeekReasoning, Model, OpenAIModel, OpenAIReasoning, Reasoning,
-    ResidentActorStart, SpawnContextWire, SpawnError, SpawnRetainedResources, WorkerLifetime,
+    ActorEffectKeyWire, ActorEffectProfileWire, ActorStartCaptureError, ArgonEffort, Backend,
+    DeepSeekReasoning, Model, OpenAIModel, OpenAIReasoning, Reasoning, ResidentActorStart,
+    SpawnContextWire, SpawnError, SpawnRetainedResources, WorkerLifetime,
 };
 pub use termination::{
     ActorCompilerCloseOwner, ActorExitAlreadyPublished, ActorExitKind, ActorLifecycle,

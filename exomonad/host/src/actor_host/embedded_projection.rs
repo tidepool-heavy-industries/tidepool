@@ -547,14 +547,8 @@ mod tests {
     }
 
     #[test]
-    fn paused_lifecycle_preserves_browser_projection_classification() {
-        for lifecycle in [
-            None,
-            Some(exomonad_actor::ActorLifecycle::Live),
-            Some(exomonad_actor::ActorLifecycle::Paused(
-                "retained input".into(),
-            )),
-        ] {
+    fn live_lifecycle_preserves_browser_projection_classification() {
+        for lifecycle in [None, Some(exomonad_actor::ActorLifecycle::Live)] {
             let mut root = node(1, None, false);
             root.lifecycle = lifecycle;
             let mut projection = EmbeddedProjection::default();

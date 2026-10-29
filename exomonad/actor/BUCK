@@ -97,7 +97,6 @@ rust_filegroup(
         "src/kernel/lifecycle/control_cluster_tests.rs": "exomonad/actor/src/kernel/lifecycle/control_cluster_tests.rs",
         "src/kernel/lifecycle/resident.rs": "exomonad/actor/src/kernel/lifecycle/resident.rs",
         "src/kernel/lifecycle/resident/provider_initial.rs": "exomonad/actor/src/kernel/lifecycle/resident/provider_initial.rs",
-        "src/kernel/lifecycle/transfer.rs": "exomonad/actor/src/kernel/lifecycle/transfer.rs",
         "src/lib.rs": "exomonad/actor/src/lib.rs",
         "src/lineage.rs": "exomonad/actor/src/lineage.rs",
         "src/lineage/capture_lifetime_tests.rs": "exomonad/actor/src/lineage/capture_lifetime_tests.rs",
@@ -166,7 +165,6 @@ rust_filegroup(
         "src/resident_actor/provider_initial_tests.rs": "exomonad/actor/src/resident_actor/provider_initial_tests.rs",
         "src/resident_actor/provider_initial_tests/generation_support.rs": "exomonad/actor/src/resident_actor/provider_initial_tests/generation_support.rs",
         "src/resident_actor/provider_owner_tests.rs": "exomonad/actor/src/resident_actor/provider_owner_tests.rs",
-        "src/resident_actor/replacement.rs": "exomonad/actor/src/resident_actor/replacement.rs",
         "src/resident_actor/request_wait.rs": "exomonad/actor/src/resident_actor/request_wait.rs",
         "src/resident_actor/request_wait_tests.rs": "exomonad/actor/src/resident_actor/request_wait_tests.rs",
         "src/resident_actor/root_preparation.rs": "exomonad/actor/src/resident_actor/root_preparation.rs",
@@ -357,7 +355,6 @@ rust_filegroup(
         "src/kernel/lifecycle/control_cluster_tests.rs": "exomonad/actor/src/kernel/lifecycle/control_cluster_tests.rs",
         "src/kernel/lifecycle/resident.rs": "exomonad/actor/src/kernel/lifecycle/resident.rs",
         "src/kernel/lifecycle/resident/provider_initial.rs": "exomonad/actor/src/kernel/lifecycle/resident/provider_initial.rs",
-        "src/kernel/lifecycle/transfer.rs": "exomonad/actor/src/kernel/lifecycle/transfer.rs",
         "src/lib.rs": "exomonad/actor/src/lib.rs",
         "src/lineage.rs": "exomonad/actor/src/lineage.rs",
         "src/lineage/capture_lifetime_tests.rs": "exomonad/actor/src/lineage/capture_lifetime_tests.rs",
@@ -462,9 +459,6 @@ rust_filegroup(
         "src/resident_actor/provider_initial_tests.rs": "exomonad/actor/src/resident_actor/provider_initial_tests.rs",
         "src/resident_actor/provider_initial_tests/generation_support.rs": "exomonad/actor/src/resident_actor/provider_initial_tests/generation_support.rs",
         "src/resident_actor/provider_owner_tests.rs": "exomonad/actor/src/resident_actor/provider_owner_tests.rs",
-        "src/resident_actor/replacement.rs": "exomonad/actor/src/resident_actor/replacement.rs",
-        "src/resident_actor/replacement/refusal_tests.rs": "exomonad/actor/src/resident_actor/replacement/refusal_tests.rs",
-        "src/resident_actor/replacement_staging_inputs.hs": "exomonad/actor/src/resident_actor/replacement_staging_inputs.hs",
         "src/resident_actor/request_wait.rs": "exomonad/actor/src/resident_actor/request_wait.rs",
         "src/resident_actor/request_wait_tests.rs": "exomonad/actor/src/resident_actor/request_wait_tests.rs",
         "src/resident_actor/root_preparation.rs": "exomonad/actor/src/resident_actor/root_preparation.rs",
@@ -503,8 +497,6 @@ rust_filegroup(
         "src/resident_workbench/failure_diagnostic_tests.rs": "exomonad/actor/src/resident_workbench/failure_diagnostic_tests.rs",
         "src/resident_workbench/generation_admission.rs": "exomonad/actor/src/resident_workbench/generation_admission.rs",
         "src/resident_workbench/reload_preparation.rs": "exomonad/actor/src/resident_workbench/reload_preparation.rs",
-        "src/resident_workbench/replacement_input_tests.rs": "exomonad/actor/src/resident_workbench/replacement_input_tests.rs",
-        "src/resident_workbench/replacement_inputs.hs": "exomonad/actor/src/resident_workbench/replacement_inputs.hs",
         "src/resident_workbench/request.rs": "exomonad/actor/src/resident_workbench/request.rs",
         "src/resident_workbench/structured_introspection.rs": "exomonad/actor/src/resident_workbench/structured_introspection.rs",
         "src/resident_workbench/to_haskell.rs": "exomonad/actor/src/resident_workbench/to_haskell.rs",
@@ -627,7 +619,6 @@ tidepool_rust_binary(
         "exomonad/actor/src/resident_actor/capture_workspace_child.hs",
         "exomonad/actor/src/resident_actor/jev_form_runtime_tests/composed.hs",
         "exomonad/actor/src/resident_actor/jev_recording_semantics.hs",
-        "exomonad/actor/src/resident_actor/replacement_staging_inputs.hs",
         "exomonad/actor/src/resident_workbench/display_callback_immediate.hs",
         "exomonad/actor/src/resident_workbench/replacement_inputs.hs",
     ],
@@ -2158,7 +2149,6 @@ filegroup(
         "exomonad/actor/src/kernel/lifecycle/control_cluster_tests.rs": "src/kernel/lifecycle/control_cluster_tests.rs",
         "exomonad/actor/src/kernel/lifecycle/resident.rs": "src/kernel/lifecycle/resident.rs",
         "exomonad/actor/src/kernel/lifecycle/resident/provider_initial.rs": "src/kernel/lifecycle/resident/provider_initial.rs",
-        "exomonad/actor/src/kernel/lifecycle/transfer.rs": "src/kernel/lifecycle/transfer.rs",
         "exomonad/actor/src/lib.rs": "src/lib.rs",
         "exomonad/actor/src/lineage.rs": "src/lineage.rs",
         "exomonad/actor/src/lineage/capture_lifetime_tests.rs": "src/lineage/capture_lifetime_tests.rs",
@@ -2263,9 +2253,6 @@ filegroup(
         "exomonad/actor/src/resident_actor/provider_initial_tests.rs": "src/resident_actor/provider_initial_tests.rs",
         "exomonad/actor/src/resident_actor/provider_initial_tests/generation_support.rs": "src/resident_actor/provider_initial_tests/generation_support.rs",
         "exomonad/actor/src/resident_actor/provider_owner_tests.rs": "src/resident_actor/provider_owner_tests.rs",
-        "exomonad/actor/src/resident_actor/replacement.rs": "src/resident_actor/replacement.rs",
-        "exomonad/actor/src/resident_actor/replacement/refusal_tests.rs": "src/resident_actor/replacement/refusal_tests.rs",
-        "exomonad/actor/src/resident_actor/replacement_staging_inputs.hs": "src/resident_actor/replacement_staging_inputs.hs",
         "exomonad/actor/src/resident_actor/request_wait.rs": "src/resident_actor/request_wait.rs",
         "exomonad/actor/src/resident_actor/request_wait_tests.rs": "src/resident_actor/request_wait_tests.rs",
         "exomonad/actor/src/resident_actor/root_preparation.rs": "src/resident_actor/root_preparation.rs",
@@ -2304,8 +2291,6 @@ filegroup(
         "exomonad/actor/src/resident_workbench/failure_diagnostic_tests.rs": "src/resident_workbench/failure_diagnostic_tests.rs",
         "exomonad/actor/src/resident_workbench/generation_admission.rs": "src/resident_workbench/generation_admission.rs",
         "exomonad/actor/src/resident_workbench/reload_preparation.rs": "src/resident_workbench/reload_preparation.rs",
-        "exomonad/actor/src/resident_workbench/replacement_input_tests.rs": "src/resident_workbench/replacement_input_tests.rs",
-        "exomonad/actor/src/resident_workbench/replacement_inputs.hs": "src/resident_workbench/replacement_inputs.hs",
         "exomonad/actor/src/resident_workbench/request.rs": "src/resident_workbench/request.rs",
         "exomonad/actor/src/resident_workbench/structured_introspection.rs": "src/resident_workbench/structured_introspection.rs",
         "exomonad/actor/src/resident_workbench/to_haskell.rs": "src/resident_workbench/to_haskell.rs",
@@ -2764,13 +2749,6 @@ export_file(
 )
 
 export_file(
-    name = "haskell_test_fixture_7372632f7265736964656e745f6163746f722f7265706c6163656d656e745f73746167696e675f696e707574732e6873",
-    src = "src/resident_actor/replacement_staging_inputs.hs",
-    out = "replacement_staging_inputs.hs",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
     name = "haskell_test_fixture_7372632f7265736964656e745f6163746f722f73636f70655f72756e74696d655f63616e63656c2e6873",
     src = "src/resident_actor/scope_runtime_cancel.hs",
     out = "scope_runtime_cancel.hs",
@@ -2851,13 +2829,6 @@ export_file(
     name = "haskell_test_fixture_7372632f7265736964656e745f776f726b62656e63682f646973706c61795f66696c6573797374656d5f6572726f72732e6873",
     src = "src/resident_workbench/display_filesystem_errors.hs",
     out = "display_filesystem_errors.hs",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "haskell_test_fixture_7372632f7265736964656e745f776f726b62656e63682f7265706c6163656d656e745f696e707574732e6873",
-    src = "src/resident_workbench/replacement_inputs.hs",
-    out = "replacement_inputs.hs",
     visibility = ["PUBLIC"],
 )
 

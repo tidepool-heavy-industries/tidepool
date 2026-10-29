@@ -116,7 +116,6 @@ impl ActorTerminal {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum ActorLifecycle {
     Live,
-    Paused(String),
     Exited(ActorTerminal),
 }
 
@@ -1422,7 +1421,6 @@ struct RetainedCleanupState {
 }
 
 struct ExitState {
-    successor: Mutex<Option<crate::ActorRef>>,
     lifecycle: Mutex<LifecycleState>,
     cleanup: Mutex<RetainedCleanupState>,
     requested_shutdown: Mutex<Option<ActorTerminal>>,
@@ -1475,22 +1473,6 @@ impl RetainedActorExit {
         ActorLifecycleConnection { _sink: sink }
     }
 
-    pub(crate) fn publish_paused(&self, detail: String) {
-        let mut lifecycle = self.state.lifecycle.lock();
-        if !matches!(lifecycle.current, ActorLifecycle::Exited(_)) {
-            lifecycle.publish(ActorLifecycle::Paused(detail));
-        }
-    }
-
-    /// Exact replacement identity retained even if the controlling RPC loses
-    /// its waiter. This is observation metadata, never an address alias.
-    pub fn successor(&self) -> Option<crate::ActorRef> {
-        *self.state.successor.lock()
-    }
-
-    pub(crate) fn retain_successor(&self, successor: crate::ActorRef) {
-        self.state.successor.lock().get_or_insert(successor);
-    }
     /// Terminal-only legacy/forced exits deliberately have no cleanup proof.
     pub fn cleanup(&self) -> Option<crate::ResidentCleanupOutcome> {
         let state = self.state.cleanup.lock();
@@ -1752,7 +1734,6 @@ impl RetainedActorExit {
         let (changed, _) = watch::channel(0);
         Self {
             state: Arc::new(ExitState {
-                successor: Mutex::new(None),
                 lifecycle: Mutex::new(LifecycleState {
                     current: ActorLifecycle::Live,
                     connections: Vec::new(),
@@ -3159,19 +3140,10 @@ mod tests {
         assert_eq!(retained.lifecycle(), ActorLifecycle::Live);
         let (send, receive) = std::sync::mpsc::channel();
         let connection = retained.connect_lifecycle(move |event| send.send(event).is_ok());
-        retained.publish_paused("failed input retained".into());
-        assert_eq!(
-            retained.lifecycle(),
-            ActorLifecycle::Paused("failed input retained".into())
-        );
         assert_eq!(
             receive.try_iter().collect::<Vec<_>>(),
-            vec![
-                ActorLifecycle::Live,
-                ActorLifecycle::Paused("failed input retained".into())
-            ]
+            vec![ActorLifecycle::Live]
         );
-        assert_eq!(retained.get(), None);
         let (late_send, late_receive) = std::sync::mpsc::channel();
         let _late = retained.connect_lifecycle(move |event| late_send.send(event).is_ok());
         drop(connection);
@@ -3180,11 +3152,10 @@ mod tests {
         assert_eq!(
             late_receive.try_iter().collect::<Vec<_>>(),
             vec![
-                ActorLifecycle::Paused("failed input retained".into()),
+                ActorLifecycle::Live,
                 ActorLifecycle::Exited(completed("done"))
             ]
         );
-        retained.publish_paused("too late".into());
         assert_eq!(
             retained.lifecycle(),
             ActorLifecycle::Exited(completed("done"))
@@ -3209,7 +3180,6 @@ mod tests {
             let publish_barrier = barrier.clone();
             let task = std::thread::spawn(move || {
                 publish_barrier.wait();
-                publisher.publish_paused("paused".into());
                 publisher.publish(completed("done")).unwrap();
             });
             let (send, receive) = std::sync::mpsc::channel();
@@ -3219,7 +3189,6 @@ mod tests {
             let events: Vec<_> = receive.try_iter().collect();
             let expected = [
                 ActorLifecycle::Live,
-                ActorLifecycle::Paused("paused".into()),
                 ActorLifecycle::Exited(completed("done")),
             ];
             assert!(!events.is_empty());

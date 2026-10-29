@@ -315,7 +315,7 @@ rawProtectedOccurrences =
   [ "PublishProgressWith", "ObserveProgressWith", "ObserveWatchProgressWith"
   , "SubmitRequestWith", "ObserveResponseWith", "ObserveWatchResponseWith"
   , "AgentSessionPublishResponseWith", "AgentSessionPublishProgressResponseWith"
-  , "ActorStartWith", "ActorReplaceWith", "ActorWaitWith", "ActorPollWith", "ActorPublishExitWith"
+  , "ActorStartWith", "ActorWaitWith", "ActorPollWith", "ActorPublishExitWith"
   ]
 
 protectedConstructorDeclarations :: [AuthorityDeclaration]
@@ -332,12 +332,11 @@ protectedHelperDeclarations =
   , ProtectedDeclaration "Tidepool.Agent.Session" "publishResponse" False
   , ProtectedDeclaration "Tidepool.Agent.Session" "publishProgressResponse" False
   , ProtectedDeclaration "Tidepool.Actor" "startActorWithSite" False
-  , ProtectedDeclaration "Tidepool.Actor" "replaceActorWithSite" False
   ] ++ [ProtectedDeclaration (vsSitedModule spec) (vsSitedName spec) False
          | spec <- sitedVerbs, vsName spec `elem`
            ["request", "requestWithReplyTool", "requestWithProgress", "requestWithProgressInto", "pollResponse", "response", "settledResponse", "result", "settlement", "settlementSource"
-           , "startActor", "replaceActor", "startUnitActor", "runActor", "awaitExit", "pollExit"
-           , "start", "replace", "finish", "forwardResult", "progress"]]
+           , "startActor", "startUnitActor", "runActor", "awaitExit", "pollExit"
+           , "start", "finish", "forwardResult", "progress"]]
 
 authorityDeclaration :: AuthorityDeclaration -> (String, OccName, Bool)
 authorityDeclaration role = case role of

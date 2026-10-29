@@ -162,13 +162,11 @@ sitedVerbs =
   , (verb "progress" "Tidepool.Actor.Record" "progressSited" "Tidepool.Actor.Record"
       False [0] DeliverHostAnswer ProgressStateEvidence)
   , exitSite "startActor" "Tidepool.Actor"
-  , exitSite "replaceActor" "Tidepool.Actor"
   , exitSite "runActor" "Tidepool.Actor"
   , (exitSite "startUnitActor" "Tidepool.Actor") { vsAnswerSource = FirstTypeArgument }
   , exitSite "awaitExit" "Tidepool.Actor"
   , exitSite "pollExit" "Tidepool.Actor"
   , exitSite "start" "Tidepool.Actor.Record"
-  , exitSite "replace" "Tidepool.Actor.Record"
   , exitSite "finish" "Tidepool.Actor.Record"
   , verb "receive" "Tidepool.Actor"
       "receiveSited" "Tidepool.Actor" False [] DeliverLiveReentry SelectedAnswer

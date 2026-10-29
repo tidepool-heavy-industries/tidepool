@@ -100,8 +100,7 @@ const SHUTDOWN_CHILD_MARGIN: Duration = Duration::from_secs(5);
 /// outside `termination`'s own tests, so every write to an actor's exit
 /// declares which of the two writers it is.
 pub(crate) enum ExitAuthority<'a> {
-    /// The actor's own `finish_actor`: an ordinary stop (W1) or a
-    /// replacement fence (W2). Carries the children snapshot taken after
+    /// The actor's own `finish_actor` carries the children snapshot taken after
     /// child admission closed. A failed final observation stays distinct
     /// from an observed empty inventory in the retained cleanup evidence.
     Own {
@@ -114,16 +113,6 @@ pub(crate) enum ExitAuthority<'a> {
     /// The actor lost the task that owned its behavior. It can report failed
     /// execution and unconfirmed cleanup, but cannot run behavior shutdown.
     OwnerLostExecution,
-}
-
-/// What `finish_actor` is settling: an ordinary stop, or a replacement
-/// fence handing this actor's identity and owned handles to a successor.
-enum Disposition {
-    Stop(ActorTerminal),
-    Replaced {
-        successor: crate::ActorRef,
-        summary: String,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -204,7 +193,7 @@ fn advance_actor_ids_past(actor: crate::ActorId) {
 }
 
 /// Ownership issued before Ractor runs `pre_start`; live supervision may not yet
-/// be linked and remains independently queryable after replacement transfers.
+/// be linked and remains independently queryable after startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpawnOwnership {
     Independent,
@@ -346,15 +335,6 @@ impl KernelContext {
     ) -> Result<run_control::ObservationShareOutcome, run_control::DirectoryError> {
         self.directory
             .share_observation(self.identity, recipient, scope)
-            .await
-    }
-
-    pub(crate) async fn replacement_ingress_grant(
-        &self,
-        successor: ActorRef,
-    ) -> Result<run_control::ReplacementIngressGrant, run_control::DirectoryError> {
-        self.directory
-            .replacement_ingress_grant(self.identity, successor)
             .await
     }
 
@@ -525,23 +505,6 @@ impl KernelContext {
         Ok(reservation)
     }
 
-    pub(crate) async fn reserve_successor_creation(
-        &self,
-    ) -> Result<run_control::ActorReservation, ractor::SpawnErr> {
-        let admission = self
-            .lifecycle
-            .resource_admission()
-            .await
-            .map_err(|error| ractor::SpawnErr::StartupFailed(Box::new(error)))?;
-        let mut reservation = self
-            .directory
-            .reserve_successor(self.identity, self.identity.incarnation)
-            .await
-            .map_err(|error| ractor::SpawnErr::StartupFailed(Box::new(error)))?;
-        reservation.retain_parent_admission(admission);
-        Ok(reservation)
-    }
-
     pub(crate) async fn reserve_source_worker_creation(
         &self,
         lifetime: crate::WorkerLifetime,
@@ -564,50 +527,6 @@ impl KernelContext {
         .map_err(|error| ractor::SpawnErr::StartupFailed(Box::new(error)))?;
         reservation.retain_parent_admission(admission);
         Ok(reservation)
-    }
-
-    pub(crate) async fn reserve_source_successor_creation(
-        &self,
-        dependency: &crate::resident_workbench::generation_admission::SourceDependency,
-    ) -> Result<run_control::ActorReservation, ractor::SpawnErr> {
-        let admission = self
-            .lifecycle
-            .resource_admission()
-            .await
-            .map_err(|error| ractor::SpawnErr::StartupFailed(Box::new(error)))?;
-        let mut reservation = self
-            .directory
-            .reserve_source_successor(dependency, self.identity, self.identity.incarnation)
-            .await
-            .map_err(|error| ractor::SpawnErr::StartupFailed(Box::new(error)))?;
-        reservation.retain_parent_admission(admission);
-        Ok(reservation)
-    }
-
-    pub(crate) async fn spawn_successor<B: KernelBehavior>(
-        &self,
-        behavior: B,
-    ) -> Result<LocalActorRef, ractor::SpawnErr> {
-        let reservation = self.reserve_successor_creation().await?;
-        self.spawn_reserved_successor(None, behavior, reservation)
-            .await
-    }
-
-    pub(crate) async fn spawn_reserved_successor<B: KernelBehavior>(
-        &self,
-        name: Option<String>,
-        behavior: B,
-        reservation: run_control::ActorReservation,
-    ) -> Result<LocalActorRef, ractor::SpawnErr> {
-        self.prepare_worker(
-            name,
-            Box::new(behavior),
-            crate::WorkerLifetime::ActorOwned,
-            None,
-            true,
-            reservation,
-        )
-        .await
     }
 
     pub(crate) async fn children(&self) -> Result<Vec<LocalActorRef>, run_control::DirectoryError> {
@@ -738,7 +657,7 @@ impl KernelContext {
         lifetime: crate::WorkerLifetime,
         reservation: run_control::ActorReservation,
     ) -> Result<LocalActorRef, ractor::SpawnErr> {
-        self.prepare_worker(name, Box::new(behavior), lifetime, None, false, reservation)
+        self.prepare_worker(name, Box::new(behavior), lifetime, None, reservation)
             .await
     }
 
@@ -755,7 +674,6 @@ impl KernelContext {
             Box::new(behavior),
             lifetime,
             Some(admission),
-            false,
             reservation,
         )
         .await
@@ -767,12 +685,10 @@ impl KernelContext {
         behavior: Box<C>,
         lifetime: crate::WorkerLifetime,
         startup_admission: Option<Arc<dyn WorkerStartupAdmission>>,
-        successor: bool,
         mut reservation: run_control::ActorReservation,
     ) -> Result<LocalActorRef, ractor::SpawnErr> {
-        if !successor
-            && (lifetime == crate::WorkerLifetime::RunOwned)
-                != reservation.planned_ownership().is_independent()
+        if (lifetime == crate::WorkerLifetime::RunOwned)
+            != reservation.planned_ownership().is_independent()
         {
             return Err(ractor::SpawnErr::StartupFailed(
                 run_control::DirectoryError::Unauthorized {
@@ -889,21 +805,6 @@ pub trait KernelBehavior: Send + 'static {
     /// is exposed or any startup refusal can begin cancellable cleanup.
     fn observe_exit(&mut self, _context: &KernelContext) {}
 
-    fn replacement_staged(&self) -> bool {
-        false
-    }
-    /// Release an unadmitted recipe through the owner of its captured scope.
-    fn discard_replacement<'a>(
-        &'a mut self,
-        _definition: crate::ActorReplacementDefinition,
-    ) -> BoxFuture<'a, Result<(), KernelBehaviorError>> {
-        Box::pin(async {
-            Err(KernelBehaviorError {
-                detail: "actor cannot confirm replacement recipe cleanup".into(),
-                diagnostic: None,
-            })
-        })
-    }
     fn replace_spec<'a>(
         &'a mut self,
         _context: &'a KernelContext,
@@ -911,46 +812,6 @@ pub trait KernelBehavior: Send + 'static {
     ) -> BoxFuture<'a, Result<(), crate::SpecReplacementError>> {
         Box::pin(async { Err(crate::SpecReplacementError::Unavailable) })
     }
-
-    fn replace<'a>(
-        &'a mut self,
-        _context: &'a KernelContext,
-        _definition: crate::ActorReplacementDefinition,
-    ) -> BoxFuture<'a, Result<LocalActorRef, KernelBehaviorError>> {
-        Box::pin(async {
-            Err(KernelBehaviorError {
-                detail: "actor does not support stateful replacement".into(),
-                diagnostic: None,
-            })
-        })
-    }
-
-    /// A prepared successor is mailbox-inert until its predecessor's fence
-    /// transfers the accepted backlog and supervised children.
-    fn activate_replacement<'a>(
-        &'a mut self,
-        _context: &'a KernelContext,
-    ) -> BoxFuture<'a, Result<KernelStep<()>, KernelBehaviorError>> {
-        Box::pin(async {
-            Err(KernelBehaviorError {
-                detail: "actor has no prepared replacement".into(),
-                diagnostic: None,
-            })
-        })
-    }
-
-    fn commit_replacement(
-        &mut self,
-        _predecessor: &KernelContext,
-        _successor: &KernelContext,
-    ) -> Result<(), KernelBehaviorError> {
-        Err(KernelBehaviorError {
-            detail: "actor has no replacement custody".into(),
-            diagnostic: None,
-        })
-    }
-
-    fn replacement_retired(&mut self, _context: &KernelContext, _terminal: &ActorTerminal) {}
 
     fn begin_drain(&mut self) -> Result<(), KernelBehaviorError> {
         Err(KernelBehaviorError {
@@ -971,15 +832,6 @@ pub trait KernelBehavior: Send + 'static {
                 diagnostic: None,
             })
         })
-    }
-    /// Retain a failed input and its state instead of terminating this actor.
-    /// Returning true requires closing execution while retaining mailbox admission.
-    fn pause_failed_handler<'a>(
-        &'a mut self,
-        _context: &'a KernelContext,
-        _detail: &'a str,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(async { false })
     }
 
     fn source<'a>(
@@ -1275,7 +1127,6 @@ pub struct LocalActorArguments<B> {
 }
 
 pub struct LocalActorState<B> {
-    replacement: Option<PendingReplacement>,
     drain: DrainState,
     lifecycle: crate::kernel::LifecycleHandle,
     active_ingress: Option<crate::kernel::lifecycle::AdmittedKernelLease>,
@@ -1537,12 +1388,6 @@ enum ActorTaskOutcome<B, T> {
     Lost(String),
 }
 
-struct PendingReplacement {
-    successor: LocalActorRef,
-    reply: Option<ractor::RpcReplyPort<Result<LocalActorRef, crate::KernelInvocationFailure>>>,
-    shutdown_waiters: Vec<ractor::RpcReplyPort<ActorTerminal>>,
-}
-
 #[derive(Default)]
 enum DrainState {
     #[default]
@@ -1690,22 +1535,10 @@ fn admit_idle_message<B: KernelBehavior>(
     message: KernelMessage,
 ) -> Result<MessageDisposition, ActorProcessingErr> {
     let message = match message {
-        message @ KernelMessage::Shutdown { .. } if state.behavior.replacement_staged() => {
-            state.defer_back(message);
-            return Ok(MessageDisposition::Consumed);
-        }
-        message @ KernelMessage::RouteReady { .. }
-            if state.replacement.is_some() || state.behavior.replacement_staged() =>
-        {
-            state.defer_back(message);
-            return Ok(MessageDisposition::Consumed);
-        }
         message @ (KernelMessage::Cast { .. }
         | KernelMessage::Call { .. }
         | KernelMessage::Source(_))
-            if state.replacement.is_some()
-                || !state.deferred_mailbox.is_empty()
-                || !state.behavior.accepts_mailbox() =>
+            if !state.deferred_mailbox.is_empty() || !state.behavior.accepts_mailbox() =>
         {
             state.defer_back(message);
             schedule_deferred_mailbox(myself, state)?;
@@ -1722,19 +1555,14 @@ fn admit_idle_message<B: KernelBehavior>(
         }
         KernelMessage::DrainMailbox => {
             state.mailbox_drain_scheduled = false;
-            if state.replacement.is_some() {
-                return Ok(MessageDisposition::Consumed);
-            }
             let message = if state.behavior.accepts_mailbox() {
                 state.take_deferred(0)
-            } else if !state.behavior.replacement_staged() {
+            } else {
                 state
                     .deferred_mailbox
                     .iter()
                     .position(|message| deferred_control(message).is_some())
                     .and_then(|index| state.take_deferred(index))
-            } else {
-                None
             };
             let Some(message) = message else {
                 return Ok(MessageDisposition::Consumed);
@@ -1762,251 +1590,14 @@ async fn handle_executor_message<B: KernelBehavior>(
         KernelMessage::Admitted(_) => {
             return Err(std::io::Error::other("nested admitted envelope is invalid").into())
         }
-        KernelMessage::AbortReplacement { reply } => {
-            if !state.behavior.replacement_staged() {
-                reply
-                    .send(Err(KernelBehaviorError {
-                        detail: "actor is not a prepared replacement".into(),
-                        diagnostic: None,
-                    }))
-                    .ok();
-                return Ok(());
-            }
-            let terminal = finish_actor(
-                &myself,
-                state,
-                Disposition::Stop(ActorTerminal {
-                    kind: ActorExitKind::Cancelled,
-                    summary: "replacement preparation aborted".into(),
-                    diagnostic: None,
-                }),
-            )
-            .await;
-            let result = if state
-                .terminal
-                .cleanup()
-                .is_some_and(|cleanup| cleanup.is_confirmed())
-            {
-                Ok(())
-            } else {
-                Err(KernelBehaviorError {
-                    detail: format!("prepared actor cleanup unconfirmed: {}", terminal.summary),
-                    diagnostic: None,
-                })
-            };
-            reply.send(result).ok();
-        }
         KernelMessage::ReplaceSpec { definition, reply } => {
-            let outcome = if state.replacement.is_some() {
-                Err(crate::SpecReplacementError::Unavailable)
-            } else {
-                state
-                    .behavior
-                    .replace_spec(&state.context, *definition)
-                    .await
-            };
+            let outcome = state
+                .behavior
+                .replace_spec(&state.context, *definition)
+                .await;
             reply.send(outcome).ok();
         }
-        KernelMessage::Replace { definition, reply } => {
-            if state.replacement.is_some() {
-                let failure = match state.behavior.discard_replacement(*definition).await {
-                        Ok(()) => crate::KernelInvocationFailure::Rejected {
-                            receipts: Vec::new(),
-                            actor: state.context.identity,
-                            detail: "actor replacement is already in progress".into(),
-                            diagnostic: None,
-                        },
-                        Err(error) => crate::KernelInvocationFailure::Failed {
-                            receipts: Vec::new(),
-                            actor: state.context.identity,
-                            detail: format!(
-                                "actor replacement is already in progress; rejected recipe cleanup unconfirmed: {error}"
-                            ),
-                            diagnostic: error.diagnostic,
-                        },
-                    };
-                reply.send(Err(failure)).ok();
-            } else {
-                match state.behavior.replace(&state.context, *definition).await {
-                    Ok(successor) => {
-                        state.replacement = Some(PendingReplacement {
-                            successor,
-                            reply: Some(reply),
-                            shutdown_waiters: Vec::new(),
-                        })
-                    }
-                    Err(error) => {
-                        reply
-                            .send(Err(crate::KernelInvocationFailure::Rejected {
-                                receipts: Vec::new(),
-                                actor: state.context.identity,
-                                detail: error.detail,
-                                diagnostic: error.diagnostic,
-                            }))
-                            .ok();
-                    }
-                }
-            }
-        }
-        KernelMessage::ReplacementFence => {
-            state
-                .lifecycle
-                .wait_transactions()
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            let Some(mut pending) = state.replacement.take() else {
-                return Err(
-                    std::io::Error::other("replacement fence has no prepared successor").into(),
-                );
-            };
-            let successor_context = state
-                .context
-                .directory
-                .context(pending.successor.identity())
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))?
-                .ok_or_else(|| {
-                    std::io::Error::other("prepared successor lost its execution context")
-                })?;
-            if let Err(error) = state
-                .behavior
-                .commit_replacement(&state.context, &successor_context)
-            {
-                if let Some(reply) = pending.reply.take() {
-                    let _ = reply.send(Err(crate::KernelInvocationFailure::Failed {
-                        receipts: Vec::new(),
-                        actor: state.context.identity,
-                        detail: error.detail,
-                        diagnostic: error.diagnostic,
-                    }));
-                }
-                state.replacement = Some(pending);
-                return Ok(());
-            }
-            transfer_supervised_children(&state.context, &successor_context)
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            let grant = state
-                .context
-                .directory
-                .replacement_ingress_grant(state.context.identity, pending.successor.identity())
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            let transfer = state
-                .lifecycle
-                .transfer_backlog(std::mem::take(&mut state.deferred_mailbox), grant.clone())
-                .await;
-            if let Err(error) = transfer {
-                if matches!(
-                    error,
-                    crate::kernel::lifecycle::ReplacementIngressError::Refused(_)
-                ) {
-                    state.deferred_mailbox = state
-                        .lifecycle
-                        .take_refused_transfer_backlog()
-                        .await
-                        .map_err(|_| {
-                            std::io::Error::other(
-                                "refused replacement custody observation was lost",
-                            )
-                        })?;
-                }
-                if let Some(reply) = pending.reply.take() {
-                    let _ = reply.send(Err(crate::KernelInvocationFailure::CleanupUnconfirmed {
-                        source: None,
-                        receipts:Vec::new(),actor:state.context.identity,publication:None,
-                        detail:"replacement ingress adoption was not confirmed; retained custody requires cleanup".into(),
-                    }));
-                }
-                state.replacement = Some(pending);
-                return Ok(());
-            }
-            if let Err(_error) = pending
-                .successor
-                .lifecycle()
-                .activate_transferred_replacement(grant, !matches!(state.drain, DrainState::Open))
-                .await
-            {
-                if let Some(reply) = pending.reply.take() {
-                    let _ = reply.send(Err(crate::KernelInvocationFailure::CleanupUnconfirmed {
-                        source: None,
-                        receipts:Vec::new(),actor:state.context.identity,publication:None,
-                        detail:"replacement activation was not confirmed; successor retains transferred custody".into(),
-                    }));
-                }
-                state.replacement = Some(pending);
-                return Ok(());
-            }
-            let summary = format!("replaced by {:?}", pending.successor.identity());
-            if let Some(parent) = state
-                .context
-                .supervisor_identity()
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))?
-            {
-                if let Some(parent) = state
-                    .context
-                    .directory
-                    .context(parent)
-                    .await
-                    .map_err(|error| std::io::Error::other(error.to_string()))?
-                {
-                    myself.get_cell().unlink(parent.myself.get_cell());
-                }
-            }
-            let terminal = finish_actor(
-                &myself,
-                state,
-                Disposition::Replaced {
-                    successor: pending.successor.identity(),
-                    summary,
-                },
-            )
-            .await;
-            for reply in pending.shutdown_waiters {
-                reply.send(terminal.clone()).ok();
-            }
-            if let Some(reply) = pending.reply {
-                reply.send(Ok(pending.successor)).ok();
-            }
-            return Ok(());
-        }
-        KernelMessage::ActivateReplacement {
-            mut backlog,
-            draining,
-            reply,
-        } => {
-            backlog.append(&mut state.deferred_mailbox);
-            state.deferred_mailbox = backlog;
-            if draining {
-                state.lifecycle.close().await?;
-                state.drain = DrainState::Draining;
-            }
-            match state.behavior.activate_replacement(&state.context).await {
-                Ok(step) => {
-                    let _ = reply.send(Ok(()));
-                    if let Some(terminal) = state.context.requested_shutdown() {
-                        finish_actor(&myself, state, Disposition::Stop(terminal)).await;
-                    } else {
-                        finish_after_step(&myself, state, step).await;
-                    }
-                }
-                Err(error) => {
-                    let _ = reply.send(Err(error.clone()));
-                    fail_actor_with_error(&myself, state, error).await;
-                }
-            }
-        }
         KernelMessage::Drain { reply } => {
-            if state.replacement.is_some() {
-                reply
-                    .send(Err(KernelBehaviorError {
-                        detail: "actor replacement is in progress".into(),
-                        diagnostic: None,
-                    }))
-                    .ok();
-                return Ok(());
-            }
             let result = state.behavior.begin_drain().and_then(|()| {
                 if !matches!(state.drain, DrainState::Open) {
                     return Ok(());
@@ -2031,7 +1622,7 @@ async fn handle_executor_message<B: KernelBehavior>(
                 Ok(step) => finish_after_step(&myself, state, step).await,
                 Err(error) => {
                     let detail = format!("source handler failed: {error}");
-                    fail_handler_with_error(&myself, state, error.context(detail)).await
+                    fail_actor_with_error(&myself, state, error.context(detail)).await
                 }
             }
         }
@@ -2047,7 +1638,7 @@ async fn handle_executor_message<B: KernelBehavior>(
                 Ok(step) => finish_after_step(&myself, state, step).await,
                 Err(error) => {
                     let detail = format!("actor cast failed: {error}");
-                    fail_handler_with_error(&myself, state, error.context(detail)).await
+                    fail_actor_with_error(&myself, state, error.context(detail)).await
                 }
             }
         }
@@ -2080,7 +1671,7 @@ async fn handle_executor_message<B: KernelBehavior>(
                             diagnostic: error.diagnostic.clone(),
                         }))
                         .ok();
-                    fail_handler_with_error(
+                    fail_actor_with_error(
                         &myself,
                         state,
                         error.context(format!("actor call failed: {detail}")),
@@ -2162,11 +1753,7 @@ async fn handle_executor_message<B: KernelBehavior>(
             }
         }
         KernelMessage::Shutdown { terminal, reply } => {
-            if let Some(replacement) = &mut state.replacement {
-                replacement.shutdown_waiters.push(reply);
-                return Ok(());
-            }
-            let terminal = finish_actor(&myself, state, Disposition::Stop(terminal)).await;
+            let terminal = finish_actor(&myself, state, terminal).await;
             reply.send(terminal).ok();
         }
     }
@@ -2201,7 +1788,6 @@ where
         let startup_admission = arguments.startup_admission;
         let mut startup_refusal = arguments.startup_refusal;
         let mut state = Box::new(LocalActorState {
-            replacement: None,
             drain: DrainState::Open,
             lifecycle: arguments.lifecycle,
             active_ingress: None,
@@ -2249,11 +1835,11 @@ where
             finish_actor(
                 &state.context.myself.clone(),
                 &mut state,
-                Disposition::Stop(ActorTerminal {
+                ActorTerminal {
                     kind: ActorExitKind::Cancelled,
                     summary: cause.to_string(),
                     diagnostic: None,
-                }),
+                },
             )
             .await;
             return Err(Box::new(StartupRefusal {
@@ -2281,11 +1867,11 @@ where
             finish_actor(
                 &state.context.myself.clone(),
                 &mut state,
-                Disposition::Stop(ActorTerminal {
+                ActorTerminal {
                     kind: ActorExitKind::Cancelled,
                     summary: detail.to_string(),
                     diagnostic: None,
-                }),
+                },
             )
             .await;
             return Err(Box::new(StartupRefusal {
@@ -2298,11 +1884,11 @@ where
                 finish_actor(
                     &state.context.myself.clone(),
                     &mut state,
-                    Disposition::Stop(ActorTerminal {
+                    ActorTerminal {
                         kind: crate::ActorExitKind::Cancelled,
                         summary: detail.clone(),
                         diagnostic: None,
-                    }),
+                    },
                 )
                 .await;
                 return Err(Box::new(StartupRefusal {
@@ -2311,17 +1897,12 @@ where
                 }));
             }
         }
-        if !state.behavior.replacement_staged() {
-            if let Some(terminal) = state.context.requested_shutdown() {
-                finish_actor(
-                    &state.context.myself.clone(),
-                    &mut state,
-                    Disposition::Stop(terminal),
-                )
-                .await;
-                return Ok(state);
-            }
+
+        if let Some(terminal) = state.context.requested_shutdown() {
+            finish_actor(&state.context.myself.clone(), &mut state, terminal).await;
+            return Ok(state);
         }
+
         match state.behavior.start(&state.context).await {
             Ok(KernelStep::Continue(())) => {}
             Ok(KernelStep::ContinueLater(())) => {
@@ -2340,12 +1921,7 @@ where
                         ActorTerminal::new(ActorExitKind::Cancelled, error.to_string())
                     }),
                 };
-                finish_actor(
-                    &state.context.myself.clone(),
-                    &mut state,
-                    Disposition::Stop(terminal),
-                )
-                .await;
+                finish_actor(&state.context.myself.clone(), &mut state, terminal).await;
                 if let Err(error) = readiness {
                     return Err(Box::new(StartupRefusal {
                         cause: StartupFailureCause::Lifecycle(error),
@@ -2359,36 +1935,23 @@ where
                     format!("actor startup failed: {error}"),
                     error.diagnostic.clone(),
                 );
-                finish_actor(
-                    &state.context.myself.clone(),
-                    &mut state,
-                    Disposition::Stop(terminal),
-                )
-                .await;
+                finish_actor(&state.context.myself.clone(), &mut state, terminal).await;
                 return Err(Box::new(StartupRefusal {
                     cause: StartupFailureCause::Behavior(error),
                     cleanup: state.terminal.cleanup(),
                 }));
             }
         }
-        if !state.behavior.replacement_staged() {
-            if let Some(terminal) = state.context.requested_shutdown() {
-                finish_actor(
-                    &state.context.myself.clone(),
-                    &mut state,
-                    Disposition::Stop(terminal),
-                )
-                .await;
-            }
+
+        if let Some(terminal) = state.context.requested_shutdown() {
+            finish_actor(&state.context.myself.clone(), &mut state, terminal).await;
         }
+
         if let Err(error) = state.lifecycle.executor_started().await {
             finish_actor(
                 &state.context.myself.clone(),
                 &mut state,
-                Disposition::Stop(ActorTerminal::new(
-                    ActorExitKind::Cancelled,
-                    error.to_string(),
-                )),
+                ActorTerminal::new(ActorExitKind::Cancelled, error.to_string()),
             )
             .await;
             return Err(Box::new(StartupRefusal {
@@ -2683,8 +2246,6 @@ fn has_independent_workbench_tasks<B: KernelBehavior>(state: &LocalActorState<B>
     !state.pending_tasks.is_empty()
         && state.behavior.0.is_some()
         && state.behavior.allows_independent_workbench_admission()
-        && state.replacement.is_none()
-        && !state.behavior.replacement_staged()
         && state.pending_tasks.values().all(|pending| {
             matches!(pending, PendingActorTask::Workbench(workbench) if !workbench.serial)
         })
@@ -2736,9 +2297,7 @@ fn can_apply_independent_settlement<B: KernelBehavior>(
         return false;
     }
     match message.payload() {
-        KernelMessage::ReplaceSpec { .. } => state.replacement.is_none()
-
-            && !state.pending_tasks.values().any(|pending| {
+        KernelMessage::ReplaceSpec { .. } => !state.pending_tasks.values().any(|pending| {
                 matches!(pending, PendingActorTask::Workbench(workbench) if workbench.publication)
             }),
         KernelMessage::ToolCompleted { boundary, .. }
@@ -2936,7 +2495,7 @@ async fn start_kernel_task<B: KernelBehavior>(
         Ok(Ok(task)) => spawn_actor_task(myself, state, generation, task),
         Ok(Err(error)) => {
             state.pending_tasks.remove(&generation);
-            fail_handler_with_error(myself, state, {
+            fail_actor_with_error(myself, state, {
                 let detail = format!("Resume dispatch failed: {error}");
                 error.context(detail)
             })
@@ -3209,7 +2768,7 @@ async fn complete_actor_task<B: KernelBehavior>(
                 Ok(ActorAdvance::Complete(step)) => finish_after_step(myself, state, step).await,
                 Err(TaskApplyFailure::Invocation(error)) => {
                     let detail = format!("Resume failed: {error}");
-                    fail_handler_with_error(
+                    fail_actor_with_error(
                         myself,
                         state,
                         error.into_behavior_error().context(detail),
@@ -3248,7 +2807,6 @@ async fn maybe_drain<B: KernelBehavior>(
     state: &mut LocalActorState<B>,
 ) {
     if state.pending_tasks.is_empty()
-        && state.replacement.is_none()
         && matches!(state.drain, DrainState::Draining)
         && state.deferred_mailbox.is_empty()
         && state.behavior.accepts_mailbox()
@@ -3258,7 +2816,7 @@ async fn maybe_drain<B: KernelBehavior>(
             Ok(step) => finish_after_step(myself, state, step).await,
             Err(error) => {
                 let detail = format!("actor drain failed: {error}");
-                fail_handler_with_error(myself, state, error.context(detail)).await;
+                fail_actor_with_error(myself, state, error.context(detail)).await;
             }
         }
     }
@@ -3420,11 +2978,10 @@ fn schedule_deferred_mailbox<B>(
 where
     B: KernelBehavior,
 {
-    let runnable_control = !state.behavior.replacement_staged()
-        && state
-            .deferred_mailbox
-            .iter()
-            .any(|message| deferred_control(message).is_some());
+    let runnable_control = state
+        .deferred_mailbox
+        .iter()
+        .any(|message| deferred_control(message).is_some());
     let runnable = if state.pending_tasks.is_empty() {
         state.behavior.accepts_mailbox() || runnable_control
     } else {
@@ -3434,8 +2991,7 @@ where
                     if can_admit_deferred_workbench(state, &invocation))
         })
     };
-    if state.replacement.is_none()
-        && state.terminal.get().is_none()
+    if state.terminal.get().is_none()
         && runnable
         && !state.deferred_mailbox.is_empty()
         && !state.mailbox_drain_scheduled
@@ -3600,30 +3156,6 @@ where
     Ok((actor, task))
 }
 
-/// A handler failure pauses the actor so replacement can recover it in
-/// place — unless a drain was already requested. Once draining, the owner
-/// asked this actor to finish accepted work and exit; parking on a failure
-/// instead would leave `drainActor >> awaitExit` waiting with no exit and no
-/// error. Q1-B: a failing queued message behaves like a failing drain
-/// continuation, which already fails outright.
-async fn fail_handler_with_error<B>(
-    myself: &RactorRef<KernelMessage>,
-    state: &mut LocalActorState<B>,
-    error: KernelBehaviorError,
-) where
-    B: KernelBehavior,
-{
-    if matches!(state.drain, DrainState::Open)
-        && state
-            .behavior
-            .pause_failed_handler(&state.context, &error.detail)
-            .await
-    {
-        return;
-    }
-    fail_actor_with_error(myself, state, error).await;
-}
-
 async fn fail_actor<B>(
     myself: &RactorRef<KernelMessage>,
     state: &mut LocalActorState<B>,
@@ -3644,7 +3176,7 @@ async fn fail_actor_with_error<B>(
     finish_actor(
         myself,
         state,
-        Disposition::Stop(ActorTerminal::failed(error.detail, error.diagnostic)),
+        ActorTerminal::failed(error.detail, error.diagnostic),
     )
     .await;
 }
@@ -3673,7 +3205,7 @@ async fn settle_step<B, T>(
     let (output, terminal, resume) = step.into_parts();
     settle(output);
     if let Some(terminal) = terminal {
-        finish_actor(myself, state, Disposition::Stop(terminal)).await;
+        finish_actor(myself, state, terminal).await;
     } else if resume {
         if let Err(error) = myself.send_message(KernelMessage::Resume {
             kind: crate::kernel::KernelResume::ContinueProgram,
@@ -3691,7 +3223,7 @@ async fn settle_step<B, T>(
 async fn finish_actor<B>(
     myself: &RactorRef<KernelMessage>,
     state: &mut LocalActorState<B>,
-    disposition: Disposition,
+    requested: ActorTerminal,
 ) -> ActorTerminal
 where
     B: KernelBehavior,
@@ -3699,17 +3231,9 @@ where
     if let Some(terminal) = state.terminal.get() {
         return terminal;
     }
-    let requested = match &disposition {
-        Disposition::Stop(terminal) => terminal.clone(),
-        Disposition::Replaced { summary, .. } => ActorTerminal {
-            kind: ActorExitKind::Cancelled,
-            summary: summary.clone(),
-            diagnostic: None,
-        },
-    };
     // Record the actual terminal disposition before asynchronous lifecycle
     // closure. Source settlement cannot reopen admission in that closing gap.
-    state.terminal.request_shutdown(requested);
+    state.terminal.request_shutdown(requested.clone());
     // Serialized mailbox execution closes completion admission here: queued
     // completion cannot run across this snapshot or after stopping the actor.
 
@@ -3726,97 +3250,50 @@ where
     };
     // Wait for admitted startup to register, then permanently reject creation,
     // including through cloned contexts and shutdown hooks.
-    match disposition {
-        Disposition::Stop(requested) => {
-            let requested = requested.bound_diagnostic();
-            // One shutdown deadline, computed once: hook admission and resource-scope
-            // checkout race it directly, and children get the remainder minus
-            // a margin so a child's own budget always expires first and it
-            // reports its own `Unconfirmed` outcome instead of being killed.
-            let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
-            let children_budget = SHUTDOWN_BUDGET.saturating_sub(SHUTDOWN_CHILD_MARGIN);
-            let children = combine_cleanup(
-                shutdown_children(&state.context, requested.kind, children_budget).await,
-                admission_cleanup,
-            );
-            let (hook, realm) = state
-                .behavior
-                .shutdown_components(&state.context, &requested, deadline)
-                .await;
-            let (children_snapshot, children) =
-                final_children_cleanup(&state.context, children).await;
-            // Q2-B: the exit kind is what was requested; cleanup uncertainty
-            // is a separate, already-retained fact and never rewrites it.
-            state.terminal.close_terminal_cleanup_admission();
-            state.pending_cleanup = Some(crate::ResidentCleanupOutcome {
-                actor: state.context.identity,
-                hook,
-                realm,
-                children,
-            });
-            publish_exit(
-                &state.terminal,
-                &requested,
-                ExitAuthority::Own {
-                    children: children_snapshot.as_deref(),
-                },
-            );
-            state.behavior.stopped(&state.context, &requested).await;
-            state.lifecycle.retire_resident(requested.clone());
-            state.lifecycle.executor_retired();
-            state.terminal.retain_cleanup(
-                state
-                    .pending_cleanup
-                    .take()
-                    .expect("stopped cleanup receipt"),
-            );
-            state.abnormal_retirement.take();
-            myself.stop(Some(requested.summary.clone()));
-            requested
-        }
-        Disposition::Replaced { successor, summary } => {
-            state.terminal.retain_successor(successor);
-            let terminal = ActorTerminal {
-                kind: ActorExitKind::Cancelled,
-                summary,
-                diagnostic: None,
-            };
-            // The RunControl transfer has acknowledged successor custody of
-            // every child and resource before this call. The predecessor's
-            // retained ingress and resource leases prevent retirement from
-            // overtaking that ownership handoff.
-            let (children_snapshot, children) =
-                final_children_cleanup(&state.context, admission_cleanup).await;
-            state.terminal.close_terminal_cleanup_admission();
-            state.pending_cleanup = Some(crate::ResidentCleanupOutcome {
-                actor: state.context.identity,
-                hook: crate::CleanupComponentOutcome::Confirmed,
-                realm: crate::CleanupComponentOutcome::Confirmed,
-                children,
-            });
-            publish_exit(
-                &state.terminal,
-                &terminal,
-                ExitAuthority::Own {
-                    children: children_snapshot.as_deref(),
-                },
-            );
-            state
-                .behavior
-                .replacement_retired(&state.context, &terminal);
-            state.lifecycle.retire_resident(terminal.clone());
-            state.lifecycle.executor_retired();
-            state.terminal.retain_cleanup(
-                state
-                    .pending_cleanup
-                    .take()
-                    .expect("replacement cleanup receipt"),
-            );
-            state.abnormal_retirement.take();
-            myself.stop(Some(terminal.summary.clone()));
-            terminal
-        }
-    }
+    let requested = requested.bound_diagnostic();
+    // One shutdown deadline, computed once: hook admission and resource-scope
+    // checkout race it directly, and children get the remainder minus
+    // a margin so a child's own budget always expires first and it
+    // reports its own `Unconfirmed` outcome instead of being killed.
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
+    let children_budget = SHUTDOWN_BUDGET.saturating_sub(SHUTDOWN_CHILD_MARGIN);
+    let children = combine_cleanup(
+        shutdown_children(&state.context, requested.kind, children_budget).await,
+        admission_cleanup,
+    );
+    let (hook, realm) = state
+        .behavior
+        .shutdown_components(&state.context, &requested, deadline)
+        .await;
+    let (children_snapshot, children) = final_children_cleanup(&state.context, children).await;
+    // Q2-B: the exit kind is what was requested; cleanup uncertainty
+    // is a separate, already-retained fact and never rewrites it.
+    state.terminal.close_terminal_cleanup_admission();
+    state.pending_cleanup = Some(crate::ResidentCleanupOutcome {
+        actor: state.context.identity,
+        hook,
+        realm,
+        children,
+    });
+    publish_exit(
+        &state.terminal,
+        &requested,
+        ExitAuthority::Own {
+            children: children_snapshot.as_deref(),
+        },
+    );
+    state.behavior.stopped(&state.context, &requested).await;
+    state.lifecycle.retire_resident(requested.clone());
+    state.lifecycle.executor_retired();
+    state.terminal.retain_cleanup(
+        state
+            .pending_cleanup
+            .take()
+            .expect("stopped cleanup receipt"),
+    );
+    state.abnormal_retirement.take();
+    myself.stop(Some(requested.summary.clone()));
+    requested
 }
 
 async fn final_children_cleanup(
@@ -3846,7 +3323,7 @@ async fn final_children_cleanup(
 /// own tests. `Own` asserts that every retained child already has an exit.
 /// Lifecycle admission has closed and admitted creation and transfer work
 /// has settled before RunControl supplies the child inventory. Child shutdown
-/// or acknowledged successor ownership supplies the corresponding exits.
+/// supplies the corresponding exits.
 /// A violation does not withhold
 /// publication — an owner with no exit at all is worse — it only records the
 /// invariant break.
@@ -3913,17 +3390,6 @@ impl Drop for StartupCustody {
             );
         }
     }
-}
-
-/// RunControl moves the actual supervision and cleanup ownership together.
-async fn transfer_supervised_children(
-    predecessor: &KernelContext,
-    successor: &KernelContext,
-) -> Result<(), run_control::DirectoryError> {
-    predecessor
-        .directory
-        .transfer_children(predecessor.identity, successor.identity)
-        .await
 }
 
 fn retained_child_cleanup(
@@ -4576,9 +4042,7 @@ mod tests {
         boxed_custody: Option<BehaviorCustody>,
         start_observations: Option<Arc<Mutex<Vec<(KernelContext, Option<ActorRef>)>>>>,
         cleanup_peers: Option<Arc<Mutex<Vec<LocalActorRef>>>>,
-        replacement_staged: bool,
         startup_gate: Option<(Arc<Notify>, Arc<Notify>)>,
-        startup_successor: Option<Arc<Mutex<Option<LocalActorRef>>>>,
         startup_terminal: Option<ActorTerminal>,
         calls: Arc<Mutex<Vec<&'static str>>>,
         mailbox_calls: Arc<Mutex<Vec<SessionId>>>,
@@ -4707,26 +4171,6 @@ mod tests {
             )
         }
 
-        fn replacement_staged(&self) -> bool {
-            self.replacement_staged
-        }
-
-        fn activate_replacement<'a>(
-            &'a mut self,
-            _context: &'a KernelContext,
-        ) -> BoxFuture<'a, Result<KernelStep<()>, KernelBehaviorError>> {
-            Box::pin(async move {
-                if !self.replacement_staged {
-                    return Err(KernelBehaviorError {
-                        detail: "probe is not staged".into(),
-                        diagnostic: None,
-                    });
-                }
-                self.replacement_staged = false;
-                self.mailbox_ready = true;
-                Ok(KernelStep::Continue(()))
-            })
-        }
         fn begin_drain(&mut self) -> Result<(), KernelBehaviorError> {
             Ok(())
         }
@@ -4817,7 +4261,6 @@ mod tests {
         ) -> BoxFuture<'_, Result<KernelStep<()>, KernelBehaviorError>> {
             self.record_custody_address("start");
             let observations = self.start_observations.clone();
-            let startup_successor = self.startup_successor.clone();
             let context = context.clone();
             let gate = self.startup_gate.clone();
             let terminal = self.startup_terminal.clone();
@@ -4826,13 +4269,7 @@ mod tests {
                     let supervisor = context.supervisor_identity().await.unwrap();
                     observations.lock().push((context.clone(), supervisor));
                 }
-                if let Some(successor) = startup_successor {
-                    let child = context
-                        .spawn_successor(observed_probe(observations.as_ref().unwrap()))
-                        .await
-                        .unwrap();
-                    *successor.lock() = Some(child);
-                }
+
                 if let Some((entered, release)) = gate {
                     entered.notify_one();
                     release.notified().await;
@@ -5112,8 +4549,6 @@ mod tests {
                 .is_none_or(|source| invocation.request().cell_source() == Some(source))
             {
                 self.owned_successor_gate.clone()
-            } else {
-                None
             };
             let successor_panics = self.owned_successor_panics;
             let actor = context.identity;
@@ -5410,9 +4845,7 @@ mod tests {
                 boxed_custody: None,
                 start_observations: None,
                 cleanup_peers: None,
-                replacement_staged: false,
                 startup_gate: None,
-                startup_successor: None,
                 startup_terminal: None,
                 calls: Arc::clone(&calls),
                 mailbox_calls: Arc::clone(&mailbox_calls),
@@ -7719,150 +7152,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unfinished_worker_link_refuses_reparent_without_reminting_plan() {
-        let observations = Arc::new(Mutex::new(Vec::new()));
-        let (directory, _directory_task) = LocalActorDirectory::start().await.unwrap();
-        let (parent, parent_task) = spawn_local_actor_in_directory(
-            None,
-            observed_probe(&observations),
-            crate::Incarnation(1),
-            directory.clone(),
-        )
-        .await
-        .unwrap();
-        let parent_context = observations.lock()[0].0.clone();
-        let (target, target_task) = spawn_local_actor_in_directory(
-            None,
-            observed_probe(&observations),
-            crate::Incarnation(1),
-            directory.clone(),
-        )
-        .await
-        .unwrap();
-        let target_context = observations.lock()[1].0.clone();
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let mut probe = observed_probe(&observations);
-        probe.startup_gate = Some((entered.clone(), release.clone()));
-        let creator = parent_context.clone();
-        let starting = tokio::spawn(async move {
-            creator
-                .spawn_worker(None, probe, crate::WorkerLifetime::ActorOwned)
-                .await
-        });
-        entered.notified().await;
-        let pending = observations.lock().last().unwrap().0.clone();
-        assert_eq!(pending.supervisor_identity().await.unwrap(), None);
-        assert!(
-            matches!(directory.transfer_children(parent.identity(), target.identity()).await,
-            Err(run_control::DirectoryError::LifetimeTransitionPending { actor }) if actor == pending.identity())
-        );
-        assert_eq!(
-            pending.spawn_ownership(),
-            SpawnOwnership::Supervised(parent.identity())
-        );
-        release.notify_one();
-        let child = starting.await.unwrap().unwrap();
-        assert_eq!(
-            pending.supervisor_identity().await.unwrap(),
-            Some(parent.identity())
-        );
-        directory
-            .transfer_children(parent.identity(), target.identity())
-            .await
-            .unwrap();
-        assert_eq!(
-            pending.supervisor_identity().await.unwrap(),
-            Some(target.identity())
-        );
-        // Repeated startup observation is historical, never a reset to old parent.
-        directory.observe_executor_linked(&child);
-        let transfer = directory
-            .reserve_worker_transfer(target.identity(), child.clone(), true)
-            .await
-            .unwrap();
-        drop(transfer);
-        assert!(target_context.owns_child(child.identity()).await.unwrap());
-        assert!(!parent_context.owns_child(child.identity()).await.unwrap());
-        parent
-            .shutdown(ActorTerminal::new(
-                ActorExitKind::Cancelled,
-                "test complete",
-            ))
-            .await
-            .unwrap();
-        parent_task.await.unwrap();
-        target
-            .shutdown(ActorTerminal::new(
-                ActorExitKind::Cancelled,
-                "test complete",
-            ))
-            .await
-            .unwrap();
-        target_task.await.unwrap();
-        assert!(child.terminal().get().is_some());
-    }
-
-    #[tokio::test]
-    async fn successor_started_before_live_link_keeps_issued_supervisor() {
-        let observations = Arc::new(Mutex::new(Vec::new()));
-        let (directory, _directory_task) = LocalActorDirectory::start().await.unwrap();
-        let (parent, parent_task) = spawn_local_actor_in_directory(
-            None,
-            observed_probe(&observations),
-            crate::Incarnation(1),
-            directory.clone(),
-        )
-        .await
-        .unwrap();
-        let parent_context = observations.lock()[0].0.clone();
-        let successor = Arc::new(Mutex::new(None));
-        let mut child_probe = observed_probe(&observations);
-        child_probe.startup_successor = Some(successor.clone());
-        let child = parent_context
-            .spawn_worker(None, child_probe, crate::WorkerLifetime::ActorOwned)
-            .await
-            .unwrap();
-        let observed = observations.lock().clone();
-        assert_eq!(observed.len(), 3);
-        assert_eq!(
-            observed[1].1, None,
-            "child start precedes actual Ractor link"
-        );
-        assert_eq!(
-            observed[2].1, None,
-            "successor start precedes actual Ractor link"
-        );
-        let successor = successor.lock().clone().unwrap();
-        assert_ne!(successor.identity(), child.identity());
-        assert_eq!(
-            observed[2].0.spawn_ownership(),
-            SpawnOwnership::Supervised(parent.identity())
-        );
-        assert_eq!(
-            observed[2].0.supervisor_identity().await.unwrap(),
-            Some(parent.identity())
-        );
-        assert!(parent_context
-            .owns_child(successor.identity())
-            .await
-            .unwrap());
-        parent
-            .shutdown(ActorTerminal::new(
-                ActorExitKind::Cancelled,
-                "test complete",
-            ))
-            .await
-            .unwrap();
-        parent_task.await.unwrap();
-        assert!(
-            successor.terminal().get().is_some(),
-            "parent lifetime includes successor"
-        );
-    }
-
-    #[tokio::test]
-    async fn startup_ownership_precedes_live_link_and_survives_reparenting() {
+    async fn startup_ownership_precedes_live_link() {
         let observations = Arc::new(Mutex::new(Vec::new()));
         let (directory, _directory_task) = LocalActorDirectory::start().await.unwrap();
         let (parent, parent_task) = spawn_local_actor_in_directory(
@@ -7912,52 +7202,6 @@ mod tests {
             }
             children.push((child, context));
         }
-        let (replacement_parent, replacement_task) = spawn_local_actor_in_directory(
-            None,
-            observed_probe(&observations),
-            crate::Incarnation(1),
-            directory.clone(),
-        )
-        .await
-        .unwrap();
-        let replacement_context = observations.lock().last().unwrap().0.clone();
-        transfer_supervised_children(&parent_context, &replacement_context)
-            .await
-            .unwrap();
-        assert!(!parent_context
-            .owns_child(children[0].0.identity())
-            .await
-            .unwrap());
-        assert!(replacement_context
-            .owns_child(children[0].0.identity())
-            .await
-            .unwrap());
-        let child_context = &children[0].1;
-        assert_eq!(
-            child_context.spawn_ownership(),
-            SpawnOwnership::Supervised(parent.identity())
-        );
-        assert_eq!(
-            child_context.supervisor_identity().await.unwrap(),
-            Some(replacement_parent.identity())
-        );
-        let successor = child_context
-            .spawn_successor(observed_probe(&observations))
-            .await
-            .unwrap();
-        let successor_context = observations.lock().last().unwrap().0.clone();
-        assert_eq!(
-            successor_context.spawn_ownership(),
-            SpawnOwnership::Supervised(replacement_parent.identity())
-        );
-        assert_eq!(
-            successor_context.supervisor_identity().await.unwrap(),
-            Some(replacement_parent.identity())
-        );
-        assert!(replacement_context
-            .owns_child(successor.identity())
-            .await
-            .unwrap());
         let batch = directory
             .seal()
             .await
@@ -7968,7 +7212,7 @@ mod tests {
             ))
             .await;
         let roots = batch.into_roots();
-        assert_eq!(roots.len(), 3, "two parents and the unlinked swarm child");
+        assert_eq!(roots.len(), 2, "parent and independent child");
         for root in roots {
             root.shutdown(ActorTerminal::new(
                 ActorExitKind::Cancelled,
@@ -7978,11 +7222,6 @@ mod tests {
             .unwrap();
         }
         parent_task.await.unwrap();
-        replacement_task.await.unwrap();
-        assert_eq!(
-            successor.terminal().get().unwrap().kind,
-            ActorExitKind::Cancelled
-        );
     }
 
     #[tokio::test]
@@ -8487,171 +7726,6 @@ mod tests {
             );
             assert!(child.terminal().cleanup().is_some());
         }
-    }
-
-    #[tokio::test]
-    async fn cancelled_prepared_replacement_accepts_custody_without_running_backlog() {
-        let mut probe = behavior(false);
-        probe.behavior.replacement_staged = true;
-        probe.behavior.mailbox_ready = false;
-        let (actor, task) = spawn_local_actor(None, probe.behavior).await.unwrap();
-        let batch = crate::kernel::RetirementBatch::issue(vec![(
-            actor.clone(),
-            ActorTerminal::new(ActorExitKind::Cancelled, "cancelled before activation"),
-        )])
-        .await;
-        let caller = ActorRef::first(crate::ActorId(99));
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let (reply, receive) = oneshot::channel();
-        actor
-            .address()
-            .send_message(KernelMessage::ActivateReplacement {
-                backlog: VecDeque::from([KernelMessage::Call {
-                    caller,
-                    ancestry: crate::CallAncestry::begin(caller),
-                    request: MailboxValue::probe(SessionId(7), dropped.clone()),
-                    reply: reply.into(),
-                }]),
-                draining: false,
-                reply: oneshot::channel().0.into(),
-            })
-            .unwrap();
-        task.await.unwrap();
-        assert!(
-            receive.await.is_err(),
-            "cancelled backlog cannot execute authored call"
-        );
-        assert!(probe.mailbox_calls.lock().is_empty());
-        assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            actor.terminal().get().unwrap().kind,
-            ActorExitKind::Cancelled
-        );
-        assert!(matches!(
-            actor.terminal().cleanup().unwrap().realm,
-            crate::CleanupComponentOutcome::Unsupported
-        ));
-        assert_eq!(batch.into_actors().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn prepared_replacement_defers_shutdown_until_activation() {
-        let mut probe = behavior(false);
-        probe.behavior.replacement_staged = true;
-        probe.behavior.mailbox_ready = false;
-        let (actor, task) = spawn_local_actor(None, probe.behavior).await.unwrap();
-        let (reply, receive) = oneshot::channel();
-        actor
-            .address()
-            .send_message(KernelMessage::Shutdown {
-                terminal: ActorTerminal {
-                    kind: ActorExitKind::Cancelled,
-                    summary: "queued shutdown".into(),
-                    diagnostic: None,
-                },
-                reply: reply.into(),
-            })
-            .unwrap();
-        actor
-            .address()
-            .send_message(KernelMessage::ActivateReplacement {
-                backlog: VecDeque::new(),
-                draining: false,
-                reply: oneshot::channel().0.into(),
-            })
-            .unwrap();
-        let terminal = tokio::time::timeout(Duration::from_secs(2), receive)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(terminal.kind, ActorExitKind::Cancelled);
-        task.await.unwrap();
-        assert!(matches!(
-            actor.terminal().cleanup().unwrap().realm,
-            crate::CleanupComponentOutcome::Unsupported
-        ));
-    }
-
-    #[tokio::test]
-    async fn replacement_activation_preserves_backlog_order_and_drain_intent() {
-        let mut probe = behavior(false);
-        probe.behavior.replacement_staged = true;
-        probe.behavior.mailbox_ready = false;
-        let (actor, task) = spawn_local_actor(None, probe.behavior).await.unwrap();
-        let caller = ActorRef::first(crate::ActorId(99));
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let make_call = |session| {
-            let (reply, receive) = oneshot::channel();
-            let message = KernelMessage::Call {
-                caller,
-                ancestry: crate::CallAncestry::begin(caller),
-                request: MailboxValue::probe(SessionId(session), Arc::clone(&dropped)),
-                reply: reply.into(),
-            };
-            (message, receive)
-        };
-        let (before_fence, before_reply) = make_call(1);
-        let (after_fence, after_reply) = make_call(2);
-        // New-source input can reach the quiet successor before activation.
-        actor.address().send_message(after_fence).unwrap();
-        actor
-            .address()
-            .send_message(KernelMessage::ActivateReplacement {
-                backlog: VecDeque::from([before_fence]),
-                draining: true,
-                reply: oneshot::channel().0.into(),
-            })
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            drop(before_reply.await.unwrap().unwrap());
-            drop(after_reply.await.unwrap().unwrap());
-            assert_eq!(actor.terminal().wait().await.kind, ActorExitKind::Completed);
-            task.await.unwrap();
-        })
-        .await
-        .unwrap();
-        assert_eq!(*probe.mailbox_calls.lock(), [SessionId(1), SessionId(2)]);
-        assert_eq!(*probe.calls.lock(), ["call", "call", "drain", "shutdown"]);
-        assert_eq!(dropped.load(Ordering::SeqCst), 2);
-        assert!(actor
-            .cast(
-                caller,
-                MailboxValue::probe(SessionId(3), Arc::clone(&dropped))
-            )
-            .await
-            .is_err());
-        assert_eq!(dropped.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn prepared_replacement_abort_cleans_only_an_unactivated_actor() {
-        let (active, active_task) = spawn_local_actor(None, behavior(false).behavior)
-            .await
-            .unwrap();
-        assert!(active.abort_prepared_replacement().await.is_err());
-        assert!(active.terminal().get().is_none());
-        let mut probe = behavior(false).behavior;
-        probe.replacement_staged = true;
-        probe.mailbox_ready = false;
-        let (prepared, task) = spawn_local_actor(None, probe).await.unwrap();
-        prepared
-            .abort_prepared_replacement()
-            .await
-            .expect_err("generic probe cannot attest resident realm cleanup");
-        task.await.unwrap();
-        assert!(matches!(
-            prepared.terminal().cleanup().unwrap().realm,
-            crate::CleanupComponentOutcome::Unsupported
-        ));
-        active
-            .shutdown(ActorTerminal {
-                kind: ActorExitKind::Cancelled,
-                summary: "test finished".into(),
-                diagnostic: None,
-            })
-            .await
-            .unwrap();
-        active_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -10031,18 +9105,12 @@ mod tests {
     // --- Actor exit contract (Q1-B, Q2-B, single publication owner, one
     // shutdown deadline) ---
 
-    /// A behavior whose `pause_failed_handler` always retains the failed
-    /// input, mirroring the resident actor's real pausing behavior.
-    /// `ProbeBehavior` has no such override and always fails outright, which
-    /// is not useful for exercising Q1-B (pausing must be possible at all
-    /// before "skip the pause while draining" is a meaningful assertion).
-    struct PausingProbe {
-        calls: Arc<Mutex<Vec<&'static str>>>,
+    /// A blocking handler followed by a deterministic failure.
+    struct FailingHandlerProbe {
         block: Arc<Notify>,
-        paused: Arc<AtomicBool>,
     }
 
-    impl PausingProbe {
+    impl FailingHandlerProbe {
         fn workbench(
             &mut self,
             _context: &KernelContext,
@@ -10062,16 +9130,9 @@ mod tests {
         }
     }
 
-    impl KernelBehavior for PausingProbe {
+    impl KernelBehavior for FailingHandlerProbe {
         fn begin_drain(&mut self) -> Result<(), KernelBehaviorError> {
-            if self.paused.load(Ordering::SeqCst) {
-                Err(KernelBehaviorError {
-                    detail: "actor is paused".into(),
-                    diagnostic: None,
-                })
-            } else {
-                Ok(())
-            }
+            Ok(())
         }
 
         fn drain<'a>(
@@ -10087,22 +9148,6 @@ mod tests {
                         diagnostic: None,
                     },
                 })
-            })
-        }
-
-        fn pause_failed_handler<'a>(
-            &'a mut self,
-            context: &'a KernelContext,
-            detail: &'a str,
-        ) -> BoxFuture<'a, bool> {
-            Box::pin(async move {
-                self.calls.lock().push("paused");
-                self.paused.store(true, Ordering::SeqCst);
-                context
-                    .lifecycle()
-                    .retained_terminal()
-                    .publish_paused(detail.to_owned());
-                true
             })
         }
 
@@ -10174,7 +9219,7 @@ mod tests {
                 Err(KernelInvocationFailure::Rejected {
                     receipts: Vec::new(),
                     actor: context.identity(),
-                    detail: "pausing probe has no tools".into(),
+                    detail: "failing handler probe has no tools".into(),
                     diagnostic: None,
                 })
             })
@@ -10225,17 +9270,12 @@ mod tests {
         fn child_exited(&mut self, _notice: ChildExitNotice) {}
     }
 
-    /// Q1-B: a handler failure while a drain was already requested ends the
-    /// actor `Failed` immediately, never `Paused`.
+    /// A handler failure preserves failed retirement after drain admission.
     #[tokio::test(start_paused = true)]
-    async fn paused_handler_while_draining_publishes_failed_exit() {
-        let calls = Arc::new(Mutex::new(Vec::new()));
+    async fn handler_failure_while_draining_publishes_failed_exit() {
         let block = Arc::new(Notify::new());
-        let paused = Arc::new(AtomicBool::new(false));
-        let probe = PausingProbe {
-            calls: Arc::clone(&calls),
+        let probe = FailingHandlerProbe {
             block: Arc::clone(&block),
-            paused,
         };
         let (actor, task) = spawn_local_actor(None, probe).await.unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -10286,25 +9326,14 @@ mod tests {
                 ActorLifecycle::Exited(terminal.clone())
             ]
         );
-        assert!(
-            calls.lock().is_empty(),
-            "pause_failed_handler must not run once a drain was requested"
-        );
         assert!(actor.terminal().cleanup().unwrap().is_confirmed());
     }
 
-    /// A pause that happens *before* a drain was requested is unaffected by
-    /// Q1-B: `begin_drain` keeps rejecting a paused actor explicitly.
+    /// A handler failure retires immediately, releasing its input once.
     #[tokio::test(start_paused = true)]
-    async fn pause_before_drain_still_rejects_drain_and_stays_live() {
-        let calls = Arc::new(Mutex::new(Vec::new()));
+    async fn handler_failure_retires_without_replay() {
         let block = Arc::new(Notify::new());
-        let paused = Arc::new(AtomicBool::new(false));
-        let probe = PausingProbe {
-            calls: Arc::clone(&calls),
-            block,
-            paused,
-        };
+        let probe = FailingHandlerProbe { block };
         let (actor, task) = spawn_local_actor(None, probe).await.unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let _connection = actor
@@ -10320,41 +9349,19 @@ mod tests {
                 request: MailboxValue::probe(SessionId(2), Arc::clone(&dropped)),
             })
             .unwrap();
-        for _ in 0..1000 {
-            if !calls.lock().is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(&*calls.lock(), &["paused"]);
-
-        let rejection = actor.drain().await.expect_err("paused actor rejects drain");
-        assert!(matches!(
-            rejection,
-            crate::KernelInvocationFailure::Rejected { .. }
-        ));
-        assert!(actor.terminal().get().is_none());
-        assert_eq!(
-            actor.terminal().lifecycle(),
-            ActorLifecycle::Paused("actor cast failed: second cast failed".into())
-        );
-
-        actor
-            .shutdown(ActorTerminal {
-                kind: ActorExitKind::Cancelled,
-                summary: "test finished".into(),
-                diagnostic: None,
-            })
-            .await
-            .unwrap();
+        let terminal = actor.terminal().wait().await;
         task.await.unwrap();
+        assert_eq!(terminal.kind, ActorExitKind::Failed);
+        assert!(terminal.summary.contains("second cast failed"));
+        assert!(actor.terminal().cleanup().unwrap().is_confirmed());
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
 
         let events = rx.try_iter().collect::<Vec<_>>();
         assert_eq!(events[0], ActorLifecycle::Live);
-        assert!(matches!(events[1], ActorLifecycle::Paused(_)));
+        assert_eq!(events.len(), 2);
         assert!(matches!(
             events.last().unwrap(),
-            ActorLifecycle::Exited(terminal) if terminal.kind == ActorExitKind::Cancelled
+            ActorLifecycle::Exited(terminal) if terminal.kind == ActorExitKind::Failed
         ));
     }
 
@@ -10766,85 +9773,6 @@ mod tests {
             actor.terminal().cleanup().unwrap().realm(),
             crate::CleanupComponentOutcome::Unconfirmed(_)
         ));
-    }
-
-    /// Single publication owner, W2: the replacement fence publishes the
-    /// predecessor's exit through `finish_actor`'s `Disposition::Replaced`
-    /// arm, the same function that publishes an ordinary stop.
-    #[tokio::test(start_paused = true)]
-    async fn replacement_fence_publishes_through_finish_actor() {
-        let (successor, successor_task) = spawn_local_actor(None, behavior(false).behavior)
-            .await
-            .unwrap();
-        let observations = Arc::new(Mutex::new(Vec::new()));
-        let (placeholder, placeholder_task) =
-            spawn_local_actor(None, observed_probe(&observations))
-                .await
-                .unwrap();
-        let terminal = placeholder.terminal().clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _connection = terminal.connect_lifecycle(move |event| tx.send(event).is_ok());
-        let context = Arc::new(observations.lock()[0].0.clone());
-        let lifecycle = context.lifecycle().clone();
-        // This unit boundary checks publication by finish_actor after its
-        // caller has selected a disposition; transfer authority is tested separately.
-        let mut state = LocalActorState {
-            active_ingress: None,
-            replacement: None,
-            drain: DrainState::Open,
-            lifecycle,
-            context,
-            behavior: BehaviorSlot(Some(Box::new(behavior(false).behavior))),
-            abnormal_retirement: None,
-            pending_tasks: HashMap::new(),
-            next_task_generation: 0,
-            pending_child_exits: Vec::new(),
-            terminal: terminal.clone(),
-            pending_cleanup: None,
-            deferred_mailbox: VecDeque::new(),
-            mailbox_drain_scheduled: false,
-        };
-
-        let summary = format!("replaced by {:?}", successor.identity());
-        let published = finish_actor(
-            placeholder.address(),
-            &mut state,
-            Disposition::Replaced {
-                successor: successor.identity(),
-                summary: summary.clone(),
-            },
-        )
-        .await;
-
-        assert_eq!(
-            published,
-            ActorTerminal {
-                kind: ActorExitKind::Cancelled,
-                summary,
-                diagnostic: None,
-            }
-        );
-        assert_eq!(
-            rx.try_iter().collect::<Vec<_>>(),
-            vec![
-                ActorLifecycle::Live,
-                ActorLifecycle::Exited(published.clone())
-            ]
-        );
-        assert_eq!(terminal.successor(), Some(successor.identity()));
-        assert_eq!(terminal.requested_shutdown(), Some(published.clone()));
-        assert!(terminal.cleanup().unwrap().is_confirmed());
-
-        placeholder_task.await.unwrap();
-        successor
-            .shutdown(ActorTerminal {
-                kind: ActorExitKind::Completed,
-                summary: "test done".into(),
-                diagnostic: None,
-            })
-            .await
-            .unwrap();
-        successor_task.await.unwrap();
     }
 }
 

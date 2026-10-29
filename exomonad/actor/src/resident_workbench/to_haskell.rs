@@ -185,7 +185,6 @@ pub(super) enum ProgressAnswer {
 
 pub(super) enum LifecycleAnswer {
     Live,
-    Paused(String),
     Exited(crate::ActorTerminal),
 }
 
@@ -198,9 +197,6 @@ impl ToHaskell for LifecycleAnswer {
     ) -> Result<(), BridgeError> {
         match self {
             Self::Live => visit_core(table, visitor, "ActorLive", |_| Ok(())),
-            Self::Paused(detail) => visit_core(table, visitor, "ActorPaused", |visitor| {
-                detail.visit(table, visitor)
-            }),
             Self::Exited(terminal) => visit_core(
                 table,
                 visitor,

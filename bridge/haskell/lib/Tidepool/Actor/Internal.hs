@@ -78,7 +78,6 @@ data ActorDefinition startup (protocol :: Type -> Type) exit where
        , internalWorkspace :: Maybe WorkspaceHandle
        , internalModelPermissions :: ModelPermissions
        , internalSources :: [Source protocol]
-       , internalReplacement :: Maybe (exit -> Eff actorEffs exit)
        }
     -> ActorDefinition startup protocol exit
 
@@ -116,7 +115,6 @@ pattern ActorDefinition
         , internalWorkspace = Nothing
         , internalModelPermissions = noModelPermissions
         , internalSources = []
-        , internalReplacement = Nothing
         }
 
 {-# COMPLETE ActorDefinition #-}

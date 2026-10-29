@@ -17,7 +17,6 @@ pub fn actor_decl() -> crate::EffectDecl {
             "ActorCastWith :: (Int, Int) -> protocol () -> Actor ()",
             "ActorTryCastWith :: (Int, Int) -> protocol () -> Actor (Either Text ())",
             "ActorDrainWith :: (Int, Int) -> Actor ()",
-            "ActorReplaceWith :: (Int, Int) -> RequestSite '[exit] siteReply -> (exit -> Eff childEffs ()) -> Text -> ActorEffectProfile -> Value -> Actor (Int, Int)",
         ],
         type_defs: &[
             "data ActorEffectProfile = ActorSelectedProfile [ActorEffectKey] deriving (Show, Eq)",

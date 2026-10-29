@@ -3599,10 +3599,6 @@ async fn work_router_queries_receipts_as_the_issuing_actor() {
     let store = super::display_output::open_run_store(campaign.session_root.path()).unwrap();
     let result = campaign.drive_actor_output(&store, query).await.unwrap();
     assert_eq!(explicit_display_output(&result)["text"], "True", "{result}");
-    let replaced = displayed(campaign, root.as_ref(),
-        "Right replacementSpec <- pure (workDefinition sources (notifyWork owner (workMessage id)))\ncollector <- R.replace collector replacementSpec\n_ <- R.call (workNotification (R.client collector)) receipt >>= display . (== Left NotificationUnauthorized)"
-    ).await;
-    assert_eq!(explicit_display_output(&replaced)["text"], "True", "{replaced}");
     let retained = displayed(
         campaign,
         root.as_ref(),

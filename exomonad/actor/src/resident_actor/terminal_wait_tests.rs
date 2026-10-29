@@ -126,10 +126,6 @@ async fn a_successor_terminal_cannot_satisfy_the_original_observation() {
     let retirement = crate::RetainedActorExit::new();
     let original = crate::RetainedActorExit::new();
     let successor = crate::RetainedActorExit::new();
-    original.retain_successor(ActorRef {
-        id: crate::ActorId(41),
-        incarnation: crate::Incarnation(2),
-    });
     let control = control();
     let mut wait = Box::pin(wait_exit_event(&original, &control, &retirement));
     assert!(matches!(futures_util::poll!(&mut wait), Poll::Pending));

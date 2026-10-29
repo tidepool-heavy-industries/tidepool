@@ -243,7 +243,6 @@ pub(crate) const AUTHORED_HIDDEN_BY_EFFECT: &[(&str, &[&str])] = &[
             "ActorCastWith",
             "ActorTryCastWith",
             "ActorDrainWith",
-            "ActorReplaceWith",
         ],
     ),
     (
@@ -251,7 +250,6 @@ pub(crate) const AUTHORED_HIDDEN_BY_EFFECT: &[(&str, &[&str])] = &[
         &[
             "ActorLifecycle",
             "ActorLive",
-            "ActorPaused",
             "ActorFinished",
             "ActorFailed",
             "ActorCancelled",
@@ -286,7 +284,6 @@ pub(crate) const AUTHORED_HIDDEN_BY_EFFECT: &[(&str, &[&str])] = &[
             "ActorLocalAttachLifecycleSourceWith",
             "ActorReceiveWith",
             "ActorReceiveStatefulWith",
-            "ActorCheckpointWith",
         ],
     ),
     (
@@ -897,7 +894,6 @@ pub(crate) const AUTHORED_HIDING_IMPORTS: &[&str] = &[
     "ActorCastWith",
     "ActorTryCastWith",
     "ActorDrainWith",
-    "ActorReplaceWith",
     "ActorLifecycle(..)",
     "ActorPublishExitWith",
     "ActorInstallShutdownWith",
@@ -918,7 +914,6 @@ pub(crate) const AUTHORED_HIDING_IMPORTS: &[&str] = &[
     "ActorLocalAttachLifecycleSourceWith",
     "ActorReceiveWith",
     "ActorReceiveStatefulWith",
-    "ActorCheckpointWith",
     "AgentStopControlOutcome(..)",
     "AgentRetentionError(..)",
     "AgentControlStopWith",
@@ -1074,7 +1069,9 @@ pub(crate) const AUTHORED_HIDING_IMPORTS: &[&str] = &[
 /// Capability types reimported without constructors into Authored.
 pub(crate) const AUTHORED_ABSTRACT_TYPES: &[&str] = &["WorkspaceHandle"];
 
-pub(crate) fn operation_documentation(type_name: &str) -> Option<Vec<crate::EffectOperationDocumentation>> {
+pub(crate) fn operation_documentation(
+    type_name: &str,
+) -> Option<Vec<crate::EffectOperationDocumentation>> {
     Some(match type_name {
         "Console" => vec![
             crate::EffectOperationDocumentation { name: "Print".into(), signature: "Print :: Text -> Console ()".into(), contract: vec![], source: None, examples: vec![] },

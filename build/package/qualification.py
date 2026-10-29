@@ -136,10 +136,10 @@ RESULT_DELIVERY_CASES = {
         "watch_forget": True,
         "receipt_equality": ["execution", "worktree"],
     },
-    "actor_host::fresh_child_tests::fresh_context_typed_exit_and_replacement_retain_callable_value": {
-        "placement": "issuer, typed predecessor and replacement have distinct sessions",
+    "actor_host::fresh_child_tests::fresh_context_typed_exit_retains_callable_value": {
+        "placement": "issuer and typed actor have distinct sessions",
         "input_path": "Selected empty effect row typed actor with scalar and callable state",
-        "predecessor_cancelled": True,
+        "actor_completed": True,
         "force_after_child_gone": [41, 42, 51, 41, 39],
         "repeated_read": "awaitExit followed by pollExit",
     },

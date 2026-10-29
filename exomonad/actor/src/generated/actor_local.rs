@@ -28,5 +28,4 @@ pub enum ActorLocalReq {
     ActorLocalAttachLifecycleSourceWith(((i64, i64), (i64, i64)), tidepool_bridge::HaskellValue),
     ActorReceiveWith(i64, tidepool_bridge::HaskellValue),
     ActorReceiveStatefulWith(i64, tidepool_bridge::HaskellValue),
-    ActorCheckpointWith(i64, tidepool_bridge::HaskellValue),
 }
