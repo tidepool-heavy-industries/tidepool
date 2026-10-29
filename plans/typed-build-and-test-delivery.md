@@ -49,6 +49,10 @@ recipe and every focused recipe in default workspace checks.
 
 Close these obligations on the joined revision with reproducible evidence:
 
+- Execute the canonical actor/host/runtime families on the joined revision.
+  Script checks and generated graphs do not establish Rust discovery coverage.
+  Preserve discovered ordinary/manual/support counts and execute representative
+  compiler, refusal and native cancellation histories through fixed resources.
 - Every retained suite has an authoritative discovery/execution owner and nonzero
   counted execution where applicable. Positive fixtures use typed, generated or
   production issuers; test-only authority factories and mutable fixture caches

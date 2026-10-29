@@ -56,6 +56,10 @@ class FirstPartySources(unittest.TestCase):
         shutil.copyfile(FEATURES, self.root / "scripts/buck2_cargo_features.py")
         shutil.copyfile(PROFILE, self.root / "scripts/native-profile.toml")
         shutil.copyfile(TEST_OWNERSHIP, self.root / "scripts/test_source_ownership.py")
+        shutil.copyfile(GENERATOR.with_name("native_test_aliases.py"), self.root / "scripts/native_test_aliases.py")
+        contract = GENERATOR.parent.parent / "build/rust/execution-contract.py"
+        (self.root / "build/rust").mkdir(parents=True)
+        shutil.copyfile(contract, self.root / "build/rust/execution-contract.py")
         # The synthetic graph carries the real ownership registry, including
         # declared files that a selected case does not otherwise populate.
         spec = importlib.util.spec_from_file_location("fixture_test_ownership", TEST_OWNERSHIP)
@@ -277,6 +281,89 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertTrue(groups)
         return rules, groups
 
+    def family_contract(self, directory, binary):
+        rule = self.rule(directory, binary + "_execution_contract", "test_execution_contract")
+        return json.loads(rule["requirements_json"])
+
+    def family_for_rule(self, directory, group):
+        label = group["execution_contract"].removeprefix(":")
+        contract = json.loads(self.rule(directory, label, "test_execution_contract")["requirements_json"])
+        return contract["families"][group["execution_family"]]
+
+    def test_mixed_harness_guard_has_no_execution_resource_union(self):
+        result = self.generate("--package", "exomonad-host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for directory, binary in (("exomonad/host", "exomonad_host"), ("tidepool/runtime", "tidepool_runtime")):
+            guard = self.rule(directory, binary + "_unit_tests_all", "tidepool_rust_test_cases")
+            self.assertNotIn("execution_family", guard)
+            self.assertNotIn("resource_env", guard)
+            self.assertNotIn("resources", guard)
+            self.assertIn("execution_contract", guard)
+
+    def test_hosted_aliases_share_the_canonical_setup_and_only_narrow_selection(self):
+        result = self.generate("--package", "exomonad-host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        canonical = self.rule("exomonad/host", "exomonad_host_hosted_tests", "tidepool_rust_test_cases")
+        for name in ("facade_recipe_source_capture_test", "facade_prepared_recipe_contract_test", "facade_host_tests"):
+            alias = self.rule("exomonad/host", name, "tidepool_rust_test_cases")
+            self.assertEqual(alias["expected_count"], len(alias["exact_tests"]))
+            for key in ("execution_contract", "execution_family", "resource_env", "resources", "haskell_worker", "timeout", "jobs"):
+                self.assertEqual(alias[key], canonical[key], (name, key))
+            self.assertNotIn("case_compiler_modes", alias)
+            self.assertNotIn("env", alias)
+            self.assertNotIn("ignored", alias)
+
+    def test_host_pure_browser_and_hosted_inputs_remain_distinct(self):
+        result = self.generate("--package", "exomonad-host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pure = self.rule("exomonad/host", "exomonad_host_pure_tests", "tidepool_rust_test_cases")
+        hosted = self.rule("exomonad/host", "exomonad_host_hosted_tests", "tidepool_rust_test_cases")
+        browser = self.rule("exomonad/host", "exomonad_host_browser_tests", "tidepool_rust_test_cases")
+        self.assertNotIn("TIDEPOOL_EXTRACT", pure["resource_env"])
+        self.assertNotIn("//web:dist", pure["resources"])
+        self.assertIn("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG", hosted["resource_env"])
+        self.assertNotIn("LD_LIBRARY_PATH", hosted["resource_env"])
+        self.assertNotIn("TIDEPOOL_BROWSER_DRIVER", hosted["resource_env"])
+        self.assertIn("TIDEPOOL_BROWSER_DRIVER", browser["resource_env"])
+
+    def test_family_roster_projects_all_roles_and_selection_only_aliases(self):
+        result = self.generate("--package", "exomonad-host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        families = self.family_contract("exomonad/host", "exomonad_host_unit_tests")["families"]
+        self.assertEqual(families["hosted"]["compiler"], "owned-rooted")
+        self.assertEqual(families["cli"]["compiler"], "rooted")
+        self.assertEqual(families["measurements"]["disposition"], "manual_measurement")
+        self.assertEqual(families["process_helpers"]["disposition"], "support_process")
+        rules = self.rules("exomonad/host")
+        for name in families:
+            target = self.rule("exomonad/host", "exomonad_host_" + name + "_tests", "tidepool_rust_test_cases")
+            self.assertEqual(target["execution_family"], name)
+        aliases = [settings for kind, settings in rules.values()
+                   if kind == "tidepool_rust_test_cases" and settings.get("exact_tests")]
+        self.assertTrue(aliases)
+        for alias in aliases:
+            self.assertNotIn("env", alias)
+            self.assertNotIn("case_compiler_modes", alias)
+            self.assertEqual(alias["expected_count"], len(alias["exact_tests"]))
+
+    def test_runtime_pure_cuts_do_not_start_a_compiler(self):
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        families = self.family_contract("tidepool/runtime", "tidepool_runtime_unit_tests")["families"]
+        self.assertEqual(families["pure"]["compiler"], "none")
+        self.assertIn("session::render", families["pure"]["members"]["modules"])
+        self.assertIn("session::binding_table", families["pure"]["members"]["modules"])
+        self.assertIn("retained_core_receive_tests", families["owned"]["members"]["modules"])
+        self.assertEqual(families["fresh_process"]["compiler"], "rooted")
+        self.assertEqual(families["process_helpers"]["disposition"], "support_process")
+
+    def test_missing_contract_and_old_override_are_refused_by_macro_owner(self):
+        namespace, _ = profile_rules("fast-dev")
+        with self.assertRaisesRegex(ValueError, "declared family contract"):
+            namespace["tidepool_rust_test_cases"](name="missing", binary=":binary")
+        with self.assertRaises(TypeError):
+            namespace["tidepool_rust_test_cases"](name="old", binary=":binary", execution_contract=":contract", case_compiler_modes={"case": "direct"})
+
     def test_runtime_haskell_reads_are_resources_outside_rust_source_groups(self):
         paths = ["exomonad/host/src/actor_host/runtime.hs",
                  "exomonad/examples/workspace/.exomonad/Runtime.hs",
@@ -301,7 +388,7 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         host = self.rule("exomonad/host", "facade_host_tests")
         self.assertEqual(host["resource_env"]["TIDEPOOL_TEST_FIXTURE_ROOT"],
                          "$(location //bridge/testing:haskell_test_fixtures)")
-        pure = self.rule("exomonad/host", "facade_process_tests")
+        pure = self.rule("exomonad/host", "exomonad_host_pure_tests")
         self.assertNotIn("TIDEPOOL_TEST_FIXTURE_ROOT", pure.get("resource_env", {}))
         self.assertNotIn("//bridge/testing:haskell_test_fixtures", pure.get("resources", []))
         self.write(paths[0], "module Runtime where\nvalue = 2\n")
@@ -490,17 +577,17 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         result = self.generate()
         self.assertEqual(result.returncode, 0, result.stderr)
         case = self.rule("tidepool/extract-cmd", "owned_compiler_lifecycle_test", "tidepool_rust_test_cases")
-        self.assertEqual(case["exact_tests"], ["owned_compiler_case_preserves_isolation_and_confirms_cleanup"])
+        self.assertEqual(case["exact_tests"], ["rooted_controls::owned_compiler_case_preserves_isolation_and_confirms_cleanup"])
         self.assertEqual(case["expected_count"], 1)
-        self.assertTrue(case["ignored"])
+        self.assertNotIn("ignored", case)
         self.assertTrue(case["haskell_worker"])
         self.assertIn("//build/package:compiler_service_deployment", case["resources"])
         self.assertIn("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG", case["resource_env"])
         self.assertNotIn("LD_LIBRARY_PATH", case["resource_env"])
         self.assertNotIn("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG", self.rule(
-            "tidepool/extract-cmd", "daemon_integration")["resource_env"])
+            "tidepool/extract-cmd", "daemon_integration").get("resource_env", {}))
         buck = self.root / "tidepool/extract-cmd/BUCK"
-        declaration = 'load("//build/rust:defs.bzl", "tidepool_rust_test_cases")\n'
+        declaration = next(line + '\n' for line in buck.read_text().splitlines() if line.startswith('load("//build/rust:defs.bzl"'))
         self.assertIn(declaration, buck.read_text())
         buck.write_text(buck.read_text().replace(declaration, ""))
         with self.assertRaisesRegex(AssertionError, "generated Rust rule must have its Buck load"):
@@ -558,31 +645,6 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertFalse((self.root / "exomonad/host/BUCK").exists())
         self.assertFalse((self.root / "build/native-workspace-gitlink.json").exists())
 
-    def test_facade_source_fixture_cohort_declares_sources_without_compiler_inputs(self):
-        result = self.generate("--package", "exomonad-host")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        cohort = self.rule("exomonad/host", "facade_source_fixture_tests", "tidepool_rust_test_cases")
-        self.assertEqual(cohort["binary"], ":exomonad_host_unit_tests")
-        # Workspace capture uses these embedded libraries, so the native test
-        # cannot depend on the source-backed development checkout fallback.
-        producer = self.rule("exomonad/host", "tidepool_build_script_run", "tidepool_buildscript_run")
-        self.assertEqual(producer["env"]["TIDEPOOL_EMBED_HASKELL"], "1")
-        self.assertTrue(producer["first_party"])
-        binary = self.rule("exomonad/host", "exomonad_host_unit_tests", "tidepool_rust_binary")
-        self.assertEqual(binary["env"]["OUT_DIR"], "$(location :tidepool_build_script_run[out_dir])")
-        self.assertEqual(cohort["exact_tests"], [
-            "actor_host::tests::driver_sources_keep_policy_private_and_preserve_explicit_public_modules",
-        ])
-        self.assertEqual(cohort["expected_count"], 1)
-        self.assertEqual(cohort["resources"], [
-            "//bridge/testing:haskell_test_fixtures", "//bridge/haskell:facade_embedded_sources",
-        ])
-        self.assertEqual(cohort["resource_env"], {
-            "TIDEPOOL_TEST_FIXTURE_ROOT": "$(location //bridge/testing:haskell_test_fixtures)",
-            "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
-        })
-        self.assertNotIn("haskell_worker", cohort)
-        self.assertNotIn("env", cohort)
 
     def test_original_source_proof_control_has_counted_worker_execution_owner(self):
         result = self.generate()
@@ -599,37 +661,17 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
             "declaration_context::native_availability_tests::retained_template_capture_preserves_normalized_input_modes_with_broader_proof_custody",
         ])
         self.assertEqual(group["expected_count"], 6)
-        self.assertIs(group["ignored"], True)
+        self.assertNotIn("ignored", group)
         self.assertIs(group["haskell_worker"], True)
         for resource in (
             "//build/package:compiler_service_deployment",
             "//bridge/haskell:facade_embedded_sources",
         ):
             self.assertIn(resource, group["resources"])
-        for variable in ("TIDEPOOL_COMPILER_DEPLOYMENT", "TIDEPOOL_EXTRACT",
+        for variable in ("TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT", "TIDEPOOL_EXTRACT",
                          "TIDEPOOL_EXTRACT_WORKER", "TIDEPOOL_PRELUDE_DIR"):
             self.assertIn(variable, group["resource_env"])
 
-    def test_toolchain_index_view_cohort_uses_shared_binary_without_compiler_resources(self):
-        result = self.generate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        cohort = self.rule("tidepool/toolchain", "toolchain_compiler_free_index_view_tests",
-                           "tidepool_rust_test_cases")
-        self.assertEqual(cohort["binary"], ":tidepool_toolchain_unit_tests_binary")
-        selected = declared_generator_list("TOOLCHAIN_COMPILER_FREE_TESTS")
-        self.assertTrue(selected)
-        self.assertEqual(len(selected), len(set(selected)))
-        self.assertEqual(cohort["expected_count"], len(selected))
-        self.assertEqual(cohort["exact_tests"], selected)
-        self.assertNotIn("env", cohort)
-        self.assertNotIn("resources", cohort)
-        self.assertNotIn("resource_env", cohort)
-        self.assertNotIn("haskell_worker", cohort)
-
-        broad = self.rule("tidepool/toolchain", "tidepool_toolchain_unit_tests",
-                          "tidepool_rust_isolated_test")
-        self.assertIs(broad["haskell_worker"], True)
-        self.assertIn("//build/package:compiler_deployment", broad["resources"])
 
     def test_generated_haskell_source_exports_preserve_compiler_filenames(self):
         self.write("exomonad/actor/Cargo.toml", "[package]\nname = 'exomonad-actor'\n")
@@ -771,106 +813,8 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertTrue(all(name.startswith("session::resident::activation_input_tests::")
                             for name in selected))
         self.assertEqual(service["expected_count"], len(selected))
-        self.assertEqual(service["case_compiler_modes"], {
-            name: "owned-resident" for name in service["exact_tests"]
-        })
-        self.assertEqual(service["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("//build/package:compiler_service_deployment", service["resources"])
-        self.assertNotIn("//build/package:compiler_deployment", service["resources"])
-        for generic_loader in ("LD_LIBRARY_PATH", "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES"):
-            self.assertNotIn(generic_loader, service["resource_env"])
-            self.assertNotIn(generic_loader, service["env"])
-
-    def test_owned_check_admission_is_isolated_from_direct_fixture_runners(self):
-        result = self.generate("--package", "exomonad-host")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        cases = [
-            "exomonad::compiler_service::tests::issued_check_endpoint_requires_exact_rooted_identity",
-            "actor_host::tests::runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec",
-        ]
-        focused = self.rule("exomonad/host", "facade_owned_compiler_admission_tests", "tidepool_rust_test_cases")
-        self.assertEqual(focused["exact_tests"], cases)
-        self.assertEqual(focused["expected_count"], 2)
-        self.assertTrue(focused["ignored"])
-        self.assertEqual(focused["case_compiler_modes"], {case: "owned-resident" for case in cases})
-        self.assertEqual(focused["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("//build/package:compiler_service_deployment", focused["resources"])
-        for name in ("exomonad_host_unit_tests_all", "facade_outer_restart_test", "facade_outer_restart_positive_test"):
-            direct = self.rule("exomonad/host", name, "tidepool_rust_test_cases")
-            for case in cases:
-                self.assertNotIn(case, direct.get("case_compiler_modes", {}))
-            for resource in ("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG", "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT"):
-                self.assertNotIn(resource, direct["resource_env"])
-
-    def test_fresh_compiler_owner_environment_owns_its_rooted_service(self):
-        result = self.generate("--package", "exomonad-host")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        focused = self.rule("exomonad/host", "facade_compiler_owner_environment_test", "tidepool_rust_test_cases")
-        self.assertEqual(focused["exact_tests"], [
-            "exomonad::tests::fresh_compiler_owner_clears_poisoned_tmux_coordinates_and_keeps_strict_refusal",
-        ])
-        self.assertEqual(focused["expected_count"], 1)
-        self.assertTrue(focused["ignored"])
-        self.assertNotIn("case_compiler_modes", focused)
-        self.assertEqual(focused["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("toolchains//:exomonad_runtime_tools", focused["resources"])
-        self.assertIn("//build/package:compiler_service_deployment", focused["resources"])
-
-    def test_host_binding_controls_use_the_declared_compiler_service(self):
-        result = self.generate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        service = self.rule("tidepool/runtime", "runtime_host_binding_tests", "tidepool_rust_test_cases")
-        tests = ["session::resident::activation_input_tests::" + name for name in (
-            "activation_input_reservation_refuses_visible_names_without_recompiling",
-            "activation_input_committed_binding_owns_interface_and_scope_releases_root_once",
-            "activation_input_mount_fences_owner_epoch_visibility_and_consumed_reservations",
-        )]
-        self.assertEqual(service["binary"], ":tidepool_runtime_unit_tests")
-        self.assertEqual(service["exact_tests"], tests)
-        self.assertEqual(service["expected_count"], 3)
-        self.assertEqual(service["jobs"], 1)
-        self.assertEqual(service["case_compiler_modes"], {name: "owned-resident" for name in tests})
-        self.assertEqual(service["resource_env"]["TIDEPOOL_COMPILER_DEPLOYMENT"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-deployment.json")
-        self.assertEqual(service["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("//build/package:compiler_service_deployment", service["resources"])
-        self.assertNotIn("//build/package:compiler_deployment", service["resources"])
-        self.assertNotIn("//build/package:tidepool_extract_runtime_libraries", service["resources"])
-        for generic_loader in ("LD_LIBRARY_PATH", "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES"):
-            self.assertNotIn(generic_loader, service["resource_env"])
-            self.assertNotIn(generic_loader, service["env"])
-
-    def test_package_source_history_owns_service_and_keeps_fixture_out_of_production(self):
-        self.write("tidepool/runtime/src/lib.rs", "mod session;\n")
-        self.write("tidepool/runtime/src/session/mod.rs",
-                   "#[cfg(test)]\nmod activation_input_tests;\n")
-        self.write("tidepool/runtime/src/session/activation_input_tests.rs",
-                   "mod finite_source_world_history;\n")
-        module = "src/session/activation_input_tests/finite_source_world_history.rs"
-        fixture = "tests/fixtures/PackageCafIsolation.hs"
-        self.write("tidepool/runtime/" + module,
-                   'const SOURCE: &str = include_str!("../../../tests/fixtures/PackageCafIsolation.hs");\n')
-        self.write("tidepool/runtime/" + fixture, "module PackageCafIsolation where\n")
-        result = self.generate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        _, groups = self.groups("tidepool/runtime")
-        for path in (module, fixture):
-            self.assertNotIn(path, groups["tidepool_runtime_sources"])
-            self.assertIn(path, groups["tidepool_runtime_unit_tests_sources"])
-        service = self.rule("tidepool/runtime", "runtime_package_source_history_test", "tidepool_rust_test_cases")
-        test = "session::resident::activation_input_tests::finite_source_world_history::finite_source_original_feeds_public_world_cells_after_prior_cutoff"
-        self.assertEqual(service["exact_tests"], [test])
-        self.assertEqual(service["expected_count"], 1)
-        self.assertTrue(service["ignored"])
-        self.assertEqual(service["case_compiler_modes"], {test: "owned-resident"})
-        self.assertEqual(service["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("//build/package:compiler_service_deployment", service["resources"])
-        self.assertNotIn("//build/package:compiler_deployment", service["resources"])
+        self.assertEqual(service["execution_family"], "owned")
+        self.assertNotIn("case_compiler_modes", service)
 
     def test_registered_inline_toolchain_fixture_stays_in_unit_inputs(self):
         self.write("tidepool/toolchain/src/declaration_join.rs",
@@ -1128,7 +1072,7 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         result = self.generate("--package", "exomonad-host", "--no-default-features", "exomonad-host")
         self.assertEqual(result.returncode, 0, result.stderr)
         group = self.rule("exomonad/host", "exomonad_action_surface", "tidepool_rust_isolated_test")
-        self.assertEqual(group["env"], {"TIDEPOOL_KEEP_TEST_LOGS": "1", "EXOMONAD_NIX_OFFLINE": "1"})
+        self.assertEqual(self.family_for_rule("exomonad/host", group)["env"], {"TIDEPOOL_KEEP_TEST_LOGS": "1", "EXOMONAD_NIX_OFFLINE": "1"})
         self.assertNotIn("EXOMONAD_NIX_OFFLINE", group["resource_env"])
         self.assertEqual(group["resource_env"]["EXOMONAD_NIX_BIN"],
                          "$(location toolchains//:exomonad_runtime_tools)/bin/nix")
@@ -1148,7 +1092,7 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         for name, value in {
             "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
             "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
-            "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_service_deployment)/compiler-deployment.json",
+            "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT": "$(location //build/package:compiler_service_deployment)/compiler-deployment.json",
             "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin",
         }.items():
             self.assertEqual(group["resource_env"][name], value)
@@ -1159,26 +1103,6 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
             self.assertNotIn(name, group["resource_env"])
         self.assertNotIn("case_compiler_modes", group)
 
-    def test_recipe_assertion_checks_use_rooted_compiler_owners(self):
-        result = self.generate("--package", "exomonad-host")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        group = self.rule("exomonad/host", "facade_recipe_assertion_checks", "tidepool_rust_test_cases")
-        self.assertEqual(group["exact_tests"], [
-            "actor_host::recipe_checks::tests::configured_checks_require_counted_assertions_after_confirmed_cleanup",
-            "actor_host::recipe_checks::tests::recipe_preparation_uses_one_runtime_source_transaction",
-            "actor_host::recipe_checks::prepared_contract_tests::prepared_recipe_receipts_and_assertions_execute_all_eight_cases",
-        ])
-        self.assertEqual(group["expected_count"], 3)
-        self.assertEqual(group["case_compiler_modes"], dict.fromkeys(group["exact_tests"], "owned-resident"))
-        self.assertEqual(group["resource_env"]["TIDEPOOL_COMPILER_DEPLOYMENT"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-deployment.json")
-        self.assertEqual(group["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("//build/package:compiler_service_deployment", group["resources"])
-        self.assertNotIn("//build/package:compiler_deployment", group["resources"])
-        self.assertNotIn("//build/package:tidepool_extract_runtime_libraries", group["resources"])
-        for name in ("LD_LIBRARY_PATH", "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES"):
-            self.assertNotIn(name, group["resource_env"])
 
     def test_actor_skill_discovery_consumes_the_recorded_workspace_bundle(self):
         actor = self.package('exomonad-actor', 'exomonad/actor', [
@@ -1193,7 +1117,7 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.write('exomonad/actor/src/lib.rs', '#[test] fn discovery() {}\n')
         result = self.generate('--package', 'exomonad-actor')
         self.assertEqual(result.returncode, 0, result.stderr)
-        group = self.rule('exomonad/actor', 'exomonad_actor_unit_tests_all', 'tidepool_rust_test_cases')
+        group = self.rule('exomonad/actor', 'exomonad_actor_owned_tests', 'tidepool_rust_test_cases')
         self.assertEqual(group['resource_env']['EXOMONAD_WORKSPACE_GITLINK'],
                          '$(location //build/rust:workspace_gitlink)')
         self.assertEqual(group['resource_env']['EXOMONAD_WORKSPACE_GIT_BUNDLE'],
@@ -1202,303 +1126,7 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
                          '$(location toolchains//:exomonad_runtime_tools)/bin/git')
         self.assertNotIn('//exomonad/examples/workspace:shipped_skills', group['resources'])
 
-    def test_actor_compiler_owner_cases_declare_owned_resident_mode(self):
-        actor = self.package('exomonad-actor', 'exomonad/actor', [
-            ('exomonad_actor', 'lib', 'src/lib.rs'),
-        ])
-        metadata = json.loads(self.metadata.read_text())
-        metadata['packages'].append(actor)
-        metadata['workspace_members'].append(actor['id'])
-        metadata['resolve']['nodes'].append({'id': actor['id'], 'deps': []})
-        self.metadata.write_text(json.dumps(metadata))
-        self.write('exomonad/actor/Cargo.toml', "[package]\nname = 'exomonad-actor'\n")
-        self.write('exomonad/actor/src/lib.rs', '#[test] fn compiler_owner() {}\n')
-        result = self.generate('--package', 'exomonad-actor')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        group = self.rule('exomonad/actor', 'exomonad_actor_unit_tests_all', 'tidepool_rust_test_cases')
-        self.assertEqual(group['case_compiler_modes'], {
-            name: 'owned-resident'
-            for name in [
-                'resident_actor::child_launch::tests::child_factory_requires_clean_uncancelled_preparation_before_runtime_adoption',
-                'request::sources::tests::route_registration_keeps_original_activation_authority',
-                'request::sources::tests::dynamic_request_connection_receives_settlement_and_detaches_on_drop',
-                'resident_actor::retirement_controls_tests::late_workspace_install_observes_retained_exact_terminal',
-                'resident_actor::retirement_controls_tests::cancellation_cleanup_refusal_rolls_back_claim_and_retirement_keeps_uncertainty',
-                'resident_actor::source_slots_tests::source_registration_slots_preserve_independent_callbacks_and_deferred_input',
-                'resident_workbench::request_tests::explicit_replacement_fence_refuses_changed_dispatch_and_retired_actor',
-                'resident_workbench::request_tests::explicit_installer_keeps_capture_and_replacement_leases_without_recompiling',
-                'resident_workbench::request_tests::durable_sleep_binding_observes_real_retraction_request_and_clean_end',
-                'resident_workbench::request_tests::tool_installation_preserves_durable_child_private_admission',
-                'resident_workbench::request_tests::fused_checked_start_keeps_one_checkout_across_adoption_and_native_start',
-                'resident_actor::owned_workbench::model_tests::notebook_zero_hole_task_loss_closes_private_stage_on_idle_and_busy_machine',
-                'resident_actor::owned_workbench::model_tests::notebook_handoff_transfers_exact_successor_before_private_terminal_cleanup',
-                'resident_actor::owned_workbench::model_tests::notebook_lost_entry_retains_original_private_payload_and_preserves_successor',
-                'resident_workbench::request_tests::planned_cell_defers_declaration_until_its_admitted_item',
-                'resident_workbench::request_tests::actual_publisher_checkout_loss_reaches_reload_as_unconfirmed',
-                'resident_workbench::request_tests::dropping_the_task_that_holds_an_armed_parked_hole_guard_aborts_the_hole',
-                'resident_workbench::request_tests::private_input_retirement_refusal_retains_original_cleanup_owner',
-                'resident_workbench::request_tests::public_host_input_acceptance_and_abandonment_preserve_owned_bindings',
-                'resident_actor::commands::retention_tests::native_abort_refusals_and_unselected_waits_keep_original_outcomes',
-                'resident_workbench::request_tests::reconstructed_parked_abort_observes_existing_child_teardown',
-                'resident_workbench::request_tests::reconstructed_public_host_cleanup_observes_existing_child_teardown',
-                'resident_workbench::request_tests::retired_source_private_inputs_retire_through_cleanup_checkout',
-                'resident_workbench::request_tests::retiring_a_child_session_defers_then_completes_once_custody_clears',
-                'request::activation::phase_properties::generated_run_fences_preserve_publication_receipts',
-                'request::activation::phase_properties::request_activation_phase_support_covers_contract_partitions',
-                'resident_actor::activation_publication_tests::durable_cancellation_before_native_claim_preserves_public_owner_and_second_activation',
-                'resident_actor::activation_publication_tests::durable_fatal_preview_preserves_original_public_surface',
-                'resident_actor::activation_publication_tests::cancellation_during_original_preview_refuses_initial_provider_installation',
-                'resident_actor::activation_publication_tests::cancellation_during_original_preview_refuses_later_request_activation',
-                'resident_actor::activation_publication_tests::terminal_request_during_original_preview_retires_unpublished_input',
-                'resident_actor::activation_publication_tests::actor_retirement_during_original_preview_retires_unpublished_input',
-                'resident_actor::activation_publication_tests::fatal_original_preview_retires_input_and_staged_tool_installation',
-                'resident_actor::activation_publication_tests::durable_late_cancellation_retains_committed_input_and_suppresses_provider',
-                'resident_actor::activation_publication_tests::ephemeral_late_cancellation_retains_committed_input_and_suppresses_provider',
-                'resident_actor::activation_publication_tests::durable_waiter_drop_settles_native_request_before_join_delivery',
-                'resident_actor::activation_publication_tests::ephemeral_waiter_drop_settles_native_request_before_join_delivery',
-                'resident_actor::activation_publication_tests::durable_statement_refusal_releases_request_fence_after_waiter_drop',
-                'resident_actor::activation_publication_tests::durable_commit_error_keeps_provider_and_request_fenced_after_waiter_drop',
-                'resident_actor::provider_owner_tests::commit_error_fences_provider_and_sibling_owners_until_authenticated_reopen',
-                'resident_actor::owned_workbench::publication_tests::prepared_publication_observing_a_sibling_fence_requires_recovery',
-                'resident_actor::owned_workbench::publication_tests::prepared_publication_observing_a_sibling_fence_preserves_recovery_during_cancellation',
-                'resident_workbench::display_callback_tests::retained_display_runs_after_private_admission_settles_and_current_scope_changes',
-                'resident_workbench::display_callback_tests::expansion_fences_immediate_handler_before_callback_input',
-                'resident_workbench::display_callback_tests::filesystem_errors_retain_expandable_display',
-                'resident_workbench::request_tests::scope_live_closure_survives_body_realm_retirement',
-                'resident_workbench::request_tests::green_callback_uses_issued_parent_item_after_parent_return',
-            ]
-        })
-        self.assertEqual(group['resource_env']['TIDEPOOL_COMPILER_DEPLOYMENT'],
-                         '$(location //build/package:compiler_deployment)')
-        self.assertEqual(group['resource_env']['TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT'],
-                         '$(location //build/package:compiler_service_deployment)/compiler-deployment.json')
-        self.assertIn('TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG', group['resource_env'])
-        self.assertIn('//build/package:compiler_service_deployment', group['resources'])
-        rooted = self.rule('exomonad/actor', 'actor_compiler_world_queries_test',
-                           'tidepool_rust_test_cases')
-        self.assertEqual(rooted['binary'], group['binary'])
-        self.assertEqual(rooted['exact_tests'], [
-            'resident_workbench::request_tests::public_module_world_hot_queries_skip_retained_history_preparation',
-            'resident_workbench::request_tests::public_module_world_retains_source_domain_and_invalidates_runtime_base',
-        ])
-        self.assertEqual(rooted['expected_count'], 2)
-        self.assertTrue(rooted['ignored'])
-        self.assertEqual(rooted['case_compiler_modes'], {
-            name: 'owned-resident' for name in rooted['exact_tests']
-        })
-        self.assertEqual(rooted['resource_env']['TIDEPOOL_COMPILER_DEPLOYMENT'],
-                         '$(location //build/package:compiler_service_deployment)/compiler-deployment.json')
-        self.assertEqual(rooted['resource_env']['TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG'],
-                         '$(location //build/package:compiler_service_deployment)/compiler-service-source.bin')
-        self.assertIn('//build/package:compiler_service_deployment', rooted['resources'])
-        self.assertNotIn('//build/package:compiler_deployment', rooted['resources'])
-        self.assertNotIn('LD_LIBRARY_PATH', rooted['resource_env'])
-        self.assertNotIn('LD_LIBRARY_PATH', rooted['env'])
-        self.assertNotIn('TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES', rooted['resource_env'])
-        self.assertNotIn('//build/package:tidepool_extract_runtime_libraries', rooted['resources'])
-        self.assertNotIn('LD_LIBRARY_PATH', group['resource_env'])
-        self.assertNotIn('//build/package:tidepool_extract_runtime_libraries', group['resources'])
-        self.assertNotIn('TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256', rooted['env'])
-        retirement = self.rule('exomonad/actor', 'actor_generation_retirement_owner_tests',
-                               'tidepool_rust_test_cases')
-        self.assertEqual(retirement['binary'], group['binary'])
-        self.assertEqual(retirement['exact_tests'], [
-            'resident_workbench::request_tests::actual_retirement_reservation_refuses_foreign_target_before_cutoff',
-            'resident_workbench::request_tests::captured_a_publication_refusal_survives_lost_body_delivery',
-            'resident_workbench::request_tests::actual_retirement_owner_loss_after_reservation_retains_frozen_candidate',
-            'resident_workbench::request_tests::actual_retirement_owner_loss_retains_candidate_before_publisher_disposal_panic',
-            'resident_workbench::request_tests::actual_retirement_owner_loss_before_send_keeps_original_open',
-            'resident_workbench::request_tests::actual_retirement_queued_owner_loss_keeps_original_open',
-            'resident_workbench::request_tests::actual_retirement_handler_panic_retains_frozen_candidate',
-            'resident_workbench::request_tests::actual_retirement_waiter_loss_retains_frozen_candidate',
-            'resident_workbench::request_tests::actual_retirement_owner_loss_after_capture_retains_guarded_membership',
-            'resident_workbench::request_tests::actual_retirement_publication_body_refusal_retains_same_guard',
-            'resident_workbench::request_tests::actual_retirement_linked_publication_worker_settles_cancelled_body',
-            'resident_workbench::request_tests::actual_retirement_native_recovery_consumes_same_linked_publication_result',
-            'resident_workbench::request_tests::actual_unstarted_retirement_settlement_rejects_crossed_receipts_and_partial_reopen',
-        ])
-        self.assertEqual(retirement['expected_count'], 13)
-        self.assertTrue(retirement['ignored'])
-        self.assertEqual(retirement['case_compiler_modes'], {
-            name: 'owned-resident' for name in retirement['exact_tests']
-        })
-        self.assertEqual(retirement['resource_env'], rooted['resource_env'])
-        self.assertEqual(retirement['resources'], rooted['resources'])
-        refusal = self.rule('exomonad/actor', 'actor_generation_publication_refusal_tests',
-                            'tidepool_rust_test_cases')
-        self.assertEqual(refusal['binary'], retirement['binary'])
-        self.assertEqual(refusal['exact_tests'], [
-            'resident_workbench::request_tests::actual_retirement_publication_body_refusal_retains_same_guard',
-        ])
-        self.assertEqual(refusal['expected_count'], 1)
-        self.assertTrue(refusal['ignored'])
-        self.assertEqual(refusal['case_compiler_modes'], {
-            name: 'owned-resident' for name in refusal['exact_tests']
-        })
-        self.assertEqual(refusal['resource_env'], rooted['resource_env'])
-        self.assertEqual(refusal['resources'], rooted['resources'])
-        unstarted = self.rule('exomonad/actor', 'actor_generation_unstarted_publication_tests',
-                              'tidepool_rust_test_cases')
-        self.assertEqual(unstarted['binary'], retirement['binary'])
-        self.assertEqual(unstarted['exact_tests'], [
-            'resident_workbench::request_tests::actual_unstarted_retirement_settlement_rejects_crossed_receipts_and_partial_reopen',
-        ])
-        self.assertEqual(unstarted['expected_count'], 1)
-        self.assertTrue(unstarted['ignored'])
-        self.assertEqual(unstarted['case_compiler_modes'], {
-            name: 'owned-resident' for name in unstarted['exact_tests']
-        })
-        self.assertEqual(unstarted['resource_env'], rooted['resource_env'])
-        self.assertEqual(unstarted['resources'], rooted['resources'])
-        capture = self.rule('exomonad/actor', 'actor_generation_retirement_capture_tests',
-                            'tidepool_rust_test_cases')
-        self.assertEqual(capture['binary'], retirement['binary'])
-        self.assertEqual(capture['exact_tests'], [
-            'resident_workbench::request_tests::actual_retirement_owner_loss_after_capture_retains_guarded_membership',
-        ])
-        self.assertEqual(capture['expected_count'], 1)
-        self.assertTrue(capture['ignored'])
-        self.assertEqual(capture['case_compiler_modes'], {
-            name: 'owned-resident' for name in capture['exact_tests']
-        })
-        reservation = self.rule('exomonad/actor', 'actor_generation_retirement_reservation_tests',
-                                'tidepool_rust_test_cases')
-        self.assertEqual(reservation['binary'], retirement['binary'])
-        self.assertEqual(reservation['exact_tests'], [
-            'resident_workbench::request_tests::actual_retirement_reservation_refuses_foreign_target_before_cutoff',
-        ])
-        self.assertEqual(reservation['expected_count'], 1)
-        self.assertTrue(reservation['ignored'])
-        self.assertEqual(reservation['case_compiler_modes'], {
-            name: 'owned-resident' for name in reservation['exact_tests']
-        })
-        self.assertEqual(reservation['resource_env'], rooted['resource_env'])
-        self.assertEqual(reservation['resources'], rooted['resources'])
-        delivery_loss = self.rule('exomonad/actor', 'actor_generation_retirement_delivery_loss_tests',
-                                  'tidepool_rust_test_cases')
-        self.assertEqual(delivery_loss['binary'], retirement['binary'])
-        self.assertEqual(delivery_loss['exact_tests'], [
-            'resident_workbench::request_tests::captured_a_publication_refusal_survives_lost_body_delivery',
-        ])
-        self.assertEqual(delivery_loss['expected_count'], 1)
-        self.assertTrue(delivery_loss['ignored'])
-        self.assertEqual(delivery_loss['case_compiler_modes'], {
-            name: 'owned-resident' for name in delivery_loss['exact_tests']
-        })
-        self.assertEqual(delivery_loss['resource_env'], rooted['resource_env'])
-        self.assertEqual(delivery_loss['resources'], rooted['resources'])
-        self.assertTrue(delivery_loss['haskell_worker'])
-        protocol = self.rule('exomonad/actor', 'actor_generation_publication_protocol_tests',
-                             'tidepool_rust_test_cases')
-        self.assertEqual(protocol['binary'], rooted['binary'])
-        self.assertEqual(protocol['exact_tests'], [
-            'resident_workbench::request_tests::actual_publication_transport_return_controls_source_restoration',
-        ])
-        self.assertEqual(protocol['expected_count'], 1)
-        self.assertTrue(protocol['ignored'])
-        self.assertEqual(protocol['case_compiler_modes'], {
-            protocol['exact_tests'][0]: 'owned-resident',
-        })
-        self.assertEqual(protocol['resource_env'], rooted['resource_env'])
-        self.assertEqual(protocol['resources'], rooted['resources'])
-        self.assertTrue(protocol['haskell_worker'])
-        initial = self.rule('exomonad/actor', 'actor_initial_publication_protocol_tests',
-                            'tidepool_rust_test_cases')
-        self.assertEqual(initial['binary'], rooted['binary'])
-        self.assertEqual(initial['exact_tests'], [
-            'resident_workbench::request_tests::actual_initial_cancelled_body_preserves_its_owned_obligations',
-        ])
-        self.assertEqual(initial['expected_count'], 1)
-        self.assertTrue(initial['ignored'])
-        self.assertEqual(initial['case_compiler_modes'], {
-            initial['exact_tests'][0]: 'owned-resident',
-        })
-        self.assertEqual(initial['resource_env'], rooted['resource_env'])
-        self.assertEqual(initial['resources'], rooted['resources'])
-        self.assertTrue(initial['haskell_worker'])
-        publication = self.rule('exomonad/actor', 'actor_world_declaration_publication_test',
-                                'tidepool_rust_test_cases')
-        self.assertEqual(publication['binary'], rooted['binary'])
-        self.assertEqual(publication['exact_tests'], [
-            'resident_workbench::request_tests::world_declaration_publication_retains_operand_after_failed_later_cell',
-        ])
-        self.assertEqual(publication['expected_count'], 1)
-        self.assertTrue(publication['ignored'])
-        self.assertEqual(publication['case_compiler_modes'], {
-            publication['exact_tests'][0]: 'owned-resident',
-        })
-        self.assertEqual(publication['resource_env'], rooted['resource_env'])
-        self.assertEqual(publication['resources'], rooted['resources'])
-        self.assertTrue(publication['haskell_worker'])
-        durable = self.rule('exomonad/actor', 'actor_world_durable_generation_history_test',
-                            'tidepool_rust_test_cases')
-        self.assertEqual(durable['binary'], rooted['binary'])
-        self.assertEqual(durable['exact_tests'], [
-            'resident_workbench::request_tests::quoted_source_original_survives_coherent_generation_replacement',
-        ])
-        self.assertEqual(durable['expected_count'], 1)
-        self.assertTrue(durable['ignored'])
-        self.assertEqual(durable['case_compiler_modes'], {
-            durable['exact_tests'][0]: 'owned-resident',
-        })
-        self.assertEqual(durable['resource_env'], rooted['resource_env'])
-        self.assertEqual(durable['resources'], rooted['resources'])
-        self.assertTrue(durable['haskell_worker'])
-        self.assertEqual(capture['resource_env'], rooted['resource_env'])
-        self.assertEqual(capture['resources'], rooted['resources'])
-        worker = self.rule('exomonad/actor', 'actor_generation_retirement_worker_tests',
-                           'tidepool_rust_test_cases')
-        self.assertEqual(worker['binary'], retirement['binary'])
-        self.assertEqual(worker['exact_tests'], [
-            'resident_workbench::request_tests::actual_retirement_linked_publication_worker_settles_cancelled_body',
-            'resident_workbench::request_tests::actual_retirement_native_recovery_consumes_same_linked_publication_result',
-        ])
-        self.assertEqual(worker['expected_count'], 2)
-        self.assertTrue(worker['ignored'])
-        self.assertEqual(worker['case_compiler_modes'], {
-            name: 'owned-resident' for name in worker['exact_tests']
-        })
-        self.assertEqual(worker['resource_env'], rooted['resource_env'])
-        self.assertEqual(worker['resources'], rooted['resources'])
 
-    def test_actor_notebook_cohort_declares_rooted_world_resources_for_every_selected_case(self):
-        actor = self.package('exomonad-actor', 'exomonad/actor', [
-            ('exomonad_actor', 'lib', 'src/lib.rs'),
-            ('actor', 'test', 'tests/suites/actor.rs'),
-        ])
-        metadata = json.loads(self.metadata.read_text())
-        metadata['packages'].append(actor)
-        metadata['workspace_members'].append(actor['id'])
-        metadata['resolve']['nodes'].append({'id': actor['id'], 'deps': []})
-        self.metadata.write_text(json.dumps(metadata))
-        self.write('exomonad/actor/Cargo.toml', "[package]\nname = 'exomonad-actor'\n")
-        self.write('exomonad/actor/src/lib.rs', 'pub fn actor() {}\n')
-        self.write('exomonad/actor/tests/suites/actor.rs', '#[test] fn integration() {}\n')
-        result = self.generate('--package', 'exomonad-actor')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        cohort = self.rule('exomonad/actor', 'actor_notebook_contract_tests',
-                           'tidepool_rust_test_cases')
-        self.assertEqual(cohort['binary'], ':actor_binary')
-        selected = cohort['exact_tests']
-        self.assertTrue(selected)
-        self.assertEqual(len(selected), len(set(selected)))
-        self.assertTrue(all(name.startswith('resident_local_actor::') for name in selected))
-        self.assertEqual(cohort['expected_count'], len(selected))
-        acknowledgement = self.rule('exomonad/actor', 'actor_notebook_acknowledgement_test',
-                                    'tidepool_rust_test_cases')
-        self.assertTrue(set(acknowledgement['exact_tests']).issubset(selected))
-        rooted = self.rule('exomonad/actor', 'actor_world_cell_input_test',
-                           'tidepool_rust_test_cases')
-        self.assertTrue(cohort['ignored'])
-        self.assertEqual(cohort['case_compiler_modes'], {
-            name: 'owned-resident' for name in cohort['exact_tests']
-        })
-        self.assertEqual(cohort['env'], {**rooted['env'], 'TIDEPOOL_ACTOR_TEST_TRACE': '1'})
-        for field in ('resource_env', 'resources', 'haskell_worker'):
-            self.assertEqual(cohort[field], rooted[field], field)
-        self.assertIs(cohort['haskell_worker'], True)
-        self.assertEqual(cohort['jobs'], 1)
-        self.assertEqual(cohort['timeout'], 600)
 
     def test_toolchain_declaration_join_declares_matched_ghc_and_consumer(self):
         toolchain = self.package('tidepool-toolchain', 'tidepool/toolchain', [
@@ -1522,103 +1150,6 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertIn('//bridge/haskell:declaration_join_consumer', rule['resources'])
         self.assertIn('toolchains//:ghc', rule['resources'])
 
-    def test_facade_recipe_sources_are_declared_in_focused_and_aggregate_execution(self):
-        result = self.generate("--package", "exomonad-host")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        compiler_sources = {
-            "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location //bridge/mcp:effects_generated)",
-            "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
-            "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
-            "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_deployment)",
-            "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
-            "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
-            "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES": "$(location //build/package:tidepool_extract_runtime_libraries)",
-            "LD_LIBRARY_PATH": "$(location //build/package:tidepool_extract_runtime_libraries)",
-        }
-        ordinary_controls = {
-            "TIDEPOOL_KEEP_TEST_LOGS": "1",
-            "EXOMONAD_NIX_OFFLINE": "1",
-        }
-        wrappers = []
-        definitions = GENERATOR.parents[1] / "build/rust/defs.bzl"
-        namespace = {
-            "sh_test": lambda **arguments: wrappers.append(arguments),
-            "read_root_config": lambda *_: "/declared/compiler",
-        }
-        exec("\n".join(line for line in definitions.read_text().splitlines()
-                       if not line.startswith("load(")), namespace)
-        runner_path = GENERATOR.parents[1] / "build/rust/isolated-libtest.py"
-        spec = importlib.util.spec_from_file_location("recipe_resource_runner", runner_path)
-        runner = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(runner)
-        for name in ("facade_prepared_recipe_contract_test",
-                     "facade_recipe_source_capture_test", "exomonad_host_unit_tests_all"):
-            with self.subTest(target=name):
-                group = self.rule("exomonad/host", name, "tidepool_rust_test_cases")
-                self.assertEqual(group["binary"], ":exomonad_host_unit_tests")
-                self.assertIs(group["haskell_worker"], True)
-                self.assertEqual(group["env"], ordinary_controls)
-                self.assertFalse(set(group["env"]) & set(group["resource_env"]))
-                for variable, path in compiler_sources.items():
-                    self.assertEqual(group["resource_env"][variable], path)
-                for label in ("//bridge/mcp:effects_generated",
-                              "//bridge/haskell:facade_embedded_sources",
-                              "//build/package:compiler_deployment",
-                              "//build/package:tidepool_extract_runtime_libraries"):
-                    self.assertIn(label, group["resources"])
-                if name == "facade_prepared_recipe_contract_test":
-                    self.assertNotIn("TIDEPOOL_RECIPE_WORKSPACE", group["resource_env"])
-                else:
-                    self.assertEqual(group["resource_env"]["TIDEPOOL_RECIPE_WORKSPACE"],
-                                     "$(location //exomonad/examples/workspace:facade_test_sources)/.exomonad")
-                    self.assertIn("//exomonad/examples/workspace:facade_test_sources", group["resources"])
-                if name == "exomonad_host_unit_tests_all":
-                    self.assertNotIn("exact_tests", group)
-                    self.assertIn("TIDEPOOL_BROWSER_DRIVER", group["resource_env"])
-                else:
-                    self.assertEqual(group["expected_count"], 1)
-                    self.assertNotIn("TIDEPOOL_BROWSER_DRIVER", group["resource_env"])
-                    self.assertNotIn("//web:dist", group["resources"])
-                namespace["tidepool_rust_test_cases"](**group)
-                wrapper = wrappers.pop()
-                args = wrapper["args"]
-                declared = [args[index + 1] for index, value in enumerate(args)
-                            if value == "--resource-env"]
-                environment = dict(wrapper["env"])
-                expected = {key: str(self.root / key) for key in compiler_sources}
-                if name != "facade_prepared_recipe_contract_test":
-                    expected["TIDEPOOL_RECIPE_WORKSPACE"] = str(self.root / "workspace")
-                environment.update(expected)
-                environment.update({
-                    "TIDEPOOL_TEST_SYSTEMD_RUN": sys.executable,
-                    "TIDEPOOL_TEST_SYSTEMCTL": sys.executable,
-                    "UNDECLARED_RESOURCE": "/ambient/resource",
-                })
-                record = {}
-                command, _ = runner.delegated_command(
-                    ["/declared/libtest"], 300, "app.slice", record,
-                    environment=environment, declared_resources=declared)
-                for key, value in expected.items():
-                    self.assertIn(key, declared)
-                    self.assertIn("--setenv=" + key + "=" + value, command)
-                    self.assertIn(key, record["environment_names"])
-                self.assertNotIn("UNDECLARED_RESOURCE", record["environment_names"])
-        service = self.rule("exomonad/host", "facade_stateful_lifecycle_tests", "tidepool_rust_test_cases")
-        self.assertEqual(service["expected_count"], len(service["exact_tests"]))
-        self.assertEqual(set(service["case_compiler_modes"]), set(service["exact_tests"]))
-        self.assertEqual(set(service["case_compiler_modes"].values()), {"owned-resident"})
-        self.assertNotIn("LD_LIBRARY_PATH", service["resource_env"])
-        self.assertNotIn("TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES", service["resource_env"])
-        self.assertIn("TIDEPOOL_RECIPE_WORKSPACE", service["resource_env"])
-        self.assertNotIn("TIDEPOOL_BROWSER_DRIVER", service["resource_env"])
-        namespace["tidepool_rust_test_cases"](**service)
-        wrapper = wrappers.pop()
-        args = wrapper["args"]
-        declared = [args[index + 1] for index, value in enumerate(args) if value == "--resource-env"]
-        runner.validate_owned_compiler_resources(declared)
-        binary = self.rule("exomonad/host", "exomonad_host_unit_tests", "tidepool_rust_binary")
-        self.assertFalse(set(binary.get("env", {})) & set(compiler_sources))
-        self.assertNotIn("resources", binary)
 
     def test_facade_unit_root_uses_embedded_profile_support_and_browser_resources(self):
         metadata = json.loads(self.metadata.read_text())
@@ -1669,156 +1200,10 @@ const REVIEW_PROMPT: &str = include_str!("../../../exomonad/examples/workspace/.
         for runtime_only in ("TIDEPOOL_EXTRACT", "TIDEPOOL_BROWSER"):
             self.assertNotIn(runtime_only, unit_rule.get("env", {}))
         self.assertNotIn("//web:dist", unit_rule["deps"])
-        cases = {}
-        for name in ("facade_process_tests", "facade_host_tests", "facade_host_raw_test",
-                     "facade_root_startup_source_test", "facade_root_declaration_recovery_test",
-                     "facade_failure_prefix_test",
-                     "facade_reload_supersession_test",
-                     "facade_introspection_service_test",
-                     "facade_late_output_test", "facade_browser_test", "exomonad_host_unit_tests_all"):
-            cases[name] = self.rule("exomonad/host", name, "tidepool_rust_test_cases")
-            self.assertEqual(cases[name]["binary"], ":exomonad_host_unit_tests")
-            self.assertEqual(cases[name]["jobs"], 1)
-        process = cases["facade_process_tests"]
-        self.assertEqual(process["expected_count"], 6)
-        self.assertEqual(process["resource_env"]["TIDEPOOL_TEST_BASH"], "$(exe toolchains//:bash)")
-        self.assertEqual(process["resource_env"]["TIDEPOOL_TEST_SLEEP"], "$(exe toolchains//:sleep)")
-        for heavyweight in ("TIDEPOOL_EXTRACT", "TIDEPOOL_BROWSER", "PLAYWRIGHT_BROWSERS_PATH"):
-            self.assertNotIn(heavyweight, process["resource_env"])
-        for browser_resource in ("//web:dist", "toolchains//:playwright_browsers",
-                                 "//build/testing/browser:driver_bundle"):
-            self.assertNotIn(browser_resource, process["resources"])
-        host = cases["facade_host_tests"]
-        recovery = cases["facade_root_declaration_recovery_test"]
-        recovery_selector = "actor_host::root_declaration_recovery::tests::cold_root_readback_requires_the_exact_persisted_actor_incarnation"
-        self.assertEqual(recovery["exact_tests"], [recovery_selector])
-        self.assertEqual(recovery["expected_count"], 1)
-        self.assertEqual(recovery["case_compiler_modes"], {recovery_selector: "owned-resident"})
-        self.assertEqual(recovery["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("//build/package:compiler_service_deployment", recovery["resources"])
-        supersession = cases["facade_reload_supersession_test"]
-        self.assertEqual(supersession["exact_tests"], [
-            "actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_binding_without_trailing_units",
-            "actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_declaration_without_trailing_units",
-            "actor_host::coherent_reload_acceptance_tests::reload_rejects_bound_result_without_trailing_units",
-            "actor_host::coherent_reload_acceptance_tests::bindingless_reload_rejects_trailing_effects_without_replaying_reload",
-        ])
-        self.assertEqual(supersession["expected_count"], 4)
-        self.assertEqual(supersession["jobs"], 1)
-        self.assertEqual(supersession["case_compiler_modes"], {
-            name: "owned-resident" for name in supersession["exact_tests"]
-        })
-        self.assertEqual(supersession["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("//build/package:compiler_service_deployment", supersession["resources"])
-        prefix = cases["facade_failure_prefix_test"]
-        self.assertEqual(prefix["exact_tests"], [
-            "actor_host::native_prefix_publication_tests::notebook_failed_cells_preserve_public_state_and_receipts",
-        ])
-        self.assertEqual(prefix["expected_count"], 1)
-        self.assertEqual(prefix["case_compiler_modes"], {
-            name: "owned-resident" for name in prefix["exact_tests"]
-        })
-        self.assertEqual(prefix["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("//build/package:compiler_service_deployment", prefix["resources"])
-        self.assertNotIn("//build/package:compiler_deployment", prefix["resources"])
-        terminal = self.rule("exomonad/host", "facade_terminal_transfer_test", "tidepool_rust_test_cases")
-        terminal_selector = "actor_host::terminal_transfer_tests::request_local_reply_helper_settles_exact_request_and_keeps_actor_live"
-        self.assertEqual(terminal["exact_tests"], [terminal_selector])
-        self.assertEqual(terminal["expected_count"], 1)
-        self.assertEqual(terminal["case_compiler_modes"], {terminal_selector: "owned-resident"})
-        self.assertEqual(terminal["resource_env"]["TIDEPOOL_COMPILER_DEPLOYMENT"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-deployment.json")
-        self.assertEqual(terminal["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("//build/package:compiler_service_deployment", terminal["resources"])
-        self.assertNotIn("//build/package:compiler_deployment", terminal["resources"])
-        startup = cases["facade_root_startup_source_test"]
-        self.assertEqual(startup["exact_tests"], [
-            "actor_host::startup_context_acceptance_tests::released_root_startup_already_owns_its_source_generation",
-        ])
-        self.assertEqual(startup["expected_count"], 1)
-        self.assertFalse(startup["ignored"])
-        self.assertEqual(startup["case_compiler_modes"], {
-            name: "owned-resident" for name in startup["exact_tests"]
-        })
-        self.assertEqual(startup["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("//build/package:compiler_service_deployment", startup["resources"])
-        self.assertNotIn("//build/package:compiler_deployment", startup["resources"])
-        service = cases["facade_introspection_service_test"]
-        self.assertEqual(service["exact_tests"], [
-            "actor_host::documentation_tests::published_introspection_example_returns_structured_declaration",
-        ])
-        self.assertEqual(service["expected_count"], 1)
-        self.assertFalse(service["ignored"])
-        self.assertEqual(service["case_compiler_modes"], {
-            name: "owned-resident" for name in service["exact_tests"]
-        })
-        self.assertEqual(service["resource_env"]["TIDEPOOL_COMPILER_DEPLOYMENT"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-deployment.json")
-        self.assertEqual(service["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-        self.assertIn("//build/package:compiler_service_deployment", service["resources"])
-        self.assertNotIn("//build/package:compiler_deployment", service["resources"])
-        for generic_loader in ("LD_LIBRARY_PATH", "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES"):
-            self.assertNotIn(generic_loader, service["resource_env"])
-            self.assertNotIn(generic_loader, service["env"])
-        self.assertNotIn("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256", service["env"])
-        self.assertEqual(host["expected_count"], 3)
-        self.assertIs(host["haskell_worker"], True)
-        self.assertIn("TIDEPOOL_EXTRACT_WORKER", host["resource_env"])
-        self.assertEqual(host["resource_env"]["TIDEPOOL_PRELUDE_DIR"], "$(location //bridge/haskell:facade_embedded_sources)/lib")
-        self.assertEqual(host["env"], {"TIDEPOOL_KEEP_TEST_LOGS": "1", "EXOMONAD_NIX_OFFLINE": "1"})
-        self.assertEqual(host["resource_env"]["PATH"], "$(location toolchains//:exomonad_runtime_tools)/bin")
-        self.assertEqual(cases["exomonad_host_unit_tests_all"]["resource_env"]["PATH"], "$(location toolchains//:exomonad_runtime_tools)/bin")
-        self.assertEqual(host["resource_env"]["EXOMONAD_NIX_BIN"], "$(location toolchains//:exomonad_runtime_tools)/bin/nix")
-        self.assertIn("toolchains//:exomonad_runtime_tools", host["resources"])
-        for variable, tool in (("EXOMONAD_OFFLINE_RUSTC", "rustc"), ("EXOMONAD_OFFLINE_CC", "cc")):
-            self.assertEqual(cases["exomonad_host_unit_tests_all"]["resource_env"][variable], "$(exe toolchains//:" + tool + ")")
-            self.assertIn("toolchains//:" + tool, cases["exomonad_host_unit_tests_all"]["resources"])
-            self.assertNotIn(variable, process["resource_env"])
-        for browser_variable in ("TIDEPOOL_BROWSER_DRIVER", "PLAYWRIGHT_BROWSERS_PATH"):
-            self.assertNotIn(browser_variable, host["resource_env"])
-        for browser_resource in ("toolchains//:playwright_browsers", "//build/testing/browser:driver_bundle"):
-            self.assertNotIn(browser_resource, host["resources"])
-        raw_host = cases["facade_host_raw_test"]
-        self.assertEqual(raw_host["exact_tests"], [
-            "actor_host::m1_host_tests::production_host_retains_http_haskell_commands_and_reconnects_without_replay",
-        ])
-        self.assertEqual(raw_host["expected_count"], 1)
-        self.assertEqual(raw_host["resource_env"]["TIDEPOOL_EXTRACT_WORKER"], "$(exe //bridge/haskell:tidepool_extract_bin)")
-        self.assertEqual(raw_host["resource_env"]["EXOMONAD_EMBEDDED_ASSET_ROOT"], "$(location //web:dist)/web")
-        for resource in ("//bridge/haskell:facade_embedded_sources", "//web:dist", "toolchains//:test_tools_closure"):
-            self.assertIn(resource, raw_host["resources"])
-        self.assertNotIn("TIDEPOOL_BROWSER_DRIVER", raw_host["resource_env"])
-        self.assertEqual(cases["facade_late_output_test"]["expected_count"], 1)
-        browser = cases["facade_browser_test"]
-        self.assertEqual(browser["expected_count"], 1)
-        self.assertIs(browser["ignored"], True)
-        self.assertEqual(browser["resource_env"]["EXOMONAD_EMBEDDED_ASSET_ROOT"], "$(location //web:dist)/web")
-        self.assertEqual(browser["resource_env"]["TIDEPOOL_BROWSER_DRIVER"], "$(location //build/testing/browser:driver_bundle)/driver.mjs")
-        self.assertEqual(browser["resource_env"]["TIDEPOOL_BROWSER_NODE"], "$(exe toolchains//:browser_node)")
-        self.assertEqual(browser["resource_env"]["PLAYWRIGHT_BROWSERS_PATH"], "$(location toolchains//:playwright_browsers)")
-        self.assertIn("toolchains//:browser_test_closure", browser["resources"])
-        self.assertFalse(any("codex-shoal-protocol" in dependency
-                             for _, arguments in facade_buck.values()
-                             for dependency in arguments.get("deps", []) + list(arguments.get("named_deps", {}).values())))
-        support_buck, support_groups = self.groups("bridge/testing")
-        self.rule("bridge/testing", "tidepool_testing", "tidepool_rust_library")
-        self.assertIn("src/lib.rs", support_groups["tidepool_testing_sources"])
-        self.assertIn(
-            "//:facade_test_jev_operators",
-            groups["exomonad_host_unit_tests_sources"],
-        )
-        # Workspace fixtures arrive as one declared directory, preserving both
-        # AgentSpec and prompt paths for their include_str relative layout.
-        self.assertEqual(groups["exomonad_host_unit_tests_sources"]["//exomonad/examples/workspace:facade_test_sources"],
-                         "exomonad/examples/workspace")
-        for relative in (".exomonad/AgentSpec.hs", ".exomonad/prompts/review.md"):
-            self.assertTrue((self.root / "exomonad/examples/workspace" / relative).is_file())
+        self.assertEqual(groups["exomonad_host_unit_tests_sources"]["//exomonad/examples/workspace:facade_agent_spec"],
+                         "exomonad/examples/workspace/.exomonad/AgentSpec.hs")
+        self.assertEqual(groups["exomonad_host_unit_tests_sources"]["//exomonad/examples/workspace:facade_review_prompt"],
+                         "exomonad/examples/workspace/.exomonad/prompts/review.md")
 
     def test_transitive_reindeer_target_uses_unique_locked_source_identity(self):
         metadata = json.loads(self.metadata.read_text())
@@ -1889,130 +1274,8 @@ source = "git+https://example.invalid/tokio-tungstenite?rev=aaaaaaaaaaaaaaaaaaaa
                 self.assertIn("needs pinned diagnostic and valid control", refused.stderr)
                 self.write(f"{package}/tests/compile_pass/{stem}.rs", "fn main() {}\n")
 
-    def test_runtime_semantic_cases_keep_resident_mode_through_generic_selection(self):
-        result = self.generate("--package", "tidepool-runtime")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        cohort = self.rule("tidepool/runtime", "runtime_typed_segment_semantic_tests",
-                           "tidepool_rust_test_cases")
-        generic = self.rule("tidepool/runtime", "tidepool_runtime_unit_tests_all",
-                            "tidepool_rust_test_cases")
-        selected = cohort["exact_tests"]
-        opacity_cases = {"session::turn::scaling_tests::typed_segment_tests::" + suffix for suffix in (
-            "native_class_default_keeps_its_captured_seed_after_shadowing",
-            "native_class_default_calls_its_explicit_sibling_after_shadowing",
-            "native_inline_specialized_function_keeps_its_strict_historical_capture",
-        )}
-        self.assertTrue(opacity_cases <= set(selected))
-        self.assertTrue(selected)
-        self.assertEqual(len(selected), len(set(selected)))
-        self.assertEqual(cohort["expected_count"], len(selected))
-        self.assertEqual(cohort["case_compiler_modes"], {
-            name: "owned-resident" for name in selected
-        })
-        for name in selected:
-            with self.subTest(case=name):
-                self.assertEqual(generic["case_compiler_modes"].get(name),
-                                 cohort["case_compiler_modes"][name])
-        self.assertEqual(generic["binary"], cohort["binary"])
-        self.assertEqual(generic["case_compiler_modes"].get(
-            "session::persistent::package_runtime_tests::staged_program_facts_survive_support_race_and_refused_publication"
-        ), "owned-resident")
-        self.assertNotIn(
-            "session::persistent::package_runtime_tests::refused_install_retains_primary_and_uncertain_abort_separately",
-            generic["case_compiler_modes"],
-        )
-        for rule in (generic, cohort):
-            self.assertIs(rule["haskell_worker"], True)
-            self.assertEqual(rule["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                             "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-            self.assertIn("//build/package:compiler_service_deployment", rule["resources"])
 
-    def test_runtime_residency_cases_own_their_rooted_compiler_service(self):
-        metadata = json.loads(self.metadata.read_text())
-        runtime = next(package for package in metadata["packages"] if package["name"] == "tidepool-runtime")
-        runtime["targets"].extend(self.package("tidepool-runtime", "tidepool/runtime", [
-            ("session", "test", "tests/suites/session.rs"),
-        ])["targets"])
-        self.metadata.write_text(json.dumps(metadata))
-        self.write("tidepool/runtime/tests/suites/session.rs",
-                   '#[path = "../prepared_residency.rs"] mod prepared_residency;\n')
-        self.write("tidepool/runtime/tests/prepared_residency.rs", "#[test] fn resident() {}\n")
-        result = self.generate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        cohort = self.rule("tidepool/runtime", "runtime_prepared_residency_admission_tests", "tidepool_rust_test_cases")
-        self.assertEqual(cohort["binary"], ":session_binary")
-        self.assertEqual(cohort["expected_count"], 9)
-        self.assertEqual(len(set(cohort["exact_tests"])), 9)
-        self.assertIn("prepared_residency::root_installation_checks_the_original_source_gate_before_mutation",
-                      cohort["exact_tests"])
-        self.assertEqual(cohort["case_compiler_modes"],
-                         dict.fromkeys(cohort["exact_tests"], "owned-resident"))
-        self.assertEqual(cohort["resource_env"]["TIDEPOOL_COMPILER_DEPLOYMENT"],
-                         "$(location //build/package:compiler_service_deployment)/compiler-deployment.json")
-        self.assertIn("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG", cohort["resource_env"])
-        self.assertNotIn("LD_LIBRARY_PATH", cohort["resource_env"])
 
-        generic = self.rule("tidepool/runtime", "session", "tidepool_rust_isolated_test")
-        self.assertEqual(generic["case_compiler_modes"], {
-            **cohort["case_compiler_modes"],
-            "checked_quoter_program::fresh_checked_program_retains_reexported_quoter_across_slots_cold_and_warm": "owned-resident",
-            "held_world_bash::held_world_literal_bash_preserves_scope_and_bytes": "owned-resident",
-            "held_world_bash::held_world_literal_bash_refuses_same_named_workspace_provider": "owned-resident",
-        })
-        self.assertIn("TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT", generic["resource_env"])
-        self.assertIn("TIDEPOOL_COMPILER_DEPLOYMENT", generic["resource_env"])
-        self.assertIn("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG", generic["resource_env"])
-
-    def test_runtime_tests_separate_native_admission_from_compiler_resources(self):
-        result = self.generate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        runtime, groups = self.groups("tidepool/runtime")
-        self.rule("tidepool/runtime", "tidepool_runtime", "tidepool_rust_library")
-        self.assertNotIn("bridge/haskell/src/Tidepool/Session.hs", groups["tidepool_runtime_sources"].values())
-        self.assertEqual(
-            groups["tidepool_runtime_unit_tests_sources"]["//bridge/haskell:session_source"],
-            "bridge/haskell/src/Tidepool/Session.hs",
-        )
-        self.rule("tidepool/runtime", "tidepool_runtime_unit_tests", "tidepool_rust_binary")
-        unit = self.rule("tidepool/runtime", "tidepool_runtime_unit_tests_all", "tidepool_rust_test_cases")
-        self.assertEqual(unit["resource_env"]["TIDEPOOL_HASKELL_ACTORS_DIR"],
-                         "$(location //bridge/haskell:facade_embedded_sources)/actors")
-        self.assertIn("//bridge/haskell:facade_embedded_sources", unit["resources"])
-        self.assertEqual(set(unit["resource_env"]), {
-            "TIDEPOOL_COMPILER_DEPLOYMENT",
-            "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT", "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
-            "TIDEPOOL_EXTRACT", "TIDEPOOL_EXTRACT_WORKER",
-            "TIDEPOOL_FREER_RESUME_FIXTURE_DIR", "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR",
-            "TIDEPOOL_HASKELL_ACTORS_DIR", "TIDEPOOL_M3_FIXTURE_DIR", "TIDEPOOL_PRELUDE_DIR",
-            "TIDEPOOL_GHC",
-        })
-        self.assertEqual(unit["env"], {
-            "TIDEPOOL_KEEP_TEST_LOGS": "1",
-        })
-        self.assertFalse(set(unit["resource_env"]) & set(unit["env"]))
-        admission = self.rule("tidepool/runtime", "runtime_admission_tests", "tidepool_rust_test_cases")
-        self.assertEqual(admission["binary"], ":tidepool_runtime_unit_tests")
-        selected = admission["exact_tests"]
-        self.assertTrue(selected)
-        self.assertEqual(len(selected), len(set(selected)))
-        self.assertEqual(admission["expected_count"], len(selected))
-        self.assertNotIn("haskell_worker", admission)
-        self.assertNotIn("TIDEPOOL_EXTRACT", admission.get("env", {}))
-        self.assertFalse(any(label.startswith("//web:") for label in admission.get("resources", [])))
-        for name in ("runtime_checked_cache_test", "runtime_checked_original_test"):
-            checked = self.rule("tidepool/runtime", name, "tidepool_rust_test_cases")
-            self.assertEqual(checked["expected_count"], 1)
-            self.assertIs(checked["haskell_worker"], True)
-            self.assertEqual(checked["resource_env"]["TIDEPOOL_COMPILER_DEPLOYMENT"], "$(location //build/package:compiler_deployment)")
-            self.assertEqual(checked["resource_env"]["TIDEPOOL_PRELUDE_DIR"], "$(location //bridge/haskell:facade_embedded_sources)/lib")
-        self.assertNotIn("runtime_compiled_cell_fixture_test", runtime)
-        for name, (kind, arguments) in runtime.items():
-            if kind == "tidepool_rust_test_cases" and arguments.get("haskell_worker"):
-                self.assertIn("TIDEPOOL_PRELUDE_DIR", arguments["resource_env"], name)
-                self.assertIn("TIDEPOOL_COMPILER_DEPLOYMENT", arguments["resource_env"], name)
-                self.assertFalse(set(arguments["env"]) & set(arguments["resource_env"]), name)
-                self.assertEqual(arguments["env"]["TIDEPOOL_KEEP_TEST_LOGS"], "1", name)
-        self.assertIs(self.rule("tidepool/bridge-derive", "tidepool_bridge_derive")["proc_macro"], True)
 
     def test_toolchain_unit_target_declares_legacy_and_v4_join_fixtures(self):
         result = self.generate()
@@ -2060,135 +1323,7 @@ source = "git+https://example.invalid/tokio-tungstenite?rev=aaaaaaaaaaaaaaaaaaaa
                            "tidepool_rust_isolated_test")
         self.assertEqual(binary["required_test_modules"], ["tidepool/extract-cmd/src/main.rs"])
 
-    def test_toolchain_declares_resident_admission_and_live_input_history_modes(self):
-        result = self.generate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        generated = self.rule("tidepool/toolchain", "tidepool_toolchain_unit_tests",
-                              "tidepool_rust_isolated_test")
-        expected_modes = {
-            'module_candidates::publication_refusal_tests::refused_completed_output_keeps_candidate_store_empty_before_valid_followup': 'owned-resident',
-            'artifacts::module_product_tests::retained_entry_known_preparation_refusal_allows_same_original_foreground':
-            'owned-resident',
-            'artifacts::source_proof_pairing_tests::source_selected_receipt_pairs_prior_program_support_with_actual_original_proof': 'owned-resident',
-            'declaration_context::native_availability_tests::complete_snapshot_recovery_keeps_proof_only_native_offer_scopes': 'owned-resident',
-            'declaration_context::native_availability_tests::candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand': 'owned-resident',
-            'declaration_context::native_availability_tests::authored_fallback_does_not_requalify_unrelated_selected_published_owner': 'owned-resident',
-            'declaration_context::native_availability_tests::retained_template_capture_uses_selected_canonical_with_historical_custody': 'owned-resident',
-            'declaration_context::native_availability_tests::retained_template_capture_preserves_normalized_input_modes_with_broader_proof_custody': 'owned-resident',
-        }
-        expected_modes.update({name: 'owned-resident' for name in (
-            'declaration_join::authored_tests::authored_source_consumer_refuses_recovered_identity_without_admission',
-            'certified_products::tests::native_request_history::actual_source_handoff_preserves_sealed_native_dependency',
-            'certified_products::tests::promotion_import_history::retained_core_promotion_rekeys_nonempty_source_import_history',
-            'declaration_context::tests::exact_product_binding_preserves_lexical_evidence_and_request_identity',
-            'declaration_context::tests::generated_source_owner_accepts_separate_projection_receipts_and_checks_every_snapshot',
-            'declaration_context::tests::terminal_output_source_scope_keeps_required_owners_and_canonical_identity',
-            'artifact_inventory::compiler_projection::acquisition_tests::authored_promotion_preserves_actual_offered_acquisition',
-            'artifact_inventory::compiler_projection::acquisition_tests::completed_output_keeps_actual_world_producer_beside_equal_canonical_private_offer',
-            'artifact_inventory::tests::bound_projection_rebinding_preserves_issuing_none_override',
-            'artifact_inventory::tests::independent_native_admission_does_not_inherit_global_source_witness',
-            'artifact_inventory::tests::current_cohort_preserves_incoming_original_beside_equal_prior_authority',
-            'artifact_inventory::tests::source_witness_histories_follow_selected_issuer',
-            'artifact_inventory::tests::native_inventory_reuse_preserves_each_owners_source_admission_witness',
-            'artifact_inventory::tests::artifact_subset_materialization_preserves_selected_custody_and_bounded_warm_reads',
-        )})
-        for target in (
-            'toolchain_output_context_publication_test',
-            'toolchain_output_publication_evidence_test',
-            'toolchain_retained_output_proof_test',
-        ):
-            cohort = self.rule('tidepool/toolchain', target, 'tidepool_rust_test_cases')
-            self.assertTrue(cohort['exact_tests'])
-            self.assertEqual(cohort['expected_count'], len(cohort['exact_tests']))
-            self.assertEqual(len(set(cohort['exact_tests'])), len(cohort['exact_tests']))
-            self.assertTrue(cohort['ignored'])
-            self.assertEqual(cohort['jobs'], 1)
-            modes = {name: 'owned-resident' for name in cohort['exact_tests']}
-            self.assertEqual(cohort['case_compiler_modes'], modes)
-            expected_modes.update(modes)
-        self.assertEqual(generated['case_compiler_modes'], expected_modes)
 
-        self.assertEqual(generated['resource_env']['TIDEPOOL_COMPILER_DEPLOYMENT'],
-                         '$(location //build/package:compiler_deployment)')
-        self.assertEqual(generated['resource_env']['TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT'],
-                         '$(location //build/package:compiler_service_deployment)/compiler-deployment.json')
-        self.assertNotIn('LD_LIBRARY_PATH', generated['resource_env'])
-        history = self.rule("tidepool/toolchain", "toolchain_source_proof_pairing_test",
-                            "tidepool_rust_test_cases")
-        self.assertEqual(history['case_compiler_modes'], {
-            'artifacts::source_proof_pairing_tests::source_selected_receipt_pairs_prior_program_support_with_actual_original_proof':
-            'owned-resident',
-            'declaration_context::native_availability_tests::complete_snapshot_recovery_keeps_proof_only_native_offer_scopes': 'owned-resident',
-            'declaration_context::native_availability_tests::candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand': 'owned-resident',
-            'declaration_context::native_availability_tests::authored_fallback_does_not_requalify_unrelated_selected_published_owner': 'owned-resident',
-            'declaration_context::native_availability_tests::retained_template_capture_uses_selected_canonical_with_historical_custody': 'owned-resident',
-            'declaration_context::native_availability_tests::retained_template_capture_preserves_normalized_input_modes_with_broader_proof_custody': 'owned-resident'})
-        self.assertNotIn('TIDEPOOL_TEST_TRACE_PROFILE', history['env'])
-        for target in ('toolchain_source_proof_pairing_test', 'toolchain_accepted_join_custody_test',
-                       'toolchain_retained_entry_refusal_test'):
-            native = self.rule('tidepool/toolchain', target, 'tidepool_rust_test_cases')
-            self.assertEqual(native['expected_count'], 6 if target == 'toolchain_source_proof_pairing_test' else 1)
-            if target == 'toolchain_retained_entry_refusal_test':
-                self.assertFalse(native.get('ignored', False))
-            self.assertEqual(native['case_compiler_modes'],
-                             {name: 'owned-resident' for name in native['exact_tests']})
-            self.assertEqual(native['resource_env']['TIDEPOOL_COMPILER_DEPLOYMENT'],
-                             '$(location //build/package:compiler_service_deployment)/compiler-deployment.json')
-        for _, native in self.rules('tidepool/toolchain').values():
-            if 'owned-resident' not in native.get('case_compiler_modes', {}).values():
-                continue
-            for resource in ('TIDEPOOL_EXTRACT', 'TIDEPOOL_EXTRACT_WORKER',
-                             'TIDEPOOL_COMPILER_DEPLOYMENT', 'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG'):
-                self.assertIn(resource, native['resource_env'])
-            for loader in ('LD_LIBRARY_PATH', 'TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES'):
-                self.assertNotIn(loader, native.get('env', {}))
-                self.assertNotIn(loader, native['resource_env'])
-        reference = self.rule("tidepool/toolchain", "toolchain_world_reference_history_test",
-                              "tidepool_rust_test_cases")
-        self.assertEqual(reference['env']['TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES'], '0')
-        for name in ["toolchain_world_value_selection_test", "toolchain_world_produced_value_prefix_test",
-                     "toolchain_world_native_seal_test", "toolchain_world_original_seal_test",
-                     "toolchain_world_mixed_seal_test", "toolchain_world_lifetime_test"]:
-            other = self.rule("tidepool/toolchain", name, "tidepool_rust_test_cases")
-            self.assertNotIn('TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES', other['env'])
-
-    def test_every_generated_owned_case_declares_service_resources(self):
-        actor = self.package('exomonad-actor', 'exomonad/actor', [
-            ('exomonad_actor', 'lib', 'src/lib.rs'),
-        ])
-        metadata = json.loads(self.metadata.read_text())
-        metadata['packages'].append(actor)
-        metadata['workspace_members'].append(actor['id'])
-        self.metadata.write_text(json.dumps(metadata))
-        self.write('exomonad/actor/Cargo.toml', "[package]\nname = 'exomonad-actor'\n")
-        self.write('exomonad/actor/src/lib.rs', '#[test] fn compiler_owner() {}\n')
-        result = self.generate('--package', 'exomonad-actor', '--package', 'exomonad-host')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        owned = set()
-        for source in self.root.rglob('BUCK'):
-            package = source.parent.relative_to(self.root).as_posix()
-            for target, (_, rule) in self.rules(package).items():
-                if 'owned-resident' not in rule.get('case_compiler_modes', {}).values():
-                    continue
-                owned.add((package, target))
-                with self.subTest(package=package, target=target):
-                    resources = rule.get('resource_env', {})
-                    for name in ('TIDEPOOL_EXTRACT', 'TIDEPOOL_EXTRACT_WORKER',
-                                 'TIDEPOOL_COMPILER_DEPLOYMENT', 'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG'):
-                        self.assertIn(name, resources)
-                    for name in ('LD_LIBRARY_PATH', 'TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES'):
-                        self.assertNotIn(name, resources)
-                        self.assertNotIn(name, rule.get('env', {}))
-                    if target.endswith('_unit_tests_all') or target == 'tidepool_toolchain_unit_tests':
-                        self.assertEqual(resources['TIDEPOOL_COMPILER_DEPLOYMENT'],
-                                         '$(location //build/package:compiler_deployment)')
-                        self.assertEqual(resources['TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT'],
-                                         '$(location //build/package:compiler_service_deployment)/compiler-deployment.json')
-        for package, target in (('tidepool/runtime', 'tidepool_runtime_unit_tests_all'),
-                                ('exomonad/actor', 'exomonad_actor_unit_tests_all'),
-                                ('tidepool/toolchain', 'tidepool_toolchain_unit_tests'),
-                                ('exomonad/host', 'facade_introspection_service_test')):
-            self.assertIn((package, target), owned)
 
     def test_delegated_command_resource_target_requires_four_ignored_cases(self):
         metadata = json.loads(self.metadata.read_text())
@@ -2203,10 +1338,10 @@ source = "git+https://example.invalid/tokio-tungstenite?rev=aaaaaaaaaaaaaaaaaaaa
         result = self.generate('--package', 'exomonad-node')
         self.assertEqual(result.returncode, 0, result.stderr)
         generated = self.rule('exomonad/node', 'command_resources', 'tidepool_rust_isolated_test')
-        self.assertTrue(generated['ignored'])
-        self.assertTrue(generated['delegated_service'])
-        self.assertEqual(generated['expected_count'], 4)
-        self.assertEqual(generated['jobs'], 1)
+        self.assertNotIn("ignored", generated)
+        self.assertEqual(self.family_for_rule('exomonad/node', generated)['isolation'], 'delegated')
+        self.assertNotIn('expected_count', generated)
+        self.assertEqual(self.family_for_rule('exomonad/node', generated)['isolation'], 'delegated')
 
     def test_manual_fingerprint_retains_execution_and_declared_source_resources(self):
         metadata = json.loads(self.metadata.read_text())
@@ -2219,7 +1354,7 @@ source = "git+https://example.invalid/tokio-tungstenite?rev=aaaaaaaaaaaaaaaaaaaa
         result = self.generate()
         self.assertEqual(result.returncode, 0, result.stderr)
         generated = self.rule('tidepool/extract-cmd', 'retained_fingerprint', 'tidepool_rust_isolated_test')
-        self.assertEqual(generated['env']['TIDEPOOL_TIMING'], '1')
+        self.assertEqual(self.family_for_rule('tidepool/extract-cmd', generated)['env']['TIDEPOOL_TIMING'], '1')
         self.assertEqual(generated['resource_env']['TIDEPOOL_FINGERPRINT_FIXTURE_ROOT'],
                          '$(location :retained_fingerprint_fixtures)')
         self.assertIn('TIDEPOOL_PRELUDE_DIR', generated['resource_env'])

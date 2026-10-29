@@ -74,9 +74,8 @@ def tidepool_rust_test_cases(
         exact_tests = [],
         expected_count = None,
         ignored = False,
-        case_compiler_modes = {},
-        delegated_service = False,
-        service_slice = None,
+        execution_contract = None,
+        execution_family = None,
         timeout = 300,
         jobs = None,
         env = {},
@@ -110,18 +109,11 @@ def tidepool_rust_test_cases(
     args = ["$(location " + binary + ")", "--timeout", str(timeout)]
     runtime_env = dict(env)
     resource_env = dict(resource_env)
-    if "owned-resident" in case_compiler_modes.values():
-        for key in [
-            "TIDEPOOL_EXTRACT",
-            "TIDEPOOL_EXTRACT_WORKER",
-            "TIDEPOOL_COMPILER_DEPLOYMENT",
-            "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
-        ]:
-            if key not in resource_env:
-                fail("owned-resident requires declared service resource: " + key)
-        for key in ["LD_LIBRARY_PATH", "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES"]:
-            if key in runtime_env or key in resource_env:
-                fail("owned-resident refuses generic loader resource: " + key)
+    if execution_contract == None:
+        fail("native test execution requires a declared family contract")
+    args.extend(["--execution-contract", "$(location " + execution_contract + ")"])
+    if execution_family != None:
+        args.extend(["--execution-family", execution_family])
     # The counted runner owns delegated admission and cleanup. These tools are
     # execution resources even when the shared libtest binary needs no host CLI.
     for key, executable in {
@@ -131,7 +123,7 @@ def tidepool_rust_test_cases(
         if key in runtime_env or key in resource_env:
             fail("delegated runner tools are owned by tidepool_rust_test_cases: " + key)
         resource_env[key] = "$(location toolchains//:exomonad_runtime_tools)/bin/" + executable
-    resources = list(resources)
+    resources = list(resources) + [execution_contract]
     if "toolchains//:exomonad_runtime_tools" not in resources:
         resources.append("toolchains//:exomonad_runtime_tools")
     for key, path in resource_env.items():
@@ -142,21 +134,9 @@ def tidepool_rust_test_cases(
     if jobs != None:
         args.extend(["--jobs", str(jobs)])
     for test in exact_tests:
-        args.extend(["--exact", test])
+        args.extend(["--declared-exact", test])
     if expected_count != None:
-        args.extend(["--expected-count", str(expected_count)])
-    for test, mode in sorted(case_compiler_modes.items()):
-        if mode not in ["direct", "owned-resident"]:
-            fail("unsupported declared compiler mode: " + mode)
-        if exact_tests and test not in exact_tests:
-            fail("case compiler mode must belong to exact_tests: " + test)
-        args.extend(["--case-compiler-mode", test + "=" + mode])
-    if delegated_service:
-        args.append("--delegated-service")
-    if service_slice != None:
-        if not delegated_service:
-            fail("service_slice requires delegated_service")
-        args.extend(["--service-slice", service_slice])
+        args.extend(["--declared-count", str(expected_count)])
     if ignored:
         args.append("--ignored")
     sh_test_kwargs = {
@@ -190,8 +170,8 @@ def tidepool_rust_isolated_test(
         exact_tests = [],
         expected_count = None,
         ignored = False,
-        case_compiler_modes = {},
-        delegated_service = False,
+        execution_contract = None,
+        execution_family = None,
         timeout = 300,
         jobs = None,
         resources = [],
@@ -217,8 +197,8 @@ def tidepool_rust_isolated_test(
         exact_tests = exact_tests,
         expected_count = expected_count,
         ignored = ignored,
-        case_compiler_modes = case_compiler_modes,
-        delegated_service = delegated_service,
+        execution_contract = execution_contract,
+        execution_family = execution_family,
         timeout = timeout,
         jobs = jobs,
         env = runtime_env,

@@ -285,6 +285,13 @@ sys.exit(int(os.environ.get('BUCK_EXIT', '0')))
     def custody_fixture(self):
         runner = SCRIPT.parents[1] / "build/rust/isolated-libtest.py"
         shutil.copyfile(runner, self.root / "isolated-libtest.py")
+        shutil.copyfile(runner.with_name("execution-contract.py"), self.root / "execution-contract.py")
+        (self.root / "execution-contract.json").write_text(json.dumps({
+            "schema": 1, "binary": "fixture", "families": {"ordinary": {
+                "compiler": "none", "isolation": "process", "resource_env": [],
+                "disposition": "ordinary", "members": {"all": True},
+            }},
+        }))
         (self.root / "buck-out").mkdir()
         case_source = self.root / "case.py"
         case_source.write_text(f'''#!{sys.executable}
@@ -343,7 +350,7 @@ if os.environ.get('START_DAEMON'):
                               stderr=subprocess.DEVNULL)
     (root / 'daemon.pid').write_text(str(daemon.pid))
 os.execv(sys.executable, [sys.executable, str(root / 'isolated-libtest.py'),
-    str(binary), '--exact', 'first', '--exact', 'second',
+    str(binary), '--execution-contract', str(root / 'execution-contract.json'), '--exact', 'first', '--exact', 'second',
     '--expected-count', '2', '--jobs', '1', '--timeout', '10'])
 ''')
 

@@ -26,6 +26,7 @@ class PersistenceTests(unittest.TestCase):
                            PROPTEST_RNG_SEED="2026101001" if cases else "2026101002",
                            PROPTEST_MAX_SHRINK_ITERS="4096")
         command = [sys.executable, str(self.runner), str(self.binary),
+                   "--execution-contract", str(self.execution_contract),
                    "--exact", name, "--expected-count", "1", "--ignored",
                    "--timeout", "10", "--output-dir", str(output), "--retain-artifacts"]
         completed = subprocess.run(command, env=environment, text=True,
@@ -124,10 +125,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--runner", type=Path, required=True)
+    parser.add_argument("--execution-contract", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path)
     options = parser.parse_args()
     PersistenceTests.binary = options.binary.absolute()
     PersistenceTests.runner = options.runner.absolute()
+    PersistenceTests.execution_contract = options.execution_contract.resolve(strict=True)
     temporary = options.output_dir is None
     PersistenceTests.output = (options.output_dir or Path(tempfile.mkdtemp(
         prefix="native-proptest-control-"))).absolute()

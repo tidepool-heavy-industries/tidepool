@@ -283,23 +283,37 @@ Bundle process checks and executed acceptance belong to the central native
 qualification owner; see `build/package/README.md` for its frozen descriptor and
 report commands.
 
-The owned compiler admission cohort explicitly selects its two ignored leaves and supplies their rooted service resources. Run the named target without additional selectors:
+Rust execution requirements belong to canonical test families declared by
+`scripts/buck2-first-party.py`. The generator emits each family's fixed compiler,
+resource bindings, process isolation and disposition into its Buck target and
+`build/native-targets.json`. Selection aliases narrow a family; they cannot
+supply a different compiler or resource setup.
+
+Shared actor, host and runtime binaries may be built or listed directly. Mixed
+binaries require a named family for execution; generic execution refuses before
+Buck with the owning family commands. For example:
 
 ```sh
-swarm-build bash scripts/buck2-run.sh test --local-only -c remote.enabled=false \
-  //exomonad/host:facade_owned_compiler_admission_tests
+swarm-build just test-native //exomonad/host:exomonad_host_hosted_tests \
+  --exact actor_host::recipe_checks::tests::recipe_preparation_uses_one_runtime_source_transaction \
+  --expected-count 1
 ```
 
-The generic direct-compiler fixture runners exclude these leaves; their absence there is not executed acceptance of the cohort.
+Actual libtest discovery requires every case to belong to exactly one family,
+rejects stale selectors and refuses empty selections. Ordinary families run all
+members, including resource-dependent ignored tests. Suite and verify enumerate
+ordinary canonical families once. They report omitted measurement and child
+support families separately. Measurements require deliberate named selection;
+child support entrypoints require their actual parent and refuse public runner
+execution. Compiler and delegation overrides are unavailable.
 
-Target availability is not a passing acceptance result. In particular, the
-real host/browser gates remain subject to the evidence ledger. Runtime and
-host execution groups share their package's linked `*_unit_tests` binary;
-that binary target is build-only. The counted wrappers refuse missing names,
-zero matches and wrong counts, run each selected case in its own process, and
-own timeout/cancellation cleanup. Run `buck2 test` on the execution targets.
-`//exomonad/host:exomonad_host_unit_tests_all` is the explicit broad nonignored action;
-do not use it for routine spot checks.
+Family runs retain `discovery/family-discovery.json` with actual discovered
+counts and dispositions. Linking, listing, omitted families and zero selections
+are not passing execution. Runtime and host families share their package's
+linked `*_unit_tests` binary; each selected case executes in a separate bounded
+process with timeout and cancellation cleanup. Toolchain unit tests currently
+use one compiler-backed family; even compiler-free members pay its per-case
+owned compiler startup cost until a source module boundary is split.
 
 Haskell test fixture trees are declared filegroups copied into private scratch
 before execution. Changing a fixture does not relink its test binary. Compiler,

@@ -2,9 +2,28 @@ load(":checks.bzl", "native_rust_checks")
 load(":native_check_targets.bzl", "NATIVE_CHECK_SOURCES", "NATIVE_CHECK_TARGETS")
 load(":source_snapshot.bzl", "native_source_snapshot")
 load(":defs.bzl", "tidepool_rust_binary")
+load(":execution_contract.bzl", "test_execution_contract")
 load("@prelude//rust:sources.bzl", "rust_filegroup")
 load(":native_qualification_sources.bzl", "NATIVE_QUALIFICATION_TREES")
-load("@prelude//:rules.bzl", "export_file", "filegroup", "python_bootstrap_binary", "sh_test")
+load("@prelude//:rules.bzl", "export_file", "filegroup", "python_bootstrap_binary", "python_bootstrap_library", "sh_test")
+
+python_bootstrap_library(
+    name = "execution_contract",
+    srcs = ["execution-contract.py"],
+    visibility = ["PUBLIC"],
+)
+
+test_execution_contract(
+    name = "proptest_persistence_execution_contract",
+    requirements_json = json.encode({
+        "schema": 1,
+        "binary": "//build/rust:proptest_persistence_probe",
+        "families": {"persistence": {
+            "compiler": "none", "isolation": "process", "resource_env": [], "env": {},
+            "disposition": "ordinary", "members": {"all": True},
+        }},
+    }),
+)
 
 rust_filegroup(
     name = "proptest_persistence_sources",
@@ -37,8 +56,9 @@ sh_test(
     args = [
         "--binary", "$(location :proptest_persistence_probe)",
         "--runner", "$(location :isolated_libtest_source)",
+        "--execution-contract", "$(location :proptest_persistence_execution_contract)",
     ],
-    resources = [":proptest_persistence_probe", ":isolated_libtest_source"],
+    resources = [":proptest_persistence_probe", ":isolated_libtest_source", ":proptest_persistence_execution_contract"],
     visibility = ["PUBLIC"],
 )
 
@@ -47,12 +67,26 @@ python_bootstrap_binary(
     main = "configured-service-refusal.py",
 )
 
+test_execution_contract(
+    name = "configured_service_refusal_execution_contract",
+    requirements_json = json.encode({
+        "schema": 1,
+        "binary": "//tidepool/extract-cmd:build_products_frontend_binary",
+        "families": {"refusal": {
+            "compiler": "none", "isolation": "process",
+            "resource_env": ["TIDEPOOL_TEST_BASH", "TIDEPOOL_TEST_PYTHON", "TIDEPOOL_TEST_WORKER_FIXTURE"],
+            "env": {}, "disposition": "ordinary", "members": {"all": True},
+        }},
+    }),
+)
+
 sh_test(
     name = "configured_service_refusal_tests",
     test = ":configured_service_refusal_control",
     args = [
         "--binary", "$(location //tidepool/extract-cmd:build_products_frontend_binary)",
         "--runner", "$(location :isolated_libtest_source)",
+        "--execution-contract", "$(location :configured_service_refusal_execution_contract)",
     ],
     env = {
         "TIDEPOOL_TEST_BASH": "$(exe toolchains//:bash)",
@@ -64,6 +98,7 @@ sh_test(
         "//tidepool/extract-cmd:tidepool-extract",
         "//tidepool/extract-cmd:build_products_worker_fixture",
         ":isolated_libtest_source",
+        ":configured_service_refusal_execution_contract",
         "toolchains//:bash",
         "toolchains//:python",
     ],
@@ -73,7 +108,7 @@ sh_test(
 python_bootstrap_binary(
     name = "isolated_libtest",
     main = "isolated-libtest.py",
-    deps = ["//build/package:owned_service_report"],
+    deps = ["//build/package:owned_service_report", ":execution_contract"],
     copy_deps = True,
     visibility = ["PUBLIC"],
 )
@@ -81,7 +116,7 @@ python_bootstrap_binary(
 python_bootstrap_binary(
     name = "isolated_libtest_source",
     main = "isolated-libtest.py",
-    deps = ["//build/package:owned_service_report"],
+    deps = ["//build/package:owned_service_report", ":execution_contract"],
     copy_deps = True,
     visibility = ["PUBLIC"],
 )

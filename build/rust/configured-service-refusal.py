@@ -121,6 +121,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--runner", type=Path, required=True)
+    parser.add_argument("--execution-contract", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path)
     options = parser.parse_args()
     output = options.output_dir or Path(tempfile.mkdtemp(prefix="configured-service-refusal-"))
@@ -134,7 +135,8 @@ def main():
     case_output = output / "expected-refusal"
     command = [sys.executable, str(options.runner.resolve(strict=True)),
                str(options.binary.resolve(strict=True)), "--exact", CASE,
-               "--expected-count", "1", "--ignored", "--compiler-mode", "direct",
+               "--expected-count", "1", "--ignored",
+               "--execution-contract", str(options.execution_contract.resolve(strict=True)),
                "--timeout", "60", "--output-dir", str(case_output), "--retain-artifacts",
                "--resource-env", "TIDEPOOL_TEST_BASH", "--resource-env", "TIDEPOOL_TEST_PYTHON",
                "--resource-env", "TIDEPOOL_TEST_WORKER_FIXTURE"]

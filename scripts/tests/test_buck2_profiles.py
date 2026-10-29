@@ -90,6 +90,7 @@ class BuckProfileConfiguration(unittest.TestCase):
                             name="renamed_case", package_name=package,
                             package_dir="owned/package", version="0.1.0",
                             crate_root="owned/package/src/lib.rs",
+                            **({"execution_contract": ":contract"} if wrapper == "tidepool_rust_isolated_test" else {}),
                         )
                         compiled = calls[0][1]
                         expected = "0"

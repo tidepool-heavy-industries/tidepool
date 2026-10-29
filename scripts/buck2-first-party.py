@@ -2,6 +2,7 @@
 """Regenerate native Buck Rust targets from the locked Cargo workspace metadata."""
 
 import argparse
+import importlib.util
 import json
 import os
 import pathlib
@@ -12,6 +13,8 @@ import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass, field
+from enum import Enum
+from copy import deepcopy
 
 from buck2_cargo_features import (
     CRATES_IO_SOURCE,
@@ -25,6 +28,7 @@ from buck2_cargo_features import (
     reject_forbidden_closure,
     resolve as resolve_cargo_features,
 )
+from native_test_aliases import ALIASES
 from test_source_ownership import TEST_ONLY_FIXTURES, TEST_ONLY_MODULES, TEST_ONLY_SOURCES, integration_target_sources, registration_errors
 
 
@@ -56,66 +60,6 @@ GENERATED_BIN_NAMES = {
     "tidepool-protocol-gen": "tidepool_protocol_gen",
     "tidepool-effects-gen": "tidepool_effects_gen",
 }
-TOOLCHAIN_COMPILER_FREE_TESTS = [
-    "artifact_inventory::tests::captured_canonical_producer_rows_share_acquired_fact_owner",
-    "artifact_inventory::compiler_projection::tests::general_value_admission_preserves_canonicalized_issuer_facts",
-    "artifact_inventory::compiler_projection::tests::checked_value_type_product_retains_exact_cycles_and_type_roles",
-    "artifact_inventory::compiler_projection::tests::checked_value_type_product_cache_checks_expected_binding_and_inherited_reuse",
-    "artifact_inventory::compiler_projection::tests::checked_value_type_product_borrows_shared_dependency_physical_rows",
-    "artifact_inventory::compiler_projection::tests::checked_value_type_closure_refuses_crossed_selected_dependency_scope",
-    "declaration_context::tests::checked_value_type_product_refuses_incomplete_and_wrong_physical_rows",
-    "declaration_context::tests::closed_request_preserves_protected_role_refusals",
-    "compiler_world::answer_tests::complete_value_row_fact_binds_exact_dependency_associations",
-    "compiler_world::answer_tests::dependency_deltas_match_full_distinct_row_census",
-    "compiler_world::answer_tests::scope_change_rebuilds_cold_world_instead_of_emitting_foreign_successor",
-    "certified_products::tests::input_home_contracts_bind_selected_issuer_and_ordered_package_slots",
-    "declaration_context::tests::retained_group_materialization_keeps_scope_aliases_on_cold_and_cache_hits",
-    "declaration_context::tests::nonempty_native_imports_keep_issued_rows_through_custody_and_request",
-    "source_bundle::tests::materialization_repairs_a_stale_or_partial_completion_marker",
-    "source_bundle::tests::completion_marker_does_not_hide_changed_or_missing_library_sources",
-    "source_bundle::tests::selected_source_verification_rejects_changed_missing_and_extra_modules",
-    "certified_products::tests::original_native_index_preserves_sparse_order_and_selected_identity",
-    "certified_products::tests::original_native_index_issuer_rejects_duplicate_ordinals_and_wrong_owners",
-    "certified_products::tests::original_native_index_matches_linear_scan_for_generated_sparse_groups",
-    "certified_products::tests::original_native_witness_reuses_nonempty_cycle_and_checks_selected_closure",
-    "certified_products::tests::original_native_witness_retains_package_custody_and_refuses_zero_group_downgrade",
-    "certified_products::tests::repeated_retained_core_promotion_preserves_exact_original_membership",
-    "certified_products::tests::nonempty_exact_source_recipe_preserves_original_versions_and_selected_subsets",
-    "declaration_context::tests::split_native_demand_reuses_transitive_child_issuance",
-    "declaration_context::tests::split_native_demand_reuses_direct_child_issuance_when_parent_arrives_later",
-    "artifact_inventory::tests::native_requirement_index_refuses_interface_edges",
-    "artifact_inventory::tests::native_requirement_index_preserves_empty_sparse_and_overlapping_edges",
-    "artifact_inventory::tests::native_requirement_planning_visits_only_selected_group_edges",
-    "artifact_inventory::native_history_properties::native_requirement_index_matches_flat_edge_oracle",
-    "artifact_inventory::native_history_properties::staged_native_histories_match_raw_fact_model",
-    "artifact_inventory::native_history_properties::recovery_selection_cannot_borrow_unrecorded_global_dependency",
-    "artifact_inventory::tests::native_requirement_cannot_select_an_ambient_exact_native_key",
-    "artifact_inventory::tests::recovery_restores_interface_edges_and_keeps_certified_native_facts",
-    "certified_products::tests::artifact_view_group_index_properties::artifact_view_group_indexes_preserve_physical_identity_and_exact_refusals",
-    "certified_products::tests::artifact_view_group_index_properties::artifact_view_group_indexes_match_physical_oracle_for_generated_selections",
-    "artifact_inventory::view_read_properties::cached_read_projection_matches_exhaustive_graph_after_view_histories",
-    "artifact_inventory::view_read_properties::warmed_read_getters_do_not_visit_graph_nodes",
-    "artifact_inventory::view_read_properties::first_read_and_inventory_extension_settle_without_lock_recursion",
-    "artifact_inventory::tests::retained_views_reclaim_after_last_reader_without_copying_payloads",
-    "artifact_inventory::tests::payload_ownership_follows_last_reader_without_drop_traversal",
-    "artifact_inventory::tests::empty_admission_and_parent_only_release_do_not_scan_history",
-    "artifact_inventory::tests::reused_graph_targets_must_match_the_selected_sealed_dependencies",
-    "artifact_inventory::tests::independent_views_retain_existing_nodes_without_sibling_visibility",
-    "artifact_inventory::tests::selected_root_keeps_hidden_requirements_and_reclaims_unselected_history",
-    "artifact_inventory::tests::reclamation_preserves_incoming_cycles_and_does_not_visit_unrelated_history",
-    "artifact_inventory::view_read_properties::zero_mask_empty_selection_boundary_releases_valid_fixture_views",
-    "artifact_inventory::tests::metadata_snapshot_preserves_canonical_typed_edges_in_one_closure",
-    "artifact_inventory::view_read_properties::persistent_payload_history_releases_ancestors_and_shares_immutable_entries",
-    "artifact_inventory::view_read_properties::persistent_captures_share_payload_and_scope_owners",
-    "exact_context::tests::publication_native_offer_references_refuse_dangling_transitions_before_encoding",
-    "exact_context::tests::publication_native_offer_reference_histories_match_full_recomputation",
-    "exact_context::tests::publication_native_offer_reference_work_ignores_unchanged_rows_and_checks_projection",
-    "declaration_context::native_availability_tests::source_support_preserves_distinct_root_dependency_subsets",
-    "declaration_context::native_availability_tests::source_support_retains_every_original_in_a_shared_native_contribution",
-    "declaration_context::native_availability_tests::matching_native_offer_role_preserves_issuance_without_rewalking_proof",
-    "artifact_inventory::native_availability::normalized_dependency_tests::contribution_restriction_shares_only_unchanged_closed_membership",
-    "declaration_context::tests::demanded_world_facts_bind_certified_groups_and_refuse_narrowed_rows",
-]
 unsupported = selected - SUPPORTED_PACKAGES
 if unsupported:
     raise SystemExit(
@@ -534,19 +478,6 @@ def register_test_fixture(included, external_labels):
     HASKELL_TEST_FIXTURES[relative] = label
 
 
-def testing_fixture_test_cases(binary):
-    tests = ["fixtures::tests::" + name for name in (
-        "existing_binary_reads_changed_fixture_bytes",
-        "missing_and_non_utf8_fixtures_fail_explicitly",
-        "fixture_names_refuse_absolute_and_parent_components",
-    )]
-    return "\n".join([
-        "tidepool_rust_test_cases(", '    name = "testing_fixture_resource_tests",',
-        f"    binary = {json.dumps(':' + binary + '_binary')},",
-        "    exact_tests = [", render_strings(tests, 8), "    ],",
-        f"    expected_count = {len(tests)},", "    jobs = 1,", "    timeout = 30,",
-        "    test_rule_timeout_ms = 150000,", '    visibility = ["PUBLIC"],', ")", "",
-    ])
 
 
 EXTERNAL_SOURCE_LABELS = {
@@ -761,11 +692,15 @@ def source_inputs(package, target, features=(), test_target=False):
                 label = "toolchains//:workspace_git_resource[source_" + workspace_relative.replace("/", "_").replace(".", "_").replace("-", "_") + "]"
                 external[label] = repo_relative
                 continue
+            if repo_relative in external_labels:
+                external[external_labels[repo_relative]] = repo_relative
+                continue
             if test_target and (
-                repo_relative.startswith("exomonad/examples/workspace/.exomonad/")
+                repo_relative.startswith("exomonad/examples/workspace/.exomonad/prompts/")
                 or repo_relative in {
                     "exomonad/examples/workspace/flake.nix",
                     "exomonad/examples/workspace/flake.lock",
+                    "exomonad/examples/workspace/.exomonad/WORKBENCH.md",
                 }
             ):
                 external["//exomonad/examples/workspace:facade_scaffold_sources"] = "exomonad/examples/workspace"
@@ -820,6 +755,12 @@ def test_runtime_inputs(package_name, target_name, unit=False):
     resource_env = inputs.resource_env
     resources = inputs.resources
     fixture_names = []
+    if package_name == "tidepool-atomic-write" and target_name == "strict_directory":
+        resource_env["TIDEPOOL_DIRECTORY_FAULT_LIBRARY"] = "$(location :directory_fault_shared)"
+        resources.append(":directory_fault_shared")
+    if package_name == "tidepool-repr" and target_name == "repr":
+        resource_env["TIDEPOOL_DIRECTORY_FAULT_LIBRARY"] = "$(location //bridge/atomic-write:directory_fault_shared)"
+        resources.append("//bridge/atomic-write:directory_fault_shared")
     if package_name == "tidepool-extract-cmd" and (unit or target_name == "build_products_frontend"):
         resource_env["TIDEPOOL_TEST_BASH"] = "$(exe toolchains//:bash)"
         resource_env["TIDEPOOL_TEST_PYTHON"] = "$(exe toolchains//:python)"
@@ -953,20 +894,16 @@ def test_runtime_inputs(package_name, target_name, unit=False):
     return inputs
 
 
-def compiler_service_test_inputs(package_name, target_name, *, mixed=False, unit=True):
-    inputs = test_runtime_inputs(package_name, target_name, unit=unit)
-    resource_env = inputs.resource_env
-    # The Rooted service owns its Nix library closure. Generic finite test
-    # loader paths must not enter that service's environment.
-    resource_env.pop("LD_LIBRARY_PATH", None)
-    resource_env.pop("TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES", None)
+def rooted_runtime_inputs(base):
+    inputs = deepcopy(base)
+    for key in ("LD_LIBRARY_PATH", "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES"):
+        inputs.resource_env.pop(key, None)
     deployment = "//build/package:compiler_service_deployment"
-    manifest_key = "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT" if mixed else "TIDEPOOL_COMPILER_DEPLOYMENT"
-    resource_env[manifest_key] = "$(location " + deployment + ")/compiler-deployment.json"
-    resource_env["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"] = "$(location " + deployment + ")/compiler-service-source.bin"
-    inputs.resources = [resource for resource in inputs.resources
-                        if resource != "//build/package:tidepool_extract_runtime_libraries"
-                        and (mixed or resource != "//build/package:compiler_deployment")]
+    inputs.resource_env["TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT"] = "$(location " + deployment + ")/compiler-deployment.json"
+    inputs.resource_env["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"] = "$(location " + deployment + ")/compiler-service-source.bin"
+    inputs.resource_env.pop("TIDEPOOL_COMPILER_DEPLOYMENT", None)
+    inputs.resources = [resource for resource in inputs.resources if resource not in (
+        "//build/package:tidepool_extract_runtime_libraries", "//build/package:compiler_deployment")]
     inputs.resources.append(deployment)
     return inputs
 
@@ -986,6 +923,347 @@ def runtime_arguments(inputs: RuntimeInputs):
     if inputs.haskell_worker:
         lines.append("    haskell_worker = True,")
     return "\n".join(lines)
+
+
+class CompilerOwnership(Enum):
+    NONE = "none"
+    PORTABLE = "portable"
+    ROOTED = "rooted"
+    OWNED_ROOTED = "owned-rooted"
+
+
+class FamilyDisposition(Enum):
+    ORDINARY = "ordinary"
+    MANUAL = "manual_measurement"
+    SUPPORT = "support_process"
+
+
+@dataclass
+class TestFamily:
+    compiler: CompilerOwnership
+    inputs: RuntimeInputs
+    members: dict
+    disposition: FamilyDisposition = FamilyDisposition.ORDINARY
+    delegated: bool = False
+    timeout: int = 600
+
+    def requirement(self):
+        keys = set(self.inputs.resource_env) | {"TIDEPOOL_TEST_SYSTEMD_RUN", "TIDEPOOL_TEST_SYSTEMCTL"}
+        result = {
+            "compiler": self.compiler.value,
+            "isolation": "delegated" if self.delegated else "process",
+            "resource_env": sorted(keys),
+            "env": dict(self.inputs.env),
+            "disposition": self.disposition.value,
+            "members": self.members,
+        }
+        if self.delegated:
+            result["service_slice"] = "tidepool-completion-build.slice"
+        return result
+
+
+FAMILY_BINARIES = {}
+FAMILY_BASE_TARGETS = set()
+FAMILY_ROSTER = {}
+RETIRED_ALIASES = {}
+_contract_spec = importlib.util.spec_from_file_location("native_execution_contract", ROOT / "build/rust/execution-contract.py")
+_contract_owner = importlib.util.module_from_spec(_contract_spec)
+_contract_spec.loader.exec_module(_contract_owner)
+
+
+def contract_label(binary):
+    return binary.removeprefix(":") + "_execution_contract"
+
+
+def pure_inputs():
+    return RuntimeInputs()
+
+
+def host_inputs(*, browser=False):
+    inputs = test_runtime_inputs("exomonad-host", "", unit=True)
+    inputs.haskell_worker = True
+    inputs.env.update(EXOMONAD_NIX_OFFLINE="1", TIDEPOOL_KEEP_TEST_LOGS="1")
+    inputs.resource_env.update({
+        "TIDEPOOL_GHC": "$(exe toolchains//:ghc)",
+        "TIDEPOOL_TEST_BASH": "$(exe toolchains//:bash)",
+        "TIDEPOOL_TEST_SLEEP": "$(exe toolchains//:sleep)",
+        "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
+        "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
+        "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
+        "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
+        "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location //bridge/mcp:effects_generated)",
+        "TIDEPOOL_RECIPE_WORKSPACE": "$(location //exomonad/examples/workspace:facade_test_sources)/.exomonad",
+        "EXOMONAD_EMBEDDED_ASSET_ROOT": "$(location //web:dist)/web",
+        "EXOMONAD_OFFLINE_RUSTC": "$(exe toolchains//:rustc)",
+        "EXOMONAD_OFFLINE_CC": "$(exe toolchains//:cc)",
+    })
+    inputs.resources.extend([
+        "toolchains//:ghc", "toolchains//:test_tools_closure", "toolchains//:rustc", "toolchains//:cc",
+        "//bridge/haskell:facade_embedded_sources", "//bridge/mcp:effects_generated",
+        "//exomonad/examples/workspace:facade_test_sources", "//web:dist",
+    ])
+    if browser:
+        inputs.resource_env.update({
+            "TIDEPOOL_BROWSER_DRIVER": "$(location //build/testing/browser:driver_bundle)/driver.mjs",
+            "TIDEPOOL_BROWSER_NODE": "$(exe toolchains//:browser_node)",
+            "PLAYWRIGHT_BROWSERS_PATH": "$(location toolchains//:playwright_browsers)",
+        })
+        inputs.resources.extend(["//build/testing/browser:driver_bundle", "toolchains//:browser_test_closure", "toolchains//:playwright_browsers"])
+    return rooted_runtime_inputs(inputs)
+
+
+def host_pure_inputs():
+    return RuntimeInputs(resource_env={
+        "TIDEPOOL_TEST_BASH": "$(exe toolchains//:bash)",
+        "TIDEPOOL_TEST_SLEEP": "$(exe toolchains//:sleep)",
+        "EXOMONAD_WORKSPACE_GITLINK": "$(location //build/rust:workspace_gitlink)",
+        "EXOMONAD_WORKSPACE_GIT_BUNDLE": "$(location //build/rust:workspace_git_bundle)",
+        "PATH": "$(location toolchains//:exomonad_runtime_tools)/bin",
+    }, resources=["toolchains//:test_tools_closure", "toolchains//:exomonad_runtime_tools", "//build/rust:workspace_gitlink", "//build/rust:workspace_git_bundle"])
+
+
+def unit_families(package, target):
+    base = test_runtime_inputs(package, target, unit=True)
+    if package == "exomonad-host":
+        pure = ["haskell_sources", "model_turn", "operator", "run_map",
+                "actor_host::embedded_policy::tests",
+                "actor_host::embedded_policy::operation_settlement_tests",
+                "actor_host::scripted_three_actor_performance::roster_tests"]
+        hosted_modules = [
+            'actor_host::agent_spec_tests',
+            'actor_host::application_supervisor',
+            'actor_host::background_command_example_tests',
+            'actor_host::call_timing_tests',
+            'actor_host::cell_compile_cost_tests',
+            'actor_host::cell_context',
+            'actor_host::cell_model',
+            'actor_host::coherent_reload_acceptance_tests',
+            'actor_host::command_jobs_tests',
+            'actor_host::command_test_support',
+            'actor_host::commands',
+            'actor_host::context_transaction_acceptance_tests',
+            'actor_host::context_wire',
+            'actor_host::custody_tests',
+            'actor_host::deepseek_offline_acceptance',
+            'actor_host::display_output',
+            'actor_host::documentation_tests',
+            'actor_host::effect_vocabulary',
+            'actor_host::embedded_agent_spec_tests',
+            'actor_host::embedded_captured_unfold_tests',
+            'actor_host::embedded_checkpoint_children_survive_later_failure_tests',
+            'actor_host::embedded_checkpoint_children_tests',
+            'actor_host::embedded_checkpoint_release_tests',
+            'actor_host::embedded_command_tests',
+            'actor_host::embedded_context',
+            'actor_host::embedded_harness',
+            'actor_host::embedded_idle_retirement_tests',
+            'actor_host::embedded_notification_tests',
+            'actor_host::embedded_policy::operation_settlement_tests::installed_owner_tests',
+            'actor_host::embedded_pending_compaction_tests',
+            'actor_host::embedded_policy::installed_owner_tests',
+            'actor_host::embedded_projection',
+            'actor_host::embedded_recovery_tests',
+            'actor_host::embedded_reflect',
+            'actor_host::embedded_reflect_tests',
+            'actor_host::embedded_service',
+            'actor_host::embedded_shutdown_tests',
+            'actor_host::form_output',
+            'actor_host::fresh_child_tests',
+            'actor_host::host_incarnation',
+            'actor_host::hosted_test_context',
+            'actor_host::hosted_tools_tests',
+            'actor_host::invocation_lifetime_tests',
+            'actor_host::jev_recording_reload_tests',
+            'actor_host::jev_tests',
+            'actor_host::m1_host_tests',
+            'actor_host::native_prefix_publication_tests',
+            'actor_host::observation_budget_tests',
+            'actor_host::operation_identity_oracle',
+            'actor_host::operation_observation',
+            'actor_host::ordinary_demand_history_tests',
+            'actor_host::overlay_resource',
+            'actor_host::persona_file_tools_acceptance_tests',
+            'actor_host::prepared_display_tests',
+            'actor_host::prepared_runtime_acceptance',
+            'actor_host::prompt_catalog',
+            'actor_host::recipe_checks',
+            'actor_host::researcher_acceptance_tests',
+            'actor_host::root_declaration_recovery',
+            'actor_host::run_auth',
+            'actor_host::scaffold_admission_tests',
+            'actor_host::scripted_recursive_acceptance',
+            'actor_host::scripted_three_actor_performance',
+            'actor_host::source_reload_tests',
+            'actor_host::startup_context_acceptance_tests',
+            'actor_host::startup_persona_acceptance_tests',
+            'actor_host::terminal_transfer_tests',
+            'actor_host::test_campaign',
+            'actor_host::tests',
+            'actor_host::workspace_admission_tests',
+            'actor_host::workspace_cleanup',
+        ]
+        owned_exomonad = ["exomonad::compiler_service", "exomonad::workspace::tests", "exomonad::workspace::source_capture_tests"]
+        measurements = [
+            "actor_host::agent_spec_tests::measurements", "actor_host::command_jobs_tests::measurements",
+            "actor_host::cell_compile_cost_tests", "actor_host::context_transaction_acceptance_tests::harness_usecase_performance",
+            "actor_host::m1_host_tests::cancel_performance", "actor_host::m1_host_tests::eight_actor_performance",
+            "actor_host::m1_host_tests::warm_cell_performance", "actor_host::ordinary_demand_history_tests",
+            "actor_host::scripted_three_actor_performance",
+        ]
+        live = ["actor_host::jev_tests::live_tests"]
+        support = ["actor_host::embedded_recovery_tests::process_helpers", "exomonad::production_restart_acceptance_tests::process_helpers"]
+        browser = ["actor_host::m1_host_tests::browser_tests"]
+        measurement_inputs = host_inputs()
+        measurement_inputs.env["TIDEPOOL_TEST_TRACE_PROFILE"] = "full"
+        return {
+            "pure": TestFamily(CompilerOwnership.NONE, host_pure_inputs(), {"modules": pure, "exclude_modules": ["actor_host::embedded_policy::operation_settlement_tests::installed_owner_tests"]}),
+            "hosted": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(), {"modules": [*hosted_modules, *owned_exomonad], "exclude_modules": ["actor_host::embedded_policy::tests", "actor_host::scripted_three_actor_performance::roster_tests", *measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", *browser]}, delegated=True),
+            "cli": TestFamily(CompilerOwnership.ROOTED, host_inputs(), {"modules": ["exomonad"], "exclude_modules": [*owned_exomonad, "exomonad::production_restart_acceptance_tests::process_helpers", "exomonad::tests::measurements"]}, delegated=True),
+            "browser": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(browser=True), {"modules": browser}, delegated=True, timeout=900),
+            "measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, measurement_inputs, {"modules": measurements, "exclude_modules": ["actor_host::scripted_three_actor_performance::roster_tests"]}, FamilyDisposition.MANUAL, True, 1800),
+            "storage_measurements": TestFamily(CompilerOwnership.NONE, host_pure_inputs(), {"modules": ["exomonad::tests::measurements"]}, FamilyDisposition.MANUAL),
+            "live": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(), {"modules": live}, FamilyDisposition.MANUAL, True, 900),
+            "process_helpers": TestFamily(CompilerOwnership.ROOTED, host_inputs(), {"modules": support}, FamilyDisposition.SUPPORT, True),
+        }
+    if package == "tidepool-runtime":
+        pure = ["failclass", "render", "span_blocking", "session::render", "session::binding_table"]
+        fresh = "session::resident::exact_recovery_acceptance_tests"
+        child = fresh + "::process_helpers"
+        return {
+            "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure}),
+            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_modules": ["session::render", "session::binding_table", fresh]}, delegated=True),
+            "fresh_process": TestFamily(CompilerOwnership.ROOTED, rooted_runtime_inputs(base), {"modules": [fresh], "exclude_modules": [child]}),
+            "process_helpers": TestFamily(CompilerOwnership.ROOTED, rooted_runtime_inputs(base), {"modules": [child]}, FamilyDisposition.SUPPORT),
+        }
+    if package == "exomonad-actor":
+        pure = ["after_tool", "call_timing", "capabilities", "descriptor", "identity", "lineage", "mailbox", "model_permissions", "notification", "prompt_catalog", "role", "status_tool", "tool_contract", "typed_request", "wait", "workbench_display", "resident_actor::commands::render::tests"]
+        owned = ["agent_spec", "cell_context", "cell_model", "command_jobs", "conversation", "forms", "initial_context", "initial_context_properties", "interactive_session", "jev", "kernel", "local_actor", "mount", "recovery", "request", "request_effect", "request_reply_tool", "resident_actor", "resident_interactive", "resident_tools", "resident_workbench", "runtime_observation", "start", "termination"]
+        return {
+            "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure}),
+            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": owned, "exclude_modules": ["resident_actor::commands::render::tests"]}, delegated=True),
+        }
+    if package == "tidepool-testing":
+        return {"ordinary": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"all": True})}
+    if package == "tidepool-toolchain":
+        return {"owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"all": True})}
+    compiler = CompilerOwnership.PORTABLE if base.haskell_worker else CompilerOwnership.NONE
+    return {"ordinary": TestFamily(compiler, base, {"all": True})}
+
+
+def family_contract(binary, families):
+    return {"schema": 1, "binary": binary,
+            "families": {name: family.requirement() for name, family in families.items()}}
+
+
+def register_families(package, directory, binary, families):
+    label = "//" + directory + binary
+    if label in FAMILY_BINARIES:
+        raise SystemExit(f"duplicate test family owner: {label}")
+    FAMILY_BINARIES[label] = (package, directory, binary, families)
+    return label
+
+
+def execution_family_arguments(binary, family_name, family):
+    return "\n".join([
+        "    execution_contract = " + json.dumps(":" + contract_label(binary)) + ",",
+        "    execution_family = " + json.dumps(family_name) + ",",
+        runtime_arguments(RuntimeInputs(resource_env=family.inputs.resource_env, resources=sorted(set(family.inputs.resources)), haskell_worker=family.inputs.haskell_worker)),
+    ])
+
+
+def unit_execution_setup(package, directory, binary, target):
+    families = unit_families(package, target)
+    label = register_families(package, directory, binary, families)
+    shared = package in {"exomonad-host", "tidepool-runtime", "exomonad-actor"}
+    if shared:
+        return ""
+    FAMILY_BASE_TARGETS.add((label, target))
+    if len(families) != 1:
+        return "    execution_contract = " + json.dumps(":" + contract_label(binary)) + ","
+    family_name, family = next(iter(families.items()))
+    return execution_family_arguments(binary, family_name, family)
+
+
+def homogeneous_execution_setup(package, directory, binary, target, unit=False):
+    inputs = test_runtime_inputs(package, target, unit=unit)
+    compiler = CompilerOwnership.PORTABLE if inputs.haskell_worker else CompilerOwnership.NONE
+    if (package == "exomonad-actor" and target == "actor") or (package == "tidepool-runtime" and target == "session"):
+        compiler = CompilerOwnership.OWNED_ROOTED
+        inputs = rooted_runtime_inputs(inputs)
+    if package == "exomonad-host" and target == "exomonad_workspace_check":
+        compiler = CompilerOwnership.ROOTED
+        inputs = rooted_runtime_inputs(inputs)
+    if package == "tidepool-extract-cmd" and target == "daemon_integration":
+        rooted = rooted_runtime_inputs(inputs)
+        families = {
+            "portable": TestFamily(CompilerOwnership.PORTABLE, inputs, {"root_module": True}),
+            "rooted": TestFamily(CompilerOwnership.ROOTED, rooted, {"modules": ["rooted_controls"], "exclude_modules": ["rooted_controls::process_helpers"]}),
+            "process_helpers": TestFamily(CompilerOwnership.ROOTED, rooted, {"modules": ["rooted_controls::process_helpers"]}, FamilyDisposition.SUPPORT),
+        }
+        label = register_families(package, directory, binary, families)
+        FAMILY_BASE_TARGETS.add((label, target))
+        return "    execution_contract = " + json.dumps(":" + contract_label(binary)) + ","
+    family = TestFamily(compiler, inputs, {"all": True},
+                        FamilyDisposition.MANUAL if package == "tidepool-extract-cmd" and target == "retained_fingerprint" else FamilyDisposition.ORDINARY,
+                        package == "exomonad-node" and target == "command_resources")
+    families = {"ordinary": family}
+    label = register_families(package, directory, binary, families)
+    FAMILY_BASE_TARGETS.add((label, target))
+    return execution_family_arguments(binary, "ordinary", family)
+
+
+def test_family_rules(package, directory):
+    rules = []
+    for label, (_package, _directory, binary, families) in sorted(FAMILY_BINARIES.items()):
+        if _package != package:
+            continue
+        contract = _contract_owner.validate_contract(family_contract(label, families))
+        if binary.removeprefix(":").endswith("_unit_tests"):
+            guard_name = binary.removeprefix(":") + "_all"
+            guard_args = (execution_family_arguments(binary, *next(iter(families.items())))
+                          if len(families) == 1 else "    execution_contract = " + json.dumps(":" + contract_label(binary)) + ",")
+            rules.append("\n".join([
+                "tidepool_rust_test_cases(", "    name = " + json.dumps(guard_name) + ",",
+                "    binary = " + json.dumps(binary) + ",", guard_args,
+                "    jobs = 1,", "    timeout = 600,", '    visibility = ["PUBLIC"],', ")", "",
+            ]))
+        rules.append("\n".join([
+            "test_execution_contract(", "    name = " + json.dumps(contract_label(binary)) + ",",
+            "    requirements_json = " + json.dumps(json.dumps(contract, sort_keys=True)) + ",",
+            '    visibility = ["PUBLIC"],', ")", "",
+        ]))
+        targets = {}
+        for family_name, family in families.items():
+            target = binary.removeprefix(":").removesuffix("_unit_tests").removesuffix("_binary") + "_" + family_name + "_tests"
+            if len(families) == 1 and any(key[0] == label for key in FAMILY_BASE_TARGETS):
+                target = next(key[1] for key in FAMILY_BASE_TARGETS if key[0] == label)
+            else:
+                rules.append("\n".join([
+                    "tidepool_rust_test_cases(", "    name = " + json.dumps(target) + ",",
+                    "    binary = " + json.dumps(binary) + ",", execution_family_arguments(binary, family_name, family),
+                    "    jobs = 1,", "    timeout = " + str(family.timeout) + ",",
+                    "    test_rule_timeout_ms = 14_400_000,", '    visibility = ["PUBLIC"],', ")", "",
+                ]))
+            targets[family_name] = {"target": "//" + directory + ":" + target, "disposition": family.disposition.value}
+        aliases = {}
+        for alias, settings in ALIASES.get(label, {}).items():
+            choices = {name for name, family in contract["families"].items()
+                       if all(_contract_owner.family_matches(family, test) for test in settings)}
+            if len(choices) != 1:
+                RETIRED_ALIASES["//" + directory + ":" + alias] = sorted(target["target"] for target in targets.values())
+                continue
+            family_name = next(iter(choices))
+            family = families[family_name]
+            options = {"exact_tests": settings, "expected_count": len(settings), "jobs": 1, "timeout": family.timeout, "test_rule_timeout_ms": 14_400_000}
+            rules.append("\n".join([
+                "tidepool_rust_test_cases(", "    name = " + json.dumps(alias) + ",",
+                "    binary = " + json.dumps(binary) + ",", execution_family_arguments(binary, family_name, family),
+                *("    " + key + " = " + repr(value) + "," for key, value in options.items()),
+                '    visibility = ["PUBLIC"],', ")", "",
+            ]))
+            aliases["//" + directory + ":" + alias] = {"family": family_name, "tests": settings}
+        FAMILY_ROSTER[label] = {"contract": contract, "targets": targets, "aliases": aliases}
+    return rules
 
 
 def integration_binary_compile_env(package, source_map):
@@ -1130,909 +1408,44 @@ def compile_fail_cases(package, library):
     return "\n".join(rules)
 
 
-def codegen_publication_test_cases(binary):
-    tests = (
-        "exact_visibility_query_tracks_frozen_and_promoted_identities",
-        "prepared_projection_preserves_ancestor_after_local_removal",
-        "promotion_shadowing_keeps_hidden_dependency_custody_without_install_allocations",
-        "prepared_promotion_witness_matches_committed_history",
-        "prepared_promotion_histories_match_visible_model",
-        "prepared_promotion_witness_refuses_exhaustion_before_mutation",
-    )
-    return "\n".join([
-        "tidepool_rust_test_cases(",
-        '    name = "codegen_publication_preparation_tests",',
-        f"    binary = {json.dumps(binary)},",
-        "    exact_tests = [",
-        *(f"        {json.dumps('binding_table::publication_preparation_tests::' + test)}," for test in tests),
-        "    ],",
-        f"    expected_count = {len(tests)},",
-        "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-        '    visibility = ["PUBLIC"],', ")", "",
-    ])
 
 
-def toolchain_compiler_free_test_cases(binary):
-    # These cases use synthetic artifact state, not the package-wide compiler worker.
-    lines = [
-        "tidepool_rust_test_cases(",
-        '    name = "toolchain_compiler_free_index_view_tests",',
-        f"    binary = {json.dumps(binary)},",
-        "    exact_tests = [",
-        *(f"        {json.dumps(test)}," for test in TOOLCHAIN_COMPILER_FREE_TESTS),
-        "    ],",
-        f"    expected_count = {len(TOOLCHAIN_COMPILER_FREE_TESTS)},",
-        "    jobs = 1,",
-        "    timeout = 600,",
-        "    test_rule_timeout_ms = 660000,",
-        '    visibility = ["PUBLIC"],',
-        ")",
-        "",
-    ]
-    return "\n".join(lines)
 
 
-def toolchain_package_occurrence_test_cases(binary):
-    tests = ["artifact_inventory::package_occurrence_linkage_tests::" + name for name in (
-        "reversed_targets_preserve_exact_package_graphs",
-        "shared_package_symbol_graph_is_order_invariant",
-        "compiler_deduplicates_physical_sort_global",
-        "duplicate_envelope_smoke_compiles_both_targets",
-        "multi_ordinal_home_keeps_per_ordinal_package_roots",
-        "repeated_fresh_home_targets_reuse_exact_ordinal_bindings",
-        "same_direct_package_ignores_unrelated_dictionary_cohort",
-        "historical_same_seal_bodies_keep_distinct_code_identities",
-        "transitive_home_package_demand_reaches_the_final_target",
-    )]
-    tests += ["artifacts::world_value_selection_tests::" + name for name in (
-        "real_world_package_item_keeps_exact_roots_for_a_later_cell",
-        "real_cached_home_world_item_admits_its_package_roots",
-    )]
-    inputs = compiler_service_test_inputs(
-        "tidepool-toolchain", "toolchain_package_occurrence_linkage_tests"
-    )
-    return "\n".join([
-        "tidepool_rust_test_cases(",
-        '    name = "toolchain_package_occurrence_linkage_tests",',
-        f"    binary = {json.dumps(binary)},",
-        "    exact_tests = [", render_strings(tests, 8), "    ],",
-        f"    expected_count = {len(tests)},", "    ignored = True,", "    jobs = 1,", "    timeout = 600,",
-        f"    test_rule_timeout_ms = {(len(tests) * 600 + 60) * 1000},",
-        '    case_compiler_modes = {' + ", ".join(
-            json.dumps(test) + ': "owned-resident"' for test in tests
-        ) + "},",
-        runtime_arguments(inputs),
-        '    visibility = ["PUBLIC"],', ")", "",
-    ])
 
 
-def actor_observation_test_cases(binary):
-    groups = [
-        ("actor_inference_journal_tests", "recovery::tests::", (
-            "version_ten_reasoning_is_explicitly_openai_without_rewriting_source",
-            "version_ten_history_reopens_without_rewriting",
-            "version_ten_refuses_nonhistorical_reasoning_encodings",
-        )),
-        ("actor_forest_shutdown_tests", "", (
-            'termination::tests::shutdown_batch_holds_every_fence_before_admission_wake',
-            'termination::tests::overlapping_shutdown_batches_preserve_one_intent_in_opposite_input_orders',
-            'termination::tests::shutdown_batch_preserves_completed_exit_prior_intent_and_unsettled_work',
-            'local_actor::tests::startup_ownership_precedes_live_link',
-            'local_actor::tests::admitted_pre_start_is_included_in_sealed_retirement_snapshot',
-            'local_actor::tests::owned_child_teardown_fences_siblings_before_resource_cleanup',
-            'resident_actor::forest_shutdown_tests::forest_cancels_linked_members_before_staging_and_drains_only_roots',
-            'resident_actor::forest_shutdown_tests::sealed_forest_refuses_provisioned_workbench_with_actual_startup_cleanup',
-            'resident_actor::child_launch::tests::closed_parent_refusal_retires_prepared_shared_scope',
-            'resident_actor::child_launch::tests::startup_reservation_refusal_awaits_prepared_shared_scope_cleanup',
-            'resident_actor::child_launch::tests::scheduler_refusal_awaits_scope_cleanup_without_upgrading_uncertainty',
-            'resident_actor::child_launch::tests::unavailable_refusal_cleanup_remains_unconfirmed',
-            'resident_actor::request_wait::tests::issued_sibling_retirement_beats_ready_watch_in_both_cleanup_orders',
-            'resident_actor::forest_shutdown_tests::provider_abort_refuses_nested_only_before_releasing_source_or_settlement',
-            'local_actor::tests::handler_failure_retires_without_replay',
-            'local_actor::tests::handler_failure_while_draining_publishes_failed_exit',
-            'local_actor::tests::forest_shutdown_preserves_confirmed_and_unconfirmed_component_evidence',
-            'local_actor::tests::forest_shutdown_timeout_remains_unconfirmed_after_forced_actor_exit',
-            'local_actor::tests::unconfirmed_cleanup_preserves_requested_exit_kind',
-        )),
-        ("actor_reply_settlement_history_tests", "local_actor::reply_settlement_history::", (
-            "fixed_reply_delivery_histories_preserve_pending_until_continuation_settles",
-            "generated_reply_delivery_histories_match_acknowledged_settlement",
-            "singleton_reply_watches_distinguish_required_success_from_allowed_failure",
-        )),
-        ("actor_runtime_observation_lease_tests", "runtime_observation::provider_health_tests::", (
-            "owned_provider_round_authorizes_idle_only_after_success",
-            "abandoned_provider_round_requires_attention_until_a_new_success",
-            "obsolete_provider_round_cannot_overwrite_newer_observation",
-        )),
-        ("actor_idle_retirement_fence_tests", "kernel::tests::", (
-            "idle_retirement_fences_input_and_rounds_until_claim_is_released",
-            "idle_retirement_refuses_admitted_input_and_durable_work_before_wake",
-            "idle_retirement_does_not_treat_abandoned_or_failed_rounds_as_idle",
-            "idle_retirement_forced_close_dominates_claim_rollback",
-            "idle_retirement_probe_failure_reopens_admission",
-        )),
-    ]
-    rules = []
-    for name, prefix, leaves in groups:
-        tests = [prefix + leaf for leaf in leaves]
-        rules.append("\n".join([
-            "tidepool_rust_test_cases(", f"    name = {json.dumps(name)},",
-            f"    binary = {json.dumps(':' + binary)},",
-            "    exact_tests = [", render_strings(tests, 8), "    ],",
-            f"    expected_count = {len(tests)},", "    jobs = 1,", "    timeout = 30,",
-            f"    test_rule_timeout_ms = {(len(tests) * 30 + 60) * 1000},",
-            '    visibility = ["PUBLIC"],', ")", "",
-        ]))
-    return "\n".join(rules)
 
 
-def actor_terminal_retirement_test_cases(binary):
-    tests = (
-        "resident_actor::forest_shutdown_tests::resident_root_serial_owner_panic_retires_requests_without_shutdown",
-        "resident_actor::provider_owner_tests::published_exit_is_visible_before_resident_metadata_retirement",
-        "resident_actor::retirement_controls_tests::late_workspace_install_observes_retained_exact_terminal",
-        "resident_actor::retirement_controls_tests::cancellation_cleanup_refusal_rolls_back_claim_and_retirement_keeps_uncertainty",
-    )
-    inputs = compiler_service_test_inputs("exomonad-actor", "actor_terminal_retirement_tests")
-    inputs.env["TIDEPOOL_KEEP_TEST_LOGS"] = "1"
-    return "\n".join([
-        "tidepool_rust_test_cases(",
-        '    name = "actor_terminal_retirement_tests",',
-        f"    binary = {json.dumps(':' + binary)},",
-        "    exact_tests = [", render_strings(tests, 8), "    ],",
-        f"    expected_count = {len(tests)},",
-        "    jobs = 1,", "    timeout = 240,", "    test_rule_timeout_ms = 720000,",
-        '    case_compiler_modes = {' + ", ".join(
-            json.dumps(test) + ': "owned-resident"' for test in tests
-        ) + "},",
-        runtime_arguments(inputs),
-        '    visibility = ["PUBLIC"],', ")", "",
-    ])
 
 
-def actor_command_id_test_cases(binary, *, integration=False):
-    """Command IDs and host custody execute with their declared service owner."""
-    if not integration:
-        groups = [("actor_command_id_custody_tests", ["resident_workbench::request_tests::" + name for name in (
-            "json_mounts_retain_original_checked_interfaces",
-            "successful_private_cell_publishes_declarations_and_accepted_host_writes_only",
-            "cancelled_unaccepted_host_write_retires_original_without_publication",
-        )], False, 600)]
-    else:
-        groups = [("actor_command_id_binding_tests", ["resident_local_actor::" + name for name in (
-            "resident_explicit_command_binding_returns_reference_without_command_presentation",
-            "resident_failed_cell_discards_command_binding_and_retains_job_output",
-        )], False, 600)]
-    rules = []
-    for name, tests, ignored, timeout in groups:
-        inputs = compiler_service_test_inputs("exomonad-actor", name)
-        rules.append("\n".join([
-            "tidepool_rust_test_cases(", f"    name = {json.dumps(name)},",
-            f"    binary = {json.dumps(':' + binary)},",
-            "    exact_tests = [", render_strings(tests, 8), "    ],",
-            f"    expected_count = {len(tests)},", f"    ignored = {ignored},",
-            "    jobs = 1,", f"    timeout = {timeout},",
-            f"    test_rule_timeout_ms = {(len(tests) * timeout + 60) * 1000},",
-            '    case_compiler_modes = {' + ", ".join(json.dumps(test) + ': "owned-resident"' for test in tests) + "},",
-            "    delegated_service = True,", '    service_slice = "tidepool-completion-build.slice",',
-            runtime_arguments(inputs), '    visibility = ["PUBLIC"],', ")", "",
-        ]))
-    return "\n".join(rules)
 
 
-def actor_private_publication_test_cases(binary):
-    """Private histories retain both finite fixture and owned World resources."""
-    tests = ["resident_workbench::request_tests::" + name for name in (
-        "abandoned_visible_host_mount_repairs_private_world_and_allows_publication",
-        "hidden_private_input_retires_then_allows_publication",
-        "host_only_private_execution_publishes_its_exact_retained_json",
-        "successful_private_cell_publishes_declarations_and_accepted_host_writes_only",
-        "json_carrier_split_compile_then_install_publishes_the_binding",
-        "two_abandoned_visible_host_mounts_retire_before_publication",
-        "two_abandoned_visible_host_mounts_retire_in_reverse_order",
-        "declaration_only_history_publishes_real_progress_for_a_fresh_cell",
-        "empty_import_only_history_has_an_explicit_terminal_transition",
-        "failed_later_item_keeps_its_private_progress_unpublished",
-        "distinct_private_programs_compose_before_publication_and_real_readmission",
-        "private_freeze_between_items_refuses_without_sealing_the_running_program",
-        "unchanged_private_world_preserves_later_public_source_selection",
-        "disjoint_private_world_edit_preserves_later_public_source_selection",
-    )]
-    inputs = compiler_service_test_inputs(
-        "exomonad-actor", "actor_n2_publication_tests", mixed=True
-    )
-    return "\n".join([
-        "tidepool_rust_test_cases(",
-        '    name = "actor_n2_publication_tests",',
-        f"    binary = {json.dumps(':' + binary)},",
-        "    exact_tests = [", render_strings(tests, 8), "    ],",
-        f"    expected_count = {len(tests)},", "    jobs = 1,", "    timeout = 600,",
-        f"    test_rule_timeout_ms = {(len(tests) * 600 + 60) * 1000},",
-        '    case_compiler_modes = {' + ", ".join(
-            json.dumps(test) + ': "owned-resident"' for test in tests
-        ) + "},",
-        runtime_arguments(inputs),
-        '    visibility = ["PUBLIC"],', ")", "",
-    ])
 
 
-def actor_notebook_contract_test_cases(binary):
-    """Exercise installed notebook policy, settlement, reload refusal and cleanup."""
-    acknowledgement = "resident_local_actor::completion_progress::parked_cell_does_not_block_another_calls_acknowledgement_or_control"
-    retained_job = "resident_local_actor::resident_captured_source_retains_the_parked_job_for_a_later_cell"
-    tests = [acknowledgement] + ["resident_local_actor::" + name for name in (
-        "reload_progress::invalid_authored_reload_arguments_release_the_invocation",
-        "reload_progress::unavailable_reload_leaves_parked_cells_and_control_independent",
-        "reload_uncertainty::unavailable_generation_does_not_recapture_source_or_discard_bindings",
-    )] + [retained_job]
-    inputs = compiler_service_test_inputs("exomonad-actor", "actor_notebook_contract_tests")
-    inputs.env["TIDEPOOL_ACTOR_TEST_TRACE"] = "1"
-    rules = []
-    for target, selected in [
-        ("actor_notebook_contract_tests", tests),
-        ("actor_notebook_acknowledgement_test", [acknowledgement]),
-        ("actor_captured_job_type_test", [retained_job]),
-    ]:
-        rules.append("\n".join([
-            "tidepool_rust_test_cases(",
-            f"    name = {json.dumps(target)},",
-            f"    binary = {json.dumps(':' + binary)},",
-            "    exact_tests = [", render_strings(selected, 8), "    ],",
-            f"    expected_count = {len(selected)},", "    ignored = True,", "    jobs = 1,", "    timeout = 600,",
-            f"    test_rule_timeout_ms = {(len(selected) * 600 + 60) * 1000},",
-            '    case_compiler_modes = {' + ", ".join(
-                json.dumps(test) + ': "owned-resident"' for test in selected
-            ) + "},",
-            runtime_arguments(inputs),
-            '    visibility = ["PUBLIC"],', ")", "",
-        ]))
-    return "\n".join(rules)
 
 
 # These actual World/capture cases need a resident compiler both in their
 # maintained cohorts and when selected directly through `just test-lib`.
-RUNTIME_SUPERSEDED_EXECUTION_CASES = ["session::resident::activation_input_tests::superseded_execution::" + name for name in (
-    "retired_source_settles_only_its_exact_empty_execution_once",
-    "retired_source_discards_completed_value_without_publishing",
-    "retired_source_refuses_active_execution_without_mutation",
-    "retired_source_discards_declaration_without_publishing",
-    "retired_source_refuses_pending_hosts_and_discards_accepted_hosts_without_reconciliation",
-    "retired_source_aborts_reserved_prefix_without_completing_it",
-    "retired_source_discards_failed_and_cancelled_suffixes_without_losing_prior_writes",
-    "retired_source_refuses_stale_epoch_without_mutation",
-    "retired_checked_returns_preserve_results_and_discard_unpublished_captures",
-    "retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming",
-    "source_retirement_without_selected_return_does_not_authorize_capture",
-    "selected_return_survives_same_item_reparking_without_authorizing_tail",
-    "refused_source_retirement_cannot_seal_selected_return",
-    "completed_selected_item_cannot_retire_source_or_grant_another_item",
-    "source_retirement_contender_wins_before_reentry_without_consuming_hole",
-    "scope_child_reentry_preserves_root_and_resuspends_after_retirement",
-    "stale_scope_callback_refuses_before_body_and_disposes_custody",
-    "green_child_runs_in_completed_parent_window_but_cannot_capture_reload",
-    "green_spawn_await_retired_return_keeps_root_parked_through_child_completion",
-    "nested_scope_and_green_callbacks_preserve_effective_root_ancestry",
-    "stale_child_cannot_resume_or_issue_a_descendant_after_immediate_parent_retirement",
-    "child_post_native_refusal_releases_result_and_unclassified_frame_custody",
-    "stale_green_requester_cannot_capture_a_later_parked_root",
-    "retired_source_host_cleanup_requires_exact_execution_and_reaps_unwind_drops",
-
-)]
-
-RUNTIME_CHECKED_CAPTURE_CASES = ["session::resident::authored_publication_tests::" + name for name in (
-    "checked_interface_publication_conflict_preserves_private_prefix",
-    "checked_interface_publication_write_failure_preserves_private_prefix",
-    "checked_capture_completes_issued_binding_through_resident",
-    "checked_capture_stage_requires_its_actual_issued_ticket_and_session",
-    "checked_capture_rejects_invalid_second_binder_then_commits_the_actual_pair",
-    "produced_native_capture_requires_its_actual_acquired_slot_and_row",
-    "native_retained_resolution_visits_distinct_acquisitions_and_anchored_descendants",
-    "checked_snapshot_retains_expired_observation_until_its_last_owner_drops",
-)] + ["session::admission::scoped_inputs::tests::"
-      "historical_native_authorization_requires_actual_stage_terminal_and_admitted_value",
-      "session::admission::scoped_inputs::tests::"
-      "same_stage_native_authorization_uses_exact_producer_and_rejects_unselected_inputs",
-      "session::resident::turn_finalization_tests::"
-      "capture_refusal_retains_actual_output_without_publishing_values"]
-RUNTIME_PARKED_CAPTURE_CASES = ["session::turn::scaling_tests::typed_segment_tests::" + name for name in (
-    "checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects",
-    "historical_native_captures_bind_the_original_value_after_shadowing",
-    "same_cell_native_capture_demands_only_the_referenced_prior_output",
-    "compiler_issued_binding_survives_capture_and_releases_interface_and_root",
-)]
 
 
-RUNTIME_TYPED_SEGMENT_SEMANTIC_CASES = ["session::turn::scaling_tests::typed_segment_tests::" + name for name in (
-    "native_class_default_keeps_its_captured_seed_after_shadowing",
-    "native_class_default_calls_its_explicit_sibling_after_shadowing",
-    "native_inline_specialized_function_keeps_its_strict_historical_capture",
-    "scaffold_diagnostics::shipped_world_scaffold_scopes_equality_with_a_custom_prelude",
-    "scaffold_diagnostics::world_preparation_reports_authored_record_warning_without_imported_warnings",
-    "signed_template_helpers_execute_recursion_and_polymorphism_once",
-    "genuine_let_generalization_and_unused_inner_bottom_match_ghc",
-    "scalar_publication_forces_after_effect_without_publishing_then_recovers",
-    "retained_action_closure_demand_does_not_repeat_completed_effect",
-    "bare_observation_retains_lazy_thunk_before_later_demand",
-    "effectful_observation_runs_once_and_retains_its_lazy_result",
-    "late_type_error_prevents_all_effects_and_publication_before_new_retry",
-    "cancellation_after_real_effect_preserves_receipt_and_allows_new_intent",
-    "generated_capture_histories_match_ghc_cold_warm_and_recovery",
-    "deterministic_capture_history_matches_ghc_cold_warm_and_recovery",
-    "successive_capture_declarations_select_new_value_and_keep_qualified_history",
-    "authentic_native_entries_refuse_root_and_order_substitution_before_effects",
-    "warm_target_selects_previously_unselected_original_native_groups",
-    "one_four_eight_actions_use_one_completed_inference_segment",
-    "produced_capture_types_cross_a_declaration_barrier_without_replaying_effects",
-    "inherited_prior_stage_capture_preserves_effect_metadata_without_replay",
-    "transitive_prior_home_chain_preserves_historical_and_produced_captures",
-    "zero_capture_let_executes_without_publishing_a_dummy_binding",
-    "zero_capture_bang_let_preserves_forcing_and_prior_effects",
-    "zero_capture_action_runs_once_before_the_next_item",
-    "strict_let_group_forces_before_retaining_its_closure_capture",
-)] + RUNTIME_PARKED_CAPTURE_CASES
 
 
-def runtime_world_publication_test_cases(binary):
-    tests = ["session::resident::paired_publication_tests::" + name for name in (
-        "paired_independent_authored_rebase_preserves_originals_and_current_winners",
-        "paired_first_authored_publication_preserves_atomic_visibility",
-        "paired_rich_fixed_suffix_rebases_nonempty_base_and_final_value_winners",
-        "paired_reused_projection_keeps_nominal_owner_and_atomic_arbitration",
-        "paired_reused_projection_restores_detached_summary_under_original_interface",
-        "paired_authored_parent_inventory_survives_value_only_tip_and_instance_only_suffix",
-        "paired_ephemeral_completion_order_rebases_without_replaying_native_writes",
-        "paired_ephemeral_ticket_keeps_attached_manifest_and_admission_mode",
-        "paired_ephemeral_foreign_runtime_ticket_never_claims",
-        "paired_foreign_staged_ticket_never_claims_publication",
-        "paired_materialized_value_retracts_only_admitted_value_namespace",
-        "paired_binding_only_intent_removes_later_value_head_and_preserves_type_namespace",
-        "paired_rich_projection_reuses_exact_members_and_instance_graph",
-        "paired_projection_history_matches_forced_ghc_join",
-    )]
-    tests.append("session::resident::world_cell_test_support::source_hidden_join::"
-                 "paired_join_compiles_source_hidden_checked_bind_in_fresh_worker")
-    tests.extend("session::resident::world_cell_test_support::publication_linearization::" + name for name in (
-        "paired_guarded_cancellation_before_publication_preserves_public_winner",
-        "paired_publication_before_guarded_cancellation_preserves_committed_winner",
-        "fixed_sibling_intents_restage_after_observation_and_domain_changes_without_reexecution",
-    ))
-    tests.extend("session::resident::world_cell_test_support::publication_semantic_currency::" + name for name in (
-        "reservations_refill_and_unrelated_private_facts_preserve_certificate_through_reopen",
-        "semantic_change_between_metadata_retry_and_refresh_retains_execution_intent",
-        "raw_visibility_mutation_does_not_issue_a_current_compiler_world",
-        "declaration_rejection_baseline_refuses_retired_public_owner",
-        "library_replacement_under_same_runtime_owner_refuses_held_publication_and_intent",
-        "bounded_interference_then_fair_drain_preserves_public_owners",
-    ))
-    tests.extend(RUNTIME_CHECKED_CAPTURE_CASES)
-    inputs = compiler_service_test_inputs(
-        "tidepool-runtime", "runtime_world_publication_histories"
-    )
-    return "\n".join([
-        "tidepool_rust_test_cases(",
-        '    name = "runtime_world_publication_histories",',
-        f"    binary = {json.dumps(':' + binary)},",
-        "    exact_tests = [", render_strings(tests, 8), "    ],",
-        f"    expected_count = {len(tests)},", "    jobs = 1,", "    timeout = 600,",
-        f"    test_rule_timeout_ms = {(len(tests) * 600 + 60) * 1000},",
-        '    case_compiler_modes = {' + ", ".join(
-            json.dumps(test) + ': "owned-resident"' for test in tests
-        ) + "},",
-        runtime_arguments(inputs),
-        '    visibility = ["PUBLIC"],', ")", "",
-    ])
 
 
-RUNTIME_PREPARED_RESIDENCY_ADMISSION_CASES = ["prepared_residency::" + name for name in (
-    "structural_resume_classifies_rejection_and_consumed_failure",
-    "root_installation_checks_the_original_source_gate_before_mutation",
-    "resident_turn_carries_worker_certified_import_owners",
-    "host_carrier_mounts_json_and_text_payloads_from_one_compile_each",
-    "retired_carrier_binding_captured_by_declaration_fails_to_compile_not_hang",
-    "failed_carrier_mount_leaves_no_stub_source",
-    "different_incarnations_sharing_one_root_do_not_cross_read_same_named_generations",
-    "fifty_accumulated_session_bindings_read_back_correctly_across_repeat_compiles",
-    "closing_one_realm_notifies_exact_retirement_and_preserves_sibling",
-)]
 
 
-RUNTIME_CHECKED_QUOTER_CASE = "checked_quoter_program::fresh_checked_program_retains_reexported_quoter_across_slots_cold_and_warm"
-RUNTIME_LITERAL_BASH_CASES = [
-    "held_world_bash::held_world_literal_bash_preserves_scope_and_bytes",
-    "held_world_bash::held_world_literal_bash_refuses_same_named_workspace_provider",
-]
 
 
-def runtime_prepared_residency_test_cases(binary):
-    tests = RUNTIME_PREPARED_RESIDENCY_ADMISSION_CASES
-    inputs = compiler_service_test_inputs("tidepool-runtime", "session", unit=False)
-    return "\n".join([
-        "tidepool_rust_test_cases(",
-        '    name = "runtime_prepared_residency_admission_tests",',
-        f"    binary = {json.dumps(':' + binary)},",
-        "    exact_tests = [", render_strings(tests, 8), "    ],",
-        f"    expected_count = {len(tests)},", "    jobs = 1,", "    timeout = 600,",
-        f"    test_rule_timeout_ms = {(len(tests) * 600 + 60) * 1000},",
-        '    case_compiler_modes = {' + ", ".join(
-            json.dumps(test) + ': "owned-resident"' for test in tests
-        ) + "},",
-        runtime_arguments(inputs),
-        '    visibility = ["PUBLIC"],', ")", "",
-    ])
 
 
-def runtime_test_cases(binary):
-    """Admission checks use native machines but do not start a compiler worker."""
-    tests = ["session::admission::tests::" + name for name in (
-        "inspection_injection_keeps_exact_scope_without_sibling_inventory",
-        "world_private_admission_requires_the_actual_transaction_original",
-    )]
-    tests += ["session::resident::authored_publication_tests::" + name for name in (
-        "inspection_key_invalidates_hidden_inherited_binding_projection",
-        "never_visible_input_retirement_keeps_hidden_classification_until_last_lease",
-    )]
-    tests.append("session::resident::custody_release_tests::actor_checkout_settles_dropped_custody_before_scope_validation")
-    tests.append("session::persistent::package_runtime_tests::refused_install_retains_primary_and_uncertain_abort_separately")
-    compiler_inputs = test_runtime_inputs("tidepool-runtime", "")
-    compiler_arguments = runtime_arguments(compiler_inputs)
-    rules = ["\n".join([
-        "tidepool_rust_test_cases(",
-        '    name = "runtime_admission_tests",',
-        f"    binary = {json.dumps(':' + binary)},",
-        "    exact_tests = [", render_strings(tests, 8), "    ],",
-        f"    expected_count = {len(tests)},", "    jobs = 1,", "    timeout = 30,",
-        f"    test_rule_timeout_ms = {(len(tests) * 30 + 60) * 1000},", '    visibility = ["PUBLIC"],', ")", "",
-    ])]
-    package_race = "session::persistent::package_runtime_tests::sibling_native_slot_install_refuses_recorded_vacancy_then_reuses_live_group"
-    package_inputs = compiler_service_test_inputs(
-        "tidepool-runtime", "runtime_package_slot_race_test"
-    )
-    rules.append("\n".join([
-        "tidepool_rust_test_cases(", '    name = "runtime_package_slot_race_test",',
-        f"    binary = {json.dumps(':' + binary)},",
-        "    exact_tests = [", render_strings([package_race], 8), "    ],",
-        "    expected_count = 1,", "    jobs = 1,", "    timeout = 600,",
-        "    test_rule_timeout_ms = 660000,",
-        '    case_compiler_modes = {' + json.dumps(package_race) + ': "owned-resident"},',
-        runtime_arguments(package_inputs),
-        '    visibility = ["PUBLIC"],', ")", "",
-    ]))
-    lifetime_inputs = compiler_service_test_inputs("tidepool-runtime", "runtime_world_lifetime_tests")
-    lifetime_tests = [
-        "session::resident::inspection_residency_tests::completed_world_holds_exact_source_custody_until_install_and_abandonment",
-        "session::resident::inspection_residency_tests::work_capture_and_reservation_refuse_a_real_foreign_session_lease",
-    ]
-    rules.append("\n".join([
-        "tidepool_rust_test_cases(", '    name = "runtime_world_lifetime_tests",',
-        f"    binary = {json.dumps(':' + binary)},",
-        "    exact_tests = [", render_strings(lifetime_tests, 8), "    ],",
-        f"    expected_count = {len(lifetime_tests)},", "    ignored = True,", "    jobs = 1,", "    timeout = 180,",
-        "    test_rule_timeout_ms = 420000,", runtime_arguments(lifetime_inputs),
-        '    case_compiler_modes = {' + ", ".join(json.dumps(test) + ': "owned-resident"' for test in lifetime_tests) + "},",
-        '    visibility = ["PUBLIC"],', ")", "",
-    ]))
-    owner_test = "session::resident::inspection_residency_tests::work_capture_and_reservation_refuse_a_real_foreign_session_lease"
-    owner_inputs = compiler_service_test_inputs("tidepool-runtime", "runtime_residency_owner_control")
-    rules.append("\n".join([
-        "tidepool_rust_test_cases(", '    name = "runtime_residency_owner_control",',
-        f"    binary = {json.dumps(':' + binary)},",
-        f"    exact_tests = [{json.dumps(owner_test)}],", "    expected_count = 1,",
-        "    ignored = True,", "    jobs = 1,", "    timeout = 180,",
-        "    test_rule_timeout_ms = 240000,", runtime_arguments(owner_inputs),
-        "    case_compiler_modes = {" + json.dumps(owner_test) + ': "owned-resident"},',
-        '    visibility = ["PUBLIC"],', ")", "",
-    ]))
-    semantic_tests = RUNTIME_TYPED_SEGMENT_SEMANTIC_CASES
-    semantic_inputs = compiler_service_test_inputs(
-        "tidepool-runtime", "runtime_typed_segment_semantic_tests"
-    )
-    rules.append("\n".join([
-        "tidepool_rust_test_cases(",
-        '    name = "runtime_typed_segment_semantic_tests",',
-        f"    binary = {json.dumps(':' + binary)},",
-        "    exact_tests = [", render_strings(semantic_tests, 8), "    ],",
-        f"    expected_count = {len(semantic_tests)},", "    jobs = 1,", "    timeout = 1200,",
-        f"    test_rule_timeout_ms = {(len(semantic_tests) * 1200 + 60) * 1000},",
-        '    case_compiler_modes = {' + ", ".join(
-            json.dumps(test) + ': "owned-resident"' for test in semantic_tests
-        ) + "},",
-        runtime_arguments(semantic_inputs),
-        '    visibility = ["PUBLIC"],', ")", "",
-    ]))
-    staged_history = "session::turn::scaling_tests::typed_segment_tests::staged_world_acceptance::declarations_precede_first_native_demands_and_display_without_replaying_effects"
-    staged_inputs = compiler_service_test_inputs(
-        "tidepool-runtime", "runtime_staged_world_first_demands_test"
-    )
-    rules.append("\n".join([
-        "tidepool_rust_test_cases(",
-        '    name = "runtime_staged_world_first_demands_test",',
-        f"    binary = {json.dumps(':' + binary)},",
-        "    exact_tests = [", render_strings([staged_history], 8), "    ],",
-        "    expected_count = 1,", "    jobs = 1,", "    timeout = 600,",
-        "    test_rule_timeout_ms = 660000,",
-        '    case_compiler_modes = {' + json.dumps(staged_history) + ': "owned-resident"},',
-        runtime_arguments(staged_inputs),
-        '    visibility = ["PUBLIC"],', ")", "",
-    ]))
-    world_tests = ["session::turn::scaling_tests::typed_segment_tests::world_component_controls::" + name for name in (
-        "world_checked_items_refuse_cross_item_mutations_before_effects",
-        "world_inference_ledgers_record_single_pass_segments",
-        "world_warm_emission_excludes_previously_issued_owners",
-    )]
-    world_inputs = test_runtime_inputs("tidepool-runtime", "", unit=True)
-    rules.append("\n".join([
-        "tidepool_rust_test_cases(",
-        '    name = "runtime_world_segment_component_tests",',
-        f"    binary = {json.dumps(':' + binary)},",
-        "    exact_tests = [", render_strings(world_tests, 8), "    ],",
-        f"    expected_count = {len(world_tests)},", "    jobs = 1,", "    timeout = 1200,",
-        f"    test_rule_timeout_ms = {(len(world_tests) * 1200 + 60) * 1000},",
-        runtime_arguments(world_inputs),
-        '    visibility = ["PUBLIC"],', ")", "",
-    ]))
-    for name, test in (
-        ("runtime_checked_cache_test", "empty_checked_context_reuses_immutable_support_and_invalidates_changed_source"),
-        ("runtime_checked_original_test", "admitted_cell_certifies_original_local_declaration_before_its_bind_and_expression"),
-    ):
-        rules.append("\n".join([
-            "tidepool_rust_test_cases(", f"    name = {json.dumps(name)},",
-            f"    binary = {json.dumps(':' + binary)},",
-            f'    exact_tests = ["session::turn::tests::{test}"],',
-            "    expected_count = 1,", "    jobs = 1,", "    timeout = 600,",
-            "    test_rule_timeout_ms = 660000,",
-            compiler_arguments,
-            '    visibility = ["PUBLIC"],', ")", "",
-        ]))
-    return "\n".join(rules)
 
 
-def facade_test_cases(binary):
-    """Share one linked test harness while declaring inputs per execution group."""
-    process_paths = {
-        "TIDEPOOL_TEST_BASH": "$(exe toolchains//:bash)",
-        "TIDEPOOL_TEST_SLEEP": "$(exe toolchains//:sleep)",
-        "EXOMONAD_WORKSPACE_GITLINK": "$(location //build/rust:workspace_gitlink)",
-        "EXOMONAD_WORKSPACE_GIT_BUNDLE": "$(location //build/rust:workspace_git_bundle)",
-    }
-    host_paths = {
-        **process_paths,
-        "TIDEPOOL_GHC": "$(exe toolchains//:ghc)",
-        "TIDEPOOL_TEST_FIXTURE_ROOT": "$(location //bridge/testing:haskell_test_fixtures)",
-        "EXOMONAD_EMBEDDED_ASSET_ROOT": "$(location //web:dist)/web",
-        "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_deployment)",
-        "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
-        "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
-        "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
-        "PATH": "$(location toolchains//:exomonad_runtime_tools)/bin",
-        "EXOMONAD_NIX_BIN": "$(location toolchains//:exomonad_runtime_tools)/bin/nix",
-    }
-    host_env = {"TIDEPOOL_KEEP_TEST_LOGS": "1", "EXOMONAD_NIX_OFFLINE": "1"}
-    browser_paths = {
-        **host_paths,
-        "TIDEPOOL_BROWSER_DRIVER": "$(location //build/testing/browser:driver_bundle)/driver.mjs",
-        "TIDEPOOL_BROWSER_NODE": "$(exe toolchains//:browser_node)",
-        "PLAYWRIGHT_BROWSERS_PATH": "$(location toolchains//:playwright_browsers)",
-    }
-    process_resources = ["toolchains//:test_tools_closure", "//build/rust:workspace_gitlink", "//build/rust:workspace_git_bundle"]
-    host_resources = process_resources + [
-        "toolchains//:ghc",
-        "//bridge/testing:haskell_test_fixtures",
-        "toolchains//:exomonad_runtime_tools",
-        "//web:dist",
-        "//bridge/haskell:facade_embedded_sources",
-        "//build/package:compiler_deployment",
-    ]
-    service_deployment = "//build/package:compiler_service_deployment"
-    service_host_paths = {
-        **host_paths,
-        "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location " + service_deployment + ")/compiler-deployment.json",
-        "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": "$(location " + service_deployment + ")/compiler-service-source.bin",
-    }
-    service_host_resources = [resource for resource in host_resources
-                              if resource != "//build/package:compiler_deployment"] + [service_deployment]
-    stateful_paths = {
-        **service_host_paths,
-        "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
-        "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location //bridge/mcp:effects_generated)",
-        "TIDEPOOL_RECIPE_WORKSPACE": "$(location //exomonad/examples/workspace:facade_test_sources)/.exomonad",
-        "EXOMONAD_OFFLINE_RUSTC": "$(exe toolchains//:rustc)",
-        "EXOMONAD_OFFLINE_CC": "$(exe toolchains//:cc)",
-    }
-    stateful_resources = sorted(set(service_host_resources + [
-        "//bridge/mcp:effects_generated", "//exomonad/examples/workspace:facade_test_sources",
-        "toolchains//:rustc", "toolchains//:cc",
-    ]))
-    browser_resources = host_resources + [
-        "//build/testing/browser:driver_bundle",
-        "toolchains//:browser_test_closure",
-        "toolchains//:playwright_browsers",
-    ]
-    prepared_recipe_inputs = test_runtime_inputs("exomonad-host", "facade_prepared_recipe_contract_test")
-    capture_recipe_inputs = test_runtime_inputs("exomonad-host", "facade_recipe_source_capture_test")
-    all_env = {**host_env, **prepared_recipe_inputs.env, **capture_recipe_inputs.env}
-    all_paths = {**browser_paths, **prepared_recipe_inputs.resource_env, **capture_recipe_inputs.resource_env,
-                 "EXOMONAD_OFFLINE_RUSTC": "$(exe toolchains//:rustc)",
-                 "EXOMONAD_OFFLINE_CC": "$(exe toolchains//:cc)",
-                 "TIDEPOOL_DIRECTORY_FAULT_LIBRARY": "$(location //bridge/atomic-write:directory_fault_shared)"}
-    all_resources = sorted(set(browser_resources + prepared_recipe_inputs.resources + capture_recipe_inputs.resources
-                               + ["//bridge/atomic-write:directory_fault_shared", "toolchains//:rustc", "toolchains//:cc"]))
-    prefix = "actor_host::m1_host_tests::"
-    owned_check_admission = [
-        "exomonad::compiler_service::tests::issued_check_endpoint_requires_exact_rooted_identity",
-        "actor_host::tests::runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec",
-    ]
-    groups = [
-        ("facade_compiler_owner_environment_test", [
-            "exomonad::tests::fresh_compiler_owner_clears_poisoned_tmux_coordinates_and_keeps_strict_refusal",
-        ], host_env, service_host_paths, service_host_resources, True, True, 180),
-        ("facade_after_tool_projection_tests", [
-            "actor_host::agent_spec_tests::provider_inference_waits_for_after_tool_presentation",
-            "actor_host::agent_spec_tests::async_acknowledgement_precedes_hook_and_final_delivery_waits",
-            "actor_host::agent_spec_tests::hosted_pruning_preserves_the_canonical_result_for_inspection_without_replay",
-            "actor_host::agent_spec_tests::hosted_foreign_pruning_handle_preserves_tool_success_and_original_output",
-            "actor_host::agent_spec_tests::an_unbound_result_runs_the_hook_without_issuing_a_hidden_binding",
-            "actor_host::agent_spec_tests::a_slot_that_fails_preserves_tool_success_and_logs_only",
-        ], host_env, service_host_paths, service_host_resources, True, False, 600),
-        ("facade_command_id_tests", ["actor_host::command_jobs_tests::" + name for name in (
-            "structured_bash_uses_compiled_handler_and_shared_command_owner",
-            "structured_bash_timeout_preserves_the_command_for_haskell_continuation",
-            "structured_shell_tools_retain_sessions_and_navigate_without_reexecution",
-            "inherited_command_is_readable_without_transferring_control_or_display_position",
-            "background_bash_returns_at_once_and_its_notice_carries_the_source",
-        )], host_env, service_host_paths, service_host_resources, True, False, 600),
-        ("facade_command_id_backend_test", [
-            "actor_host::embedded_command_tests::embedded_host_hands_out_and_executes_the_resident_command_backend",
-        ], host_env, service_host_paths, service_host_resources, True, True, 1200),
-        ("facade_owned_compiler_admission_tests", owned_check_admission,
-         host_env, service_host_paths, service_host_resources, True, True, 600),
-        ("facade_stateful_lifecycle_tests", [
-            "actor_host::tests::record_actor_dispatches_typed_routes_and_commits_state",
-            "actor_host::tests::record_actor_sleep_keeps_mailbox_handlers_sequential",
-            "actor_host::tests::stateful_actor_drains_accepted_messages_into_its_retained_exit",
-            "actor_host::tests::stateful_handler_failure_after_effect_retires_without_replay",
-            "actor_host::tests::lifecycle_sources_capture_live_and_retained_exit",
-            "actor_host::tests::actor_sources_capture_current_then_deliver_every_publication_and_settlement",
-            "actor_host::fresh_child_tests::fresh_context_typed_exit_retains_callable_value",
-            "actor_host::embedded_agent_spec_tests::public_replace_spec_pins_admitted_handler_and_refuses_changed_surface",
-            "actor_host::source_reload_tests::a_reloaded_module_starts_a_fresh_notebook_and_preserves_issued_bindings",
-            "actor_host::documentation_tests::stateful_recipe_controls_keep_sources_and_use_explicit_fresh_starts",
-        ], host_env, stateful_paths, stateful_resources, True, False, 600),
-        ("facade_failure_prefix_test", [
-            "actor_host::native_prefix_publication_tests::notebook_failed_cells_preserve_public_state_and_receipts",
-        ], host_env, service_host_paths, service_host_resources, True, False, 900),
-        ("facade_root_declaration_recovery_test", [
-            "actor_host::root_declaration_recovery::tests::cold_root_readback_requires_the_exact_persisted_actor_incarnation",
-        ], host_env, service_host_paths, service_host_resources, True, False, 900),
-        ("facade_root_startup_source_test", [
-            "actor_host::startup_context_acceptance_tests::released_root_startup_already_owns_its_source_generation",
-        ], host_env, service_host_paths, service_host_resources, True, False, 900),
-        ("facade_reload_default_publication_test", [
-            "actor_host::coherent_reload_acceptance_tests::standard_reload_retains_complete_large_source_receipts_after_publication",
-        ], host_env, service_host_paths, service_host_resources, True, False, 900),
-        ("facade_reload_supersession_test", [
-            "actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_binding_without_trailing_units",
-            "actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_declaration_without_trailing_units",
-            "actor_host::coherent_reload_acceptance_tests::reload_rejects_bound_result_without_trailing_units",
-            "actor_host::coherent_reload_acceptance_tests::bindingless_reload_rejects_trailing_effects_without_replaying_reload",
-        ], host_env, service_host_paths, service_host_resources, True, False, 900),
-        ("facade_reload_frozen_source_test", [
-            "actor_host::coherent_reload_acceptance_tests::staged_reload_publishes_frozen_b_and_executes_it_after_disk_moves_to_c",
-        ], host_env, service_host_paths, service_host_resources, True, False, 900),
-        ("facade_reload_cancellation_test", [
-            "actor_host::coherent_reload_acceptance_tests::cancelled_staged_reload_preserves_a_for_a_later_default_reload",
-        ], host_env, service_host_paths, service_host_resources, True, False, 900),
-        ("facade_reload_caller_loss_test", [
-            "actor_host::coherent_reload_acceptance_tests::staged_reload_retains_confirmed_b_when_the_caller_reply_is_lost",
-        ], host_env, service_host_paths, service_host_resources, True, False, 900),
-        ("facade_reload_force_refusal_test", [
-            "actor_host::coherent_reload_acceptance_tests::unsupported_force_preserves_the_original_generation_for_a_later_default_reload",
-        ], host_env, service_host_paths, service_host_resources, True, False, 900),
-        ("facade_introspection_service_test", [
-            "actor_host::documentation_tests::published_introspection_example_returns_structured_declaration",
-        ], host_env, service_host_paths, service_host_resources, True, False, 600),
-        ("facade_named_bash_soak_test", [
-            "actor_host::command_jobs_tests::source_named_bash_soak_retains_one_hundred_command_receipts",
-        ], {**host_env, "TIDEPOOL_TEST_TRACE_PROFILE": "full"}, service_host_paths, service_host_resources, True, True, 1800),
-        ("facade_ordinary_demand_history_test", [
-            "actor_host::ordinary_demand_history_tests::prepared_actor_entry_late_binding_and_warm_repeat_observe_actual_work",
-        ], host_env, service_host_paths, service_host_resources, True, True, 1800),
-        ("host_inference_config_tests", [
-            "exomonad::inference_selection::tests::legacy_config_remains_openai_and_new_config_is_explicit",
-            "exomonad::inference_selection::tests::qualified_config_refuses_cross_backend_and_legacy_effort_ambiguity",
-            "exomonad::tests::retained_launch_selection_preserves_legacy_openai_without_rewriting",
-            "exomonad::tests::launch_version_and_selection_shape_must_agree",
-            "actor_host::display_output::transport_admission_tests::preadmitted_transport_requires_unopened_store_and_preserves_existing_state",
-            "actor_host::display_output::transport_admission_tests::preadmitted_transport_does_not_treat_uninspectable_store_as_fresh",
-            "actor_host::cell_model::tests::typed_cell_model_selection_checks_actor_grants_before_provider_work",
-            "actor_host::run_auth::tests::injected_contract_refuses_backend_and_limits_before_startup_work",
-        ], {}, {}, ["toolchains//:exomonad_runtime_tools"], False, False, 30),
-        ("facade_source_inspection_tests", [
-            "exomonad::source::tests::inspection_service_retains_exact_owner_and_refuses_foreign_source",
-            "exomonad::source::tests::uncovered_toolset_requires_the_same_source_owners_fresh_admission",
-            "exomonad::source::tests::source_graph_keeps_workspace_resource_once_through_live_updates",
-            "exomonad::source::tests::coherent_source_generation_retains_reads_prompts_and_recovers_without_links",
-            "exomonad::source::tests::source_reference_refuses_incomplete_graph_aliases_and_raw_file_drift",
-            "exomonad::source::tests::source_recovery_validates_recorded_ownership_and_disk_before_entry_selection",
-            "exomonad::source::tests::source_generation_history_support_reaches_delayed_reads_and_refusals",
-            "exomonad::source::tests::source_generation_histories_preserve_issued_reads_and_exact_recovery",
-        ], {}, {}, [], False, False, 60),
-        ("facade_source_revision_tests", [
-            "exomonad::source::tests::missing_active_record_is_reconciled_from_the_published_link",
-            "exomonad::source::tests::corrupt_published_root_indexes_remain_visibly_unavailable",
-            "exomonad::source::tests::stale_active_record_is_reconciled_without_republishing_source",
-            "exomonad::source::tests::publishing_a_revision_leaves_the_frozen_capture_verifiable",
-            "exomonad::source::tests::source_publication_histories_preserve_revisions_through_record_recovery",
-        ], {}, {}, [], False, False, 30),
-        ("facade_source_fixture_tests", [
-            "actor_host::tests::driver_sources_keep_policy_private_and_preserve_explicit_public_modules",
-        ], {}, {
-            "TIDEPOOL_TEST_FIXTURE_ROOT": "$(location //bridge/testing:haskell_test_fixtures)",
-            "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
-        }, ["//bridge/testing:haskell_test_fixtures", "//bridge/haskell:facade_embedded_sources"],
-         False, False, 30),
-        ("facade_browser_command_tests", [
-            "actor_host::test_campaign::scripted_calls_preserve_explicit_execution_modes_across_serde",
-            "actor_host::embedded_command_tests::production_dispatch_admits_input_only_to_the_exact_actor",
-            "actor_host::embedded_command_tests::production_dispatch_refuses_wrong_run_and_incarnation_before_admission",
-            "actor_host::embedded_command_tests::production_dispatch_routes_interrupt_and_retire_to_their_exact_actors",
-            "actor_host::embedded_command_tests::refused_retirement_does_not_publish_retiring_lifecycle",
-            "actor_host::embedded_command_tests::admitted_retry_after_retirement_does_not_resolve_admit_or_wake",
-            "actor_host::embedded_command_tests::claimed_control_and_retained_uncertainty_never_redispatch",
-            "actor_host::embedded_command_tests::failed_control_acknowledgment_is_retained_as_unconfirmed",
-            "actor_host::embedded_command_tests::pending_retirement_keeps_command_admission_live_and_never_reclaims_its_operation",
-            "actor_host::embedded_command_tests::pending_browser_retirement_allows_exact_release_during_resident_shutdown",
-            "actor_host::embedded_command_tests::browser_command_join_failures_are_reported_after_observer_drain",
-            "actor_host::embedded_command_tests::observer_timeout_preserves_already_observed_failure_and_joins_remaining_tasks",
-            "actor_host::embedded_command_tests::retirement_owner_loss_retains_uncertainty_without_control_replay",
-            "actor_host::embedded_command_tests::timed_out_command_observation_is_joined_and_does_not_fabricate_a_receipt",
-            "actor_host::embedded_command_tests::durable_command_drain_runs_without_a_channel_hint_and_skips_claimed_work",
-            "actor_host::embedded_shutdown_tests::embedded_shutdown_settles_exact_waiters_and_preserves_timeout_uncertainty",
-            "actor_host::embedded_shutdown_tests::shutdown_closes_release_admission_and_preserves_queued_exact_actor_waits",
-            "actor_host::embedded_shutdown_tests::draining_join_retains_failed_cancellation_receipt_for_later_release_waits",
-            "actor_host::embedded_shutdown_tests::final_driver_drain_records_completion_for_later_release_observations",
-        ], {}, {}, [], False, False, 30),
-        ("facade_process_tests", [prefix + "browser_process::tests::" + name for name in (
-            "oversized_unterminated_frame_is_rejected_before_eof",
-            "complete_frames_and_eof_are_observed_without_replay",
-            "eof_with_partial_frame_is_a_protocol_failure",
-            "cancelled_read_retains_partial_frame_for_next_select",
-            "deadline_stops_descendant_and_drains_bounded_redacted_stderr",
-            "successful_leader_exit_also_stops_pipe_holding_descendant",
-        )], {}, process_paths, process_resources, False, False, 30),
-        ("facade_host_tests", [prefix + name for name in (
-            "production_host_retains_http_haskell_commands_and_reconnects_without_replay",
-            "host_cancellation_stops_a_real_running_haskell_cell",
-            "production_host_marks_embedded_root_ready_and_retires_invalid_auth_failure",
-        )], host_env, host_paths, host_resources, True, False, 600),
-        ("facade_idle_retirement_tests", ["actor_host::embedded_idle_retirement_tests::" + name for name in (
-            "committed_input_before_wake_refuses_idle_retirement_and_runs_after_release",
-            "idle_claim_before_input_refuses_store_mutation_and_confirms_cleanup",
-        )], host_env, host_paths, host_resources, True, False, 600),
-        ("facade_prepared_recipe_contract_test", [
-            "actor_host::recipe_checks::prepared_contract_tests::prepared_recipe_receipts_and_assertions_execute_all_eight_cases",
-        ], prepared_recipe_inputs.env, prepared_recipe_inputs.resource_env, prepared_recipe_inputs.resources, True, False, 600),
-        ("facade_recipe_assertion_checks", [
-            "actor_host::recipe_checks::tests::configured_checks_require_counted_assertions_after_confirmed_cleanup",
-            "actor_host::recipe_checks::tests::recipe_preparation_uses_one_runtime_source_transaction",
-            "actor_host::recipe_checks::prepared_contract_tests::prepared_recipe_receipts_and_assertions_execute_all_eight_cases",
-        ], host_env, stateful_paths, stateful_resources, True, False, 600),
-        ("facade_recipe_source_capture_test", [
-            "exomonad::workspace::source_capture_tests::background_command_recipe_capture_records_seven_cells_without_validating_assertions",
-        ], capture_recipe_inputs.env, capture_recipe_inputs.resource_env, capture_recipe_inputs.resources, True, False, 600),
-        ("facade_selected_nominal_membrane_test", [
-            "actor_host::documentation_tests::selected_nominal_capture_excludes_ambient_sibling_from_native_notebook",
-        ], host_env, host_paths, host_resources, True, False, 600),
-        ("facade_narrow_parent_forwarding_test", [
-            "actor_host::documentation_tests::narrow_parent_forwards_one_request_with_exact_child_effects",
-        ], host_env, host_paths, host_resources, True, False, 600),
-        ("facade_selected_notifications_test", [
-            "actor_host::tests::haskell_actor_sends_normal_steering_without_a_native_session",
-        ], host_env, host_paths, host_resources, True, False, 600),
-        ("facade_selected_source_test", [
-            "actor_host::tests::actor_sources_capture_current_then_deliver_every_publication_and_settlement",
-        ], host_env, host_paths, host_resources, True, False, 600),
-        ("facade_terminal_transfer_test", [
-            "actor_host::terminal_transfer_tests::request_local_reply_helper_settles_exact_request_and_keeps_actor_live",
-        ], host_env, service_host_paths, service_host_resources, True, False, 600),
-        ("facade_selected_parent_spawn_test", [
-            "actor_host::terminal_transfer_tests::selected_parent_launches_exact_subset_and_refuses_wider_or_duplicate_rows",
-        ], host_env, host_paths, host_resources, True, False, 600),
-        ("facade_selected_routing_tests", ["actor_host::documentation_tests::" + name for name in (
-            "recipe_workspace_definitions_compile_before_resident_execution",
-            "work_actor_consumes_later_progress_without_rearming",
-            "attention_actor_recipe_retains_independent_sources_through_closure",
-            "work_actor_projects_mixed_sources_without_changing_terminal_evidence",
-            "work_actor_refuses_invalid_configuration_before_creating_a_collector",
-            "work_router_queries_receipts_as_the_issuing_actor",
-            "assumption_actor_stages_a_concrete_progress_source_and_retains_decisions",
-        )], host_env, host_paths, host_resources, True, False, 600),
-        ("facade_exact_actor_effects_tests", ["actor_host::tests::" + name for name in (
-            "haskell_mailbox_preserves_state_and_opaque_replies_across_calls",
-            "stateful_actor_drains_accepted_messages_into_its_retained_exit",
-            "stateful_handler_failure_after_effect_retires_without_replay",
-            "lifecycle_sources_capture_live_and_retained_exit",
-            "actor_sources_capture_current_then_deliver_every_publication_and_settlement",
-            "record_actor_explains_invalid_state_shapes",
-        )], host_env, host_paths, host_resources, True, False, 600),
-        ("facade_host_raw_test", [prefix +
-            "production_host_retains_http_haskell_commands_and_reconnects_without_replay"],
-         host_env, host_paths, host_resources, True, False, 600),
-        ("facade_host_cancel_test", [prefix + "host_cancellation_stops_a_real_running_haskell_cell"],
-         host_env, host_paths, host_resources, True, False, 600),
-        ("facade_rejected_ancestor_output_test", [prefix +
-            "production_host_recovers_ancestor_tool_output_after_request_rejection"],
-         host_env, host_paths, host_resources, True, False, 600),
-        ("facade_request_reload_test", [prefix +
-            "request_reload_tests::real_host_pins_typed_handler_across_reload_and_pending_compaction"],
-         host_env, host_paths, host_resources, True, False, 600),
-        ("facade_late_output_test", [prefix +
-            "real_host_late_output_tests::real_host_retains_one_late_haskell_output_across_compaction"],
-         host_env, host_paths, host_resources, True, False, 600),
-        ("facade_browser_test", [prefix +
-            "production_browser_executes_resident_haskell_retries_and_controls_root"],
-         host_env, browser_paths, browser_resources, True, True, 900),
-        ("facade_outer_restart_test", [
-            "exomonad::production_restart_acceptance_tests::outer_host_stop_and_crash_restore_accepted_source_and_selected_account_without_replay",
-            "exomonad::production_restart_acceptance_tests::outer_host_rolls_split_binding_admission_forward_and_refuses_missing_issued_evidence",
-            "exomonad::production_restart_acceptance_tests::outer_host_before_launch_admission_is_nonrunnable_without_allocating_an_epoch",
-            "exomonad::production_restart_acceptance_tests::outer_host_uncertain_initializer_refuses_before_successor_without_replaying_effects",
-            "exomonad::production_restart_acceptance_tests::outer_host_pending_effect_after_crash_remains_blocked_without_replay",
-        ], all_env, all_paths, all_resources, True, True, 1200),
-        ("facade_outer_restart_positive_test", [
-            "exomonad::production_restart_acceptance_tests::outer_host_stop_and_crash_restore_accepted_source_and_selected_account_without_replay",
-        ], all_env, all_paths, all_resources, True, True, 1200),
-        ("exomonad_host_unit_tests_all", [], all_env, all_paths, all_resources, True, False, 600),
-    ]
-    rules = []
-    for name, tests, env, resource_env, resources, worker, ignored, timeout in groups:
-        lines = ["tidepool_rust_test_cases(", f"    name = {json.dumps(name)},",
-                 f"    binary = {json.dumps(':' + binary)},"]
-        if tests:
-            lines.extend(["    exact_tests = [", render_strings(tests, 8), "    ],",
-                          f"    expected_count = {len(tests)},"])
-        if name in (
-            "facade_after_tool_projection_tests",
-            "facade_command_id_tests",
-            "facade_command_id_backend_test",
-            "facade_owned_compiler_admission_tests",
-            "facade_recipe_assertion_checks",
-            "facade_stateful_lifecycle_tests",
-            "facade_failure_prefix_test",
-            "facade_terminal_transfer_test",
-            "facade_root_startup_source_test",
-            "facade_root_declaration_recovery_test",
-            "facade_introspection_service_test",
-            "facade_ordinary_demand_history_test",
-            "facade_named_bash_soak_test",
-            "facade_reload_default_publication_test",
-            "facade_reload_supersession_test",
-            "facade_reload_frozen_source_test",
-            "facade_reload_cancellation_test",
-            "facade_reload_caller_loss_test",
-            "facade_reload_force_refusal_test",
-        ):
-            lines.append('    case_compiler_modes = {' + ", ".join(
-                json.dumps(test) + ': "owned-resident"' for test in tests
-            ) + "},")
-        if name in ("facade_after_tool_projection_tests", "facade_command_id_tests", "facade_command_id_backend_test", "facade_named_bash_soak_test"):
-            lines.extend(["    delegated_service = True,", '    service_slice = "tidepool-completion-build.slice",'])
-        if name in ("facade_outer_restart_test", "facade_outer_restart_positive_test"):
-            lines.extend(["    delegated_service = True,", '    service_slice = "tidepool-completion-build.slice",',
-                          '    companion_executables = {"exomonad-view-helper": "//exomonad/node:view_helper_fixture"},'])
-        lines.extend([f"    ignored = {ignored},", "    jobs = 1,",
-                      f"    timeout = {timeout},",
-                      f"    test_rule_timeout_ms = {(len(tests) * timeout + 60) * 1000 if tests else 7_200_000},",
-                      runtime_arguments(RuntimeInputs(
-                          env=env, resource_env=resource_env, resources=resources,
-                          haskell_worker=worker,
-                      )),
-                      '    visibility = ["PUBLIC"],', ")", ""])
-        rules.append("\n".join(lines))
-    return "\n".join(rules)
+
 
 
 header = '''# @generated by scripts/buck2-first-party.py from Cargo metadata.
-load("//build/rust:defs.bzl", "tidepool_rust_binary", "tidepool_rust_library", "tidepool_rust_test")
+load("//build/rust:defs.bzl", "tidepool_rust_binary", "tidepool_rust_library", "tidepool_rust_test", "tidepool_rust_isolated_test", "tidepool_rust_test_cases")
+load("//build/rust:execution_contract.bzl", "test_execution_contract")
 load("@prelude//:rules.bzl", "cxx_library", "export_file", "filegroup")
 load("@prelude//rust:sources.bzl", "rust_filegroup")
 '''
@@ -2056,7 +1469,6 @@ for package_name, package in local.items():
         rules.append('load("//build/rust:source_snapshot.bzl", "native_source_snapshot")\n')
     if package_name == "tidepool-codegen":
         rules.append('load("//build/rust:codegen-md5.bzl", "tidepool_codegen_md5")\n')
-    rules.append('load("//build/rust:defs.bzl", "tidepool_rust_isolated_test")\n')
     if package_name == "exomonad-node":
         rules.append("""tidepool_rust_binary(
     name = "view_helper_fixture",
@@ -2070,21 +1482,13 @@ for package_name, package in local.items():
     visibility = ["PUBLIC"],
 )
 """)
-    if package_name == "exomonad-actor":
-        rules.append('load("//build/rust:defs.bzl", "tidepool_rust_test_cases")\n')
     if package_name == "tidepool-toolchain":
         rules.append('load("//build/rust:executable_resource.bzl", "runtime_executable")\n')
-        rules.append('load("//build/rust:defs.bzl", "tidepool_rust_test_cases")\n')
-    if package_name in ("tidepool-runtime", "tidepool-codegen", "tidepool-extract-cmd"):
-        rules.append('load("//build/rust:defs.bzl", "tidepool_rust_test_cases")\n')
     if package_name in ("tidepool-runtime", "tidepool-toolchain"):
         rules.append('load("//build/rust:compile_fail.bzl", "rust_compile_fail")\n')
-    if package_name == "tidepool-testing":
-        rules.append('load("//build/rust:defs.bzl", "tidepool_rust_test_cases")\n')
     if package_name in {"tidepool", "exomonad-host"}:
         rules.append('''load("//build/rust:buildscript.bzl", "tidepool_buildscript_run")
 load("//build/rust:facade_build_inputs.bzl", "{source_inputs_rule}")
-load("//build/rust:defs.bzl", "tidepool_rust_test_cases")
 '''.replace("{source_inputs_rule}", "exomonad_host_build_inputs" if package_name == "exomonad-host" else "tidepool_facade_build_inputs"))
     normal_deps, normal_named = dependency_sets(package, enabled_dependencies, forwarded_features)
     dev_deps, dev_named = dependency_sets(package, enabled_dependencies, forwarded_features, include_dev=True)
@@ -2182,8 +1586,7 @@ tidepool_buildscript_run(
             continue
         binary_name = target["name"] + "_bin" if libraries and target["name"] == libraries[0]["name"] else GENERATED_BIN_NAMES.get(target["name"], target["name"])
         deps = dev_deps + ([":" + libraries[0]["name"]] if libraries else [])
-        inputs = test_runtime_inputs(package_name, target["name"])
-        extra = runtime_arguments(inputs)
+        extra = homogeneous_execution_setup(package_name, CURRENT_DIR, ":" + binary_name + "_unit_tests_binary", target["name"])
         if package_name in {"tidepool", "exomonad-host"}:
             extra += '\n    compile_env = {"OUT_DIR": "$(location :tidepool_build_script_run[out_dir])"},'
         rules.append(render_rule("tidepool_rust_isolated_test", binary_name + "_unit_tests", target, package, deps, dev_named, extra, features=package_features, test_target=True))
@@ -2195,77 +1598,9 @@ tidepool_buildscript_run(
         unit_target["name"] = library["name"] + "_unit_tests"
         unit_rule = "tidepool_rust_isolated_test"
         unit_extra = ""
-        inputs = test_runtime_inputs(package_name, unit_target["name"], unit=True)
-        if package_name == "tidepool-toolchain":
-            inputs = compiler_service_test_inputs(package_name, unit_target["name"], mixed=True)
-        unit_extra = runtime_arguments(inputs)
-        if package_name == "tidepool-toolchain":
-            toolchain_output_context_cases = [
-                'declaration_context::tests::context_role_observations_are_compact_and_bind_publication_policy',
-                'declaration_context::tests::selected_raw_materialization_skips_retained_bytes_and_refuses_missing_custody',
-                'declaration_context::tests::role_snapshot_equality_preserves_proof_availability_and_refuses_false_baselines',
-                'declaration_context::tests::compiler_role_conflict_diagnostics_bind_actual_publication',
-                'declaration_context::tests::merkle_context_history_matches_canonical_and_cold_facts',
-                'declaration_context::tests::held_context_receipt_reuses_authenticated_blocks_without_reads',
-                'declaration_context::tests::captured_template_data_cannot_enlarge_issued_source_publication',
-                'declaration_context::tests::published_original_selection_refuses_unissued_root_and_custody_loss',
-                'declaration_context::tests::published_original_manifest_binds_native_selection_and_restored_policy',
-                'declaration_context::tests::publication_target_selection_distinguishes_authored_native_and_source_origins',
-                'declaration_context::tests::publication_target_retains_source_policy_without_published_native_group_demand',
-                'declaration_context::tests::publication_fact_snapshot_does_not_retain_restored_native_row',
-                'declaration_context::tests::published_original_refuses_substituted_native_identity',
-                'declaration_context::tests::published_original_composition_recovery_history',
-                'declaration_context::tests::program_support_scopes_published_roles_to_exact_carriers_without_retiring_parent',
-                'declaration_context::tests::program_support_completion_keeps_unrelated_publication_out_of_transient_offer',
-            ]
-            toolchain_output_evidence_cases = [
-                'declaration_context::published_source::tests::published_source_composition_preserves_sealed_selection_across_repeated_imports',
-                'declaration_context::published_source::tests::nested_publication_digest_cannot_change_recovered_source_or_native_selection',
-                'declaration_context::published_source::tests::authored_certifier_preserves_published_policy_with_complete_demand',
-                'declaration_context::published_source::tests::published_native_custody_does_not_require_dependency_namespace_originals',
-                'declaration_context::published_source::history_properties::publication_reopening_keeps_birth_when_current_roles_change',
-                'declaration_context::published_source::history_properties::publication_reopening_refuses_missing_type_namespace_with_retained_custody',
-                'declaration_context::published_source::history_properties::published_role_refuses_missing_issuer_selection',
-                'declaration_context::published_source::history_properties::published_source_narrowing_preserves_native_dependency_custody',
-            ]
-            toolchain_retained_proof_cases = [
-                'artifact_inventory::tests::ordinary_publication_and_display_preserve_the_actual_sealed_issuer',
-                'certified_products::tests::publication_request_history::generated_publication_support_and_recovery_preserve_issuer_selection',
-            ]
-            toolchain_source_admission_cases = [
-                'declaration_join::authored_tests::authored_source_consumer_refuses_recovered_identity_without_admission',
-                'certified_products::tests::native_request_history::actual_source_handoff_preserves_sealed_native_dependency',
-                'certified_products::tests::promotion_import_history::retained_core_promotion_rekeys_nonempty_source_import_history',
-                'declaration_context::tests::exact_product_binding_preserves_lexical_evidence_and_request_identity',
-                'declaration_context::tests::generated_source_owner_accepts_separate_projection_receipts_and_checks_every_snapshot',
-                'declaration_context::tests::terminal_output_source_scope_keeps_required_owners_and_canonical_identity',
-                'artifact_inventory::compiler_projection::acquisition_tests::authored_promotion_preserves_actual_offered_acquisition',
-                'artifact_inventory::compiler_projection::acquisition_tests::completed_output_keeps_actual_world_producer_beside_equal_canonical_private_offer',
-                'artifact_inventory::tests::bound_projection_rebinding_preserves_issuing_none_override',
-                'artifact_inventory::tests::independent_native_admission_does_not_inherit_global_source_witness',
-                'artifact_inventory::tests::current_cohort_preserves_incoming_original_beside_equal_prior_authority',
-                'artifact_inventory::tests::source_witness_histories_follow_selected_issuer',
-                'artifact_inventory::tests::native_inventory_reuse_preserves_each_owners_source_admission_witness',
-                'artifact_inventory::tests::artifact_subset_materialization_preserves_selected_custody_and_bounded_warm_reads',
-            ]
-            toolchain_existing_resident_cases = [
-                'module_candidates::publication_refusal_tests::refused_completed_output_keeps_candidate_store_empty_before_valid_followup',
-                'artifacts::module_product_tests::retained_entry_known_preparation_refusal_allows_same_original_foreground',
-                'artifacts::source_proof_pairing_tests::source_selected_receipt_pairs_prior_program_support_with_actual_original_proof',
-                'declaration_context::native_availability_tests::complete_snapshot_recovery_keeps_proof_only_native_offer_scopes',
-                'declaration_context::native_availability_tests::candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand',
-                'declaration_context::native_availability_tests::authored_fallback_does_not_requalify_unrelated_selected_published_owner',
-                'declaration_context::native_availability_tests::retained_template_capture_uses_selected_canonical_with_historical_custody',
-                'declaration_context::native_availability_tests::retained_template_capture_preserves_normalized_input_modes_with_broader_proof_custody',
-            ]
-            toolchain_resident_cases = (
-                toolchain_existing_resident_cases + toolchain_output_context_cases
-                + toolchain_output_evidence_cases + toolchain_retained_proof_cases
-                + toolchain_source_admission_cases
-            )
-            unit_extra += '\n    case_compiler_modes = {' + ", ".join(
-                json.dumps(case) + ': "owned-resident"' for case in toolchain_resident_cases
-            ) + "},"
+        shared = package_name in {"exomonad-host", "tidepool-runtime", "exomonad-actor"}
+        binary = ":" + unit_target["name"] + ("" if shared else "_binary")
+        unit_extra = unit_execution_setup(package_name, CURRENT_DIR, binary, unit_target["name"])
         if package_name == "tidepool":
             unit_extra += '\n    compile_env = {"OUT_DIR": "$(location :tidepool_build_script_run[out_dir])"},'
         if package_name == "exomonad-host":
@@ -2276,606 +1611,14 @@ tidepool_buildscript_run(
             unit_rule = "tidepool_rust_binary"
             unit_extra = '    rustc_flags = ["--test"],'
         rules.append(render_rule(unit_rule, unit_target["name"], unit_target, package, unit_deps, unit_named, unit_extra, features=package_features, test_target=True))
-        if package_name == "tidepool-testing":
-            rules.append(testing_fixture_test_cases(unit_target["name"]))
-        shared = package_name in {"exomonad-host", "tidepool-runtime", "exomonad-actor"}
-        if package_name in {"tidepool-runtime", "exomonad-actor"}:
-            inputs = compiler_service_test_inputs(package_name, unit_target["name"], mixed=True)
-            rules.append("\n".join(["tidepool_rust_test_cases(", f"    name = {json.dumps(unit_target['name'] + '_all')},", f"    binary = {json.dumps(':' + unit_target['name'])},", "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 14400000,", runtime_arguments(inputs),
-                *(['    case_compiler_modes = {' + ", ".join(
-                    json.dumps(name) + ': "owned-resident"'
-                    for name in [
-                        "session::turn::tests::cell_program_primary_failure_keeps_its_outer_close_observation",
-                        "session::persistent::package_runtime_tests::staged_program_facts_survive_support_race_and_refused_publication",
-                        "session::admission::checked_start_tests::completion_error_and_unwind_fail_reserved_with_another_prefix_holder",
-                        "session::admission::checked_start_tests::callback_error_and_unwind_fail_only_the_original_reserved_item",
-                        "session::admission::checked_start_tests::cancelled_native_start_fails_reserved_and_next_cell_remains_usable",
-                        "session::admission::checked_start_tests::cancelled_declaration_adoption_fails_reserved_without_publication",
-                        "session::admission::checked_start_tests::post_commit_completion_error_preserves_new_prefix_and_authored_progress",
-                        "session::admission::checked_start_tests::normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure",
-                        "session::resident::activation_input_tests::native_abort_failure_is_not_success_after_frame_reconciliation",
-                        "session::resident::activation_input_tests::abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return",
-                        "session::resident::activation_input_tests::retired_observer_panic_preserves_resuspended_frame_for_explicit_abort",
-                        *RUNTIME_CHECKED_CAPTURE_CASES,
-                        *RUNTIME_SUPERSEDED_EXECUTION_CASES,
-                        *RUNTIME_TYPED_SEGMENT_SEMANTIC_CASES,
-                    ]) + "},"] if package_name == "tidepool-runtime" else []),
-                *(['    case_compiler_modes = {' + ", ".join(
-                    json.dumps(name) + ": \"owned-resident\""
-                    for name in [
-                        "resident_actor::child_launch::tests::child_factory_requires_clean_uncancelled_preparation_before_runtime_adoption",
-                        "request::sources::tests::route_registration_keeps_original_activation_authority",
-                        "request::sources::tests::dynamic_request_connection_receives_settlement_and_detaches_on_drop",
-                        "resident_actor::retirement_controls_tests::late_workspace_install_observes_retained_exact_terminal",
-                        "resident_actor::retirement_controls_tests::cancellation_cleanup_refusal_rolls_back_claim_and_retirement_keeps_uncertainty",
-                        "resident_actor::source_slots_tests::source_registration_slots_preserve_independent_callbacks_and_deferred_input",
-                        "resident_workbench::request_tests::explicit_replacement_fence_refuses_changed_dispatch_and_retired_actor",
-                        "resident_workbench::request_tests::explicit_installer_keeps_capture_and_replacement_leases_without_recompiling",
-                        "resident_workbench::request_tests::durable_sleep_binding_observes_real_retraction_request_and_clean_end",
-                        "resident_workbench::request_tests::tool_installation_preserves_durable_child_private_admission",
-                        "resident_workbench::request_tests::actual_publisher_checkout_loss_reaches_reload_as_unconfirmed",
-                        "resident_workbench::request_tests::fused_checked_start_keeps_one_checkout_across_adoption_and_native_start",
-                        "resident_actor::owned_workbench::model_tests::notebook_zero_hole_task_loss_closes_private_stage_on_idle_and_busy_machine",
-                        "resident_actor::owned_workbench::model_tests::notebook_handoff_transfers_exact_successor_before_private_terminal_cleanup",
-                        "resident_actor::owned_workbench::model_tests::notebook_lost_entry_retains_original_private_payload_and_preserves_successor",
-                        "resident_workbench::request_tests::planned_cell_defers_declaration_until_its_admitted_item",
-                        "request::activation::phase_properties::generated_run_fences_preserve_publication_receipts",
-                        "request::activation::phase_properties::request_activation_phase_support_covers_contract_partitions",
-                        "resident_actor::activation_publication_tests::durable_cancellation_before_native_claim_preserves_public_owner_and_second_activation",
-                        "resident_actor::activation_publication_tests::durable_fatal_preview_preserves_original_public_surface",
-                        "resident_actor::activation_publication_tests::cancellation_during_original_preview_refuses_initial_provider_installation",
-                        "resident_actor::activation_publication_tests::cancellation_during_original_preview_refuses_later_request_activation",
-                        "resident_actor::activation_publication_tests::terminal_request_during_original_preview_retires_unpublished_input",
-                        "resident_actor::activation_publication_tests::actor_retirement_during_original_preview_retires_unpublished_input",
-                        "resident_actor::activation_publication_tests::fatal_original_preview_retires_input_and_staged_tool_installation",
-                        "resident_actor::activation_publication_tests::durable_late_cancellation_retains_committed_input_and_suppresses_provider",
-                        "resident_actor::activation_publication_tests::ephemeral_late_cancellation_retains_committed_input_and_suppresses_provider",
-                        "resident_actor::activation_publication_tests::durable_waiter_drop_settles_native_request_before_join_delivery",
-                        "resident_actor::activation_publication_tests::ephemeral_waiter_drop_settles_native_request_before_join_delivery",
-                        "resident_actor::activation_publication_tests::durable_statement_refusal_releases_request_fence_after_waiter_drop",
-                        "resident_actor::activation_publication_tests::durable_commit_error_keeps_provider_and_request_fenced_after_waiter_drop",
-                        "resident_actor::provider_owner_tests::commit_error_fences_provider_and_sibling_owners_until_authenticated_reopen",
-                        "resident_actor::owned_workbench::publication_tests::prepared_publication_observing_a_sibling_fence_requires_recovery",
-                        "resident_actor::owned_workbench::publication_tests::prepared_publication_observing_a_sibling_fence_preserves_recovery_during_cancellation",
-                        "resident_workbench::display_callback_tests::retained_display_runs_after_private_admission_settles_and_current_scope_changes",
-                        "resident_workbench::display_callback_tests::expansion_fences_immediate_handler_before_callback_input",
-                        "resident_workbench::display_callback_tests::filesystem_errors_retain_expandable_display",
-                        "resident_workbench::request_tests::scope_live_closure_survives_body_realm_retirement",
-                        "resident_workbench::request_tests::green_callback_uses_issued_parent_item_after_parent_return",
-                        "resident_workbench::request_tests::public_host_input_acceptance_and_abandonment_preserve_owned_bindings",
-                        "resident_actor::commands::retention_tests::native_abort_refusals_and_unselected_waits_keep_original_outcomes",
-                        "resident_workbench::request_tests::reconstructed_public_host_cleanup_observes_existing_child_teardown",
-                        "resident_workbench::request_tests::reconstructed_parked_abort_observes_existing_child_teardown",
-                        "resident_workbench::request_tests::retiring_a_child_session_defers_then_completes_once_custody_clears",
-                        "resident_workbench::request_tests::dropping_the_task_that_holds_an_armed_parked_hole_guard_aborts_the_hole",
-                        "resident_workbench::request_tests::private_input_retirement_refusal_retains_original_cleanup_owner",
-                        "resident_workbench::request_tests::retired_source_private_inputs_retire_through_cleanup_checkout",
-                    ]) + "},"] if package_name == "exomonad-actor" else []),
-                '    visibility = ["PUBLIC"],', ")", ""]))
-            if package_name == "tidepool-runtime":
-                world_tests = [
-                    "session::resident::activation_input_tests::frozen_activation_replays_same_input_and_refuses_second_private_input",
-                    "session::resident::activation_input_tests::frozen_world_retry_keeps_completed_effect_and_original_binding",
-                    "session::resident::activation_input_tests::frozen_world_unchanged_and_declaration_controls_preserve_source_refusals",
-                    "session::resident::activation_input_tests::frozen_private_execution_refuses_a_later_checked_start",
-                    "session::resident::activation_input_tests::resident_parcel_preserves_original_authenticated_request_across_sessions",
-                    "session::resident::activation_input_tests::active_world_item_freeze_refusal_preserves_completion_and_publication",
-                    "session::resident::activation_input_tests::abandoned_private_mount_after_epoch_change_settles_only_after_scope_retirement",
-                    "session::resident::activation_input_tests::private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_retirement",
-                    "session::resident::activation_input_tests::checked_declaration_cancellation_after_reservation_preserves_prefix",
-                    "session::resident::activation_input_tests::crossed_world_declarations_refuse_foreign_checked_prefixes_then_both_publish",
-                ]
-                world_inputs = compiler_service_test_inputs(
-                    package_name, "runtime_world_owner_controls"
-                )
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "runtime_world_owner_controls",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings(world_tests, 8), "    ],",
-                    f"    expected_count = {len(world_tests)},",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 1260000,",
-                    '    case_compiler_modes = {' + ", ".join(
-                        json.dumps(test) + ': "owned-resident"' for test in world_tests
-                    ) + "},",
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                host_binding_tests = ["session::resident::activation_input_tests::" + name for name in (
-                    "activation_input_reservation_refuses_visible_names_without_recompiling",
-                    "activation_input_committed_binding_owns_interface_and_scope_releases_root_once",
-                    "activation_input_mount_fences_owner_epoch_visibility_and_consumed_reservations",
-                )]
-                host_inputs = compiler_service_test_inputs(
-                    package_name, "runtime_host_binding_tests"
-                )
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "runtime_host_binding_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings(host_binding_tests, 8), "    ],",
-                    f"    expected_count = {len(host_binding_tests)},",
-                    "    jobs = 1,", "    timeout = 600,",
-                    f"    test_rule_timeout_ms = {(len(host_binding_tests) * 600 + 60) * 1000},",
-                    '    case_compiler_modes = {' + ", ".join(
-                        json.dumps(test) + ': "owned-resident"' for test in host_binding_tests
-                    ) + "},",
-                    runtime_arguments(host_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                end_history = "session::resident::activation_input_tests::compiler_end_history::physical_cell_response_without_end_ack_refuses_publication"
-                end_inputs = compiler_service_test_inputs(
-                    package_name, "runtime_compiler_end_history_test"
-                )
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "runtime_compiler_end_history_test",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([end_history], 8), "    ],",
-                    "    expected_count = 1,", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                    '    case_compiler_modes = {' + json.dumps(end_history) + ': "owned-resident"},',
-                    runtime_arguments(end_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                disposal_history = "session::resident::activation_input_tests::world_disposal_history::released_compiler_world_restores_while_retained_native_custody_executes"
-                disposal_inputs = compiler_service_test_inputs(
-                    package_name, "runtime_world_disposal_history_test"
-                )
-                disposal_inputs.env["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"] = "0"
-                disposal_inputs.env["TIDEPOOL_TEST_TRACE_PROFILE"] = "full"
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "runtime_world_disposal_history_test",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([disposal_history], 8), "    ],",
-                    "    expected_count = 1,", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                    '    case_compiler_modes = {' + json.dumps(disposal_history) + ': "owned-resident"},',
-                    runtime_arguments(disposal_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                package_history = "session::resident::activation_input_tests::finite_source_world_history::finite_source_original_feeds_public_world_cells_after_prior_cutoff"
-                package_inputs = compiler_service_test_inputs(
-                    package_name, "runtime_package_source_history_test"
-                )
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "runtime_package_source_history_test",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([package_history], 8), "    ],",
-                    "    expected_count = 1,", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 900,", "    test_rule_timeout_ms = 960000,",
-                    '    case_compiler_modes = {' + json.dumps(package_history) + ': "owned-resident"},',
-                    runtime_arguments(package_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                cold_history = "session::turn::scaling_tests::historical_original_executes_old_child_beside_current_same_interface_source"
-                cold_inputs = compiler_service_test_inputs(
-                    package_name, "runtime_historical_original_recovery_test"
-                )
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "runtime_historical_original_recovery_test",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([cold_history], 8), "    ],",
-                    "    expected_count = 1,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                    '    case_compiler_modes = {' + json.dumps(cold_history) + ': "owned-resident"},',
-                    runtime_arguments(cold_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-            if package_name == "exomonad-actor":
-                for world_target, world_tests in [
-                    ("actor_compiler_world_queries_test", [
-                        "resident_workbench::request_tests::public_module_world_hot_queries_skip_retained_history_preparation",
-                        "resident_workbench::request_tests::public_module_world_retains_source_domain_and_invalidates_runtime_base",
-                    ]),
-                    ("actor_host_operation_residency_tests", [
-                        "resident_workbench::request_tests::host_operations_retain_custody_across_all_compiler_branches_and_waiter_loss",
-                        "resident_workbench::request_tests::private_parser_and_checking_retain_real_snapshot_custody_on_cancellation",
-                        "resident_workbench::request_tests::operation_custody_overlaps_post_begin_binding_lease_even_for_empty_cells",
-                    ]),
-                    ("actor_world_status_test", [
-                        "resident_workbench::request_tests::binding_status_rejects_actual_world_answer_after_publication",
-                    ]),
-                    ("actor_private_host_custody_test", [
-                        "resident_workbench::request_tests::private_input_retirement_refusal_retains_original_cleanup_owner",
-                        "resident_workbench::request_tests::retired_source_private_inputs_retire_through_cleanup_checkout",
-                        "resident_workbench::request_tests::original_source_activation_publishes_into_recipient_world_and_replaces_input",
-                    ]),
-                    ("actor_world_cell_input_test", [
-                        "resident_workbench::request_tests::private_world_cell_json_operand_survives_plan_end_and_preparation",
-                        "resident_workbench::request_tests::private_world_cell_operand_refuses_crossed_and_retired_owners",
-                    ]),
-                    ("actor_world_declaration_publication_test", [
-                        "resident_workbench::request_tests::world_declaration_publication_retains_operand_after_failed_later_cell",
-                    ]),
-                    ("actor_world_value_type_history_test", [
-                        "resident_workbench::request_tests::world_checked_nominal_values_retain_type_closure_through_private_promotion",
-                        "resident_workbench::request_tests::world_operand_type_closure_does_not_require_a_primary_type_projection",
-                    ]),
-                    ("actor_world_durable_generation_history_test", [
-                        "resident_workbench::request_tests::quoted_source_original_survives_coherent_generation_replacement",
-                    ]),
-                    ("actor_world_lifetime_test", [
-                        "resident_workbench::request_tests::abandoned_private_world_birth_reaps_scope_after_lost_delivery",
-                    ]),
-                ]:
-                    world_inputs = compiler_service_test_inputs(
-                        package_name, world_target
-                    )
-                    rules.append("\n".join([
-                        "tidepool_rust_test_cases(",
-                        f'    name = {json.dumps(world_target)},',
-                        f"    binary = {json.dumps(':' + unit_target['name'])},",
-                        "    exact_tests = [", render_strings(world_tests, 8), "    ],",
-                        f"    expected_count = {len(world_tests)},", "    ignored = True,",
-                        "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 1260000,",
-                        '    case_compiler_modes = {' + ", ".join(
-                            json.dumps(test) + ': "owned-resident"' for test in world_tests
-                        ) + "},",
-                        runtime_arguments(world_inputs),
-                        '    visibility = ["PUBLIC"],', ")", "",
-                    ]))
-                host_mount_tests = [
-                    "resident_workbench::request_tests::json_host_input_preserves_nested_payload",
-                    "resident_workbench::request_tests::json_carrier_split_compile_then_install_publishes_the_binding",
-                ]
-                host_mount_inputs = compiler_service_test_inputs(package_name, "actor_host_mount_controls")
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(", '    name = "actor_host_mount_controls",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings(host_mount_tests, 8), "    ],",
-                    f"    expected_count = {len(host_mount_tests)},", "    ignored = False,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 1260000,",
-                    '    case_compiler_modes = {' + ", ".join(
-                        json.dumps(test) + ': "owned-resident"' for test in host_mount_tests
-                    ) + "},", runtime_arguments(host_mount_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                renderer_inputs = compiler_service_test_inputs(
-                    package_name, "activation_renderer_terminal_tests"
-                )
-                retirement_tests = [
-                    "resident_workbench::request_tests::actual_retirement_reservation_refuses_foreign_target_before_cutoff",
-                    "resident_workbench::request_tests::captured_a_publication_refusal_survives_lost_body_delivery",
-                    "resident_workbench::request_tests::actual_retirement_owner_loss_after_reservation_retains_frozen_candidate",
-                    "resident_workbench::request_tests::actual_retirement_owner_loss_retains_candidate_before_publisher_disposal_panic",
-                    "resident_workbench::request_tests::actual_retirement_owner_loss_before_send_keeps_original_open",
-                    "resident_workbench::request_tests::actual_retirement_queued_owner_loss_keeps_original_open",
-                    "resident_workbench::request_tests::actual_retirement_handler_panic_retains_frozen_candidate",
-                    "resident_workbench::request_tests::actual_retirement_waiter_loss_retains_frozen_candidate",
-                    "resident_workbench::request_tests::actual_retirement_owner_loss_after_capture_retains_guarded_membership",
-                    "resident_workbench::request_tests::actual_retirement_publication_body_refusal_retains_same_guard",
-                    "resident_workbench::request_tests::actual_retirement_linked_publication_worker_settles_cancelled_body",
-                    "resident_workbench::request_tests::actual_retirement_native_recovery_consumes_same_linked_publication_result",
-                    "resident_workbench::request_tests::actual_unstarted_retirement_settlement_rejects_crossed_receipts_and_partial_reopen",
-                ]
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "actor_generation_retirement_owner_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings(retirement_tests, 8), "    ],",
-                    f"    expected_count = {len(retirement_tests)},", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", f"    test_rule_timeout_ms = {(len(retirement_tests) * 600 + 60) * 1000},",
-                    '    case_compiler_modes = {' + ", ".join(
-                        json.dumps(test) + ': "owned-resident"' for test in retirement_tests
-                    ) + "},",
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                # The full retirement roster is fixed in the runner's arguments;
-                # this component alias selects one genuine publisher history.
-                publication_refusal = "resident_workbench::request_tests::actual_retirement_publication_body_refusal_retains_same_guard"
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "actor_generation_publication_refusal_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([publication_refusal], 8), "    ],",
-                    "    expected_count = 1,", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                    '    case_compiler_modes = {' + json.dumps(publication_refusal) + ': "owned-resident"},',
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                unstarted_control = "resident_workbench::request_tests::actual_unstarted_retirement_settlement_rejects_crossed_receipts_and_partial_reopen"
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "actor_generation_unstarted_publication_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([unstarted_control], 8), "    ],",
-                    "    expected_count = 1,", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                    '    case_compiler_modes = {' + json.dumps(unstarted_control) + ': "owned-resident"},',
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                capture_control = "resident_workbench::request_tests::actual_retirement_owner_loss_after_capture_retains_guarded_membership"
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "actor_generation_retirement_capture_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([capture_control], 8), "    ],",
-                    "    expected_count = 1,", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                    '    case_compiler_modes = {' + json.dumps(capture_control) + ': "owned-resident"},',
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                reservation_control = "resident_workbench::request_tests::actual_retirement_reservation_refuses_foreign_target_before_cutoff"
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "actor_generation_retirement_reservation_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([reservation_control], 8), "    ],",
-                    "    expected_count = 1,", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                    '    case_compiler_modes = {' + json.dumps(reservation_control) + ': "owned-resident"},',
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                delivery_loss_control = "resident_workbench::request_tests::captured_a_publication_refusal_survives_lost_body_delivery"
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "actor_generation_retirement_delivery_loss_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([delivery_loss_control], 8), "    ],",
-                    "    expected_count = 1,", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                    '    case_compiler_modes = {' + json.dumps(delivery_loss_control) + ': "owned-resident"},',
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                publication_protocol_control = "resident_workbench::request_tests::actual_publication_transport_return_controls_source_restoration"
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "actor_generation_publication_protocol_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([publication_protocol_control], 8), "    ],",
-                    "    expected_count = 1,", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                    '    case_compiler_modes = {' + json.dumps(publication_protocol_control) + ': "owned-resident"},',
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                initial_publication_control = "resident_workbench::request_tests::actual_initial_cancelled_body_preserves_its_owned_obligations"
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "actor_initial_publication_protocol_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([initial_publication_control], 8), "    ],",
-                    "    expected_count = 1,", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                    '    case_compiler_modes = {' + json.dumps(initial_publication_control) + ': "owned-resident"},',
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                source_registration_control = "resident_actor::source_slots_tests::source_registration_slots_preserve_independent_callbacks_and_deferred_input"
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "actor_source_registration_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings([source_registration_control], 8), "    ],",
-                    "    expected_count = 1,", "    ignored = False,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                    '    case_compiler_modes = {' + json.dumps(source_registration_control) + ': "owned-resident"},',
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                publication_workers = [
-                    "resident_workbench::request_tests::actual_retirement_linked_publication_worker_settles_cancelled_body",
-                    "resident_workbench::request_tests::actual_retirement_native_recovery_consumes_same_linked_publication_result",
-                ]
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "actor_generation_retirement_worker_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings(publication_workers, 8), "    ],",
-                    "    expected_count = 2,", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 1260000,",
-                    '    case_compiler_modes = {' + ", ".join(
-                        json.dumps(test) + ': "owned-resident"' for test in publication_workers
-                    ) + "},",
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-                renderer_controls = ["resident_workbench::request_tests::" + name for name in (
-                    "renderer_producer_loss_preserves_shared_terminal_cause_for_current_and_later_observers",
-                    "renderer_producer_and_waiter_release_machine_checkout",
-                    "cancelled_renderer_producer_retains_sealed_code_for_fresh_child",
-                    "cancelled_renderer_producer_retries_only_after_native_close",
-                )]
-                renderer_diagnostics = ["resident_workbench::failure_diagnostic_tests::" + name for name in (
-                    "renderer_production_keeps_action_and_unconfirmed_close_together",
-                    "renderer_production_keeps_action_and_publication_refusal_together",
-                    "renderer_clean_admission_failure_preserves_the_resident_recovery_requirement",
-                )]
-                renderer_tests = renderer_diagnostics + renderer_controls
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    '    name = "activation_renderer_terminal_tests",',
-                    f"    binary = {json.dumps(':' + unit_target['name'])},",
-                    "    exact_tests = [", render_strings(renderer_tests, 8), "    ],",
-                    f"    expected_count = {len(renderer_tests)},",
-                    "    jobs = 1,", "    timeout = 600,",
-                    f"    test_rule_timeout_ms = {(len(renderer_tests) * 600 + 60) * 1000},",
-                    '    case_compiler_modes = {' + ", ".join(
-                        json.dumps(test) + ': "owned-resident"' for test in renderer_controls
-                    ) + "},",
-                    runtime_arguments(renderer_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
         NATIVE_TARGETS[package_name]["libraries"][library["name"]].update({"test_build": "//" + CURRENT_DIR + ":" + unit_target["name"] + ("" if shared else "_binary"), "test": "//" + CURRENT_DIR + ":" + unit_target["name"] + ("_all" if shared else "")})
         if package_name == "tidepool-toolchain":
-            finite_tests = ["artifacts::invocation_output::tests::" + name for name in (
-                "finite_package_targets_reuse_exact_bindings_without_crossing_target_slots",
-                "finite_canonical_package_interfaces_survive_output_release_and_recovery",
-                "finite_original_package_interfaces_survive_independent_outputs_and_cold_recovery",
-                "runtime_targets_complete_through_physical_output_with_native_products",
-                "admitted_turn_uses_inline_sites_and_keeps_declarations_without_programs",
-            )]
-            finite_tests.append("artifacts::module_product_tests::real_worker_ordinary_package_interface_relocation_reuses_retained_token")
-            finite_inputs = compiler_service_test_inputs(
-                package_name, "toolchain_finite_output_tests"
-            )
-            rules.append("\n".join([
-                "tidepool_rust_test_cases(",
-                '    name = "toolchain_finite_output_tests",',
-                f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                "    exact_tests = [", render_strings(finite_tests, 8), "    ],",
-                f"    expected_count = {len(finite_tests)},", "    ignored = True,",
-                "    jobs = 1,", "    timeout = 600,",
-                f"    test_rule_timeout_ms = {(len(finite_tests) * 600 + 60) * 1000},",
-                "    case_compiler_modes = {" + ", ".join(
-                    json.dumps(test) + ': "owned-resident"' for test in finite_tests
-                ) + "},",
-                runtime_arguments(finite_inputs),
-                '    visibility = ["PUBLIC"],', ")", "",
-            ]))
-            checked_value_tests = [
-                "checked_cell::tests::checked_baseline_borrows_issued_rows_and_releases_actual_backing",
-                "checked_cell::tests::checked_baseline_keeps_distinct_equal_byte_issuers_and_refuses_mismatch",
-            ]
-            checked_value_inputs = compiler_service_test_inputs(
-                package_name, "toolchain_checked_value_authority_tests"
-            )
-            rules.append("\n".join([
-                "tidepool_rust_test_cases(",
-                '    name = "toolchain_checked_value_authority_tests",',
-                f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                "    exact_tests = [", render_strings(checked_value_tests, 8), "    ],",
-                f"    expected_count = {len(checked_value_tests)},", "    ignored = True,",
-                "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 1260000,",
-                "    case_compiler_modes = {" + ", ".join(
-                    json.dumps(test) + ': "owned-resident"' for test in checked_value_tests
-                ) + "},",
-                runtime_arguments(checked_value_inputs),
-                '    visibility = ["PUBLIC"],', ")", "",
-            ]))
-            for world_target, world_case in [
-                ("toolchain_world_native_seal_test", "artifacts::module_product_tests::real_world_output_seals_native_items_after_its_matching_compiler_end"),
-                ("toolchain_world_original_seal_test", "artifacts::module_product_tests::real_world_original_output_seals_its_actual_native_declaration"),
-                ("toolchain_world_mixed_seal_test", "artifacts::module_product_tests::real_world_mixed_output_retains_prior_native_stages"),
-                ("toolchain_world_lifetime_test", "artifacts::module_product_tests::real_world_shadow_successors_release_transport_ancestors_before_cold_restore"),
-                ("toolchain_world_value_selection_test", "artifacts::world_value_selection_tests::real_world_value_selection_preserves_physical_owner_and_item_prefix"),
-                ("toolchain_world_value_type_history_test", "compiler_world::answer_tests::genuine_world_type_transport_matches_cold_dependency_census"),
-                ("toolchain_world_captured_type_history_test", "compiler_world::answer_tests::genuine_captured_type_transport_retains_visible_dependency_leaf"),
-                ("toolchain_world_historical_type_history_test", "compiler_world::answer_tests::genuine_historical_type_versions_remain_passive_custody"),
-                ("toolchain_world_produced_value_prefix_test", "artifacts::world_value_selection_tests::real_world_produced_value_prefix_preserves_closed_indexes_without_an_operand"),
-                ("toolchain_world_reference_history_test", "artifacts::world_value_selection_tests::real_world_reference_history_restores_same_owner_and_rejects_crossed_ready"),
-                ("toolchain_host_type_backing_test", "artifacts::world_value_selection_tests::real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer"),
-                ("toolchain_staged_world_first_demands_test", "artifacts::world_value_selection_tests::prior_source_home_links_bind_first_packagefree_and_packageful_targets"),
-            ]:
-                world_inputs = compiler_service_test_inputs(
-                    package_name, world_target
-                )
-                if world_target == "toolchain_world_reference_history_test":
-                    world_inputs.env["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"] = "0"
-                world_cases = [world_case]
-                if world_target == "toolchain_world_value_type_history_test":
-                    world_cases.append("compiler_world::answer_tests::genuine_world_type_transport_preserves_descriptor_exhaustion")
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    f'    name = {json.dumps(world_target)},',
-                    f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                    "    exact_tests = [" + ", ".join(map(json.dumps, world_cases)) + "],",
-                    f"    expected_count = {len(world_cases)},", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 1260000,",
-                    "    case_compiler_modes = {" + ", ".join(json.dumps(case) + ': "owned-resident"' for case in world_cases) + "},",
-                    runtime_arguments(world_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-            output_publication_cohorts = [
-                ("toolchain_output_context_publication_test", toolchain_output_context_cases),
-                ("toolchain_output_publication_evidence_test", toolchain_output_evidence_cases),
-                ("toolchain_retained_output_proof_test", toolchain_retained_proof_cases),
-            ]
-            for cohort_target, cohort_cases in output_publication_cohorts:
-                cohort_inputs = compiler_service_test_inputs(package_name, cohort_target)
-                rules.append("\n".join([
-                    "tidepool_rust_test_cases(",
-                    f'    name = {json.dumps(cohort_target)},',
-                    f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                    "    exact_tests = [", render_strings(cohort_cases, 8), "    ],",
-                    f"    expected_count = {len(cohort_cases)},", "    ignored = True,",
-                    "    jobs = 1,", "    timeout = 600,",
-                    f"    test_rule_timeout_ms = {(len(cohort_cases) * 600 + 60) * 1000},",
-                    '    case_compiler_modes = {' + ", ".join(
-                        json.dumps(case) + ': "owned-resident"' for case in cohort_cases
-                    ) + "},",
-                    runtime_arguments(cohort_inputs),
-                    '    visibility = ["PUBLIC"],', ")", "",
-                ]))
-            inputs = compiler_service_test_inputs(package_name, "toolchain_source_proof_pairing_test")
-            source_proof_cases = [
-                "artifacts::source_proof_pairing_tests::source_selected_receipt_pairs_prior_program_support_with_actual_original_proof",
-                "declaration_context::native_availability_tests::complete_snapshot_recovery_keeps_proof_only_native_offer_scopes",
-                "declaration_context::native_availability_tests::candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand",
-                "declaration_context::native_availability_tests::authored_fallback_does_not_requalify_unrelated_selected_published_owner",
-                "declaration_context::native_availability_tests::retained_template_capture_uses_selected_canonical_with_historical_custody",
-                "declaration_context::native_availability_tests::retained_template_capture_preserves_normalized_input_modes_with_broader_proof_custody",
-            ]
-            rules.append("\n".join([
-                "tidepool_rust_test_cases(",
-                '    name = "toolchain_source_proof_pairing_test",',
-                '    case_compiler_modes = {' + ", ".join(
-                    json.dumps(case) + ': "owned-resident"' for case in source_proof_cases
-                ) + "},",
-                f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                "    exact_tests = [",
-                render_strings(source_proof_cases, 8),
-                "    ],", f"    expected_count = {len(source_proof_cases)},", "    ignored = True,",
-                "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 3660000,",
-                runtime_arguments(inputs),
-                '    visibility = ["PUBLIC"],', ")", "",
-            ]))
-            retained_case = "artifacts::module_product_tests::retained_entry_known_preparation_refusal_allows_same_original_foreground"
-            inputs = compiler_service_test_inputs(package_name, "toolchain_retained_entry_refusal_test")
-            rules.append("\n".join([
-                "tidepool_rust_test_cases(",
-                '    name = "toolchain_retained_entry_refusal_test",',
-                f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                "    exact_tests = [" + json.dumps(retained_case) + "],",
-                "    expected_count = 1,",
-                "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                '    case_compiler_modes = {' + json.dumps(retained_case) + ': "owned-resident"},',
-                runtime_arguments(inputs),
-                '    visibility = ["PUBLIC"],', ")", "",
-            ]))
-            inputs = compiler_service_test_inputs(package_name, "toolchain_accepted_join_custody_test")
-            rules.append("\n".join([
-                "tidepool_rust_test_cases(",
-                '    name = "toolchain_accepted_join_custody_test",',
-                '    case_compiler_modes = {"declaration_join::authored_tests::accepted_join_preserves_selected_dependencies_with_historical_interface_custody": "owned-resident"},',
-                f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                "    exact_tests = [",
-                '        "declaration_join::authored_tests::accepted_join_preserves_selected_dependencies_with_historical_interface_custody",',
-                "    ],", "    expected_count = 1,", "    ignored = True,",
-                "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                runtime_arguments(inputs),
-                '    visibility = ["PUBLIC"],', ")", "",
-            ]))
-            rules.append(toolchain_compiler_free_test_cases(":" + unit_target["name"] + "_binary"))
-            rules.append(toolchain_package_occurrence_test_cases(":" + unit_target["name"] + "_binary"))
             rules.append('''runtime_executable(
     name = "candidate_fixture_issuer",
     executable = ":tidepool_toolchain_unit_tests_binary",
     visibility = ["PUBLIC"],
 )
 ''')
-        if package_name == "tidepool-codegen":
-            rules.append(codegen_publication_test_cases(":" + unit_target["name"] + "_binary"))
-        if package_name == "exomonad-host":
-            rules.append(facade_test_cases(unit_target["name"]))
-        if package_name == "tidepool-runtime":
-            rules.append(runtime_test_cases(unit_target["name"]))
-            rules.append(runtime_world_publication_test_cases(unit_target["name"]))
-        if package_name == "exomonad-actor":
-            rules.append(actor_observation_test_cases(unit_target["name"]))
-            rules.append(actor_terminal_retirement_test_cases(unit_target["name"]))
-            rules.append(actor_private_publication_test_cases(unit_target["name"]))
-            rules.append(actor_command_id_test_cases(unit_target["name"]))
     selected_tests = [target for target in tests if not (
         package_name == "tidepool-runtime" and target["name"] == "compile_fail"
     )]
@@ -2883,26 +1626,11 @@ tidepool_buildscript_run(
         rules.append(compile_fail_cases(package, libraries[0]))
     for target in selected_tests:
         deps = dev_deps + ([":" + libraries[0]["name"]] if libraries else [])
-        inputs = test_runtime_inputs(package_name, target["name"])
-        if package_name == "exomonad-host" and target["name"] == "exomonad_workspace_check":
-            inputs = compiler_service_test_inputs(package_name, target["name"], unit=False)
-        if package_name == "tidepool-runtime" and target["name"] == "session":
-            inputs = compiler_service_test_inputs(package_name, target["name"], mixed=True, unit=False)
-        extra = runtime_arguments(inputs)
-        if package_name == "tidepool-runtime" and target["name"] == "session":
-            extra += '\n    case_compiler_modes = {' + ", ".join(
-                json.dumps(test) + ': "owned-resident"' for test in RUNTIME_PREPARED_RESIDENCY_ADMISSION_CASES + [RUNTIME_CHECKED_QUOTER_CASE] + RUNTIME_LITERAL_BASH_CASES
-            ) + "},"
-        if package_name == "exomonad-node" and target["name"] == "command_resources":
-            extra += '\n    ignored = True,\n    delegated_service = True,\n    expected_count = 4,\n    jobs = 1,'
+        extra = homogeneous_execution_setup(package_name, CURRENT_DIR, ":" + target["name"] + "_binary", target["name"], unit=False)
         if package_name == "exomonad-worktree" and target["name"] == "worktree":
             extra += '\n    companion_executables = {"exomonad-view-helper": "//exomonad/node:view_helper_fixture"},'
-        if package["name"] == "tidepool-atomic-write" and target["name"] == "strict_directory":
-            extra = '    env = {"TIDEPOOL_DIRECTORY_FAULT_LIBRARY": "$(location :directory_fault_shared)"},'
         if package_name == "exomonad-node" and target["name"] == "overlay_rotation":
             extra += '\n    companion_executables = {"exomonad-view-helper": ":view_helper_fixture"},'
-        if package["name"] == "tidepool-repr" and target["name"] == "repr":
-            extra = '    env = {"TIDEPOOL_DIRECTORY_FAULT_LIBRARY": "$(location //bridge/atomic-write:directory_fault_shared)"},'
         rules.append(
             render_rule(
                 "tidepool_rust_isolated_test",
@@ -2916,38 +1644,6 @@ tidepool_buildscript_run(
             )
         )
         NATIVE_TARGETS[package_name]["integration"][target["name"]] = {"test_build": "//" + CURRENT_DIR + ":" + target["name"] + "_binary", "test": "//" + CURRENT_DIR + ":" + target["name"]}
-        if package_name == "exomonad-actor" and target["name"] == "actor":
-            rules.append(actor_command_id_test_cases(target["name"] + "_binary", integration=True))
-        if package_name == "tidepool-extract-cmd" and target["name"] == "daemon_integration":
-            service_inputs = compiler_service_test_inputs(
-                package_name, target["name"], unit=False
-            )
-            rules.append("\n".join([
-                "tidepool_rust_test_cases(",
-                '    name = "owned_compiler_lifecycle_test",',
-                '    binary = ":daemon_integration_binary",',
-                '    exact_tests = ["owned_compiler_case_preserves_isolation_and_confirms_cleanup"],',
-                "    expected_count = 1,", "    ignored = True,",
-                "    jobs = 1,", "    timeout = 900,", "    test_rule_timeout_ms = 960000,",
-                runtime_arguments(service_inputs),
-                '    visibility = ["PUBLIC"],', ")", "",
-            ]))
-            rules.append("\n".join([
-                "tidepool_rust_test_cases(",
-                '    name = "rooted_worker_boot_failure_test",',
-                '    binary = ":daemon_integration_binary",',
-                '    exact_tests = ["owned_rooted_worker_rejects_outside_profile_libdir"],',
-                "    expected_count = 1,", "    ignored = True,",
-                "    jobs = 1,", "    timeout = 900,", "    test_rule_timeout_ms = 960000,",
-                runtime_arguments(service_inputs),
-                '    visibility = ["PUBLIC"],', ")", "",
-            ]))
-        if package_name == "tidepool-extract-cmd" and target["name"] == "retained_fingerprint":
-            NATIVE_TARGETS[package_name]["integration"][target["name"]]["execution_disposition"] = "manual_measurement"
-        if package_name == "tidepool-runtime" and target["name"] == "session":
-            rules.append(runtime_prepared_residency_test_cases(target["name"] + "_binary"))
-        if package_name == "exomonad-actor" and target["name"] == "actor":
-            rules.append(actor_notebook_contract_test_cases(target["name"] + "_binary"))
     if package_name == "tidepool-extract-cmd":
         CURRENT_QUALIFICATION_SOURCES.add("src/fixtures/build_products_worker.rs")
         rules.append('''rust_filegroup(
@@ -3068,6 +1764,7 @@ cxx_library(
     visibility = ["PUBLIC"],
 )
 ''')
+    rules.extend(test_family_rules(package_name, CURRENT_DIR))
     snapshot_rules = protocol_snapshot_rules(CURRENT_DIR)
     if snapshot_rules:
         rules.append(snapshot_rules)
@@ -3146,7 +1843,7 @@ if selected == set(SUPPORTED_PACKAGES):
     outputs[ROOT / "build/rust/native_qualification_sources.bzl"] = "# @generated by scripts/buck2-first-party.py from the complete native source graph.\nNATIVE_QUALIFICATION_TREES = [\n" + "\n".join("    (" + json.dumps(label) + ", " + json.dumps(prefix) + ")," for label, prefix in sorted(qualification_trees)) + "\n]\n"
 
 if selected == set(SUPPORTED_PACKAGES):
-    outputs[ROOT / "build/native-targets.json"] = json.dumps({"schema": 1, "packages": dict(sorted(NATIVE_TARGETS.items()))}, indent=2, sort_keys=True) + "\n"
+    outputs[ROOT / "build/native-targets.json"] = json.dumps({"schema": 1, "packages": dict(sorted(NATIVE_TARGETS.items())), "execution_families": FAMILY_ROSTER, "retired_aliases": RETIRED_ALIASES}, indent=2, sort_keys=True) + "\n"
     checked_targets = set()
     source_groups = set()
     for package in NATIVE_TARGETS.values():
