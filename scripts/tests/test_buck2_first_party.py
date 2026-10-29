@@ -778,6 +778,21 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
             for resource in ("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG", "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT"):
                 self.assertNotIn(resource, direct["resource_env"])
 
+    def test_fresh_compiler_owner_environment_owns_its_rooted_service(self):
+        result = self.generate("--package", "exomonad-host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        focused = self.rule("exomonad/host", "facade_compiler_owner_environment_test", "tidepool_rust_test_cases")
+        self.assertEqual(focused["exact_tests"], [
+            "exomonad::tests::fresh_compiler_owner_clears_poisoned_tmux_coordinates_and_keeps_strict_refusal",
+        ])
+        self.assertEqual(focused["expected_count"], 1)
+        self.assertTrue(focused["ignored"])
+        self.assertNotIn("case_compiler_modes", focused)
+        self.assertEqual(focused["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
+                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
+        self.assertIn("toolchains//:exomonad_runtime_tools", focused["resources"])
+        self.assertIn("//build/package:compiler_service_deployment", focused["resources"])
+
     def test_host_binding_controls_use_the_declared_compiler_service(self):
         result = self.generate()
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -99,6 +99,26 @@ pub const DEFAULT_BIN: &str = "tidepool-extract";
 pub const DAEMON_SOCKET_ENV: &str = "TIDEPOOL_EXTRACT_DAEMON_SOCKET";
 /// An explicitly owned campaign binds every request to this exact daemon identity.
 pub const REQUIRED_DAEMON_ENDPOINT_ENV: &str = "TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT";
+const FRESH_OWNER_COORDINATES: &[&str] = &[
+    "TIDEPOOL_OWNED_COMPILER_SERVICE",
+    DAEMON_SOCKET_ENV,
+    REQUIRED_DAEMON_ENDPOINT_ENV,
+    "TIDEPOOL_EXTRACT_NO_DAEMON",
+    "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PID",
+    "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PRODUCER",
+    "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_EPOCH",
+];
+
+/// Coordinates a fresh frontend owner must never inherit from another workload
+/// or worker. Launchers remove these before starting the owner; the owner still
+/// refuses them if a caller bypasses that preparation. This reset does not apply
+/// to daemon-owned worker launches, which issue their own package boot values.
+pub fn fresh_compiler_owner_environment_keys() -> impl Iterator<Item = &'static str> {
+    FRESH_OWNER_COORDINATES
+        .iter()
+        .copied()
+        .chain(package_source::worker_boot_environment_names())
+}
 /// Per-worker rotation ceiling for the production session's default single worker.
 pub const SESSION_WORKER_RSS_CEILING_MB: u64 = 7 * 1024;
 

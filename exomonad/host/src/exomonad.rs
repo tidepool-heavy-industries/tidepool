@@ -1806,7 +1806,11 @@ fn compiler_daemon_launch(
     environment
         .entry("TIDEPOOL_LOG".into())
         .or_insert_with(|| profile.default_log_level().into());
-    let unset_environment = deployment_environment_unsets(&environment);
+    let fresh_owner_keys: std::collections::BTreeSet<_> =
+        tidepool_extract_cmd::fresh_compiler_owner_environment_keys().collect();
+    environment.retain(|name, _| !fresh_owner_keys.contains(name.as_str()));
+    let mut unset_environment = deployment_environment_unsets(&environment);
+    unset_environment.extend(fresh_owner_keys.into_iter().map(str::to_owned));
     Ok(TmuxLaunch {
         window_name: "Compiler".into(),
         cwd: workspace.into(),
@@ -4840,6 +4844,37 @@ mod tests {
         tmux.retain(|key, _| !unset.contains(key));
         tmux.extend(environment);
         assert_eq!(tmux, selected);
+
+        let poisoned = tidepool_extract_cmd::fresh_compiler_owner_environment_keys()
+            .map(|name| (name.to_owned(), "predecessor".to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let launch = compiler_daemon_launch(
+            Path::new("/tmp/workspace"),
+            Path::new("/tmp/compiler.sock"),
+            Path::new("/tmp/compiler-owner"),
+            "/tmp/compiler".into(),
+            "run",
+            Path::new("/tmp/compiler.log"),
+            &CompilerConfig::default(),
+            &selected,
+        )
+        .unwrap();
+        let mut inherited = poisoned;
+        inherited.retain(|name, _| !launch.unset_environment.contains(name));
+        assert!(
+            inherited.is_empty(),
+            "fresh compiler launch must clear every inherited ownership coordinate"
+        );
+        assert!(
+            tidepool_extract_cmd::fresh_compiler_owner_environment_keys()
+                .all(|name| !launch.environment.contains_key(name))
+        );
+        let socket = Path::new("/tmp/compiler.sock");
+        let host = host_environment(socket);
+        assert!(
+            !deployment_environment_unsets(&host).contains(tidepool_extract_cmd::DAEMON_SOCKET_ENV),
+            "the host's selected daemon socket remains legitimate"
+        );
     }
 
     #[test]
@@ -5014,6 +5049,221 @@ mod tests {
                 .map(String::as_str),
             Some("/tmp/run/compiler.sock")
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the declared rooted compiler and isolated tmux resources"]
+    async fn fresh_compiler_owner_clears_poisoned_tmux_coordinates_and_keeps_strict_refusal() {
+        struct Server(String);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "this test owns its dedicated tmux server"
+                )]
+                let _ = std::process::Command::new("tmux")
+                    .args(["-L", &self.0, "kill-server"])
+                    .output();
+            }
+        }
+        let server = Server(format!(
+            "compiler-owner-env-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let tmux = TmuxSession::with_socket("compiler-owner-environment", &server.0).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let evidence = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| temporary.path().to_path_buf())
+            .join("compiler-owner-environment");
+        std::fs::create_dir(&evidence).unwrap();
+        let shell = std::env::var("TIDEPOOL_TEST_BASH").expect("declared test shell");
+        tmux.create(&TmuxLaunch {
+            window_name: "keeper".into(),
+            cwd: temporary.path().into(),
+            program: shell,
+            args: vec!["-c".into(), "read -r ignored".into()],
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        })
+        .await
+        .unwrap();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "controlled mutations of this test's dedicated tmux server"
+        )]
+        async fn configure_server(server: &str, arguments: &[&str]) {
+            let output = tokio::process::Command::new("tmux")
+                .args(["-L", server])
+                .args(arguments)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        configure_server(&server.0, &["set-option", "-g", "remain-on-exit", "on"]).await;
+        let rejected =
+            tidepool_extract_cmd::fresh_compiler_owner_environment_keys().collect::<Vec<_>>();
+        for name in &rejected {
+            configure_server(
+                &server.0,
+                &["set-environment", "-g", name, "predecessor-coordinate"],
+            )
+            .await;
+        }
+        let selected = runtime_inputs::environment_names()
+            .filter_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .map(|value| (name.to_owned(), value))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let frontend = selected.get("TIDEPOOL_EXTRACT").expect("declared frontend");
+        let owner = evidence.join("owner");
+        let socket = temporary.path().join("compiler.sock");
+        let launch = compiler_daemon_launch(
+            temporary.path(),
+            &socket,
+            &owner,
+            frontend.clone(),
+            "poisoned-tmux-control",
+            &evidence.join("compiler.log"),
+            &CompilerConfig::default(),
+            &selected,
+        )
+        .unwrap();
+        let pane = tmux.spawn_window(&launch).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let live = loop {
+            match tidepool_extract_cmd::read_owned_compiler_service_report(&owner) {
+                Ok(report) if report.is_ready() => break report,
+                Ok(report) => assert!(!report.is_finished(), "owner failed: {report:?}"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("owner observation failed: {error}"),
+            }
+            assert!(
+                tmux.pane_status(&pane)
+                    .await
+                    .unwrap()
+                    .is_some_and(|status| !status.dead),
+                "fresh owner refused: {}",
+                tmux.capture_pane(&pane, 80).await.unwrap_or_default()
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fresh owner readiness expired"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let endpoint = tidepool_extract_cmd::preflight_compiler_daemon(&socket).unwrap();
+        assert!(live.matches_endpoint(&endpoint));
+        assert!(
+            endpoint.package_source_association().is_some(),
+            "actual worker boot must retain rooted source authority"
+        );
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(owner.join("owned-service.json")).unwrap())
+                .unwrap();
+        let daemon_pid = raw["daemon_pid"].as_u64().unwrap();
+        let process = std::fs::read_to_string(format!("/proc/{daemon_pid}/status")).unwrap();
+        let parent: u32 = process
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let actual_environment = std::fs::read(format!("/proc/{parent}/environ"))
+            .unwrap()
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let (key, value) =
+                    entry.split_at(entry.iter().position(|byte| *byte == b'=').unwrap());
+                (
+                    String::from_utf8(key.to_vec()).unwrap(),
+                    value[1..].to_vec(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for name in &rejected {
+            assert!(
+                !actual_environment.contains_key(*name),
+                "fresh frontend inherited {name}"
+            );
+        }
+        for name in [
+            "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+            "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256",
+        ] {
+            assert_eq!(
+                actual_environment[name],
+                selected[name].as_bytes(),
+                "retained declaration must survive reset"
+            );
+        }
+        tidepool_extract_cmd::request_owned_compiler_service_stop(&live).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        loop {
+            let report = tidepool_extract_cmd::read_owned_compiler_service_report(&owner).unwrap();
+            assert!(live.same_service_as(&report));
+            if report.is_finished() {
+                assert!(report.is_retired_successfully(), "{report:?}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "exact compiler retirement expired"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let refused_owner = evidence.join("bypassed-owner");
+        let mut bypass = compiler_daemon_launch(
+            temporary.path(),
+            &socket,
+            &refused_owner,
+            frontend.clone(),
+            "bypass-control",
+            &evidence.join("bypass.log"),
+            &CompilerConfig::default(),
+            &selected,
+        )
+        .unwrap();
+        bypass.window_name = "bypass".into();
+        bypass
+            .unset_environment
+            .retain(|name| !rejected.contains(&name.as_str()));
+        let refused_pane = tmux.spawn_window(&bypass).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = tmux
+                .pane_status(&refused_pane)
+                .await
+                .unwrap()
+                .expect("retained bypass pane");
+            if status.dead {
+                assert_eq!(status.exit_status, Some(2));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bypass was not refused"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let refusal = tmux.capture_pane(&refused_pane, 40).await.unwrap();
+        std::fs::write(evidence.join("bypass-refusal.txt"), &refusal).unwrap();
+        assert!(refusal.contains("refuses inherited"), "{refusal}");
+        assert!(
+            !refused_owner.exists(),
+            "bypass cannot issue an owner or acquire source roots"
+        );
+        tmux.kill().await.unwrap();
     }
 
     #[test]

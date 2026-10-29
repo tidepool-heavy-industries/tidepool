@@ -1722,6 +1722,9 @@ def facade_test_cases(binary):
         "actor_host::tests::runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec",
     ]
     groups = [
+        ("facade_compiler_owner_environment_test", [
+            "exomonad::tests::fresh_compiler_owner_clears_poisoned_tmux_coordinates_and_keeps_strict_refusal",
+        ], host_env, service_host_paths, service_host_resources, True, True, 180),
         ("facade_owned_compiler_admission_tests", owned_check_admission,
          host_env, service_host_paths, service_host_resources, True, True, 600),
         ("facade_stateful_lifecycle_tests", [

@@ -10,15 +10,6 @@ use crate::request::{PRINT_WORKER_REQUEST_FLAG, WORKER_REQUEST_FLAG};
 use crate::{daemon, ExtractRequest};
 
 const WORKER_ENV: &str = "TIDEPOOL_EXTRACT_WORKER";
-const OWNED_COMPILER_ENV: [&str; 7] = [
-    "TIDEPOOL_OWNED_COMPILER_SERVICE",
-    crate::DAEMON_SOCKET_ENV,
-    crate::REQUIRED_DAEMON_ENDPOINT_ENV,
-    "TIDEPOOL_EXTRACT_NO_DAEMON",
-    "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PID",
-    "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PRODUCER",
-    "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_EPOCH",
-];
 const USAGE: &str = "Usage: tidepool-extract [OPTIONS] <file.hs> ...";
 
 pub fn run(args: Vec<OsString>) -> Result<u8, FrontendError> {
@@ -109,7 +100,7 @@ pub fn run(args: Vec<OsString>) -> Result<u8, FrontendError> {
         return stop_daemon(&args[1..]);
     }
 
-    for key in crate::package_source::BOOT_ENV {
+    for key in crate::package_source::worker_boot_environment_names() {
         if std::env::var_os(key).is_some() {
             return Err(FrontendError::Usage(format!(
                 "owned daemon refuses inherited {key}"
@@ -740,7 +731,7 @@ fn owned_daemon(invocation: OwnedInvocation<'_>) -> Result<u8, FrontendError> {
         allowances,
         action: owned_action,
     } = invocation;
-    for key in crate::package_source::BOOT_ENV {
+    for key in crate::fresh_compiler_owner_environment_keys() {
         if std::env::var_os(key).is_some() {
             return Err(FrontendError::Usage(format!(
                 "owned daemon refuses inherited {key}"
@@ -753,13 +744,6 @@ fn owned_daemon(invocation: OwnedInvocation<'_>) -> Result<u8, FrontendError> {
         std::env::var("TIDEPOOL_TEST_TRACE_PROFILE").ok().as_deref(),
         std::env::var("TIDEPOOL_TIMING").ok().as_deref(),
     )?;
-    for key in OWNED_COMPILER_ENV {
-        if std::env::var_os(key).is_some() {
-            return Err(FrontendError::Usage(format!(
-                "owned daemon refuses inherited {key}"
-            )));
-        }
-    }
     let frontend = std::env::current_exe().map_err(FrontendError::Io)?;
     let selected = crate::resolve_bin().map_err(|error| FrontendError::Io(error.into()))?;
     if !same_file_path(&frontend, &selected.path)

@@ -4810,7 +4810,7 @@ impl Worker {
                 .insert(world_directory.clone());
             command.env("TIDEPOOL_COMPILER_WORLD_DIRECTORY", world_directory);
         } else {
-            for key in crate::package_source::BOOT_ENV {
+            for key in crate::package_source::worker_boot_environment_names() {
                 command.env_remove(key);
             }
             command.env_remove("TIDEPOOL_COMPILER_WORLD_DIRECTORY");

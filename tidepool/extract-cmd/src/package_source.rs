@@ -15,14 +15,52 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const CONFIG_ENV: &str = "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG";
 pub(crate) const CONFIG_SHA_ENV: &str = "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256";
-pub(crate) const BOOT_ENV: [&str; 6] = [
-    "TIDEPOOL_COMPILER_PACKAGE_PROFILE",
-    "TIDEPOOL_COMPILER_PACKAGE_PROFILE_SHA256",
-    "TIDEPOOL_COMPILER_SERVICE_EPOCH",
-    "TIDEPOOL_COMPILER_PACKAGE_SOURCE_ID",
-    "TIDEPOOL_COMPILER_PACKAGE_PROFILE_ID",
-    "TIDEPOOL_COMPILER_WORKER_INSTANCE",
-];
+#[derive(Clone, Copy)]
+enum WorkerBootField {
+    ProfilePath,
+    ProfileSha256,
+    ServiceEpoch,
+    SourceId,
+    ProfileId,
+    WorkerInstance,
+}
+
+impl WorkerBootField {
+    const ALL: [Self; 6] = [
+        Self::ProfilePath,
+        Self::ProfileSha256,
+        Self::ServiceEpoch,
+        Self::SourceId,
+        Self::ProfileId,
+        Self::WorkerInstance,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::ProfilePath => "TIDEPOOL_COMPILER_PACKAGE_PROFILE",
+            Self::ProfileSha256 => "TIDEPOOL_COMPILER_PACKAGE_PROFILE_SHA256",
+            Self::ServiceEpoch => "TIDEPOOL_COMPILER_SERVICE_EPOCH",
+            Self::SourceId => "TIDEPOOL_COMPILER_PACKAGE_SOURCE_ID",
+            Self::ProfileId => "TIDEPOOL_COMPILER_PACKAGE_PROFILE_ID",
+            Self::WorkerInstance => "TIDEPOOL_COMPILER_WORKER_INSTANCE",
+        }
+    }
+
+    fn value(self, source: &ServicePackageSource, instance: &[u8; 32]) -> std::ffi::OsString {
+        match self {
+            Self::ProfilePath => source.profile_path.as_os_str().to_owned(),
+            Self::ProfileSha256 => crate::endpoint::hex(&source.profile_sha).into(),
+            Self::ServiceEpoch => crate::endpoint::hex(&source.epoch).into(),
+            Self::SourceId => crate::endpoint::hex(&source.configuration.source).into(),
+            Self::ProfileId => crate::endpoint::hex(&source.configuration.profile).into(),
+            Self::WorkerInstance => crate::endpoint::hex(instance).into(),
+        }
+    }
+}
+
+pub(crate) fn worker_boot_environment_names() -> impl Iterator<Item = &'static str> {
+    WorkerBootField::ALL.into_iter().map(WorkerBootField::name)
+}
 const LIMIT: usize = 16 * 1024 * 1024;
 const ATTEMPT: &str = "compiler-service-source.attempt.json";
 const PROVIDER_COMPLETE: &str = "compiler-service-source.provider-complete.bin";
@@ -1027,15 +1065,11 @@ impl ServicePackageSource {
         for key in ["LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"] {
             command.env_remove(key);
         }
-        let values = [
-            self.profile_path.as_os_str().to_owned(),
-            crate::endpoint::hex(&self.profile_sha).into(),
-            crate::endpoint::hex(&self.epoch).into(),
-            crate::endpoint::hex(&self.configuration.source).into(),
-            crate::endpoint::hex(&self.configuration.profile).into(),
-            crate::endpoint::hex(instance).into(),
-        ];
-        command.envs(BOOT_ENV.into_iter().zip(values));
+        command.envs(
+            WorkerBootField::ALL
+                .into_iter()
+                .map(|field| (field.name(), field.value(self, instance))),
+        );
         Ok(())
     }
     pub(crate) fn check_boot(
@@ -1381,6 +1415,71 @@ mod tests {
             acquisition: AcquisitionObservation::NotConfigured,
             _owner: None,
         })
+    }
+
+    #[test]
+    fn worker_boot_fields_bind_semantic_values_and_replace_inherited_boot_coordinates() {
+        let source = source();
+        let mut command = Command::new("not-executed");
+        for name in worker_boot_environment_names() {
+            command.env(name, "predecessor");
+        }
+        source.configure_worker(&mut command, &[9; 32]).unwrap();
+        let actual = command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| {
+                    (
+                        key.to_str().unwrap().to_owned(),
+                        value.to_str().unwrap().to_owned(),
+                    )
+                })
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let expected = std::collections::BTreeMap::from([
+            (
+                "TIDEPOOL_COMPILER_PACKAGE_PROFILE".to_owned(),
+                "/unused/profile".to_owned(),
+            ),
+            (
+                "TIDEPOOL_COMPILER_PACKAGE_PROFILE_SHA256".to_owned(),
+                "07".repeat(32),
+            ),
+            (
+                "TIDEPOOL_COMPILER_SERVICE_EPOCH".to_owned(),
+                "05".repeat(32),
+            ),
+            (
+                "TIDEPOOL_COMPILER_PACKAGE_SOURCE_ID".to_owned(),
+                "02".repeat(32),
+            ),
+            (
+                "TIDEPOOL_COMPILER_PACKAGE_PROFILE_ID".to_owned(),
+                "03".repeat(32),
+            ),
+            (
+                "TIDEPOOL_COMPILER_WORKER_INSTANCE".to_owned(),
+                "09".repeat(32),
+            ),
+        ]);
+        assert_eq!(
+            actual, expected,
+            "independent unique field values detect name/value permutation"
+        );
+        let names = worker_boot_environment_names().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names, expected.keys().map(String::as_str).collect());
+        let reset = crate::fresh_compiler_owner_environment_keys().collect::<Vec<_>>();
+        assert_eq!(
+            reset.len(),
+            reset
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        );
+        assert!(names.into_iter().all(|name| reset.contains(&name)));
+        assert!(!reset.contains(&CONFIG_ENV));
+        assert!(!reset.contains(&CONFIG_SHA_ENV));
     }
 
     #[test]

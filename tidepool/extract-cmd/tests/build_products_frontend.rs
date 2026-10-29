@@ -20,15 +20,7 @@ impl Drop for PersistentOwner {
 fn spawn_persistent_owner(directory: &Path, name: &str, socket: &Path) -> PersistentOwner {
     let frontend = env!("CARGO_BIN_EXE_tidepool-extract");
     let mut command = Command::new(frontend);
-    for key in [
-        "TIDEPOOL_EXTRACT_DAEMON_SOCKET",
-        "TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT",
-        "TIDEPOOL_EXTRACT_NO_DAEMON",
-        "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PID",
-        "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PRODUCER",
-        "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_EPOCH",
-        "TIDEPOOL_OWNED_COMPILER_SERVICE",
-    ] {
+    for key in tidepool_extract_cmd::fresh_compiler_owner_environment_keys() {
         command.env_remove(key);
     }
     command
@@ -261,17 +253,9 @@ fn owned_daemon_publishes_exact_measurement_identity_and_refuses_inherited_coord
     let dir = tempfile::tempdir().unwrap();
     let worker = worker_fixture();
     let frontend = env!("CARGO_BIN_EXE_tidepool-extract");
-    let inherited = [
-        "TIDEPOOL_EXTRACT_DAEMON_SOCKET",
-        "TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT",
-        "TIDEPOOL_EXTRACT_NO_DAEMON",
-        "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PID",
-        "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PRODUCER",
-        "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_EPOCH",
-    ];
     let owned_command = |root: &Path| {
         let mut command = Command::new(frontend);
-        for name in inherited {
+        for name in tidepool_extract_cmd::fresh_compiler_owner_environment_keys() {
             command.env_remove(name);
         }
         command
@@ -384,7 +368,7 @@ fn owned_daemon_publishes_exact_measurement_identity_and_refuses_inherited_coord
         diagnostic.contains("retirement not observed") || diagnostic.contains("service control"),
         "{diagnostic}"
     );
-    for key in inherited {
+    for key in tidepool_extract_cmd::fresh_compiler_owner_environment_keys() {
         let root = dir.path().join(format!("refused-{key}"));
         let snapshot = dir.path().join(format!("refused-{key}.json"));
         let output = invocation(&root, &snapshot, 0)
@@ -492,18 +476,11 @@ fn configured_startup_controls(modes: &[&str], persistent: bool) {
         fs::write(&config_path, &config).unwrap();
         let marker = owner.join("workload-ran");
         let mut command = Command::new(frontend);
-        for key in [
-            "TIDEPOOL_EXTRACT_DAEMON_SOCKET",
-            "TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT",
-            "TIDEPOOL_EXTRACT_NO_DAEMON",
-            "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PID",
-            "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PRODUCER",
-            "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_EPOCH",
-            "TIDEPOOL_OWNED_COMPILER_SERVICE",
+        for key in tidepool_extract_cmd::fresh_compiler_owner_environment_keys().chain([
             "LD_PRELOAD",
             "LD_AUDIT",
             "LD_LIBRARY_PATH",
-        ] {
+        ]) {
             command.env_remove(key);
         }
         command
