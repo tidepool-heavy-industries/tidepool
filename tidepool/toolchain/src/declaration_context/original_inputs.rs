@@ -55,24 +55,6 @@ pub(crate) struct OriginalInputOrigin {
 pub(crate) struct OwnedOriginalInputOrigins(Arc<[OriginalInputOrigin]>);
 
 impl OwnedOriginalInputOrigins {
-    pub(crate) fn from_authenticated_acquisition(
-        origins: Vec<OriginalInputOrigin>,
-    ) -> Result<Self, CompileError> {
-        let mut seen = BTreeSet::new();
-        for origin in &origins {
-            if !origin.path.is_absolute()
-                || origin.bytes == 0
-                || origin.bytes > origin.kind.byte_limit()
-                || !seen.insert((origin.kind, origin.path.clone()))
-            {
-                return Err(CompileError::ExtractFailed(
-                    "invalid acquired original input provenance".into(),
-                ));
-            }
-        }
-        Ok(Self(origins.into()))
-    }
-
     pub(crate) fn origins(&self) -> &[OriginalInputOrigin] {
         &self.0
     }

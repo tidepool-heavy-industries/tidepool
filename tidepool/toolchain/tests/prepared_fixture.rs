@@ -179,10 +179,6 @@ fn build_fixture_exports_complete_target_set_without_inherited_runtime_authority
         .env("TIDEPOOL_COMPILE_CACHE_DIR", &cache)
         .env("TIDEPOOL_BUILD_PRODUCTS_DIR", &cache)
         .env(
-            "TIDEPOOL_COMPILER_MODULES",
-            root.path().join("invalid-runtime-catalog"),
-        )
-        .env(
             "TIDEPOOL_EXTRACT_DAEMON_SOCKET",
             root.path().join("invalid-runtime-daemon"),
         );

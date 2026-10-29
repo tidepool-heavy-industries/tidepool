@@ -10230,19 +10230,6 @@ pub(crate) fn certified_home_requirements(
         .collect())
 }
 
-pub(crate) fn candidate_home_requirements_with_validation(
-    bytes: &[u8],
-    owner: &CachedHomeOwner,
-    validation: &mut PackageInterfaceValidation,
-) -> CertResult<Vec<CachedHomeOwner>> {
-    Ok(
-        verify_home_witness_with_validation(bytes, owner, validation)?
-            .sources
-            .into_values()
-            .collect(),
-    )
-}
-
 pub(crate) fn original_home_requirements_with_validation(
     product: &crate::recovery_artifacts::CertifiedRecoveryProduct,
     validation: &mut PackageInterfaceValidation,

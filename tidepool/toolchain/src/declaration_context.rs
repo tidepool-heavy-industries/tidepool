@@ -18067,7 +18067,6 @@ impl ExactDeclarationContext {
         )
         .map_err(failure)?;
         let mut pending_inputs = BTreeMap::new();
-        let mut acquired_inputs = BTreeMap::new();
         let mut validation = PackageInterfaceValidation::default();
         let mut package_rows = parents
             .iter()
@@ -18165,9 +18164,7 @@ impl ExactDeclarationContext {
                 entry.descriptor.id,
                 RetainedArtifactRow {
                     value_custody: ValueRowCustody::Generic,
-                    owned_inputs: acquired_inputs
-                        .remove(&entry.descriptor.id)
-                        .unwrap_or_default(),
+                    owned_inputs: BTreeMap::new(),
                     _directory: Arc::clone(&directory),
                     interface: artifact.interface,
                     interface_evidence,
