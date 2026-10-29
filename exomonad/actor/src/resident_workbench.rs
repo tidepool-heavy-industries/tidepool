@@ -12056,64 +12056,52 @@ where
         let PreparedCellStep { prefix, item } = &prepared.ready;
         let item = item.clone();
         let prefix = prefix.clone();
-        tracing::info!(target: "exomonad_actor::workbench_phase", phase = "checked_item_admit_started", "workbench phase");
-        let reservation = self
-            .access
-            .with_compiler_machine(context.clone(), move |session, context, _, _| {
-                session.admit_source_mutation(context.placement.lexical_scope)?;
-                session.admit_checked_item(prefix, item).map_err(|error| {
-                    ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
-                })
-            })
-            .await?;
-        tracing::info!(target: "exomonad_actor::workbench_phase", phase = "checked_item_admitted", "workbench phase");
-        if reservation.item().kind()
-            == tidepool_toolchain::checked_cell::CheckedItemKind::Declaration
-        {
-            let binders = reservation.item().binders().to_vec();
-            let prologue_only = reservation.item().source().is_empty();
-            let commit = self
-                .access
-                .with_compiler_machine(context.clone(), move |session, _, _, _| {
-                    session
-                        .adopt_checked_declaration(reservation)
-                        .map_err(|error| {
-                            ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
-                        })
-                })
-                .await?;
-            return Ok(ResidentWorkbenchStep::Committed {
-                output: declaration_receipt(&binders, prologue_only, commit.generation.0),
-                value: None,
-                warnings: Vec::new(),
-                installed_bindings: binders,
-            });
-        }
-        let ready = consume_admitted_cell_item(reservation, &block)?;
-        let ready = match ready {
-            CompiledBlock::Ready(ready) => *ready,
-            CompiledBlock::Rejected(diagnostic) => {
-                return Ok(ResidentWorkbenchStep::Rejected(diagnostic))
-            }
-        };
-        let ReadyBlock {
-            bound,
-            compiled,
-            generation,
-            observation,
-        } = ready;
         self.access
             .with_compiler_machine(context, move |session, context, _, settlement| {
-                begin_ready_bind_in_checkout(
-                    session,
-                    context,
-                    &block,
-                    bound,
-                    compiled,
-                    generation,
-                    observation,
-                    settlement,
-                )
+                session.admit_source_mutation(context.placement.lexical_scope)?;
+                tracing::info!(target: "exomonad_actor::workbench_phase", phase = "checked_item_admit_started", "workbench phase");
+                session
+                    .start_checked_item(prefix, item, |session, reservation| {
+                        tracing::info!(target: "exomonad_actor::workbench_phase", phase = "checked_item_admitted", "workbench phase");
+                        if reservation.item().kind()
+                            == tidepool_toolchain::checked_cell::CheckedItemKind::Declaration
+                        {
+                            let binders = reservation.item().binders().to_vec();
+                            let prologue_only = reservation.item().source().is_empty();
+                            let commit = session
+                                .adopt_checked_declaration(reservation)
+                                .map_err(|error| {
+                                    ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
+                                })?;
+                            return Ok(ResidentWorkbenchStep::Committed {
+                                output: declaration_receipt(&binders, prologue_only, commit.generation.0),
+                                value: None,
+                                warnings: Vec::new(),
+                                installed_bindings: binders,
+                            });
+                        }
+                        let ready = consume_admitted_cell_item(reservation, &block)?;
+                        let ready = match ready {
+                            CompiledBlock::Ready(ready) => *ready,
+                            CompiledBlock::Rejected(diagnostic) => {
+                                return Ok(ResidentWorkbenchStep::Rejected(diagnostic));
+                            }
+                        };
+                        let ReadyBlock { bound, compiled, generation, observation } = ready;
+                        begin_ready_bind_in_checkout(
+                            session,
+                            context,
+                            &block,
+                            bound,
+                            compiled,
+                            generation,
+                            observation,
+                            settlement,
+                        )
+                    })
+                    .map_err(|error| {
+                        ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
+                    })?
             })
             .await
     }
@@ -37509,6 +37497,87 @@ pub(crate) mod request_tests {
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    #[tokio::test]
+    async fn fused_checked_start_keeps_one_checkout_across_adoption_and_native_start() {
+        use tracing_subscriber::prelude::*;
+
+        #[derive(Clone)]
+        struct Probe {
+            machines: Arc<ActorMachineRegistry<frunk::HNil, tidepool_mcp::CapturedOutput>>,
+            session: tidepool_repr::SessionId,
+            seen: Arc<std::sync::atomic::AtomicUsize>,
+            still_running: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Probe {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _context: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                #[derive(Default)]
+                struct Phase(bool);
+                impl tracing::field::Visit for Phase {
+                    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {
+                    }
+                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                        if field.name() == "phase" && value == "checked_item_admitted" {
+                            self.0 = true;
+                        }
+                    }
+                }
+                let mut phase = Phase::default();
+                event.record(&mut phase);
+                if !phase.0 {
+                    return;
+                }
+                self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                match self.machines.checkout_run(self.session) {
+                    Err(tidepool_runtime::session::registry::CheckoutError::Running(id)) => {
+                        assert_eq!(id, self.session);
+                        self.still_running
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(checkout) => drop(checkout),
+                    Err(other) => panic!("unexpected exact start checkout refusal: {other:?}"),
+                }
+            }
+        }
+        with_test_compiler_owner(|client| async move {
+            let (machines, public, source, _root) = actor_registry_fixture();
+            let probe = Probe {
+                machines: machines.clone(), session: public.placement.session,
+                seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                still_running: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            };
+            let subscriber = tracing_subscriber::registry().with(probe.clone());
+            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let mut items_started = 0;
+            for text in [
+                "import qualified Data.Text as T",
+                "type FusedStartMarker = Int",
+                "fusedStartAnswer <- pure (42 :: Int)",
+            ] {
+                let (workbench, context) = ResidentActorWorkbench::new(
+                    machines.clone(), source.clone().bind_preparation(client.clone()), None,
+                ).admit_private_cell_for_test(public.clone()).await.unwrap();
+                let (checked, prepared) = workbench.prepare_cell(context.clone(), text.to_owned()).await.unwrap();
+                assert_eq!(checked.items.len(), 1);
+                let PreparedCell { items, dependencies } = prepared;
+                for (index, item) in items.into_iter().enumerate() {
+                    let step = workbench.begin_prepared_cell_item(context.clone(), ParsedBlock {
+                        ordinal: index + 1, total: checked.items.len(), source: checked.items[index].source.clone(),
+                    }, item).await.unwrap();
+                    assert!(matches!(step, ResidentWorkbenchStep::Committed { .. }));
+                    items_started += 1;
+                    assert_eq!(probe.seen.load(std::sync::atomic::Ordering::SeqCst), items_started);
+                    assert_eq!(probe.still_running.load(std::sync::atomic::Ordering::SeqCst), items_started,
+                        "a real competing checkout must find the same owner Running at every post-reservation seam");
+                }
+                drop(dependencies);
+            }
+        }).await;
     }
 
     /// Two actors preparing cells concurrently, sharing one resident

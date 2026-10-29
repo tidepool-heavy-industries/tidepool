@@ -2182,6 +2182,12 @@ tidepool_buildscript_run(
                     json.dumps(name) + ': "owned-resident"'
                     for name in [
                         "session::turn::tests::cell_program_primary_failure_keeps_its_outer_close_observation",
+                        "session::admission::checked_start_tests::completion_error_and_unwind_fail_reserved_with_another_prefix_holder",
+                        "session::admission::checked_start_tests::callback_error_and_unwind_fail_only_the_original_reserved_item",
+                        "session::admission::checked_start_tests::cancelled_native_start_fails_reserved_and_next_cell_remains_usable",
+                        "session::admission::checked_start_tests::cancelled_declaration_adoption_fails_reserved_without_publication",
+                        "session::admission::checked_start_tests::post_commit_completion_error_preserves_new_prefix_and_authored_progress",
+                        "session::admission::checked_start_tests::normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure",
                         *RUNTIME_CHECKED_CAPTURE_CASES,
                         *RUNTIME_SUPERSEDED_EXECUTION_CASES,
                         *RUNTIME_TYPED_SEGMENT_SEMANTIC_CASES,
@@ -2193,6 +2199,7 @@ tidepool_buildscript_run(
                         "resident_workbench::request_tests::durable_sleep_binding_observes_real_retraction_request_and_clean_end",
                         "resident_workbench::request_tests::tool_installation_preserves_durable_child_private_admission",
                         "resident_workbench::request_tests::actual_publisher_checkout_loss_reaches_reload_as_unconfirmed",
+                        "resident_workbench::request_tests::fused_checked_start_keeps_one_checkout_across_adoption_and_native_start",
                         "request::activation::phase_properties::generated_run_fences_preserve_publication_receipts",
                         "request::activation::phase_properties::request_activation_phase_support_covers_contract_partitions",
                         "resident_actor::activation_publication_tests::durable_cancellation_before_native_claim_preserves_public_owner_and_second_activation",

@@ -17,6 +17,8 @@ use super::{PersistentSession, PublicVisibilitySnapshot, SessionCompileView, Ses
 
 mod scoped_inputs;
 pub(super) use scoped_inputs::{AuthorizedRetainedValue, ScopedResolvedInputs};
+#[cfg(test)]
+mod checked_start_tests;
 
 /// Native execution admission for one originally admitted durable public owner.
 /// The attachment owns its lifetime. A surviving shared run store does not
@@ -2881,6 +2883,56 @@ pub struct RuntimeCheckedItemAdmission {
     ticket: Arc<CheckedItemReservation>,
 }
 
+/// Own the synchronous start obligation, independently of shared item facts.
+pub(super) struct ReservedCheckedItemStart {
+    admission: Option<Arc<RuntimeCheckedItemAdmission>>,
+}
+
+impl ReservedCheckedItemStart {
+    pub(super) fn admission(&self) -> &Arc<RuntimeCheckedItemAdmission> {
+        self.admission
+            .as_ref()
+            .expect("an owned checked item start")
+    }
+
+    fn into_admission(mut self) -> Arc<RuntimeCheckedItemAdmission> {
+        self.admission.take().expect("an owned checked item start")
+    }
+}
+
+impl Drop for ReservedCheckedItemStart {
+    fn drop(&mut self) {
+        let Some(admission) = &self.admission else {
+            return;
+        };
+        let prefix = &admission.prefix;
+        let mut state = prefix.state.lock();
+        if !matches!(&state.phase, CellPhase::Reserved(current)
+            if Arc::ptr_eq(current, &admission.ticket)
+                && Arc::ptr_eq(&current.snapshot, admission.snapshot()))
+        {
+            return;
+        }
+        let mut private = prefix
+            .admission
+            .private_execution()
+            .map(|private| private.state.lock());
+        state.phase = CellPhase::Failed(admission.snapshot().clone());
+        let displaced = private.as_mut().and_then(|private| {
+            matches!(&private.authored,
+                PrivateAuthoredProgram::Active { prefix: active, admission_digest, .. }
+                    if active.ptr_eq(&Arc::downgrade(prefix))
+                        && *admission_digest == prefix.admission.digest())
+            .then(|| std::mem::replace(&mut private.authored, PrivateAuthoredProgram::Failed))
+        });
+        drop(private);
+        drop(state);
+        drop(displaced);
+    }
+}
+
+static_assertions::assert_not_impl_any!(ReservedCheckedItemStart: Clone, Copy);
+
 impl RuntimeCheckedItemAdmission {
     pub fn prefix(&self) -> &Arc<RuntimeCheckedPrefix> {
         &self.prefix
@@ -4768,6 +4820,15 @@ impl PersistentSession {
         prefix: Arc<RuntimeCheckedPrefix>,
         item: tidepool_toolchain::checked_cell::ExactCheckedItem,
     ) -> Result<Arc<RuntimeCheckedItemAdmission>, SessionError> {
+        self.reserve_checked_item_start(prefix, item)
+            .map(ReservedCheckedItemStart::into_admission)
+    }
+
+    pub(super) fn reserve_checked_item_start(
+        &mut self,
+        prefix: Arc<RuntimeCheckedPrefix>,
+        item: tidepool_toolchain::checked_cell::ExactCheckedItem,
+    ) -> Result<ReservedCheckedItemStart, SessionError> {
         prefix.started.checkpoint()?;
         let scope = prefix.admission.scope;
         self.validate_lexical_scope_lease(scope, &prefix.admission._retained_scope)?;
@@ -4778,6 +4839,9 @@ impl PersistentSession {
                 .validate_source_issuer()?;
         }
         let store = self.held_admission_store()?;
+        // Declare the owner before the locks so unwind releases both locks
+        // before exact reservation failure settlement can inspect them.
+        let start;
         let mut state = prefix.state.lock();
         let mut private_state = prefix
             .admission
@@ -4857,6 +4921,9 @@ impl PersistentSession {
             prefix: prefix.clone(),
             ticket: Arc::clone(&reservation),
         });
+        start = ReservedCheckedItemStart {
+            admission: Some(prepared),
+        };
         let admission = store
             .as_ref()
             .map(|store| store.begin_native_transition())
@@ -4892,7 +4959,7 @@ impl PersistentSession {
         drop(private_state);
         drop(state);
         super::complete_native_transition(admission)?;
-        Ok(prepared)
+        Ok(start)
     }
     /// Adopt the compiler-owned original declaration from this same checked
     /// offer. Its reserved identity and bytes are never rendered or recompiled.

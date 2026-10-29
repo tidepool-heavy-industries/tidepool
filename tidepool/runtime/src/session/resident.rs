@@ -5125,6 +5125,19 @@ where
         self.state.admit_checked_item(prefix, item)
     }
 
+    /// Reserve and synchronously adopt or start one checked item on this checkout.
+    /// Failure settlement remains owned until the exact Reserved phase is left.
+    pub fn start_checked_item<R>(
+        &mut self,
+        prefix: Arc<super::RuntimeCheckedPrefix>,
+        item: tidepool_toolchain::checked_cell::ExactCheckedItem,
+        start: impl FnOnce(&mut Self, Arc<super::RuntimeCheckedItemAdmission>) -> R,
+    ) -> Result<R, SessionError> {
+        self.settle_dropped_custody();
+        let reserved = self.state.reserve_checked_item_start(prefix, item)?;
+        Ok(start(self, Arc::clone(reserved.admission())))
+    }
+
     pub fn adopt_checked_declaration(
         &mut self,
         admission: Arc<super::RuntimeCheckedItemAdmission>,

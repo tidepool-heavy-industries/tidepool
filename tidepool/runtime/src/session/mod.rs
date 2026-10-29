@@ -60,11 +60,64 @@ pub use recovery_store::{
 fn complete_native_transition(
     ticket: Option<recovery_store::OwnedTransition>,
 ) -> Result<(), SessionError> {
+    #[cfg(test)]
+    check_native_transition_fault()?;
     ticket
         .map(recovery_store::OwnedTransition::complete_blocking)
         .transpose()
         .map(|_| ())
         .map_err(|error| SessionError::RecoveryStore(Box::new(error)))
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum NativeTransitionTestFault {
+    Refuse,
+    Panic,
+}
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_TRANSITION_FAULT: std::cell::RefCell<Option<(usize, NativeTransitionTestFault)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn check_native_transition_fault() -> Result<(), SessionError> {
+    let fault = NATIVE_TRANSITION_FAULT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_mut() {
+            Some((remaining, _)) if *remaining > 0 => {
+                *remaining -= 1;
+                None
+            }
+            Some(_) => slot.take().map(|(_, fault)| fault),
+            None => None,
+        }
+    });
+    match fault {
+        Some(NativeTransitionTestFault::Panic) => panic!("native transition completion test panic"),
+        Some(NativeTransitionTestFault::Refuse) => Err(SessionError::StaleStagedDeclaration),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+fn with_native_transition_fault<R>(
+    skip: usize,
+    fault: NativeTransitionTestFault,
+    action: impl FnOnce() -> R,
+) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NATIVE_TRANSITION_FAULT.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    NATIVE_TRANSITION_FAULT.with(|slot| {
+        assert!(slot.borrow_mut().replace((skip, fault)).is_none());
+    });
+    let _reset = Reset;
+    action()
 }
 
 pub mod registry;
