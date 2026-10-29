@@ -6,7 +6,7 @@ use super::test_campaign::TestCampaign;
 use async_trait::async_trait;
 use exomonad_actor::{ResidentToolDispatchFuture, ResidentToolEndpoint, ResidentToolError};
 use exomonad_tool::{
-    CustomToolDeclaration, HostedTool, ToolArguments, ToolDeclaration, ToolInvocation, ToolKind,
+    HostedTool, TextToolDeclaration, ToolArguments, ToolDeclaration, ToolInvocation, ToolKind,
 };
 use harness::{
     engine::ResponsesTransport,
@@ -145,6 +145,7 @@ impl ResidentToolEndpoint for GatedEndpoint {
             let result = match invocation.arguments {
                 ToolArguments::Raw(_) => json!("raw final output"),
                 ToolArguments::Structured(_) => json!({"result":"typed final output"}),
+                ToolArguments::InvalidFunction(_) => panic!("malformed input reached handler"),
             };
             settled
                 .send(call_id)
@@ -284,7 +285,8 @@ async fn engine_component_waits_for_raw_and_typed_final_results_before_compactio
                 let (cancel_release_tx, cancel_release_rx) = oneshot::channel();
                 let endpoint = GatedEndpoint {
                     tools: vec![
-                        HostedTool::Custom(CustomToolDeclaration {
+                        HostedTool::Text(TextToolDeclaration {
+                            input_field: "text".into(),
                             name: "raw_hold".into(),
                             description: "Hold a raw call until the test releases it.".into(),
                             schedule: exomonad_tool::ToolScheduling::Concurrent,
@@ -620,7 +622,8 @@ async fn engine_component_failed_compaction_preserves_final_result_and_cleans_ne
                 let (release_tx, release_rx) = oneshot::channel();
                 let (initial_release_tx, initial_release_rx) = oneshot::channel();
                 let endpoint = GatedEndpoint {
-                    tools: vec![HostedTool::Custom(CustomToolDeclaration {
+                    tools: vec![HostedTool::Text(TextToolDeclaration {
+                        input_field: "text".into(),
                         name: "raw_hold".into(),
                         description: "Hold a raw call until the test releases it.".into(),
                         schedule: exomonad_tool::ToolScheduling::Concurrent,

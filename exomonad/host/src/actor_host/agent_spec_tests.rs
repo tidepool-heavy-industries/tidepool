@@ -1123,10 +1123,9 @@ async fn provider_inference_waits_for_after_tool_presentation() {
     provider_delivery_after_presentation(false, DeliveryPresentation::Annotation).await;
 }
 
-/// Asynchronous acknowledgement is independent of presentation; the eventual
-/// completed output carries the hook result, exactly once.
+/// Notebook presentation has the same final-result barrier as a named handler.
 #[tokio::test]
-async fn async_acknowledgement_precedes_hook_and_final_delivery_waits() {
+async fn notebook_inference_waits_for_after_tool_presentation() {
     provider_delivery_after_presentation(true, DeliveryPresentation::Annotation).await;
 }
 
@@ -1147,10 +1146,7 @@ async fn hosted_foreign_pruning_handle_preserves_tool_success_and_original_outpu
     provider_delivery_after_presentation(false, DeliveryPresentation::ForeignHandle).await;
 }
 
-async fn provider_delivery_after_presentation(
-    asynchronous: bool,
-    presentation: DeliveryPresentation,
-) {
+async fn provider_delivery_after_presentation(notebook: bool, presentation: DeliveryPresentation) {
     let pruning = matches!(presentation, DeliveryPresentation::Selection);
     let foreign_handle = matches!(presentation, DeliveryPresentation::ForeignHandle);
     use super::hosted_test_context::HostedTestRuntime;
@@ -1211,8 +1207,8 @@ async fn provider_delivery_after_presentation(
             let mut pending = std::collections::VecDeque::new();
             let first = next_hosted_script_round(&mut requests, &mut pending, &root).await;
             let operation = first.operation("delivery-probe");
-            if asynchronous {
-                first.async_call("delivery-probe", "display (\"keptwhole\" :: Text)");
+            if notebook {
+                first.concurrent_call("delivery-probe", "display (\"keptwhole\" :: Text)");
             } else {
                 first.function(
                     "delivery-probe",
@@ -1220,20 +1216,6 @@ async fn provider_delivery_after_presentation(
                     serde_json::json!({"topic": "anything"}),
                 );
             }
-            let acknowledgement = if asynchronous {
-                let round = next_hosted_script_round(&mut requests, &mut pending, &root).await;
-                assert!(
-                    host.runtime
-                        .store()
-                        .replay_tool_output_operation(&operation)
-                        .unwrap()
-                        .is_none(),
-                    "acknowledgement does not settle the original operation before its hook"
-                );
-                Some(round)
-            } else {
-                None
-            };
             host.while_operation_succeeds(
                 &operation,
                 tokio::time::timeout(Duration::from_secs(120), async {
@@ -1273,11 +1255,6 @@ async fn provider_delivery_after_presentation(
                 matches!(&completed, harness::turn::JobOutput::Completed(Ok(_))),
                 "the exact operation must succeed after its hook: {completed:?}"
             );
-            if let Some(round) = acknowledgement {
-                // The original operation is already complete. One event-based
-                // yield lets the Engine publish its retained output; no timed polling.
-                round.function("delivery-yield", "yield", serde_json::json!({"until":null}));
-            }
             let round = host
                 .while_operation_succeeds(
                     &operation,
@@ -1312,7 +1289,7 @@ async fn provider_delivery_after_presentation(
                     .contains("presentation-finished"),
                 "{canonical}"
             );
-            if !asynchronous {
+            if !notebook {
                 assert_eq!(canonical_receipt["value"], "keptwhole");
             }
             assert!(canonical_receipt.get("afterTool").is_some());
