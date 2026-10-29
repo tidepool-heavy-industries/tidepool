@@ -1460,10 +1460,10 @@ impl HostedTestRuntime {
     }
 
     /// Reopen an already admitted run without reissuing either durable journal.
-    pub(super) async fn start_existing_configured<W: Into<WorkspacePreparation>>(
+    pub(super) async fn start_existing_configured(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut ActorHostConfig),
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
             false,

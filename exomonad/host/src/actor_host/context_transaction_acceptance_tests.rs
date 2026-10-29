@@ -617,7 +617,6 @@ async fn start_with_spec_and_model(
                     .insert("jev-dsl".into(), vec!["core".into()]);
             }
         });
-        test_campaign::commit_workspace(&config.workspace);
     })
     .await
     .unwrap();

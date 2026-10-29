@@ -929,8 +929,6 @@ fn pinned_jev_agent_spec_workspace(config: &mut ActorHostConfig) {
     )
     .unwrap();
     std::fs::write(authored.join("AgentSpec.hs"), AGENT_SPEC_JEV_SPEC_MODULE).unwrap();
-    // `nix flake archive` reads only tracked files, and a child worktree
-    // admission refuses a dirty source repository.
 }
 
 async fn probe_topic(policy: &dyn exomonad_actor::ResidentToolEndpoint, topic: &str) -> String {
@@ -1164,8 +1162,6 @@ fn pinned_watchdog_workspace(config: &mut ActorHostConfig) {
     });
     std::fs::write(authored.join("Project/Tools.hs"), WATCHDOG_TOOLS_MODULE).unwrap();
     std::fs::write(authored.join("AgentSpec.hs"), WATCHDOG_SPEC_MODULE).unwrap();
-    // `nix flake archive` reads only tracked files, and a child worktree
-    // admission refuses a dirty source repository.
 }
 
 fn watchdog_child_script(label: &str) -> String {

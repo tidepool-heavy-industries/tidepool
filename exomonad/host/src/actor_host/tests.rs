@@ -609,7 +609,6 @@ async fn direct_runtime_launch_refuses_invalid_configured_spec_before_ready() {
     let (provider, _requests) = test_campaign::hosted_script_provider();
     let configure = |config: &mut ActorHostConfig, spec: &str| {
         write_bootstrap_workspace(&config.workspace, spec);
-        test_campaign::commit_workspace(&config.workspace);
     };
     let valid =
         hosted_test_context::HostedTestRuntime::start_configured(&settings, &provider, |config| {
