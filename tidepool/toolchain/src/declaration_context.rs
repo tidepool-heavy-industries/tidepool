@@ -28379,12 +28379,11 @@ mod tests {
                     let extended = types
                         .with_host_value_interfaces(&[certificate.clone()])
                         .unwrap();
-                    let (product, interfaces) =
-                        RetainedArtifactMaterialization::capture_checked_value(
-                            extended.compiler_source_support(),
-                            CheckedValueRowSource::Fresh(&certificate),
-                        )
-                        .unwrap();
+                    let (product, _) = RetainedArtifactMaterialization::capture_checked_value(
+                        extended.compiler_source_support(),
+                        CheckedValueRowSource::Fresh(&certificate),
+                    )
+                    .unwrap();
                     assert_eq!(product.dependencies.len(), 2);
                     if let Some(prepared) = &prepared {
                         for (binding, dependency) in &product.dependencies {
@@ -28402,13 +28401,17 @@ mod tests {
                         .row
                         .matches_type_entry(product.leaf.entry())
                         .unwrap());
-                    outputs.push((product, interfaces));
+                    let issued = extended
+                        .compiler_source_support()
+                        .select_value_interface(&certificate)
+                        .unwrap();
+                    outputs.push((product, issued));
                 }
                 assert!(!Arc::ptr_eq(&outputs[0].0.leaf.row, &outputs[1].0.leaf.row));
                 let baseline = ExactDeclarationContext::new(&[], &[], vec![]).unwrap();
                 let inputs = outputs
                     .iter()
-                    .map(|(_, types)| types.compiler_source_support())
+                    .map(|(_, support)| support)
                     .collect::<Vec<_>>();
                 let (joined, owners) = baseline
                     .compiler_source_support()

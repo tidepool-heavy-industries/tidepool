@@ -10615,12 +10615,22 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(physical.test_ownership_shape().1 >= width as usize + 4);
-            let projected = source
-                .selected_interfaces()
-                .unwrap()
-                .type_interfaces_for_owners(vec![added.descriptor.owner.clone()])
+            let projection_observation = HostWorkObservation::new();
+            let projected = projection_observation
+                .scope(|| {
+                    execution
+                        .compiler_source_support()
+                        .selected_interfaces()
+                        .unwrap()
+                        .type_interfaces_for_owners(vec![added.descriptor.owner.clone()])
+                })
                 .unwrap();
-            let other_projected = source
+            let projection_work = projection_observation.snapshot();
+            assert_eq!(projection_work.get(Counter::TypeRowOwnerVisit), 1);
+            assert_eq!(projection_work.get(Counter::TypeRowLookup), 2);
+            assert_eq!(projection_work.get(Counter::ArtifactMetadataRowVisit), 0);
+            let other_projected = execution
+                .compiler_source_support()
                 .selected_interfaces()
                 .unwrap()
                 .type_interfaces_for_owners(vec![another.descriptor.owner.clone()])
@@ -10658,8 +10668,8 @@ mod tests {
                 .unwrap();
             assert_eq!(owners.len(), 3);
             let work = observation.snapshot();
-            assert_eq!(work.get(Counter::TypeRowOwnerVisit), 1);
-            assert_eq!(work.get(Counter::TypeRowLookup), 3);
+            assert_eq!(work.get(Counter::TypeRowOwnerVisit), 2);
+            assert_eq!(work.get(Counter::TypeRowLookup), 4);
             assert_eq!(work.get(Counter::ArtifactMetadataRowVisit), 0);
             assert_eq!(work.get(Counter::CompilerMetadataSnapshot), 0);
             let physical_work = (
