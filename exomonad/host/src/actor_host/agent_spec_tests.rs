@@ -1249,14 +1249,10 @@ async fn provider_delivery_after_presentation(
                 ),
             )
             .unwrap();
-            super::test_campaign::commit_workspace(&config.workspace);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
+            crate::exomonad::edit_fixture_project_config(&config.workspace.join(".exomonad"), |project| {
+                project.launch.embedded = config.embedded.clone();
+            });
+            super::test_campaign::configure_scripted_model_catalog(config);
         },
     )
     .await
