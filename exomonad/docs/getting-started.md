@@ -37,7 +37,7 @@ describes admission and output provisioning.
 git clone --recurse-submodules https://github.com/tidepool-heavy-industries/tidepool.git
 cd tidepool
 # After provisioning this checkout's buck-out mount:
-swarm-build bash scripts/buck2-configure.sh --tests --browser
+swarm-build bash scripts/buck2-configure.sh
 swarm-build just --set native_profile production exomonad-build
 ```
 
@@ -159,7 +159,9 @@ swarm-build just --set native_profile production exomonad-run \
 
 This resolves the pinned sources and typechecks every module the config names.
 It launches no agents and makes no model calls. `--recipes` also runs the
-workspace's own model-free recipe checks, if it declares any.
+workspace's own model-free recipe checks, if it declares any. Each configured
+check must execute at least one counted assertion through `check`, `assertCell`
+or `awaitCell`; a successful generic `assertThat` does not count.
 
 ## `exomonad init`: start a run
 
@@ -395,6 +397,12 @@ full. `EXOMONAD_TRACE=info` leaves content out. The directory is ignored by Git.
 Run startup, restart and stop take a per-run administrative lock. An overlapping operation refuses immediately; the launched host uses its separate lifetime lease.
 
 Use `exomonad restart --run-id <run>` to reopen the same run with its retained source, configuration and runtime products. It verifies and reuses the selected live compiler service. A successor compiler epoch is admitted only after the predecessor has a successful complete retirement receipt. Missing or inaccessible owner evidence, an unexpected endpoint, and unconfirmed compiler-owner loss refuse restart and retain evidence for inspection; automatic recovery from compiler loss is unsupported. `init --recreate` creates a fresh run after orderly retirement of the previous one.
+
+After restart, operator workbench IDs belong to the previous host service and
+cannot be reused. The proxy preserves and refuses its old Pending or Ready
+selection, including with `--fresh`. Use the current socket to create a workbench
+or submit ordinary input to the exact resumed model actor; see
+[operator attachment](operator-http.md).
 
 Use `exomonad stop --run-id <run>` for intentional shutdown. It stops the supervised host, observes physical host lease release, requests STOP for the exact selected compiler epoch, and waits for worker and socket retirement, daemon reap and source settlement before removing tmux. An incomplete cleanup retains the remaining processes and owner evidence. Compiler epoch evidence is selected by `compiler-owner.json` under the run and retained in a fresh `compiler-owners/<UUID>` directory outside the immutable runtime input inventory.
 

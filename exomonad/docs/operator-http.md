@@ -31,11 +31,16 @@ failed Ready write retains that operation for reconciliation on the next call;
 it does not allocate a replacement. `--fresh` first reconciles Pending, confirms
 retirement of the selected session, then issues a new operation. A changed service
 incarnation or malformed/unreadable saved record refuses before provisioning.
-A live legacy `{ "session": "..." }` record migrates by observing that exact
-session in the current service; this is not proof of its historical service.
-A dead legacy record requires explicit reconciliation: use `exomonad operator
---socket PATH list` to inspect current attachments and preserve the saved record
-until selecting or retiring the intended session. Cell submission remains separate:
+After a host restart, the old Pending or Ready record still names the old service;
+`--fresh` also refuses and preserves it. Inspect the current service with
+`exomonad operator --socket CURRENT_SOCKET list`, or create a new independent
+workbench with `exomonad operator --socket CURRENT_SOCKET new`. Submit to that
+returned session through `POST /v1/sessions/{session}/submit` below. Creating a
+workbench does not replace the saved proxy selection. To continue a model actor,
+use `operator input` and `input-status` below with the live run, actor path and
+incarnation. Keep the old proxy record as evidence; no reset or migration is
+performed. Malformed or unreadable records require inspection before reuse.
+Cell submission remains separate:
 an uncertain submit is reported as indeterminate and is never automatically replayed.
 
 `new` prints JSON containing `session` and `socket`. Use the returned ID verbatim.

@@ -422,7 +422,7 @@ async fn resolve_proxy_selection(
         Some(record) => match record.selection {
             ProxySelection::Pending { request } => {
                 if request.service != service {
-                    return Err(service_changed());
+                    return Err(service_changed(run_root));
                 }
                 Some(provision(client, &proxy_json, request, write).await?)
             }
@@ -432,7 +432,7 @@ async fn resolve_proxy_selection(
                 ..
             } => {
                 if saved != service {
-                    return Err(service_changed());
+                    return Err(service_changed(run_root));
                 }
                 Some(session)
             }
@@ -456,8 +456,12 @@ async fn resolve_proxy_selection(
     result
 }
 
-fn service_changed() -> ProxyError {
-    "operator service incarnation changed; saved selection retained. List operators and explicitly reconcile it before provisioning".into()
+fn service_changed(run_root: &Path) -> ProxyError {
+    let socket = run_root.join("operator/operator.sock");
+    format!(
+        "operator service incarnation changed; saved selection retained, including with --fresh. Inspect current workbenches with `exomonad operator --socket {socket} list` or create one with `exomonad operator --socket {socket} new`. Submit cells to that new session through POST /v1/sessions/{{session}}/submit. To resume a model actor, use operator input and input-status with the exact run, actor and incarnation. The saved proxy selection remains unchanged",
+        socket = socket.display()
+    ).into()
 }
 
 async fn begin_provision(
@@ -637,9 +641,11 @@ mod tests {
         );
         let error = run_root_for_session(runs.path(), "missing").unwrap_err();
         assert!(error.to_string().contains("missing"));
-        assert!(error
-            .to_string()
-            .contains(&runs.path().display().to_string()));
+        assert!(
+            error
+                .to_string()
+                .contains(&runs.path().display().to_string())
+        );
     }
 
     #[test]

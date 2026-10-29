@@ -1122,9 +1122,16 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         for name, value in {
             "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
             "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
-            "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_deployment)",
+            "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_service_deployment)/compiler-deployment.json",
+            "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin",
         }.items():
             self.assertEqual(group["resource_env"][name], value)
+        self.assertIn("//build/package:compiler_service_deployment", group["resources"])
+        self.assertNotIn("//build/package:compiler_deployment", group["resources"])
+        self.assertNotIn("//build/package:tidepool_extract_runtime_libraries", group["resources"])
+        for name in ("LD_LIBRARY_PATH", "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES"):
+            self.assertNotIn(name, group["resource_env"])
+        self.assertNotIn("case_compiler_modes", group)
 
     def test_actor_skill_discovery_consumes_the_recorded_workspace_bundle(self):
         actor = self.package('exomonad-actor', 'exomonad/actor', [

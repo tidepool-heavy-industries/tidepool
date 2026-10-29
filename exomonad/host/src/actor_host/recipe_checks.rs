@@ -41,31 +41,7 @@ pub(crate) async fn run(
         let result = driver.execute(&prepared);
         let cleanup = driver.shutdown_session().await;
         #[cfg(test)]
-        if let Some(root) = diagnostics {
-            use super::hosted_test_context::{
-                CleanupOutcome, HostedTestDiagnostics, ScenarioOutcome, ScenarioPhase,
-            };
-            let scenario = match &result {
-                Ok(()) => ScenarioOutcome::Passed,
-                Err(error) => ScenarioOutcome::Failed {
-                    phase: ScenarioPhase::Scenario,
-                    message: error.to_string(),
-                },
-            };
-            let outcome = match &cleanup {
-                Ok(_) => CleanupOutcome::Confirmed,
-                Err(error) => CleanupOutcome::Failed {
-                    message: error.to_string(),
-                },
-            };
-            HostedTestDiagnostics::report_model_free(
-                &root,
-                &scenario,
-                &outcome,
-                Some(format!("{cleanup:?}")),
-            )
-            .map_err(runtime_error)?;
-        }
+        let cleanup_detail = format!("{cleanup:?}");
         let result = result.map_err(|mut error| {
             let mut retained = driver
                 .installations
@@ -77,25 +53,118 @@ pub(crate) async fn run(
                 "\nRetained actor lifecycle after recipe shutdown (includes shutdown retirement):\n{}",
                 retained.join("\n")
             ));
-            Box::new(error) as Box<dyn std::error::Error>
+            error
         });
+        let result = counted_check_outcome(entry, result, driver.assertions.len(), cleanup);
+        #[cfg(test)]
+        if let Some(root) = diagnostics {
+            use super::hosted_test_context::{
+                CleanupOutcome, HostedTestDiagnostics, ScenarioOutcome, ScenarioPhase,
+            };
+            let scenario = match &result {
+                Ok(_) => ScenarioOutcome::Passed,
+                Err(error) if error.primary.is_none() => ScenarioOutcome::Passed,
+                Err(error) => ScenarioOutcome::Failed {
+                    phase: ScenarioPhase::Scenario,
+                    message: error.to_string(),
+                },
+            };
+            let cleanup = result
+                .as_ref()
+                .err()
+                .and_then(|failure| failure.cleanup.as_ref());
+            let outcome = match cleanup {
+                None => CleanupOutcome::Confirmed,
+                Some(error) => CleanupOutcome::Failed {
+                    message: error.to_string(),
+                },
+            };
+            HostedTestDiagnostics::report_model_free(
+                &root,
+                &scenario,
+                &outcome,
+                Some(cleanup_detail),
+            )
+            .map_err(runtime_error)?;
+        }
         driver.installations.clear();
         driver.pending.clear();
-        match (result, cleanup) {
-            (Err(error), Err(cleanup)) => {
-                return Err(runtime_error(format!(
-                    "{error}; resident cleanup also failed: {cleanup}"
-                )));
-            }
-            (Err(error), _) | (_, Err(error)) => return Err(error),
-            (Ok(()), Ok(_)) => {}
-        }
-        println!(
-            "Recipe {entry}: {} assertions passed",
-            driver.assertions.len()
-        );
+        let count = result?;
+        println!("Recipe {entry}: {count} assertions passed");
     }
     Ok(())
+}
+
+/// The configured check boundary owns assertion coverage and retains execution
+/// and cleanup failures independently. Generic preparation and execution remain
+/// valid without assertions.
+#[derive(Debug)]
+enum CheckFailure {
+    NoAssertions { entry: String },
+    Execution(RecipeCompilationFailure),
+}
+
+impl std::fmt::Display for CheckFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoAssertions { entry } => write!(
+                formatter,
+                "recipe {entry} completed without counted assertions; use check, assertCell or awaitCell"
+            ),
+            Self::Execution(error) => error.fmt(formatter),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ConfiguredCheckFailure {
+    primary: Option<CheckFailure>,
+    cleanup: Option<Box<dyn std::error::Error>>,
+}
+
+impl std::fmt::Display for ConfiguredCheckFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(primary) = &self.primary {
+            primary.fmt(formatter)?;
+            if self.cleanup.is_some() {
+                formatter.write_str("; ")?;
+            }
+        }
+        if let Some(cleanup) = &self.cleanup {
+            write!(formatter, "resident cleanup failed: {cleanup}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfiguredCheckFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.primary {
+            Some(CheckFailure::Execution(error)) => Some(error),
+            _ => self.cleanup.as_deref(),
+        }
+    }
+}
+
+fn counted_check_outcome<T>(
+    entry: &str,
+    execution: std::result::Result<(), RecipeCompilationFailure>,
+    assertions: usize,
+    cleanup: Result<T>,
+) -> std::result::Result<usize, ConfiguredCheckFailure> {
+    let primary = match execution {
+        Err(error) => Some(CheckFailure::Execution(error)),
+        Ok(()) if assertions == 0 => Some(CheckFailure::NoAssertions {
+            entry: entry.into(),
+        }),
+        Ok(()) => None,
+    };
+    let cleanup = cleanup.err();
+    if primary.is_some() || cleanup.is_some() {
+        Err(ConfiguredCheckFailure { primary, cleanup })
+    } else {
+        Ok(assertions)
+    }
 }
 
 /// Render a recipe's compile failure with the same per-diagnostic text a
@@ -559,7 +628,9 @@ impl Driver {
             }
             (Ok(()), Ok(()))
                 if !outcomes.is_empty()
-                    && outcomes.iter().all(exomonad_actor::ForestRootShutdown::is_confirmed) =>
+                    && outcomes
+                        .iter()
+                        .all(exomonad_actor::ForestRootShutdown::is_confirmed) =>
             {
                 Ok(outcomes)
             }
@@ -1059,9 +1130,11 @@ mod tests {
                 assert_eq!(executed, confirmed && !refuses);
                 assert_eq!(result.is_ok(), confirmed && !refuses);
                 if !confirmed {
-                    assert!(result
-                        .unwrap_err()
-                        .is::<super::super::PreparationCleanupUnconfirmed<i32>>());
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .is::<super::super::PreparationCleanupUnconfirmed<i32>>()
+                    );
                 }
             }
         }
@@ -1129,11 +1202,13 @@ mod tests {
             &selected,
         )
         .unwrap();
-        assert!(prepared
-            .artifacts
-            .artifacts()
-            .targets
-            .contains_key(tidepool_runtime::session::PREPARED_SCAFFOLD_TARGET));
+        assert!(
+            prepared
+                .artifacts
+                .artifacts()
+                .targets
+                .contains_key(tidepool_runtime::session::PREPARED_SCAFFOLD_TARGET)
+        );
         assert!(!prepared.artifacts.artifacts().warnings.has_io);
     }
 
@@ -1313,6 +1388,127 @@ mod tests {
             std::io::ErrorKind::NotFound,
             "an explicit frozen selection cannot fall back to ambient tools"
         );
+    }
+
+    #[test]
+    fn counted_check_preserves_zero_coverage_and_cleanup_causes() {
+        let failure = counted_check_outcome::<()>(
+            "Project.Checks.empty",
+            Ok(()),
+            0,
+            Err(runtime_error("cleanup sentinel")),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            failure.primary,
+            Some(CheckFailure::NoAssertions { .. })
+        ));
+        assert_eq!(failure.cleanup.unwrap().to_string(), "cleanup sentinel");
+        assert_eq!(
+            counted_check_outcome("counted", Ok(()), 2, Ok(())).unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn counted_check_keeps_failed_execution_primary_before_cleanup() {
+        let original = RecipeCompilationFailure {
+            error: tidepool_runtime::RuntimeError::Jit(EffectError::Handler(
+                "assertion sentinel".into(),
+            )),
+            detail: "original failed assertion".into(),
+        };
+        let failure = counted_check_outcome::<()>(
+            "failed",
+            Err(original),
+            0,
+            Err(runtime_error("cleanup sentinel")),
+        )
+        .unwrap_err();
+        let Some(CheckFailure::Execution(original)) = &failure.primary else {
+            panic!("failed execution must not become NoAssertions");
+        };
+        assert!(matches!(&original.error,
+            tidepool_runtime::RuntimeError::Jit(EffectError::Handler(detail)) if detail == "assertion sentinel"));
+        assert_eq!(
+            failure.cleanup.as_ref().unwrap().to_string(),
+            "cleanup sentinel"
+        );
+        assert_eq!(
+            std::error::Error::source(&failure).unwrap().to_string(),
+            "original failed assertion"
+        );
+        assert!(failure.to_string().contains("cleanup sentinel"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn configured_checks_require_counted_assertions_after_confirmed_cleanup() {
+        let workspace = tempfile::tempdir().unwrap();
+        crate::exomonad::workspace::copy_authored(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../exomonad/examples/workspace"),
+            workspace.path(),
+        )
+        .unwrap();
+        let authored = workspace.path().join(".exomonad");
+        std::fs::write(
+            authored.join("Project/AssertionCoverage.hs"),
+            include_str!("fixtures/recipe_assertion_coverage.hs"),
+        )
+        .unwrap();
+        crate::exomonad::edit_fixture_project_config(&authored, |project| {
+            project.haskell.modules = vec!["Project.AssertionCoverage".into()];
+            project.haskell.checks = vec!["Project.AssertionCoverage.empty".into()];
+        });
+        let selection = tempfile::tempdir().unwrap();
+        let selected = FrozenWorkspace::capture(workspace.path(), selection.path()).unwrap();
+        // Source capture and preparation do not require runtime assertions.
+        let refusal = run(workspace.path(), &selected, None).await.unwrap_err();
+        let refusal = refusal.downcast_ref::<ConfiguredCheckFailure>().unwrap();
+        assert!(matches!(
+            refusal.primary,
+            Some(CheckFailure::NoAssertions { .. })
+        ));
+        assert!(
+            refusal.cleanup.is_none(),
+            "real shutdown must be confirmed: {refusal}"
+        );
+
+        for (name, expected) in [("generic", 0), ("counted", 2), ("failed", 0)] {
+            let entry = format!("Project.AssertionCoverage.{name}");
+            let prepared =
+                tokio::task::block_in_place(|| prepare_recipe(&entry, &selected)).unwrap();
+            let mut driver = Driver::start(workspace.path(), selected.clone())
+                .await
+                .unwrap();
+            let execution = driver.execute(&prepared);
+            assert_eq!(driver.assertions.len(), expected);
+            let cleanup = driver.shutdown_session().await.unwrap();
+            assert!(!cleanup.is_empty());
+            assert!(
+                cleanup
+                    .iter()
+                    .all(exomonad_actor::ForestRootShutdown::is_confirmed)
+            );
+            assert!(driver.session.is_none());
+            let outcome =
+                counted_check_outcome(&entry, execution, driver.assertions.len(), Ok(cleanup));
+            match name {
+                "generic" => assert!(matches!(
+                    outcome.unwrap_err().primary,
+                    Some(CheckFailure::NoAssertions { .. })
+                )),
+                "counted" => assert_eq!(outcome.unwrap(), 2),
+                "failed" => {
+                    let failure = outcome.unwrap_err();
+                    assert!(matches!(failure.primary, Some(CheckFailure::Execution(_))));
+                    assert!(
+                        failure.to_string().contains("original failed assertion"),
+                        "{failure}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]

@@ -2806,6 +2806,8 @@ tidepool_buildscript_run(
     for target in selected_tests:
         deps = dev_deps + ([":" + libraries[0]["name"]] if libraries else [])
         inputs = test_runtime_inputs(package_name, target["name"])
+        if package_name == "exomonad-host" and target["name"] == "exomonad_workspace_check":
+            inputs = compiler_service_test_inputs(package_name, target["name"], unit=False)
         if package_name == "tidepool-runtime" and target["name"] == "session":
             inputs = compiler_service_test_inputs(package_name, target["name"], mixed=True, unit=False)
         extra = runtime_arguments(inputs)

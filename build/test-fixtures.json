@@ -280,6 +280,7 @@
     "exomonad/host/src/actor_host/fixtures/persona_snapshot_refusals.hs",
     "exomonad/host/src/actor_host/fixtures/project/Types.hs",
     "exomonad/host/src/actor_host/fixtures/project/Work.hs",
+    "exomonad/host/src/actor_host/fixtures/recipe_assertion_coverage.hs",
     "exomonad/host/src/actor_host/fixtures/recipe_decision_consumer_stale_question.hs",
     "exomonad/host/src/actor_host/fixtures/recipe_fresh_original_epoch.hs",
     "exomonad/host/src/actor_host/fixtures/recipe_unbound_restart.hs",
