@@ -1852,8 +1852,7 @@ mod tests {
             first.injected_module_names(),
             second.injected_module_names()
         );
-        let inputs =
-            AdmittedInspectionInputs::capture(first.clone(), Vec::new(), Default::default());
+        let inputs = AdmittedInspectionInputs::capture(first.clone(), Vec::new());
         let injected = first.injected_module_names();
         let request = || InspectionRequest {
             exact_context: first.exact_compile_context(),
@@ -1906,7 +1905,7 @@ mod tests {
         assert!(view.reachable_values().is_empty());
         let values = session.capture_value_interfaces(&view).unwrap();
         assert!(values.is_empty());
-        let inputs = AdmittedInspectionInputs::capture(view.clone(), values, Default::default());
+        let inputs = AdmittedInspectionInputs::capture(view.clone(), values);
         let queries = [InspectionQuery::TypeSearch("Int -> Int".into())];
         let results = tidepool_testing::with_settlement(|settlement| {
             run_admitted_inspections(
