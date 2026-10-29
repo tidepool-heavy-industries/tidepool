@@ -1,9 +1,10 @@
 # Subtask 2.3.2 — Preserve checkout ownership and exact core cleanup
 
 Status: OwnedCheckout and canonical actor registry are joined. Registry's six
-joined controls passed; final manifest/review remains pending. Realm reconciliation
-candidate 95517d0e6b is independently accepted and joined at 6150ff83c6;
-joined execution remains pending.
+joined controls and closeout are independently accepted at e1df9c988a. Realm
+candidate 95517d0e6b joined at 6150ff83c6; its realm/resuspension cases and eight D1
+cases pass at joined 84ded634c9, alongside five target compilations. These bounded
+passes do not accept the pending implementation candidates.
 Exact artifacts and limitations live in the [checkpoint](../../../wave-1-checkpoint.md).
 Parent: [Task 2.3](../TASK.md).
 
@@ -25,16 +26,33 @@ claims. Preserve lazy admission, context settlement before close sink, uncertain
 source retention and exact source issuer/epoch. No mirrored counters, speculative
 ledger or generic drain scheduler is released. HOST and C1 evidence remain bounded.
 
-## Accepted realm candidate and integration gate
+## Bounded realm joined acceptance
 
 Candidate 95517d0e6b44a55adff77b339d215b2b17cf094a repairs existing close_realm metadata
 reconciliation. Partition all parked metadata against surviving native frame IDs
 before callbacks, then preserve per-record notify-before-Drop order. Panic cannot
 leave dead-frame metadata discoverable or issue a successful cleanup receipt.
 Retain genuine first-observer-panic, sibling, normal ordering and resuspension
-controls and their matched baseline/mutant failures. The candidate is joined at 6150ff83c6; candidate acceptance is not joined
-execution acceptance. Run the bounded actual consumers before recording that
-stronger claim; do not infer source-writer safety or full placement disposal.
+controls and their matched baseline/mutant failures. The candidate is joined at
+6150ff83c6. Realm/resuspension consumers passed at
+84ded634c9; the realm diagnostic capture remains incomplete, while required case
+output and cleanup are retained. Do not infer source-writer safety or full
+placement disposal from this bounded joined gate.
+
+## Released canonical physical abort result
+
+Delete the abort string adapter and migrate all callers to the canonical physical
+Result. Successful physical abort must not be encoded as a synthetic handler-error
+string, nor inferred by re-querying frame absence after a potentially failed abort.
+Retain validate-before-consume, exact owner checks, checked reconciliation and
+required custody drain under their actual owners. Rendering a caller-facing abort
+reason is presentation and cannot drive cleanup policy.
+
+Sweep runtime, actor, host/test callers and remove the obsolete adapter; no renamed
+compatibility route. Test physical success, genuine physical failure, stale/foreign
+refusal and sibling preservation, plus propagation through the actor cleanup
+consumer. Refusal/failure cannot be laundered into success by an empty parked list.
+This lane does not itself qualify exact frame enrollment or autonomous cleanup.
 
 ## Bounded pending HOST closure and exact parked authority
 

@@ -22,8 +22,11 @@ finalization and completion transfer. Shared resource references remain shared
 where needed; their final Arc drop must not decide task abandonment. Keep the
 existing serial behavior box rather than adding a generic parallel turn guard.
 
-Private enrollment occurs inside the owning machine checkout before the operation
-can escape. The closure cut precedes retirement of exact pending HOST obligations.
+Issuance and private enrollment are atomic inside the owning machine checkout
+before the operation can escape. Notebook admission uses the current InvocationWork
+phase; the interactive activation issuer's RetainedActorExit permit contract remains
+under review in Task 2.2. A boolean claim is not permission for native work under
+the shutdown lock. The closure cut precedes retirement of exact pending HOST obligations.
 A late blocking completion must enroll into the same closed owner or return its
 exact payload to a real recipient; it cannot silently become unowned. The gate
 must name that issuer, payload, surviving recipient, normal disarm, progress and

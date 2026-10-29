@@ -10,7 +10,9 @@ facts. Preserve committed and Unknown operation receipts through post-publicatio
 loss; an empty receipt or returned Ok is not physical cleanup.
 
 The existing failure consumer owns current-unit operations, output, bindings and
-actual cause. It must issue a Stopped receipt for output-only cancellation and
+actual issued WorkbenchCancellationCause via InvocationCancelled(Cause), with the
+existing Unknown only for unavailable attribution. It must issue a Stopped receipt
+for output-only cancellation and
 skip trailing work/after_tool. Ordinary settled failure permits a next cell. If the
 native machine is unsafe, report the explicit same-durable-run restart requirement
 without uncertain effect replay.
@@ -25,3 +27,10 @@ Test actual output-only and mixed-effect cancellation, post-publication loss,
 callback-after-failed-suffix, successful next cell and unsafe-native refusal. Keep
 proof-authenticated supersession separate. Runtime settlement-error output needs
 its own typed carrier review rather than an invented successful terminal result.
+
+The released failure-facts lane belongs to the parent task: one implementation and
+a full runtime/actor consumer migration. Preserve primary cause versus aggregate
+cleanup failure, machine disposition and fallback authority. Remove parallel
+classifiers/adapters; neither a cleanup failure nor an error string authorizes a
+fallback. Runtime settlement-error output remains explicitly open until its typed
+carrier reaches the actual terminal consumer.

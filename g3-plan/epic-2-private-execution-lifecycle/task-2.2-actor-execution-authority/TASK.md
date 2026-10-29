@@ -34,10 +34,12 @@ Fusion removes the inter-checkout race, not every post-issuance refusal.
 
 Use workbench_failure_from_active_unit to preserve current operations, effect
 output and recovered bindings exactly once. Output-only cancellation needs a real
-Stopped receipt rather than empty NotRun. Preserve the actual optional cause:
-Some carries the owning control's issued cause and None means unavailable. Do not
-synthesize an Unknown fallback or add another cancellation-cause enum. Preserve
-unrelated errors instead of mapping them to cancellation.
+Stopped receipt rather than empty NotRun. Preserve the actual issued
+WorkbenchCancellationCause in InvocationCancelled(Cause). Unknown is an existing
+variant for unavailable attribution; it must not replace a known issued cause.
+Do not invent another enum or prescribe an optional None carrier. Preserve
+unrelated errors instead of mapping them to cancellation. The candidate carrier
+migration remains pending acceptance; this is not a claim that it is joined.
 Cooperative RequestCancelled acknowledgment is not the abandonment terminal.
 
 A settled ordinary failure/cancellation must permit the next cell. It must not
@@ -50,6 +52,24 @@ actual typed carrier and actor receiver must be reviewed before implementation.
 Actor receipt repair cannot recover output already dropped in runtime. Preserve
 the true cause, native disposition and partial evidence; never forge success.
 
+## Released failure-facts consolidation
+
+One owning failure-facts implementation must serve the full runtime/actor consumer
+sweep. Keep the primary operation cause separate from aggregate cleanup failure,
+physical machine disposition, output/partial effects and fallback authority.
+Nested cleanup errors must not overwrite the primary failure or turn a refused
+fallback into permission. Derive policy from typed facts at the owning boundary,
+not independent recursive matches, rendered strings or a second classifier.
+
+The approved lane migrates every production runtime/actor consumer, not only the
+first failing fixture. Remove duplicate fact derivation and obsolete adapters once
+callers use the canonical facts. Preserve operation error versus cleanup error,
+usable versus unsafe machine, and actual issuer authority for fallback. Test
+ordinary failure plus cleanup failure, nested aggregate failure, unavailable
+attribution, physical abort failure, and a denied fallback that must stay denied.
+The runtime ticket.settle output-loss carrier remains an open obligation in that
+consumer sweep; actor cancellation output repair alone does not settle it.
+
 ## Bounded notebook closure and first-interface gate
 
 Extend existing InvocationWork and preserve the original PublicationDecision as
@@ -58,8 +78,10 @@ in canonical ActorMachineRegistry: exact admission, original decision, continuat
 custody/status. Bind the original PublicationDecision at slot birth, before the
 slot or its work can escape; late lookup or a new decision cannot substitute for
 that identity. The leaf carries no upward actor/runner/workbench references. Enroll
-that same slot inside the issuing checkout, including a partial-birth guard; do
-not create a second actor-local native queue after issuance.
+that same slot atomically with issuance inside the owning checkout, including a
+partial-birth guard; do not create a second actor-local native queue after issuance.
+The notebook issuer currently orders this through InvocationWork's phase. Refusal
+must leave no issued-but-unenrolled payload and preserve the actual failed result.
 
 The task owns an affine zero-hole closure obligation through its actual task,
 finalization and completion transfer. Existing InvocationWork phase closes new
@@ -89,6 +111,18 @@ not settle issued work; a refusal must not fabricate success or silently lose it
 These are first-interface gates before broad migration, not executed acceptance.
 Preserve separate source/callback/compiler/machine lifetimes throughout.
 No generic orphan queue, retry service or actor-wide recovery framework is released.
+
+### Interactive activation issuer: permit contract under review
+
+Issue-and-enroll must also account for the real interactive activation issuer.
+Its existing RetainedActorExit claim boundary is distinct from notebook
+InvocationWork. Specify the actual permit, enrollment and refusal transfer before
+calling this issuer covered. claim_before_shutdown only orders a synchronous
+control claim against retirement; its callback may not run native work under the
+shutdown lock. Native issuance begins after that lock is released and therefore
+needs an explicit permit/settlement contract, not a long critical section or a
+fresh lookup after issuance. This contract remains under review; notebook progress
+is not acceptance of the second issuer and no new general framework is authorized.
 
 ## Closure and native-fault policy
 

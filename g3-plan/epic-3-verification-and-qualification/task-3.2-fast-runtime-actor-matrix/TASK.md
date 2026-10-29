@@ -17,7 +17,7 @@ smallest missing history rather than a second lifecycle simulator.
 | Helpers and typed requests | Start, typed request/reply and finish settle through their actual owners; parent completion does not prematurely free a still-legitimate helper/callback |
 | Bounded reload and refusal | Source reload succeeds within its supported contract; invalid reload refuses without partial publication, trailing work or loss of usable prior state |
 | AgentSpec replacement | Equal-surface ReplaceSpec remains usable; incompatible surface refuses. This is distinct from deleted replaceActor/R.replace |
-| Cancellation evidence | Output-only and mixed-effect cancellation preserve output, operations, bindings and the actual optional cause (None when unavailable); no trailing item/after_tool; once settled, next cell succeeds |
+| Cancellation evidence | Output-only and mixed-effect cancellation preserve output, operations, bindings and the actual issued cancellation cause (existing Unknown only when unavailable); no trailing item/after_tool; once settled, next cell succeeds |
 | Fused start | Exact Reserved owner covers pre-return/post-issuance failure with a sibling prefix retained; post-commit error preserves committed progress; ordinary declarations/values still start |
 | Zero-hole loss and late enrollment | Dropping before first park/after last resume closes the actual owner; late blocking completion joins/refuses without losing its exact payload |
 | Pending HOST | Private enrollment occurs inside checkout; closure precedes exact pending retirement; failed acceptance/refusal retains real custody and cannot be hidden by later reconciliation |
@@ -28,6 +28,9 @@ smallest missing history rather than a second lifecycle simulator.
 | Observer independence | Inspect raw state before another checkout/getter can clean it; realm first-callback panic leaves native/resident metadata coherent and preserves sibling ownership |
 | Handler failure | A record handler failure retires the affected actor and settles pending requests/finish honestly; no paused repair or seamless replacement route remains |
 | Native fault and restart | Unsafe native state refuses continuation; explicit restart of the same durable run preserves committed outcomes and refuses uncertain-effect replay |
+| Canonical abort result | Physical success/failure reaches every caller without synthetic handler-error strings or absence-based success; preserve stale/foreign refusal and sibling state |
+| Failure facts | One implementation preserves primary versus aggregate cleanup cause, native disposition and fallback authority across all runtime/actor consumers; denied fallback stays denied |
+| Atomic issuance/enrollment | Notebook phase orders issue plus enroll inside checkout; refusal leaves no issued-but-unenrolled payload. Interactive activation must prove its actual RetainedActorExit permit without native work under claim_before_shutdown's lock |
 | Normal shutdown reporting | Typed forest observations preserve original run/application owning errors for finished/unfinished applications; clean success remains clean |
 
 Lifecycle-dependent histories verify the bounded notebook-only graph released in

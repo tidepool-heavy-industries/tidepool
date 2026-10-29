@@ -59,6 +59,13 @@ The CLI destroys Tokio before main reports: no returned error promises asynchron
 progress afterward, but that fact does not authorize deleting existing production
 or library-caller custody.
 
+## Released abort-result migration
+
+[Subtask 2.3.2](subtask-2.3.2-cleanup-drain/SUBTASK.md) owns deletion of the abort
+string adapter and migration of every caller to the canonical physical Result.
+It must preserve genuine refusal/failure rather than infer success from frame
+absence. This explicit lane remains pending implementation acceptance.
+
 ## Bounded notebook closure boundary
 
 [2.3.1](subtask-2.3.1-guard-and-registrations/SUBTASK.md) owns the bounded affine

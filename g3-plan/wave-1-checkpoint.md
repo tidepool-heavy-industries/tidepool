@@ -10,20 +10,24 @@ core itself is not yet qualified.
 
 Integration: `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`, branch
 `integration/g2-domain-runtime-20261023`, HEAD
-`88d7ea1f91b514c5cb58b00d6d448b0752a72e69` after root-helper deletion and typed normal-shutdown joins.
+`84ded634c9ecb089baba6202513aa587297b3388`. The source/build hold is released after all joined runs settled
+and exact product capture completed; current implementation candidates remain pending.
 The documentation reconciliation preserves the prior WIP and protected Argon audit.
 A scope/release decision is not implementation or execution acceptance.
 
 | Active lane | Exact state | Remaining gate |
 |---|---|---|
 | Fused checked-item start | WIP released; one checkout and runtime exact Reserved failure ownership | First interface/candidate review, affected consumers, then joined histories; post-commit error must not rewind progress |
-| Cancellation cause/output | Actor evidence repair released | Output-only/mixed effects, optional issued cause (None when unavailable), no trailing/after_tool and successful next cell; runtime ticket.settle output-loss carrier remains open |
-| Root-helper deletion and typed normal shutdown | Independently accepted candidate b6d76bbfcc64a8c2e8112dfb7a5fdd85d4cf0a50 joined as 519e323787 (helper deletion) and 88d7ea1f91 (typed normal reporting) | Candidate 8/8 component cases pass; actor/host/CLI and cfg(test) consumers compile. Joined current checks pending; no all-exit/cancellation or physical-cleanup claim |
+| Cancellation cause/output | Actor evidence repair released | Candidate InvocationCancelled(Cause) preserves the actual issued WorkbenchCancellationCause; existing Unknown only for unavailable attribution. No trailing/after_tool; next-cell control required; runtime ticket.settle output-loss carrier remains open |
+| Root-helper deletion and typed normal shutdown | Independently accepted candidate b6d76bbfcc64a8c2e8112dfb7a5fdd85d4cf0a50 joined as 519e323787 (helper deletion) and 88d7ea1f91 (typed normal reporting) | Candidate 8/8 component cases pass; the eight D1 cases also pass at joined 84ded634c9 with five affected target compilations. No all-exit/cancellation or physical-cleanup claim |
 | Stateful replacement deletion | Full deletion approved | Remove replaceActor/R.replace and paused record-handler repair through actual generated/authored/production consumers; handler failure retires actor; preserve reload and equal-surface ReplaceSpec |
 | Notebook-only closure | Released after joint source audit; worker simplify_private_lifecycle at base 6150ff83c6 | First-interface/root review before broad migration; original decision bound at birth, terminal frozen-intent extraction, issued-work refusal, native leaf slot/partial birth, late enrollment and exact pending HOST/native-fault controls; acceptance unproven |
-| Realm reconciliation | Candidate 95517d0e6b44a55adff77b339d215b2b17cf094a independently accepted, joined at 6150ff83c6 | Candidate 2 executed cases/two realm histories and matched baseline/mutant controls retained; joined execution pending |
-| Canonical actor registry | Joined e1df9c988aa8e3966592c131da155b4484b7cf0e; six joined controls passed before pause | Final joined manifest/review pending; no source-aware final-removal acceptance |
+| Realm reconciliation | Candidate 95517d0e6b44a55adff77b339d215b2b17cf094a independently accepted, joined at 6150ff83c6 | Realm plus resuspension execute 2/2 at joined 84ded634c9; realm case contains two histories. Realm diagnostic limit retained; no placement or physical-disposal qualification |
+| Canonical actor registry | Joined e1df9c988aa8e3966592c131da155b4484b7cf0e; six joined controls and closeout independently accepted | Exact-e1df bounded evidence only; directory resource hashes remain incomplete, no later-HEAD or final-removal acceptance |
 | OwnedCheckout | Joined 8122ecd0aa, independently accepted 59/59 bounded passes | Preserve exact scope; not full lifecycle/native removal acceptance |
+| Canonical physical abort Result | Explicitly approved deletion lane; implementation candidate pending | Delete string adapter and migrate all callers; genuine physical refusal/failure must remain visible |
+| One failure-facts implementation | Explicitly approved runtime/actor consumer sweep; candidate pending | Preserve primary versus aggregate cleanup failure, disposition and fallback authority; remove duplicate classifiers/adapters |
+| Atomic issue and enroll | Approved owning-checkout lane using current notebook InvocationWork phase | Interactive activation's existing RetainedActorExit boundary needs an actual permit contract; claim_before_shutdown forbids native work under its lock; that contract remains under review |
 | Core release qualification | Not accepted | Same-SHA production matrix, scoped adversarial joined audit, existing frozen qualifier and actual bounded live Persona |
 
 Shared-machine mode remains the production default. Dedicated capability comparison
@@ -45,15 +49,27 @@ nine independently hashed restored products and diagnostic limits. Compiler/proc
 cleanup is confirmed there; full placement, future source-writer safety and physical
 cleanup receipts are unqualified. The
 [registry joined run directory](/srv/swarm/evidence/inanna/g3-actor-registry-owner-20261028/joined-e1df9c988a)
-retains actual run/case artifacts; six passes do not substitute for its pending
-final manifest and independent joined review.
+retains actual run/case artifacts. Its [independent exact-e1df closeout review](/srv/swarm/evidence/inanna/g3-actor-registry-owner-20261028/joined-e1df9c988a/independent-review.md)
+accepts six joined controls and actor-test compilation, rehashing the sealed
+closeout. Five owned cases confirm compiler cleanup and all six confirm process
+cleanup; the direct case remains compiler-not_observed. Directory resource hashes
+remain incomplete, and this evidence does not qualify a later integration revision.
 
 [C/D1 exact candidate acceptance](/srv/swarm/evidence/inanna/g3-shutdown-observation-20261028/review/FINAL-b6d76bbf.md)
 records eight executed host component cases at b6d76bbfcc64a8c2e8112dfb7a5fdd85d4cf0a50
 and actor/host/CLI cfg(test) compilation. Each case confirms process cleanup;
 hosted/compiler cleanup is not_observed, not confirmed. The listing observer timeout
 is excluded from passing evidence. The two production joins preserve D1 normal-
-shutdown-only scope; their current joined execution remains pending.
+shutdown-only scope. Their eight component cases also passed on joined 84ded634c9.
+
+[Joined 84ded acceptance](/srv/swarm/evidence/inanna/g3-core-joined-84ded634c9-20261028/acceptance.json)
+records five compiled targets, ten retained products and 10/10 executed cases:
+one realm case with two histories, one resuspension case and eight shutdown cases.
+All ten confirm process cleanup; the two compiler-backed cases confirm compiler
+cleanup and the eight shutdown components report not_observed. The realm diagnostic
+capture remains incomplete (scratch_without_capture_marker_count=2); complete
+stdout/stderr and required cleanup are retained. This is bounded joined verification,
+not a hosted bundle, final-removal or new implementation-candidate acceptance.
 
 ## Retained acceptance history
 
@@ -90,7 +106,7 @@ separate below.
 | Public/private HOST custody sum | `1b386ecb5e`, `c71355651c` | Candidate actor/host consumers compile and 14 distinct native cases plus public default replay pass. Joined public/private controls pass 2/2 with declared owned-resident defaults and confirmed compiler/process cleanup; exact patch/artifacts independently accepted. Initial mixed ignored/nonignored selection refused before execution and is excluded. No autonomous lifecycle or removal claim |
 | Common admitted source-action custody | `405428318c76042d9f1ba4a793fdc9d1e3f1f2b3` | Candidate five targets compile; 19/21 controls pass, with two failures reproduced on baseline products. New lazy-admission control kills the compiled eager mutant. Joined delta-refusal, uncertain-token settlement, pure continuation and actual compiler close/sink controls pass 4/4; exact composition/artifacts independently accepted. One actual compiler cleanup confirmed; three compiler-free controls correctly report not_observed. Ledger, wake, complete continuation and removal qualification remain open |
 | Owned detached checkout | `e0085780c2`, `7ca69910a5`, `8122ecd0aa` | Reviewed foundation, fixture sequencing and declared publisher compiler mode joined. Actual joined registry 53, machine-turn 4, publisher loss 1 and runtime session 1 pass: 59/59, all process cleanup confirmed, publisher compiler cleanup confirmed. Independent source composition and complete execution/artifact receipts accepted. Candidate's diagnosed fixture/mode failures and negative controls remain separately retained. No final-removal or whole-lifecycle claim |
-| Canonical actor registry | `e1df9c988aa8e3966592c131da155b4484b7cf0e` | Candidate `f0eabbf728` independently accepted: owning actor/host compilation and 23 distinct controls pass (18 defaults plus notebook 5); three matched old-map controls fail as intended. Joined source composition clear and all existing compiler-mode declarations preserved; six joined checks passed before pause; final joined manifest/review pending. One notebook diagnostic timing detail is truncated while actual execution and cleanup evidence are complete; no timing or source-aware removal claim |
+| Canonical actor registry | `e1df9c988aa8e3966592c131da155b4484b7cf0e` | Candidate `f0eabbf728` independently accepted: owning actor/host compilation and 23 distinct controls pass (18 defaults plus notebook 5); three matched old-map controls fail as intended. Joined source composition clear and all existing compiler-mode declarations preserved; six joined checks and sealed closeout independently accepted at exact e1df; directory resource hashes incomplete and no later-HEAD qualification. One notebook diagnostic timing detail is truncated while actual execution and cleanup evidence are complete; no timing or source-aware removal claim |
 
 Counts belong to those exact checkpoints, not a single accumulated release run.
 An earlier campaign retains one failed activation setup invocation using direct
