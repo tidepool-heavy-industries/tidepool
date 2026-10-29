@@ -411,10 +411,15 @@ fn configured_persistent_startup_failures_are_finished_but_not_successful() {
     configured_startup_controls(&["preboot-refusal", "profile-failure"], true);
 }
 
-#[test]
-#[ignore = "requires the maintained expected-runner-refusal control"]
-fn configured_source_release_refusal_is_retained() {
-    configured_startup_controls(&["release-refusal"], false);
+#[cfg(test)]
+mod process_helpers {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the maintained expected-runner-refusal control"]
+    fn configured_source_release_refusal_is_retained() {
+        configured_startup_controls(&["release-refusal"], false);
+    }
 }
 
 #[allow(

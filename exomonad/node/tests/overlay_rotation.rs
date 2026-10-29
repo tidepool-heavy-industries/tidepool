@@ -184,170 +184,180 @@ fn view_helper_acquisition_retains_its_view_and_rejects_expired_descriptors() {
     assert_eq!(output.stdout, b"inherited\n");
 }
 
-/// Manual paired measurement. Build `exomonad-view-helper` first, then run
-/// this ignored test once without tracing for latency and once under `strace`
-/// for clone/exec evidence. `VIEW_SPAWN_BENCH_RSS_MIB` adds touched host RSS.
-#[test]
-#[ignore = "manual retained-view spawn measurement"]
-fn compare_host_fork_with_view_helper_spawn() {
-    use std::ffi::OsStr;
-    use std::time::Instant;
+#[cfg(test)]
+mod measurements {
+    use super::*;
 
-    let storage = tempfile::tempdir().unwrap();
-    let (_worker, namespace) = setup(storage.path());
-    let rss_mib: usize = std::env::var("VIEW_SPAWN_BENCH_RSS_MIB")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    let pairs: usize = std::env::var("VIEW_SPAWN_BENCH_PAIRS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(100);
-    assert!(pairs > 0);
-    let mut host_memory = vec![0_u8; rss_mib * 1024 * 1024];
-    for page in host_memory.chunks_mut(4096) {
-        page[0] = 1;
-    }
-    std::hint::black_box(&host_memory);
+    /// Manual paired measurement. Build `exomonad-view-helper` first, then run
+    /// this ignored test once without tracing for latency and once under `strace`
+    /// for clone/exec evidence. `VIEW_SPAWN_BENCH_RSS_MIB` adds touched host RSS.
+    #[test]
+    #[ignore = "manual retained-view spawn measurement"]
+    fn compare_host_fork_with_view_helper_spawn() {
+        use std::ffi::OsStr;
+        use std::time::Instant;
 
-    let run = |helper: bool| {
-        let started = Instant::now();
-        let output = if helper {
-            exomonad_node::view_command::output_in_view(
-                &namespace,
-                Path::new("/"),
-                OsStr::new("/bin/sh"),
-                &["-c".into(), ":".into()],
-                &[],
-            )
-            .unwrap()
-        } else {
-            namespace
-                .host_command(Path::new("/"), OsStr::new("/bin/sh"))
-                .unwrap()
-                .args(["-c", ":"])
-                .output()
-                .unwrap()
-        };
-        assert!(output.status.success(), "{output:?}");
-        started.elapsed().as_nanos()
-    };
-    let warmups = if pairs >= 20 { 20 } else { 0 };
-    for index in 0..warmups {
-        run(index % 2 == 0);
-        run(index % 2 != 0);
-    }
-    let mut legacy = Vec::with_capacity(pairs);
-    let mut helper = Vec::with_capacity(pairs);
-    for index in 0..pairs {
-        if index % 2 == 0 {
-            legacy.push(run(false));
-            helper.push(run(true));
-        } else {
-            helper.push(run(true));
-            legacy.push(run(false));
+        let storage = tempfile::tempdir().unwrap();
+        let (_worker, namespace) = setup(storage.path());
+        let rss_mib: usize = std::env::var("VIEW_SPAWN_BENCH_RSS_MIB")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let pairs: usize = std::env::var("VIEW_SPAWN_BENCH_PAIRS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(100);
+        assert!(pairs > 0);
+        let mut host_memory = vec![0_u8; rss_mib * 1024 * 1024];
+        for page in host_memory.chunks_mut(4096) {
+            page[0] = 1;
         }
+        std::hint::black_box(&host_memory);
+
+        let run = |helper: bool| {
+            let started = Instant::now();
+            let output = if helper {
+                exomonad_node::view_command::output_in_view(
+                    &namespace,
+                    Path::new("/"),
+                    OsStr::new("/bin/sh"),
+                    &["-c".into(), ":".into()],
+                    &[],
+                )
+                .unwrap()
+            } else {
+                namespace
+                    .host_command(Path::new("/"), OsStr::new("/bin/sh"))
+                    .unwrap()
+                    .args(["-c", ":"])
+                    .output()
+                    .unwrap()
+            };
+            assert!(output.status.success(), "{output:?}");
+            started.elapsed().as_nanos()
+        };
+        let warmups = if pairs >= 20 { 20 } else { 0 };
+        for index in 0..warmups {
+            run(index % 2 == 0);
+            run(index % 2 != 0);
+        }
+        let mut legacy = Vec::with_capacity(pairs);
+        let mut helper = Vec::with_capacity(pairs);
+        for index in 0..pairs {
+            if index % 2 == 0 {
+                legacy.push(run(false));
+                helper.push(run(true));
+            } else {
+                helper.push(run(true));
+                legacy.push(run(false));
+            }
+        }
+        let summarize = |mut samples: Vec<u128>| {
+            samples.sort_unstable();
+            (
+                samples[(samples.len() - 1) / 2],
+                samples[(samples.len() - 1) * 95 / 100],
+            )
+        };
+        eprintln!(
+            "view spawn rss_mib={rss_mib} pairs={pairs} legacy_p50_p95_ns={:?} helper_p50_p95_ns={:?}",
+            summarize(legacy),
+            summarize(helper)
+        );
+        std::hint::black_box(host_memory);
     }
-    let summarize = |mut samples: Vec<u128>| {
-        samples.sort_unstable();
-        (
-            samples[(samples.len() - 1) / 2],
-            samples[(samples.len() - 1) * 95 / 100],
-        )
-    };
-    eprintln!(
-        "view spawn rss_mib={rss_mib} pairs={pairs} legacy_p50_p95_ns={:?} helper_p50_p95_ns={:?}",
-        summarize(legacy),
-        summarize(helper)
-    );
-    std::hint::black_box(host_memory);
 }
 
-#[tokio::test]
-#[ignore = "requires a fresh delegated systemd cgroup scope"]
-async fn command_oom_releases_writers_for_cow_publication() {
-    use exomonad_node::command_resources::{
-        CommandActorIdentity, CommandResourceClient, CommandResourcePolicy, CommandResourceStatus,
-        CommandResources, CommandRunIdentity,
-    };
-    let owner = CommandResources::delegated(CommandResourcePolicy {
-        general_bytes: 512 * 1024 * 1024,
-        protected_bytes: 0,
-        swap_max_bytes: 0,
-        ..Default::default()
-    })
-    .unwrap();
-    let client = CommandResourceClient::local(
-        owner,
-        CommandRunIdentity::new("overlay-test".into(), 1).unwrap(),
-    )
-    .unwrap();
-    let actor = CommandActorIdentity::new(0, 1);
-    let storage = tempfile::tempdir().unwrap();
-    let root = storage.path();
-    let (mut worker, namespace) = setup(root);
-    client
-        .submit(&actor, "oom", 64 * 1024 * 1024)
-        .await
+#[cfg(test)]
+mod delegated_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a fresh delegated systemd cgroup scope"]
+    async fn command_oom_releases_writers_for_cow_publication() {
+        use exomonad_node::command_resources::{
+            CommandActorIdentity, CommandResourceClient, CommandResourcePolicy,
+            CommandResourceStatus, CommandResources, CommandRunIdentity,
+        };
+        let owner = CommandResources::delegated(CommandResourcePolicy {
+            general_bytes: 512 * 1024 * 1024,
+            protected_bytes: 0,
+            swap_max_bytes: 0,
+            ..Default::default()
+        })
         .unwrap();
-    let CommandResourceStatus::Admitted { cgroup } = client.wait(&actor, "oom").await.unwrap()
-    else {
-        panic!("expected command admission");
-    };
-    client.started(&actor, "oom").await.unwrap();
-    assert_eq!(
-        worker.exchange(&format!("oom {}", cgroup.display())),
-        "command-failed"
-    );
-    assert!(matches!(
-        client.status(&actor, "oom").await.unwrap(),
-        CommandResourceStatus::ResourceExhausted
-    ));
-    let view = root.join("project/target");
-    let rotation = OverlayRotation::prepare(
-        &view,
-        &[root.join("base"), root.join("u0")],
-        &root.join("u1"),
-        &root.join("w1"),
-    )
-    .unwrap();
-    assert!(matches!(
-        namespace.rotate_overlay(rotation),
-        OverlayRotationOutcome::Rotated
-    ));
-    #[allow(clippy::disallowed_methods, reason = "test fixture process")]
-    let child = Command::new("bwrap")
-        .args(["--bind", "/", "/", "--dev", "/dev", "--overlay-src"])
-        .arg(root.join("base"))
-        .arg("--overlay-src")
-        .arg(root.join("u0"))
-        .arg("--overlay")
-        .arg(root.join("uc"))
-        .arg(root.join("wc"))
-        .arg(&view)
-        .args([
-            "--",
-            "/bin/sh",
-            "-c",
-            "cat \"$1/oom-value\"; printf child >\"$1/oom-value\"",
-            "child",
-        ])
-        .arg(&view)
-        .output()
+        let client = CommandResourceClient::local(
+            owner,
+            CommandRunIdentity::new("overlay-test".into(), 1).unwrap(),
+        )
         .unwrap();
-    assert!(
-        child.status.success(),
-        "{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
-    assert_eq!(child.stdout, b"before-oom");
-    assert_eq!(
-        std::fs::read(root.join("u0/oom-value")).unwrap(),
-        b"before-oom"
-    );
-    assert_eq!(std::fs::read(root.join("uc/oom-value")).unwrap(), b"child");
-    assert_eq!(worker.exchange("write"), "wrote");
-    assert!(root.join("u1/value").exists());
+        let actor = CommandActorIdentity::new(0, 1);
+        let storage = tempfile::tempdir().unwrap();
+        let root = storage.path();
+        let (mut worker, namespace) = setup(root);
+        client
+            .submit(&actor, "oom", 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        let CommandResourceStatus::Admitted { cgroup } = client.wait(&actor, "oom").await.unwrap()
+        else {
+            panic!("expected command admission");
+        };
+        client.started(&actor, "oom").await.unwrap();
+        assert_eq!(
+            worker.exchange(&format!("oom {}", cgroup.display())),
+            "command-failed"
+        );
+        assert!(matches!(
+            client.status(&actor, "oom").await.unwrap(),
+            CommandResourceStatus::ResourceExhausted
+        ));
+        let view = root.join("project/target");
+        let rotation = OverlayRotation::prepare(
+            &view,
+            &[root.join("base"), root.join("u0")],
+            &root.join("u1"),
+            &root.join("w1"),
+        )
+        .unwrap();
+        assert!(matches!(
+            namespace.rotate_overlay(rotation),
+            OverlayRotationOutcome::Rotated
+        ));
+        #[allow(clippy::disallowed_methods, reason = "test fixture process")]
+        let child = Command::new("bwrap")
+            .args(["--bind", "/", "/", "--dev", "/dev", "--overlay-src"])
+            .arg(root.join("base"))
+            .arg("--overlay-src")
+            .arg(root.join("u0"))
+            .arg("--overlay")
+            .arg(root.join("uc"))
+            .arg(root.join("wc"))
+            .arg(&view)
+            .args([
+                "--",
+                "/bin/sh",
+                "-c",
+                "cat \"$1/oom-value\"; printf child >\"$1/oom-value\"",
+                "child",
+            ])
+            .arg(&view)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(child.stdout, b"before-oom");
+        assert_eq!(
+            std::fs::read(root.join("u0/oom-value")).unwrap(),
+            b"before-oom"
+        );
+        assert_eq!(std::fs::read(root.join("uc/oom-value")).unwrap(), b"child");
+        assert_eq!(worker.exchange("write"), "wrote");
+        assert!(root.join("u1/value").exists());
+    }
 }
 
 #[test]

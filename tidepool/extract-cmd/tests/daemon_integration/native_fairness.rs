@@ -47,28 +47,33 @@ fn bind(cmd: &ExtractCmd, socket: &Path, identity: &CompilerIdentity) -> Compile
     endpoint
 }
 
-#[test]
-#[ignore = "requires an admitted matched two-worker compiler and retained trace resources"]
-fn real_preparation_preserves_foreground_worker_and_grants() {
-    run_fairness(1);
-}
+#[cfg(test)]
+mod measurements {
+    use super::*;
 
-#[test]
-#[ignore = "requires matched compiler and retained measurement resources"]
-fn real_preparation_width_2() {
-    run_fairness(2);
-}
+    #[test]
+    #[ignore = "requires an admitted matched two-worker compiler and retained trace resources"]
+    fn real_preparation_preserves_foreground_worker_and_grants() {
+        run_fairness(1);
+    }
 
-#[test]
-#[ignore = "requires matched compiler and retained measurement resources"]
-fn real_preparation_width_8() {
-    run_fairness(8);
-}
+    #[test]
+    #[ignore = "requires matched compiler and retained measurement resources"]
+    fn real_preparation_width_2() {
+        run_fairness(2);
+    }
 
-#[test]
-#[ignore = "requires matched compiler and retained measurement resources"]
-fn real_preparation_width_16() {
-    run_fairness(16);
+    #[test]
+    #[ignore = "requires matched compiler and retained measurement resources"]
+    fn real_preparation_width_8() {
+        run_fairness(8);
+    }
+
+    #[test]
+    #[ignore = "requires matched compiler and retained measurement resources"]
+    fn real_preparation_width_16() {
+        run_fairness(16);
+    }
 }
 
 fn run_fairness(preparation_jobs: u32) {

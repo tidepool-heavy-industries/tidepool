@@ -519,52 +519,57 @@ mod tests {
         assert_eq!(schema, before);
     }
 
-    /// Explicitly selected live smoke against the real OpenAI API.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires live OpenAI API access and a configured OPENAI_API_KEY"]
-    async fn live_smoke_openai() {
-        assert!(
-            std::env::var("OPENAI_API_KEY").is_ok_and(|key| !key.trim().is_empty()),
-            "live_smoke_openai requires a nonempty configured OPENAI_API_KEY"
-        );
-        let client = genai::Client::default();
-        let model = "gpt-6-luna";
+    #[cfg(test)]
+    mod live_tests {
+        use super::*;
 
-        let resp = client
-            .exec_chat(
-                model,
-                genai::chat::ChatRequest::from_user("Reply with the single word: pong"),
-                None,
-            )
-            .await
-            .expect("chat");
-        assert!(!resp.first_text().unwrap_or("").is_empty());
+        /// Explicitly selected live smoke against the real OpenAI API.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires live OpenAI API access and a configured OPENAI_API_KEY"]
+        async fn live_smoke_openai() {
+            assert!(
+                std::env::var("OPENAI_API_KEY").is_ok_and(|key| !key.trim().is_empty()),
+                "live_smoke_openai requires a nonempty configured OPENAI_API_KEY"
+            );
+            let client = genai::Client::default();
+            let model = "gpt-6-luna";
 
-        let mut schema = serde_json::json!({
-            "type": "object",
-            "properties": {
-                "n": {"type": "number"},
-                "note": {"type": "string"}
-            },
-            "required": ["n"]
-        });
-        strictify(&mut schema);
-        let spec = genai::chat::JsonSpec::new("structured_output", schema);
-        let opts = genai::chat::ChatOptions::default()
-            .with_response_format(genai::chat::ChatResponseFormat::JsonSpec(spec));
-        let resp = client
-            .exec_chat(
-                model,
-                genai::chat::ChatRequest::from_user(
-                    "Return JSON with field n set to 7. Omit or null the note field.\n\n\
-                     Respond with ONLY valid JSON matching the provided schema.",
-                ),
-                Some(&opts),
-            )
-            .await
-            .expect("structured");
-        let parsed: serde_json::Value =
-            serde_json::from_str(resp.first_text().unwrap_or("null")).unwrap();
-        assert_eq!(parsed["n"], serde_json::json!(7));
+            let resp = client
+                .exec_chat(
+                    model,
+                    genai::chat::ChatRequest::from_user("Reply with the single word: pong"),
+                    None,
+                )
+                .await
+                .expect("chat");
+            assert!(!resp.first_text().unwrap_or("").is_empty());
+
+            let mut schema = serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "n": {"type": "number"},
+                    "note": {"type": "string"}
+                },
+                "required": ["n"]
+            });
+            strictify(&mut schema);
+            let spec = genai::chat::JsonSpec::new("structured_output", schema);
+            let opts = genai::chat::ChatOptions::default()
+                .with_response_format(genai::chat::ChatResponseFormat::JsonSpec(spec));
+            let resp = client
+                .exec_chat(
+                    model,
+                    genai::chat::ChatRequest::from_user(
+                        "Return JSON with field n set to 7. Omit or null the note field.\n\n\
+                         Respond with ONLY valid JSON matching the provided schema.",
+                    ),
+                    Some(&opts),
+                )
+                .await
+                .expect("structured");
+            let parsed: serde_json::Value =
+                serde_json::from_str(resp.first_text().unwrap_or("null")).unwrap();
+            assert_eq!(parsed["n"], serde_json::json!(7));
+        }
     }
 }

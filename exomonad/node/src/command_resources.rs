@@ -2738,49 +2738,54 @@ mod tests {
         assert_eq!(observation.cleanup_failures, 1);
     }
 
-    #[test]
-    #[ignore = "measurement harness; run explicitly at integration boundaries"]
-    fn retained_history_does_not_scale_resource_polling() {
-        fn rss_kib() -> u64 {
-            std::fs::read_to_string("/proc/self/status")
-                .unwrap()
-                .lines()
-                .find_map(|line| line.strip_prefix("VmRSS:"))
-                .and_then(|value| value.split_whitespace().next())
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0)
-        }
-        fn poll(owner: &CommandResources, count: usize) -> u128 {
-            let started = std::time::Instant::now();
-            for _ in 0..count {
-                std::hint::black_box(owner.observation());
-            }
-            started.elapsed().as_nanos() / count as u128
-        }
+    #[cfg(test)]
+    mod measurements {
+        use super::*;
 
-        let root = tempfile::tempdir().unwrap();
-        let owner = owner(root.path());
-        let empty_ns = poll(&owner, 2_000);
-        let rss_before = rss_kib();
-        {
-            let mut state = owner.state.lock();
-            for ordinal in 0..100_000 {
-                state.insert_entry(
-                    validate_key("retired", &format!("command-{ordinal}")).unwrap(),
-                    Entry::new(CommandResourceStatus::Completed, Some(MIB)),
-                    false,
-                );
+        #[test]
+        #[ignore = "measurement harness; run explicitly at integration boundaries"]
+        fn retained_history_does_not_scale_resource_polling() {
+            fn rss_kib() -> u64 {
+                std::fs::read_to_string("/proc/self/status")
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("VmRSS:"))
+                    .and_then(|value| value.split_whitespace().next())
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0)
             }
+            fn poll(owner: &CommandResources, count: usize) -> u128 {
+                let started = std::time::Instant::now();
+                for _ in 0..count {
+                    std::hint::black_box(owner.observation());
+                }
+                started.elapsed().as_nanos() / count as u128
+            }
+
+            let root = tempfile::tempdir().unwrap();
+            let owner = owner(root.path());
+            let empty_ns = poll(&owner, 2_000);
+            let rss_before = rss_kib();
+            {
+                let mut state = owner.state.lock();
+                for ordinal in 0..100_000 {
+                    state.insert_entry(
+                        validate_key("retired", &format!("command-{ordinal}")).unwrap(),
+                        Entry::new(CommandResourceStatus::Completed, Some(MIB)),
+                        false,
+                    );
+                }
+            }
+            let retained_ns = poll(&owner, 2_000);
+            let observation = owner.observation();
+            eprintln!(
+                "resource_poll empty_ns={empty_ns} retained_ns={retained_ns} historical={} rss_delta_kib={}",
+                observation.historical,
+                rss_kib().saturating_sub(rss_before),
+            );
+            assert_eq!(observation.historical, 100_000);
+            assert_eq!(observation.active, 0);
         }
-        let retained_ns = poll(&owner, 2_000);
-        let observation = owner.observation();
-        eprintln!(
-            "resource_poll empty_ns={empty_ns} retained_ns={retained_ns} historical={} rss_delta_kib={}",
-            observation.historical,
-            rss_kib().saturating_sub(rss_before),
-        );
-        assert_eq!(observation.historical, 100_000);
-        assert_eq!(observation.active, 0);
     }
 }
 

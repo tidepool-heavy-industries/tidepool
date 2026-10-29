@@ -870,39 +870,44 @@ mod tests {
         assert_eq!(err, JevFailure::CallCap);
     }
 
-    /// Live TypeSafe call. Opt-in: `TYPESAFE_API_KEY` must be set;
-    /// `cargo test -p tidepool-handlers live_jev -- --ignored`.
-    #[tokio::test]
-    #[ignore = "calls the live TypeSafe API; needs TYPESAFE_API_KEY"]
-    async fn live_jev_choice_round_trip() {
-        let client = JevClient::new(JevConfig::default()).unwrap();
-        assert!(client.configured(), "TYPESAFE_API_KEY is not set");
-        let response = client
-            .ask(serde_json::json!({
-                "model": "jev-latest",
-                "state": "A cat is sitting on a warm windowsill in the sun.",
-                "questions": {
-                    "place": {
-                        "type": "choice",
-                        "instructions": "Where is the cat?",
-                        "criteria": {
-                            "windowsill": "On a windowsill",
-                            "roof": "On a roof",
-                            "bed": "In a bed"
+    #[cfg(test)]
+    mod live_tests {
+        use super::*;
+
+        /// Live TypeSafe call. Opt-in: `TYPESAFE_API_KEY` must be set;
+        /// `cargo test -p tidepool-handlers live_jev -- --ignored`.
+        #[tokio::test]
+        #[ignore = "calls the live TypeSafe API; needs TYPESAFE_API_KEY"]
+        async fn live_jev_choice_round_trip() {
+            let client = JevClient::new(JevConfig::default()).unwrap();
+            assert!(client.configured(), "TYPESAFE_API_KEY is not set");
+            let response = client
+                .ask(serde_json::json!({
+                    "model": "jev-latest",
+                    "state": "A cat is sitting on a warm windowsill in the sun.",
+                    "questions": {
+                        "place": {
+                            "type": "choice",
+                            "instructions": "Where is the cat?",
+                            "criteria": {
+                                "windowsill": "On a windowsill",
+                                "roof": "On a roof",
+                                "bed": "In a bed"
+                            }
                         }
                     }
-                }
-            }))
-            .await
-            .unwrap();
-        let answer = &response["answers"]["place"];
-        assert_eq!(answer["type"], "choice", "{response}");
-        assert_eq!(answer["choice"], "windowsill", "{response}");
-        assert!(
-            response["model"]
-                .as_str()
-                .is_some_and(|m| m.starts_with("jev")),
-            "{response}"
-        );
+                }))
+                .await
+                .unwrap();
+            let answer = &response["answers"]["place"];
+            assert_eq!(answer["type"], "choice", "{response}");
+            assert_eq!(answer["choice"], "windowsill", "{response}");
+            assert!(
+                response["model"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("jev")),
+                "{response}"
+            );
+        }
     }
 }

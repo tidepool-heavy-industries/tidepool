@@ -548,7 +548,7 @@ mod tests {
         )]
         let status = Command::new(std::env::current_exe().unwrap())
             .args([
-                "process::tests::parent_transition_helper",
+                "process::tests::process_helpers::parent_transition_helper",
                 "--ignored",
                 "--exact",
                 "--nocapture",
@@ -566,67 +566,118 @@ mod tests {
         assert_eq!(std::fs::read_to_string(result).unwrap(), "refused");
     }
 
-    #[test]
-    #[ignore = "private subprocess entry for parent-transition acceptance"]
-    #[allow(
-        clippy::zombie_processes,
-        reason = "fixture exits before child signal setup to exercise reparenting"
-    )]
-    fn parent_transition_helper() {
-        let work = std::env::var_os(TRANSITION_ENV)
-            .filter(|value| !value.is_empty())
-            .expect("private transition helper requires its parent's scratch directory");
-        let work = std::path::PathBuf::from(work);
-        assert!(
-            work.is_dir(),
-            "private transition helper scratch directory must exist"
-        );
-        if let Some(parent) = std::env::var_os(EXPECTED_PARENT_ENV) {
-            let parent = parent.to_str().unwrap().parse().unwrap();
-            std::fs::write(work.join("ready"), b"ready").unwrap();
-            // EOF follows fixture-parent exit, before this child arms its signal.
-            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    #[cfg(test)]
+    mod process_helpers {
+        use super::*;
+
+        #[test]
+        #[ignore = "private subprocess entry for parent-transition acceptance"]
+        #[allow(
+            clippy::zombie_processes,
+            reason = "fixture exits before child signal setup to exercise reparenting"
+        )]
+        fn parent_transition_helper() {
+            let work = std::env::var_os(TRANSITION_ENV)
+                .filter(|value| !value.is_empty())
+                .expect("private transition helper requires its parent's scratch directory");
+            let work = std::path::PathBuf::from(work);
+            assert!(
+                work.is_dir(),
+                "private transition helper scratch directory must exist"
+            );
+            if let Some(parent) = std::env::var_os(EXPECTED_PARENT_ENV) {
+                let parent = parent.to_str().unwrap().parse().unwrap();
+                std::fs::write(work.join("ready"), b"ready").unwrap();
+                // EOF follows fixture-parent exit, before this child arms its signal.
+                std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while unsafe { getppid() } == parent && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_ne!(unsafe { getppid() }, parent);
+                assert_eq!(
+                    arm_for_parent(parent).unwrap_err().kind(),
+                    io::ErrorKind::Interrupted
+                );
+                std::fs::write(work.join("result"), b"refused").unwrap();
+                return;
+            }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "test: simulate the fork-to-prctl interval without an armed signal"
+            )]
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "process::tests::process_helpers::parent_transition_helper",
+                    "--ignored",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(TRANSITION_ENV, &work)
+                .env(EXPECTED_PARENT_ENV, std::process::id().to_string())
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = child.stdin.take().unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while unsafe { getppid() } == parent && Instant::now() < deadline {
+            while !work.join("ready").exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert_ne!(unsafe { getppid() }, parent);
+            if !work.join("ready").exists() {
+                drop(input);
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("parent-transition child did not become ready");
+            }
+            // Exit closes the pipe and reparents the child before it arms the signal.
+            std::process::exit(0);
+        }
+
+        #[test]
+        #[ignore = "private subprocess entry for PID-namespace acceptance"]
+        fn namespace_parent_helper() {
             assert_eq!(
-                arm_for_parent(parent).unwrap_err().kind(),
-                io::ErrorKind::Interrupted
+                std::env::var(NAMESPACE_ENV)
+                    .expect("private namespace helper requires its parent marker"),
+                "1"
             );
-            std::fs::write(work.join("result"), b"refused").unwrap();
-            return;
+            let parent = unsafe { getppid() };
+            assert_eq!(parent, if std::process::id() == 1 { 0 } else { 1 });
+            eprintln!("namespace process={} parent={parent}", std::process::id());
+            current_process_dies_with_parent().unwrap();
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "test: exercise the owned child hook in the PID namespace"
+            )]
+            let mut child = Command::new("true");
+            child_dies_with_parent(&mut child);
+            assert!(child.status().unwrap().success());
         }
+
+        #[test]
+        #[ignore = "private subprocess entry for parent-death acceptance"]
         #[allow(
-            clippy::disallowed_methods,
-            reason = "test: simulate the fork-to-prctl interval without an armed signal"
+            clippy::zombie_processes,
+            reason = "the helper must exit without waiting to test parent-death cleanup"
         )]
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "process::tests::parent_transition_helper",
-                "--ignored",
-                "--exact",
-                "--nocapture",
-            ])
-            .env(TRANSITION_ENV, &work)
-            .env(EXPECTED_PARENT_ENV, std::process::id().to_string())
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let input = child.stdin.take().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !work.join("ready").exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        fn parent_death_helper() {
+            assert_eq!(
+                std::env::var(HELPER_ENV)
+                    .expect("private parent-death helper requires its parent marker"),
+                "1"
+            );
+            let pid_file = std::env::var_os(PID_FILE_ENV).expect("helper pid file is required");
+            let mut command = command("sleep");
+            command
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = command.spawn().expect("spawn helper child");
+            std::fs::write(pid_file, child.id().to_string()).expect("write helper child pid");
+            // Dropping `Child` deliberately does not wait or kill. Exiting this
+            // helper process is the behavior under test.
         }
-        if !work.join("ready").exists() {
-            drop(input);
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("parent-transition child did not become ready");
-        }
-        // Exit closes the pipe and reparents the child before it arms the signal.
-        std::process::exit(0);
     }
 
     #[test]
@@ -649,11 +700,11 @@ mod tests {
                 ])
                 .env(NAMESPACE_ENV, "1");
             if through_shell {
-                namespace.args(["sh", "-c", "\"$1\" process::tests::namespace_parent_helper --ignored --exact --nocapture; result=$?; exit \"$result\"", "sh"])
+                namespace.args(["sh", "-c", "\"$1\" process::tests::process_helpers::namespace_parent_helper --ignored --exact --nocapture; result=$?; exit \"$result\"", "sh"])
                     .arg(&executable);
             } else {
                 namespace.arg(&executable).args([
-                    "process::tests::namespace_parent_helper",
+                    "process::tests::process_helpers::namespace_parent_helper",
                     "--ignored",
                     "--exact",
                     "--nocapture",
@@ -661,27 +712,6 @@ mod tests {
             }
             assert!(namespace.status().unwrap().success());
         }
-    }
-
-    #[test]
-    #[ignore = "private subprocess entry for PID-namespace acceptance"]
-    fn namespace_parent_helper() {
-        assert_eq!(
-            std::env::var(NAMESPACE_ENV)
-                .expect("private namespace helper requires its parent marker"),
-            "1"
-        );
-        let parent = unsafe { getppid() };
-        assert_eq!(parent, if std::process::id() == 1 { 0 } else { 1 });
-        eprintln!("namespace process={} parent={parent}", std::process::id());
-        current_process_dies_with_parent().unwrap();
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "test: exercise the owned child hook in the PID namespace"
-        )]
-        let mut child = Command::new("true");
-        child_dies_with_parent(&mut child);
-        assert!(child.status().unwrap().success());
     }
 
     #[test]
@@ -699,7 +729,7 @@ mod tests {
             reason = "test fixture: re-execs this test binary as a parent-death helper, not a production launch site"
         )]
         let status = Command::new(std::env::current_exe().unwrap())
-            .arg("process::tests::parent_death_helper")
+            .arg("process::tests::process_helpers::parent_death_helper")
             .arg("--ignored")
             .arg("--exact")
             .arg("--nocapture")
@@ -732,30 +762,5 @@ mod tests {
         );
         // best-effort: test cleanup of a temp path.
         std::fs::remove_file(pid_file).ok();
-    }
-
-    #[test]
-    #[ignore = "private subprocess entry for parent-death acceptance"]
-    #[allow(
-        clippy::zombie_processes,
-        reason = "the helper must exit without waiting to test parent-death cleanup"
-    )]
-    fn parent_death_helper() {
-        assert_eq!(
-            std::env::var(HELPER_ENV)
-                .expect("private parent-death helper requires its parent marker"),
-            "1"
-        );
-        let pid_file = std::env::var_os(PID_FILE_ENV).expect("helper pid file is required");
-        let mut command = command("sleep");
-        command
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = command.spawn().expect("spawn helper child");
-        std::fs::write(pid_file, child.id().to_string()).expect("write helper child pid");
-        // Dropping `Child` deliberately does not wait or kill. Exiting this
-        // helper process is the behavior under test.
     }
 }

@@ -519,27 +519,32 @@ mod tests {
             );
         }
     }
-    #[test]
-    #[ignore = "bounded real-network owner-path acceptance, selected explicitly"]
-    fn faithful_text_typesafe_owner_path_acceptance() {
-        let url = "https://docs.typesafe.ai/cookbooks/function_calling.md";
-        let observed = WebHandler::default().web_fetch_text(url.into()).unwrap();
-        assert_eq!(observed.requested_url, url);
-        assert_eq!(observed.final_url, url);
-        assert_eq!(observed.status, 200);
-        let capture =
-            std::env::var_os("TIDEPOOL_WEB_CAPTURE").expect("explicit private evidence path");
-        std::fs::write(capture, observed.text.as_bytes()).unwrap();
-        println!(
-            "status={} retained_bytes={} body_identity={} content_type={:?} completeness={:?}",
-            observed.status,
-            observed.retained_bytes,
-            observed.body_identity,
-            observed.content_type,
-            observed.completeness
-        );
-        assert!(observed.text.contains("# Function calling"));
-        assert!(observed.text.contains("```"));
+    #[cfg(test)]
+    mod live_tests {
+        use super::*;
+
+        #[test]
+        #[ignore = "bounded real-network owner-path acceptance, selected explicitly"]
+        fn faithful_text_typesafe_owner_path_acceptance() {
+            let url = "https://docs.typesafe.ai/cookbooks/function_calling.md";
+            let observed = WebHandler::default().web_fetch_text(url.into()).unwrap();
+            assert_eq!(observed.requested_url, url);
+            assert_eq!(observed.final_url, url);
+            assert_eq!(observed.status, 200);
+            let capture =
+                std::env::var_os("TIDEPOOL_WEB_CAPTURE").expect("explicit private evidence path");
+            std::fs::write(capture, observed.text.as_bytes()).unwrap();
+            println!(
+                "status={} retained_bytes={} body_identity={} content_type={:?} completeness={:?}",
+                observed.status,
+                observed.retained_bytes,
+                observed.body_identity,
+                observed.content_type,
+                observed.completeness
+            );
+            assert!(observed.text.contains("# Function calling"));
+            assert!(observed.text.contains("```"));
+        }
     }
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(32))]

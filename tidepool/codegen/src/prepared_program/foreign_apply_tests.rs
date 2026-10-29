@@ -836,42 +836,47 @@ fn cancellation_at_every_poll_of_a_foreign_excess_call_is_reusable_and_retries()
     }
 }
 
-#[test]
-#[ignore = "manual compilation cost observation; run with --run-ignored only --no-capture"]
-fn foreign_dispatch_cost_on_freer_artifact() {
-    let pinned = tidepool_test_data::prepared_resources::read_target(
-        "TIDEPOOL_FREER_RESUME_FIXTURE_DIR",
-        "freerResumeEntries",
-    );
-    let (label, owned) = match std::env::var_os("TIDEPOOL_COST_ARTIFACT") {
-        Some(path) => (
-            path.to_string_lossy().into_owned(),
-            Some(std::fs::read(&path).expect("read TIDEPOOL_COST_ARTIFACT")),
-        ),
-        None => ("freer-resume".to_owned(), None),
-    };
-    let bytes = owned.as_deref().unwrap_or(&pinned);
-    let envelope = testing::envelope();
-    let requirements = ProgramRequirements {
-        schema_version: envelope.schema_version,
-        projection_profile: envelope.projection_profile,
-        toolchain: envelope.toolchain,
-        execution_abi_version: envelope.execution_abi_version,
-        target: envelope.target,
-    };
-    let prepared = parse_program(bytes, &requirements, DecodeLimits::default()).unwrap();
-    let linked = link_program(prepared, &MachineImports::default()).unwrap();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_test_writer()
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        let started = std::time::Instant::now();
-        let program = CompiledProgram::compile(&linked).unwrap();
-        eprintln!(
-            "{label}: {} callable offers, total compile {:?}",
-            program.callables.len(),
-            started.elapsed()
+#[cfg(test)]
+mod measurements {
+    use super::*;
+
+    #[test]
+    #[ignore = "manual compilation cost observation; run with --run-ignored only --no-capture"]
+    fn foreign_dispatch_cost_on_freer_artifact() {
+        let pinned = tidepool_test_data::prepared_resources::read_target(
+            "TIDEPOOL_FREER_RESUME_FIXTURE_DIR",
+            "freerResumeEntries",
         );
-    });
+        let (label, owned) = match std::env::var_os("TIDEPOOL_COST_ARTIFACT") {
+            Some(path) => (
+                path.to_string_lossy().into_owned(),
+                Some(std::fs::read(&path).expect("read TIDEPOOL_COST_ARTIFACT")),
+            ),
+            None => ("freer-resume".to_owned(), None),
+        };
+        let bytes = owned.as_deref().unwrap_or(&pinned);
+        let envelope = testing::envelope();
+        let requirements = ProgramRequirements {
+            schema_version: envelope.schema_version,
+            projection_profile: envelope.projection_profile,
+            toolchain: envelope.toolchain,
+            execution_abi_version: envelope.execution_abi_version,
+            target: envelope.target,
+        };
+        let prepared = parse_program(bytes, &requirements, DecodeLimits::default()).unwrap();
+        let linked = link_program(prepared, &MachineImports::default()).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_test_writer()
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let started = std::time::Instant::now();
+            let program = CompiledProgram::compile(&linked).unwrap();
+            eprintln!(
+                "{label}: {} callable offers, total compile {:?}",
+                program.callables.len(),
+                started.elapsed()
+            );
+        });
+    }
 }
