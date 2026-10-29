@@ -44,13 +44,13 @@ import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Generics (Generic)
-import Tidepool.Aeson.FromJSON (FromJSON, Result(..), fromJSON)
+import Tidepool.Aeson.FromJSON (FromJSON)
 import Tidepool.Agent.Contract
 import Tidepool.Aeson.Value (ToJSON (..))
 import qualified Tidepool.Command as Cmd
 import Tidepool.Command.Types (Job (..))
 import qualified Tidepool.Duration as Duration
-import Tidepool.Effects.Core (Commands (..), CommandRenderRequest(..), RenderedCommand(..))
+import Tidepool.Effects.Core (Commands (..), CommandRenderRequest(..), RenderedCommand(..), CommandObservationView(..), CommandPageView(..))
 import Tidepool.Inspection (Display (..), DisplayTree (..), WorkbenchDisplay (..))
 
 data Execute = Execute
@@ -459,10 +459,10 @@ nativeObservation Cmd.Observation {observationWait = wait, outputBytes = budget}
     Right view -> nativeResult view
 
 nativeResult :: RenderedCommand -> CommandToolResult
-nativeResult RenderedCommand {renderedCommandFacts = semantic, renderedCommandText = text} =
-  case fromJSON semantic of
-    Success facts -> CommandToolResult facts text
-    Error detail -> error ("native command facts: " ++ detail)
+nativeResult (RenderedObservation CommandObservationView {commandViewJob = key, commandViewStatus = status, commandViewStdoutEnd = stdoutEnd, commandViewStderrEnd = stderrEnd, commandViewPayloadLines = count, commandViewComplete = complete, commandViewText = text}) =
+  observedResult (Job key) status stdoutEnd stderrEnd count complete text
+nativeResult (RenderedPage CommandPageView {commandPageJob = key, commandPageStream = stream, commandPageStart = start, commandPageEnd = end, commandPageNext = next, commandPageRetainedStart = retainedStart, commandPageAvailableEnd = availableEnd, commandPageShownBytes = shown, commandPageOmittedBytes = omitted, commandPageFinished = finished, commandPageLostBytes = lost, commandPageLossy = lossy, commandPagePayloadLines = count, commandPageComplete = complete, commandPageText = text}) =
+  result (OutputPage key (outputStreamFact stream) start end next retainedStart availableEnd shown omitted finished lost lossy count complete) text
 
 readRecovery :: Text -> Cmd.CommandStream -> Int -> Text
 readRecovery key selectedStream offset =

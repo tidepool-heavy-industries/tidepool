@@ -1,72 +1,10 @@
 //! Bounded command views. Byte positions and terminal facts come from the job
 //! owner; decoded text never issues a stream cursor.
 use super::*;
-use serde::Serialize;
 use tidepool_bridge_effects::{
-    CommandCleanup, CommandOutcome, CommandPage, CommandRenderRequest, CommandStatus,
-    CommandStream, RenderedCommand,
+    CommandCleanup, CommandObservationView, CommandOutcome, CommandPage, CommandPageView,
+    CommandRenderRequest, CommandStatus, CommandStream, RenderedCommand,
 };
-
-#[derive(Serialize)]
-enum State {
-    Queued,
-    Starting,
-    Running,
-    Stopping,
-    Finished,
-}
-#[derive(Serialize)]
-#[serde(tag = "tag", content = "contents")]
-enum Outcome {
-    OutcomeExited(i64),
-    OutcomeSignalled(i64),
-    OutcomeOutOfMemory(i64),
-    OutcomeCancelled,
-    OutcomeFailed,
-    OutcomeUnconfirmed,
-}
-#[derive(Serialize)]
-enum Cleanup {
-    CleanupClean,
-    CleanupRetained,
-    CleanupUnknown,
-}
-#[derive(Serialize)]
-enum Stream {
-    OutputStdout,
-    OutputStderr,
-}
-#[derive(Serialize)]
-#[serde(tag = "tag")]
-enum Facts<'a> {
-    ObservedCommand {
-        session_id: &'a str,
-        state: State,
-        successful: Option<bool>,
-        outcome: Option<Outcome>,
-        cleanup: Option<Cleanup>,
-        stdout_end: Option<i64>,
-        stderr_end: Option<i64>,
-        payload_lines: usize,
-        complete: bool,
-    },
-    OutputPage {
-        session_id: &'a str,
-        stream: Stream,
-        start_offset: i64,
-        end_offset: i64,
-        next_offset: i64,
-        retained_start: i64,
-        available_end: i64,
-        shown_text_bytes: usize,
-        omitted_text_bytes: usize,
-        finished: bool,
-        lost_bytes: i64,
-        lossy: bool,
-        payload_lines: usize,
-        complete: bool,
-    },
-}
 
 pub(super) async fn render(
     jobs: &crate::command_jobs::CommandJobs,
@@ -185,31 +123,6 @@ fn page_header(stream: &CommandStream, page: &CommandPage) -> String {
     }
     text
 }
-fn status_facts(status: &CommandStatus) -> (State, Option<bool>, Option<Outcome>, Option<Cleanup>) {
-    match status {
-        CommandStatus::CommandQueued => (State::Queued, None, None, None),
-        CommandStatus::CommandStarting => (State::Starting, None, None, None),
-        CommandStatus::CommandRunning => (State::Running, None, None, None),
-        CommandStatus::CommandStopping => (State::Stopping, None, None, None),
-        CommandStatus::CommandFinished(result) => (
-            State::Finished,
-            Some(matches!(result.outcome, CommandOutcome::CommandExited(0))),
-            Some(match &result.outcome {
-                CommandOutcome::CommandExited(n) => Outcome::OutcomeExited(*n),
-                CommandOutcome::CommandSignalled(n) => Outcome::OutcomeSignalled(*n),
-                CommandOutcome::CommandOutOfMemory(n) => Outcome::OutcomeOutOfMemory(*n),
-                CommandOutcome::CommandCancelled => Outcome::OutcomeCancelled,
-                CommandOutcome::CommandFailed(_) => Outcome::OutcomeFailed,
-                CommandOutcome::CommandUnconfirmed(_) => Outcome::OutcomeUnconfirmed,
-            }),
-            Some(match &result.cleanup {
-                CommandCleanup::CommandClean => Cleanup::CleanupClean,
-                CommandCleanup::CommandRetained => Cleanup::CleanupRetained,
-                CommandCleanup::CommandCleanupUnknown(_) => Cleanup::CleanupUnknown,
-            }),
-        ),
-    }
-}
 fn status_text(status: &CommandStatus) -> String {
     match status {
         CommandStatus::CommandQueued => "terminal: no · queued".into(),
@@ -242,12 +155,6 @@ fn status_text(status: &CommandStatus) -> String {
         }
     }
 }
-fn encoded(facts: Facts<'_>, text: String) -> RenderedCommand {
-    RenderedCommand {
-        facts: serde_json::to_value(facts).expect("command facts serialize"),
-        text,
-    }
-}
 fn observation(
     key: &str,
     status: &CommandStatus,
@@ -255,17 +162,14 @@ fn observation(
     budget: usize,
 ) -> RenderedCommand {
     let heading = format!("session_id: {key}\n{}\n", status_text(status));
-    let (state, successful, outcome, cleanup) = status_facts(status);
-    let mut facts = Facts::ObservedCommand {
-        session_id: key,
-        state,
-        successful,
-        outcome,
-        cleanup,
+    let mut view = CommandObservationView {
+        job: key.into(),
+        status: status.clone(),
         stdout_end: None,
         stderr_end: None,
         payload_lines: 0,
         complete: false,
+        text: String::new(),
     };
     let output = match output {
         Ok(output) => output,
@@ -279,7 +183,8 @@ fn observation(
                     budget.saturating_sub(heading.len() + recovery.len())
                 )
             );
-            return encoded(facts, text);
+            view.text = text;
+            return RenderedCommand::RenderedObservation(view);
         }
     };
     let pages = [
@@ -331,21 +236,14 @@ fn observation(
         text.push_str(marker);
     }
     text.push_str(&recovery);
-    if let Facts::ObservedCommand {
-        stdout_end,
-        stderr_end,
-        payload_lines: count,
-        complete: all,
-        ..
-    } = &mut facts
-    {
-        *stdout_end = Some(output.stdout.available_end);
-        *stderr_end = Some(output.stderr.available_end);
-        *count = payload_lines;
-        *all = pages.iter().all(|(_, p)| complete(p)) && !clip;
-    }
-    encoded(facts, text)
+    view.stdout_end = Some(output.stdout.available_end);
+    view.stderr_end = Some(output.stderr.available_end);
+    view.payload_lines = payload_lines as i64;
+    view.complete = pages.iter().all(|(_, p)| complete(p)) && !clip;
+    view.text = text;
+    RenderedCommand::RenderedObservation(view)
 }
+
 fn output_page(
     key: &str,
     stream: CommandStream,
@@ -360,40 +258,39 @@ fn output_page(
     } else {
         String::new()
     };
-    let clipped = heading.len() + page.text.len() + full_tail.len() > budget;
+    let count_reserve = 96;
+    let clipped = heading.len() + page.text.len() + full_tail.len() + count_reserve > budget;
     let tail = if clipped {
         next_line(page.start)
     } else {
         full_tail
     };
-    let available =
-        budget.saturating_sub(heading.len() + tail.len() + if clipped { marker.len() } else { 0 });
+    let available = budget.saturating_sub(
+        heading.len() + tail.len() + count_reserve + if clipped { marker.len() } else { 0 },
+    );
     let shown = prefix(&page.text, available);
-    encoded(
-        Facts::OutputPage {
-            session_id: key,
-            stream: match stream {
-                CommandStream::Stdout => Stream::OutputStdout,
-                CommandStream::Stderr => Stream::OutputStderr,
-            },
-            start_offset: page.start,
-            end_offset: page.end,
-            next_offset: if clipped { page.start } else { page.end },
-            retained_start: page.retained_start,
-            available_end: page.available_end,
-            shown_text_bytes: shown.len(),
-            omitted_text_bytes: page.text.len() - shown.len(),
-            finished: page.finished,
-            lost_bytes: page.lost_bytes,
-            lossy: page.lossy,
-            payload_lines: lines(shown),
-            complete: complete(page) && !clipped,
-        },
-        format!(
-            "{heading}{shown}{}{tail}",
-            if clipped { marker } else { "" }
+    RenderedCommand::RenderedPage(CommandPageView {
+        job: key.into(),
+        stream,
+        start: page.start,
+        end: page.end,
+        next: if clipped { page.start } else { page.end },
+        retained_start: page.retained_start,
+        available_end: page.available_end,
+        shown_bytes: shown.len() as i64,
+        omitted_bytes: (page.text.len() - shown.len()) as i64,
+        finished: page.finished,
+        lost_bytes: page.lost_bytes,
+        lossy: page.lossy,
+        payload_lines: lines(shown) as i64,
+        complete: complete(page) && !clipped,
+        text: format!(
+            "{heading}{shown}{}\nDecoded payload: {} bytes shown · {} omitted{tail}",
+            if clipped { marker } else { "" },
+            shown.len(),
+            page.text.len() - shown.len()
         ),
-    )
+    })
 }
 
 #[cfg(test)]
@@ -426,17 +323,16 @@ mod tests {
             outcome: CommandOutcome::CommandExited(7),
             cleanup: CommandCleanup::CommandRetained,
         });
-        let view = observation("job-issued", &status, Ok(output), 1024);
+        let RenderedCommand::RenderedObservation(view) =
+            observation("job-issued", &status, Ok(output), 1024)
+        else {
+            panic!("observation view")
+        };
         assert!(view.text.len() <= 1024, "{}", view.text.len());
-        assert_eq!(view.facts["stdout_end"], 90000);
-        assert_eq!(view.facts["stderr_end"], 11);
-        assert_eq!(view.facts["successful"], false);
-        assert_eq!(
-            view.facts["outcome"],
-            serde_json::json!({"tag":"OutcomeExited","contents":7})
-        );
-        assert_eq!(view.facts["cleanup"], "CleanupRetained");
-        assert_eq!(view.facts["complete"], false);
+        assert_eq!(view.stdout_end, Some(90000));
+        assert_eq!(view.stderr_end, Some(11));
+        assert_eq!(view.status, status);
+        assert!(!view.complete);
         assert!(view.text.contains("stream=\"Stdout\", offset=0"));
         assert!(view.text.contains("diagnostic"));
     }
@@ -446,19 +342,20 @@ mod tests {
             outcome: CommandOutcome::CommandExited(0),
             cleanup: CommandCleanup::CommandCleanupUnknown("λ".repeat(10000)),
         });
-        let view = observation(
+        let RenderedCommand::RenderedObservation(view) = observation(
             "job-issued",
             &status,
             Err(CommandError::CommandUnavailable(
                 "large detail".repeat(10000),
             )),
             1024,
-        );
+        ) else {
+            panic!("observation view")
+        };
         assert!(view.text.len() <= 1024);
-        assert_eq!(view.facts["successful"], true);
-        assert_eq!(view.facts["cleanup"], "CleanupUnknown");
-        assert!(view.facts["stdout_end"].is_null());
-        assert_eq!(view.facts["complete"], false);
+        assert_eq!(view.status, status);
+        assert_eq!(view.stdout_end, None);
+        assert!(!view.complete);
         assert!(view.text.contains("read_output"));
     }
     #[test]
@@ -469,28 +366,34 @@ mod tests {
         raw.retained_start = 8;
         raw.lost_bytes = 8;
         raw.lossy = true;
-        let view = output_page("job-issued", CommandStream::Stderr, &raw, 1024);
+        let RenderedCommand::RenderedPage(view) =
+            output_page("job-issued", CommandStream::Stderr, &raw, 1024)
+        else {
+            panic!("page view")
+        };
         assert!(view.text.len() <= 1024);
-        assert_eq!(view.facts["next_offset"], 17);
-        assert_eq!(view.facts["start_offset"], 17);
-        assert_eq!(view.facts["available_end"], 12000);
-        assert_eq!(view.facts["lost_bytes"], 8);
-        assert_eq!(view.facts["lossy"], true);
-        assert_eq!(view.facts["complete"], false);
+        assert_eq!(view.next, 17);
+        assert_eq!(view.start, 17);
+        assert_eq!(view.available_end, 12000);
+        assert_eq!(view.lost_bytes, 8);
+        assert_eq!(view.lossy, true);
+        assert_eq!(view.complete, false);
         assert!(view.text.contains("next_offset: 17"));
-        assert!(view.facts["omitted_text_bytes"].as_u64().unwrap() > 0);
+        assert!(view.omitted_bytes > 0);
     }
     #[test]
     fn complete_page_and_running_observation_keep_distinct_completeness() {
-        let view = output_page(
+        let RenderedCommand::RenderedPage(view) = output_page(
             "job-issued",
             CommandStream::Stdout,
             &page("λ\n", 3, true),
             1024,
-        );
-        assert_eq!(view.facts["complete"], true);
-        assert_eq!(view.facts["next_offset"], 3);
-        let view = observation(
+        ) else {
+            panic!("page view")
+        };
+        assert!(view.complete);
+        assert_eq!(view.next, 3);
+        let RenderedCommand::RenderedObservation(view) = observation(
             "job-issued",
             &CommandStatus::CommandRunning,
             Ok(CommandOutput {
@@ -498,10 +401,11 @@ mod tests {
                 stderr: page("", 0, false),
             }),
             1024,
-        );
-        assert_eq!(view.facts["state"], "Running");
-        assert!(view.facts["successful"].is_null());
-        assert_eq!(view.facts["complete"], false);
+        ) else {
+            panic!("observation view")
+        };
+        assert_eq!(view.status, CommandStatus::CommandRunning);
+        assert_eq!(view.complete, false);
     }
     #[tokio::test]
     async fn renderer_preserves_job_lookup_refusal_and_rejects_invalid_budget() {

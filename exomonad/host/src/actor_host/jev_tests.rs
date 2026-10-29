@@ -207,7 +207,7 @@ pub(super) fn selected_shell_workspace(config: &mut ActorHostConfig) {
 }
 
 #[tokio::test]
-async fn template_bash_scores_before_display_and_keeps_recovery() {
+async fn template_bash_native_view_preserves_facts_and_unbound_hook_authority() {
     let backend = Arc::new(SectionScoreJev {
         requests: Mutex::new(Vec::new()),
     });
@@ -262,46 +262,16 @@ async fn template_bash_scores_before_display_and_keeps_recovery() {
     assert_eq!(response["status"], "committed", "{response}");
     let output = response["items"][0]["output"].as_str().unwrap();
     assert!(output.contains("ESSENTIAL-diagnostic"), "{output}");
-    assert!(output.contains("<s"), "section markers missing: {output}");
-    assert!(
-        output.contains("omitted:"),
-        "omission summary missing: {output}"
-    );
+    assert!(output.len() <= 2048, "native display exceeded its byte budget");
+    let facts = &response["items"][0]["value"];
+    assert_eq!(facts["stdout_end"], command_output.len());
+    assert_eq!(facts["stderr_end"], "ESSENTIAL-diagnostic\n".len());
+    assert_eq!(facts["complete"], false);
+    assert!(output.contains("read_output(session_id="), "{output}");
     assert!(response["items"][0]["installedBindings"].as_array().unwrap().is_empty());
-    assert!(output.contains("Project.Shell.outputSnapshotFor"), "{output}");
-    assert!(
-        output.len() <= 2048,
-        "selected output exceeded its byte budget"
-    );
-    assert!(
-        output.ends_with('.'),
-        "recovery pointer was truncated: {output}"
-    );
-    assert!(
-        !output.lines().any(|line| line == "background-600"),
-        "a low-ranked section exceeded the selection budget: {output}"
-    );
-
-    {
-        let requests = backend.requests.lock();
-        assert!(
-            !requests.is_empty(),
-            "a focused, over-budget call must invoke Jev"
-        );
-        assert!(
-            requests[0]["state"]
-                .as_str()
-                .is_some_and(|state| state.contains("retain the decisive diagnostic")),
-            "focus absent from Jev state: {}",
-            requests[0]["state"]
-        );
-        assert_eq!(commands.executions(), 1, "selection must not re-execute");
-        let state = requests[0]["state"].as_str().expect("Jev state text");
-        assert!(
-            !state.contains("FOCUS-TAIL"),
-            "focus tail escaped its prompt bound"
-        );
-    }
+    assert!(!any_section_scoring_request(&backend), "unbound direct calls cannot prune");
+    assert_eq!(commands.executions(), 1);
+    assert!(commands.slice_requests.lock().is_empty(), "native view must not load full streams for Haskell formatting");
 
     let session = response["items"][0]["value"]["session_id"].as_str().unwrap();
     commands.shorten_slice_read(3);
@@ -387,11 +357,10 @@ async fn template_bash_shows_any_length_output_raw_without_focus() {
 })).await;
 }
 
-/// Without `focus`, output over `max_output_bytes` is truncated to a head
-/// and a tail with a marker naming the omitted byte range, plus the
-/// existing snapshot recovery pointer -- never scored by Jev.
+/// Bounded native prefixes preserve both stream endpoints without asking
+/// Haskell to read or format the full retained streams.
 #[tokio::test]
-async fn template_bash_over_budget_without_focus_shows_head_tail_and_marker() {
+async fn template_bash_over_budget_native_view_bounds_work_and_preserves_endpoints() {
     let backend = Arc::new(SectionScoreJev {
         requests: Mutex::new(Vec::new()),
     });
@@ -445,15 +414,13 @@ async fn template_bash_over_budget_without_focus_shows_head_tail_and_marker() {
         output.as_bytes().len()
     );
     assert!(output.contains('1'), "head missing: {output}");
-    assert!(output.contains("5000"), "tail missing: {output}");
     assert!(output.contains("err-1"), "stderr head missing: {output}");
-    assert!(output.contains("err-1000"), "stderr tail missing: {output}");
     assert!(
-        output.contains("omitted stdout bytes ") && output.contains("omitted stderr bytes "),
-        "stream-specific omitted-byte-range markers missing: {output}"
+        output.contains("payload clipped") || output.contains("more available"),
+        "partial view must be explicit: {output}"
     );
     assert!(
-        output.contains("Recover retained output with read_output(session_id=\""),
+        output.contains("read_output(session_id=\""),
         "recovery pointer missing: {output}"
     );
     assert!(
@@ -465,50 +432,12 @@ async fn template_bash_over_budget_without_focus_shows_head_tail_and_marker() {
         "the no-focus path must never invoke Jev to score sections: {:?}",
         backend.requests.lock()
     );
-    let slices = commands.slice_requests.lock();
-    assert_eq!(
-        slices.len(),
-        4,
-        "only selected head/tail pages should be read: {slices:?}"
-    );
-    for (stream, stream_len) in [
-        (
-            tidepool_bridge_effects::CommandStream::Stdout,
-            command_output.len() as i64,
-        ),
-        (
-            tidepool_bridge_effects::CommandStream::Stderr,
-            command_stderr.len() as i64,
-        ),
-    ] {
-        let pages = slices
-            .iter()
-            .filter(|(selected, _, _)| *selected == stream)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            pages.len(),
-            2,
-            "expected head and tail for {stream:?}: {pages:?}"
-        );
-        assert_eq!(
-            pages[0].1, 0,
-            "the first page must be the stream head: {pages:?}"
-        );
-        assert!(
-            pages[0].2 > pages[1].2,
-            "the first page should receive the larger head share: {pages:?}"
-        );
-        assert_eq!(
-            pages[1].1 + pages[1].2,
-            stream_len,
-            "the second page must end at the frozen endpoint: {pages:?}"
-        );
-    }
-    assert!(
-        slices.iter().map(|(_, _, bytes)| *bytes).sum::<i64>() <= 2048,
-        "the requested text pages must fit within the tool output budget: {slices:?}"
-    );
-    drop(slices);
+    assert!(commands.slice_requests.lock().is_empty(), "native observation must not fetch pages for Haskell formatting");
+    let budgets = commands.output_budgets.lock();
+    assert_eq!(budgets.as_slice(), &[2048]);
+    assert_eq!(response["items"][0]["value"]["stdout_end"], command_output.len());
+    assert_eq!(response["items"][0]["value"]["stderr_end"], command_stderr.len());
+    assert_eq!(response["items"][0]["value"]["complete"], false);
 })).await;
 }
 

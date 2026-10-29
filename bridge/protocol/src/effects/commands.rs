@@ -233,10 +233,50 @@ pub fn commands() -> Effect {
                 ],
             ),
             record(
+                "CommandObservationView",
+                vec![
+                    ("commandViewJob", "job", HsType::Text),
+                    ("commandViewStatus", "status", named("CommandStatus")),
+                    (
+                        "commandViewStdoutEnd",
+                        "stdout_end",
+                        HsType::maybe(HsType::Int),
+                    ),
+                    (
+                        "commandViewStderrEnd",
+                        "stderr_end",
+                        HsType::maybe(HsType::Int),
+                    ),
+                    ("commandViewPayloadLines", "payload_lines", HsType::Int),
+                    ("commandViewComplete", "complete", HsType::Bool),
+                    ("commandViewText", "text", HsType::Text),
+                ],
+            ),
+            record(
+                "CommandPageView",
+                vec![
+                    ("commandPageJob", "job", HsType::Text),
+                    ("commandPageStream", "stream", named("CommandStream")),
+                    ("commandPageStart", "start", HsType::Int),
+                    ("commandPageEnd", "end", HsType::Int),
+                    ("commandPageNext", "next", HsType::Int),
+                    ("commandPageRetainedStart", "retained_start", HsType::Int),
+                    ("commandPageAvailableEnd", "available_end", HsType::Int),
+                    ("commandPageShownBytes", "shown_bytes", HsType::Int),
+                    ("commandPageOmittedBytes", "omitted_bytes", HsType::Int),
+                    ("commandPageFinished", "finished", HsType::Bool),
+                    ("commandPageLostBytes", "lost_bytes", HsType::Int),
+                    ("commandPageLossy", "lossy", HsType::Bool),
+                    ("commandPagePayloadLines", "payload_lines", HsType::Int),
+                    ("commandPageComplete", "complete", HsType::Bool),
+                    ("commandPageText", "text", HsType::Text),
+                ],
+            ),
+            sum(
                 "RenderedCommand",
                 vec![
-                    ("renderedCommandFacts", "facts", HsType::Value),
-                    ("renderedCommandText", "text", HsType::Text),
+                    ("RenderedObservation", vec![named("CommandObservationView")]),
+                    ("RenderedPage", vec![named("CommandPageView")]),
                 ],
             ),
             record(

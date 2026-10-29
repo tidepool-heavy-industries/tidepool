@@ -471,6 +471,11 @@ async fn resident_primary_unbounded_command_observation_cancels_without_cancelli
 }
 
 #[tokio::test]
+async fn resident_primary_native_command_observation_cancels_without_cancelling_job() {
+    resident_await_watch_case(WatchCase::PrimaryCommandRenderCancellation).await;
+}
+
+#[tokio::test]
 async fn resident_primary_foreground_command_observation_cancels_without_cancelling_job() {
     resident_await_watch_case(WatchCase::PrimaryCommandForegroundCancellation).await;
 }
@@ -1366,6 +1371,7 @@ enum WatchCase {
     PrimarySleepCancellation,
     PrimaryCommandAwaitCancellation,
     PrimaryCommandForegroundCancellation,
+    PrimaryCommandRenderCancellation,
     PrimaryCommandNotifyCancellation,
 }
 
@@ -1384,6 +1390,7 @@ async fn resident_await_watch_case(case: WatchCase) {
             Some("Cmd.observe (Cmd.Observation Cmd.UntilFinished 0) job")
         }
         WatchCase::PrimaryCommandForegroundCancellation => Some("Cmd.await job"),
+        WatchCase::PrimaryCommandRenderCancellation => Some("case job of NativeJob.Job key -> send (CommandRenderWith key (RenderCommandObservation (-1) 1024))"),
         WatchCase::PrimaryCommandNotifyCancellation => {
             Some("Cmd.observeCompletion (Cmd.Observation Cmd.UntilFinished 0) job")
         }
@@ -1464,6 +1471,11 @@ async fn resident_await_watch_case(case: WatchCase) {
              data WaitOutput = WaitOutput {{ settled :: Bool }} deriving (Generic, ToJSON, JsonSchema)\n\
              data ResidentTools mode = ResidentTools {{ waitForCommand :: mode :- Call WaitInput WaitOutput }} deriving (Generic)\n"
         )
+    };
+    let preamble = if matches!(case, WatchCase::PrimaryCommandRenderCancellation) {
+        insert_preamble_imports(&preamble, "qualified Tidepool.Command.Types as NativeJob")
+    } else {
+        preamble
     };
     let templates = resident_workbench_templates(&preamble, "ActorEffects", "");
     let include_refs: Vec<_> = include.iter().map(std::path::PathBuf::as_path).collect();

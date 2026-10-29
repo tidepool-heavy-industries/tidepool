@@ -558,6 +558,7 @@ pub(super) fn waits_for_completion(request: &CommandsReq) -> bool {
         CommandsReq::CommandAwaitWith(..)
             | CommandsReq::CommandAwaitAndNotifyWith(..)
             | CommandsReq::CommandWaitWith(..)
+            | CommandsReq::CommandRenderWith(..)
     )
 }
 

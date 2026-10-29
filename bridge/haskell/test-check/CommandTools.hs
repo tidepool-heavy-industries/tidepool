@@ -47,7 +47,7 @@ runCommands action =
           else if milliseconds == -1 then Right finishedStatus else Right Cmd.CommandRunning
       CommandRenderWith key view -> do
         record (Rendered key view)
-        pure (Right (Core.RenderedCommand (toJSON nativeFacts) "native bounded display"))
+        pure (Right (Core.RenderedObservation (Core.CommandObservationView "job-issued" finishedStatus (Just 700000) (Just 90000) 2 False "native bounded display")))
       CommandInputWith key text -> record (InputSubmitted key text) >> pure (Right ())
       CommandFinishInputWith _ _ -> pure (Left (Cmd.CommandInputAcceptedCloseUnconfirmed "EOF not confirmed"))
       CommandCloseInputWith _ -> pure (Right ())

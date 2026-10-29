@@ -228,8 +228,7 @@ async fn freshly_scaffolded_agent_spec_installs_notebook_and_workspace_tools() {
     let mut round = next_hosted_script_round(&mut requests, &mut pending, &root).await;
     let response = round.settled_output("scaffold-shell");
     assert_eq!(response["status"], "committed", "{response}");
-    let output = response["items"][0]["output"].as_str().unwrap();
-    let snapshot = retained_snapshot(output, stdout.len(), stderr.len()).to_owned();
+    let snapshot = retained_snapshot(&response["items"][0], stdout.len(), stderr.len());
     for (section, tail) in [(1, "stdout-tail"), (2, "stderr-tail")] {
         let source = format!("{snapshot}\nrecovered <- Project.Shell.section snap (Project.Shell.SectionId {section})\ndisplay (show recovered)");
         let call_id = format!("scaffold-recover-{section}");
@@ -318,36 +317,20 @@ async fn pinned_shell_component_refuses_expired_retained_output_without_rerun() 
         .await;
 }
 
-fn retained_snapshot(output: &str, stdout_bytes: usize, stderr_bytes: usize) -> &str {
+fn retained_snapshot(item: &serde_json::Value, stdout_bytes: usize, stderr_bytes: usize) -> String {
+    let output = item["output"].as_str().expect("bounded command display");
     assert!(output.len() <= 2048, "complete UTF-8 envelope: {output}");
     assert!(output.contains('λ') && output.contains('μ'), "{output}");
     assert!(
         !output.contains('\u{fffd}'),
         "UTF-8 decoding loss: {output}"
     );
-    assert!(
-        output.contains("stdout-tail") && output.contains("stderr-tail"),
-        "{output}"
-    );
-    assert!(
-        output.contains("omitted stdout bytes ") && output.contains("omitted stderr bytes "),
-        "{output}"
-    );
-    let pointer = output.lines().last().unwrap();
-    let snapshot = pointer
-        .strip_prefix("Recover without rerunning: ")
-        .and_then(|value| value.strip_suffix('.'))
-        .unwrap();
-    assert!(
-        snapshot.starts_with("let snap = Project.Shell.outputSnapshotFor \""),
-        "{pointer}"
-    );
-    assert!(
-        snapshot.ends_with(&format!(" {stdout_bytes} {stderr_bytes}")),
-        "{pointer}"
-    );
-    assert!(!output.contains("{{job_binding}}"), "{output}");
-    snapshot
+    let facts = &item["value"];
+    let key = facts["session_id"].as_str().expect("issued job identity");
+    assert_eq!(facts["stdout_end"], stdout_bytes);
+    assert_eq!(facts["stderr_end"], stderr_bytes);
+    assert_eq!(facts["complete"], false);
+    format!("recoveryJob <- Cmd.lookupJob (pack {key:?})\nlet snap = Project.Shell.outputSnapshot recoveryJob {stdout_bytes} {stderr_bytes}")
 }
 
 async fn assert_pinned_shell_recovery(campaign: &mut TestCampaign) {
@@ -378,11 +361,10 @@ async fn assert_pinned_shell_recovery(campaign: &mut TestCampaign) {
     request.supply(Ok(commands.clone()));
     let response = invoked.await;
     assert_eq!(response["status"], "committed", "{response}");
-    let output = response["items"][0]["output"].as_str().unwrap();
-    let snapshot = retained_snapshot(output, stdout.len(), stderr.len());
+    let snapshot = retained_snapshot(&response["items"][0], stdout.len(), stderr.len());
 
-    // Evaluate the exact pointer emitted by the pinned source, rather than
-    // reconstructing a Job or asking the command backend to execute again.
+    // Recover using the issued job identity and frozen stream endpoints;
+    // lookup and section inspection must not execute the command again.
     let policy = std::sync::Arc::clone(&campaign.root_installation.policy);
     let store = super::display_output::open_run_store(campaign.session_root.path()).unwrap();
     for (section, tail) in [(1, "stdout-tail"), (2, "stderr-tail")] {
