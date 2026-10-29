@@ -1571,6 +1571,30 @@ pub(in crate::session) mod semantic_currency_tests;
 pub(in crate::session) mod tests {
     use super::*;
 
+    pub(in crate::session) fn reject_omitted_family(
+        base: DeclarationPublicationBase,
+        family: &ExportIdentity,
+        report: &mut dyn FnMut(crate::CompilerTransactionClose),
+    ) -> RejectedDeclarationPublication {
+        let mut selection = base.selected_facts(report).unwrap();
+        let complete = selection.families.len();
+        selection.families.retain(|selected| selected != family);
+        assert_eq!(selection.families.len() + 1, complete);
+        let CertifiedDeclarationPublication::Rejected(rejected) =
+            base.certify_new_join(selection, report).unwrap()
+        else {
+            panic!("omitting an initial-context family must refuse the actual join");
+        };
+        assert!(matches!(
+            rejected.receipt.outcome().decision,
+            tidepool_toolchain::declaration_join::JoinDecision::Rejected {
+                reason: tidepool_toolchain::declaration_join::JoinRejection::InstanceMismatch,
+                ..
+            }
+        ));
+        rejected
+    }
+
     pub(in crate::session) fn reject_missing_export(
         first: AcceptedDeclarationPublication,
         authored: &Arc<tidepool_toolchain::declaration_join::CertifiedAuthoredDeclaration>,

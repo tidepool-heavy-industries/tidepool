@@ -224,6 +224,212 @@ fn binding_id(resident: &PublicationSession, scope: ScopeId, name: &str) -> Sess
 }
 
 #[test]
+fn first_authored_projection_and_public_join_retain_initial_source_families() {
+    use tidepool_toolchain::declaration_join::ExactModuleIdentity;
+
+    assert!(ExactDeclarationContext::empty()
+        .declaration_join_inputs(Arc::new(tempfile::tempdir().unwrap()))
+        .unwrap()
+        .inspect_family_closure(&[], &mut |_| panic!(
+            "empty inputs cannot submit compiler work"
+        ))
+        .unwrap()
+        .is_empty());
+    tidepool_testing::eval_harness::require_extract();
+    let root = tempfile::tempdir().unwrap();
+    let sources = root.path().join("sources");
+    std::fs::create_dir(&sources).unwrap();
+    std::fs::write(
+        sources.join("InitialFamilySupport.hs"),
+        include_str!("fixtures/initial-family-support.hs"),
+    )
+    .unwrap();
+    let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+    let mut includes = effects.include_paths().to_vec();
+    includes.push(sources);
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        includes,
+    );
+    let producer_root = root.path().join("producer");
+    std::fs::create_dir(&producer_root).unwrap();
+    let templates = [turn::TurnTemplate {
+        kind: TemplateSelector::Expr,
+        source: assemble_expression_module(
+            &turn::insert_preamble_imports(&recipe.preamble, "qualified InitialFamilySupport"),
+            "__result",
+            &recipe.row,
+            "{{TURN}}",
+            ExpressionLift::Effectful,
+        ),
+    }];
+    let include = recipe
+        .include
+        .iter()
+        .map(PathBuf::as_path)
+        .collect::<Vec<_>>();
+    let turn::TurnResult::Expr { compiled, .. } = tidepool_testing::with_settlement(|settlement| {
+        turn::run_turn(
+            turn::TurnRequest {
+                exact_context: None,
+                session_id: None,
+                turn_text: "pure InitialFamilySupport.initialValue",
+                templates: &templates,
+                include: &include,
+                session_root: &producer_root,
+                inject_modules: &[],
+                gen: 1,
+                verdict: None,
+                retained_imports: &[],
+            },
+            settlement,
+        )
+    })
+    .unwrap() else {
+        panic!("the initial source producer is an actual ordinary expression");
+    };
+    let initial_source = compiled
+        .published_source_original_selection(
+            compiled
+                .ordinary_original_compile_input()
+                .unwrap()
+                .original_input_identity(),
+            &ExactModuleIdentity {
+                unit: "main".into(),
+                module: "InitialFamilySupport".into(),
+            },
+        )
+        .unwrap();
+    let mut lib = SessionLib::open(
+        SessionId(1006),
+        &root.path().join("session"),
+        ModuleEnv::standalone_default(),
+    )
+    .unwrap()
+    .with_validation_include(recipe.include.clone());
+    let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
+    tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
+        .unwrap();
+    let mut resident =
+        ResidentSession::unbootstrapped(frunk::HNil, QuietOutput, 1024 * 1024, Some(lib));
+    let public_source = resident.mint_notebook_scope_with_lease(None).unwrap();
+    let public = public_source.scope();
+    let owner = RecoveryPublicOwner::new(
+        &tidepool_repr::ActorPath::parse("root/initial-family").unwrap(),
+        1,
+    )
+    .unwrap();
+    assert!(matches!(
+        resident
+            .initialize_durable_public_scope(owner.clone(), public)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: public,
+            ..SessionRunContext::ROOT
+        })
+        .unwrap();
+    let pending = resident
+        .state
+        .stage_published_source_originals_in(public, initial_source)
+        .unwrap();
+    resident.state.publish_source_originals(pending).unwrap();
+    assert!(
+        super::paired_publication::tip(resident.state.lib(), Generation(0))
+            .unwrap()
+            .is_none()
+    );
+    bootstrap_world_for(&mut resident, &recipe, &public_source);
+    let execution = begin_execution(&mut resident, &public_source, &owner);
+    let original = execute_cell(
+        &mut resident,
+        &public_source,
+        &recipe,
+        &execution,
+        "answer :: Int\nanswer = 42",
+    );
+    let authored = resident
+        .state
+        .lib()
+        .log
+        .certified_authored_arc_at(original)
+        .unwrap();
+    assert!(
+        authored
+            .family_closure()
+            .iter()
+            .all(|family| family.module != "InitialFamilySupport"),
+        "the new declaration does not import the retained initial module"
+    );
+    let private = super::paired_publication::tip(resident.state.lib(), original)
+        .unwrap()
+        .unwrap();
+    let retained = private
+        .families
+        .iter()
+        .filter(|family| family.module == "InitialFamilySupport")
+        .cloned()
+        .collect::<Vec<_>>();
+    let [family] = retained.as_slice() else {
+        panic!("the first private receipt retains exactly one initial-source family: {retained:?}");
+    };
+    assert!(
+        private
+            .instances
+            .families
+            .iter()
+            .all(|selected| selected != family),
+        "complete compiler family evidence does not select a lexical instance"
+    );
+    let intent = resident.freeze_private_execution(&execution).unwrap();
+    let publication =
+        certify_declarations(&mut resident, &public_source, owner.clone(), intent.clone());
+    assert!(projection_is_reused(&publication));
+    assert!(publication
+        .accepted_join_for_test()
+        .family_closure()
+        .contains(family));
+    let forced = force_join(&mut resident, &public_source, owner.clone(), intent.clone());
+    assert_eq!(
+        forced.accepted_join_for_test().family_closure(),
+        publication.accepted_join_for_test().family_closure()
+    );
+    let before = resident.public_visibility_snapshot_in(public).unwrap();
+    let rejected = source_action_with_original(
+        &mut resident,
+        public_source.original_source().clone(),
+        |resident, report| {
+            let base = resident
+                .state
+                .restage_declaration_publication(owner.clone(), intent)
+                .unwrap();
+            super::paired_publication::tests::reject_omitted_family(base, family, report)
+        },
+    );
+    assert!(matches!(
+        resident
+            .state
+            .revalidate_declaration_rejection(&rejected)
+            .unwrap(),
+        DeclarationPublicationRejection::Rejected { .. }
+    ));
+    assert_eq!(
+        resident.public_visibility_snapshot_in(public).unwrap(),
+        before
+    );
+    assert!(matches!(
+        resident
+            .attempt_public_manifest(publication.stage().unwrap(), &PublicationDecision::new())
+            .map(crate::session::settled_manifest_attempt)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+}
+
+#[test]
 fn paired_independent_authored_rebase_preserves_originals_and_current_winners() {
     use tidepool_toolchain::artifact_inventory::ArtifactBindingNode;
 
