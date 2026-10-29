@@ -10,7 +10,10 @@ contradictions and reachable failures, not a new generic checklist framework.
 
 Verify approved deletions across authored surfaces, generated protocol/site paths,
 production dispatch, tests, prompts and examples: seamless replaceActor/R.replace,
-paused record-handler repair, unused root-spawn wrappers and split checked starts.
+paused record-handler repair, unused root-spawn wrappers, split checked starts and
+prepared catalog/workspace deployment. Inspect CLI/configuration/build inputs,
+retained run launch/reopen, test rosters and docs so deleted deployment cannot
+survive as a fallback. Preserve runtime Originals and exact compiler facts.
 Check that source reload, equal-surface ReplaceSpec, shared-machine mode, helpers,
 requests and finish remain. A wrapper or renamed fallback is not deletion. Existing
 owning error payloads and uncertainty may not be flattened into success/strings.
@@ -21,7 +24,10 @@ consumers. Old G3-C01/C04 inventory counts or blanket syntax rules are not a rel
 prerequisite. Never weaken an applicable authority check to clear a scan.
 
 Review meaningful executed histories and negative controls on the exact joined
-source, then the matching frozen/live qualification. Report confirmed findings,
+source, then matching local CLI/live qualification. Challenge fresh-capture versus
+strict-reopen separation, final-path compiler declaration and run-owned dependency
+retention across service epochs. Portable frozen packaging is deferred.
+Report confirmed findings,
 intentional exclusions and untested boundaries separately. Broader inventory,
 performance and full historical G3 audits remain deferred unless a reachable core
 defect warrants a bounded expansion.

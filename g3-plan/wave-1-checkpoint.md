@@ -10,8 +10,12 @@ core itself is not yet qualified.
 
 Integration: `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`, branch
 `integration/g2-domain-runtime-20261023`, HEAD
-`c1a61ae15e` (code before this checkpoint update). The accepted cleanup candidates
-are integrated. Their source-specific checks remain distinct from hosted release
+`6e07e19a9f01d1bf4ce6c30ea057cb5c564b5648` (code before this documentation update).
+The user approved source-only local delivery: delete prepared catalog/workspace
+deployment, capture and automatically compile fresh runs, strictly reopen the same
+run, and defer portable frozen bundles. Implementation is underway outside this
+integration; no source-only joined or live pass is established. The accepted cleanup
+candidates are integrated. Their source-specific checks remain distinct from hosted release
 acceptance. New cleanup expansion is stopped while the delivery blockers below
 are resolved.
 
@@ -26,7 +30,8 @@ are resolved.
 | Paired installed-program facts | Accepted 1c3defc765 + 9f339fd8d5 integrated as 4bc9fbdbb0 + c1a61ae15e | Runtime library/test compilation and three actual candidate controls pass; exact-case compiler declaration verified. Integrated consumer checks remain pending; no full zero-root or support graph-equivalence claim |
 | Named standing Tools output | Separate bounded reporting follow-up open | Generic Kernel failure still drops retained output; independent machine fencing is unchanged. No global output-preservation claim |
 | Earlier joined foundations | Fused start, C/D1 normal shutdown, realm reconciliation, canonical registry and OwnedCheckout | Their source-specific receipts below remain valid within scope; they do not qualify this HEAD or substitute for current hosted checks |
-| Core release qualification | Not accepted | Same-SHA production matrix, scoped joined audit, existing frozen qualifier and bounded live Persona still required |
+| Source-only startup and retained run | Approved implementation underway; not joined at this checkpoint | Fresh capture/automatic compile, strict reopen, declaration after final run/bin copies and full run-owned assets/tools/Nix closure remain unqualified; preserve runtime Originals and separate service epoch roots |
+| Local core qualification | Not accepted | Same-SHA local CLI/core histories, scoped joined audit and actual Persona DeepSeek Flash/high coding run with memory/helper/shell/reload/restart required; portable frozen bundle deferred |
 
 The [joined cleanup evidence](/srv/swarm/evidence/inanna/g3-three-cleanups-joined-20261028)
 retains the exact selections, logs and individual reports. At 22a5,
@@ -63,14 +68,16 @@ remain separate from the integration run.
 3. Once startup works, do typed helper requests, failed-cell nonpublication,
    cancellation, retained displays, source reload and shutdown pass together on
    one integrated revision? Prove ordinary multi-cell and helper success first,
-   then exercise supported failure/recovery boundaries. An early matched,
-   explicitly unqualified bundle is permitted when the actual CLI probe needs it.
-4. Does one matched frozen bundle support bounded live Persona interaction and
-   explicit same-run restart? No current-source frozen/live acceptance exists.
-   Preserve protected WIP and use a clean recorded release checkout. Measure
-   scratch requirements before bundle assembly. Basic Persona uses installed
-   AgentSpec/workbench dispatch; the standing Tools reporting gap is separate but
-   remains an open supported-route obligation.
+   then exercise supported failure/recovery boundaries through source-only fresh
+   launch and strict same-run reopen. Prepared deployment is being deleted; no
+   bundle preparation prerequisite remains for the local probe.
+4. Does the actual local source-only run support bounded live coding with existing
+   Persona/DeepSeek Flash/high, memory, shell, helpers, reload and same-run restart?
+   No current-source local/live acceptance exists. Verify retained final binaries,
+   compiler declaration, sources/assets/tools and run-lifetime Nix roots before
+   restart; service epoch retirement must not destroy run dependencies. Portable
+   bundles are deferred. The standing Tools reporting gap remains a supported-route
+   obligation even though basic Persona uses installed AgentSpec/workbench dispatch.
 
 Shared-machine mode remains the production default. Dedicated capability comparison
 is deferred; no mode removal is authorized. Eager completed-value/per-write
@@ -270,9 +277,11 @@ plus refusals, cancellation with no trailing/after_tool and next-cell progress,
 zero-hole loss/late enrollment, pending HOST closure, post-publication loss,
 callback-after-failed-suffix, exact parked refusal and explicit native restart
 without uncertain replay. Inspect cleanup before observer getters or unrelated
-checkouts can mask it. Then use the existing frozen qualifier, actual bounded live
-Persona and scoped adversarial joined review; no parallel qualifier or complete
-historical G3 matrix is a prerequisite.
+checkouts can mask it. Then use actual local source-only CLI and bounded live
+Persona coding with DeepSeek Flash/high, durable memory and strict same-run reopen,
+plus scoped adversarial joined review. Portable frozen bundles and the complete
+historical G3 matrix are not prerequisites. Source-only deletion does not establish
+a fix for the retained compiler or stack failures.
 
 Retain the old diagnostic scan and unjoined inventory/phase obligations in the
 [prior checkpoint](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/plan-pair-review/core-scope-before/g3-plan/wave-1-checkpoint.md).

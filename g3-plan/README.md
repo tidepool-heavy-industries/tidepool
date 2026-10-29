@@ -9,9 +9,11 @@ additional work or override these gates.
 
 ## Intended outcome
 
-Deliver a small reliable interactive Exomonad/Persona core on the shared-machine
-production default. A settled ordinary error or cancellation permits the next
-cell. Helpers and typed requests can start, return and finish. Source reload and
+Deliver a small reliable interactive Exomonad/Persona core on this local server,
+using the shared-machine production default. The primary workload is coding with
+the existing Persona, DeepSeek Flash and high effort. Preserve durable memory,
+shell/file effects, typed helpers, reload and same-run restart. A settled ordinary
+error or cancellation permits the next cell. Helpers and typed requests can start, return and finish. Source reload and
 equal-surface AgentSpec ReplaceSpec remain supported within their bounded existing
 contracts. Displays and captured callbacks keep their actual backing through
 publication and later suffix failure.
@@ -22,6 +24,21 @@ an uncertain effect to make recovery appear successful. This is explicit restart
 not transparent recovery of a live notebook.
 
 ## Approved simplification
+
+Delete prepared catalog and prepared workspace deployment, including their launch
+requirements and fallback routes. Fresh runs capture their selected sources and
+compile automatically. Reopening the same durable run strictly verifies its
+retained inputs; it must not silently recapture current workspace/configuration or
+replay uncertain work. Keep runtime Originals, exact compiler facts and identity
+checks: runtime compilation products are not the deleted deployment feature.
+
+Issue the retained compiler-service declaration only after final run/bin copying.
+Retain the full run-owned asset/tool dependencies and Nix closure independently of
+compiler-service epoch roots. [Task 3.3](epic-3-verification-and-qualification/task-3.3-hosted-persona-qualification/TASK.md)
+owns that source-only run contract and its failure/refusal controls. Portable
+frozen bundles are deferred; neither preparation nor bundle freezing is a local
+startup or acceptance prerequisite. This approved deletion is being implemented,
+not yet joined or qualified.
 
 Delete seamless stateful actor replacement: replaceActor / R.replace, its
 predecessor/successor state handoff and paused record-handler repair. Handler
@@ -41,7 +58,7 @@ removed as part of this scope decision.
 |---|---|
 | [Epic 1](epic-1-compiler-inventory/EPIC.md) | Preserve joined compiler authority and evidence; broader inventory/performance work is deferred unless a reachable core defect requires a bounded repair |
 | [Epic 2](epic-2-private-execution-lifecycle/EPIC.md) | Fused starts, terminal evidence, replacement deletion and bounded notebook execution closure |
-| [Epic 3](epic-3-verification-and-qualification/EPIC.md) | Same-SHA core histories, scoped adversarial joined audit, existing frozen qualifier and a real bounded live Persona run |
+| [Epic 3](epic-3-verification-and-qualification/EPIC.md) | Same-SHA local source-only startup/reopen, core histories, scoped joined audit and a real bounded live Persona coding run |
 
 Abort/cancellation, failure classification, atomic lifecycle enrollment and
 stateful replacement deletion are integrated. The completed typed-startup and
@@ -56,7 +73,8 @@ remains unjoined with unresolved original host failures. Preserve exact compiler
 identity; do not prescribe merging this candidate before its evidence supports
 that decision. The next milestone is actual startup, multiple cells and a typed
 helper request/finish on the integrated candidate, followed by the remaining core
-histories and frozen/live acceptance.
+histories and local live acceptance. Source-only startup does not itself resolve
+the retained compiler or stack failures.
 
 ## Bounded notebook execution closure
 
@@ -91,9 +109,11 @@ settled error/cancel must be followed by a successful next cell; unsafe native
 state must refuse continuation and use explicit same-run restart instead.
 
 [Task 3.2](epic-3-verification-and-qualification/task-3.2-fast-runtime-actor-matrix/TASK.md)
-owns that matrix. Use the existing frozen qualification owner and a real bounded
-live Persona run under [Task 3.3](epic-3-verification-and-qualification/task-3.3-hosted-persona-qualification/TASK.md),
-plus a scoped independent joined audit. No new qualification runner is planned.
+owns that matrix. Use the existing counted native tests, actual local CLI startup
+and a real bounded live Persona coding run under [Task 3.3](epic-3-verification-and-qualification/task-3.3-hosted-persona-qualification/TASK.md),
+plus a scoped independent joined audit. Map surviving tests to the local source-only
+contract; delete prepared-deployment prerequisites instead of retaining an alternate
+launch path or building a second qualification framework.
 Full historical G3 compiler/lifecycle matrices, inventory completion and performance
 programs are later work unless a specific reachable core defect makes them relevant.
 
@@ -101,8 +121,8 @@ programs are later work unless a specific reachable core defect makes them relev
 
 Record exact source/artifacts, compile results, nonzero executed counts, cleanup,
 negative controls and untested boundaries. Candidate review, joined execution and
-frozen/live qualification are separate facts. The coordinator reviews production
-issuers and consumers and the cumulative diff; a passing count or worker report
+local live qualification are separate facts. Portable frozen delivery is deferred.
+The coordinator reviews production issuers and consumers and the cumulative diff; a passing count or worker report
 alone is not acceptance. Test authority through production constructors, with
 independent failure or mutation controls where they distinguish the repair.
 

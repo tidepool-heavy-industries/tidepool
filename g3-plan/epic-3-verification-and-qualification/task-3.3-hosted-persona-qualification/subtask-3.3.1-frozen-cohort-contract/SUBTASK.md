@@ -1,19 +1,24 @@
-# Subtask 3.3.1 — Preserve the existing frozen contract
+# Subtask 3.3.1 — Retain local run inputs and verify strict reopen
 
-Status: qualifier machinery exists; final core candidate qualification pending.
+Status: source-only implementation/qualification pending. The path retains its
+historical name; portable frozen-bundle qualification is deferred.
 Parent: [Task 3.3](../TASK.md).
 
-The existing build/package/qualification.py and owning README control source,
-profile, compiler, assets, discovered roster and required cleanup. Preserve actual
-confirmed domain/process cleanup, runner-reaped checks and missing-evidence refusal.
-No parallel aggregate classifier, modified frozen descriptor or alternative runner.
+Verify the existing run owner's fresh capture and strict reopen separately.
+Fresh startup automatically compiles captured sources; same-run reopen must refuse
+missing/changed/inaccessible retained inputs without recapturing current workspace
+or reconstructing authority from ambient paths. Validate before stopping a live
+host. Preserve durable memory, runtime Originals, exact source facts and admitted
+reload as a separate operation.
 
-Map the approved core to existing relevant cohorts. Any obsolete seamless-replacement
-selector must be removed with the approved feature deletion in the owning roster,
-while preserving real retirement/request settlement and reload/ReplaceSpec controls.
-Do not weaken uncertainty or cleanup acceptance to make the narrowed roster pass.
+Issue the compiler-service declaration only after final run/bin copies. Follow all
+production consumers of retained binaries, library inputs, assets and tools; keep
+run-owned Nix closure roots independent of compiler-service epoch roots. Verify
+partial failure, epoch replacement, missing retention, final retirement and late
+refusal through actual owners. A hash or a cache hit alone is not lifetime retention.
 
-Only change qualification source for an actual required mismatch. Then run its
-existing Python regressions and rebuild/refreeze affected products. Record compile,
-source discovery and executed results separately. Full historical G3 compiler and
-lifecycle matrices are not prerequisites for the core's frozen/live qualification.
+Use the parent's pass/fail histories and existing counted runners/CLI. Remove old
+prepared-deployment launch branches and only-prepared acceptance prerequisites;
+keep genuine source identity, cleanup, no-replay and missing-evidence controls.
+Record exact current-source products and nonzero outcomes. No portable descriptor
+or new retention service is a prerequisite.

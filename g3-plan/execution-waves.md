@@ -1,14 +1,16 @@
 # Delivery gates for the interactive core
 
-Status: active work order, reconciled against code c1a61ae15e and the dc935 hosted
-failures. [README](README.md) owns the supported product; the
+Status: active work order, reconciled against code 6e07e19a9f and the approved source-only
+local-server direction. Compiler and stack failures remain unqualified.
+[README](README.md) owns the supported product; the
 [checkpoint](wave-1-checkpoint.md) binds claims to exact source and artifacts.
 Completion of refactors is not a forecast of delivery readiness.
 
 ## Work admission
 
-Finish the joined checks for accepted changes. Start no miscellaneous cleanup,
-broader compiler migration, lifecycle redesign or historical full matrix. A new
+Implement the approved prepared catalog/workspace deployment deletion through the
+existing source capture and run-launch owners, and close joined checks for accepted
+changes. Start no miscellaneous cleanup, broader compiler migration, lifecycle redesign or historical full matrix. A new
 repair needs a concrete failure of the supported core, an owning mechanism and a
 discriminating check. Independent source investigation may proceed alongside the
 current gate; implementation should not get ahead of its evidence.
@@ -16,24 +18,25 @@ current gate; implementation should not get ahead of its evidence.
 Do not remove helpers, typed requests, refresh, source reload, equal-surface
 ReplaceSpec or committed callbacks to obtain a pass. If evidence makes a support
 change materially simpler, present the cost and lost behavior to the user first.
-The approved replacement deletion and other deferrals remain unchanged.
+The approved replacement deletion remains. Portable frozen delivery is now deferred;
+runtime Originals, exact source identity and strict same-run reopen remain required.
 
 ## Ordered milestones
 
 | Gate | Immediate work | Evidence required to advance |
 |---|---|---|
-| 0. Close the integrated tranche | Compile directly affected runtime/actor/host consumers and execute the focused joined checks for the completed typed-startup and paired-facts changes. Preserve their candidate receipts separately. | Exact joined source, artifacts, nonzero executed counts and cleanup; no unsupported aggregate green claim. |
-| 1. Establish actual startup | Distinguish native poll-stack pressure from a test-only execution contract mismatch. Inspect the retained core and actual CLI runtime/profile before choosing a repair. In parallel, identify the exact phase-home refusal in the isolated bootstrap carrier; do not merge it merely because diagnostic variants passed. | Actual host reaches initialized interactive state using its own runtime, compiler and assets. Confirm ordinary first-World identity. Re-run the named host controls after the relevant repair; a crash before their assertions is not a semantic verdict. |
+| 0. Integrate the source-only contract | Delete prepared catalog/workspace deployment and migrate launch, capture/reopen, retained compiler declaration and actual consumers. Close accepted typed-startup/paired-facts joined checks. | Complete deletion census and affected consumer compilation; exact fresh-start/reopen/refusal controls under Task 3.3, source/artifact identity and cleanup. Candidate passes do not establish joined acceptance. |
+| 1. Establish actual local startup | Use fresh source capture and automatic compilation through the actual CLI/runtime/profile. Distinguish native poll-stack pressure from a test-only contract mismatch. Investigate the held phase-home refusal without assuming its carrier must merge. | Host reaches initialized interactive state with retained compiler, source, assets and tools, without a prepared deployment. Confirm first-World identity and actual scenario entry; rerun failed controls after the relevant repair. |
 | 2. Prove ordinary usefulness | On that integrated candidate, run successive notebook cells, a real file effect, and a helper that receives two typed requests, replies and finishes. | Expected values/effects, retained earlier results, next-cell progress and truthful shutdown evidence through production consumers. This milestone is usable-path evidence, not release acceptance. |
 | 3. Prove the supported boundaries | Run the scoped Task 3.2 histories: failed-cell nonpublication/evidence, cancellation, callback survival, reload/ReplaceSpec refusal, task loss, handler retirement and explicit same-run restart without uncertain replay. Complete the independent joined review. | Every required relationship maps to a real selector/run and exact receipt, including provider-visible output where supported. Retain missing coverage and unresolved failures explicitly. |
-| 4. Qualify the delivery | Freeze the final matched bundle, execute its applicable mandatory qualification cohorts and a bounded real Persona interaction with helper completion, refresh, restart and cleanup. | One final source/profile/compiler/assets contract and actual live-provider result. Scripted Persona or component tests alone do not qualify delivery. |
+| 4. Qualify local delivery | Run the final source-only CLI candidate and a bounded real Persona coding workflow with DeepSeek Flash/high, memory, shell/file work, typed helper completion, reload, same-run restart and cleanup. | One recorded source/profile/run-owned compiler/assets/tool closure and actual live-provider result; strict reopen and no uncertain replay. Portable frozen packaging is deferred; scripted or component tests alone do not qualify live delivery. |
 
-Gate 1 must not be postponed until all component matrices are green. If the real
-CLI probe requires a frozen descriptor, assemble and freeze an explicitly
-unqualified candidate through the existing package owner early. Freezing is
-artifact preparation, not acceptance. Measure scratch growth and use a clean
-recorded checkout; preserve protected WIP. Rebuild/refreeze after code changes.
-Do not create an ad-hoc descriptor or alternate qualification runner.
+Gate 1 must not be postponed until all component matrices are green. The approved
+local launch captures sources and compiles automatically; it must not require a
+prepared descriptor or portable bundle. Measure scratch growth and use the
+recorded local candidate. Preserve protected WIP. After code changes, requalify the
+actual source/runtime and fresh-run inputs; an existing durable run still reopens
+only its own retained inputs. Reuse the existing CLI and counted test owners.
 
 ## Questions that select the next repair
 
@@ -56,11 +59,11 @@ Do not create an ad-hoc descriptor or alternate qualification runner.
    gap. Basic Persona uses installed AgentSpec/workbench dispatch, so this gap does
    not prevent that first probe. It remains a Task 3.2 obligation for supported
    standing tools; no silent scope deletion or inference of machine safety follows.
-4. **Can the candidate be frozen and restarted with truthful cleanup?** Current
-   source has no matched frozen/live acceptance. Determine exact required cohorts,
-   resource growth and restart evidence before making a delivery claim. Full-roster
-   reporting mismatches do not authorize fabricated cleanup or skipped mandatory
-   checks.
+4. **Can the local run reopen with truthful cleanup and no ambient repair?**
+   No source-only local/live acceptance exists. Verify the retained final binary
+   paths, source/configuration, assets/tools and Nix roots before stopping a live
+   host. Run-owned closure must survive compiler-service epoch retirement. Missing
+   or changed retained input refuses; portable packaging is not a prerequisite.
 
 ## Stopping and escalation
 

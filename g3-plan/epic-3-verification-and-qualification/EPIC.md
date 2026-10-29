@@ -10,7 +10,7 @@ qualified. Parent: [approved scope](../README.md). The
 |---|---|
 | [3.1 Compiler checks](task-3.1-fast-compiler-matrix/TASK.md) | Affected compiler controls for a reachable core defect; full historical matrix deferred |
 | [3.2 Core histories](task-3.2-fast-runtime-actor-matrix/TASK.md) | Same-SHA production histories for cells, helpers, reload, cancellation, callbacks, closure and explicit restart |
-| [3.3 Qualification](task-3.3-hosted-persona-qualification/TASK.md) | Existing frozen qualifier plus a real bounded live Persona run |
+| [3.3 Qualification](task-3.3-hosted-persona-qualification/TASK.md) | Local source-only capture/reopen and a real bounded live Persona coding run |
 | [3.4 Scoped joined audit](task-3.4-migration-contract-checks/TASK.md) | Independently challenge the actual joined core and verify complete approved deletions |
 
 Do not condition core delivery on completion of all historical G3 inventory,
@@ -26,10 +26,12 @@ nonzero selections with the revision's pinned resources. Inspect actual outcomes
 not source registration, pointer equality, linked test binaries or cleanup getters
 that hide the defect. Retain failures and sensitivity controls separately.
 
-The final qualifier uses one frozen bundle-owned source/profile/compiler/assets
-contract. Reuse build/package/qualification.py and its existing runner; no parallel
-harness or hand-edited descriptor. The live Persona claim requires an actual
-bounded provider run, not scripted-only evidence. Exact/VisibleHistory uncertainty
+Local qualification uses one recorded source/profile and run-owned compiler,
+source, asset/tool and Nix closure contract. Delete prepared catalog/workspace
+deployment and migrate meaningful tests through the existing counted runners and
+actual CLI. Portable frozen bundles are deferred. The live Persona claim requires
+actual bounded coding with the existing DeepSeek Flash/high selection, memory,
+helpers and shell, not scripted-only evidence. Strict same-run reopen, uncertainty
 refusal and restart no-replay remain mandatory.
 
 Shared-machine mode is the production acceptance path. Dedicated capability

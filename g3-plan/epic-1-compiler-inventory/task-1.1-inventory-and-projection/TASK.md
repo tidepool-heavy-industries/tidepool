@@ -4,6 +4,10 @@ Status: the bounded bootstrap compiler-basis candidate is held outside integrati
 with unresolved original hosted failures. Broader inventory/projection migration and full
 historical matrices remain deferred. Parent: [Epic 1](../EPIC.md).
 The [checkpoint](../../wave-1-checkpoint.md) owns exact execution status.
+Deleting prepared catalog/workspace deployment does not delete runtime Originals,
+selected source facts or this strict compiler-identity obligation. Reproduce any
+required repair through the approved source-only startup; do not reintroduce a
+prepared deployment prerequisite.
 
 ## Active bootstrap Original-selection carrier
 

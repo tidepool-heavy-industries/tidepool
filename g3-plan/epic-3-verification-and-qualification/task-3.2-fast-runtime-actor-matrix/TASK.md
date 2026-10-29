@@ -9,7 +9,7 @@ Parent: [Epic 3](../EPIC.md). No invented selector is a passing test.
 Follow the [delivery gates](../../execution-waves.md): close integrated checks,
 verify actual host startup, then ordinary multi-cell/file/helper behavior before
 the failure and lifecycle histories below. Map each row now to an existing exact
-selector or a missing observable; do not wait for final freezing to discover
+selector or a missing observable; do not wait for local live qualification to discover
 coverage gaps. Keep source-specific component receipts separate from the final
 same-source hosted set. Early useful-path success does not waive any row.
 
@@ -27,7 +27,8 @@ smallest missing history rather than a second lifecycle simulator.
 
 | History | Required observable distinction |
 |---|---|
-| Startup and refresh | Actual Exomonad/Persona startup and refresh select the intended source/spec/tools. The first World preserves exact admitted bootstrap definition identity without exposing synthetic scaffold binders or weakening constructor checks. Qualification establishes this relationship; it does not require merging an unqualified candidate by name |
+| Startup and refresh | Actual local CLI fresh launch captures sources and compiles automatically without prepared catalog/workspace deployment; Persona startup/refresh select the intended source/spec/tools. First World preserves exact admitted bootstrap definition identity without synthetic scaffold exposure or weakened checks; no unqualified carrier is required by name |
+| Retained run and strict reopen | Compiler-service declaration follows final run/bin copies; full assets/tool/Nix closure remains run-owned across service epoch retirement. Same-run reopen verifies retained source/configuration and memory, refusing missing/changed inputs before stopping the live host; no ambient recapture |
 | Multiple cells and file effects | Real read/write effects and successive cells work; a failed cell leaves new bindings/declarations unpublished, preserves prior public state and output/effect receipts, and permits a subsequent successful cell after ordinary settlement without replay. Pending host oracle: notebook_failed_cells_preserve_public_state_and_receipts |
 | Helpers and typed requests | Start, typed request/reply and finish settle through their actual owners; parent completion does not prematurely free a still-legitimate helper/callback |
 | Bounded reload and refusal | Source reload succeeds within its supported contract; invalid reload refuses without partial publication, trailing work or loss of usable prior state |
@@ -67,7 +68,8 @@ repair. Preserve failure classification and no-resource observations honestly.
 Compile affected runtime, actor and host tests, and run the declared notebook cohort
 for actor notebook-policy changes. Capture commands, hashes, counts, terminal
 outcomes and cleanup receipts. Candidate compilation, candidate execution, joined
-execution and frozen/live qualification are separate. Missing evidence stays open.
+execution and local live qualification are separate. Missing evidence stays open;
+portable frozen delivery is deferred.
 
 The [bounded history subtask](subtask-3.2.1-generated-lifecycle-histories/SUBTASK.md)
 serves these relationships. Complete historical property matrices, scheduler/removal

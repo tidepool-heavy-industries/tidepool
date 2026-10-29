@@ -16,5 +16,5 @@ is deferred with that broader program unless such a defect establishes its need.
 
 Compile changed/directly affected targets and execute genuine registered controls
 with declared compiler resources. Keep source registration, linked executables,
-nonzero execution and frozen qualification distinct. Existing component evidence
+nonzero execution and local live qualification distinct; portable freezing is deferred. Existing component evidence
 does not claim complete compiler acceptance.
