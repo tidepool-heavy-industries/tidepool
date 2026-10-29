@@ -320,9 +320,12 @@ Family runs retain `discovery/family-discovery.json` with actual discovered
 counts and dispositions. Linking, listing, omitted families and zero selections
 are not passing execution. Runtime and host families share their package's
 linked `*_unit_tests` binary; each selected case executes in a separate bounded
-process with timeout and cancellation cleanup. Toolchain unit tests currently
-use one compiler-backed family; even compiler-free members pay its per-case
-owned compiler startup cost until a source module boundary is split.
+process with timeout and cancellation cleanup. Toolchain unit tests separate
+ordinary `owned` and `active_only` histories, parent-issued packet/process helpers,
+and opt-in retained diagnostics. The `active_only` family fixes original-input
+retention at zero; its worker residency assertions remain part of the test.
+Compiler-free members still inside `owned` pay its per-case compiler startup
+cost until their source module boundary is split; this cost is unmeasured.
 
 Haskell test fixture trees are declared filegroups copied into private scratch
 before execution. Changing a fixture does not relink its test binary. Compiler,
