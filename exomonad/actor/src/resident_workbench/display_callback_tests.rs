@@ -113,17 +113,17 @@ async fn prepare_callback_fixture(
     let owner =
         crate::resident_actor::WorkbenchPublicOwner::issue(&public_context, &descriptor, None)
             .unwrap();
-    let execution = Arc::new(
-        runner
-            .begin_private_execution(
-                public_context.clone(),
-                owner,
-                tidepool_runtime::session::PublicationDecision::new(),
-                None,
-            )
-            .await
-            .unwrap(),
-    );
+    let (execution, _execution_cleanup) = runner
+        .begin_activation_private_execution(
+            public_context.clone(),
+            owner,
+            tidepool_runtime::session::PublicationDecision::new(),
+            None,
+            crate::RetainedActorExit::new(),
+        )
+        .await
+        .unwrap();
+    let execution = Arc::new(execution);
     context.placement.lexical_scope = execution.private_scope;
     let admission = Some(execution.admission.clone());
     let workbench = runner
@@ -194,6 +194,10 @@ async fn prepare_callback_fixture(
         .unwrap();
     assert!(matches!(settled, ResidentWorkbenchStep::Committed { .. }));
     drop(dependencies);
+    runner
+        .settle_activation_private_execution(&_execution_cleanup)
+        .await
+        .unwrap();
     drop(workbench);
     let scope = admission
         .as_ref()
@@ -316,13 +320,14 @@ async fn retained_display_runs_after_private_admission_settles_and_current_scope
         None,
     )
     .unwrap();
-    let execution_b = fixture
+    let (execution_b, _execution_b_cleanup) = fixture
         .runner
-        .begin_private_execution(
+        .begin_activation_private_execution(
             fixture.public_context.clone(),
             owner,
             tidepool_runtime::session::PublicationDecision::new(),
             None,
+            crate::RetainedActorExit::new(),
         )
         .await
         .unwrap();

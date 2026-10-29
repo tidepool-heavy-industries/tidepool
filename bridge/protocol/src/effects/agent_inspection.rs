@@ -209,6 +209,7 @@ pub fn agent_inspection() -> Effect {
                         ),
                         variant("AgentForgetUnavailable", vec![]),
                         variant("AgentForgetOutputPending", vec![HsType::Int]),
+                        variant("AgentForgetCleanupPending", vec![]),
                     ],
                 },
                 json: JsonInstance::None,

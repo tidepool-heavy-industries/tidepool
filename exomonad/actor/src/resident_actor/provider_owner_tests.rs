@@ -471,14 +471,15 @@ async fn commit_error_fences_provider_and_sibling_owners_with_source() {
         .map(str::to_owned)
         .collect();
     receipt.restore_suspended(holes);
-    let private = forest
+    let (private, _private_cleanup) = forest
         .environment
         .runner
-        .begin_private_execution(
+        .begin_activation_private_execution(
             context.clone(),
             provider.owner.clone(),
             PublicationDecision::new(),
             None,
+            crate::RetainedActorExit::new(),
         )
         .await
         .unwrap();

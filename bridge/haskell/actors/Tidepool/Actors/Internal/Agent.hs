@@ -195,6 +195,7 @@ data AgentForgetOutcome
   | AgentForgetRetained [RequestId] [WatchId]
   | AgentForgetUnavailable
   | AgentForgetOutputPending Int
+  | AgentForgetCleanupPending
   deriving (Show, Eq)
 
 forgetAgent :: Member AgentInspection effs => AgentRef -> Eff effs AgentForgetOutcome
@@ -207,6 +208,7 @@ forgetAgent (AgentRef target _) = do
       AgentForgetRetained (map RequestId requests) (map WatchId watches)
     Core.AgentForgetUnavailable -> AgentForgetUnavailable
     Core.AgentForgetOutputPending displays -> AgentForgetOutputPending displays
+    Core.AgentForgetCleanupPending -> AgentForgetCleanupPending
 
 -- | Admit a request with raw typed input and one singular control handle.
 {-# OPAQUE request #-}

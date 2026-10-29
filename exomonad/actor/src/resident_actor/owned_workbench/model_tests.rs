@@ -1,5 +1,8 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tidepool_runtime::session::ParsedBlock;
+use tidepool_runtime::session::PublicationDecision;
 
 #[derive(Default)]
 struct ModelOwner {
@@ -86,11 +89,18 @@ fn execution_with_id(
     let context = descriptor.session_context(crate::ActorRef::first(crate::ActorId(9)));
     let public = WorkbenchPublicOwner::issue(&context, &descriptor, None).unwrap();
     let resources = ExecutionResourceOwners::for_inspection(public);
-    let workbench = crate::ResidentActorWorkbench::new(
-        Arc::new(crate::ActorMachineRegistry::new()),
-        source,
-        None,
+    let machines = Arc::new(crate::ActorMachineRegistry::new());
+    machines.insert_idle(
+        context.placement.session,
+        Box::new(ResidentSession::unbootstrapped(
+            frunk::HNil,
+            tidepool_mcp::CapturedOutput::new(),
+            tidepool_runtime::DEFAULT_NURSERY_SIZE,
+            None,
+        )),
     );
+    let runner = crate::ResidentActorRunner::new(machines.clone(), source.clone());
+    let workbench = crate::ResidentActorWorkbench::new(machines, source, None);
     let request = WorkbenchRequest::from_cell_input("pure ()")
         .with_execution_id(WorkbenchExecutionId::from_digest(digest));
     let reservation_owner = RequestReservationOwner::Workbench {
@@ -99,18 +109,30 @@ fn execution_with_id(
     };
     let invocation_work = InvocationWork::new_neutral(context.actor, reservation_owner.clone());
     let control = crate::WorkbenchExecutionControl::untracked();
+    let actor = context.actor;
+    let runtime = tokio::runtime::Handle::current();
     let cleanup = workbench
-        .continuation_cleanup_owner(
-            context.clone(),
-            "model test execution abandoned".into(),
+        .notebook_cleanup_owner(
+            &context,
+            control.publication_decision(),
+            invocation_work.clone(),
             resources.clone(),
-        )
-        .with_compiler_owner(workbench.compiler_scope(
-            crate::resident_workbench::CompilerCloseOwner::Invocation {
+            workbench.compiler_scope(crate::resident_workbench::CompilerCloseOwner::Invocation {
                 work: invocation_work.clone(),
                 control: Some(control.clone()),
-            },
-        ));
+            }),
+            Box::new(move || {
+                runtime.spawn(async move {
+                    runner
+                        .settle_actor_notebooks(
+                            actor,
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                        )
+                        .await;
+                });
+            }),
+        )
+        .unwrap();
     OwnedExecution {
         state: Box::new(WorkbenchExecutionState {
             cell_span: cell_execution_span(&context, &request),
@@ -878,4 +900,479 @@ async fn context_authority_cannot_escape_to_after_tool_or_actor_callbacks_with_p
     assert_eq!(binding.prepared.load(Ordering::SeqCst), 1);
     drop(execution);
     assert_eq!(binding.cancelled.load(Ordering::SeqCst), 1);
+}
+
+/// Native ownership is issued through the same notebook guard and final
+/// compiler-world checkout as a cell. The surrounding model/effect owner is
+/// intentionally empty; these controls isolate private admission and native
+/// continuation transfer from external effect cleanup.
+#[tokio::test]
+async fn notebook_zero_hole_task_loss_closes_private_stage_on_idle_and_busy_machine() {
+    crate::resident_workbench::with_test_compiler_owner(|preparation| async move {
+        for busy in [false, true] {
+            let (mut fixture, settled) = NotebookLifecycleFixture::start(preparation.clone()).await;
+            let admission = fixture.private.admission.clone();
+            let mut checkout = busy.then(|| {
+                fixture
+                    .machines
+                    .checkout_run(fixture.context.placement.session)
+                    .unwrap()
+                    .detach()
+            });
+            let guard = fixture.guard.take().unwrap();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                ready_tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+            });
+            ready_rx.await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert!(fixture.work.admit_native_checkout().is_err());
+            assert!(fixture
+                .work
+                .enroll_notebook_private_execution(|| {
+                    panic!("closing must refuse before invoking the actual scope issuer")
+                })
+                .is_err());
+            if let Some(checkout) = checkout.take() {
+                assert!(fixture
+                    .runner
+                    .has_unconfirmed_notebook_cleanup(fixture.context.actor));
+                checkout.restore_suspended(Vec::new());
+            }
+            let failures = tokio::time::timeout(Duration::from_secs(10), settled)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(failures.is_empty(), "{failures:?}");
+            assert!(!fixture
+                .runner
+                .has_unconfirmed_notebook_cleanup(fixture.context.actor));
+            // No observer checkout establishes closure: the autonomous owner
+            // driver acknowledged it before this refusal oracle runs.
+            let mut checkout = fixture
+                .machines
+                .checkout_run(fixture.context.placement.session)
+                .unwrap()
+                .detach();
+            assert!(checkout
+                .machine()
+                .freeze_private_execution(&admission)
+                .is_err());
+            assert!(checkout.machine().parked_holes().is_empty());
+            checkout.restore_suspended(Vec::new());
+            // Retained facts do not reopen installation, and the shared native
+            // machine remains available to independent work.
+            let (_next, next_guard) = fixture
+                .runner
+                .begin_activation_private_execution(
+                    fixture.public.clone(),
+                    fixture.owner.clone(),
+                    PublicationDecision::new(),
+                    None,
+                    crate::RetainedActorExit::new(),
+                )
+                .await
+                .unwrap();
+            fixture
+                .runner
+                .settle_activation_private_execution(&next_guard)
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn notebook_handoff_transfers_exact_successor_before_private_terminal_cleanup() {
+    crate::resident_workbench::with_test_compiler_owner(|preparation| async move {
+        let (mut fixture, settled) = NotebookLifecycleFixture::start(preparation.clone()).await;
+        let registration = fixture.guard.as_ref().unwrap().registration();
+        let (checked, prepared) = registration
+            .scope(fixture.workbench.prepare_cell(
+                fixture.context.clone(),
+                include_str!("../../fixtures/scope-live-result.hs").into(),
+            ))
+            .await
+            .unwrap();
+        let crate::resident_workbench::PreparedCell {
+            mut items,
+            dependencies,
+        } = prepared;
+        assert_eq!(items.len(), 1);
+        let step = registration
+            .scope(fixture.workbench.begin_prepared_cell_item(
+                fixture.context.clone(),
+                ParsedBlock {
+                    ordinal: 1,
+                    total: 1,
+                    source: checked.items[0].source.clone(),
+                },
+                items.pop().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let crate::resident_workbench::ResidentWorkbenchStep::Running { outcome, .. } = step else {
+            panic!("scope delimiter parks");
+        };
+        let boundary = registration
+            .scope(fixture.runner.capture_boundary(
+                fixture.context.clone(),
+                (*outcome).into(),
+                fixture.context.placement.resource_scope,
+            ))
+            .await
+            .unwrap();
+        let crate::resident_workbench::ResidentActorBoundary::ScopeRun {
+            continuation,
+            callback,
+        } = boundary
+        else {
+            panic!("scope callback");
+        };
+        let parent_id = continuation.cont_id().to_owned();
+        // This is the same returned-frame handoff used after a request reply;
+        // the original parent remains a separate notebook obligation.
+        let successor = registration
+            .scope(fixture.runner.run_owned_scope_callback(
+                fixture.context.clone(),
+                callback,
+                RealmId::fresh(),
+                0,
+                fixture.work.clone(),
+            ))
+            .await
+            .unwrap();
+        let successor_id = match &successor {
+            tidepool_runtime::session::ResidentOutcome::Suspended { hole, .. } => {
+                hole.cont_id().to_owned()
+            }
+            _ => panic!("scope child suspends"),
+        };
+        let actor_guard = registration
+            .scope(
+                fixture
+                    .runner
+                    .handoff_actor_continuation(fixture.context.clone(), &successor),
+            )
+            .await
+            .unwrap()
+            .expect("standing successor has exact custody");
+        assert!(
+            registration
+                .scope(
+                    fixture
+                        .runner
+                        .handoff_actor_continuation(fixture.context.clone(), &successor,)
+                )
+                .await
+                .is_err(),
+            "an already transferred frame cannot be claimed again"
+        );
+        drop(dependencies);
+        drop(fixture.guard.take());
+        let failures = tokio::time::timeout(Duration::from_secs(10), settled)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        let parked = fixture
+            .machines
+            .peek(fixture.context.placement.session, |session| {
+                session
+                    .parked_holes()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert!(!parked.contains(&parent_id));
+        assert!(parked.contains(&successor_id));
+        let abandoned = actor_guard.registration();
+        drop(actor_guard);
+        // The retained scope registration must not reopen a transferred owner
+        // after abandonment. Use the real native resume entry; if the gate is
+        // missing, the parked program consumes another answer or retires.
+        let hole = match &successor {
+            tidepool_runtime::session::ResidentOutcome::Suspended { hole, .. } => hole.clone(),
+            _ => unreachable!(),
+        };
+        assert!(matches!(
+            abandoned
+                .scope(
+                    fixture
+                        .runner
+                        .resume_value(fixture.public.clone(), hole, (),)
+                )
+                .await,
+            Err(crate::ResidentActorWorkbenchError::ExecutionOwnerClosed(
+                crate::resident_workbench::ExecutionOwnerKind::TransferredContinuation
+            ))
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if fixture
+                    .machines
+                    .peek(fixture.context.placement.session, |session| {
+                        !session.parked_holes().contains(&successor_id.as_str())
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+struct NotebookLifecycleFixture {
+    machines: Arc<crate::ActorMachineRegistry<frunk::HNil, tidepool_mcp::CapturedOutput>>,
+    runner: crate::ResidentActorRunner<frunk::HNil, tidepool_mcp::CapturedOutput>,
+    workbench: crate::ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
+    public: ActorSessionContext,
+    context: ActorSessionContext,
+    private: Arc<crate::resident_workbench::ExecutionPrivateScope>,
+    owner: Arc<WorkbenchPublicOwner>,
+    work: Arc<InvocationWork>,
+    guard: Option<crate::resident_workbench::NotebookExecutionGuard>,
+    _root: tempfile::TempDir,
+}
+
+impl NotebookLifecycleFixture {
+    async fn start(
+        preparation: crate::CompilerPreparationClient,
+    ) -> (Self, tokio::sync::oneshot::Receiver<Vec<String>>) {
+        let (session, public, mut source, root) =
+            crate::resident_workbench::request_tests::host_mount_fixture_with_effects(
+                |_| {},
+                &[tidepool_mcp::resource_scopes_decl()],
+                "'[ResourceScopes]",
+            );
+        source = source.with_imports("qualified Tidepool.Scope as Scope");
+        let machines = Arc::new(crate::ActorMachineRegistry::new());
+        machines.insert_idle(public.placement.session, Box::new(session));
+        let runner =
+            crate::ResidentActorRunner::new(machines.clone(), source.bind_preparation(preparation));
+        let descriptor = crate::ActorDescriptor::new("notebook lifecycle", public.placement);
+        let owner = WorkbenchPublicOwner::issue(&public, &descriptor, None).unwrap();
+        let authority = WorkbenchCompilationAuthority::for_test(public.clone());
+        let resources = ExecutionResourceOwners::new(authority.clone(), owner.clone());
+        let work = InvocationWork::new_source(
+            public.actor,
+            RequestReservationOwner::Workbench {
+                execution: WorkbenchExecutionId::from_digest([72; 16]),
+                attempt: crate::request::WorkbenchReservationAttempt::fresh(),
+            },
+            public.source_dependency().clone(),
+        );
+        let decision = PublicationDecision::new();
+        let workbench = runner
+            .application_workbench()
+            .with_compilation_authority(authority);
+        let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
+        let driver = runner.clone();
+        let actor = public.actor;
+        let runtime = tokio::runtime::Handle::current();
+        let guard = workbench
+            .notebook_cleanup_owner(
+                &public,
+                decision.clone(),
+                work.clone(),
+                resources.clone(),
+                workbench.compiler_scope(
+                    crate::resident_workbench::CompilerCloseOwner::Invocation {
+                        work: work.clone(),
+                        control: None,
+                    },
+                ),
+                Box::new(move || {
+                    runtime.spawn(async move {
+                        let failures = driver
+                            .settle_actor_notebooks(
+                                actor,
+                                tokio::time::Instant::now() + Duration::from_secs(10),
+                            )
+                            .await;
+                        let _ = settled_tx.send(failures);
+                    });
+                }),
+            )
+            .unwrap();
+        let private = Arc::new(
+            guard
+                .registration()
+                .scope(runner.begin_private_execution(
+                    public.clone(),
+                    owner.clone(),
+                    decision,
+                    None,
+                ))
+                .await
+                .unwrap(),
+        );
+        resources.retain_private(private.admission.clone()).unwrap();
+        let mut context = public.clone();
+        context.placement.lexical_scope = private.private_scope;
+        let workbench = workbench.with_private_execution(private.clone());
+        (
+            Self {
+                machines,
+                runner,
+                workbench,
+                public,
+                context,
+                private,
+                owner,
+                work,
+                guard: Some(guard),
+                _root: root,
+            },
+            settled_rx,
+        )
+    }
+}
+
+#[tokio::test]
+async fn notebook_lost_entry_retains_original_private_payload_and_preserves_successor() {
+    crate::resident_workbench::with_test_compiler_owner(|preparation| async move {
+        let (mut original, settled) = NotebookLifecycleFixture::start(preparation.clone()).await;
+        let id = original.context.placement.session;
+        let old = original.machines.checkout_run(id).unwrap().detach();
+        let old_entry = old.entry_identity().clone();
+        let (successor, _, _, _successor_root) = crate::resident_workbench::request_tests::host_mount_fixture_with_effects(
+            |_| {}, &[tidepool_mcp::resource_scopes_decl()], "'[ResourceScopes]",
+        );
+        original.machines.insert_idle(id, Box::new(successor));
+        assert!(matches!(old.restore_suspended(Vec::new()), tidepool_runtime::session::registry::CheckoutSettlement::Stale(entry) if entry.same_entry(&old_entry)));
+        drop(original.guard.take());
+        let failures = tokio::time::timeout(Duration::from_secs(10), settled).await.unwrap().unwrap();
+        assert!(!failures.is_empty(), "loss is not a successful cleanup acknowledgement");
+        assert!(original.runner.has_unconfirmed_notebook_cleanup(original.context.actor));
+        assert!(original.machines.peek(id, |session| session.parked_holes().is_empty()).unwrap());
+        let successor = original.machines.checkout_run(id).unwrap().detach();
+        assert!(!successor.entry_identity().same_entry(&old_entry));
+        successor.restore_suspended(Vec::new());
+        // The exact original cap remains a root, rather than being replaced by
+        // a success bit inferred from disappearance of the old machine.
+        let retained_admission = Arc::downgrade(&original.private.admission);
+        let retained_registry = original.machines.clone();
+        drop(original);
+        assert!(retained_admission.upgrade().is_some());
+        drop(retained_registry);
+    }).await;
+}
+
+#[tokio::test]
+async fn abandoned_notebook_cleanup_fences_only_uncertain_actor() {
+    for uncertain in [false, true] {
+        let mut fixture = invocation_work::tests::Fixture::start().await;
+        let descriptor = crate::ActorDescriptor::new(
+            "abandoned cleanup",
+            crate::ActorPlacement {
+                session: tidepool_repr::SessionId(0xC105),
+                resource_scope: RealmId::ROOT,
+                lexical_scope: tidepool_codegen::scope::ScopeId::ROOT,
+            },
+        );
+        let context = descriptor.session_context(fixture.actor.identity());
+        let machines = Arc::new(crate::ActorMachineRegistry::new());
+        machines.insert_idle(
+            context.placement.session,
+            Box::new(ResidentSession::unbootstrapped(
+                frunk::HNil,
+                tidepool_mcp::CapturedOutput::new(),
+                tidepool_runtime::DEFAULT_NURSERY_SIZE,
+                None,
+            )),
+        );
+        fixture.environment.runner = crate::ResidentActorRunner::new(
+            machines.clone(),
+            fixture.environment.runner.preparation_source().clone(),
+        );
+        let work = InvocationWork::new_neutral(
+            context.actor,
+            RequestReservationOwner::Workbench {
+                execution: WorkbenchExecutionId::from_digest([83; 16]),
+                attempt: crate::request::WorkbenchReservationAttempt::fresh(),
+            },
+        );
+        if uncertain {
+            let mut missing = context.clone();
+            missing.placement.session = tidepool_repr::SessionId(0xC106);
+            work.new_scope()
+                .unwrap()
+                .register_scope_realm(missing, RealmId::fresh())
+                .unwrap();
+        }
+        let public = WorkbenchPublicOwner::issue(&context, &descriptor, None).unwrap();
+        let resources = ExecutionResourceOwners::for_inspection(public);
+        let workbench = fixture.environment.runner.application_workbench();
+        let environment = fixture.environment.clone();
+        let kernel = fixture.kernel.clone();
+        let abandoned = work.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let guard = workbench
+            .notebook_cleanup_owner(
+                &context,
+                PublicationDecision::new(),
+                work.clone(),
+                resources,
+                workbench.compiler_scope(
+                    crate::resident_workbench::CompilerCloseOwner::Invocation {
+                        work: work.clone(),
+                        control: None,
+                    },
+                ),
+                Box::new(move || {
+                    runtime.spawn(async move {
+                        abandoned.cleanup_abandoned(&environment, &kernel).await;
+                        let _ = done_tx.send(());
+                    });
+                }),
+            )
+            .unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            ready_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready_rx.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(10), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            work.cleanup_observation().unwrap().uncertainty().is_some(),
+            uncertain
+        );
+        assert_eq!(fixture.kernel.requested_shutdown().is_some(), uncertain);
+        if uncertain {
+            assert_eq!(
+                fixture.actor.terminal().get().unwrap().kind,
+                ActorExitKind::Failed
+            );
+        } else {
+            let child = fixture.spawn_request_child().await;
+            assert!(
+                child.terminal().get().is_none(),
+                "confirmed cleanup keeps ordinary actor admission open"
+            );
+        }
+        assert!(
+            machines.kind(context.placement.session).is_some(),
+            "actor-local cleanup refusal does not retire the shared machine"
+        );
+        fixture.finish().await;
+    }
 }

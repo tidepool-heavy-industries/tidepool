@@ -274,19 +274,45 @@ impl<M, H> SessionRegistryInner<M, H> {
 }
 
 #[derive(Clone)]
-struct CheckoutIdentity {
+pub struct SessionEntryIdentity {
     id: SessionId,
     epoch: u64,
     availability: Arc<SessionAvailability>,
 }
 
-impl CheckoutIdentity {
+impl SessionEntryIdentity {
     fn matches<M, H>(&self, entry: &Entry<M, H>) -> bool {
         self.epoch == entry.epoch && Arc::ptr_eq(&self.availability, &entry.availability)
     }
+
+    pub fn same_entry(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.epoch == other.epoch
+            && Arc::ptr_eq(&self.availability, &other.availability)
+    }
+}
+
+/// The transition made by the exact detached owner, after machine disposal or
+/// restoration has completed. A stale owner never confirms its replacement.
+pub enum CheckoutSettlement {
+    Restored(SessionEntryIdentity),
+    Retired(SessionEntryIdentity),
+    Stale(SessionEntryIdentity),
 }
 
 impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
+    pub fn entry_identity(
+        &self,
+        id: SessionId,
+    ) -> Result<SessionEntryIdentity, SessionObservationError> {
+        let slots = self.inner.slots.lock();
+        let entry = slots.get(&id).ok_or(SessionObservationError(id))?;
+        Ok(SessionEntryIdentity {
+            id,
+            epoch: entry.epoch,
+            availability: entry.availability.clone(),
+        })
+    }
     fn fresh_epoch(&self) -> u64 {
         self.inner
             .next_epoch
@@ -571,7 +597,7 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> SessionRegistry<M, H> {
         }
         let holes = slot_holes(&entry.slot);
         let running_holes = holes.clone();
-        let identity = CheckoutIdentity {
+        let identity = SessionEntryIdentity {
             id,
             epoch: entry.epoch,
             availability: Arc::clone(&entry.availability),
@@ -614,7 +640,7 @@ fn slot_holes<M, H: Clone>(slot: &Slot<M, H>) -> Vec<H> {
 #[must_use = "a checkout owns its machine until restored or detached"]
 pub struct Checkout<'r, M, H: Clone + PartialEq + std::fmt::Debug> {
     registry: &'r SessionRegistry<M, H>,
-    identity: CheckoutIdentity,
+    identity: SessionEntryIdentity,
     machine: Option<Box<M>>,
     holes: Vec<H>,
 }
@@ -622,6 +648,10 @@ pub struct Checkout<'r, M, H: Clone + PartialEq + std::fmt::Debug> {
 static_assertions::assert_not_impl_any!(Checkout<'static, (), ()>: Clone, Copy);
 
 impl<M, H: Clone + PartialEq + std::fmt::Debug> Checkout<'_, M, H> {
+    pub fn entry_identity(&self) -> &SessionEntryIdentity {
+        &self.identity
+    }
+
     pub fn session_id(&self) -> SessionId {
         self.identity.id
     }
@@ -652,8 +682,8 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> Checkout<'_, M, H> {
     }
 
     /// Restore the machine with its own reported post-turn hole set.
-    pub fn restore_suspended(mut self, holes: Vec<H>) {
-        self.take_owned().restore_suspended(holes);
+    pub fn restore_suspended(mut self, holes: Vec<H>) -> CheckoutSettlement {
+        self.take_owned().restore_suspended(holes)
     }
 }
 
@@ -674,7 +704,7 @@ pub struct OwnedCheckout<M, H: Clone + PartialEq + std::fmt::Debug> {
     // Drop the machine while the retained registry and identity are still live.
     machine: Option<Box<M>>,
     registry: Arc<SessionRegistryInner<M, H>>,
-    identity: CheckoutIdentity,
+    identity: SessionEntryIdentity,
     // Stays armed through setup and until the registry transition commits.
     armed: bool,
 }
@@ -682,6 +712,9 @@ pub struct OwnedCheckout<M, H: Clone + PartialEq + std::fmt::Debug> {
 static_assertions::assert_not_impl_any!(OwnedCheckout<(), ()>: Clone, Copy);
 
 impl<M, H: Clone + PartialEq + std::fmt::Debug> OwnedCheckout<M, H> {
+    pub fn entry_identity(&self) -> &SessionEntryIdentity {
+        &self.identity
+    }
     pub fn machine(&mut self) -> &mut M {
         self.machine
             .as_mut()
@@ -694,7 +727,7 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> OwnedCheckout<M, H> {
         clippy::expect_used,
         reason = "machine present until consumed by settlement"
     )]
-    pub fn restore_suspended(mut self, holes: Vec<H>) {
+    pub fn restore_suspended(mut self, holes: Vec<H>) -> CheckoutSettlement {
         let machine = self.machine.take().expect("machine present until settled");
         let mut displaced = if holes.is_empty() {
             Slot::Idle(machine)
@@ -718,15 +751,20 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> OwnedCheckout<M, H> {
         }
         // This owns either the old Running holes or the stale machine/holes.
         drop(displaced);
+        if restored {
+            CheckoutSettlement::Restored(self.identity.clone())
+        } else {
+            CheckoutSettlement::Stale(self.identity.clone())
+        }
     }
 
     /// Retire this exact entry. Conversion runs while the owner is still armed.
-    pub fn retire(mut self, reason: impl Into<String>) {
+    pub fn retire(mut self, reason: impl Into<String>) -> CheckoutSettlement {
         let reason = reason.into();
-        self.retire_converted(reason);
+        self.retire_converted(reason)
     }
 
-    fn retire_converted(&mut self, reason: String) {
+    fn retire_converted(&mut self, reason: String) -> CheckoutSettlement {
         let removed = {
             let mut slots = self.registry.slots.lock();
             let removed = if slots
@@ -742,12 +780,18 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> OwnedCheckout<M, H> {
             self.armed = false;
             removed
         };
-        if removed.is_some() {
+        let retired = removed.is_some();
+        if retired {
             // Registry transition observation survives a later destructor panic.
             self.identity.availability.changed.notify_waiters();
         }
         drop(removed);
         drop(self.machine.take());
+        if retired {
+            CheckoutSettlement::Retired(self.identity.clone())
+        } else {
+            CheckoutSettlement::Stale(self.identity.clone())
+        }
     }
 }
 
@@ -872,8 +916,14 @@ mod tests {
                     .get(&id)
                     .map(|entry| entry.epoch);
                 match completion {
-                    Completion::Restore => owned.restore_suspended(vec![Hole("stale")]),
-                    Completion::Retire => owned.retire("stale retirement"),
+                    Completion::Restore => assert!(matches!(
+                        owned.restore_suspended(vec![Hole("stale")]),
+                        CheckoutSettlement::Stale(_)
+                    )),
+                    Completion::Retire => assert!(matches!(
+                        owned.retire("stale retirement"),
+                        CheckoutSettlement::Stale(_)
+                    )),
                     Completion::Drop => drop(owned),
                 }
                 assert_eq!(
@@ -1640,9 +1690,11 @@ mod tests {
         let reg: SessionRegistry<FakeMachine, Hole> = SessionRegistry::new();
         let id = SessionId(40);
         reg.insert_idle(id, Box::new(FakeMachine { turns: 0 }));
+        let original = reg.entry_identity(id).unwrap();
         let mut owned = reg.checkout_run(id).unwrap().detach();
         owned.machine().turns += 1;
-        owned.restore_suspended(vec![Hole("h1")]);
+        assert!(matches!(owned.restore_suspended(vec![Hole("h1")]),
+            CheckoutSettlement::Restored(entry) if entry.same_entry(&original)));
         let mut checkout = reg.checkout_resume(id, &Hole("h1")).unwrap();
         assert_eq!(checkout.machine().turns, 1);
         checkout.restore_suspended(vec![Hole("h1")]);
@@ -1650,7 +1702,10 @@ mod tests {
         let stale = reg.checkout_run(id).unwrap().detach();
         reg.remove(id, "replace old owner");
         reg.insert_idle(id, Box::new(FakeMachine { turns: 99 }));
-        stale.restore_suspended(Vec::new());
+        let replacement = reg.entry_identity(id).unwrap();
+        assert!(!replacement.same_entry(&original));
+        assert!(matches!(stale.restore_suspended(Vec::new()),
+            CheckoutSettlement::Stale(entry) if entry.same_entry(&original)));
         assert_eq!(reg.peek(id, |machine| machine.turns), Some(99));
     }
 

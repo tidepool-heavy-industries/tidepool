@@ -123,6 +123,7 @@ retainedAgentDependencies outcome = case outcome of
   AgentForgetRunning -> ([], [])
   AgentForgetUnavailable -> ([], [])
   AgentForgetOutputPending _ -> ([], [])
+  AgentForgetCleanupPending -> ([], [])
 
 safeHead :: Eff ActorEffects (Either WorktreeError GitOid)
 safeHead = boundWorktree >>= either (pure . Left) worktreeHead

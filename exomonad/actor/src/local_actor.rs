@@ -1094,7 +1094,10 @@ pub trait KernelBehavior: Send + 'static {
 
     /// Custody needed after an owned serial task drops the behavior on panic.
     /// The retained exit and lifecycle remain the authoritative terminal owners.
-    fn abnormal_retirement(&self) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
+    fn abnormal_retirement(
+        &self,
+        _kernel: &KernelContext,
+    ) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
         Box::new(|_, _| {})
     }
 
@@ -1802,7 +1805,7 @@ where
             deferred_mailbox: VecDeque::new(),
             mailbox_drain_scheduled: false,
         });
-        state.abnormal_retirement = Some(state.behavior.abnormal_retirement());
+        state.abnormal_retirement = Some(state.behavior.abnormal_retirement(&state.context));
         state.behavior.observe_exit(&state.context);
         // Refused startup retains its actual cell without reopening a closing
         // coordinator. Ordinary startup still requires Starting admission.
@@ -2704,6 +2707,7 @@ async fn complete_actor_task<B: KernelBehavior>(
                     let retire = matches!(
                         &error,
                         KernelInvocationFailure::TerminalTransferFailed { .. }
+                            | KernelInvocationFailure::CleanupUnconfirmed { .. }
                     );
                     let failure = KernelBehaviorError::with_diagnostic(
                         error.to_string(),
@@ -2742,6 +2746,7 @@ async fn complete_actor_task<B: KernelBehavior>(
                     let retire = matches!(
                         &error,
                         KernelInvocationFailure::TerminalTransferFailed { .. }
+                            | KernelInvocationFailure::CleanupUnconfirmed { .. }
                     );
                     let failure = KernelBehaviorError::with_diagnostic(
                         error.to_string(),

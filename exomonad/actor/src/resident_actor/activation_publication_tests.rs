@@ -1033,11 +1033,12 @@ async fn native_operation_sequence_with_compiler_owner(
         let error = fixture
             .environment
             .runner
-            .begin_private_execution(
+            .begin_activation_private_execution(
                 context.clone(),
                 owner.clone(),
                 tidepool_runtime::session::PublicationDecision::new(),
                 None,
+                crate::RetainedActorExit::new(),
             )
             .await
             .err()
@@ -1082,14 +1083,15 @@ async fn native_operation_sequence_with_compiler_owner(
     }
     // Acquire the actual next native owner entry; waiter delivery was optional.
     if !matches!(failure, NativeFailure::CommitError) {
-        let private = fixture
+        let (private, _private_cleanup) = fixture
             .environment
             .runner
-            .begin_private_execution(
+            .begin_activation_private_execution(
                 context.clone(),
                 owner.clone(),
                 tidepool_runtime::session::PublicationDecision::new(),
                 None,
+                crate::RetainedActorExit::new(),
             )
             .await
             .unwrap();

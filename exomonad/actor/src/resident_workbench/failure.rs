@@ -302,7 +302,7 @@ impl ResidentActorWorkbenchError {
             Self::CompilerCleanupOwnerUnavailable => {
                 WorkbenchFailureFacts::new(Cause::CleanupOwnerUnavailable)
             }
-            Self::CompilerCleanupAdmissionClosed => {
+            Self::CompilerCleanupAdmissionClosed | Self::ExecutionOwnerClosed(_) => {
                 WorkbenchFailureFacts::new(Cause::CleanupAdmissionClosed)
             }
             Self::ContinuationHandoff { .. } => {
@@ -334,7 +334,9 @@ impl ResidentActorWorkbenchError {
             Self::UnavailableInterpreterSupport { .. } => {
                 WorkbenchFailureFacts::new(Cause::InterpreterSupport)
             }
-            Self::ActorProtocol(_) | Self::NoWinningCancellation => {
+            Self::ActorProtocol(_)
+            | Self::NoWinningCancellation
+            | Self::NotebookNativeCustodyUnavailable(_) => {
                 WorkbenchFailureFacts::new(Cause::ActorProtocol)
             }
             Self::PublicOwner(_) => WorkbenchFailureFacts::new(Cause::PublicOwner),

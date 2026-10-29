@@ -61,6 +61,7 @@ enum InvocationWorkPhase {
 #[derive(Default)]
 struct InvocationWorkState {
     phase: InvocationWorkPhase,
+    native: Option<Arc<crate::resident_workbench::NotebookNativeCleanup>>,
     model: Option<Arc<dyn crate::CellModelBinding>>,
     scopes: Vec<Arc<InvocationWork>>,
     compilers: Vec<crate::termination::CompilerWorkRegistration>,
@@ -250,6 +251,61 @@ impl InvocationCleanup {
 }
 
 impl InvocationWork {
+    /// Allocate the native leaf under the same gate that later admits its
+    /// private birth. Registry retention and this invocation attachment both
+    /// precede dispatch; there is no attachment after an awaited checkout.
+    pub(crate) fn attach_notebook_native(
+        &self,
+        issue: impl FnOnce() -> Arc<crate::resident_workbench::NotebookNativeCleanup>,
+    ) -> Result<Arc<crate::resident_workbench::NotebookNativeCleanup>, String> {
+        self.with_admission_state(|state| {
+            assert!(
+                state.native.is_none(),
+                "one native notebook leaf per invocation"
+            );
+            let native = issue();
+            state.native = Some(native.clone());
+            native
+        })
+    }
+
+    /// Lock order is invocation ancestry/phase, then native runtime and leaf.
+    /// Birth performs synchronous native transitions and invokes no actor
+    /// callback. Closing either refuses before mint or observes the enrolled
+    /// exact capability before it can release this phase lock.
+    pub(crate) fn enroll_notebook_private_execution(
+        &self,
+        birth: impl FnOnce() -> Result<
+            tidepool_runtime::session::PrivateExecutionCleanup,
+            tidepool_runtime::session::SessionError,
+        >,
+    ) -> Result<
+        Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
+        ResidentActorWorkbenchError,
+    > {
+        self.with_admission_state(|state| {
+            let native = state
+                .native
+                .as_ref()
+                .expect("native owner attached before notebook dispatch");
+            let cleanup = birth().map_err(|error| {
+                ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
+            })?;
+            Ok(native.enroll(cleanup))
+        })
+        .map_err(ResidentActorWorkbenchError::ActorProtocol)?
+    }
+
+    pub(crate) fn admit_native_checkout(&self) -> Result<(), ResidentActorWorkbenchError> {
+        if self.state.lock().phase == InvocationWorkPhase::Closing {
+            Err(ResidentActorWorkbenchError::ExecutionOwnerClosed(
+                crate::resident_workbench::ExecutionOwnerKind::Notebook,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Mixed resource-lifetime custody has no implicit execution source.
     pub(super) fn new_neutral(owner: ActorRef, reservation: RequestReservationOwner) -> Arc<Self> {
         let work = Self::new_selecting(owner, reservation);
@@ -1194,16 +1250,20 @@ impl InvocationWork {
         }
     }
 
-    pub(super) fn close(&self) {
-        let (scopes, compilers, model) = {
+    pub(crate) fn close(&self) {
+        let (scopes, compilers, model, native) = {
             let mut state = self.state.lock();
             state.phase = InvocationWorkPhase::Closing;
             (
                 state.scopes.clone(),
                 state.compilers.clone(),
                 state.model.clone(),
+                state.native.clone(),
             )
         };
+        if let Some(native) = native {
+            native.request_close();
+        }
         if let Some(model) = model {
             model.cancel();
         }
@@ -1253,6 +1313,40 @@ impl InvocationWork {
             }
             members
         })
+    }
+
+    /// Used only by task abandonment, outside actor shutdown completion.
+    /// Uncertainty fences the affected actor while its original custody stays
+    /// retained in this invocation and the native registry.
+    pub(super) async fn cleanup_abandoned<H, O>(
+        &self,
+        environment: &ResidentEnvironment<H, O>,
+        kernel: &KernelContext,
+    ) where
+        H: DispatchEffect<O> + Send + 'static,
+        O: OutputSink + Sync + 'static,
+    {
+        let cleanup = self.cleanup(environment, kernel).await;
+        if let Some(detail) = cleanup.uncertainty() {
+            let terminal = ActorTerminal::new(
+                ActorExitKind::Failed,
+                format!("abandoned notebook cleanup remains unconfirmed: {detail}"),
+            );
+            // Cleanup has released its lock. Fence this exact actor
+            // before awaiting directory or mailbox progress; the
+            // original uncertain record remains on InvocationWork.
+            kernel.retained_exit().request_shutdown(terminal.clone());
+            match kernel.resolve(kernel.identity()).await {
+                Ok(Some(actor)) => {
+                    if let Err(error) = actor.shutdown(terminal).await {
+                        tracing::warn!(actor = %kernel.identity(), %error,
+                                        "abandoned notebook actor shutdown remains unconfirmed");
+                    }
+                }
+                outcome => tracing::warn!(actor = %kernel.identity(), ?outcome,
+                                "abandoned notebook actor shutdown is unavailable; cleanup remains retained"),
+            }
+        }
     }
 
     pub(super) async fn cleanup<H, O>(
@@ -1634,6 +1728,20 @@ impl InvocationWork {
                 )),
             }
         }
+        let native = self.state.lock().native.clone();
+        if let Some(native) = native {
+            match tokio::time::timeout(
+                RELEASE_WAIT,
+                environment.runner.settle_notebook_native(native),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                outcome => cleanup.failures.push(format!(
+                    "notebook native cleanup remains unconfirmed: {outcome:?}"
+                )),
+            }
+        }
         let mut state = self.state.lock();
         if state.launch_revision != launch_revision {
             cleanup
@@ -1653,6 +1761,30 @@ impl Drop for InvocationWork {
             model.cancel();
         }
     }
+}
+
+pub(super) async fn cleanup_actor_invocations<H, O>(
+    invocations: Vec<Arc<InvocationWork>>,
+    environment: &ResidentEnvironment<H, O>,
+    kernel: &KernelContext,
+    deadline: tokio::time::Instant,
+) -> Vec<Option<String>>
+where
+    H: DispatchEffect<O> + Send + 'static,
+    O: OutputSink + Sync + 'static,
+{
+    for invocation in &invocations {
+        invocation.close();
+    }
+    futures_util::future::join_all(invocations.into_iter().map(|invocation| async move {
+        tokio::time::timeout_at(deadline, invocation.cleanup(environment, kernel))
+            .await
+            .map(|cleanup| cleanup.uncertainty())
+            .unwrap_or_else(|_| {
+                Some("invocation cleanup remains pending at actor retirement".into())
+            })
+    }))
+    .await
 }
 
 impl crate::local_actor::WorkerStartupAdmission for InvocationWork {

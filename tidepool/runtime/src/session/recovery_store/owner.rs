@@ -221,6 +221,8 @@ enum Command {
         work: RecoveryStoreWork,
     },
     WorkerFailed(StoreError),
+    #[cfg(test)]
+    FailNativeSettlementAfter(usize),
     Shutdown,
 }
 struct WorkerRequest(Operation);
@@ -360,6 +362,8 @@ impl RunRecoveryStore {
             let mut work = RecoveryStoreWork::default();
             let mut watchers: Vec<Reply<StoreError>> = Vec::new();
             let mut settled = std::collections::BTreeMap::<u64, SettlementOutcome>::new();
+            #[cfg(test)]
+            let mut fail_native_settlement_after = None;
             loop {
                 watchers.retain(|observer| !observer.is_closed());
                 let command = if matches!(phase, Phase::Ready | Phase::Fenced(_)) && !pending.is_empty() {
@@ -368,6 +372,10 @@ impl RunRecoveryStore {
                     match receiver.recv() { Ok(command) => command, Err(_) => break }
                 };
                 match command {
+                    #[cfg(test)]
+                    Command::FailNativeSettlementAfter(count) => {
+                        fail_native_settlement_after = Some(count);
+                    }
                     Command::Shutdown => break,
                     Command::WorkerFailed(error) => {
                         let old = std::mem::replace(&mut phase, Phase::Fenced(error.clone()));
@@ -419,6 +427,17 @@ impl RunRecoveryStore {
                             _ => false,
                         };
                         if admitted {
+                            #[cfg(test)]
+                            if let Some(remaining) = fail_native_settlement_after.as_mut() {
+                                if *remaining == 0 {
+                                    let error = store_error(&owner_path, StoreErrorKind::RecoveryRequired, "injected native settlement acknowledgement failure");
+                                    phase = Phase::Fenced(error.clone());
+                                    reply.send(Err(error));
+                                    fail_native_settlement_after = None;
+                                    continue;
+                                }
+                                *remaining -= 1;
+                            }
                             phase = Phase::Ready;
                             settled.insert(id, outcome);
                             // Local completion is authoritative; losing its response observer does not undo it.
@@ -946,6 +965,14 @@ impl RunRecoveryStore {
     #[cfg(test)]
     pub(crate) fn inject_fault(&self, fault: StoreFault) {
         let _ = self.request(Operation::Fault(fault));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_native_settlement_after(&self, completed: usize) {
+        self.handle
+            .sender
+            .send(Command::FailNativeSettlementAfter(completed))
+            .expect("test native settlement owner remains available");
     }
 }
 

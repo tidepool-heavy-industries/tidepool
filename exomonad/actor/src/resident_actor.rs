@@ -6208,7 +6208,7 @@ where
             let ActorResumption::Program { outcome, cleanup } = &mut self.pending_program.as_mut().expect("native reply pending").resumption else {
                 unreachable!("native reply advances its source program");
             };
-            *cleanup = self.environment.runner.handoff_actor_continuation(context.clone(), outcome)?;
+            *cleanup = self.environment.runner.handoff_actor_continuation(context.clone(), outcome).await?;
             if let Some(suspended) = &mut self.suspended_cast {
                 // The previous Interactive hole was consumed by resume_live;
                 // its successor now has the pending program's exact guard.
@@ -7184,6 +7184,24 @@ where
                 } else {
                     0
                 };
+                let cleanup_pending = if authorized_terminal.is_some() {
+                    let invocations = self
+                        .environment
+                        .actors
+                        .lock()
+                        .get(&forget.target)
+                        .map(|record| record.workbench_executions.lock().invocation_work())
+                        .unwrap_or_default();
+                    invocations.iter().any(|work| {
+                        work.cleanup_observation()
+                            .is_none_or(|cleanup| cleanup.uncertainty().is_some())
+                    }) || self
+                        .environment
+                        .runner
+                        .has_unconfirmed_notebook_cleanup(forget.target)
+                } else {
+                    false
+                };
                 let outcome = if authorized_terminal.is_none() {
                     let records = self.environment.actors.lock();
                     if records.contains_key(&forget.target) && permitted {
@@ -7191,6 +7209,8 @@ where
                     } else {
                         crate::resident_workbench::AgentForgetProjection::Unavailable
                     }
+                } else if cleanup_pending {
+                    crate::resident_workbench::AgentForgetProjection::CleanupPending
                 } else if pending_displays > 0 {
                     crate::resident_workbench::AgentForgetProjection::OutputPending {
                         displays: pending_displays,
@@ -8472,155 +8492,162 @@ where
             .with_compilation_authority(public_authority);
         let observation =
             workbench.capture_activation_observation_scaffold(&public_compile_context, &input)?;
-        let private = Arc::new(
-            self.environment
-                .runner
-                .begin_private_execution(
-                    public_compile_context,
-                    owner.clone(),
-                    tidepool_runtime::session::PublicationDecision::new(),
-                    Some(observation),
-                )
-                .await?,
-        );
-        let mut private_context = context.clone();
-        private_context.placement.lexical_scope = private.private_scope;
-        let (compile_context, authority) = WorkbenchCompilationAuthority::admit(
-            private_context.clone(),
-            activation_source.clone(),
-            installed_tools,
-            self.environment.source_layers.as_ref(),
-        )
-        .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(error.to_string()))?;
-        let workbench = workbench
-            .with_compilation_authority(authority)
-            .with_private_execution(private.clone());
-        #[cfg(test)]
-        let workbench = {
-            let mut workbench = workbench;
-            workbench.activation_preview_observer = self.activation_preview_observer.clone();
-            workbench
-        };
-        // Input preparation precedes the request's invocation owner. Retain
-        // its compiler transaction under the recipient actor's retained lifetime.
-        let mounted = self
+        let (private, activation_cleanup) = self
             .environment
-            .compiler_lifecycle_scope(kernel)
-            .scope(workbench.mount_activation_input(
-                compile_context,
-                input,
-                presentation.origin.as_ref(),
-                request.response.expected_type().to_owned(),
-                request.response.declaration.clone(),
-                request.response.declaration_modules.clone(),
-            ))
-            .await;
-        if let Some(terminal) = kernel.requested_shutdown() {
-            return Err(ResidentActorWorkbenchError::RetiredBeforeAdmission(
-                terminal,
-            ));
-        }
-        let mut input = mounted?;
-        let input_binding = input.binding;
-        let input_preview = std::mem::take(&mut input.input_preview);
-        let reply_preview = std::mem::take(&mut input.reply_preview);
-        let result = async {
-            let reply_definition = self
-                .environment
-                .requests
-                .reply_tool(context.actor, request.request)
-                .map_err(|error| {
-                    ResidentActorWorkbenchError::ActorProtocol(format!(
-                        "reply tool request authority rejected: {error:?}"
-                    ))
-                })?;
-            let reply_activation = if let Some(definition) = reply_definition {
-                let installer = if definition.session == private_context.placement.session {
-                    definition.installer.clone()
-                } else {
-                    Arc::new(
-                        self.environment
-                            .runner
-                            .import_shared_custody(
-                                definition.installer.clone(),
-                                definition.session,
-                                private_context.placement.session,
-                                private_context.placement.resource_scope,
-                            )
-                            .await?,
-                    )
+            .runner
+            .begin_activation_private_execution(
+                public_compile_context,
+                owner.clone(),
+                tidepool_runtime::session::PublicationDecision::new(),
+                Some(observation),
+                kernel.retained_exit(),
+            )
+            .await?;
+        let private = Arc::new(private);
+        let result = activation_cleanup
+            .scope(async {
+                let mut private_context = context.clone();
+                private_context.placement.lexical_scope = private.private_scope;
+                let (compile_context, authority) = WorkbenchCompilationAuthority::admit(
+                    private_context.clone(),
+                    activation_source.clone(),
+                    installed_tools,
+                    self.environment.source_layers.as_ref(),
+                )
+                .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(error.to_string()))?;
+                let workbench = workbench
+                    .with_compilation_authority(authority)
+                    .with_private_execution(private.clone());
+                #[cfg(test)]
+                let workbench = {
+                    let mut workbench = workbench;
+                    workbench.activation_preview_observer =
+                        self.activation_preview_observer.clone();
+                    workbench
                 };
-                let tools = self
+                // Input preparation precedes the request's invocation owner. Retain
+                // its compiler transaction under the recipient actor's retained lifetime.
+                let mounted = self
                     .environment
                     .compiler_lifecycle_scope(kernel)
-                    .scope(workbench.prepare_reply_tools(
-                        private_context.clone(),
-                        request.request,
-                        installer,
-                        definition.installation.clone(),
+                    .scope(workbench.mount_activation_input(
+                        compile_context,
+                        input,
+                        presentation.origin.as_ref(),
+                        request.response.expected_type().to_owned(),
+                        request.response.declaration.clone(),
+                        request.response.declaration_modules.clone(),
                     ))
-                    .await?;
-                let lease = crate::InstalledToolLease::new(
-                    context.actor,
-                    activation_source.clone(),
-                    Some(Arc::new(tools)),
-                )
-                .with_source_dependency(context.source_dependency());
-                Some(Arc::new(crate::RequestReplyActivation::new(
-                    context.actor,
-                    request.request,
-                    lease,
-                    definition.clone(),
-                )?))
-            } else {
-                None
-            };
-            let assignment_base = status_rendering::assignment_base_from_input(&input_preview);
-            let contract = crate::interactive_session::ActivationContract {
-                reply_tool: reply_activation.is_some(),
-                input_type: request.input_type.clone(),
-                response: request.response.clone(),
-                input_preview,
-                reply_preview,
-                siblings: request.siblings.clone(),
-            };
-            let request_message =
-                contract.message(request.request, request.initial_user_message.as_deref());
-            let mut installation = match prepared_installation {
-                Some(mut installation) => {
-                    installation.initial_user_message =
-                        Some(match installation.initial_user_message.take() {
-                            Some(attachment) => format!("{attachment}\n\n{request_message}"),
-                            None => request_message.clone(),
-                        });
-                    Some(installation)
+                    .await;
+                if let Some(terminal) = kernel.requested_shutdown() {
+                    return Err(ResidentActorWorkbenchError::RetiredBeforeAdmission(
+                        terminal,
+                    ));
                 }
-                None if !self.policy_installed => Some(
-                    self.prepare_interactive_policy_from_source(
-                        kernel,
-                        &private_context,
-                        Some(request_message.clone()),
-                        activation_source.clone(),
-                    )
-                    .await?,
-                ),
-                None => None,
-            };
-            let request_id = request.request;
-            let native = self
-                .environment
-                .runner
-                .publish_activation_input(
-                    private_context.clone(),
-                    &input,
-                    self.environment.requests.clone(),
-                    request_id,
-                    kernel.retained_exit(),
-                    #[cfg(test)]
-                    self.activation_preview_observer.clone(),
-                )
-                .await?;
-            let completion = match native {
+                let mut input = mounted?;
+                let input_binding = input.binding;
+                let input_preview = std::mem::take(&mut input.input_preview);
+                let reply_preview = std::mem::take(&mut input.reply_preview);
+                let result = async {
+                    let reply_definition = self
+                        .environment
+                        .requests
+                        .reply_tool(context.actor, request.request)
+                        .map_err(|error| {
+                            ResidentActorWorkbenchError::ActorProtocol(format!(
+                                "reply tool request authority rejected: {error:?}"
+                            ))
+                        })?;
+                    let reply_activation = if let Some(definition) = reply_definition {
+                        let installer = if definition.session == private_context.placement.session {
+                            definition.installer.clone()
+                        } else {
+                            Arc::new(
+                                self.environment
+                                    .runner
+                                    .import_shared_custody(
+                                        definition.installer.clone(),
+                                        definition.session,
+                                        private_context.placement.session,
+                                        private_context.placement.resource_scope,
+                                    )
+                                    .await?,
+                            )
+                        };
+                        let tools = self
+                            .environment
+                            .compiler_lifecycle_scope(kernel)
+                            .scope(workbench.prepare_reply_tools(
+                                private_context.clone(),
+                                request.request,
+                                installer,
+                                definition.installation.clone(),
+                            ))
+                            .await?;
+                        let lease = crate::InstalledToolLease::new(
+                            context.actor,
+                            activation_source.clone(),
+                            Some(Arc::new(tools)),
+                        )
+                        .with_source_dependency(context.source_dependency());
+                        Some(Arc::new(crate::RequestReplyActivation::new(
+                            context.actor,
+                            request.request,
+                            lease,
+                            definition.clone(),
+                        )?))
+                    } else {
+                        None
+                    };
+                    let assignment_base =
+                        status_rendering::assignment_base_from_input(&input_preview);
+                    let contract = crate::interactive_session::ActivationContract {
+                        reply_tool: reply_activation.is_some(),
+                        input_type: request.input_type.clone(),
+                        response: request.response.clone(),
+                        input_preview,
+                        reply_preview,
+                        siblings: request.siblings.clone(),
+                    };
+                    let request_message =
+                        contract.message(request.request, request.initial_user_message.as_deref());
+                    let mut installation = match prepared_installation {
+                        Some(mut installation) => {
+                            installation.initial_user_message =
+                                Some(match installation.initial_user_message.take() {
+                                    Some(attachment) => {
+                                        format!("{attachment}\n\n{request_message}")
+                                    }
+                                    None => request_message.clone(),
+                                });
+                            Some(installation)
+                        }
+                        None if !self.policy_installed => Some(
+                            self.prepare_interactive_policy_from_source(
+                                kernel,
+                                &private_context,
+                                Some(request_message.clone()),
+                                activation_source.clone(),
+                            )
+                            .await?,
+                        ),
+                        None => None,
+                    };
+                    let request_id = request.request;
+                    let native = self
+                        .environment
+                        .runner
+                        .publish_activation_input(
+                            private_context.clone(),
+                            &input,
+                            self.environment.requests.clone(),
+                            request_id,
+                            kernel.retained_exit(),
+                            #[cfg(test)]
+                            self.activation_preview_observer.clone(),
+                        )
+                        .await?;
+                    let completion = match native {
                 crate::resident_workbench::ActivationInputPublication::Published(completion) => {
                     completion
                 }
@@ -8636,100 +8663,124 @@ where
                     ));
                 }
             };
-            if let Some(installation) = &mut installation {
-                self.bind_initial_generation(kernel, context, installation)
-                    .await?;
-            }
-            self.check_application_readiness(kernel, context).await?;
-            let mut installation_error = None;
-            let mut reply_retired = false;
-            let publication = completion.publish_if_current(|| {
-                kernel.retained_exit().claim_before_shutdown(|| {
-                    if let Some(installation) = installation {
-                        if let Err(error) = self.publish_interactive_installation(installation) {
-                            installation_error = Some(error);
-                            return false;
-                        }
+                    if let Some(installation) = &mut installation {
+                        self.bind_initial_generation(kernel, context, installation)
+                            .await?;
                     }
-                    if !self.installed_tools.publish_reply(reply_activation) {
-                        reply_retired = true;
-                        return false;
-                    }
-                    self.assignment_base = assignment_base;
-                    self.outstanding_interactive = Some(OutstandingInteractive::new(
-                        &request,
-                        input_binding,
-                        context.placement.lexical_scope,
-                    ));
-                    self.set_standing(
-                        context.actor,
-                        ResidentStanding::Interactive(
-                            crate::interactive_session::ResidentInteractiveAwait { request, hole },
-                        ),
-                    );
-                    let active_request = match &self.standing {
-                        ResidentStanding::Interactive(awaiting) => awaiting.request.request,
-                        _ => unreachable!(),
-                    };
-                    self.runtime_observation.publish_request_activation(
-                        active_request,
-                        if already_installed {
-                            self.next_activation_sequence
-                        } else {
-                            0
-                        },
-                    );
-                    if already_installed {
-                        let activation = crate::ResidentActivation::mounted(
-                            context.actor,
-                            self.next_activation_sequence,
-                            match &self.standing {
+                    self.check_application_readiness(kernel, context).await?;
+                    let mut installation_error = None;
+                    let mut reply_retired = false;
+                    let publication = completion.publish_if_current(|| {
+                        kernel.retained_exit().claim_before_shutdown(|| {
+                            if let Some(installation) = installation {
+                                if let Err(error) =
+                                    self.publish_interactive_installation(installation)
+                                {
+                                    installation_error = Some(error);
+                                    return false;
+                                }
+                            }
+                            if !self.installed_tools.publish_reply(reply_activation) {
+                                reply_retired = true;
+                                return false;
+                            }
+                            self.assignment_base = assignment_base;
+                            self.outstanding_interactive = Some(OutstandingInteractive::new(
+                                &request,
+                                input_binding,
+                                context.placement.lexical_scope,
+                            ));
+                            self.set_standing(
+                                context.actor,
+                                ResidentStanding::Interactive(
+                                    crate::interactive_session::ResidentInteractiveAwait {
+                                        request,
+                                        hole,
+                                    },
+                                ),
+                            );
+                            let active_request = match &self.standing {
                                 ResidentStanding::Interactive(awaiting) => awaiting.request.request,
                                 _ => unreachable!(),
-                            },
-                            contract,
-                            match &self.standing {
-                                ResidentStanding::Interactive(awaiting) => {
-                                    awaiting.request.initial_user_message.as_deref()
-                                }
-                                _ => unreachable!(),
-                            },
-                        );
-                        self.next_activation_sequence += 1;
-                        // best-effort: deployment observer channel may have no listener.
-                        self.environment
-                            .deployments
-                            .try_send(LocalResidentDeployment::SessionReady { activation })
-                            .ok();
+                            };
+                            self.runtime_observation.publish_request_activation(
+                                active_request,
+                                if already_installed {
+                                    self.next_activation_sequence
+                                } else {
+                                    0
+                                },
+                            );
+                            if already_installed {
+                                let activation = crate::ResidentActivation::mounted(
+                                    context.actor,
+                                    self.next_activation_sequence,
+                                    match &self.standing {
+                                        ResidentStanding::Interactive(awaiting) => {
+                                            awaiting.request.request
+                                        }
+                                        _ => unreachable!(),
+                                    },
+                                    contract,
+                                    match &self.standing {
+                                        ResidentStanding::Interactive(awaiting) => {
+                                            awaiting.request.initial_user_message.as_deref()
+                                        }
+                                        _ => unreachable!(),
+                                    },
+                                );
+                                self.next_activation_sequence += 1;
+                                // best-effort: deployment observer channel may have no listener.
+                                self.environment
+                                    .deployments
+                                    .try_send(LocalResidentDeployment::SessionReady { activation })
+                                    .ok();
+                            }
+                            true
+                        })
+                    });
+                    match publication {
+                        Ok(claim) => {
+                            claim.map_err(ResidentActorWorkbenchError::RetiredBeforeAdmission)?;
+                            if reply_retired {
+                                return Err(ResidentActorWorkbenchError::ActorProtocol(
+                                    "actor retired before reply activation installation".into(),
+                                ));
+                            }
+                            if let Some(error) = installation_error {
+                                return Err(error);
+                            }
+                            Ok(InteractivePark::Parked)
+                        }
+                        Err(crate::ReplyError::CancellationRequested) => {
+                            Ok(InteractivePark::Cancelled(request_id))
+                        }
+                        Err(error) => Err(ResidentActorWorkbenchError::ActorProtocol(format!(
+                            "request publication was rejected: {error:?}"
+                        ))),
                     }
-                    true
+                }
+                .await;
+                result
+            })
+            .await;
+        let cleanup = self
+            .environment
+            .runner
+            .settle_activation_private_execution(&activation_cleanup)
+            .await;
+        // A published native claim remains authoritative even if private
+        // terminal cleanup must retain custody and close this actor.
+        match (result, cleanup) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(cleanup)) => Err(cleanup),
+            (Err(primary), Err(secondary)) => {
+                Err(ResidentActorWorkbenchError::FinalizationAfterFailure {
+                    primary: Box::new(primary),
+                    secondary: Box::new(secondary),
                 })
-            });
-            match publication {
-                Ok(claim) => {
-                    claim.map_err(ResidentActorWorkbenchError::RetiredBeforeAdmission)?;
-                    if reply_retired {
-                        return Err(ResidentActorWorkbenchError::ActorProtocol(
-                            "actor retired before reply activation installation".into(),
-                        ));
-                    }
-                    if let Some(error) = installation_error {
-                        return Err(error);
-                    }
-                    Ok(InteractivePark::Parked)
-                }
-                Err(crate::ReplyError::CancellationRequested) => {
-                    Ok(InteractivePark::Cancelled(request_id))
-                }
-                Err(error) => Err(ResidentActorWorkbenchError::ActorProtocol(format!(
-                    "request publication was rejected: {error:?}"
-                ))),
             }
         }
-        .await;
-        // Native claim wins. A late cancellation/retirement suppresses provider
-        // activation but cannot withdraw its already promoted exact input.
-        result
     }
 
     async fn select_initial_configuration(
@@ -12182,7 +12233,13 @@ where
     H: DispatchEffect<O> + Send + 'static,
     O: OutputSink + Sync + 'static,
 {
-    fn abnormal_retirement(&self) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
+    fn abnormal_retirement(
+        &self,
+        kernel: &KernelContext,
+    ) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
+        let kernel = kernel.clone();
+        let invocations = self.workbench_executions.clone();
+        let runtime = tokio::runtime::Handle::current();
         let environment = self.environment.clone();
         let worktree_custody = self.worktree_custody.clone();
         let installed_tools = self.installed_tools.clone();
@@ -12193,7 +12250,21 @@ where
                 admission.fail(terminal.summary.clone());
             }
             drop(installed_tools.drain_retired());
+            environment.runner.close_actor_notebooks(actor);
             publish_retired(&environment, actor, terminal);
+            let invocations = invocations.lock().invocation_work();
+            for invocation in &invocations {
+                invocation.close();
+            }
+            runtime.spawn(async move {
+                let deadline = tokio::time::Instant::now() + crate::local_actor::SHUTDOWN_BUDGET;
+                for detail in invocation_work::cleanup_actor_invocations(invocations, &environment, &kernel, deadline).await.into_iter().flatten() {
+                    tracing::warn!(actor = %actor, %detail, "abnormal notebook cleanup remains retained");
+                }
+                for detail in environment.runner.settle_actor_notebooks(actor, deadline).await {
+                    tracing::warn!(actor = %actor, %detail, "abnormal private cleanup remains retained");
+                }
+            });
         })
     }
 
@@ -13737,21 +13808,21 @@ where
         Box::pin(async move {
             use crate::CleanupComponentOutcome::{Confirmed, Unconfirmed};
             let invocations = self.workbench_executions.lock().invocation_work();
-            for invocation in &invocations {
-                invocation.close();
-            }
-            let environment = &self.environment;
-            let invocation_cleanup = futures_util::future::join_all(invocations.into_iter().map(
-                |invocation| async move {
-                    tokio::time::timeout_at(deadline, invocation.cleanup(environment, kernel))
-                        .await
-                        .map(|cleanup| cleanup.uncertainty())
-                        .unwrap_or_else(|_| {
-                            Some("invocation cleanup remains pending at actor retirement".into())
-                        })
-                },
-            ))
+            let mut invocation_cleanup = invocation_work::cleanup_actor_invocations(
+                invocations,
+                &self.environment,
+                kernel,
+                deadline,
+            )
             .await;
+            invocation_cleanup.extend(
+                self.environment
+                    .runner
+                    .settle_actor_notebooks(kernel.identity(), deadline)
+                    .await
+                    .into_iter()
+                    .map(Some),
+            );
             let mut provider_cleanup_errors = Vec::new();
             let provider_boundaries = self
                 .workbench_executions

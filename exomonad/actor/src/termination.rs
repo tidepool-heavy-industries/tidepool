@@ -1673,10 +1673,10 @@ impl RetainedActorExit {
     /// Order a synchronous wake claim against this incarnation's retirement.
     /// The callback may only claim the caller's control boundary; native work
     /// starts after this lock is released.
-    pub(crate) fn claim_before_shutdown(
+    pub(crate) fn claim_before_shutdown<T>(
         &self,
-        claim: impl FnOnce() -> bool,
-    ) -> Result<bool, ActorTerminal> {
+        claim: impl FnOnce() -> T,
+    ) -> Result<T, ActorTerminal> {
         let shutdown = self.state.requested_shutdown.lock();
         match shutdown.as_ref() {
             Some(terminal) => Err(terminal.clone()),

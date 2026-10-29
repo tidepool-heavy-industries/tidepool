@@ -156,13 +156,14 @@ pub use persistent::{
 pub use admission::{
     CapturedCheckpointScope, CellAdmissionWork, DiscardedPrivateBinding, DiscardedPrivateWrites,
     HostCarrierAdmissionFailure, PendingHostValueWrite, PrivateCellPreparation,
-    PrivateExecutionAdmission, PrivateHostCarrierPreparation, PrivatePreparationSnapshot,
-    PrivatePreparationWork, ReservedNotebookScope, ResidentSessionWork,
-    RuntimeBindingInterfaceReservation, RuntimeCellAdmission, RuntimeCheckedItemAdmission,
-    RuntimeCheckedPrefix, RuntimeCheckedPrefixSnapshot, RuntimeCheckedReturnOwner,
-    RuntimeDurablePublicReadiness, RuntimeHostBindingAdmission, RuntimeLexicalScopeLease,
-    RuntimeOriginalSource, RuntimeScopeDisposal, RuntimeWorldCellOperand,
-    SupersededCompilerProgress, SupersededPrivateExecution, UnpublishedNotebookScope,
+    PrivateExecutionAdmission, PrivateExecutionCleanup, PrivateExecutionCleanupProgress,
+    PrivateHostCarrierPreparation, PrivatePreparationSnapshot, PrivatePreparationWork,
+    ReservedNotebookScope, ResidentSessionWork, RuntimeBindingInterfaceReservation,
+    RuntimeCellAdmission, RuntimeCheckedItemAdmission, RuntimeCheckedPrefix,
+    RuntimeCheckedPrefixSnapshot, RuntimeCheckedReturnOwner, RuntimeDurablePublicReadiness,
+    RuntimeHostBindingAdmission, RuntimeLexicalScopeLease, RuntimeOriginalSource,
+    RuntimeScopeDisposal, RuntimeWorldCellOperand, SupersededCompilerProgress,
+    SupersededPrivateExecution, UnpublishedNotebookScope,
 };
 pub use paired_publication::FrozenWorldExecution;
 pub use paired_publication::{
@@ -215,11 +216,12 @@ pub use facade::{
 pub use resident::{
     truncate_preview_at_line, ActivationDisplayOwners, CompiledActivationPreview,
     HostBindingPrototype, HostBindingType, HostCarrier, HostPayload, MountedActivationInput,
-    PreparedSourceStartupEntry, PreparedStartupEntry, ProgramProvenance, ProgramProvenanceError,
-    RequestReceiverEntry, ResidentContinuationEvent, ResidentError, ResidentHole, ResidentOutcome,
-    ResidentParcel, ResidentResumeError, ResidentSession, ResidentSessionResidency, RootCustody,
-    RuntimeActivationInput, RuntimeActivationInputAdmission, RuntimeActivationPreviewAdmission,
-    RuntimeProgressPublication, RuntimeResultParcel, RuntimeResultPublication, SessionRunContext,
+    NotebookContinuationCleanup, PreparedSourceStartupEntry, PreparedStartupEntry,
+    ProgramProvenance, ProgramProvenanceError, RequestReceiverEntry, ResidentContinuationEvent,
+    ResidentError, ResidentHole, ResidentOutcome, ResidentParcel, ResidentResumeError,
+    ResidentSession, ResidentSessionResidency, RootCustody, RuntimeActivationInput,
+    RuntimeActivationInputAdmission, RuntimeActivationPreviewAdmission, RuntimeProgressPublication,
+    RuntimeResultParcel, RuntimeResultPublication, SessionRunContext,
 };
 
 pub use view::{hide_preamble_exports, HaskellTypeSource, SessionCompileView, SourceImports};

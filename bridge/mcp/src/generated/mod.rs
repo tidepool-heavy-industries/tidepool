@@ -525,6 +525,7 @@ pub(crate) const AUTHORED_HIDDEN_BY_EFFECT: &[(&str, &[&str])] = &[
             "AgentForgetRetained",
             "AgentForgetUnavailable",
             "AgentForgetOutputPending",
+            "AgentForgetCleanupPending",
             "AgentInspectWith",
             "AgentListWith",
             "AgentShareObservationWith",

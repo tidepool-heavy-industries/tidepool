@@ -126,6 +126,20 @@ impl PublicationDecision {
             | PublicationPhase::Terminated => false,
         }
     }
+
+    /// Decide terminal cleanup under the publication lock. An intermediate
+    /// publication may return to Running, so callers must not compose a
+    /// separate terminate call and phase observation.
+    pub(super) fn terminal_cleanup_phase(&self) -> PublicationPhase {
+        let mut phase = self.phase.lock();
+        if matches!(
+            *phase,
+            PublicationPhase::Running | PublicationPhase::CancellationRequested
+        ) {
+            *phase = PublicationPhase::Terminated;
+        }
+        *phase
+    }
 }
 
 impl PublicationClaim {

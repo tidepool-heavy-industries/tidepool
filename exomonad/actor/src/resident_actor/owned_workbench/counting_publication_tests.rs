@@ -92,6 +92,7 @@ async fn admit(
     ResidentActorWorkbench<CountingConsole, CapturedOutput>,
     ActorSessionContext,
     Arc<ExecutionPrivateScope>,
+    crate::resident_workbench::ActivationPrivateGuard,
 ) {
     assert!(matches!(
         &public.source_layer,
@@ -99,18 +100,23 @@ async fn admit(
     ));
     let authority = WorkbenchCompilationAuthority::for_test(public.clone());
     let mut context = public;
-    let execution = Arc::new(
-        runner
-            .begin_private_execution(context.clone(), owner, PublicationDecision::new(), None)
-            .await
-            .unwrap(),
-    );
+    let (execution, _execution_cleanup) = runner
+        .begin_activation_private_execution(
+            context.clone(),
+            owner,
+            PublicationDecision::new(),
+            None,
+            crate::RetainedActorExit::new(),
+        )
+        .await
+        .unwrap();
+    let execution = Arc::new(execution);
     context.placement.lexical_scope = execution.private_scope;
     let workbench = runner
         .application_workbench()
         .with_compilation_authority(authority)
         .with_private_execution(Arc::clone(&execution));
-    (workbench, context, execution)
+    (workbench, context, execution, _execution_cleanup)
 }
 
 async fn execute(
@@ -250,7 +256,7 @@ async fn counted_publication_history(preparation: crate::CompilerPreparationClie
     machines.insert_idle(session_id, Box::new(session));
     let runner =
         ResidentActorRunner::new(Arc::clone(&machines), source.bind_preparation(preparation));
-    let (counted, private, execution) =
+    let (counted, private, execution, _execution_cleanup) =
         admit(&runner, contexts[0].clone(), Arc::clone(&owners[0])).await;
     let outputs = execute(
         &counted,
@@ -287,7 +293,7 @@ async fn counted_publication_history(preparation: crate::CompilerPreparationClie
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert_eq!(timing.compile_count(), round + 1);
         let index = round as usize;
-        let (competitor, context, competing_execution) =
+        let (competitor, context, competing_execution, _execution_cleanup) =
             admit(&runner, contexts[index].clone(), Arc::clone(&owners[index])).await;
         let cell = if round == 0 {
             "data CompetitorTag = CompetitorTag\ncompetitorValue <- pure (42 :: Int)"
@@ -439,17 +445,17 @@ async fn activation_metadata_history(preparation: crate::CompilerPreparationClie
     ));
     let authority = WorkbenchCompilationAuthority::for_test(context.clone());
     let mut private = context.clone();
-    let execution = Arc::new(
-        runner
-            .begin_private_execution(
-                context.clone(),
-                Arc::clone(&owners[0].1),
-                PublicationDecision::new(),
-                None,
-            )
-            .await
-            .unwrap(),
-    );
+    let (execution, _execution_cleanup) = runner
+        .begin_activation_private_execution(
+            context.clone(),
+            Arc::clone(&owners[0].1),
+            PublicationDecision::new(),
+            None,
+            crate::RetainedActorExit::new(),
+        )
+        .await
+        .unwrap();
+    let execution = Arc::new(execution);
     private.placement.lexical_scope = execution.private_scope;
     let workbench = runner
         .application_workbench()

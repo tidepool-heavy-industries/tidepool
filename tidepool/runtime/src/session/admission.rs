@@ -173,8 +173,56 @@ pub struct PrivateExecutionAdmission {
         std::collections::HashMap<tidepool_repr::SessionVarId, CertifiedPrivateValueWrite>,
     >,
     state: Arc<parking_lot::Mutex<PrivateExecutionState>>,
-    pub(super) final_intent: OnceLock<Arc<super::FrozenWorldExecution>>,
+    final_intent: parking_lot::Mutex<Option<Arc<super::FrozenWorldExecution>>>,
 }
+
+/// One notebook's terminal native obligation. This retains the original
+/// admission and publication arbitration, never an actor or cleanup callback.
+/// The caller retains it until the enclosing checkout has settled.
+#[must_use]
+pub struct PrivateExecutionCleanup {
+    admission: Arc<PrivateExecutionAdmission>,
+    decision: Arc<super::PublicationDecision>,
+}
+
+/// A checkout-local observation; Ready does not acknowledge outer checkout
+/// restoration or release custody held by another owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateExecutionCleanupProgress {
+    PublicationPending,
+    CheckedWorkPending,
+    HostMountsPending(usize),
+    Ready,
+}
+
+impl PrivateExecutionCleanup {
+    pub fn admission(&self) -> &Arc<PrivateExecutionAdmission> {
+        &self.admission
+    }
+
+    pub fn owner_stamp(&self) -> super::OwnerStamp {
+        self.admission.owner_stamp()
+    }
+
+    pub(super) fn begin_cleanup(&self) -> Result<PrivateExecutionCleanupProgress, SessionError> {
+        if matches!(
+            self.decision.terminal_cleanup_phase(),
+            super::PublicationPhase::CommitClaimed { .. }
+        ) {
+            return Ok(PrivateExecutionCleanupProgress::PublicationPending);
+        }
+        let mut state = self.admission.state.lock();
+        if state.phase == PrivateExecutionPhase::Freezing {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        if state.phase != PrivateExecutionPhase::Closed {
+            state.phase = PrivateExecutionPhase::Closing;
+        }
+        Ok(PrivateExecutionCleanupProgress::Ready)
+    }
+}
+
+static_assertions::assert_not_impl_any!(PrivateExecutionCleanup: Clone, Copy);
 
 struct PrivateExecutionState {
     phase: PrivateExecutionPhase,
@@ -192,6 +240,8 @@ enum PrivateExecutionPhase {
     Freezing,
     Frozen,
     Superseded,
+    Closing,
+    Closed,
 }
 
 enum PrivateAuthoredProgram {
@@ -1426,7 +1476,7 @@ impl PendingHostValueWrite {
         let mut state = admission.state.lock();
         if state.phase != PrivateExecutionPhase::Open
             || state.pending_hosts.get(&self.id) != Some(&PendingHostKind::Visible)
-            || admission.final_intent.get().is_some()
+            || admission.frozen_intent().is_some()
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
@@ -1467,6 +1517,82 @@ impl PendingHostValueWrite {
 }
 
 impl PrivateExecutionAdmission {
+    /// Consume the newly issued admission before any shared alias escapes.
+    pub(super) fn into_cleanup(
+        self,
+        decision: Arc<super::PublicationDecision>,
+    ) -> PrivateExecutionCleanup {
+        PrivateExecutionCleanup {
+            admission: Arc::new(self),
+            decision,
+        }
+    }
+
+    pub(super) fn frozen_intent(&self) -> Option<Arc<super::FrozenWorldExecution>> {
+        self.final_intent.lock().clone()
+    }
+
+    pub(super) fn retain_frozen_intent(&self, intent: Arc<super::FrozenWorldExecution>) {
+        let mut retained = self.final_intent.lock();
+        assert!(
+            retained.is_none(),
+            "one frozen intent per private execution"
+        );
+        *retained = Some(intent);
+    }
+
+    pub(super) fn finish_cleanup(&self) -> Result<PrivateExecutionCleanupProgress, SessionError> {
+        // Existing completion takes prefix exclusion before private exclusion.
+        let prefix = match &self.state.lock().authored {
+            PrivateAuthoredProgram::Active { prefix, .. } => prefix.upgrade(),
+            _ => None,
+        };
+        let mut prefix_state = prefix.as_ref().map(|prefix| prefix.state.lock());
+        let mut state = self.state.lock();
+        if !matches!(
+            state.phase,
+            PrivateExecutionPhase::Closing | PrivateExecutionPhase::Closed
+        ) {
+            return Err(SessionError::StaleStagedDeclaration);
+        }
+        if prefix_state
+            .as_ref()
+            .is_some_and(|state| state.running().is_some())
+        {
+            return Ok(PrivateExecutionCleanupProgress::CheckedWorkPending);
+        }
+        if !state.pending_hosts.is_empty() {
+            return Ok(PrivateExecutionCleanupProgress::HostMountsPending(
+                state.pending_hosts.len(),
+            ));
+        }
+        if matches!(state.authored, PrivateAuthoredProgram::Active { .. }) {
+            if let Some(prefix) = prefix_state.as_mut() {
+                prefix.phase = CellPhase::Failed(prefix.snapshot().clone());
+            }
+            state.authored = PrivateAuthoredProgram::Failed;
+        }
+        state.phase = PrivateExecutionPhase::Closed;
+        let intent = self.final_intent.lock().take();
+        drop(state);
+        drop(prefix_state);
+        // Publication retries preserve the same Arc until terminal close.
+        // External publication owners retain their own exact selection.
+        drop(intent);
+        Ok(PrivateExecutionCleanupProgress::Ready)
+    }
+
+    pub(super) fn admit_pending_host_retirement(&self) -> Result<(), SessionError> {
+        if matches!(
+            self.state.lock().phase,
+            PrivateExecutionPhase::Open | PrivateExecutionPhase::Closing
+        ) {
+            Ok(())
+        } else {
+            Err(SessionError::StaleStagedDeclaration)
+        }
+    }
+
     /// Exact admission incarnation, retained independently of source liveness.
     pub fn owner_stamp(&self) -> super::OwnerStamp {
         super::OwnerStamp {
@@ -1524,12 +1650,14 @@ impl PrivateExecutionAdmission {
         match state.phase {
             PrivateExecutionPhase::Frozen => {
                 return self
-                    .final_intent
-                    .get()
+                    .frozen_intent()
                     .map(|_| None)
                     .ok_or(SessionError::StaleStagedDeclaration);
             }
-            PrivateExecutionPhase::Freezing | PrivateExecutionPhase::Superseded => {
+            PrivateExecutionPhase::Freezing
+            | PrivateExecutionPhase::Superseded
+            | PrivateExecutionPhase::Closing
+            | PrivateExecutionPhase::Closed => {
                 return Err(SessionError::StaleStagedDeclaration);
             }
             PrivateExecutionPhase::Open => {}
@@ -1604,7 +1732,10 @@ impl PrivateExecutionAdmission {
         commit: impl FnOnce() -> Result<(), SessionError>,
     ) -> Result<(), SessionError> {
         let mut state = self.state.lock();
-        if state.phase != PrivateExecutionPhase::Open || state.pending_hosts.get(&id) != Some(&kind)
+        if !matches!(
+            state.phase,
+            PrivateExecutionPhase::Open | PrivateExecutionPhase::Closing
+        ) || state.pending_hosts.get(&id) != Some(&kind)
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
@@ -2297,6 +2428,11 @@ impl RuntimeLexicalScopeLease {
         let Some(private) = self.private_lifecycle.get() else {
             return Ok(action(true));
         };
+        // Private observation consumes its exact source/target/base witness
+        // without installing a World or reopening the producing execution.
+        if matches!(admission, CompilerWorldAdmission::Observe) {
+            return Ok(action(false));
+        }
         let private = private
             .upgrade()
             .ok_or(SessionError::StaleStagedDeclaration)?;
@@ -3359,7 +3495,7 @@ impl RuntimeCheckedReturnOwner {
             && Arc::ptr_eq(&prefix.admission.owner, &execution.owner)
             && prefix.admission.owner_epoch == execution.owner_epoch
             && prefix.admission.session == execution.session
-            && execution.final_intent.get().is_none()
+            && execution.frozen_intent().is_none()
             && private_state.phase == PrivateExecutionPhase::Open
             && prefix.admission.digest() == self.admission_digest
             && prefix
@@ -6129,7 +6265,7 @@ impl PersistentSession {
         };
         let mut prefix_state = active_prefix.as_ref().map(|prefix| prefix.state.lock());
         let mut state = execution.state.lock();
-        if state.phase != PrivateExecutionPhase::Open || execution.final_intent.get().is_some() {
+        if state.phase != PrivateExecutionPhase::Open || execution.frozen_intent().is_some() {
             return Err(super::SessionTransitionReason::WrongPhase.into());
         }
         if !state.pending_hosts.is_empty() {
@@ -6681,127 +6817,138 @@ impl PersistentSession {
             .iter()
             .find_map(|(owner, scope)| (*scope == public_scope).then(|| owner.clone()));
         let public_tip = self.lib().scope_tip(public_scope);
-        let private_scope = {
-            let admission = store
-                .as_ref()
-                .map(|store| store.begin_native_transition())
-                .transpose()
-                .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
-            self.lib_mut().seed_scope(public_scope, public_tip);
-            let private_scope =
-                self.mint_world_execution_scope(public_scope, &world.admitted.source_selection)?;
-            super::complete_native_transition(admission)?;
-            private_scope
-        };
-        let scope_lease = self.prepared_lexical_scope_lease(private_scope)?;
-        let compiler_basis = PrivateExecutionCompilerBasis {
-            published: world.published,
-            private_key: self
-                .compile_view_key_in(private_scope)
-                .ok_or(SessionError::StaleStagedDeclaration)?,
-            source: world.source,
-            original_source: world.original_source,
-            public_target: world.public_target,
-            admitted: world.admitted,
-            admitted_context: world.admitted_context,
-        };
-        let binding_tip = self
-            .binding_tip_id(private_scope)
-            .expect("detached scope captures a binding tip");
-        let frontier = compiler_basis.published.world.private_frontier();
-        let prepared = PrivateExecutionAdmission {
-            library: self.lib().compile_view_identity,
-            session: self.lib().session_id(),
-            owner: self.admission_owner().clone(),
-            owner_epoch: self.admission_owner().epoch(),
-            durable_owner,
-            scope_lease,
-            public_scope,
-            private_scope,
-            compiler_basis,
-            binding_tip,
-            completed_values: parking_lot::Mutex::new(std::collections::HashMap::new()),
-            state: Arc::new(parking_lot::Mutex::new(PrivateExecutionState {
-                phase: PrivateExecutionPhase::Open,
-                authored: PrivateAuthoredProgram::Ready(frontier),
-                accepted_visible_revision: 0,
-                applied_visible_revision: 0,
-                unapplied_visible_hosts: std::collections::HashSet::new(),
-                accepted_host_progress: None,
-                pending_hosts: std::collections::HashMap::new(),
-            })),
-            final_intent: OnceLock::new(),
-        };
-        prepared
-            .scope_lease
-            .private_lifecycle
-            .set(Arc::downgrade(&prepared.state))
-            .map_err(|_| SessionError::StaleStagedDeclaration)?;
         let admission = store
             .as_ref()
             .map(|store| store.begin_native_transition())
             .transpose()
             .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
-        super::complete_native_transition(admission)?;
-        // Detached runtime placement borrows the SAME published compiler World.
-        // A different runtime scope does not invent a compiler product or ID.
-        let facts = prepared.world_execution_facts();
-        RuntimeOriginalSource::with_sources_and_targets(
-            [facts.original_source.clone()],
-            [prepared.scope_lease.clone(), facts.public_target.clone()],
-            |sources, _| {
-                super::RuntimeSourceAdmission::with_open_admissions(
-                    sources.iter().map(|source| source.source_admission()),
-                    || {
-                        if !Arc::ptr_eq(&prepared.owner, self.admission_owner())
-                            || prepared.owner_epoch != self.admission_owner().epoch()
-                            || !self.inspection_world_base_is_current(
-                                &facts.published.base,
-                                &facts.source,
-                                &facts.original_source,
-                            )
-                        {
-                            return Err(SessionError::WorldCellPublicationBaseStale);
-                        }
-                        let key = self
-                            .compile_view_key_in(private_scope)
-                            .ok_or(SessionError::StaleStagedDeclaration)?;
-                        if &key != prepared.world_basis()?.1 {
-                            return Err(SessionError::StaleStagedDeclaration);
-                        }
-                        let association = Arc::new(super::inspection::InspectionWorldAssociation {
-                            base: super::inspection::InspectionWorldBase {
-                                scope: private_scope,
-                                key,
-                                binding_snapshot: Arc::new(
-                                    self.bindings()
-                                        .scope_snapshot(self.scope_tree(), private_scope)
-                                        .map_err(SessionError::InvalidPublicBindingPromotion)?,
-                                ),
-                                owner: prepared.owner.clone(),
-                                epoch: prepared.owner_epoch,
-                                source: facts.source.clone(),
-                                original_source:
-                                    super::inspection::InspectionWorldSourceObservation::new(
-                                        &facts.original_source,
-                                    ),
-                                target: super::inspection::InspectionWorldLeaseObservation::new(
-                                    &prepared.scope_lease,
-                                ),
-                            },
-                            world: facts.published.world.clone(),
-                        });
-                        self.lib_mut()
-                            .tips
-                            .entry(private_scope)
-                            .or_default()
-                            .inspection_world = Some(association);
-                        Ok(())
-                    },
-                )
-            },
-        )??;
-        Ok(prepared)
+        self.lib_mut().seed_scope(public_scope, public_tip);
+        let private_scope =
+            self.mint_world_execution_scope(public_scope, &world.admitted.source_selection)?;
+        let result = (|| {
+            // The exact newly minted scope has not escaped. The canonical lease
+            // queues release on unwind; ordinary refusal retires it below after
+            // all source/private guards have released.
+            let scope_lease = self.prepared_lexical_scope_lease(private_scope)?;
+            super::complete_native_transition(admission)?;
+            let compiler_basis = PrivateExecutionCompilerBasis {
+                published: world.published,
+                private_key: self
+                    .compile_view_key_in(private_scope)
+                    .ok_or(SessionError::StaleStagedDeclaration)?,
+                source: world.source,
+                original_source: world.original_source,
+                public_target: world.public_target,
+                admitted: world.admitted,
+                admitted_context: world.admitted_context,
+            };
+            let binding_tip = self
+                .binding_tip_id(private_scope)
+                .expect("detached scope captures a binding tip");
+            let frontier = compiler_basis.published.world.private_frontier();
+            let prepared = PrivateExecutionAdmission {
+                library: self.lib().compile_view_identity,
+                session: self.lib().session_id(),
+                owner: self.admission_owner().clone(),
+                owner_epoch: self.admission_owner().epoch(),
+                durable_owner,
+                scope_lease,
+                public_scope,
+                private_scope,
+                compiler_basis,
+                binding_tip,
+                completed_values: parking_lot::Mutex::new(std::collections::HashMap::new()),
+                state: Arc::new(parking_lot::Mutex::new(PrivateExecutionState {
+                    phase: PrivateExecutionPhase::Open,
+                    authored: PrivateAuthoredProgram::Ready(frontier),
+                    accepted_visible_revision: 0,
+                    applied_visible_revision: 0,
+                    unapplied_visible_hosts: std::collections::HashSet::new(),
+                    accepted_host_progress: None,
+                    pending_hosts: std::collections::HashMap::new(),
+                })),
+                final_intent: parking_lot::Mutex::new(None),
+            };
+            prepared
+                .scope_lease
+                .private_lifecycle
+                .set(Arc::downgrade(&prepared.state))
+                .map_err(|_| SessionError::StaleStagedDeclaration)?;
+            let admission = store
+                .as_ref()
+                .map(|store| store.begin_native_transition())
+                .transpose()
+                .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
+            super::complete_native_transition(admission)?;
+            // Detached runtime placement borrows the SAME published compiler World.
+            // A different runtime scope does not invent a compiler product or ID.
+            let facts = prepared.world_execution_facts();
+            RuntimeOriginalSource::with_sources_and_targets(
+                [facts.original_source.clone()],
+                [prepared.scope_lease.clone(), facts.public_target.clone()],
+                |sources, _| {
+                    super::RuntimeSourceAdmission::with_open_admissions(
+                        sources.iter().map(|source| source.source_admission()),
+                        || {
+                            if !Arc::ptr_eq(&prepared.owner, self.admission_owner())
+                                || prepared.owner_epoch != self.admission_owner().epoch()
+                                || !self.inspection_world_base_is_current(
+                                    &facts.published.base,
+                                    &facts.source,
+                                    &facts.original_source,
+                                )
+                            {
+                                return Err(SessionError::WorldCellPublicationBaseStale);
+                            }
+                            let key = self
+                                .compile_view_key_in(private_scope)
+                                .ok_or(SessionError::StaleStagedDeclaration)?;
+                            if &key != prepared.world_basis()?.1 {
+                                return Err(SessionError::StaleStagedDeclaration);
+                            }
+                            let association = Arc::new(
+                                super::inspection::InspectionWorldAssociation {
+                                    base: super::inspection::InspectionWorldBase {
+                                        scope: private_scope,
+                                        key,
+                                        binding_snapshot: Arc::new(
+                                            self.bindings()
+                                                .scope_snapshot(self.scope_tree(), private_scope)
+                                                .map_err(
+                                                    SessionError::InvalidPublicBindingPromotion,
+                                                )?,
+                                        ),
+                                        owner: prepared.owner.clone(),
+                                        epoch: prepared.owner_epoch,
+                                        source: facts.source.clone(),
+                                        original_source:
+                                            super::inspection::InspectionWorldSourceObservation::new(
+                                                &facts.original_source,
+                                            ),
+                                        target:
+                                            super::inspection::InspectionWorldLeaseObservation::new(
+                                                &prepared.scope_lease,
+                                            ),
+                                    },
+                                    world: facts.published.world.clone(),
+                                },
+                            );
+                            self.lib_mut()
+                                .tips
+                                .entry(private_scope)
+                                .or_default()
+                                .inspection_world = Some(association);
+                            Ok(())
+                        },
+                    )
+                },
+            )??;
+            Ok(prepared)
+        })();
+        if result.is_err() {
+            self.release_lexical_scope_resources(private_scope);
+        }
+        result
     }
 
     /// An explicitly local public surface cannot reuse an initialized durable

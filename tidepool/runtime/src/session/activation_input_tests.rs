@@ -971,6 +971,278 @@ fn begin_fixture_execution(
     execution
 }
 
+#[test]
+fn notebook_private_close_without_holes_preserves_observation_but_refuses_installation() {
+    use crate::session::admission::CompilerWorldAdmission;
+    use crate::session::{PrivateExecutionCleanupProgress, PublicationDecision, PublicationPhase};
+
+    let (root, recipe) = InputFixture::source_recipe(false);
+    let mut resident = InputFixture::fresh_in(SessionId(1912), &root, &recipe);
+    let public = resident.public_scope();
+    let decision = PublicationDecision::new();
+    let mut terminal = source_action(&mut resident, |resident, _| {
+        resident.begin_notebook_private_execution(public, None, decision.clone())
+    })
+    .unwrap();
+    let execution = terminal.admission().clone();
+    let lexical = execution.retained_lexical_scope();
+    let world = execution.compiler_world().unwrap().clone();
+    let private = execution.private_scope();
+    let intent = resident.freeze_private_execution(&execution).unwrap();
+    assert!(Arc::ptr_eq(
+        &intent,
+        &resident.freeze_private_execution(&execution).unwrap()
+    ));
+    let retained_intent = Arc::downgrade(&intent);
+    let closed = resident
+        .close_notebook_private_execution(&mut terminal)
+        .unwrap();
+    assert_eq!(closed, PrivateExecutionCleanupProgress::Ready);
+    assert!(execution.frozen_intent().is_none());
+    assert!(retained_intent.upgrade().is_some());
+    drop(intent);
+    assert!(retained_intent.upgrade().is_none());
+    assert_eq!(decision.phase(), PublicationPhase::Terminated);
+    assert!(decision.claim_commit().is_none());
+    assert!(source_action(&mut resident, |resident, _| {
+        resident.prepare_private_execution_snapshot(execution.clone())
+    })
+    .is_err());
+    assert!(lexical
+        .with_compiler_world_admission(&world, CompilerWorldAdmission::Install, |_| ())
+        .is_err());
+    assert!(!lexical
+        .with_compiler_world_admission(&world, CompilerWorldAdmission::Observe, |install| install)
+        .unwrap());
+    assert!(resident
+        .public_source
+        .with_compiler_world_admission(&world, CompilerWorldAdmission::Observe, |install| install)
+        .unwrap());
+    drop(execution);
+    drop(terminal);
+    resident.settle_dropped_custody();
+    assert!(resident.state.scope_tree().is_live(private));
+    // A source observer is a real lexical holder even after execution dies.
+    assert!(!lexical
+        .with_compiler_world_admission(&world, CompilerWorldAdmission::Observe, |install| install)
+        .unwrap());
+    drop(lexical);
+    resident.settle_dropped_custody();
+    assert!(!resident.state.scope_tree().is_live(private));
+}
+
+#[test]
+fn notebook_private_close_blocks_host_acceptance_before_draining_pending_mount() {
+    use crate::session::{PrivateExecutionCleanupProgress, PublicationDecision};
+
+    let (root, recipe) = InputFixture::source_recipe(false);
+    let mut resident = InputFixture::fresh_in(SessionId(1913), &root, &recipe);
+    let public = resident.public_scope();
+    let mut terminal = source_action(&mut resident, |resident, _| {
+        resident.begin_notebook_private_execution(public, None, PublicationDecision::new())
+    })
+    .unwrap();
+    let execution = terminal.admission().clone();
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: execution.private_scope(),
+            ..resident.public_context()
+        })
+        .unwrap();
+    let carrier = checked_text_host_carrier(&mut resident, &recipe, &execution, "closingInput");
+    let binding = SessionVarId::from_extract(carrier.binding().unwrap().var_id);
+    let mut lease = source_action(&mut resident, |resident, settlement| {
+        resident.mount_private_visible_host_input(
+            &execution,
+            &carrier,
+            HostPayload::Text("pending close"),
+            settlement,
+        )
+    })
+    .unwrap();
+    let progress = resident
+        .close_notebook_private_execution(&mut terminal)
+        .unwrap();
+    assert_eq!(
+        progress,
+        PrivateExecutionCleanupProgress::HostMountsPending(1)
+    );
+    assert!(lease.accept().is_err());
+    assert!(resident.state.bindings().get(binding).is_some());
+    drop(lease);
+    let progress = resident
+        .close_notebook_private_execution(&mut terminal)
+        .unwrap();
+    assert_eq!(progress, PrivateExecutionCleanupProgress::Ready);
+    assert_eq!(execution.pending_host_count(), 0);
+    assert!(resident.state.bindings().get(binding).is_none());
+}
+
+#[test]
+fn notebook_terminal_owner_finds_successor_after_observer_panic_and_epoch_fence() {
+    use crate::session::PublicationDecision;
+
+    let fixture = InputFixture::compile(
+        include_str!("fixtures/activation-input-function.hs"),
+        false,
+        SessionId(1914),
+    );
+    let mut resident = fixture.fresh();
+    let public = resident.public_scope();
+    let mut terminal = source_action(&mut resident, |resident, _| {
+        resident.begin_notebook_private_execution(public, None, PublicationDecision::new())
+    })
+    .unwrap();
+    let sibling = fixture.start(&mut resident);
+    let admission = terminal.admission().clone();
+    let marker: ContinuationResourceOwner = admission.clone();
+    let host_owner: ContinuationResourceOwner = Arc::new(());
+    let outcome = source_action(&mut resident, |resident, settlement| {
+        resident.with_continuation_resource_owner(host_owner.clone(), |resident| {
+            resident.with_continuation_resource_owner(marker.clone(), |resident| {
+                resident.run_with_sites(
+                    "originalActivationRequests",
+                    fixture.producer.code(),
+                    settlement,
+                )
+            })
+        })
+    })
+    .unwrap();
+    let hole = suspended(outcome);
+    let retiring = hole.cont_id().to_owned();
+    let old = resident
+        .parked
+        .iter()
+        .find(|entry| entry.name == retiring)
+        .unwrap()
+        .id;
+    let observer = Arc::new(move |event: ResidentContinuationEvent| {
+        if event == ResidentContinuationEvent::Retired(retiring.clone()) {
+            panic!("retired observer fails before successor notification");
+        }
+    });
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        resident.with_continuation_resource_owner(host_owner.clone(), |resident| {
+            resident.with_continuation_resource_owner(marker.clone(), |resident| {
+                resident.with_continuation_observer(observer, |resident| {
+                    resident.resume_classified(hole, Ok::<i64, ()>(17), &mut |_| {})
+                })
+            })
+        })
+    }));
+    assert!(caught.is_err());
+    assert!(resident.continuation_resource_owners.is_empty());
+    assert!(resident.continuation_observer.is_none());
+    assert!(!resident.state.parked_ids().contains(&old));
+    let successor = resident
+        .parked
+        .iter()
+        .find(|entry| {
+            entry
+                .resource_owners
+                .iter()
+                .any(|owner| Arc::ptr_eq(owner, &marker))
+        })
+        .unwrap();
+    let successor_id = successor.id;
+    assert!(successor
+        .resource_owners
+        .iter()
+        .any(|owner| Arc::ptr_eq(owner, &host_owner)));
+    let mut foreign = fixture.fresh();
+    assert!(matches!(
+        foreign.abort_notebook_private_continuations(&terminal),
+        Err(ResidentError::CleanupOwnerMismatch)
+    ));
+    assert!(resident.state.parked_ids().contains(&successor_id));
+    let next = resident
+        .state
+        .prepare_execution_admission_epoch_advance()
+        .unwrap();
+    resident
+        .state
+        .invalidate_execution_admissions_after_owner_transfer(next);
+    resident
+        .abort_notebook_private_continuations(&terminal)
+        .unwrap();
+    assert!(!resident.state.parked_ids().contains(&successor_id));
+    assert!(resident
+        .parked
+        .iter()
+        .any(|entry| entry.name == sibling.cont_id()));
+    assert!(matches!(
+        resident.close_notebook_private_execution(&mut terminal),
+        Err(ResidentError::CleanupOwnerMismatch)
+    ));
+    assert!(Arc::ptr_eq(terminal.admission(), &admission));
+}
+
+#[test]
+fn notebook_private_birth_retires_exact_scope_on_each_native_settlement_failure() {
+    use crate::session::{NativeStoreStatus, PublicationDecision, RecoveryPublicOwner};
+
+    let (_source_root, recipe) = InputFixture::source_recipe(false);
+    for completed_before_failure in [0, 1] {
+        let root = tempfile::tempdir().unwrap();
+        let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
+        let mut library = SessionLib::open(
+            SessionId(1915),
+            &root.path().join("compiler"),
+            ModuleEnv::standalone_default(),
+        )
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
+        tidepool_testing::with_settlement(|settlement| {
+            recovery.attach_root(&mut library, settlement)
+        })
+        .unwrap();
+        let mut resident = TestSession::unbootstrapped(
+            frunk::HNil,
+            EmptyOutput,
+            crate::DEFAULT_NURSERY_SIZE,
+            Some(library),
+        );
+        let public = resident.public_scope();
+        let owner = RecoveryPublicOwner::new(
+            &tidepool_repr::ActorPath::parse("root/birth-failure").unwrap(),
+            1,
+        )
+        .unwrap();
+        resident
+            .initialize_durable_public_scope(owner.clone(), public)
+            .unwrap();
+        resident.bootstrap_world(&recipe);
+        let scopes = resident.state.scope_tree().len();
+        let roots = resident.state.persistent_roots_count();
+        let original = resident.public_source.original_source().clone();
+        recovery
+            .store
+            .fail_native_settlement_after(completed_before_failure);
+        let result = source_action(&mut resident, |resident, _| {
+            resident.begin_notebook_private_execution(
+                public,
+                Some(&owner),
+                PublicationDecision::new(),
+            )
+        });
+        assert!(matches!(result, Err(SessionError::RecoveryStore(_))));
+        assert!(matches!(
+            recovery.store.status(),
+            NativeStoreStatus::Fenced(_)
+        ));
+        // Observe immediately: no unrelated checkout/reaper may establish the
+        // rollback on behalf of the private birth issuer.
+        assert_eq!(resident.state.scope_tree().len(), scopes);
+        assert_eq!(resident.state.persistent_roots_count(), roots);
+        assert!(resident.state.scope_tree().is_live(public));
+        assert!(Arc::ptr_eq(
+            resident.public_source.original_source(),
+            &original
+        ));
+    }
+}
+
 fn publish_checked_fixture(
     resident: &mut TestSession,
     execution: &crate::session::PrivateExecutionAdmission,
@@ -6109,7 +6381,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         Err(ResidentError::ActivationPreviewRefused { binding })
             if binding == published_binding
     ));
-    assert!(foreign_execution.final_intent.get().is_none());
+    assert!(foreign_execution.frozen_intent().is_none());
     resident.retire_scope(foreign_execution.private_scope());
     drop(foreign_execution);
     let recipient_sources = resident
@@ -6123,7 +6395,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         base.source_keys, recipient_sources,
         "Final publication keeps the recipient's exact source selection"
     );
-    let intent = activation_execution.final_intent.get().unwrap();
+    let intent = activation_execution.frozen_intent().unwrap();
     assert_eq!(
         intent.binding_policy,
         crate::session::BindingPublicationPolicy::ActivationInput
@@ -7488,7 +7760,7 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
         matches!(error, SessionError::WorldCellPublicationIncomplete),
         "{error:?}"
     );
-    assert!(execution.final_intent.get().is_none());
+    assert!(execution.frozen_intent().is_none());
     assert!(Arc::ptr_eq(
         &private_world,
         &resident.state.lib().tips[&execution.private_scope()]
@@ -8713,7 +8985,7 @@ fn frozen_world_retry_keeps_completed_effect_and_original_binding() {
         resident.freeze_private_execution(&a),
         Err(SessionError::WorldCellPublicationIncomplete)
     ));
-    assert!(a.final_intent.get().is_none());
+    assert!(a.frozen_intent().is_none());
     let completed = source_action(&mut resident, |resident, settlement| {
         resident.resume(hole, (), settlement)
     })
@@ -8882,7 +9154,7 @@ fn frozen_world_unchanged_and_declaration_controls_preserve_source_refusals() {
                         crate::session::SessionTransitionReason::ScopeRevoked
                     ))
                 ));
-                assert!(execution.final_intent.get().is_none());
+                assert!(execution.frozen_intent().is_none());
                 assert_eq!(
                     resident.public_visibility_snapshot_in(execution.public_scope()),
                     Some(public_before)
@@ -8926,7 +9198,7 @@ fn frozen_world_unchanged_and_declaration_controls_preserve_source_refusals() {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     };
-                    assert!(execution.final_intent.get().is_none());
+                    assert!(execution.frozen_intent().is_none());
                     release_tx.send(()).unwrap();
                     let fence = fencer.join().unwrap();
                     let refused = freezer.join().unwrap();
@@ -8945,7 +9217,7 @@ fn frozen_world_unchanged_and_declaration_controls_preserve_source_refusals() {
                         }
                     ))
                 ));
-                assert!(execution.final_intent.get().is_none());
+                assert!(execution.frozen_intent().is_none());
                 assert_eq!(
                     resident.public_visibility_snapshot_in(execution.public_scope()),
                     Some(public_before)
@@ -9120,7 +9392,7 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
         Err(ResidentError::ActivationPreviewRefused { binding })
             if binding == first_binding
     ));
-    assert!(foreign_execution.final_intent.get().is_none());
+    assert!(foreign_execution.frozen_intent().is_none());
     resident.retire_scope(foreign_execution.private_scope());
     drop(foreign_execution);
     let preparation = source_action(&mut resident, |resident, _| {
@@ -9156,12 +9428,12 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
     let first_base = resident
         .snapshot_activation_publication(&execution, &preview)
         .unwrap();
-    let intent = execution.final_intent.get().unwrap().clone();
+    let intent = execution.frozen_intent().unwrap().clone();
     assert_eq!(intent.native_write_ids(), &[first_binding]);
     let replay = resident
         .snapshot_activation_publication(&execution, &preview)
         .unwrap();
-    assert!(Arc::ptr_eq(execution.final_intent.get().unwrap(), &intent));
+    assert!(Arc::ptr_eq(&execution.frozen_intent().unwrap(), &intent));
     assert_eq!(first_base.write_ids, replay.write_ids);
     assert_eq!(resident.parked_count(), parked);
     assert_eq!(tidepool_extract_cmd::extract_spawn_count(), requests);
@@ -9182,7 +9454,7 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
             crate::session::SessionTransitionReason::ScopeRevoked
         )))
     ));
-    assert!(Arc::ptr_eq(execution.final_intent.get().unwrap(), &intent));
+    assert!(Arc::ptr_eq(&execution.frozen_intent().unwrap(), &intent));
 }
 
 mod admission_pair_tests {
@@ -9569,5 +9841,112 @@ mod admission_pair_tests {
             assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 0);
             assert!(resident.state.resolve_in(private, "answer").is_none());
         }
+    }
+}
+
+#[test]
+fn transferred_notebook_owner_follows_request_successor_and_refuses_replacement() {
+    use crate::session::{PrivateExecutionCleanupProgress, PublicationDecision};
+    let fixture = InputFixture::compile(
+        include_str!("fixtures/activation-input-function.hs"),
+        false,
+        SessionId(1916),
+    );
+    for abort_successor in [false, true] {
+        let mut resident = fixture.fresh();
+        let public = resident.public_scope();
+        let mut terminal = source_action(&mut resident, |resident, _| {
+            resident.begin_notebook_private_execution(public, None, PublicationDecision::new())
+        })
+        .unwrap();
+        let marker: ContinuationResourceOwner = terminal.admission().clone();
+        let outcome = source_action(&mut resident, |resident, settlement| {
+            resident.with_continuation_resource_owner(marker, |resident| {
+                resident.run_with_sites(
+                    "originalActivationRequests",
+                    fixture.producer.code(),
+                    settlement,
+                )
+            })
+        })
+        .unwrap();
+        let first = suspended(outcome);
+        let target = Arc::new(
+            resident
+                .notebook_continuation_cleanup(&terminal, &first)
+                .unwrap(),
+        );
+        resident
+            .transfer_notebook_continuation(&terminal, &target)
+            .unwrap();
+        assert!(resident
+            .transfer_notebook_continuation(&terminal, &target)
+            .is_err());
+        assert_eq!(
+            resident
+                .close_notebook_private_execution(&mut terminal)
+                .unwrap(),
+            PrivateExecutionCleanupProgress::Ready
+        );
+        let mut replacement = fixture.fresh();
+        let replacement_hole = fixture.start(&mut replacement);
+        assert_eq!(
+            first.cont_id(),
+            replacement_hole.cont_id(),
+            "control must collide on the old diagnostic name"
+        );
+        assert!(matches!(
+            replacement.abort_transferred_notebook_continuation(&target),
+            Err(ResidentError::CleanupOwnerMismatch)
+        ));
+        assert!(replacement
+            .parked_holes()
+            .contains(&replacement_hole.cont_id()));
+        let second = suspended(
+            resident
+                .resume_classified(first, Ok::<i64, ()>(17), &mut |_| {})
+                .unwrap(),
+        );
+        assert_ne!(second.cont_id(), target.name);
+        let exact_target: ContinuationResourceOwner = target.clone();
+        assert!(resident
+            .parked
+            .iter()
+            .any(|frame| frame.name == second.cont_id()
+                && frame
+                    .resource_owners
+                    .iter()
+                    .any(|owner| Arc::ptr_eq(owner, &exact_target))));
+        if abort_successor {
+            resident
+                .abort_transferred_notebook_continuation(&target)
+                .unwrap();
+        } else {
+            // Each authored request issues ReserveRequest (request id), then
+            // SubmitRequest (unit acknowledgement) through its exact schema.
+            let third = suspended(
+                resident
+                    .resume_classified(second, Ok::<(), ()>(()), &mut |_| {})
+                    .unwrap(),
+            );
+            let fourth = suspended(
+                resident
+                    .resume_classified(third, Ok::<i64, ()>(18), &mut |_| {})
+                    .unwrap(),
+            );
+            assert!(matches!(
+                resident
+                    .resume_classified(fourth, Ok::<(), ()>(()), &mut |_| {})
+                    .unwrap(),
+                ResidentOutcome::Completed { .. }
+            ));
+            resident
+                .abort_transferred_notebook_continuation(&target)
+                .unwrap();
+        }
+        assert!(resident.parked_holes().is_empty());
+        assert!(replacement
+            .parked_holes()
+            .contains(&replacement_hole.cont_id()));
     }
 }

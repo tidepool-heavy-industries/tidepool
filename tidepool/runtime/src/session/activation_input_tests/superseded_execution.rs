@@ -283,7 +283,7 @@ fn retired_source_refuses_active_execution_without_mutation() {
             public_before
         );
         assert!(Arc::ptr_eq(&snapshot, &checked.prefix.snapshot()));
-        assert!(execution.final_intent.get().is_none());
+        assert!(execution.frozen_intent().is_none());
         assert!(resident
             .state
             .scope_tree()
@@ -315,7 +315,7 @@ fn retired_source_refuses_active_execution_without_mutation() {
             .state
             .scope_tree()
             .is_live(execution.private_scope()));
-        assert!(execution.final_intent.get().is_none());
+        assert!(execution.frozen_intent().is_none());
         assert_eq!(
             execution.checked_progress(),
             PrivateCheckedItemProgress::Started
@@ -478,7 +478,7 @@ fn retired_source_refuses_stale_epoch_without_mutation() {
         .state
         .scope_tree()
         .is_live(execution.private_scope()));
-    assert!(execution.final_intent.get().is_none());
+    assert!(execution.frozen_intent().is_none());
 }
 
 #[test]

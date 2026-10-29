@@ -336,12 +336,13 @@ async fn sibling_fence_before_preflight(cancel: bool, client: crate::CompilerPre
         .adopt_final_source_scope(context.clone())
         .await
         .unwrap();
-    let admitted = runner
-        .begin_private_execution(
+    let (admitted, _admitted_cleanup) = runner
+        .begin_activation_private_execution(
             context.clone(),
             public_owner,
             tidepool_runtime::session::PublicationDecision::new(),
             None,
+            crate::RetainedActorExit::new(),
         )
         .await
         .unwrap();

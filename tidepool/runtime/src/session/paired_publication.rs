@@ -660,7 +660,7 @@ impl PersistentSession {
         write_ids.sort_by_key(|id| id.raw());
         write_ids.dedup();
         let source_keys = private_visibility.source_instances.clone();
-        if let Some(intent) = admission.final_intent.get() {
+        if let Some(intent) = admission.frozen_intent() {
             if intent.private != private_visibility
                 || !intent.private_view_is_current(self)?
                 || !Arc::ptr_eq(&intent.world.private, &private_world)
@@ -855,10 +855,7 @@ impl PersistentSession {
             world,
             binding_policy,
         });
-        assert!(
-            admission.final_intent.set(intent.clone()).is_ok(),
-            "exclusive session checkout finalizes an admission once"
-        );
+        admission.retain_frozen_intent(intent.clone());
         Ok(intent)
     }
 

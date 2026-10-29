@@ -78,6 +78,8 @@ use crate::{ActorCompileViewError, ResponseExpectation};
 
 tokio::task_local! {
     static SLOT_CONTINUATION_OWNER: ParkedHoleAbortRegistration;
+    static NOTEBOOK_EXECUTION_OWNER: NotebookExecutionRegistration;
+    static ACTIVATION_EXECUTION_OWNER: Arc<NotebookNativeCleanup>;
     static INVOCATION_CANCEL: Arc<std::sync::atomic::AtomicBool>;
     static COMPILER_CLOSE_OWNER: crate::capabilities::CompilerOwnerScope;
     static EXECUTION_CONTROL: Arc<crate::WorkbenchExecutionControl>;
@@ -5025,6 +5027,323 @@ impl ResidentWorkbenchTools {
     }
 }
 
+/// Registry-retained native leaf for one notebook invocation. The original
+/// decision is bound before issuance; no actor, task, or cleanup closure is
+/// retained here. Compiler and external effect owners remain on InvocationWork.
+pub(crate) struct NotebookNativeCleanup {
+    actor: crate::ActorRef,
+    session: tidepool_repr::SessionId,
+    entry: tidepool_runtime::session::registry::SessionEntryIdentity,
+    decision: Arc<tidepool_runtime::session::PublicationDecision>,
+    closing: std::sync::atomic::AtomicBool,
+    state: Mutex<NotebookNativeState>,
+    loss: Mutex<Option<NotebookNativeLoss>>,
+}
+
+#[derive(Clone, Copy)]
+enum NotebookNativeLoss {
+    Retired,
+    Stale,
+}
+
+enum NotebookNativeState {
+    Unissued,
+    BirthReserved,
+    Retained(tidepool_runtime::session::PrivateExecutionCleanup),
+    CheckedOut,
+    Confirmed,
+}
+
+impl NotebookNativeState {
+    fn retained_cleanup(
+        &self,
+    ) -> Result<&tidepool_runtime::session::PrivateExecutionCleanup, NotebookNativeCustodyUnavailable>
+    {
+        match self {
+            Self::Retained(cleanup) => Ok(cleanup),
+            Self::Unissued => Err(NotebookNativeCustodyUnavailable::Unissued),
+            Self::BirthReserved => Err(NotebookNativeCustodyUnavailable::BirthReserved),
+            Self::CheckedOut => Err(NotebookNativeCustodyUnavailable::CheckedOut),
+            Self::Confirmed => Err(NotebookNativeCustodyUnavailable::Confirmed),
+        }
+    }
+}
+
+struct ActivationPrivateBirth {
+    native: Arc<NotebookNativeCleanup>,
+    enrolled: bool,
+}
+
+impl Drop for ActivationPrivateBirth {
+    fn drop(&mut self) {
+        if !self.enrolled {
+            let mut state = self.native.state.lock();
+            if matches!(*state, NotebookNativeState::BirthReserved) {
+                *state = NotebookNativeState::Unissued;
+            }
+        }
+    }
+}
+
+impl ActivationPrivateBirth {
+    fn enroll(
+        mut self,
+        cleanup: tidepool_runtime::session::PrivateExecutionCleanup,
+    ) -> Arc<tidepool_runtime::session::PrivateExecutionAdmission> {
+        let admission = cleanup.admission().clone();
+        let mut state = self.native.state.lock();
+        assert!(matches!(*state, NotebookNativeState::BirthReserved));
+        *state = NotebookNativeState::Retained(cleanup);
+        self.enrolled = true;
+        admission
+    }
+}
+
+pub(crate) struct ActivationPrivateGuard {
+    native: Arc<NotebookNativeCleanup>,
+    abandon: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl Drop for ActivationPrivateGuard {
+    fn drop(&mut self) {
+        if !self.native.is_confirmed() {
+            self.native.request_close();
+            if let Some(abandon) = self.abandon.take() {
+                abandon();
+            }
+        }
+    }
+}
+
+impl ActivationPrivateGuard {
+    pub(crate) async fn scope<F: std::future::Future>(&self, operation: F) -> F::Output {
+        ACTIVATION_EXECUTION_OWNER
+            .scope(self.native.clone(), operation)
+            .await
+    }
+}
+
+enum PrivateBirthOwner {
+    Notebook(NotebookExecutionRegistration),
+    Activation {
+        native: Arc<NotebookNativeCleanup>,
+        retirement: crate::RetainedActorExit,
+    },
+}
+
+/// The exact native payload stays owned across checkout restoration. Unwind
+/// restores it to the registry leaf; only the outer checkout acknowledges it.
+struct NotebookNativeSettlement {
+    owner: Arc<NotebookNativeCleanup>,
+    cleanup: Option<tidepool_runtime::session::PrivateExecutionCleanup>,
+    ready: bool,
+    acknowledged: bool,
+}
+
+impl Drop for NotebookNativeSettlement {
+    fn drop(&mut self) {
+        if !self.acknowledged {
+            let mut state = self.owner.state.lock();
+            if matches!(*state, NotebookNativeState::CheckedOut) {
+                *state = match self.cleanup.take() {
+                    Some(cleanup) => NotebookNativeState::Retained(cleanup),
+                    None => NotebookNativeState::Unissued,
+                };
+            }
+        }
+    }
+}
+
+impl NotebookNativeSettlement {
+    fn restored(mut self, entry: &tidepool_runtime::session::registry::SessionEntryIdentity) {
+        if self.ready && self.owner.entry.same_entry(entry) {
+            *self.owner.state.lock() = NotebookNativeState::Confirmed;
+            self.acknowledged = true;
+        }
+    }
+}
+
+impl NotebookNativeCleanup {
+    fn reserve_activation_birth(
+        self: &Arc<Self>,
+    ) -> Result<ActivationPrivateBirth, ResidentActorWorkbenchError> {
+        let mut state = self.state.lock();
+        if self.closing.load(std::sync::atomic::Ordering::Acquire)
+            || !matches!(*state, NotebookNativeState::Unissued)
+        {
+            return Err(ResidentActorWorkbenchError::ExecutionOwnerClosed(
+                ExecutionOwnerKind::Activation,
+            ));
+        }
+        *state = NotebookNativeState::BirthReserved;
+        Ok(ActivationPrivateBirth {
+            native: self.clone(),
+            enrolled: false,
+        })
+    }
+    fn continuation_in_checkout<H, O>(
+        &self,
+        session: &mut ResidentSession<H, O>,
+        hole: &ResidentHole,
+    ) -> Result<tidepool_runtime::session::NotebookContinuationCleanup, ResidentActorWorkbenchError>
+    where
+        H: DispatchEffect<O> + Send,
+        O: OutputSink + Sync,
+    {
+        let state = self.state.lock();
+        let cleanup = state.retained_cleanup()?;
+        // Issuing this token only reads the exact retained native owner.
+        // It invokes neither observers nor source/native retirement callbacks.
+        session
+            .notebook_continuation_cleanup(cleanup, hole)
+            .map_err(ResidentActorWorkbenchError::Resident)
+    }
+
+    fn transfer_in_checkout<H, O>(
+        &self,
+        session: &mut ResidentSession<H, O>,
+        token: &Arc<tidepool_runtime::session::NotebookContinuationCleanup>,
+    ) -> Result<(), ResidentActorWorkbenchError>
+    where
+        H: DispatchEffect<O> + Send,
+        O: OutputSink + Sync,
+    {
+        let state = self.state.lock();
+        let cleanup = state.retained_cleanup()?;
+        // This only removes a nonfinal Arc marker. It invokes neither the
+        // continuation observer nor source/native retirement callbacks.
+        session
+            .transfer_notebook_continuation(cleanup, token)
+            .map_err(ResidentActorWorkbenchError::Resident)
+    }
+
+    pub(crate) fn request_close(&self) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_confirmed(&self) -> bool {
+        matches!(*self.state.lock(), NotebookNativeState::Confirmed)
+    }
+
+    fn admission(&self) -> Option<Arc<tidepool_runtime::session::PrivateExecutionAdmission>> {
+        match &*self.state.lock() {
+            NotebookNativeState::Retained(cleanup) => Some(cleanup.admission().clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn enroll(
+        &self,
+        cleanup: tidepool_runtime::session::PrivateExecutionCleanup,
+    ) -> Arc<tidepool_runtime::session::PrivateExecutionAdmission> {
+        let admission = cleanup.admission().clone();
+        let mut state = self.state.lock();
+        assert!(matches!(*state, NotebookNativeState::Unissued));
+        *state = NotebookNativeState::Retained(cleanup);
+        admission
+    }
+
+    fn abort_in_checkout<H, O>(
+        self: &Arc<Self>,
+        session: &mut ResidentSession<H, O>,
+    ) -> Result<(), ResidentActorWorkbenchError>
+    where
+        H: DispatchEffect<O> + Send,
+        O: OutputSink + Sync,
+    {
+        let cleanup = {
+            let mut state = self.state.lock();
+            match &*state {
+                NotebookNativeState::Unissued | NotebookNativeState::Confirmed => return Ok(()),
+                NotebookNativeState::CheckedOut => {
+                    return Err(NotebookNativeCustodyUnavailable::CheckedOut.into())
+                }
+                NotebookNativeState::BirthReserved => {
+                    return Err(NotebookNativeCustodyUnavailable::BirthReserved.into())
+                }
+                NotebookNativeState::Retained(_) => {}
+            }
+            match std::mem::replace(&mut *state, NotebookNativeState::CheckedOut) {
+                NotebookNativeState::Retained(cleanup) => cleanup,
+                _ => unreachable!("exact retained payload selected under exclusion"),
+            }
+        };
+        let settlement = NotebookNativeSettlement {
+            owner: self.clone(),
+            cleanup: Some(cleanup),
+            ready: false,
+            acknowledged: false,
+        };
+        session
+            .abort_notebook_private_continuations(
+                settlement
+                    .cleanup
+                    .as_ref()
+                    .expect("retained private payload"),
+            )
+            .map_err(ResidentActorWorkbenchError::Resident)
+    }
+
+    fn settle_in_checkout<H, O>(
+        self: &Arc<Self>,
+        session: &mut ResidentSession<H, O>,
+    ) -> Option<NotebookNativeSettlement>
+    where
+        H: DispatchEffect<O> + Send,
+        O: OutputSink + Sync,
+    {
+        if !self.closing.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let cleanup = {
+            let mut state = self.state.lock();
+            match &*state {
+                NotebookNativeState::Unissued | NotebookNativeState::Retained(_) => {}
+                _ => return None,
+            }
+            match std::mem::replace(&mut *state, NotebookNativeState::CheckedOut) {
+                NotebookNativeState::Retained(cleanup) => Some(cleanup),
+                NotebookNativeState::Unissued => None,
+                _ => unreachable!("eligible native cleanup state selected under one lock"),
+            }
+        };
+        let mut settlement = NotebookNativeSettlement {
+            owner: self.clone(),
+            cleanup,
+            ready: false,
+            acknowledged: false,
+        };
+        match &mut settlement.cleanup {
+            Some(cleanup) => {
+                // Exact frames remain abortable after same-owner epoch fencing;
+                // private publication/HOST mutation retains its stricter gate.
+                let progress = session.close_notebook_private_execution(cleanup);
+                if matches!(progress, Err(ResidentError::CleanupOwnerMismatch)) {
+                    // Stage refusal stays authoritative even when exact native
+                    // abort can still reduce same-owner historical custody.
+                    if let Err(error) = session.abort_notebook_private_continuations(cleanup) {
+                        tracing::warn!(actor = %self.actor, %error, "historical notebook frame abort remains retained");
+                    }
+                }
+                settlement.ready = matches!(
+                    progress,
+                    Ok(tidepool_runtime::session::PrivateExecutionCleanupProgress::Ready)
+                );
+                if let Err(error) = progress {
+                    tracing::warn!(actor = %self.actor, %error, "notebook native cleanup remains retained");
+                }
+            }
+            None => {
+                // Closing excludes the owning birth transaction. Every Err
+                // after mint synchronously retires its exact unpublished scope.
+                settlement.ready = true;
+            }
+        }
+        Some(settlement)
+    }
+}
+
 /// Shared-machine registry shape used by actors. String holes are only the
 /// registry's checkout index; obligation-carrying `ResidentHole` values stay
 /// inside each running segment.
@@ -5034,6 +5353,9 @@ impl ResidentWorkbenchTools {
 /// remains private so it cannot be rewrapped with competing actor state.
 pub struct ActorMachineRegistry<H, O> {
     sessions: SessionRegistry<ResidentSession<H, O>, String>,
+    /// Native notebook obligations survive their actor task. These leaves
+    /// contain runtime authority only, with no path back to this registry.
+    notebook_cleanup: Mutex<Vec<Arc<NotebookNativeCleanup>>>,
     /// Sessions `provision_child_session` built — a launch's OWN
     /// dedicated machine, as opposed to the run's single shared session
     /// (never a member here, and never torn down). Membership is what makes
@@ -5059,9 +5381,68 @@ impl<H, O> ActorMachineRegistry<H, O> {
     pub fn new() -> Self {
         Self {
             sessions: SessionRegistry::new(),
+            notebook_cleanup: Mutex::new(Vec::new()),
             child_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             pending_child_teardown: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    fn retain_notebook_cleanup(
+        &self,
+        actor: crate::ActorRef,
+        session: tidepool_repr::SessionId,
+        entry: tidepool_runtime::session::registry::SessionEntryIdentity,
+        decision: Arc<tidepool_runtime::session::PublicationDecision>,
+    ) -> Arc<NotebookNativeCleanup> {
+        let owner = Arc::new(NotebookNativeCleanup {
+            actor,
+            session,
+            entry,
+            decision,
+            closing: std::sync::atomic::AtomicBool::new(false),
+            state: Mutex::new(NotebookNativeState::Unissued),
+            loss: Mutex::new(None),
+        });
+        self.notebook_cleanup.lock().push(owner.clone());
+        owner
+    }
+
+    fn notebook_cleanup_for(
+        &self,
+        entry: &tidepool_runtime::session::registry::SessionEntryIdentity,
+    ) -> Vec<Arc<NotebookNativeCleanup>> {
+        self.notebook_cleanup
+            .lock()
+            .iter()
+            .filter(|owner| owner.entry.same_entry(entry))
+            .cloned()
+            .collect()
+    }
+
+    fn settle_notebook_registry(
+        &self,
+        disposition: &tidepool_runtime::session::registry::CheckoutSettlement,
+    ) {
+        use tidepool_runtime::session::registry::CheckoutSettlement;
+        let lost = match disposition {
+            CheckoutSettlement::Restored(_) => None,
+            CheckoutSettlement::Retired(entry) => Some((entry, NotebookNativeLoss::Retired)),
+            CheckoutSettlement::Stale(entry) => Some((entry, NotebookNativeLoss::Stale)),
+        };
+        if let Some((entry, loss)) = lost {
+            for owner in self.notebook_cleanup_for(entry) {
+                *owner.loss.lock() = Some(loss);
+            }
+        }
+        let released = {
+            let mut registry = self.notebook_cleanup.lock();
+            let (released, retained): (Vec<_>, Vec<_>) = std::mem::take(&mut *registry)
+                .into_iter()
+                .partition(|owner| owner.is_confirmed());
+            *registry = retained;
+            released
+        };
+        drop(released);
     }
 
     pub fn insert_idle(
@@ -5629,6 +6010,70 @@ impl Drop for HostInputRetirement {
     }
 }
 
+/// One affine notebook task guard. Native debt remains in the machine registry
+/// and external work in InvocationWork when a task or completion is lost.
+pub(crate) struct NotebookExecutionGuard {
+    registration: NotebookExecutionRegistration,
+    abandon: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct NotebookExecutionRegistration {
+    native: Arc<NotebookNativeCleanup>,
+    work: Arc<crate::resident_actor::invocation_work::InvocationWork>,
+    resources: Arc<crate::resident_actor::ExecutionResourceOwners>,
+    compiler_owner: CompilerOwnerScope,
+}
+
+impl NotebookExecutionGuard {
+    pub(crate) fn registration(&self) -> NotebookExecutionRegistration {
+        self.registration.clone()
+    }
+
+    pub(crate) fn disarm_if_native_confirmed(&mut self) {
+        if self.registration.native.is_confirmed() {
+            self.abandon = None;
+        }
+    }
+}
+
+impl Drop for NotebookExecutionGuard {
+    fn drop(&mut self) {
+        if let Some(abandon) = self.abandon.take() {
+            self.registration.work.close();
+            abandon();
+        }
+    }
+}
+
+impl NotebookExecutionRegistration {
+    pub(crate) async fn scope<F: std::future::Future>(&self, operation: F) -> F::Output {
+        self.compiler_owner
+            .scope(NOTEBOOK_EXECUTION_OWNER.scope(self.clone(), operation))
+            .await
+    }
+
+    pub(crate) fn sync_scope<T>(&self, operation: impl FnOnce() -> T) -> T {
+        self.compiler_owner
+            .sync_scope(|| NOTEBOOK_EXECUTION_OWNER.sync_scope(self.clone(), operation))
+    }
+
+    pub(crate) fn spawn_blocking<T: Send + 'static>(
+        &self,
+        timing: Option<crate::call_timing::CallTimingRegistration>,
+        operation: impl FnOnce() -> T + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let cleanup = self.clone();
+        spawn_blocking_in_span(move || {
+            let scoped = || cleanup.sync_scope(operation);
+            match timing {
+                Some(timing) => timing.sync_scope(scoped),
+                None => scoped(),
+            }
+        })
+    }
+}
+
 /// Owns one invocation's exact parked continuations across machine checkouts.
 /// A slot can suspend a nested helper while its earlier hole remains parked,
 /// so every created id stays owned until the session reports its retirement.
@@ -5639,6 +6084,10 @@ pub(crate) struct ParkedHoleAbortGuard {
 }
 
 struct ParkedHoleAbortState {
+    native: Option<(
+        tidepool_runtime::session::registry::SessionEntryIdentity,
+        Arc<tidepool_runtime::session::NotebookContinuationCleanup>,
+    )>,
     owner: Option<(crate::ActorRef, crate::ActorPlacement)>,
     abort: Arc<dyn Fn(String) + Send + Sync>,
     state: Mutex<ParkedHoleState>,
@@ -5691,6 +6140,31 @@ impl ParkedHoleAbortGuard {
         H: DispatchEffect<O> + Send + 'static,
         O: OutputSink + Sync + 'static,
     {
+        Self::with_retained_latest_in_entry(
+            access,
+            context,
+            latest,
+            reason,
+            retained_authority,
+            None,
+        )
+    }
+
+    fn with_retained_latest_in_entry<H, O>(
+        access: &ResidentMachineAccess<H, O>,
+        context: crate::ActorSessionContext,
+        latest: Option<String>,
+        reason: String,
+        retained_authority: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        entry: Option<(
+            tidepool_runtime::session::registry::SessionEntryIdentity,
+            Arc<tidepool_runtime::session::NotebookContinuationCleanup>,
+        )>,
+    ) -> Self
+    where
+        H: DispatchEffect<O> + Send + 'static,
+        O: OutputSink + Sync + 'static,
+    {
         let machines = Arc::clone(&access.machines);
         let source = access.source.clone();
         let cleanup_context = context.clone();
@@ -5698,6 +6172,7 @@ impl ParkedHoleAbortGuard {
         let runtime = tokio::runtime::Handle::current();
         let shared = Arc::new_cyclic(|weak: &std::sync::Weak<ParkedHoleAbortState>| {
             let weak = weak.clone();
+            let native = entry.clone();
             let abort: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |cont_id| {
                 let machines = Arc::clone(&machines);
                 let source = source.clone();
@@ -5705,13 +6180,18 @@ impl ParkedHoleAbortGuard {
                 let reason = cleanup_reason.clone();
                 let cleanup_id = cont_id.clone();
                 let owner = weak.upgrade();
+                let entry = entry.clone();
                 runtime.spawn(async move {
                     let access = ResidentMachineAccess::new(machines, source);
-                    let result = access
-                        .with_machine(context, move |session, _, _| {
-                            abort_owned_hole(session, cont_id.clone())
-                        })
-                        .await;
+                    let result = match entry {
+                        Some((entry, frame)) => access.with_host_machine_in_entry(
+                            context.actor.to_string(), context.placement.session, None::<Duration>, Some(entry),
+                            move |session, _| session.abort_transferred_notebook_continuation(&frame).map_err(ResidentActorWorkbenchError::Resident),
+                        ).await,
+                        None => access.with_machine(context, move |session, _, _| {
+                            abort_owned_hole(session, cont_id)
+                        }).await,
+                    };
                     if let Err(error) = result {
                         tracing::warn!(cont_id = %cleanup_id, %reason, %error, "failed to abort an abandoned continuation");
                     } else if let Some(owner) = owner {
@@ -5721,6 +6201,7 @@ impl ParkedHoleAbortGuard {
                 });
             });
             ParkedHoleAbortState {
+                native,
                 owner: Some((context.actor, context.placement)),
                 abort,
                 state: Mutex::new(ParkedHoleState::Owned(latest.into_iter().collect())),
@@ -6723,6 +7204,7 @@ pub(crate) struct AgentInspectionBoundary {
 pub(crate) enum AgentForgetProjection {
     Forgotten,
     Running,
+    CleanupPending,
     Retained {
         requests: Vec<crate::RequestId>,
         watches: Vec<crate::WatchId>,
@@ -8306,8 +8788,34 @@ fn admit_explicit_effects(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ExecutionOwnerKind {
+    #[error("notebook")]
+    Notebook,
+    #[error("activation")]
+    Activation,
+    #[error("transferred continuation")]
+    TransferredContinuation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NotebookNativeCustodyUnavailable {
+    #[error("notebook private execution has not been issued")]
+    Unissued,
+    #[error("notebook private execution birth is reserved")]
+    BirthReserved,
+    #[error("notebook private cleanup is checked out")]
+    CheckedOut,
+    #[error("notebook private cleanup has been confirmed")]
+    Confirmed,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ResidentActorWorkbenchError {
+    #[error(transparent)]
+    NotebookNativeCustodyUnavailable(#[from] NotebookNativeCustodyUnavailable),
+    #[error("{0} execution owner is closed")]
+    ExecutionOwnerClosed(ExecutionOwnerKind),
     #[error(transparent)]
     SpawnAdmission(#[from] crate::SpawnClaimError),
     #[error(transparent)]
@@ -8855,12 +9363,35 @@ where
         );
         self.log_include_roots_if_changed(context.placement.session, context.source_layer.as_ref());
         let slot_owner = SLOT_CONTINUATION_OWNER.try_with(Clone::clone).ok();
+        let notebook = NOTEBOOK_EXECUTION_OWNER
+            .try_with(Clone::clone)
+            .ok()
+            .filter(|owner| {
+                owner.native.actor == context.actor
+                    && owner.native.session == context.placement.session
+            });
+        let activation = ACTIVATION_EXECUTION_OWNER
+            .try_with(Clone::clone)
+            .ok()
+            .filter(|owner| {
+                owner.actor == context.actor && owner.session == context.placement.session
+            });
         let invocation_cancel = INVOCATION_CANCEL.try_with(Arc::clone).ok();
         self.with_host_machine(
             context.actor.to_string(),
             context.placement.session,
             admission,
             move |session, source| {
+                if let Some(notebook) = &notebook {
+                    notebook.work.admit_native_checkout()?;
+                } else if activation
+                    .as_ref()
+                    .is_some_and(|owner| owner.closing.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return Err(ResidentActorWorkbenchError::ExecutionOwnerClosed(
+                        ExecutionOwnerKind::Activation,
+                    ));
+                }
                 session
                     .set_actor_execution(
                         context.run_context(),
@@ -8871,12 +9402,36 @@ where
                 let admitted = |session: &mut ResidentSession<H, O>| {
                     if let Some(owner) = slot_owner {
                         let authority = owner.0.retained_authority.clone();
+                        let native = owner.0.native.as_ref().map(|(_, token)| token.clone());
+                        let observer_owner = owner.clone();
                         let observer: Arc<dyn Fn(ResidentContinuationEvent) + Send + Sync> =
-                            Arc::new(move |event| owner.observe(event));
+                            Arc::new(move |event| observer_owner.observe(event));
                         let observed = |session: &mut ResidentSession<H, O>| {
-                            session.with_continuation_observer(observer, |session| {
-                                operation(session, &context, source)
-                            })
+                            let entered = |session: &mut ResidentSession<H, O>| {
+                                session.with_continuation_observer(observer, |session| {
+                                    operation(session, &context, source)
+                                })
+                            };
+                            match native {
+                                Some(native) => {
+                                    let gate = owner.0.state.lock();
+                                    if !matches!(*gate, ParkedHoleState::Owned(_)) {
+                                        return Err(
+                                            ResidentActorWorkbenchError::ExecutionOwnerClosed(
+                                                ExecutionOwnerKind::TransferredContinuation,
+                                            ),
+                                        );
+                                    }
+                                    // Publish the native marker while the existing
+                                    // guard gate excludes abandonment, then release
+                                    // the gate before any native work or observer.
+                                    session.with_continuation_resource_owner(native, |session| {
+                                        drop(gate);
+                                        entered(session)
+                                    })
+                                }
+                                None => entered(session),
+                            }
                         };
                         if let Some(authority) = authority {
                             session.with_continuation_resource_owner(authority, observed)
@@ -8887,9 +9442,25 @@ where
                         operation(session, &context, source)
                     }
                 };
-                match invocation_cancel {
-                    Some(cancel) => session.with_invocation_cancel(cancel, admitted),
+                let private = notebook
+                    .as_ref()
+                    .map(|owner| &owner.native)
+                    .or(activation.as_ref())
+                    .and_then(|owner| owner.admission())
+                    .filter(|private| private.private_scope() == context.placement.lexical_scope);
+                let marked = |session: &mut ResidentSession<H, O>| match private {
+                    Some(private) => session.with_continuation_resource_owner(private, admitted),
                     None => admitted(session),
+                };
+                let retained = |session: &mut ResidentSession<H, O>| match notebook {
+                    Some(notebook) => {
+                        session.with_continuation_resource_owner(notebook.resources, marked)
+                    }
+                    None => marked(session),
+                };
+                match invocation_cancel {
+                    Some(cancel) => session.with_invocation_cancel(cancel, retained),
+                    None => retained(session),
                 }
             },
         )
@@ -8906,6 +9477,47 @@ where
         actor: impl Into<String>,
         session_id: tidepool_repr::SessionId,
         admission: impl Into<MachineCheckoutAdmission>,
+        operation: impl FnOnce(
+                &mut ResidentSession<H, O>,
+                &ActorWorkbenchSource,
+            ) -> Result<T, ResidentActorWorkbenchError>
+            + Send
+            + 'static,
+    ) -> Result<T, ResidentActorWorkbenchError> {
+        let expected = NOTEBOOK_EXECUTION_OWNER
+            .try_with(|owner| {
+                (owner.native.session == session_id).then(|| owner.native.entry.clone())
+            })
+            .ok()
+            .flatten()
+            .or_else(|| {
+                ACTIVATION_EXECUTION_OWNER
+                    .try_with(|owner| (owner.session == session_id).then(|| owner.entry.clone()))
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| {
+                SLOT_CONTINUATION_OWNER
+                    .try_with(|owner| {
+                        owner
+                            .0
+                            .owner
+                            .filter(|(_, placement)| placement.session == session_id)
+                            .and_then(|_| owner.0.native.as_ref().map(|(entry, _)| entry.clone()))
+                    })
+                    .ok()
+                    .flatten()
+            });
+        self.with_host_machine_in_entry(actor, session_id, admission, expected, operation)
+            .await
+    }
+
+    async fn with_host_machine_in_entry<T: Send + 'static>(
+        &self,
+        actor: impl Into<String>,
+        session_id: tidepool_repr::SessionId,
+        admission: impl Into<MachineCheckoutAdmission>,
+        expected: Option<tidepool_runtime::session::registry::SessionEntryIdentity>,
         operation: impl FnOnce(
                 &mut ResidentSession<H, O>,
                 &ActorWorkbenchSource,
@@ -8948,6 +9560,17 @@ where
             }
             ResidentActorWorkbenchError::Checkout(error)
         })?;
+        let checkout_entry = checkout.entry_identity().clone();
+        if expected
+            .as_ref()
+            .is_some_and(|expected| !expected.same_entry(&checkout_entry))
+        {
+            // The borrowed owner restores its own entry without running old
+            // notebook work in a replacement machine.
+            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                "notebook checkout belongs to a replaced machine entry".into(),
+            ));
+        }
         let mut checkout = checkout.detach();
         // Every cell holds the run's resident machine exclusively, so the
         // wait for it is a primary per-cell cost. `info`, not `debug`: this
@@ -8973,6 +9596,7 @@ where
             // This owner also covers submission/unstarted-closure loss. Once
             // started, settlement is independent of the async waiter's lifetime.
             let mut operation_outcome = None;
+            let mut notebook_settlements = Vec::new();
             let settlement = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let session = checkout.machine();
                 if let Some(registry) = image_registry {
@@ -9001,6 +9625,15 @@ where
                     };
                     return Settlement::Retire {
                         reason,
+                        expected_child: None,
+                    };
+                }
+
+                notebook_settlements = child_cleanup.notebook_cleanup_for(&checkout_entry)
+                    .into_iter().filter_map(|owner| owner.settle_in_checkout(session)).collect();
+                if session.compilation_failed() {
+                    return Settlement::Retire {
+                        reason: "machine became unavailable during notebook cleanup".into(),
                         expected_child: None,
                     };
                 }
@@ -9034,14 +9667,24 @@ where
             match settlement {
                 Ok(settlement) => {
                     match settlement {
-                        Settlement::Restore(holes) => checkout.restore_suspended(holes),
+                        Settlement::Restore(holes) => {
+                            let disposition = checkout.restore_suspended(holes);
+                            if let tidepool_runtime::session::registry::CheckoutSettlement::Restored(entry) = &disposition {
+                                for settlement in notebook_settlements.drain(..) {
+                                    settlement.restored(entry);
+                                }
+                            }
+                            child_cleanup.settle_notebook_registry(&disposition);
+                        }
                         Settlement::Retire {
                             reason,
                             expected_child,
                         } => {
-                            checkout.retire(reason);
-                            child_cleanup
-                                .finish_child_session_teardown(session_id, expected_child.as_ref());
+                            let disposition = checkout.retire(reason);
+                            child_cleanup.settle_notebook_registry(&disposition);
+                            if matches!(disposition, tidepool_runtime::session::registry::CheckoutSettlement::Retired(_)) {
+                                child_cleanup.finish_child_session_teardown(session_id, expected_child.as_ref());
+                            }
                         }
                     }
                     tracing::info!(actor = %actor, session = ?session_id,
@@ -9055,10 +9698,13 @@ where
                         .map(|s| (*s).to_string())
                         .or_else(|| payload.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "unknown panic payload".to_string());
-                    checkout.retire(format!(
+                    let disposition = checkout.retire(format!(
                         "machine became unavailable: a resident turn panicked ({message})"
                     ));
-                    child_cleanup.finish_child_session_teardown(session_id, None);
+                    child_cleanup.settle_notebook_registry(&disposition);
+                    if matches!(disposition, tidepool_runtime::session::registry::CheckoutSettlement::Retired(_)) {
+                        child_cleanup.finish_child_session_teardown(session_id, None);
+                    }
                     tracing::info!(actor = %actor, session = ?session_id,
                         held_ms = held_since.elapsed().as_millis(),
                         "resident machine checkout released (panic)");
@@ -9164,6 +9810,42 @@ where
         )
     }
 
+    pub(crate) fn notebook_cleanup_owner(
+        &self,
+        context: &crate::ActorSessionContext,
+        decision: Arc<tidepool_runtime::session::PublicationDecision>,
+        work: Arc<crate::resident_actor::invocation_work::InvocationWork>,
+        resources: Arc<crate::resident_actor::ExecutionResourceOwners>,
+        compiler_owner: CompilerOwnerScope,
+        abandon: Box<dyn FnOnce() + Send>,
+    ) -> Result<NotebookExecutionGuard, ResidentActorWorkbenchError> {
+        let entry = self
+            .access
+            .machines
+            .sessions
+            .entry_identity(context.placement.session)
+            .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(error.to_string()))?;
+        let native = work
+            .attach_notebook_native(|| {
+                self.access.machines.retain_notebook_cleanup(
+                    context.actor,
+                    context.placement.session,
+                    entry,
+                    decision,
+                )
+            })
+            .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
+        Ok(NotebookExecutionGuard {
+            registration: NotebookExecutionRegistration {
+                native,
+                work,
+                resources,
+                compiler_owner,
+            },
+            abandon: Some(abandon),
+        })
+    }
+
     /// Abandon this invocation before waiting for checkout. A blocking native
     /// action can still create a successor; its existing observer registers it
     /// with this same abandoned owner. Publication may continue only after the
@@ -9186,6 +9868,30 @@ where
                 }
                 registration.confirm_acknowledgement_in_checkout()
             })
+            .await
+    }
+
+    pub(crate) async fn abort_notebook_continuations(
+        &self,
+        context: crate::ActorSessionContext,
+        registration: NotebookExecutionRegistration,
+    ) -> Result<(), ResidentActorWorkbenchError> {
+        if registration.native.actor != context.actor
+            || registration.native.session != context.placement.session
+            || !registration.resources.authorizes_cleanup_context(&context)
+        {
+            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                "notebook abort differs from its admitted actor placement".into(),
+            ));
+        }
+        self.access
+            .with_host_machine_in_entry(
+                context.actor.to_string(),
+                context.placement.session,
+                None::<Duration>,
+                Some(registration.native.entry.clone()),
+                move |session, _| registration.native.abort_in_checkout(session),
+            )
             .await
     }
 
@@ -12448,10 +13154,89 @@ where
     H: DispatchEffect<O> + Send + 'static,
     O: OutputSink + Sync + 'static,
 {
+    pub(crate) async fn settle_notebook_native(
+        &self,
+        native: Arc<NotebookNativeCleanup>,
+    ) -> Result<(), ResidentActorWorkbenchError> {
+        native.request_close();
+        if native.is_confirmed() {
+            return Ok(());
+        }
+        self.access
+            .with_host_machine_in_entry(
+                native.actor.to_string(),
+                native.session,
+                None::<Duration>,
+                Some(native.entry.clone()),
+                move |_session, _| Ok(()),
+            )
+            .await?;
+        if native.is_confirmed() {
+            Ok(())
+        } else {
+            Err(ResidentActorWorkbenchError::ActorProtocol(
+                "notebook native cleanup remains retained by its original entry".into(),
+            ))
+        }
+    }
+
+    pub(crate) fn has_unconfirmed_notebook_cleanup(&self, actor: crate::ActorRef) -> bool {
+        self.access
+            .machines
+            .notebook_cleanup
+            .lock()
+            .iter()
+            .any(|native| native.actor == actor && !native.is_confirmed())
+    }
+
+    pub(crate) fn close_actor_notebooks(&self, actor: crate::ActorRef) {
+        let owners = self
+            .access
+            .machines
+            .notebook_cleanup
+            .lock()
+            .iter()
+            .filter(|native| native.actor == actor)
+            .cloned()
+            .collect::<Vec<_>>();
+        for owner in owners {
+            owner.request_close();
+        }
+    }
+
+    pub(crate) async fn settle_actor_notebooks(
+        &self,
+        actor: crate::ActorRef,
+        deadline: tokio::time::Instant,
+    ) -> Vec<String> {
+        let owners = self
+            .access
+            .machines
+            .notebook_cleanup
+            .lock()
+            .iter()
+            .filter(|native| native.actor == actor)
+            .cloned()
+            .collect::<Vec<_>>();
+        for owner in &owners {
+            owner.request_close();
+        }
+        let mut failures = Vec::new();
+        for owner in owners {
+            match tokio::time::timeout_at(deadline, self.settle_notebook_native(owner)).await {
+                Ok(Ok(())) => {}
+                outcome => failures.push(format!(
+                    "actor private cleanup remains retained: {outcome:?}"
+                )),
+            }
+        }
+        failures
+    }
+
     /// Move only the returned actor-program successor out of a hosted cell's
     /// cleanup set. The target guard is established before the source releases
     /// its exact id; all other cell continuations remain owned by the cell.
-    pub(crate) fn handoff_actor_continuation(
+    pub(crate) async fn handoff_actor_continuation(
         &self,
         context: crate::ActorSessionContext,
         outcome: &ResidentOutcome,
@@ -12460,6 +13245,53 @@ where
             return Ok(None);
         };
         let reason = "actor program abandoned before continuation settlement".to_owned();
+        if let Ok(notebook) = NOTEBOOK_EXECUTION_OWNER.try_with(Clone::clone) {
+            if notebook.native.actor != context.actor
+                || notebook.native.session != context.placement.session
+                || !notebook.resources.authorizes_cleanup_context(&context)
+            {
+                return Err(ResidentActorWorkbenchError::ContinuationHandoff {
+                    actor: context.actor,
+                    placement: context.placement,
+                    continuation: cont_id,
+                    reason: ContinuationHandoffFailure::WrongOwner,
+                });
+            }
+            let target_access = self.access.sharing();
+            let hole = match outcome {
+                ResidentOutcome::Suspended { hole, .. }
+                | ResidentOutcome::Deferred { hole, .. } => hole.clone(),
+                _ => unreachable!("returned continuation selected above"),
+            };
+            return self
+                .access
+                .with_host_machine_in_entry(
+                    context.actor.to_string(),
+                    context.placement.session,
+                    None::<Duration>,
+                    Some(notebook.native.entry.clone()),
+                    move |session, _| {
+                        let frame =
+                            Arc::new(notebook.native.continuation_in_checkout(session, &hole)?);
+                        let target = ParkedHoleAbortGuard::with_retained_latest_in_entry(
+                            &target_access,
+                            context,
+                            Some(cont_id),
+                            reason,
+                            Some(notebook.resources.clone()),
+                            Some((notebook.native.entry.clone(), frame.clone())),
+                        );
+                        if let Err(error) = notebook.native.transfer_in_checkout(session, &frame) {
+                            // No marker changed on typed refusal, so this
+                            // candidate never acquired the native frame.
+                            target.disarm();
+                            return Err(error);
+                        }
+                        Ok(Some(target))
+                    },
+                )
+                .await;
+        }
         let source = SLOT_CONTINUATION_OWNER.try_with(Clone::clone).ok();
         let Some(source) = source else {
             return Ok(Some(ParkedHoleAbortGuard::with_latest(
@@ -12683,6 +13515,102 @@ where
         decision: Arc<tidepool_runtime::session::PublicationDecision>,
         observation: Option<CapturedObservationScaffold>,
     ) -> Result<ExecutionPrivateScope, ResidentActorWorkbenchError> {
+        let notebook = NOTEBOOK_EXECUTION_OWNER
+            .try_with(Clone::clone)
+            .map_err(|_| {
+                ResidentActorWorkbenchError::ActorProtocol(
+                    "notebook private birth requires its affine execution owner".into(),
+                )
+            })?;
+        self.begin_private_execution_owned(
+            context,
+            owner,
+            decision,
+            observation,
+            PrivateBirthOwner::Notebook(notebook),
+        )
+        .await
+    }
+
+    pub(crate) async fn begin_activation_private_execution(
+        &self,
+        context: crate::ActorSessionContext,
+        owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
+        decision: Arc<tidepool_runtime::session::PublicationDecision>,
+        observation: Option<CapturedObservationScaffold>,
+        retirement: crate::RetainedActorExit,
+    ) -> Result<(ExecutionPrivateScope, ActivationPrivateGuard), ResidentActorWorkbenchError> {
+        let entry = self
+            .access
+            .machines
+            .sessions
+            .entry_identity(context.placement.session)
+            .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(error.to_string()))?;
+        let native = retirement
+            .claim_before_shutdown(|| {
+                self.access.machines.retain_notebook_cleanup(
+                    context.actor,
+                    context.placement.session,
+                    entry,
+                    decision.clone(),
+                )
+            })
+            .map_err(ResidentActorWorkbenchError::RetiredBeforeAdmission)?;
+        let cleanup = native.clone();
+        let runner = self.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let guard = ActivationPrivateGuard {
+            native: native.clone(),
+            abandon: Some(Box::new(move || {
+                runtime.spawn(async move {
+                    let _ = runner.settle_notebook_native(cleanup).await;
+                });
+            })),
+        };
+        let compiler = self
+            .compiler_scope(CompilerCloseOwner::ActorLifecycle(retirement.clone()))
+            .with_source_dependency(context.source_dependency());
+        let execution = compiler
+            .scope(self.begin_private_execution_owned(
+                context,
+                owner,
+                decision,
+                observation,
+                PrivateBirthOwner::Activation { native, retirement },
+            ))
+            .await?;
+        Ok((execution, guard))
+    }
+
+    pub(crate) async fn settle_activation_private_execution(
+        &self,
+        guard: &ActivationPrivateGuard,
+    ) -> Result<(), ResidentActorWorkbenchError> {
+        self.settle_notebook_native(guard.native.clone()).await
+    }
+
+    async fn begin_private_execution_owned(
+        &self,
+        context: crate::ActorSessionContext,
+        owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
+        decision: Arc<tidepool_runtime::session::PublicationDecision>,
+        observation: Option<CapturedObservationScaffold>,
+        enrollment: PrivateBirthOwner,
+    ) -> Result<ExecutionPrivateScope, ResidentActorWorkbenchError> {
+        let native = match &enrollment {
+            PrivateBirthOwner::Notebook(notebook) => &notebook.native,
+            PrivateBirthOwner::Activation { native, .. } => native,
+        };
+        if native.actor != context.actor
+            || native.session != context.placement.session
+            || !Arc::ptr_eq(&native.decision, &decision)
+        {
+            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                "private birth differs from the original execution owner".into(),
+            ));
+        }
+        let entry = native.entry.clone();
+        let machines = self.access.machines.clone();
         if !owner.matches_context(&context) {
             return Err(ResidentActorWorkbenchError::ActorProtocol(
                 "private admission requires its original public owner".into(),
@@ -12712,17 +13640,43 @@ where
                         "private admission requires its original public owner".into(),
                     ));
                 }
-                let admission = Arc::new(
-                    match owner.durable() {
-                        Some(durable) => {
-                            session.begin_durable_private_execution(durable, public_scope)
-                        }
-                        None => session.begin_ephemeral_private_execution(public_scope),
+                if !machines
+                    .sessions
+                    .entry_identity(context.placement.session)
+                    .is_ok_and(|current| current.same_entry(&entry))
+                {
+                    return Err(ResidentActorWorkbenchError::ActorProtocol(
+                        "private birth belongs to a replaced machine entry".into(),
+                    ));
+                }
+                let admission = match enrollment {
+                    PrivateBirthOwner::Notebook(notebook) => {
+                        notebook.work.enroll_notebook_private_execution(|| {
+                            session.begin_notebook_private_execution(
+                                public_scope,
+                                owner.durable(),
+                                decision.clone(),
+                            )
+                        })?
                     }
-                    .map_err(|error| {
-                        ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
-                    })?,
-                );
+                    PrivateBirthOwner::Activation { native, retirement } => {
+                        // Claim only the caller's control record under the
+                        // shutdown mutex; native/source work starts afterward.
+                        let permit = retirement
+                            .claim_before_shutdown(|| native.reserve_activation_birth())
+                            .map_err(ResidentActorWorkbenchError::RetiredBeforeAdmission)??;
+                        let cleanup = session
+                            .begin_notebook_private_execution(
+                                public_scope,
+                                owner.durable(),
+                                decision.clone(),
+                            )
+                            .map_err(|error| {
+                                ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
+                            })?;
+                        permit.enroll(cleanup)
+                    }
+                };
                 let admitted_public = admission
                     .admitted_public()
                     .map_err(ResidentError::Session)?
@@ -17831,7 +18785,7 @@ pub(crate) mod request_tests {
         )
     }
 
-    fn host_mount_fixture_with_effects(
+    pub(crate) fn host_mount_fixture_with_effects(
         configure: impl FnOnce(&mut tidepool_runtime::session::SessionLib),
         declarations: &[tidepool_mcp::EffectDecl],
         effects_alias: &str,
@@ -17950,9 +18904,11 @@ pub(crate) mod request_tests {
     ) -> (
         ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
         crate::ActorSessionContext,
+        Option<ActivationPrivateGuard>,
     ) {
         if private {
-            return fixture.private_with_input(None).await;
+            let (workbench, context, cleanup) = fixture.private_with_input(None).await;
+            return (workbench, context, Some(cleanup));
         }
         let layers: crate::ActorSourceLayerResolver = fixture.source_owner.clone();
         let (context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
@@ -17968,6 +18924,7 @@ pub(crate) mod request_tests {
                 .shared_view()
                 .with_compilation_authority(authority),
             context,
+            None,
         )
     }
     async fn residency_probe_reached(probe: &host_residency_probe::Probe) {
@@ -18003,7 +18960,7 @@ pub(crate) mod request_tests {
             ] {
                 for exit in [ResidencyExit::Normal, ResidencyExit::CancelWaiter, ResidencyExit::CompilerRefusal] {
                     let fixture = RootedWorldInputTest::new(client.clone(), 7).await;
-                    let (workbench, context) = residency_frontend(&fixture,
+                    let (workbench, context, _workbench_cleanup) = residency_frontend(&fixture,
                         !matches!(branch, HostResidencyBranch::ColdOrdinary)).await;
                     if matches!(branch, HostResidencyBranch::Reused) {
                         drop(workbench.prepare_host_input(context.clone(), HostCarrierKind::Text,
@@ -18063,7 +19020,8 @@ pub(crate) mod request_tests {
             use host_residency_probe::{Probe, Stage, PROBE};
             for stage in [Stage::Parser, Stage::Checking] {
                 let fixture = RootedWorldInputTest::new(client.clone(), 7).await;
-                let (workbench, context) = fixture.private_with_input(None).await;
+                let (workbench, context, _workbench_cleanup) =
+                    fixture.private_with_input(None).await;
                 let baseline = observed_external_work(&fixture, &context);
                 assert_eq!(
                     baseline, 0,
@@ -18127,7 +19085,7 @@ pub(crate) mod request_tests {
                 (true, Some("privateGap <- pure (7 :: Int)")), (true, Some(""))] {
                 for cancel in [false, true] {
                     let fixture = RootedWorldInputTest::new(client.clone(), 7).await;
-                    let (workbench, context) = residency_frontend(&fixture, private).await;
+                    let (workbench, context, _workbench_cleanup) = residency_frontend(&fixture, private).await;
                     let baseline = observed_external_work(&fixture, &context);
                     assert_eq!(baseline, 0, "the fixture and retained prototypes own no external work");
                     let probe = Probe::new(Stage::BeforeBindingLease);
@@ -18184,7 +19142,7 @@ pub(crate) mod request_tests {
                 &[],
                 &["qualified Data.Text as TidepoolHostText"],
             ).await;
-            let (workbench, context) = fixture
+            let (workbench, context, _workbench_cleanup) = fixture
                 .private_with_input(Some(serde_json::json!({
                     "nested": [true, null, {"long": "x".repeat(16 * 1024)}]
                 })))
@@ -18291,7 +19249,8 @@ pub(crate) mod request_tests {
             let (machines, public, source, _root) = actor_registry_fixture();
             let workbench =
                 ResidentActorWorkbench::new(machines, source.bind_preparation(preparation), None);
-            let (workbench, context) = workbench.admit_private_cell_for_test(public).await.unwrap();
+            let (workbench, context, _workbench_cleanup) =
+                workbench.admit_private_cell_for_test(public).await.unwrap();
             let view = workbench
                 .access
                 .with_machine(context.clone(), |session, context, source| {
@@ -18351,7 +19310,8 @@ pub(crate) mod request_tests {
             let (machines, public, source, _root) = actor_registry_fixture();
             let workbench =
                 ResidentActorWorkbench::new(machines, source.bind_preparation(preparation), None);
-            let (workbench, context) = workbench.admit_private_cell_for_test(public).await.unwrap();
+            let (workbench, context, _workbench_cleanup) =
+                workbench.admit_private_cell_for_test(public).await.unwrap();
             let view = workbench
                 .access
                 .with_machine(context.clone(), |session, context, source| {
@@ -18867,7 +19827,7 @@ pub(crate) mod request_tests {
     ) {
         use tidepool_runtime::session::turn::HostBindingAuthority;
         let (machines, public, source, _root) = actor_registry_fixture();
-        let (workbench, context) = ResidentActorWorkbench::new(
+        let (workbench, context, _workbench_cleanup) = ResidentActorWorkbench::new(
             machines,
             (source).bind_preparation(preparation_client.clone()),
             None,
@@ -18915,7 +19875,7 @@ pub(crate) mod request_tests {
             .publish_completed_cell_for_test(context)
             .await
             .unwrap();
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(public.clone())
             .await
             .unwrap();
@@ -19059,7 +20019,7 @@ pub(crate) mod request_tests {
             (source).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_with_source_for_test(
                 public.clone(),
                 captured.clone(),
@@ -19155,7 +20115,7 @@ pub(crate) mod request_tests {
                 .await,
             original
         );
-        let (workbench, fresh) = workbench
+        let (workbench, fresh, _workbench_cleanup) = workbench
             .admit_private_cell_with_source_for_test(public, captured, source_owner)
             .await;
         workbench
@@ -19187,7 +20147,7 @@ pub(crate) mod request_tests {
             (source).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, private) = workbench
+        let (workbench, private, _workbench_cleanup) = workbench
             .admit_private_cell_with_source_for_test(
                 public.clone(),
                 captured.clone(),
@@ -19336,7 +20296,7 @@ pub(crate) mod request_tests {
             })
             .await
             .unwrap();
-        let (workbench, fresh) = workbench
+        let (workbench, fresh, _workbench_cleanup) = workbench
             .admit_private_cell_with_source_for_test(public, captured, source_owner)
             .await;
         workbench
@@ -19366,7 +20326,7 @@ pub(crate) mod request_tests {
                 (source).bind_preparation(preparation_client),
                 None,
             );
-            let (workbench, private) = workbench
+            let (workbench, private, _workbench_cleanup) = workbench
                 .admit_private_cell_with_source_for_test(
                     public.clone(),
                     captured.clone(),
@@ -19395,7 +20355,7 @@ pub(crate) mod request_tests {
                 .host_binding_identity_for_test(public.clone(), &retained)
                 .await;
             let public_for_read = public.clone();
-            let (workbench, fresh) = workbench
+            let (workbench, fresh, _workbench_cleanup) = workbench
                 .admit_private_cell_with_source_for_test(public, captured, source_owner)
                 .await;
             workbench
@@ -19424,7 +20384,7 @@ pub(crate) mod request_tests {
                 (source).bind_preparation(preparation_client),
                 None,
             );
-            let (workbench, private) = workbench
+            let (workbench, private, _workbench_cleanup) = workbench
                 .admit_private_cell_with_source_for_test(public.clone(), captured, source_owner)
                 .await;
             let abandoned = workbench
@@ -19498,7 +20458,7 @@ pub(crate) mod request_tests {
                 (source).bind_preparation(preparation_client),
                 None,
             );
-            let (workbench, private) = workbench
+            let (workbench, private, _workbench_cleanup) = workbench
                 .admit_private_cell_with_source_for_test(public, captured, source_owner)
                 .await;
             let (carrier, dependencies) = workbench
@@ -19631,7 +20591,7 @@ pub(crate) mod request_tests {
             (source).bind_preparation(preparation_client),
             None,
         );
-        let (workbench, private) = workbench
+        let (workbench, private, _workbench_cleanup) = workbench
             .admit_private_cell_with_source_for_test(public.clone(), captured, source_owner)
             .await;
         let first = workbench
@@ -19721,7 +20681,7 @@ pub(crate) mod request_tests {
             let (captured, source_owner) =
                 world_query_test_source_files_with_support(&[], &source.base_include);
             public.source_layer = crate::ActorSourceRoots::Complete(captured.clone());
-            let (workbench, private) = ResidentActorWorkbench::new(
+            let (workbench, private, _workbench_cleanup) = ResidentActorWorkbench::new(
                 machines,
                 (source).bind_preparation(preparation_client),
                 None,
@@ -19743,7 +20703,7 @@ pub(crate) mod request_tests {
                 .publish_completed_cell_for_test(private)
                 .await
                 .expect("declaration-only progress publishes its declarations");
-            let (workbench, fresh) = workbench
+            let (workbench, fresh, _workbench_cleanup) = workbench
                 .admit_private_cell_with_source_for_test(public, captured, source_owner)
                 .await;
             workbench
@@ -19764,7 +20724,7 @@ pub(crate) mod request_tests {
             let (captured, source_owner) =
                 world_query_test_source_files_with_support(&[], &source.base_include);
             public.source_layer = crate::ActorSourceRoots::Complete(captured.clone());
-            let (workbench, private) = ResidentActorWorkbench::new(
+            let (workbench, private, _workbench_cleanup) = ResidentActorWorkbench::new(
                 machines,
                 (source).bind_preparation(preparation_client),
                 None,
@@ -19783,7 +20743,7 @@ pub(crate) mod request_tests {
                 .publish_completed_cell_for_test(private)
                 .await
                 .expect("empty executable demand still commits a terminal transition");
-            let (workbench, fresh) = workbench
+            let (workbench, fresh, _workbench_cleanup) = workbench
                 .admit_private_cell_with_source_for_test(public, captured, source_owner)
                 .await;
             workbench
@@ -19801,7 +20761,7 @@ pub(crate) mod request_tests {
                 let (captured, source_owner) =
                     world_query_test_source_files_with_support(&[], &source.base_include);
                 public.source_layer = crate::ActorSourceRoots::Complete(captured.clone());
-                let (workbench, private) = ResidentActorWorkbench::new(
+                let (workbench, private, _workbench_cleanup) = ResidentActorWorkbench::new(
                     machines, source.bind_preparation(preparation_client), None,
                 )
                 .admit_private_cell_with_source_for_test(public.clone(), captured.clone(), source_owner.clone())
@@ -19812,7 +20772,7 @@ pub(crate) mod request_tests {
                     .await.expect("a distinct program reads the current private World");
                 workbench.publish_completed_cell_for_test(private).await
                     .expect("both completed programs publish and release their private scope");
-                let (workbench, fresh) = workbench
+                let (workbench, fresh, _workbench_cleanup) = workbench
                     .admit_private_cell_with_source_for_test(public, captured, source_owner).await;
                 workbench.execute_cell_for_test(fresh,
                     "if first == (41 :: Int) && second == (42 :: Int) then (42 :: Int) else error \"private program values changed\"")
@@ -19827,7 +20787,7 @@ pub(crate) mod request_tests {
                 let (captured, source_owner) =
                     world_query_test_source_files_with_support(&[], &source.base_include);
                 public.source_layer = crate::ActorSourceRoots::Complete(captured.clone());
-                let (workbench, private) = ResidentActorWorkbench::new(
+                let (workbench, private, _workbench_cleanup) = ResidentActorWorkbench::new(
                     machines, source.bind_preparation(preparation_client), None,
                 ).admit_private_cell_with_source_for_test(public.clone(), captured, source_owner).await;
                 let (checked, prepared) = workbench.prepare_cell(private.clone(),
@@ -19908,7 +20868,7 @@ pub(crate) mod request_tests {
                 &source.base_include,
             );
         public.source_layer = crate::ActorSourceRoots::Complete(captured.clone());
-        let (a, private_a) = ResidentActorWorkbench::new(
+        let (a, private_a, _a_cleanup) = ResidentActorWorkbench::new(
             machines,
             source.bind_preparation(preparation_client),
             None,
@@ -19924,7 +20884,7 @@ pub(crate) mod request_tests {
                 .await
                 .expect("A makes one genuine private edit before B advances");
         }
-        let (b, private_b) = workbench_runner_for_test(&a)
+        let (b, private_b, _b_cleanup) = workbench_runner_for_test(&a)
             .application_workbench()
             .admit_private_cell_with_source_for_test(
                 public.clone(),
@@ -19984,7 +20944,7 @@ pub(crate) mod request_tests {
                 "unchanged A cannot replace or union B's selected source state"
             );
         }
-        let (fresh, context) = workbench_runner_for_test(&a)
+        let (fresh, context, _fresh_cleanup) = workbench_runner_for_test(&a)
             .application_workbench()
             .admit_private_cell_with_source_for_test(public, captured, source_owner)
             .await;
@@ -20006,7 +20966,7 @@ pub(crate) mod request_tests {
                 let (captured, source_owner) =
                     world_query_test_source_files_with_support(&[], &source.base_include);
                 public.source_layer = crate::ActorSourceRoots::Complete(captured.clone());
-                let (workbench, private) = ResidentActorWorkbench::new(
+                let (workbench, private, _workbench_cleanup) = ResidentActorWorkbench::new(
                     machines,
                     (source).bind_preparation(preparation_client),
                     None,
@@ -20143,7 +21103,7 @@ pub(crate) mod request_tests {
         preparation_client: crate::CompilerPreparationClient,
     ) {
         let (machines, public, source, _root) = actor_registry_fixture();
-        let (workbench, private) = ResidentActorWorkbench::new(
+        let (workbench, private, _workbench_cleanup) = ResidentActorWorkbench::new(
             machines,
             (source).bind_preparation(preparation_client.clone()),
             None,
@@ -20252,7 +21212,7 @@ pub(crate) mod request_tests {
     ) {
         with_test_compiler_owner(|_| async {
             let (machines, context, source, _root) = actor_registry_fixture();
-            let (workbench, context) = ResidentActorWorkbench::new(
+            let (workbench, context, _workbench_cleanup) = ResidentActorWorkbench::new(
                 machines,
                 (source).bind_preparation(preparation_client.clone()),
                 None,
@@ -20322,7 +21282,7 @@ pub(crate) mod request_tests {
     ) {
         with_test_compiler_owner(|preparation_client| async move {
             let (machines, context, source, _root) = actor_registry_fixture();
-            let (workbench, context) = ResidentActorWorkbench::new(
+            let (workbench, context, _workbench_cleanup) = ResidentActorWorkbench::new(
                 machines,
                 (source).bind_preparation(preparation_client.clone()),
                 None,
@@ -20478,6 +21438,7 @@ pub(crate) mod request_tests {
             (120, "AgentForgetRetained", 2),
             (121, "AgentForgotten", 0),
             (122, "AgentForgetOutputPending", 1),
+            (123, "AgentForgetCleanupPending", 0),
         ] {
             table
                 .insert_checked(DataCon {
@@ -20514,6 +21475,10 @@ pub(crate) mod request_tests {
         assert!(matches!(
             AgentForgetProjection::Forgotten.to_value(&table).unwrap(),
             HaskellValue::Con(DataConId(121), ref fields) if fields.is_empty()
+        ));
+        assert!(matches!(
+            AgentForgetProjection::CleanupPending.to_value(&table).unwrap(),
+            HaskellValue::Con(DataConId(123), ref fields) if fields.is_empty()
         ));
         assert!(matches!(
             AgentForgetProjection::OutputPending { displays: 2 }.to_value(&table).unwrap(),
@@ -21076,6 +22041,7 @@ pub(crate) mod request_tests {
         ) -> (
             ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
             crate::ActorSessionContext,
+            ActivationPrivateGuard,
         ) {
             self.private_with_input(Some(serde_json::json!({"greeting": "hi"})))
                 .await
@@ -21087,6 +22053,7 @@ pub(crate) mod request_tests {
         ) -> (
             ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
             crate::ActorSessionContext,
+            ActivationPrivateGuard,
         ) {
             let layers: crate::ActorSourceLayerResolver = self.source_owner.clone();
             let (mut context, authority) =
@@ -21111,21 +22078,21 @@ pub(crate) mod request_tests {
             let public_owner =
                 crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None)
                     .unwrap();
-            let private = Arc::new(
-                workbench_runner_for_test(&self.workbench)
-                    .begin_private_execution(
-                        context.clone(),
-                        public_owner,
-                        tidepool_runtime::session::PublicationDecision::new(),
-                        Some(observation),
-                    )
-                    .await
-                    .unwrap(),
-            );
+            let (private, _private_cleanup) = workbench_runner_for_test(&self.workbench)
+                .begin_activation_private_execution(
+                    context.clone(),
+                    public_owner,
+                    tidepool_runtime::session::PublicationDecision::new(),
+                    Some(observation),
+                    crate::RetainedActorExit::new(),
+                )
+                .await
+                .unwrap();
+            let private = Arc::new(private);
             assert_ne!(private.private_scope, self.public.placement.lexical_scope);
             context.placement.lexical_scope = private.private_scope;
             let frontend = frontend.with_private_execution(private);
-            (frontend, context)
+            (frontend, context, _private_cleanup)
         }
 
         async fn assert_public_unchanged(&self) {
@@ -21186,7 +22153,7 @@ pub(crate) mod request_tests {
                 Ok(())
             }).await.unwrap();
 
-            let (producer, context) = fixture.private_with_input(None).await;
+            let (producer, context, _producer_cleanup) = fixture.private_with_input(None).await;
             producer.execute_cell_for_test(context.clone(),
                 include_str!("fixtures/world-nominal-producer.hs")).await
                 .expect("ordinary checked values are issued from the captured nominal source");
@@ -21220,7 +22187,7 @@ pub(crate) mod request_tests {
                 Ok(())
             }).await.unwrap();
 
-            let (consumer, context) = fixture.private_with_input(None).await;
+            let (consumer, context, _consumer_cleanup) = fixture.private_with_input(None).await;
             consumer.execute_cell_for_test(context.clone(),
                 include_str!("fixtures/world-nominal-public-consumer.hs")).await
                 .expect("a fresh invocation consumes the promoted value after producer retirement");
@@ -21236,14 +22203,14 @@ pub(crate) mod request_tests {
             consumer.publish_completed_cell_for_test(context).await.unwrap();
             drop(consumer);
 
-            let (declaration, context) = fixture.private_with_input(None).await;
+            let (declaration, context, _declaration_cleanup) = fixture.private_with_input(None).await;
             declaration.execute_cell_for_test(context.clone(),
                 include_str!("fixtures/world-nominal-captured-declaration.hs")).await
                 .expect("a subsequent declaration captures the independently qualified promoted nominal value");
             declaration.publish_completed_cell_for_test(context).await.unwrap();
             drop(declaration);
 
-            let (captured, context) = fixture.private_with_input(None).await;
+            let (captured, context, _captured_cleanup) = fixture.private_with_input(None).await;
             captured.execute_cell_for_test(context.clone(),
                 include_str!("fixtures/world-nominal-captured-consumer.hs")).await
                 .expect("a fresh invocation consumes the thin declaration's captured nominal value");
@@ -21256,7 +22223,7 @@ pub(crate) mod request_tests {
     async fn world_operand_type_closure_does_not_require_a_primary_type_projection() {
         with_test_compiler_owner(|client| async move {
             let fixture = RootedWorldInputTest::new(client, 7).await;
-            let (frontend, context) = fixture
+            let (frontend, context, _frontend_cleanup) = fixture
                 .workbench
                 .shared_view()
                 .with_json_input(Some(serde_json::json!({"greeting": "operand only"})))
@@ -21350,7 +22317,7 @@ pub(crate) mod request_tests {
     async fn private_input_retirement_refusal_retains_original_cleanup_owner() {
         with_test_compiler_owner(|client| async move {
             let fixture = RootedWorldInputTest::new(client.clone(), 17).await;
-            let (frontend, context) = fixture.private().await;
+            let (frontend, context, _frontend_cleanup) = fixture.private().await;
             let mut input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
             assert!(input.with_write(|write| write.is_some()));
             assert!(
@@ -21372,7 +22339,7 @@ pub(crate) mod request_tests {
                 HostInputCustody::Private { lease, .. } => lease.lease.clone(),
                 _ => panic!("the actual private mount retains private custody"),
             };
-            let (foreign, _) = fixture.private().await;
+            let (foreign, _, _foreign_cleanup) = fixture.private().await;
             let foreign_execution = foreign
                 .private_execution
                 .as_ref()
@@ -21446,7 +22413,7 @@ pub(crate) mod request_tests {
     async fn retired_source_private_inputs_retire_through_cleanup_checkout() {
         with_test_compiler_owner(|client| async move {
             let fixture = RootedWorldInputTest::new(client.clone(), 18).await;
-            let (frontend, context) = fixture.private().await;
+            let (frontend, context, _frontend_cleanup) = fixture.private().await;
             let execution = frontend
                 .private_execution
                 .as_ref()
@@ -21655,7 +22622,7 @@ pub(crate) mod request_tests {
     async fn world_declaration_publication_retains_operand_after_failed_later_cell() {
         with_test_compiler_owner(|client| async move {
             let fixture = RootedWorldInputTest::new(client, 7).await;
-            let (declaration, context) = fixture.private().await;
+            let (declaration, context, _declaration_cleanup) = fixture.private().await;
             declaration
                 .execute_cell_for_test(
                     context.clone(),
@@ -21669,7 +22636,7 @@ pub(crate) mod request_tests {
                 .expect("the completed declaration publishes through the actual actor World owner");
             drop(declaration);
 
-            let (invocation, context) = fixture
+            let (invocation, context, _invocation_cleanup) = fixture
                 .private_with_input(Some(serde_json::json!({"greeting": "different"})))
                 .await;
             invocation
@@ -21718,7 +22685,7 @@ pub(crate) mod request_tests {
             )
             .await;
 
-            let (failed, context) = fixture.private_with_input(None).await;
+            let (failed, context, _failed_cleanup) = fixture.private_with_input(None).await;
             let error = match failed
                 .prepare_cell(
                     context,
@@ -21763,7 +22730,7 @@ pub(crate) mod request_tests {
             assert_eq!(world_after.provenance().fingerprint, world_before.provenance().fingerprint,
                 "the failed later cell must preserve the logical public World");
 
-            let (retained, context) = fixture.private_with_input(None).await;
+            let (retained, context, _retained_cleanup) = fixture.private_with_input(None).await;
             retained
                 .execute_cell_for_test(
                     context.clone(),
@@ -21792,7 +22759,7 @@ pub(crate) mod request_tests {
         with_test_compiler_owner(|client| async move {
             let fixture = RootedWorldInputTest::new(client, 7).await;
             for (used, correct) in [(false, true), (true, true), (true, false)] {
-                let (frontend, context) = fixture.private().await;
+                let (frontend, context, _frontend_cleanup) = fixture.private().await;
                 let input = frontend.lease_cell_input(&context).await.unwrap().expect("real JSON input owner");
                 let input_id = tidepool_repr::SessionVarId::from_extract(input.mounted_input().binder.var_id);
                 let input_name = input.mounted_input().binder.name.clone();
@@ -21861,8 +22828,8 @@ pub(crate) mod request_tests {
     async fn private_world_cell_operand_refuses_crossed_and_retired_owners() {
         with_test_compiler_owner(|client| async move {
             let fixture = RootedWorldInputTest::new(client.clone(), 7).await;
-            let (frontend, context) = fixture.private().await;
-            let (other, other_context) = fixture.private().await;
+            let (frontend, context, _frontend_cleanup) = fixture.private().await;
+            let (other, other_context, _other_cleanup) = fixture.private().await;
             let input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
             let other_input = other.lease_cell_input(&other_context).await.unwrap().unwrap();
             let (plan, input) = plan_actual_world_input(&frontend, &context, input, "seen <- pure input", WorldInputPlanBoundary::Actual).await;
@@ -21957,9 +22924,9 @@ pub(crate) mod request_tests {
             // This uses the existing runtime operand/source admission boundary;
             // no caller-built source proof or replacement PendingWrite is involved.
             let foreign = RootedWorldInputTest::new(client, 8).await;
-            let (foreign_frontend, foreign_context) = foreign.private().await;
+            let (foreign_frontend, foreign_context, _foreign_frontend_cleanup) = foreign.private().await;
             let foreign_world = foreign_frontend.private_execution.as_ref().unwrap().admission.compiler_world().unwrap().clone();
-            let (frontend, context) = fixture.private().await;
+            let (frontend, context, _frontend_cleanup) = fixture.private().await;
             let input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
             let name = input.mounted_input().binder.name.clone();
             let (refused, input) = plan_actual_world_input(&frontend, &context, input, "seen <- pure input", WorldInputPlanBoundary::ForeignWorld(foreign_world)).await;
@@ -21969,7 +22936,7 @@ pub(crate) mod request_tests {
             drop(input);
             frontend.wait_for_host_input_retirement_for_test(context, name).await;
 
-            let (frontend, context) = fixture.private().await;
+            let (frontend, context, _frontend_cleanup) = fixture.private().await;
             let input = frontend.lease_cell_input(&context).await.unwrap().unwrap();
             let name = input.mounted_input().binder.name.clone();
             let (refused, input) = plan_actual_world_input(&frontend, &context, input, "seen <- pure input",
@@ -22145,17 +23112,17 @@ pub(crate) mod request_tests {
             let public_owner =
                 crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None)
                     .unwrap();
-            let private = Arc::new(
-                workbench_runner_for_test(&workbench)
-                    .begin_private_execution(
-                        context.clone(),
-                        public_owner,
-                        tidepool_runtime::session::PublicationDecision::new(),
-                        None,
-                    )
-                    .await
-                    .unwrap(),
-            );
+            let (private, _private_cleanup) = workbench_runner_for_test(&workbench)
+                .begin_activation_private_execution(
+                    context.clone(),
+                    public_owner,
+                    tidepool_runtime::session::PublicationDecision::new(),
+                    None,
+                    crate::RetainedActorExit::new(),
+                )
+                .await
+                .unwrap();
+            let private = Arc::new(private);
             let mut private_context = context.clone();
             private_context.placement.lexical_scope = private.private_scope;
             let layers: crate::ActorSourceLayerResolver = owner.clone();
@@ -22363,10 +23330,10 @@ pub(crate) mod request_tests {
                         .expect("the actual invocation retains its checked observation scaffold");
                     let descriptor = crate::ActorDescriptor::new("private-cell-test", context.placement);
                     let public_owner = crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None).unwrap();
-                    let private = Arc::new(workbench_runner_for_test(&workbench).begin_private_execution(
+                    let (private, _private_cleanup) = workbench_runner_for_test(&workbench).begin_activation_private_execution(
                         context.clone(), public_owner, tidepool_runtime::session::PublicationDecision::new(),
-                        Some(observation),
-                    ).await.unwrap());
+                        Some(observation), crate::RetainedActorExit::new()).await.unwrap();
+let private = Arc::new(private);
                     let mut private_context = context.clone();
                     private_context.placement.lexical_scope = private.private_scope;
                     let (frontend_context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
@@ -22554,17 +23521,15 @@ pub(crate) mod request_tests {
             let layers: crate::ActorSourceLayerResolver = owner.clone();
             for retained in 0..=3 {
                 if retained > 0 {
-                    let private = Arc::new(
-                        workbench_runner_for_test(&workbench)
-                            .begin_private_execution(
+                    let (private, _private_cleanup) = workbench_runner_for_test(&workbench)
+                            .begin_activation_private_execution(
                                 history_context.clone(),
                                 history_owner.clone(),
                                 tidepool_runtime::session::PublicationDecision::new(),
-                                None,
-                            )
+                                None, crate::RetainedActorExit::new())
                             .await
-                            .unwrap(),
-                    );
+                            .unwrap();
+let private = Arc::new(private);
                     let mut private_context = history_context.clone();
                     private_context.placement.lexical_scope = private.private_scope;
                     let (writer_context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
@@ -23045,9 +24010,9 @@ pub(crate) mod request_tests {
             let layers: crate::ActorSourceLayerResolver = fixture.source_owner.clone();
             let descriptor = crate::ActorDescriptor::new("status publication", fixture.public.placement);
             let public_owner = crate::resident_actor::WorkbenchPublicOwner::issue(&fixture.public, &descriptor, None).unwrap();
-            let private = Arc::new(workbench_runner_for_test(&fixture.workbench).begin_private_execution(
-                fixture.public.clone(), public_owner, tidepool_runtime::session::PublicationDecision::new(), None,
-            ).await.unwrap());
+            let (private, _private_cleanup) = workbench_runner_for_test(&fixture.workbench).begin_activation_private_execution(
+                fixture.public.clone(), public_owner, tidepool_runtime::session::PublicationDecision::new(), None, crate::RetainedActorExit::new()).await.unwrap();
+let private = Arc::new(private);
             let mut context = fixture.public.clone();
             context.placement.lexical_scope = private.private_scope;
             let (writer_context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
@@ -23357,7 +24322,7 @@ pub(crate) mod request_tests {
             (source.clone()).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (initial, private_context) = initial
+        let (initial, private_context, _initial_cleanup) = initial
             .admit_private_cell_for_test(context.clone())
             .await
             .unwrap();
@@ -23374,7 +24339,7 @@ pub(crate) mod request_tests {
             (source).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -23703,7 +24668,7 @@ pub(crate) mod request_tests {
             context: crate::ActorSessionContext,
             source: &str,
         ) -> Result<(), ResidentActorWorkbenchError> {
-            let (writer, context) = workbench_runner_for_test(self)
+            let (writer, context, _writer_cleanup) = workbench_runner_for_test(self)
                 .application_workbench()
                 .admit_private_cell_for_test(context)
                 .await?;
@@ -23769,7 +24734,10 @@ pub(crate) mod request_tests {
         async fn admit_private_cell_for_test(
             self,
             context: crate::ActorSessionContext,
-        ) -> Result<(Self, crate::ActorSessionContext), ResidentActorWorkbenchError> {
+        ) -> Result<
+            (Self, crate::ActorSessionContext, ActivationPrivateGuard),
+            ResidentActorWorkbenchError,
+        > {
             let descriptor = crate::ActorDescriptor::new("private-cell-test", context.placement);
             let owner =
                 crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None)
@@ -23783,7 +24751,7 @@ pub(crate) mod request_tests {
             public: crate::ActorSessionContext,
             captured: crate::CheckpointSourceLayer,
             source_owner: Arc<WorldQueryTestSource>,
-        ) -> (Self, crate::ActorSessionContext) {
+        ) -> (Self, crate::ActorSessionContext, ActivationPrivateGuard) {
             workbench_runner_for_test(&self)
                 .adopt_final_source_scope(public.clone())
                 .await
@@ -23800,23 +24768,24 @@ pub(crate) mod request_tests {
             let owner =
                 crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None)
                     .expect("fixture has an ephemeral public owner");
-            let private = Arc::new(
-                workbench_runner_for_test(&self)
-                    .begin_private_execution(
-                        context.clone(),
-                        owner,
-                        tidepool_runtime::session::PublicationDecision::new(),
-                        None,
-                    )
-                    .await
-                    .expect("begin the retained private source execution"),
-            );
+            let (private, _private_cleanup) = workbench_runner_for_test(&self)
+                .begin_activation_private_execution(
+                    context.clone(),
+                    owner,
+                    tidepool_runtime::session::PublicationDecision::new(),
+                    None,
+                    crate::RetainedActorExit::new(),
+                )
+                .await
+                .expect("begin the retained private source execution");
+            let private = Arc::new(private);
             let mut context = context;
             context.placement.lexical_scope = private.private_scope;
             (
                 self.with_compilation_authority(authority)
                     .with_private_execution(private),
                 context,
+                _private_cleanup,
             )
         }
 
@@ -23824,24 +24793,28 @@ pub(crate) mod request_tests {
             self,
             mut context: crate::ActorSessionContext,
             owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
-        ) -> Result<(Self, crate::ActorSessionContext), ResidentActorWorkbenchError> {
+        ) -> Result<
+            (Self, crate::ActorSessionContext, ActivationPrivateGuard),
+            ResidentActorWorkbenchError,
+        > {
             let authority =
                 crate::resident_actor::WorkbenchCompilationAuthority::for_test(context.clone());
-            let private = Arc::new(
-                workbench_runner_for_test(&self)
-                    .begin_private_execution(
-                        context.clone(),
-                        owner,
-                        tidepool_runtime::session::PublicationDecision::new(),
-                        None,
-                    )
-                    .await?,
-            );
+            let (private, _private_cleanup) = workbench_runner_for_test(&self)
+                .begin_activation_private_execution(
+                    context.clone(),
+                    owner,
+                    tidepool_runtime::session::PublicationDecision::new(),
+                    None,
+                    crate::RetainedActorExit::new(),
+                )
+                .await?;
+            let private = Arc::new(private);
             context.placement.lexical_scope = private.private_scope;
             Ok((
                 self.with_compilation_authority(authority)
                     .with_private_execution(private),
                 context,
+                _private_cleanup,
             ))
         }
     }
@@ -23917,7 +24890,7 @@ pub(crate) mod request_tests {
                 (source.clone()).bind_preparation(preparation_client.clone()),
                 None,
             );
-            let (initial, private_context) = initial
+            let (initial, private_context, _initial_cleanup) = initial
                 .admit_private_cell_for_test(context.clone())
                 .await
                 .unwrap();
@@ -23934,7 +24907,7 @@ pub(crate) mod request_tests {
                 (source.clone()).bind_preparation(preparation_client.clone()),
                 None,
             );
-            let (workbench, context) = workbench
+            let (workbench, context, _workbench_cleanup) = workbench
                 .admit_private_cell_for_test(context)
                 .await
                 .unwrap();
@@ -24016,10 +24989,11 @@ pub(crate) mod request_tests {
                         (source.clone()).bind_preparation(preparation_client.clone()),
                         None,
                     );
-                    let (changing_workbench, private_context) = changing_workbench
-                        .admit_private_cell_for_test(changing)
-                        .await
-                        .unwrap();
+                    let (changing_workbench, private_context, _changing_workbench_cleanup) =
+                        changing_workbench
+                            .admit_private_cell_for_test(changing)
+                            .await
+                            .unwrap();
                     changing_workbench
                         .execute_cell_for_test(
                             private_context.clone(),
@@ -27799,17 +28773,17 @@ pub(crate) mod request_tests {
                             .placement
                             .lexical_scope,
                     );
-                    let execution = Arc::new(
-                        workbench_runner_for_test(&workbench)
-                            .begin_private_execution(
-                                replacement.context.clone(),
-                                replacement.public_owner.clone(),
-                                tidepool_runtime::session::PublicationDecision::new(),
-                                None,
-                            )
-                            .await
-                            .unwrap(),
-                    );
+                    let (execution, _execution_cleanup) = workbench_runner_for_test(&workbench)
+                        .begin_activation_private_execution(
+                            replacement.context.clone(),
+                            replacement.public_owner.clone(),
+                            tidepool_runtime::session::PublicationDecision::new(),
+                            None,
+                            crate::RetainedActorExit::new(),
+                        )
+                        .await
+                        .unwrap();
+                    let execution = Arc::new(execution);
                     let mut private_context = replacement.context.clone();
                     private_context.placement.lexical_scope = execution.private_scope;
                     let (private_context, authority) =
@@ -28215,17 +29189,15 @@ pub(crate) mod request_tests {
             "preparedOriginalHistory :: Int\npreparedOriginalHistory = 41",
             "import qualified QuotedAgentSpec as Frozen\nlet repeatedSpec = Frozen.agentSpec @'[]",
         ] {
-            let execution = Arc::new(
-                workbench_runner_for_test(&workbench)
-                    .begin_private_execution(
+            let (execution, _execution_cleanup) = workbench_runner_for_test(&workbench)
+                    .begin_activation_private_execution(
                         context.clone(),
                         Arc::clone(&public_owner),
                         tidepool_runtime::session::PublicationDecision::new(),
-                        None,
-                    )
+                        None, crate::RetainedActorExit::new())
                     .await
-                    .unwrap(),
-            );
+                    .unwrap();
+let execution = Arc::new(execution);
             let mut private_context = context.clone();
             private_context.placement.lexical_scope = execution.private_scope;
             let (private_context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
@@ -28403,17 +29375,17 @@ pub(crate) mod request_tests {
                 })
                 .await
                 .unwrap();
-            let execution = Arc::new(
-                workbench_runner_for_test(&workbench)
-                    .begin_private_execution(
-                        context.clone(),
-                        Arc::clone(&public_owner),
-                        tidepool_runtime::session::PublicationDecision::new(),
-                        None,
-                    )
-                    .await
-                    .unwrap(),
-            );
+            let (execution, _execution_cleanup) = workbench_runner_for_test(&workbench)
+                .begin_activation_private_execution(
+                    context.clone(),
+                    Arc::clone(&public_owner),
+                    tidepool_runtime::session::PublicationDecision::new(),
+                    None,
+                    crate::RetainedActorExit::new(),
+                )
+                .await
+                .unwrap();
+            let execution = Arc::new(execution);
             let mut failed_context = context.clone();
             failed_context.placement.lexical_scope = execution.private_scope;
             let (failed_context, authority) =
@@ -28690,7 +29662,7 @@ pub(crate) mod request_tests {
                 insert_preamble_imports(&source.preamble, "qualified CapturedSpecInstaller").into();
             let machines = Arc::new(ActorMachineRegistry::new());
             machines.insert_idle(context.placement.session, Box::new(session));
-            let (workbench, private_context) = ResidentActorWorkbench::new(machines, (source).bind_preparation(preparation_client.clone()), None)
+            let (workbench, private_context, _workbench_cleanup) = ResidentActorWorkbench::new(machines, (source).bind_preparation(preparation_client.clone()), None)
                 .admit_private_cell_for_test(context.clone())
                 .await
                 .unwrap();
@@ -28903,7 +29875,7 @@ pub(crate) mod request_tests {
                 insert_preamble_imports(&source.preamble, "qualified CapturedSpecInstaller").into();
             let machines = Arc::new(ActorMachineRegistry::new());
             machines.insert_idle(public_context.placement.session, Box::new(session));
-            let (workbench, private_context) = ResidentActorWorkbench::new(
+            let (workbench, private_context, _workbench_cleanup) = ResidentActorWorkbench::new(
                 machines,
                 (source).bind_preparation(preparation_client.clone()),
                 None,
@@ -29336,17 +30308,17 @@ pub(crate) mod request_tests {
             Some(readiness),
         )
         .unwrap();
-        let execution = Arc::new(
-            workbench_runner_for_test(&workbench)
-                .begin_private_execution(
-                    context.clone(),
-                    public_owner,
-                    tidepool_runtime::session::PublicationDecision::new(),
-                    None,
-                )
-                .await
-                .unwrap(),
-        );
+        let (execution, _execution_cleanup) = workbench_runner_for_test(&workbench)
+            .begin_activation_private_execution(
+                context.clone(),
+                public_owner,
+                tidepool_runtime::session::PublicationDecision::new(),
+                None,
+                crate::RetainedActorExit::new(),
+            )
+            .await
+            .unwrap();
+        let execution = Arc::new(execution);
         let mut private_context = context.clone();
         private_context.placement.lexical_scope = execution.private_scope;
         let private_workbench = workbench_runner_for_test(&workbench)
@@ -32362,7 +33334,7 @@ pub(crate) mod request_tests {
             .lock()
             .unwrap()
             .insert(child_id);
-        let (workbench, private) = runner
+        let (workbench, private, _workbench_cleanup) = runner
             .application_workbench()
             .admit_private_cell_for_test(child.clone())
             .await
@@ -32565,7 +33537,8 @@ pub(crate) mod request_tests {
     async fn reconstructed_public_host_cleanup_observes_existing_child_teardown() {
         with_test_compiler_owner(|client| async move {
             let fixture = provisioned_rooted_registry_fixture(client).await;
-            let (workbench, context) = residency_frontend(&fixture, false).await;
+            let (workbench, context, _workbench_cleanup) =
+                residency_frontend(&fixture, false).await;
             let runner = workbench_runner_for_test(&workbench);
             let id = context.placement.session;
             let first = workbench
@@ -32640,7 +33613,7 @@ pub(crate) mod request_tests {
             let mut context = fixture.public.clone();
             context.haskell_effects_alias =
                 "'[Exomonad.Notifications, Exomonad.ActorContext]".into();
-            let (workbench, context) = fixture
+            let (workbench, context, _workbench_cleanup) = fixture
                 .workbench
                 .admit_private_cell_for_test(context)
                 .await
@@ -33319,7 +34292,7 @@ pub(crate) mod request_tests {
             None,
         );
         let public_context = context.clone();
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -33427,7 +34400,7 @@ pub(crate) mod request_tests {
                 tidepool_mcp::CapturedOutput,
             >::new());
             machines.insert_idle(public_context.placement.session, Box::new(session));
-            let (workbench, private_context) = ResidentActorWorkbench::new(
+            let (workbench, private_context, _workbench_cleanup) = ResidentActorWorkbench::new(
                 machines,
                 (source).bind_preparation(preparation_client.clone()),
                 None,
@@ -33584,7 +34557,7 @@ pub(crate) mod request_tests {
             None,
         )
         .with_json_input(Some(serde_json::json!({"greeting": "hi"})));
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(public.clone())
             .await
             .unwrap();
@@ -33735,7 +34708,7 @@ pub(crate) mod request_tests {
             .publish_completed_cell_for_test(context)
             .await
             .unwrap();
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(public.clone())
             .await
             .unwrap();
@@ -33910,17 +34883,17 @@ pub(crate) mod request_tests {
             let public_owner =
                 crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None)
                     .unwrap();
-            let private = Arc::new(
-                workbench_runner_for_test(&workbench)
-                    .begin_private_execution(
-                        context.clone(),
-                        public_owner,
-                        tidepool_runtime::session::PublicationDecision::new(),
-                        None,
-                    )
-                    .await
-                    .unwrap(),
-            );
+            let (private, _private_cleanup) = workbench_runner_for_test(&workbench)
+                .begin_activation_private_execution(
+                    context.clone(),
+                    public_owner,
+                    tidepool_runtime::session::PublicationDecision::new(),
+                    None,
+                    crate::RetainedActorExit::new(),
+                )
+                .await
+                .unwrap();
+            let private = Arc::new(private);
             let mut private_context = context.clone();
             private_context.placement.lexical_scope = private.private_scope;
             let layers: crate::ActorSourceLayerResolver = owner.clone();
@@ -34082,7 +35055,7 @@ pub(crate) mod request_tests {
             (source).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -34222,7 +35195,7 @@ pub(crate) mod request_tests {
                 source.bind_preparation(preparation_client),
                 None,
             );
-            let (workbench, context) = workbench
+            let (workbench, context, _workbench_cleanup) = workbench
                 .admit_private_cell_for_test(context)
                 .await
                 .unwrap();
@@ -34351,7 +35324,7 @@ pub(crate) mod request_tests {
             (source).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -35257,17 +36230,17 @@ pub(crate) mod request_tests {
             machines.clone(),
             (source.clone()).bind_preparation(preparation_client.clone()),
         );
-        let execution = Arc::new(
-            runner
-                .begin_private_execution(
-                    context.clone(),
-                    owner,
-                    tidepool_runtime::session::PublicationDecision::new(),
-                    None,
-                )
-                .await
-                .unwrap(),
-        );
+        let (execution, _execution_cleanup) = runner
+            .begin_activation_private_execution(
+                context.clone(),
+                owner,
+                tidepool_runtime::session::PublicationDecision::new(),
+                None,
+                crate::RetainedActorExit::new(),
+            )
+            .await
+            .unwrap();
+        let execution = Arc::new(execution);
         let mut private_context = context.clone();
         private_context.placement.lexical_scope = execution.private_scope;
         let workbench = ResidentActorWorkbench::new(
@@ -35362,7 +36335,7 @@ pub(crate) mod request_tests {
             let mut prior_binding = None;
             for (index, input) in inputs.into_iter().enumerate() {
                 let original = input.original_source();
-                let (frontend, private) = workbench.shared_view()
+                let (frontend, private, _frontend_cleanup) = workbench.shared_view()
                     .admit_private_cell_with_source_for_test(public.clone(), captured.clone(), source_owner.clone()).await;
                 let recipient = frontend.private_execution.as_ref().unwrap().admission.original_source().unwrap();
                 assert!(!Arc::ptr_eq(&original, &recipient), "producer A and recipient B retain independent source authority");
@@ -35388,7 +36361,7 @@ pub(crate) mod request_tests {
                 assert_eq!(visible, binding, "the exact new input replaces the prior winner");
                 drop(prepared);
                 drop(frontend);
-                let (consumer, context) = workbench.shared_view()
+                let (consumer, context, _consumer_cleanup) = workbench.shared_view()
                     .admit_private_cell_with_source_for_test(public.clone(), captured.clone(), source_owner.clone()).await;
                 consumer.execute_cell_for_test(context,
                     &format!("activationResult <- if sessionInput (5 :: Int) == {} then pure (42 :: Int) else error \"wrong original input\"", index + 6),
@@ -35465,17 +36438,17 @@ pub(crate) mod request_tests {
                     .unwrap(),
                 tidepool_runtime::session::PublicManifestCommit::Durable
             ));
-            let execution = Arc::new(
-                runner
-                    .begin_private_execution(
-                        context.clone(),
-                        owner.clone(),
-                        tidepool_runtime::session::PublicationDecision::new(),
-                        None,
-                    )
-                    .await
-                    .unwrap(),
-            );
+            let (execution, _execution_cleanup) = runner
+                .begin_activation_private_execution(
+                    context.clone(),
+                    owner.clone(),
+                    tidepool_runtime::session::PublicationDecision::new(),
+                    None,
+                    crate::RetainedActorExit::new(),
+                )
+                .await
+                .unwrap();
+            let execution = Arc::new(execution);
             let mut private_context = context.clone();
             private_context.placement.lexical_scope = execution.private_scope;
             let private_workbench = ResidentActorWorkbench::new(
@@ -35624,17 +36597,17 @@ pub(crate) mod request_tests {
         let descriptor = crate::ActorDescriptor::new("reserved input fixture", context.placement);
         let owner = crate::resident_actor::WorkbenchPublicOwner::issue(&context, &descriptor, None)
             .unwrap();
-        let execution = Arc::new(
-            workbench_runner_for_test(&workbench)
-                .begin_private_execution(
-                    context.clone(),
-                    owner,
-                    tidepool_runtime::session::PublicationDecision::new(),
-                    None,
-                )
-                .await
-                .unwrap(),
-        );
+        let (execution, _execution_cleanup) = workbench_runner_for_test(&workbench)
+            .begin_activation_private_execution(
+                context.clone(),
+                owner,
+                tidepool_runtime::session::PublicationDecision::new(),
+                None,
+                crate::RetainedActorExit::new(),
+            )
+            .await
+            .unwrap();
+        let execution = Arc::new(execution);
         let mut private_context = context.clone();
         private_context.placement.lexical_scope = execution.private_scope;
         let workbench = workbench.with_private_execution(execution);
@@ -35678,27 +36651,29 @@ pub(crate) mod request_tests {
     ) -> (
         ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput>,
         crate::ActorSessionContext,
+        ActivationPrivateGuard,
     ) {
         let descriptor = crate::ActorDescriptor::new("renderer fixture", context.placement);
         let owner =
             crate::resident_actor::WorkbenchPublicOwner::issue(context, &descriptor, None).unwrap();
-        let execution = Arc::new(
-            workbench_runner_for_test(workbench)
-                .begin_private_execution(
-                    context.clone(),
-                    owner,
-                    tidepool_runtime::session::PublicationDecision::new(),
-                    None,
-                )
-                .await
-                .unwrap(),
-        );
+        let (execution, _execution_cleanup) = workbench_runner_for_test(workbench)
+            .begin_activation_private_execution(
+                context.clone(),
+                owner,
+                tidepool_runtime::session::PublicationDecision::new(),
+                None,
+                crate::RetainedActorExit::new(),
+            )
+            .await
+            .unwrap();
+        let execution = Arc::new(execution);
         let mut private_context = context.clone();
         private_context.placement.lexical_scope = execution.private_scope;
         (
             ResidentActorWorkbench::from_access(workbench.access.sharing(), None)
                 .with_private_execution(execution),
             private_context,
+            _execution_cleanup,
         )
     }
 
@@ -35740,7 +36715,7 @@ pub(crate) mod request_tests {
             let preparation_start = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let prepared_images = Arc::new(std::sync::atomic::AtomicU64::new(0));
             for (index, input) in inputs.into_iter().enumerate() {
-                let (mut activation, private_context) =
+                let (mut activation, private_context, _activation_cleanup) =
                     renderer_activation_workbench(&workbench, &context).await;
                 assert!(scopes.insert(private_context.placement.lexical_scope));
                 let observed = producers.clone();
@@ -35825,7 +36800,7 @@ pub(crate) mod request_tests {
             let sealed_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let mut tasks = Vec::new();
             for input in inputs.into_iter().take(4) {
-                let (mut activation, context) = renderer_activation_workbench(&workbench, &context).await;
+                let (mut activation, context, _activation_cleanup) = renderer_activation_workbench(&workbench, &context).await;
                 let produced = producers.clone();
                 let sealed = sealed_count.clone();
                 activation.activation_preview_observer = Some(Arc::new(move |event| {
@@ -35873,11 +36848,11 @@ pub(crate) mod request_tests {
                 (source).bind_preparation(preparation_client.clone()),
                 None,
             );
-            let (mut first, first_context) =
+            let (mut first, first_context, _first_cleanup) =
                 renderer_activation_workbench(&workbench, &context).await;
-            let (mut second, second_context) =
+            let (mut second, second_context, _second_cleanup) =
                 renderer_activation_workbench(&workbench, &context).await;
-            let (mut abandoned, abandoned_context) =
+            let (mut abandoned, abandoned_context, _abandoned_cleanup) =
                 renderer_activation_workbench(&workbench, &context).await;
             let (producer_entered, producer_seen) = tokio::sync::oneshot::channel();
             let producer_entered = Arc::new(Mutex::new(Some(producer_entered)));
@@ -36024,9 +36999,9 @@ pub(crate) mod request_tests {
                 (source).bind_preparation(preparation_client.clone()),
                 None,
             );
-            let (mut first, first_context) =
+            let (mut first, first_context, _first_cleanup) =
                 renderer_activation_workbench(&workbench, &context).await;
-            let (second, second_context) =
+            let (second, second_context, _second_cleanup) =
                 renderer_activation_workbench(&workbench, &context).await;
             let (sealed, sealed_seen) = tokio::sync::oneshot::channel();
             let sealed = Mutex::new(Some(sealed));
@@ -36107,11 +37082,11 @@ pub(crate) mod request_tests {
                 source.bind_preparation(preparation_client),
                 None,
             );
-            let (mut producer, producer_context) =
+            let (mut producer, producer_context, _producer_cleanup) =
                 renderer_activation_workbench(&workbench, &context).await;
-            let (mut waiter, waiter_context) =
+            let (mut waiter, waiter_context, _waiter_cleanup) =
                 renderer_activation_workbench(&workbench, &context).await;
-            let (mut later, later_context) =
+            let (mut later, later_context, _later_cleanup) =
                 renderer_activation_workbench(&workbench, &context).await;
             let (started, started_seen) = tokio::sync::oneshot::channel();
             let started = Mutex::new(Some(started));
@@ -36262,9 +37237,9 @@ pub(crate) mod request_tests {
                 (source).bind_preparation(preparation_client.clone()),
                 None,
             );
-            let (mut first, first_context) =
+            let (mut first, first_context, _first_cleanup) =
                 renderer_activation_workbench(&workbench, &context).await;
-            let (mut second, second_context) =
+            let (mut second, second_context, _second_cleanup) =
                 renderer_activation_workbench(&workbench, &context).await;
             let (started, started_seen) = tokio::sync::oneshot::channel();
             let started = Mutex::new(Some(started));
@@ -36362,9 +37337,9 @@ pub(crate) mod request_tests {
             let machines = Arc::new(ActorMachineRegistry::new());
             machines.insert_idle(context.placement.session, Box::new(session));
             let workbench = ResidentActorWorkbench::new(machines.clone(), (source).bind_preparation(preparation_client.clone()), None);
-            let (first, first_context) = renderer_activation_workbench(&workbench, &context).await;
-            let (mut stale, stale_context) = renderer_activation_workbench(&workbench, &context).await;
-            let (third, third_context) = renderer_activation_workbench(&workbench, &context).await;
+            let (first, first_context, _first_cleanup) = renderer_activation_workbench(&workbench, &context).await;
+            let (mut stale, stale_context, _stale_cleanup) = renderer_activation_workbench(&workbench, &context).await;
+            let (third, third_context, _third_cleanup) = renderer_activation_workbench(&workbench, &context).await;
             let first_input = inputs.remove(0);
             let stale_input = inputs.remove(0);
             let third_input = inputs.remove(0);
@@ -36514,7 +37489,7 @@ pub(crate) mod request_tests {
             })
             .await
             .unwrap();
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -36760,7 +37735,7 @@ pub(crate) mod request_tests {
             machines,
             (source).bind_preparation(preparation_client.clone()),
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -36944,7 +37919,7 @@ pub(crate) mod request_tests {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
 
-        let (wb_a, context_a) = ResidentActorWorkbench::new(
+        let (wb_a, context_a, _wb_a_cleanup) = ResidentActorWorkbench::new(
             Arc::clone(&machines),
             (source.clone()).bind_preparation(preparation_client.clone()),
             None,
@@ -36952,7 +37927,7 @@ pub(crate) mod request_tests {
         .admit_private_cell_for_test(context_a)
         .await
         .unwrap();
-        let (wb_b, context_b) = ResidentActorWorkbench::new(
+        let (wb_b, context_b, _wb_b_cleanup) = ResidentActorWorkbench::new(
             machines,
             (source).bind_preparation(preparation_client.clone()),
             None,
@@ -37047,7 +38022,7 @@ pub(crate) mod request_tests {
     ) {
         with_test_compiler_owner(|_| async {
             let (machines, context, source, _root) = actor_registry_fixture();
-            let (workbench, context) = ResidentActorWorkbench::new(
+            let (workbench, context, _workbench_cleanup) = ResidentActorWorkbench::new(
                 machines,
                 (source).bind_preparation(preparation_client.clone()),
                 None,
@@ -37195,7 +38170,7 @@ pub(crate) mod request_tests {
             (source.clone()).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -37259,7 +38234,7 @@ pub(crate) mod request_tests {
             })
             .await
             .expect("initial runtime binding-root ledger");
-        let (binding_workbench, binding_context) = runner
+        let (binding_workbench, binding_context, _binding_workbench_cleanup) = runner
             .application_workbench()
             .admit_private_cell_for_test(context.clone())
             .await
@@ -37399,7 +38374,7 @@ pub(crate) mod request_tests {
             }
         };
         let retire_original = async {
-            let (failing_workbench, failing_context) = runner
+            let (failing_workbench, failing_context, _failing_workbench_cleanup) = runner
                 .application_workbench()
                 .admit_private_cell_for_test(context.clone())
                 .await
@@ -37526,7 +38501,7 @@ pub(crate) mod request_tests {
             .expect("actual runtime owner drains final capsule retirement");
 
         for (index, child) in [first, second].into_iter().enumerate() {
-            let (child_workbench, child_private) = runner
+            let (child_workbench, child_private, _child_workbench_cleanup) = runner
                 .application_workbench()
                 .admit_private_cell_for_test(child.clone())
                 .await
@@ -37679,7 +38654,7 @@ pub(crate) mod request_tests {
             (source.clone()).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -37835,7 +38810,7 @@ pub(crate) mod request_tests {
             (source.clone()).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -37979,7 +38954,7 @@ pub(crate) mod request_tests {
             (source.clone()).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, suspend_context) = workbench
+        let (workbench, suspend_context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(suspend_context)
             .await
             .unwrap();
@@ -38089,7 +39064,7 @@ pub(crate) mod request_tests {
             (source.clone()).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -38162,7 +39137,8 @@ pub(crate) mod request_tests {
             "the real cell owner observes both native continuations"
         );
         let actor = registration
-            .sync_scope(|| runner.handoff_actor_continuation(context.clone(), &successor))
+            .scope(runner.handoff_actor_continuation(context.clone(), &successor))
+            .await
             .expect("actor accepts exact successor")
             .expect("suspended successor has cleanup");
         assert_eq!(
@@ -38170,7 +39146,8 @@ pub(crate) mod request_tests {
             vec![other_id.clone()]
         );
         let duplicate = registration
-            .sync_scope(|| runner.handoff_actor_continuation(context.clone(), &successor));
+            .scope(runner.handoff_actor_continuation(context.clone(), &successor))
+            .await;
         assert!(matches!(
             duplicate,
             Err(ResidentActorWorkbenchError::ContinuationHandoff {
@@ -38259,6 +39236,7 @@ pub(crate) mod request_tests {
             }
             let guard = ParkedHoleAbortGuard {
                 shared: Arc::new(ParkedHoleAbortState {
+                    native: None,
                     owner: Some((context.actor, owner)),
                     abort: Arc::new(|_| {}),
                     state: Mutex::new(state),
@@ -38270,7 +39248,8 @@ pub(crate) mod request_tests {
             let registration = guard.registration();
             let before = registration.awaiting_acknowledgement();
             let error = registration
-                .sync_scope(|| runner.handoff_actor_continuation(context.clone(), &outcome))
+                .scope(runner.handoff_actor_continuation(context.clone(), &outcome))
+                .await
                 .err()
                 .expect("refused handoff");
             assert!(
@@ -38311,7 +39290,7 @@ pub(crate) mod request_tests {
             (source.clone()).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -38396,15 +39375,16 @@ pub(crate) mod request_tests {
     ) {
         let (machines, mut context, source, _root) = actor_registry_fixture();
         context.haskell_effects_alias = "'[Exomonad.Notifications, Exomonad.ActorContext]".into();
-        let (unrelated_workbench, unrelated_context) = ResidentActorWorkbench::new(
-            Arc::clone(&machines),
-            source.clone().bind_preparation(preparation_client.clone()),
-            None,
-        )
-        .admit_private_cell_for_test(context.clone())
-        .await
-        .unwrap();
-        let (workbench, context) = ResidentActorWorkbench::new(
+        let (unrelated_workbench, unrelated_context, _unrelated_workbench_cleanup) =
+            ResidentActorWorkbench::new(
+                Arc::clone(&machines),
+                source.clone().bind_preparation(preparation_client.clone()),
+                None,
+            )
+            .admit_private_cell_for_test(context.clone())
+            .await
+            .unwrap();
+        let (workbench, context, _workbench_cleanup) = ResidentActorWorkbench::new(
             Arc::clone(&machines),
             (source).bind_preparation(preparation_client.clone()),
             None,
@@ -38562,20 +39542,21 @@ pub(crate) mod request_tests {
     ) {
         let (machines, mut context, source, _root) = actor_registry_fixture();
         context.haskell_effects_alias = "'[Exomonad.Notifications, Exomonad.ActorContext]".into();
-        let (unrelated_workbench, unrelated_context) = ResidentActorWorkbench::new(
-            Arc::clone(&machines),
-            source.clone().bind_preparation(preparation_client.clone()),
-            None,
-        )
-        .admit_private_cell_for_test(context.clone())
-        .await
-        .unwrap();
+        let (unrelated_workbench, unrelated_context, _unrelated_workbench_cleanup) =
+            ResidentActorWorkbench::new(
+                Arc::clone(&machines),
+                source.clone().bind_preparation(preparation_client.clone()),
+                None,
+            )
+            .admit_private_cell_for_test(context.clone())
+            .await
+            .unwrap();
         let workbench = ResidentActorWorkbench::new(
             Arc::clone(&machines),
             (source.clone()).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -38705,7 +39686,7 @@ pub(crate) mod request_tests {
             (source.clone()).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -38770,7 +39751,7 @@ pub(crate) mod request_tests {
             (source.clone()).bind_preparation(preparation_client.clone()),
             None,
         );
-        let (workbench, context) = workbench
+        let (workbench, context, _workbench_cleanup) = workbench
             .admit_private_cell_for_test(context)
             .await
             .unwrap();
@@ -38873,6 +39854,7 @@ pub(crate) mod request_tests {
             let aborted = Arc::clone(&aborted);
             ParkedHoleAbortGuard {
                 shared: Arc::new(ParkedHoleAbortState {
+                    native: None,
                     owner: None,
                     abort: Arc::new(move |id| aborted.lock().push(id)),
                     state: Mutex::new(ParkedHoleState::Owned(Default::default())),

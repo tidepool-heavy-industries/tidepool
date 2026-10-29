@@ -405,7 +405,7 @@ struct OwnedExecution<H, O> {
     workbench: Option<crate::ResidentActorWorkbench<H, O>>,
     private: Option<Arc<crate::resident_workbench::ExecutionPrivateScope>>,
     timing: Option<crate::call_timing::CallScope>,
-    cleanup: crate::resident_workbench::ParkedHoleAbortGuard,
+    cleanup: crate::resident_workbench::NotebookExecutionGuard,
     resources: Arc<ExecutionResourceOwners>,
     observation: crate::ActorRuntimeObservationHandle,
     retirement: crate::RetainedActorExit,
@@ -640,7 +640,7 @@ impl<H, O> OwnedExecution<H, O> {
         &self,
     ) -> (
         crate::call_timing::CallTimingRegistration,
-        crate::resident_workbench::ParkedHoleAbortRegistration,
+        crate::resident_workbench::NotebookExecutionRegistration,
     ) {
         (
             self.timing
@@ -692,10 +692,9 @@ where
             .workbench
             .as_ref()
             .expect("cancelled execution retains its native cleanup owner")
-            .abort_owned_continuations(
+            .abort_notebook_continuations(
                 owned.state.effects.context.clone(),
                 owned.cleanup.registration(),
-                "execution cancelled before settlement".into(),
             )
             .await
     } else {
@@ -748,7 +747,20 @@ where
     // own cleanup obligations even when native or model settlement refuses.
     let finalized = settle_workbench_finalization(environment, finalization).await;
     match owners {
-        Ok(()) => finalized,
+        Ok(()) if finalized.cleanup_confirmed => finalized,
+        Ok(()) => retain_cleanup_failure(
+            owned.state.effects.context.actor,
+            owned
+                .state
+                .effects
+                .invocation_work
+                .cleanup_observation()
+                .and_then(|cleanup| cleanup.uncertainty())
+                .unwrap_or_else(|| {
+                    "notebook finalization retains unresolved checkpoint cleanup".into()
+                }),
+            finalized,
+        ),
         Err(error) => {
             let (actor, detail) = match error {
                 KernelInvocationFailure::CleanupUnconfirmed { actor, detail, .. } => {
@@ -1051,20 +1063,37 @@ where
                 .expect("original execution control")
                 .bind_receipt_owner(owner.clone());
         }
-        let cleanup = workbench
-            .continuation_cleanup_owner(
-                context.clone(),
-                "hosted execution abandoned before exact continuation settlement".into(),
-                resources.clone(),
-            )
-            .with_compiler_owner(
-                workbench
-                    .compiler_scope(crate::resident_workbench::CompilerCloseOwner::Invocation {
-                        work: invocation_work.clone(),
-                        control: control.clone(),
-                    })
-                    .with_source_dependency(context.source_dependency()),
-            );
+        let abandoned_environment = self.environment.clone();
+        let abandoned_kernel = kernel.clone();
+        let abandoned_work = invocation_work.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let cleanup = match workbench.notebook_cleanup_owner(
+            &context,
+            control
+                .as_ref()
+                .expect("original execution control")
+                .publication_decision(),
+            invocation_work.clone(),
+            resources.clone(),
+            workbench
+                .compiler_scope(crate::resident_workbench::CompilerCloseOwner::Invocation {
+                    work: invocation_work.clone(),
+                    control: control.clone(),
+                })
+                .with_source_dependency(context.source_dependency()),
+            Box::new(move || {
+                runtime.spawn(async move {
+                    abandoned_work
+                        .cleanup_abandoned(&abandoned_environment, &abandoned_kernel)
+                        .await;
+                });
+            }),
+        ) {
+            Ok(cleanup) => cleanup,
+            Err(error) => {
+                return terminal_task(Err(Self::tool_invocation_failure(context.actor, error)))
+            }
+        };
         let owned = OwnedExecution {
             observation: self.runtime_observation.clone(),
             retirement: kernel.retained_exit(),
@@ -1565,10 +1594,8 @@ where
                     .frame;
                 Box::pin(async move {
                     if matches!(&answer, Err(_)) {
-                        let reason =
-                            "after-tool slot did not complete its native continuation".to_owned();
                         let aborted = tokio::select! {
-                            aborted = workbench.abort_owned_continuations(context.clone(), registration, reason) => aborted,
+                            aborted = workbench.abort_notebook_continuations(context.clone(), registration) => aborted,
                             terminal = kernel.wait_requested_shutdown() => Err(ResidentActorWorkbenchError::ActorProtocol(
                                 format!("after-tool cleanup remains unconfirmed during actor retirement: {}", terminal.summary)
                             )),
@@ -2517,11 +2544,7 @@ where
                         .workbench
                         .as_ref()
                         .expect("native cleanup owner")
-                        .abort_owned_continuations(
-                            context.clone(),
-                            owned.cleanup.registration(),
-                            "source generation superseded before settlement".into(),
-                        )
+                        .abort_notebook_continuations(context.clone(), owned.cleanup.registration())
                         .await?;
                     if let Some(dependencies) = owned.state.cursor.dependencies.as_mut() {
                         dependencies.retire_input_for_publication().await?;
@@ -2780,6 +2803,15 @@ where
         mut owned: OwnedExecution<H, O>,
         result: Result<KernelStep<WorkbenchResponse>, KernelInvocationFailure>,
     ) -> Result<WorkbenchAdvance<Self>, KernelInvocationFailure> {
+        if owned
+            .state
+            .effects
+            .invocation_work
+            .cleanup_observation()
+            .is_some_and(|cleanup| cleanup.uncertainty().is_none())
+        {
+            owned.cleanup.disarm_if_native_confirmed();
+        }
         let outcome = match &result {
             Ok(
                 KernelStep::Continue(response)

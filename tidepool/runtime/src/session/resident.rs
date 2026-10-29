@@ -4253,6 +4253,16 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
 
 type ContinuationResourceOwner = Arc<dyn std::any::Any + Send + Sync>;
 
+/// Exact native frame custody transferred from a private notebook owner.
+/// Names are diagnostic; allocation, native id and actual realm authorize use.
+pub struct NotebookContinuationCleanup {
+    stamp: super::OwnerStamp,
+    session: tidepool_repr::SessionId,
+    name: String,
+    id: ContinuationId,
+    realm: RealmId,
+}
+
 struct ParkedContinuation {
     name: String,
     id: ContinuationId,
@@ -4321,7 +4331,7 @@ pub struct ResidentSession<H, O> {
     /// registry is the ground truth; these are the string identities callers
     /// resume/abort against (atomic validate-before-consume). Top = last.
     parked: Vec<ParkedContinuation>,
-    continuation_resource_owner: Option<ContinuationResourceOwner>,
+    continuation_resource_owners: Vec<ContinuationResourceOwner>,
     continuation_observer: Option<Arc<dyn Fn(ResidentContinuationEvent) + Send + Sync>>,
     /// Host-owned text identities for materialized bindings whose equality is
     /// meaningful to a caller (currently retained command jobs). The binding
@@ -4537,7 +4547,7 @@ where
             captured,
             cont_id_issuer: MonotonicIdIssuer::new("scont"),
             parked: Vec::new(),
-            continuation_resource_owner: None,
+            continuation_resource_owners: Vec::new(),
             continuation_observer: None,
             host_text_bindings: HashMap::new(),
             hidden_host_bindings: HashMap::new(),
@@ -4626,6 +4636,213 @@ where
     ) -> Result<super::PrivateExecutionAdmission, SessionError> {
         self.settle_dropped_custody();
         self.state.begin_private_execution(public)
+    }
+
+    /// Issue notebook execution and its sole terminal capability together.
+    /// The decision is supplied by the creating invocation before shared
+    /// admission aliases or a blocking checkout result can escape.
+    pub fn begin_notebook_private_execution(
+        &mut self,
+        public: ScopeId,
+        durable: Option<&super::RecoveryPublicOwner>,
+        decision: Arc<super::PublicationDecision>,
+    ) -> Result<super::PrivateExecutionCleanup, SessionError> {
+        self.settle_dropped_custody();
+        let admission = match durable {
+            Some(owner) => self.state.begin_durable_private_execution(owner, public),
+            None => self.state.begin_ephemeral_private_execution(public),
+        }?;
+        Ok(admission.into_cleanup(decision))
+    }
+
+    /// Close this exact execution before draining abandoned HOST inputs.
+    /// The borrowed capability remains owned by the caller through errors and
+    /// unwind; Ready is acknowledged only after this checkout settles.
+    pub fn close_notebook_private_execution(
+        &mut self,
+        cleanup: &mut super::PrivateExecutionCleanup,
+    ) -> Result<super::PrivateExecutionCleanupProgress, ResidentError> {
+        if !self.state.has_lib()
+            || self.state.lib().session_id() != cleanup.admission().session()
+            || !cleanup.owner_stamp().matches(self.state.admission_owner())
+        {
+            return Err(ResidentError::CleanupOwnerMismatch);
+        }
+        let progress = cleanup.begin_cleanup()?;
+        if progress == super::PrivateExecutionCleanupProgress::PublicationPending {
+            return Ok(progress);
+        }
+        self.abort_notebook_private_continuations(cleanup)?;
+        self.settle_dropped_custody();
+        cleanup
+            .admission()
+            .finish_cleanup()
+            .map_err(ResidentError::Session)
+    }
+
+    /// Abort only native frames carrying this notebook's original admission.
+    /// The frame records are the inventory: successor inheritance happens
+    /// before any observer runs. Forward epoch fencing does not revoke abort
+    /// authority over frames in the same native owner allocation.
+    pub fn abort_notebook_private_continuations(
+        &mut self,
+        cleanup: &super::PrivateExecutionCleanup,
+    ) -> Result<(), ResidentError> {
+        let admission = cleanup.admission();
+        if !self.state.has_lib()
+            || self.state.lib().session_id() != admission.session()
+            || !Arc::ptr_eq(&admission.owner_stamp().owner, self.state.admission_owner())
+        {
+            return Err(ResidentError::CleanupOwnerMismatch);
+        }
+        let marker: ContinuationResourceOwner = admission.clone();
+        let owned = self
+            .parked
+            .iter()
+            .filter(|entry| {
+                entry
+                    .resource_owners
+                    .iter()
+                    .any(|owner| Arc::ptr_eq(owner, &marker))
+            })
+            .map(|entry| (entry.name.clone(), entry.id))
+            .collect::<Vec<_>>();
+        for (name, id) in owned {
+            self.abort_continuation(&name)?;
+            if self.state.parked_ids().contains(&id) {
+                return Err(ResidentError::WrongContinuation {
+                    attempted: name,
+                    pending: self.parked.iter().map(|entry| entry.name.clone()).collect(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Retain exact cleanup authority for a marked notebook frame. The host
+    /// establishes its target owner before removing the notebook marker.
+    pub fn notebook_continuation_cleanup(
+        &self,
+        cleanup: &super::PrivateExecutionCleanup,
+        hole: &ResidentHole,
+    ) -> Result<NotebookContinuationCleanup, ResidentError> {
+        let admission = cleanup.admission();
+        if !self.state.has_lib()
+            || self.state.lib().session_id() != admission.session()
+            || !Arc::ptr_eq(&admission.owner_stamp().owner, self.state.admission_owner())
+        {
+            return Err(ResidentError::CleanupOwnerMismatch);
+        }
+        let marker: ContinuationResourceOwner = admission.clone();
+        let frame = self
+            .parked
+            .iter()
+            .find(|frame| {
+                frame.name == hole.cont_id()
+                    && frame
+                        .resource_owners
+                        .iter()
+                        .any(|owner| Arc::ptr_eq(owner, &marker))
+            })
+            .ok_or(ResidentError::CleanupOwnerMismatch)?;
+        let realm = self
+            .state
+            .parked_realm(frame.id)
+            .ok_or(ResidentError::CleanupOwnerMismatch)?;
+        Ok(NotebookContinuationCleanup {
+            stamp: admission.owner_stamp(),
+            session: admission.session(),
+            name: frame.name.clone(),
+            id: frame.id,
+            realm,
+        })
+    }
+
+    fn validate_notebook_continuation_cleanup(
+        &self,
+        frame: &NotebookContinuationCleanup,
+    ) -> Result<(), ResidentError> {
+        if !self.state.has_lib()
+            || self.state.lib().session_id() != frame.session
+            || !Arc::ptr_eq(&frame.stamp.owner, self.state.admission_owner())
+            || self.state.parked_realm(frame.id) != Some(frame.realm)
+            || !self
+                .parked
+                .iter()
+                .any(|parked| parked.id == frame.id && parked.name == frame.name)
+        {
+            return Err(ResidentError::CleanupOwnerMismatch);
+        }
+        Ok(())
+    }
+
+    /// Transfer only the original notebook marker. The target already owns
+    /// this exact frame token; other source/resource custody stays native.
+    pub fn transfer_notebook_continuation(
+        &mut self,
+        cleanup: &super::PrivateExecutionCleanup,
+        token: &Arc<NotebookContinuationCleanup>,
+    ) -> Result<(), ResidentError> {
+        self.validate_notebook_continuation_cleanup(token)?;
+        let admission = cleanup.admission();
+        if admission.session() != token.session
+            || !Arc::ptr_eq(&admission.owner_stamp().owner, &token.stamp.owner)
+        {
+            return Err(ResidentError::CleanupOwnerMismatch);
+        }
+        let marker: ContinuationResourceOwner = admission.clone();
+        let frame = self
+            .parked
+            .iter_mut()
+            .find(|frame| {
+                frame.id == token.id
+                    && frame
+                        .resource_owners
+                        .iter()
+                        .any(|owner| Arc::ptr_eq(owner, &marker))
+            })
+            .ok_or(ResidentError::CleanupOwnerMismatch)?;
+        let target: ContinuationResourceOwner = token.clone();
+        frame.resource_owners.push(target);
+        frame
+            .resource_owners
+            .retain(|owner| !Arc::ptr_eq(owner, &marker));
+        Ok(())
+    }
+
+    /// The exact target marker follows native successors and scoped nested
+    /// entries. Native records are the sole frame inventory for this owner.
+    pub fn abort_transferred_notebook_continuation(
+        &mut self,
+        owner: &Arc<NotebookContinuationCleanup>,
+    ) -> Result<(), ResidentError> {
+        if !self.state.has_lib()
+            || self.state.lib().session_id() != owner.session
+            || !Arc::ptr_eq(&owner.stamp.owner, self.state.admission_owner())
+        {
+            return Err(ResidentError::CleanupOwnerMismatch);
+        }
+        let marker: ContinuationResourceOwner = owner.clone();
+        let frames = self
+            .parked
+            .iter()
+            .filter(|frame| {
+                frame
+                    .resource_owners
+                    .iter()
+                    .any(|candidate| Arc::ptr_eq(candidate, &marker))
+            })
+            .map(|frame| (frame.name.clone(), frame.id))
+            .collect::<Vec<_>>();
+        for (name, id) in frames {
+            // No context installation chooses a realm: the native frame's
+            // actual id is the abort target retained by this marker.
+            if self.state.parked_realm(id).is_none() {
+                return Err(ResidentError::CleanupOwnerMismatch);
+            }
+            self.abort_continuation(&name)?;
+        }
+        Ok(())
     }
 
     pub fn begin_ephemeral_private_execution(
@@ -5243,15 +5460,17 @@ where
     /// Retain the supplied host lease on each native frame parked by this
     /// operation. Exact frame retirement, realm closure, or native session
     /// destruction releases it. The lease must not own this session or its
-    /// registry. Restore the prior selection even when the operation panics.
+    /// registry. Nested operations accumulate owners. Restore the prior
+    /// selection even when the operation panics.
     pub fn with_continuation_resource_owner<T>(
         &mut self,
         owner: ContinuationResourceOwner,
         operation: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let previous = self.continuation_resource_owner.replace(owner);
+        let previous = self.continuation_resource_owners.len();
+        self.continuation_resource_owners.push(owner);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(self)));
-        self.continuation_resource_owner = previous;
+        self.continuation_resource_owners.truncate(previous);
         match result {
             Ok(value) => value,
             Err(panic) => std::panic::resume_unwind(panic),
@@ -7223,7 +7442,7 @@ where
             Some("session")
         } else if execution.library != self.state.lib().compile_view_identity {
             Some("compile view")
-        } else if execution.final_intent.get().is_some() {
+        } else if execution.frozen_intent().is_some() {
             Some("final intent")
         } else if self.run_context.lexical_scope != scope {
             Some("lexical scope")
@@ -7729,7 +7948,7 @@ where
         write: &super::PendingHostValueWrite,
     ) -> Result<(), ResidentError> {
         self.settle_dropped_custody();
-        execution.ensure_open()?;
+        execution.admit_pending_host_retirement()?;
         self.prune_binding_metadata();
         if !self.state.has_lib() {
             return Err(SessionError::MissingDeclarationLibrary.into());
@@ -10515,6 +10734,7 @@ where
     /// exact parked entry before consuming it. Success confirms native frame
     /// abortion and that reconciliation/reaping ran; resource cleanup obligations
     /// remain with their owners. Refusals and native failures retain their errors.
+
     pub fn abort_continuation(&mut self, cont_id: &str) -> Result<(), ResidentError> {
         let Some(entry) = self.parked.iter().find(|entry| entry.name == cont_id) else {
             return Err(ResidentError::WrongContinuation {
@@ -10894,7 +11114,7 @@ where
             .and_then(|name| self.parked.iter().find(|entry| entry.name == name))
             .map(|entry| entry.resource_owners.clone())
             .unwrap_or_default();
-        if let Some(owner) = &self.continuation_resource_owner {
+        for owner in &self.continuation_resource_owners {
             if !resource_owners
                 .iter()
                 .any(|retained| Arc::ptr_eq(retained, owner))

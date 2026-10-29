@@ -93,8 +93,11 @@ struct ObservedBehavior {
 }
 
 impl KernelBehavior for ObservedBehavior {
-    fn abnormal_retirement(&self) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
-        self.inner.abnormal_retirement()
+    fn abnormal_retirement(
+        &self,
+        kernel: &KernelContext,
+    ) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
+        self.inner.abnormal_retirement(kernel)
     }
 
     fn observe_exit(&mut self, context: &KernelContext) {
@@ -1656,8 +1659,11 @@ struct ForcedRetirementBehavior {
 }
 
 impl KernelBehavior for ForcedRetirementBehavior {
-    fn abnormal_retirement(&self) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
-        self.inner.abnormal_retirement()
+    fn abnormal_retirement(
+        &self,
+        kernel: &KernelContext,
+    ) -> Box<dyn FnOnce(ActorRef, ActorTerminal) + Send> {
+        self.inner.abnormal_retirement(kernel)
     }
 
     fn observe_exit(&mut self, context: &KernelContext) {
