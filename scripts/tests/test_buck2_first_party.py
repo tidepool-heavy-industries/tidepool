@@ -2034,7 +2034,6 @@ source = "git+https://example.invalid/tokio-tungstenite?rev=aaaaaaaaaaaaaaaaaaaa
             'declaration_context::native_availability_tests::retained_template_capture_preserves_normalized_input_modes_with_broader_proof_custody': 'owned-resident'})
         self.assertNotIn('TIDEPOOL_TEST_TRACE_PROFILE', history['env'])
         for target in ('toolchain_source_proof_pairing_test', 'toolchain_accepted_join_custody_test',
-                       'toolchain_catalog_captured_inputs_test', 'toolchain_linked_entry_reopen_test',
                        'toolchain_retained_entry_refusal_test'):
             native = self.rule('tidepool/toolchain', target, 'tidepool_rust_test_cases')
             self.assertEqual(native['expected_count'], 6 if target == 'toolchain_source_proof_pairing_test' else 1)
@@ -2053,11 +2052,6 @@ source = "git+https://example.invalid/tokio-tungstenite?rev=aaaaaaaaaaaaaaaaaaaa
             for loader in ('LD_LIBRARY_PATH', 'TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES'):
                 self.assertNotIn(loader, native.get('env', {}))
                 self.assertNotIn(loader, native['resource_env'])
-        for target in ('toolchain_borrowed_native_recapture_test', 'toolchain_native_original_recapture_test'):
-            observed = self.rule('tidepool/toolchain', target, 'tidepool_rust_test_cases')
-            self.assertNotIn('case_compiler_modes', observed)
-            self.assertEqual(observed['resource_env']['TIDEPOOL_COMPILER_DEPLOYMENT'],
-                             '$(location //build/package:compiler_deployment)')
         reference = self.rule("tidepool/toolchain", "toolchain_world_reference_history_test",
                               "tidepool_rust_test_cases")
         self.assertEqual(reference['env']['TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES'], '0')

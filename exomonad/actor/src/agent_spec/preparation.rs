@@ -75,7 +75,6 @@ impl ToolsetAcquisition {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct InstallerRecipe {
     /// Workspace programs retain their exact issuer for in-memory coalescing.
-    /// Build-owned programs have no workspace source authority.
     #[serde(skip)]
     pub(crate) source_authority: Option<[u8; 32]>,
     pub(crate) source_revision: String,

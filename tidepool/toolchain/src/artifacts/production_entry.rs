@@ -848,7 +848,6 @@ fn inventory(root: &Path) -> Result<BTreeMap<PathBuf, String>, CompileError> {
 #[cfg(test)]
 mod source_selection_tests {
     use super::*;
-    use crate::certified_products::ProductOrigin;
     use proptest::prelude::*;
     use proptest::test_runner::FileFailurePersistence;
 

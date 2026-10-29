@@ -27,8 +27,8 @@ pub(crate) fn source_identity() -> Result<String, tidepool_toolchain::cache::Sou
     ))
 }
 
-/// Resolve a run's library roots, retaining a configured deployment's final
-/// source paths. A dev build refuses source bytes changed after its build.
+/// Resolve a run's selected library pair or this binary's embedded sources.
+/// A dev build refuses source bytes changed after its build.
 pub(crate) fn runtime_source_roots() -> Result<[PathBuf; 2], Box<dyn std::error::Error>> {
     let roots = match std::env::var_os(tidepool_toolchain::toolchain::ENV_PRELUDE_DIR) {
         Some(stdlib) => selected_runtime_source_roots(PathBuf::from(stdlib))?,

@@ -285,34 +285,6 @@ def fields_for(component, roster, package_name, workspace_sources=None):
     return roots, srcs, packages, dependencies, flags
 
 
-def native_catalog_cohort(roster, workspace_sources=None):
-    """Project runtime source owners; compiler closure owns emitted inventory."""
-    selected = {}
-    components = set()
-    for component in roster.values():
-        for module in component.modules:
-            path, target = source(module, component.source_dirs, workspace_sources)
-            if module in EFFECTS:
-                relative = "effects/" + path
-            elif module in PROTOCOL_MODULES:
-                relative = "lib/" + path
-            elif is_jev_core(module):
-                relative = "jev/core/" + path
-            elif target.startswith(("lib/", "actors/")):
-                relative = target
-            else:
-                continue
-            previous = selected.setdefault(module, relative)
-            if previous != relative:
-                raise ValueError(f"conflicting runtime source owners for {module}")
-            components.add(component.name)
-    if not selected:
-        raise ValueError("native catalog lacks declared runtime source owners")
-    for module in EFFECTS:
-        selected[module] = "effects/" + module.replace(".", "/") + ".hs"
-    return {"components": sorted(components), "modules": dict(sorted(selected.items()))}
-
-
 def render(metadata=None):
     package_name, roster = normalized_components(read_metadata() if metadata is None else metadata)
     jev_sources = sorted({
@@ -332,10 +304,6 @@ def render(metadata=None):
              'load("//build/haskell:defs.bzl", "haskell_component_flags", "haskell_component_link_flags")', '',
              "JEV_SOURCE_PATHS = " + literal(jev_sources), '',
              "WORKSPACE_SOURCE_PATHS = " + literal(["source/" + path for path in workspace_sources]), '']
-    if "native-helper-contract" in roster:
-        lines += ["NATIVE_CATALOG_COHORT = " + literal(native_catalog_cohort(roster, workspace_sources)), '']
-    elif package_name == "tidepool-extract":
-        raise ValueError("native catalog requires its metadata-owned helper cohort")
     lines += ['def declare_haskell_components():']
     for component in roster.values():
         if component.tools and component.kind != ComponentKind.TEST_SUITE:

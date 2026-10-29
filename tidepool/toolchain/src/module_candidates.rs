@@ -512,8 +512,7 @@ struct Record {
     package_interfaces: Option<crate::certified_products::PackageInterfaceCustody>,
 }
 
-/// A deployment record carries the product decoded by its owning loader.
-/// Ordinary durable records still decode at candidate acquisition.
+/// Durable records decode their bounded product at candidate acquisition.
 enum CandidateRecord {
     Encoded(Record),
 }
