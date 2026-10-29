@@ -208,7 +208,7 @@ impl CapturedHostTransport {
                     .input
                     .iter()
                     .filter(|item| {
-                        item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == *call
+                        item.0["type"] == "function_call_output" && item.0["call_id"] == *call
                     })
                     .cloned()
                     .collect::<Vec<_>>();
@@ -229,14 +229,55 @@ impl CapturedHostTransport {
         let (response_id, items) = if path == "/root" {
             let round = self.root_round.fetch_add(1, Ordering::SeqCst) + 1;
             let items = match round {
-                1 => vec![harness::item::Item(json!({
-                    "type":"custom_tool_call", "call_id":"captured-scope-setup", "name":"haskell",
-                    "input":match self.scenario {
-                        HostedScenario::Captured(CapturedScenario::ShutdownAfterChildFailure | CapturedScenario::CoordinatorFailureAfterChildFailure) => format!("{}\n{}\n{}\n{}\ndisplay True", tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_checkpoint_scope_setup.hs"), tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_captured_group_setup.hs"), tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_shutdown_command_refusal.hs"), tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_shutdown_gate_setup.hs")),
-                        HostedScenario::LocalActorStartup | HostedScenario::Captured(CapturedScenario::Success | CapturedScenario::CancelWhileParked | CapturedScenario::FailureAfterReplies) => format!("{}\n{}\ndisplay True", tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_checkpoint_scope_setup.hs"), tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_captured_group_setup.hs")),
-                        HostedScenario::Captured(CapturedScenario::ConcurrentNominalJoin) => format!("{}\n{}\n{}", tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_checkpoint_scope_setup.hs"), tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_captured_group_setup.hs"), tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_nominal_join_setup.hs")),
-                    }
-                }))],
+                1 => vec![haskell_call(
+                    "captured-scope-setup",
+                    &match self.scenario {
+                        HostedScenario::Captured(
+                            CapturedScenario::ShutdownAfterChildFailure
+                            | CapturedScenario::CoordinatorFailureAfterChildFailure,
+                        ) => format!(
+                            "{}\n{}\n{}\n{}\ndisplay True",
+                            tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/embedded_checkpoint_scope_setup.hs"
+                            ),
+                            tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/embedded_captured_group_setup.hs"
+                            ),
+                            tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/embedded_shutdown_command_refusal.hs"
+                            ),
+                            tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/embedded_shutdown_gate_setup.hs"
+                            )
+                        ),
+                        HostedScenario::LocalActorStartup
+                        | HostedScenario::Captured(
+                            CapturedScenario::Success
+                            | CapturedScenario::CancelWhileParked
+                            | CapturedScenario::FailureAfterReplies,
+                        ) => format!(
+                            "{}\n{}\ndisplay True",
+                            tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/embedded_checkpoint_scope_setup.hs"
+                            ),
+                            tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/embedded_captured_group_setup.hs"
+                            )
+                        ),
+                        HostedScenario::Captured(CapturedScenario::ConcurrentNominalJoin) => format!(
+                            "{}\n{}\n{}",
+                            tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/embedded_checkpoint_scope_setup.hs"
+                            ),
+                            tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/embedded_captured_group_setup.hs"
+                            ),
+                            tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/embedded_nominal_join_setup.hs"
+                            )
+                        ),
+                    },
+                )],
                 2 => {
                     *self.parent_prefix.lock() = Some(FrozenProviderPrefix::capture(&request));
                     self.setup_requested.notify_one();
@@ -366,16 +407,14 @@ impl CapturedHostTransport {
                             release.changed().await.unwrap();
                         }
                     }
-                    vec![harness::item::Item(json!({
-                        "type":"custom_tool_call", "call_id":format!("captured-child-{path}"),
-                        "name":"haskell", "input":match self.scenario {
+                    vec![haskell_call(&format!("captured-child-{path}"), &match self.scenario {
                             HostedScenario::Captured(CapturedScenario::ShutdownAfterChildFailure | CapturedScenario::CoordinatorFailureAfterChildFailure) if ordinal == 0 => "display (error \"HOSTED_INTENTIONAL_CHILD_FAILURE\" :: Int)".to_owned(),
                             HostedScenario::Captured(CapturedScenario::ShutdownAfterChildFailure | CapturedScenario::CoordinatorFailureAfterChildFailure) => tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_shutdown_parked_child.hs"),
                             HostedScenario::Captured(CapturedScenario::ConcurrentNominalJoin) => "respond (m2MakeReply sessionInput)".to_owned(),
                             HostedScenario::Captured(CapturedScenario::FailureAfterReplies) if ordinal >= 2 => tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_captured_child_reuse_nominal.hs"),
                             _ => "respond capturedGetter".to_owned(),
                         }
-                    }))]
+                    )]
                 }
                 2 if self.scenario
                     == HostedScenario::Captured(CapturedScenario::FailureAfterReplies)
@@ -385,10 +424,10 @@ impl CapturedHostTransport {
                     while !*failed.borrow_and_update() {
                         failed.changed().await.unwrap();
                     }
-                    vec![harness::item::Item(json!({
-                        "type":"custom_tool_call", "call_id":format!("captured-child-after-failure-{path}"),
-                        "name":"haskell", "input":"display (show (capturedValue, capturedGetter))"
-                    }))]
+                    vec![haskell_call(
+                        &format!("captured-child-after-failure-{path}"),
+                        "display (show (capturedValue, capturedGetter))",
+                    )]
                 }
                 3 if self.scenario
                     == HostedScenario::Captured(CapturedScenario::FailureAfterReplies)
@@ -437,7 +476,7 @@ impl CapturedHostTransport {
             (format!("captured-child-{path}-{round}"), items)
         };
         for item in &items {
-            if item.0["type"] == "custom_tool_call" {
+            if item.0["type"] == "function_call" {
                 let call_id = item.0["call_id"].as_str().unwrap().to_owned();
                 let operation = OperationId {
                     origin: origin.clone(),
@@ -581,7 +620,7 @@ fn retained_model_output(
         .expect("native output must have a model presentation");
     let item = harness::item::Item::tool_output(
         &operation.call,
-        harness::item::ToolKind::Custom,
+        harness::item::ToolKind::Function,
         &JobOutput::Completed(Ok(projected.clone())),
     );
     (projected, item)
@@ -625,8 +664,11 @@ async fn durable_output(
 ) {
     let expected_format = embedded_harness::native_output_format(output);
     let expected_terminal = harness::store::TerminalOutcome::from(output);
-    let mut expected =
-        harness::item::Item::tool_output(&operation.call, harness::item::ToolKind::Custom, output);
+    let mut expected = harness::item::Item::tool_output(
+        &operation.call,
+        harness::item::ToolKind::Function,
+        output,
+    );
     if expected_format != harness::provider::OutputFormat::LegacyOpaque {
         expected.0["output_format"] = serde_json::to_value(expected_format).unwrap();
     }
@@ -745,7 +787,7 @@ async fn embedded_operation(
                     .model_response
                     .items
                     .iter()
-                    .any(|item| item.0["type"] == "custom_tool_call"
+                    .any(|item| item.0["type"] == "function_call"
                         && item.0["name"] == "haskell"
                         && item.0["call_id"] == operation.call.0))
             .count(),
@@ -1541,7 +1583,7 @@ async fn captured_host_scenario(scenario: HostedScenario) {
                     .all(|effect| matches!(effect["disposition"].as_str(), Some("read" | "committed"))));
                 let cancelled_provider_item = harness::item::Item::tool_output(
                     &pending.call,
-                    harness::item::ToolKind::Custom,
+                    harness::item::ToolKind::Function,
                     &cancelled,
                 );
                 assert!(
@@ -2283,7 +2325,7 @@ impl PreflightTransport {
                         .input
                         .iter()
                         .filter(|item| {
-                            item.0["type"] == "custom_tool_call_output"
+                            item.0["type"] == "function_call_output"
                                 && item.0["call_id"] == operation.call.0
                         })
                         .collect::<Vec<_>>();
@@ -2603,7 +2645,7 @@ async fn admitted_cell_late_type_error_has_no_effect_or_publication_on_retry() {
                 .input
                 .iter()
                 .filter(|item| {
-                    item.0["type"] == "custom_tool_call_output"
+                    item.0["type"] == "function_call_output"
                         && item.0["call_id"] == operation.call.0
                 })
                 .cloned()
