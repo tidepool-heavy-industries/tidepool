@@ -11,9 +11,9 @@ No live provider credentials are used.
 | Warm production cells | `actor_host::m1_host_tests::warm_cell_performance::production_engine_store_warm_display_cells_50` | Fifty source-backed displays across ten workloads through the production HTTP/Engine/Store host, exact original operations and exclusive daemon request attribution. |
 | Active cancellation | `actor_host::m1_host_tests::cancel_performance::production_engine_store_active_cancellation_50` | Fifty production interrupts of exact armed native Sleep calls, actual retained owner acknowledgment and separate durable output/round cleanup timings. |
 
-The frozen bundle descriptor owns the exact M2 case roster, count and per-case
-deadlines. Run that cohort through the [package qualification owner](../../../build/package/README.md);
-this guide describes the behaviors without duplicating its executable roster.
+The native test targets and counted runner own executable selections, resources
+and deadlines. This guide describes the M2 behaviors; it does not define an
+executable cohort or record their acceptance.
 
 M2 provider scenarios install the real embedded service, admitted model factory,
 conversation reader, Store and Scheduler before root admission. Only
@@ -73,9 +73,9 @@ parent cells, post-failure reader cells and checkpoint reuse. This semantic
 budget includes whole-cell compilation, validation and native attachment;
 it makes no speed claim. Typed child reply settlement keeps its 90-second
 budget, provider branch/read observations keep 120 seconds, and host readiness
-and termination keep 30 seconds. The descriptor applies a 600-second default
-outer watchdog and 900 seconds to unfinished-parent survival, nominal
-publication join, checkpoint release and the selected coding child. Optimized
+and termination keep 30 seconds. Select an explicit outer watchdog for each
+counted native run; the removed frozen descriptor no longer supplies M2 defaults.
+Optimized
 performance acceptance remains separate, including its one-second p95 and
 ten-second cold limits.
 
@@ -93,42 +93,31 @@ it does not claim a scripted provider drove that call.
 
 ## Matched inputs and execution
 
-Build the current `//exomonad/host:exomonad_host_unit_tests` and its declared compiler,
-stdlib and browser resources in the admitted root Buck lane. Use the native
-no-Codex profile. Freeze the executable and all inputs before execution, retain
-source and harness revisions plus hashes, and preserve shared daemons.
+Configure the selected revision with `bash scripts/buck2-configure.sh --tests
+--browser` and use its admitted native test entrypoints. They retain the
+selected executable, declared compiler/source/browser resources, exact test
+names, expected count and watchdogs. Do not generate a deployment manifest from
+an ambient frontend or reuse a different executable's authority.
 
-Set absolute paths for the frozen `TIDEPOOL_EXTRACT`,
-`TIDEPOOL_EXTRACT_WORKER`, `TIDEPOOL_PRELUDE_DIR` and
-`TIDEPOOL_COMPILER_DEPLOYMENT`. Generate the deployment manifest with the
-selected frontend and worker; do not copy authority from a different pair:
+For the maintained single-case browser gate:
 
 ```sh
-"$TIDEPOOL_EXTRACT" --compiler-deployment-manifest "$TIDEPOOL_COMPILER_DEPLOYMENT"
+swarm-build just test-native //exomonad/host:facade_browser_test
 ```
 
-Retain the manifest and set `TIDEPOOL_KEEP_TEST_LOGS=1`. M1 additionally needs
-`EXOMONAD_EMBEDDED_ASSET_ROOT`, `TIDEPOOL_BROWSER_NODE`,
-`TIDEPOOL_BROWSER_DRIVER`, and `PLAYWRIGHT_BROWSERS_PATH` from the same declared
-browser closure. M2 supplies its own minimal local HTTP assets.
+For individual M2 cases, discover the current owning libtest names with
+`swarm-build just test-list exomonad-host libraries`, then use
+`swarm-build just test-lib exomonad-host --ignored --exact FULL_NAME
+--expected-count 1` with the case's required compiler mode and timeout. Inspect
+the selected target's resource declarations before execution. Linking or listing
+a test does not establish a passing gate.
 
-Run the frozen cohorts through the descriptor owner, which supplies the exact
-roster, expected count, ignored status and per-case watchdogs to the bounded
-runner. The descriptor and command forms are documented in the
-[package guide](../../../build/package/README.md):
+The historical `qualification.py run --cohort m1/m2` commands are unavailable.
+The [package guide](../../../build/package/README.md) now describes local runtime
+inputs and compiler-service ownership, separately from native test execution.
 
-```sh
-python3 "$(dirname -- "$DESCRIPTOR")/qualification.py" run "$DESCRIPTOR" \
-  --cohort m1 --output "$M1_EVIDENCE"
-
-python3 "$(dirname -- "$DESCRIPTOR")/qualification.py" run "$DESCRIPTOR" \
-  --cohort m2 --output "$M2_EVIDENCE" --jobs 3 \
-  --delegated-service --service-slice "$ADMITTED_USER_SLICE"
-```
-
-Use an admitted user slice whose checked resource bounds fit the selected
-concurrency. A fresh live recursive delegation smoke is separate from this
-finite deterministic cohort. Retain its actual descendant relationships,
+A fresh live recursive delegation smoke is separate from these finite
+deterministic gates. Retain its actual descendant relationships,
 replies and cleanup evidence independently.
 
 Keep each test's actual outcome, nonzero executed count, elapsed boundaries and
@@ -148,7 +137,7 @@ Store. No provider response supplies a tool result.
 
 Set `TIDEPOOL_PERFORMANCE_COMPILER_TRACE` to the absolute retained JSONL path of
 the exclusively assigned owned daemon, alongside its bound
-`TIDEPOOL_EXTRACT_DAEMON_SOCKET` and the frozen compiler deployment inputs above.
+`TIDEPOOL_EXTRACT_DAEMON_SOCKET` and its matching declared compiler inputs.
 The trace must contain one actual matching boot. A test-only observer reads the
 existing client `compile_request` spans; an incremental byte cursor joins those
 exact digests to actual daemon completions. Foreign requests, missing or repeated
