@@ -51,6 +51,11 @@ printf '%s\\n' "$*" >> "$RECORD"
             buck = root / 'repo/scripts/buck2-run.sh'
             buck.write_text("""#!/usr/bin/env bash
 cd "$(dirname "$0")/.."
+for argument in "$@"; do
+  case "$argument" in
+    --compiler-mode|--delegated-service|--service-slice) exit 9 ;;
+  esac
+done
 while [[ $# -gt 0 ]]; do
   if [[ "$1" == --output-dir ]]; then
     mkdir "$2"

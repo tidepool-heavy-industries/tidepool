@@ -13,5 +13,4 @@ exec bash "$repo_root/scripts/buck2-run.sh" run --local-only -c remote.enabled=f
   --exact actor_admission_times_out_without_starting \
   --exact shared_clients_retain_queued_work_after_observer_disconnect \
   --exact successor_epoch_drains_live_process_before_issuing_new_work \
-  --expected-count 4 --ignored --jobs 1 --delegated-service \
-  --service-slice "${TIDEPOOL_TEST_SLICE:-app.slice}" --output-dir "$output"
+  --expected-count 4 --jobs 1 --output-dir "$output"
