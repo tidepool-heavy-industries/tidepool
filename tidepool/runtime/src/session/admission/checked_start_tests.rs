@@ -407,9 +407,7 @@ fn post_commit_completion_error_preserves_new_prefix_and_authored_progress() {
                 checked.checked_item(0).unwrap(),
                 |session, admission| {
                     session.adopt_checked_declaration(admission)?;
-                    session
-                        .state
-                        .reserve_checked_item_start(prefix, checked.checked_item(1).unwrap())
+                    session.admit_checked_item(prefix, checked.checked_item(1).unwrap())
                 },
             )
         })
@@ -418,14 +416,84 @@ fn post_commit_completion_error_preserves_new_prefix_and_authored_progress() {
     let next = sibling.snapshot();
     assert_eq!(next.compiler_prefix.next_item(), 1);
     assert!(
-        matches!(&sibling.state.lock().phase, CellPhase::Reserved(current) if Arc::ptr_eq(current, &newer.admission().ticket))
+        matches!(&sibling.state.lock().phase, CellPhase::Reserved(current) if Arc::ptr_eq(current, &newer.ticket))
     );
     assert!(matches!(
         execution.state.lock().authored,
         PrivateAuthoredProgram::Active { .. }
     ));
-    drop(newer);
-    assert_failed(&execution, &sibling, &next);
+    let outcome = fixture
+        .action(|session, report| run_value(session, newer, report))
+        .unwrap();
+    assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
+    assert!(matches!(sibling.state.lock().phase, CellPhase::Complete(_)));
+    assert!(matches!(
+        execution.state.lock().authored,
+        PrivateAuthoredProgram::Ready(_)
+    ));
+}
+
+fn assert_running_owner_handoff() {
+    use crate::session::world_cell_test_support::{
+        begin_state_fixture_execution, fixture_cell_recipe, plan_state_fixture_specification_for,
+        state_source_action,
+    };
+    let effects = TestEffectSurface::minimal(&[]).unwrap();
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let lib = SessionLib::open(
+        SessionId(20282),
+        root.path(),
+        ModuleEnv::standalone_default(),
+    )
+    .unwrap()
+    .with_validation_include(recipe.include.clone());
+    let mut session = PersistentSession::new(Some(lib), crate::DEFAULT_NURSERY_SIZE);
+    let public = session.mint_notebook_scope_with_lease(None).unwrap();
+    let execution = begin_state_fixture_execution(&mut session, &public, &recipe);
+    let specification = fixture_cell_recipe(
+        &recipe,
+        "runningAnswer <- pure (41 :: Int)",
+        &crate::session::SourceImports::new(),
+    );
+    let work = plan_state_fixture_specification_for(&mut session, execution.clone(), specification)
+        .unwrap();
+    let original = public.original_source().clone();
+    let prepared = original
+        .with_source_compiler_transaction(
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |owner, report| turn::prepare_cell_program_admitted(owner, work, report),
+        )
+        .unwrap();
+    assert_eq!(*prepared.close(), crate::CompilerTransactionClose::Clean);
+    let (checked, program) = turn::finish_cell_program_admitted(prepared).unwrap();
+    let prefix = session.begin_cell_program(program).unwrap().unwrap();
+    let running = state_source_action(&mut session, original, |session| {
+        let owner = session
+            .reserve_checked_item_start(prefix.clone(), checked.checked_item(0).unwrap())
+            .unwrap();
+        let native = prefix.cell_program().items()[0].native().unwrap().clone();
+        let running = prefix
+            .start(session, execution.private_scope(), native)
+            .unwrap();
+        drop(owner);
+        assert!(matches!(prefix.state.lock().phase, CellPhase::Running(_)));
+        assert!(matches!(
+            execution.state.lock().authored,
+            PrivateAuthoredProgram::Active { .. }
+        ));
+        running
+    });
+    let before = prefix.snapshot();
+    drop(running);
+    assert_failed(&execution, &prefix, &before);
 }
 
 #[test]
@@ -485,37 +553,7 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
         PrivateAuthoredProgram::Ready(_)
     ));
 
-    let (execution, prefix, checked, _cancellation) =
-        fixture.prepare("runningAnswer <- pure (41 :: Int)");
-    let sibling = prefix.clone();
-    let running = fixture
-        .action(|session, _| {
-            session.start_checked_item(
-                prefix,
-                checked.checked_item(0).unwrap(),
-                |session, admission| {
-                    let execution = admission.prefix().cell_program().items()[0]
-                        .native()
-                        .unwrap()
-                        .clone();
-                    admission.prefix().start(
-                        &session.state,
-                        session.run_context().lexical_scope,
-                        execution,
-                    )
-                },
-            )
-        })
-        .unwrap()
-        .unwrap();
-    assert!(matches!(sibling.state.lock().phase, CellPhase::Running(_)));
-    assert!(matches!(
-        execution.state.lock().authored,
-        PrivateAuthoredProgram::Active { .. }
-    ));
-    let before = sibling.snapshot();
-    drop(running);
-    assert_failed(&execution, &sibling, &before);
+    assert_running_owner_handoff();
 
     let (execution, prefix, checked, _cancellation) =
         fixture.prepare("answer <- do { putStrLn \"park\"; pure (42 :: Int) }");
