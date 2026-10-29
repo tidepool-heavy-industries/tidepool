@@ -327,7 +327,7 @@ import Tidepool.DependencyEvidence
   , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencyEvidence )
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
-  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, mergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
+  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, mergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), phaseHomeMetadata, CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
   , ExactInterfaceOperations, exactInterfaceOperations
   , readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaces, selectVerifiedValueInterfaces
   , CheckedValueImportAuthority, noCheckedValueImports, checkedValueImportAuthorityFromVerified
@@ -4767,11 +4767,12 @@ selectPhaseInterfaceInputs environment finalized authority available roots =
           home <- case Map.lookup (mkModuleName (snd owner)) (phaModuleHomes authority) of
             Just (PhaseInstalledOrdinaryHome selected) -> Right selected
             Just (PhaseAvailableOrdinaryHome selected) -> Right selected
-            Just (PhaseBootHome _) -> Left (InterfacePhaseHomeConflict owner)
+            Just (PhaseBootHome _) -> Left (InterfacePhaseHomeConflict owner (PhaseHomeBootConflict SelectPhaseDependencies))
             Nothing -> Left (InterfaceInputMissing owner)
           unless (mi_module (hm_iface home) == mkModule (stringToUnit (fst owner)) (mkModuleName (snd owner))
               && sameWorldCellHome (finalizedHomeModInfo product') home)
-            (Left (InterfacePhaseHomeConflict owner))
+            (Left (InterfacePhaseHomeConflict owner (PhaseHomeMetadataMismatch SelectPhaseDependencies
+              (phaseHomeMetadata (finalizedHomeModInfo product')) (phaseHomeMetadata home))))
           close (Set.insert owner seen) captures ((product',home):products)
             (homeInterfaceUsageOwners environment (hm_iface home) ++ pending)
       | otherwise = Left (InterfaceInputMissing owner)

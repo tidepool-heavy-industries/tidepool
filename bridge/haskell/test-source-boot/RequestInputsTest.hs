@@ -116,7 +116,7 @@ import Tidepool.DependencyEvidence
 import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifact(..), hydrateExactScope
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
   , generatedTypedSegmentRecipeWithImportRendering, hydratedExactInterfaces, hydratedInterfaceProduct
-  , hydratedExactEnvironment, bindHydratedInterfacePhase, InterfaceInputFailure(..))
+  , hydratedExactEnvironment, bindHydratedInterfacePhase, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), PhaseHomeMetadata(..))
 import Tidepool.DeclarationJoin (DeclarationExport(..), ExportIdentity(..), interfaceExports, encodeDeclarationExports, normalizeDeclarationExports)
 import Tidepool.ExactScope
   ( ExactScope, SourceSelectedOriginals(..), scopeManifestPath, scopeRequestSha256
@@ -3266,7 +3266,12 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     originalEnvironment
               refused <- try (bindHydratedInterfacePhase selectedPrefix crossed)
               case refused of
-                Left (InterfacePhaseHomeConflict ("main","CarriedFreshSource")) -> pure ()
+                Left (InterfacePhaseHomeConflict owner (PhaseHomeMetadataMismatch BindHydratedPhase expected present))
+                  | owner == ("main","CarriedFreshSource")
+                  , phaseHomeOwner expected == owner
+                  , phaseHomeOwner present == owner
+                  , phaseHomeSourceKind expected == phaseHomeSourceKind present
+                  , phaseHomeFingerprint expected /= phaseHomeFingerprint present -> pure ()
                 Left failure -> fail ("changed current dependency lost its typed conflict: " ++ show (failure :: InterfaceInputFailure))
                 Right _ -> fail "completed prefix accepted a genuine competing Bool dependency for FreshToken(Int)"
               hPutStrLn stderr "completed prefix crossed dependency: unchanged selected context accepted; genuine main:CarriedFreshSource.FreshToken(Bool) refused"

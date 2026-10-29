@@ -74,7 +74,7 @@ import Tidepool.ExactHydration (forkExactContext, freshExactContext, ExactIfaceA
   emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, selectHydratedInterfaceInputs, hydrateInterfaceInputsWithPrior, admitCheckedValueInterface,
   readVerifiedExactIfaceClosure, captureCompletedInterfaceInputs, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, checkCapturedSessionInterface,
   newOriginalInterfaceArtifactsWithSessionCaptures, serializeOriginalInterface,
-  InterfaceInputFailure(..))
+  InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..))
 import Tidepool.Session
   ( SessionModule(..), SessionModuleKind(..), Generation(..), sessionModuleString, sessionHiPath
   , mkThinSessionIface, writeSessionIface, injectSessionIfaceWithBindings
@@ -378,10 +378,12 @@ verifyCompletedInterfaceMerges libdir work environment = do
   decodedIdentity <- evaluate (hm_iface decodedHome) >>= makeStableName
   assert (decodedIdentity /= actualIdentity) "raw decoded input silently claimed a completed Session allocation"
   expectInterfaceFailure "retention replaced an independently decoded Session allocation"
-    (InterfacePhaseHomeConflict ("main",sessionModuleString selected))
+    (InterfacePhaseHomeConflict ("main",sessionModuleString selected)
+      (PhaseHomeSessionAllocationChanged RetainInstalledHomes False False))
     (retainInstalledInterfaceInputs (hydratedExactEnvironment decodedOwner) completed)
   expectInterfaceFailure "acquisition replaced an independently decoded Session allocation"
-    (InterfacePhaseHomeConflict ("main",sessionModuleString selected))
+    (InterfacePhaseHomeConflict ("main",sessionModuleString selected)
+      (PhaseHomeInterfaceAllocationChanged SelectPreKnotHome))
     (hydrateInterfaceInputs (hydratedExactEnvironment decodedOwner) completedCaptured)
   foreignEnvironment <- runGhc (Just libdir) getSession
   foreignRetain <- try (retainInstalledInterfaceInputs foreignEnvironment completed >> pure ())

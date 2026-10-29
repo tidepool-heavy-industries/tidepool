@@ -203,7 +203,7 @@ import Tidepool.ExactHydration
   , runExactInterfaceOperation, readCheckedValueImportAuthority, readExactIfaceArtifacts, hydrateExactScope
   , readVerifiedExactIfaceClosure, readVerifiedExactIfaceClosureWithCheckedValues
   , selectVerifiedExactInterfaces, selectVerifiedValueInterfaces, checkedValueImportAuthorityFromVerified
-  , selectCapturedInterfaceInputs, hydrateInterfaceInputs, hydratedClosureAsCapturedInputs, hydratedExactInputs, hydratedExactEnvironment, InterfaceInputFailure(..)
+  , selectCapturedInterfaceInputs, hydrateInterfaceInputs, hydratedClosureAsCapturedInputs, hydratedExactInputs, hydratedExactEnvironment, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..)
   , captureCompletedInterfaceInputs, emptyHydratedInterfaceClosure, hydratedInterfaceProduct
   , retainInstalledInterfaceInputs
   , captureProtectedTemplateImports, renderProtectedTemplateImports
@@ -6286,7 +6286,8 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
           unless (null [identifier | identifier <- typeEnvIds (md_types (hm_details substituted))
               , getOccString identifier == "x"]) $
             fail "details corruption control retained the captured value's semantic table"
-          requireFailure "retention accepted deliberately substituted Session details" (InterfacePhaseHomeConflict key)
+          requireFailure "retention accepted deliberately substituted Session details"
+            (InterfacePhaseHomeConflict key (PhaseHomeSessionAllocationChanged RetainInstalledHomes True False))
             (retainInstalledInterfaceInputs substitutedEnvironment closure)
           requireFailure "retention installed a missing capture" (InterfaceHydratedHomeMissing key)
             (retainInstalledInterfaceInputs absent closure)
@@ -6299,9 +6300,11 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
           unless (mi_iface_hash (mi_final_exts (hm_iface replacementHome))
               == mi_iface_hash (mi_final_exts (hm_iface captureHome))) $
             fail "reinjection control changed bytes instead of the compiler allocation"
-          requireFailure "retention accepted another same-hash capture allocation" (InterfacePhaseHomeConflict key)
+          requireFailure "retention accepted another same-hash capture allocation"
+            (InterfacePhaseHomeConflict key (PhaseHomeSessionAllocationChanged RetainInstalledHomes False False))
             (retainInstalledInterfaceInputs replacement closure)
-          requireFailure "generic acquisition replaced another captured allocation" (InterfacePhaseHomeConflict key)
+          requireFailure "generic acquisition replaced another captured allocation"
+            (InterfacePhaseHomeConflict key (PhaseHomeInterfaceAllocationChanged SelectPreKnotHome))
             (hydrateInterfaceInputs replacement completedInputs)
         refuse session = sourceFailureDiagnostics (native session) >>= \case
           Left diagnostics | any (\diagnostic -> sourceDiagnosticAt consumer "Bool" diagnostic
