@@ -11,7 +11,7 @@ use std::time::Duration;
 use exomonad_actor::ActorRef;
 use exomonad_actor::{Backend, Model, Reasoning};
 
-use exomonad_node::{TmuxLaunch, TmuxSession};
+use exomonad_node::{TmuxLaunch, TmuxPaneId, TmuxSession};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
@@ -192,6 +192,15 @@ pub enum HostCommandError {
     BootRefusal(#[from] HostBootRefusal),
     #[error("{0}")]
     StartupSettlement(#[source] Box<StartupSettlementFailure>),
+    #[error("startup observation lost for Host pane {pane:?}; host outcome is unknown")]
+    StartupObservationLost { pane: TmuxPaneId },
+    #[error("startup observation failed: {0}")]
+    StartupObservationFailed(#[source] Box<dyn std::error::Error>),
+    #[error("Host pane {pane:?} exited before becoming interactive (exit status {exit_status:?})")]
+    StartupHostExited {
+        pane: TmuxPaneId,
+        exit_status: Option<i32>,
+    },
     #[error("{0}")]
     Other(#[from] Box<dyn std::error::Error>),
 }
@@ -201,7 +210,10 @@ impl HostCommandError {
         match self {
             Self::BootRefusal(_) => HOST_BOOT_REFUSAL_EXIT,
             Self::StartupSettlement(failure) => failure.primary.exit_code(),
-            Self::Other(_) => 1,
+            Self::StartupObservationLost { .. }
+            | Self::StartupObservationFailed(_)
+            | Self::StartupHostExited { .. }
+            | Self::Other(_) => 1,
         }
     }
 
@@ -1459,7 +1471,7 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
         )
         .await);
     }
-    if let Err(error) = launch_host_window(
+    let host_pane = match launch_host_window(
         &coordinates,
         &run_root,
         &executable,
@@ -1471,24 +1483,36 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
     )
     .await
     {
-        return Err(
-            settle_startup_failure(&run_root, &coordinates, &compiler_service, error).await,
-        );
-    }
+        Ok(pane) => pane,
+        Err(error) => {
+            return Err(
+                settle_startup_failure(&run_root, &coordinates, &compiler_service, error).await,
+            );
+        }
+    };
     println!("log:    {}", log_path.display());
     println!(
         "compiler: {} (tmux window Compiler)",
         compiler_socket.display()
     );
 
-    let interactive = match wait_until_interactive(&tmux, &status_path, &run_id).await {
+    let interactive = match wait_until_interactive(
+        &tmux,
+        &host_pane,
+        &status_path,
+        &run_id,
+        1,
+        INTERACTIVE_START_TIMEOUT,
+    )
+    .await
+    {
         Ok(interactive) => interactive,
         Err(failure) => {
             return Err(settle_startup_failure(
                 &run_root,
                 &coordinates,
                 &compiler_service,
-                HostCommandError::other(failure),
+                failure,
             )
             .await);
         }
@@ -1646,7 +1670,7 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
             .await);
         }
     }
-    if let Err(error) = launch_host_window(
+    let host_pane = match launch_host_window(
         &coordinates,
         &run_root,
         &executable,
@@ -1658,25 +1682,26 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
     )
     .await
     {
-        return Err(
-            settle_startup_failure(&run_root, &coordinates, &compiler_service, error).await,
-        );
-    }
-    if let Err(error) = wait_until_interactive_generation(
+        Ok(pane) => pane,
+        Err(error) => {
+            return Err(
+                settle_startup_failure(&run_root, &coordinates, &compiler_service, error).await,
+            );
+        }
+    };
+    if let Err(error) = wait_until_interactive(
         &tmux,
+        &host_pane,
         &run_root.join("status.json"),
         run_id,
         minimum_generation,
+        INTERACTIVE_START_TIMEOUT,
     )
     .await
     {
-        return Err(settle_startup_failure(
-            &run_root,
-            &coordinates,
-            &compiler_service,
-            HostCommandError::other(error),
-        )
-        .await);
+        return Err(
+            settle_startup_failure(&run_root, &coordinates, &compiler_service, error).await,
+        );
     }
     Ok(())
 }
@@ -1690,7 +1715,7 @@ async fn launch_host_window(
     slice: &exomonad_node::systemd_slice::SystemdSlice,
     filesystem: &exomonad_node::systemd_slice::HostFilesystemPolicy,
     tmux: &TmuxSession,
-) -> Result<(), HostCommandError> {
+) -> Result<TmuxPaneId, HostCommandError> {
     let frozen = workspace::FrozenWorkspace::reopen(run_root).map_err(boot_refusal)?;
     let catalog = frozen
         .config()
@@ -1732,14 +1757,32 @@ async fn launch_host_window(
         environment,
         unset_environment,
     };
-    if tmux.exists().await.map_err(HostCommandError::other)? {
-        tmux.spawn_window(&launch)
-            .await
-            .map_err(HostCommandError::other)?;
+    let pane = if tmux.exists().await.map_err(HostCommandError::other)? {
+        tmux.spawn_window(&launch).await
     } else {
-        tmux.create(&launch)
+        tmux.create(&launch).await
+    }
+    .map_err(HostCommandError::other)?;
+    retain_startup_pane(tmux, &pane).await?;
+    Ok(pane)
+}
+
+async fn retain_startup_pane(
+    tmux: &TmuxSession,
+    pane: &TmuxPaneId,
+) -> Result<(), HostCommandError> {
+    if let Err(error) = tmux.retain_pane_on_exit(pane).await {
+        // The process can exit before retention is registered. A missing pane
+        // establishes lost observation, never a host exit status or boot refusal.
+        if tmux
+            .pane_status(pane)
             .await
-            .map_err(HostCommandError::other)?;
+            .map_err(|source| HostCommandError::StartupObservationFailed(source.into()))?
+            .is_none()
+        {
+            return Err(HostCommandError::StartupObservationLost { pane: pane.clone() });
+        }
+        return Err(HostCommandError::StartupObservationFailed(error.into()));
     }
     Ok(())
 }
@@ -2608,52 +2651,61 @@ async fn preflight(workspace: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
 async fn wait_until_interactive(
     tmux: &TmuxSession,
-    status_path: &Path,
-    run_id: &str,
-) -> Result<RunStatus, Box<dyn std::error::Error>> {
-    wait_until_interactive_generation(tmux, status_path, run_id, 1).await
-}
-
-async fn wait_until_interactive_generation(
-    tmux: &TmuxSession,
+    pane: &TmuxPaneId,
     status_path: &Path,
     run_id: &str,
     minimum_generation: u64,
-) -> Result<RunStatus, Box<dyn std::error::Error>> {
-    tokio::time::timeout(INTERACTIVE_START_TIMEOUT, async {
+    timeout: Duration,
+) -> Result<RunStatus, HostCommandError> {
+    tokio::time::timeout(timeout, async {
         loop {
-            if let Ok(bytes) = tokio::fs::read(status_path).await {
-                let status = decode_run_status(&bytes)?;
-                if status.run_id == run_id && status.host_generation >= minimum_generation {
-                    match &status.phase {
-                        RunPhase::AwaitingBinding { .. }
-                        | RunPhase::Ready { .. }
-                        | RunPhase::EmbeddedReady { .. } => return Ok(status),
-                        RunPhase::Failed { error } => {
-                            return Err(runtime_error(format!("Exomonad host failed: {error}")));
+            let observed = tmux
+                .pane_status(pane)
+                .await
+                .map_err(|source| HostCommandError::StartupObservationFailed(source.into()))?
+                .ok_or_else(|| HostCommandError::StartupObservationLost { pane: pane.clone() })?;
+            if observed.dead {
+                return Err(HostCommandError::StartupHostExited {
+                    pane: pane.clone(),
+                    exit_status: observed.exit_status,
+                });
+            }
+            match tokio::fs::read(status_path).await {
+                Ok(bytes) => {
+                    let status = decode_run_status(&bytes)
+                        .map_err(HostCommandError::StartupObservationFailed)?;
+                    if status.run_id == run_id && status.host_generation >= minimum_generation {
+                        match &status.phase {
+                            RunPhase::AwaitingBinding { .. }
+                            | RunPhase::Ready { .. }
+                            | RunPhase::EmbeddedReady { .. } => return Ok(status),
+                            RunPhase::Failed { error } => {
+                                return Err(HostCommandError::other(runtime_error(format!(
+                                    "Exomonad host failed: {error}"
+                                ))));
+                            }
+                            RunPhase::Exited => {
+                                return Err(HostCommandError::other(runtime_error(
+                                    "Exomonad host exited before becoming interactive",
+                                )));
+                            }
+                            RunPhase::Starting | RunPhase::Recovering { .. } => {}
                         }
-                        RunPhase::Exited => {
-                            return Err(runtime_error(
-                                "Exomonad host exited before becoming interactive",
-                            ));
-                        }
-                        RunPhase::Starting | RunPhase::Recovering { .. } => {}
                     }
                 }
-            }
-            if !tmux.exists().await? {
-                return Err(runtime_error(
-                    "Exomonad tmux session exited before becoming interactive",
-                ));
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(HostCommandError::StartupObservationFailed(error.into()));
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
     .map_err(|_| {
-        runtime_error(format!(
-            "Exomonad did not become interactive within {INTERACTIVE_START_TIMEOUT:?}"
-        ))
+        HostCommandError::other(runtime_error(format!(
+            "Exomonad did not become interactive within {timeout:?}"
+        )))
     })?
 }
 
@@ -4668,6 +4720,342 @@ mod tests {
         assert!(!write_actor_observations(&path, "run-1", 1, Vec::new()).unwrap());
         assert!(write_coordination_failure(&path, "run-1", 1, None, &"stale host").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), retained);
+    }
+
+    struct StartupTmux {
+        socket: String,
+        session: TmuxSession,
+        directory: tempfile::TempDir,
+    }
+
+    impl Drop for StartupTmux {
+        fn drop(&mut self) {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "test owns this isolated tmux server"
+            )]
+            let _ = std::process::Command::new("tmux")
+                .args(["-L", &self.socket, "kill-server"])
+                .output();
+        }
+    }
+
+    impl StartupTmux {
+        async fn new() -> Self {
+            let socket = format!("exomonad-startup-{}", uuid::Uuid::new_v4().simple());
+            let session = TmuxSession::with_socket("startup", &socket).unwrap();
+            let fixture = Self {
+                socket,
+                session,
+                directory: tempfile::tempdir().unwrap(),
+            };
+            fixture
+                .session
+                .create(&fixture.launch("Compiler", "sleep 60"))
+                .await
+                .unwrap();
+            fixture
+        }
+
+        fn launch(&self, name: &str, script: &str) -> TmuxLaunch {
+            TmuxLaunch {
+                window_name: name.into(),
+                cwd: self.directory.path().into(),
+                program: "sh".into(),
+                args: vec!["-c".into(), script.into()],
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            }
+        }
+
+        async fn host(&self, script: &str) -> TmuxPaneId {
+            let pane = self
+                .session
+                .spawn_window(&self.launch("Host", script))
+                .await
+                .unwrap();
+            retain_startup_pane(&self.session, &pane).await.unwrap();
+            pane
+        }
+
+        fn status(&self, run: &str, generation: u64, phase: RunPhase) -> PathBuf {
+            let path = self.directory.path().join("status.json");
+            write_status(
+                &path,
+                &RunStatus::new(
+                    run,
+                    self.directory.path(),
+                    "startup",
+                    test_agent_defaults(),
+                    phase,
+                )
+                .at_generation(generation),
+            )
+            .unwrap();
+            path
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_observer_detects_pregeneration_exit_with_compiler_alive() {
+        let fixture = StartupTmux::new().await;
+        let pane = fixture
+            .host("while [ ! -f exit-now ]; do sleep 0.01; done; exit 37")
+            .await;
+        std::fs::write(fixture.directory.path().join("exit-now"), b"").unwrap();
+        let started = tokio::time::Instant::now();
+        let failure = wait_until_interactive(
+            &fixture.session,
+            &pane,
+            &fixture.directory.path().join("status.json"),
+            "run-1",
+            1,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                failure,
+                HostCommandError::StartupHostExited {
+                    exit_status: Some(37),
+                    ..
+                }
+            ),
+            "{failure:?}"
+        );
+        assert_eq!(failure.exit_code(), 1);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(fixture.session.exists().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn startup_observer_lost_pane_does_not_claim_host_death() {
+        let fixture = StartupTmux::new().await;
+        let pane = fixture.host("sleep 60").await;
+        let neighbor = TmuxSession::with_socket("neighbor", &fixture.socket).unwrap();
+        let target = neighbor
+            .create(&fixture.launch("Neighbor", "sleep 60"))
+            .await
+            .unwrap();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test moves its exact pane between isolated sessions"
+        )]
+        let moved = tokio::process::Command::new("tmux")
+            .args([
+                "-L",
+                &fixture.socket,
+                "move-pane",
+                "-s",
+                pane.as_str(),
+                "-t",
+                target.as_str(),
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(moved.status.success(), "{:?}", moved);
+        assert!(!neighbor.pane_status(&pane).await.unwrap().unwrap().dead);
+        let path = fixture.status(
+            "run-1",
+            1,
+            RunPhase::Ready {
+                root_actor: ActorRef::first(exomonad_actor::ActorId(7)),
+                root_thread: "thread".into(),
+            },
+        );
+        let failure = wait_until_interactive(
+            &fixture.session,
+            &pane,
+            &path,
+            "run-1",
+            1,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(failure, HostCommandError::StartupObservationLost { .. }),
+            "{failure:?}"
+        );
+        assert_eq!(failure.exit_code(), 1);
+        assert!(!neighbor.pane_status(&pane).await.unwrap().unwrap().dead);
+    }
+
+    #[tokio::test]
+    async fn startup_observer_classifies_exit_before_retention_honestly() {
+        let fixture = StartupTmux::new().await;
+        let pane = fixture
+            .session
+            .spawn_window(&fixture.launch("Host", "exit 37"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while fixture.session.pane_status(&pane).await.unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let failure = retain_startup_pane(&fixture.session, &pane)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(failure, HostCommandError::StartupObservationLost { .. }),
+            "{failure:?}"
+        );
+        assert_eq!(failure.exit_code(), 1);
+        assert!(fixture.session.exists().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn startup_observer_fences_ready_and_failed_by_run_and_generation() {
+        let fixture = StartupTmux::new().await;
+        let pane = fixture.host("sleep 60").await;
+        let ready = RunPhase::Ready {
+            root_actor: ActorRef::first(exomonad_actor::ActorId(7)),
+            root_thread: "thread".into(),
+        };
+        for (run, generation) in [("run-1", 1), ("another-run", 2)] {
+            for phase in [
+                ready.clone(),
+                RunPhase::Failed {
+                    error: "stale failure".into(),
+                },
+            ] {
+                let path = fixture.status(run, generation, phase);
+                let failure = wait_until_interactive(
+                    &fixture.session,
+                    &pane,
+                    &path,
+                    "run-1",
+                    2,
+                    Duration::from_millis(150),
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    failure.to_string().contains("did not become interactive"),
+                    "{failure:?}"
+                );
+            }
+        }
+        let path = fixture.status("run-1", 2, ready.clone());
+        let observed = wait_until_interactive(
+            &fixture.session,
+            &pane,
+            &path,
+            "run-1",
+            2,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(observed.host_generation, 2);
+        assert_eq!(observed.phase, ready);
+        let path = fixture.status(
+            "run-1",
+            2,
+            RunPhase::Failed {
+                error: "matching failure".into(),
+            },
+        );
+        let failure = wait_until_interactive(
+            &fixture.session,
+            &pane,
+            &path,
+            "run-1",
+            2,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(failure.to_string().contains("matching failure"));
+    }
+
+    #[tokio::test]
+    async fn startup_observer_missing_status_waits_but_invalid_observation_fails() {
+        let fixture = StartupTmux::new().await;
+        let pane = fixture.host("sleep 60").await;
+        let path = fixture.directory.path().join("status.json");
+        let failure = wait_until_interactive(
+            &fixture.session,
+            &pane,
+            &path,
+            "run-1",
+            1,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert!(failure.to_string().contains("did not become interactive"));
+        for malformed in [false, true] {
+            if malformed {
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::write(&path, b"{}").unwrap();
+            } else {
+                std::fs::create_dir(&path).unwrap();
+            }
+            let failure = wait_until_interactive(
+                &fixture.session,
+                &pane,
+                &path,
+                "run-1",
+                1,
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(failure, HostCommandError::StartupObservationFailed(_)),
+                "{failure:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_observer_cleanup_refusal_retains_release_stage_and_compiler() {
+        let fixture = StartupTmux::new().await;
+        let root = fixture.directory.path();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let compiler = compiler_service::CompilerService::issue(root).unwrap();
+        let selection = std::fs::read(root.join("compiler-owner.json")).unwrap();
+        // An issued epoch whose lock is missing cannot prove physical release.
+        std::fs::write(
+            root.join("host-incarnation.json"),
+            br#"{"version":1,"last_incarnation":1}"#,
+        )
+        .unwrap();
+        fixture.status(&run_id, 0, RunPhase::Starting);
+        let coordinates = RunLaunchCoordinates {
+            version: RUN_LAUNCH_VERSION,
+            run_id,
+            workspace: root.into(),
+            session: "startup".into(),
+            agent: test_agent_defaults(),
+        };
+        let primary = HostCommandError::StartupObservationLost {
+            pane: TmuxPaneId::parse("%999999").unwrap(),
+        };
+        let failure = settle_startup_failure(root, &coordinates, &compiler, primary).await;
+        let HostCommandError::StartupSettlement(settlement) = failure else {
+            panic!("missing settlement")
+        };
+        assert!(matches!(
+            settlement.primary,
+            HostCommandError::StartupObservationLost { .. }
+        ));
+        assert_eq!(
+            settlement.cleanup.unwrap_err().stage,
+            RunCleanupStage::HostRelease
+        );
+        assert!(settlement.status_publication.is_none());
+        assert_eq!(
+            std::fs::read(root.join("compiler-owner.json")).unwrap(),
+            selection
+        );
+        assert!(fixture.session.exists().await.unwrap());
     }
 
     #[tokio::test]
