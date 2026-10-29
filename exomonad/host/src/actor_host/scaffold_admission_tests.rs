@@ -71,9 +71,8 @@ pub(super) fn prepared_scaffold(config: &mut super::ActorHostConfig) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the matched native prepared root entry and workspace bundle"]
+#[ignore = "requires the matched compiler and workspace bundle"]
 async fn prepared_scaffolded_agent_spec_and_context_fork_execute_originals() {
-    assert!(std::env::var_os("TIDEPOOL_PREPARED_ROOT_ENTRY").is_some());
     let files = tempfile::tempdir().unwrap();
     let settings = hosted_test_settings(&files, 2);
     let (provider, mut requests) = hosted_script_provider();

@@ -93,8 +93,6 @@ NATIVE_CHECK_TARGETS = [
     "//tidepool/repr:tidepool_repr",
     "//tidepool/repr:tidepool_repr_unit_tests_binary",
     "//tidepool/runtime:session_binary",
-    "//tidepool/runtime:tidepool-entry-source",
-    "//tidepool/runtime:tidepool-entry-source_unit_tests_binary",
     "//tidepool/runtime:tidepool_runtime",
     "//tidepool/runtime:tidepool_runtime_unit_tests",
     "//tidepool/toolchain:check_source_worker_binary",
@@ -102,8 +100,6 @@ NATIVE_CHECK_TARGETS = [
     "//tidepool/toolchain:prepared-fixture",
     "//tidepool/toolchain:prepared-fixture_unit_tests_binary",
     "//tidepool/toolchain:prepared_fixture_binary",
-    "//tidepool/toolchain:tidepool-module-package",
-    "//tidepool/toolchain:tidepool-module-package_unit_tests_binary",
     "//tidepool/toolchain:tidepool_toolchain",
     "//tidepool/toolchain:tidepool_toolchain_unit_tests_binary"
 ]
@@ -201,8 +197,6 @@ NATIVE_CHECK_SOURCES = [
     "//tidepool/repr:tidepool_repr_sources",
     "//tidepool/repr:tidepool_repr_unit_tests_sources",
     "//tidepool/runtime:session_sources",
-    "//tidepool/runtime:tidepool-entry-source_sources",
-    "//tidepool/runtime:tidepool-entry-source_unit_tests_sources",
     "//tidepool/runtime:tidepool_runtime_sources",
     "//tidepool/runtime:tidepool_runtime_unit_tests_sources",
     "//tidepool/toolchain:check_source_worker_sources",
@@ -210,8 +204,6 @@ NATIVE_CHECK_SOURCES = [
     "//tidepool/toolchain:prepared-fixture_sources",
     "//tidepool/toolchain:prepared-fixture_unit_tests_sources",
     "//tidepool/toolchain:prepared_fixture_sources",
-    "//tidepool/toolchain:tidepool-module-package_sources",
-    "//tidepool/toolchain:tidepool-module-package_unit_tests_sources",
     "//tidepool/toolchain:tidepool_toolchain_sources",
     "//tidepool/toolchain:tidepool_toolchain_unit_tests_sources"
 ]

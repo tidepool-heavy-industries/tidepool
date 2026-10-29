@@ -3480,12 +3480,10 @@ mod tests {
             serde_json::from_value(graph["prompts"]["directory"].clone()).unwrap();
         let retained_prompts = prompts.with_extension("retained");
         std::fs::rename(&prompts, &retained_prompts).unwrap();
-        for acquisition in [&acquisition, &builtin] {
-            assert!(matches!(
-                reload.restore_source_with_acquisition(reference, acquisition),
-                Err(exomonad_actor::SourceInspectionError::Unavailable(_))
-            ));
-        }
+        assert!(matches!(
+            reload.restore_source_with_acquisition(reference, &acquisition),
+            Err(exomonad_actor::SourceInspectionError::Unavailable(_))
+        ));
         std::fs::rename(retained_prompts, prompts).unwrap();
 
         // A missing descendant is reported by the manifest owner, rather than
@@ -3497,12 +3495,10 @@ mod tests {
             .unwrap();
         let missing_source = source_root.join("Missing.hs");
         std::os::unix::fs::symlink("absent-source", &missing_source).unwrap();
-        for acquisition in [&acquisition, &builtin] {
-            assert!(matches!(
-                reload.restore_source_with_acquisition(reference, acquisition),
-                Err(exomonad_actor::SourceInspectionError::Unreadable(_))
-            ));
-        }
+        assert!(matches!(
+            reload.restore_source_with_acquisition(reference, &acquisition),
+            Err(exomonad_actor::SourceInspectionError::Unreadable(_))
+        ));
         std::fs::remove_file(missing_source).unwrap();
         assert!(reload
             .restore_source_with_acquisition(reference, &acquisition)

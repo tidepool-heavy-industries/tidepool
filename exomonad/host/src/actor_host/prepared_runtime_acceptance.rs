@@ -406,22 +406,20 @@ impl Drop for Progress {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires exclusive matched compiler daemon and prepared root entry"]
+#[ignore = "requires exclusive matched compiler daemon; source preparation is included"]
 async fn production_prepared_toolset_one_child_executes_original_native_probe() {
     prepared_children_execute_original_native_probe(
         1,
-        true,
         super::hosted_test_context::HostedChildMachines::Shared,
     )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires exclusive matched compiler daemon and prepared root entry"]
+#[ignore = "requires exclusive matched compiler daemon; source preparation is included"]
 async fn production_prepared_toolset_twenty_children_execute_original_native_probe() {
     prepared_children_execute_original_native_probe(
         20,
-        true,
         super::hosted_test_context::HostedChildMachines::Shared,
     )
     .await;
@@ -432,7 +430,6 @@ async fn production_prepared_toolset_twenty_children_execute_original_native_pro
 async fn source_prepared_toolset_two_children_share_distinct_native_renderer_inputs() {
     prepared_children_execute_original_native_probe(
         2,
-        false,
         super::hosted_test_context::HostedChildMachines::Dedicated,
     )
     .await;
@@ -443,18 +440,16 @@ async fn source_prepared_toolset_two_children_share_distinct_native_renderer_inp
 async fn source_prepared_toolset_two_children_share_native_renderer_in_parent_machine() {
     prepared_children_execute_original_native_probe(
         2,
-        false,
         super::hosted_test_context::HostedChildMachines::Shared,
     )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires exclusive matched compiler daemon and prepared root entry"]
+#[ignore = "requires exclusive matched compiler daemon; source preparation is included"]
 async fn production_prepared_toolset_twenty_distinct_machines_execute_original_native_probe() {
     prepared_children_execute_original_native_probe(
         20,
-        true,
         super::hosted_test_context::HostedChildMachines::Dedicated,
     )
     .await;
@@ -490,15 +485,10 @@ fn activation_assignment(request: &harness::transport::ResponsesRequest) -> &str
 
 async fn prepared_children_execute_original_native_probe(
     expected_children: usize,
-    frozen_entry: bool,
     child_machines: super::hosted_test_context::HostedChildMachines,
 ) {
     let mut progress = Progress::new(expected_children);
     progress.report();
-    assert!(
-        !frozen_entry || std::env::var_os("TIDEPOOL_PREPARED_ROOT_ENTRY").is_some(),
-        "the campaign must select its matched bundle-owned fixed driver"
-    );
     let socket = std::path::PathBuf::from(
         std::env::var_os(tidepool_extract_cmd::DAEMON_SOCKET_ENV).expect("owned matched daemon"),
     );
@@ -591,8 +581,8 @@ async fn prepared_children_execute_original_native_probe(
             progress.preparation_requests_observed = state.requests.len();
         }
         progress.report();
-        let frozen = host.context.config.workspace_inputs.as_ref()
-            .expect("the actual host selected its completed workspace");
+        assert!(host.context.config.workspace_inputs.is_some(),
+            "the actual host selected its captured workspace");
         let root_installation = host.context.observer.installation(host.context.actor.identity()).await;
         let root_acquisition = root_installation.acquisition.as_ref()
             .expect("the source-prepared root retains its actual acquisition");

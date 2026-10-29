@@ -459,13 +459,7 @@
       }
     },
     "tidepool-runtime": {
-      "binaries": {
-        "tidepool-entry-source": {
-          "build": "//tidepool/runtime:tidepool-entry-source",
-          "test": "//tidepool/runtime:tidepool-entry-source_unit_tests",
-          "test_build": "//tidepool/runtime:tidepool-entry-source_unit_tests_binary"
-        }
-      },
+      "binaries": {},
       "directory": "tidepool/runtime",
       "integration": {
         "session": {
@@ -511,11 +505,6 @@
           "build": "//tidepool/toolchain:prepared-fixture",
           "test": "//tidepool/toolchain:prepared-fixture_unit_tests",
           "test_build": "//tidepool/toolchain:prepared-fixture_unit_tests_binary"
-        },
-        "tidepool-module-package": {
-          "build": "//tidepool/toolchain:tidepool-module-package",
-          "test": "//tidepool/toolchain:tidepool-module-package_unit_tests",
-          "test_build": "//tidepool/toolchain:tidepool-module-package_unit_tests_binary"
         }
       },
       "directory": "tidepool/toolchain",
