@@ -63,10 +63,17 @@ starting another command. The supervisor does not claim arbitrary service cleanu
 ### Test profiles and link inputs
 
 Ordinary `just test-lib`, `test-target`, `test-bin`, `test-native`, `quick` and
-`suite` commands explicitly select and report `fast-dev`. Use
-`just --set native_profile production test-lib PACKAGE --exact FULL_NAME --expected-count 1`
-for an optimized test, or pass `--profile production` before the command to
-`scripts/native-workflow.py`. The same Just variable selects the profile for
+`suite` commands explicitly select and report `fast-dev`. Select production
+through the owning family, for example:
+
+```sh
+swarm-build just --set native_profile production test-native \
+  //exomonad/actor:exomonad_actor_pure_tests \
+  --exact after_tool::tests::malformed_annotation_fields_are_refused --expected-count 1
+```
+
+Or pass `--profile production` before the command to `scripts/native-workflow.py`.
+The same Just variable selects the profile for
 `build`, `probe-opacity-check`, the script test recipes and `exomonad-build`;
 `just --set native_profile production build LABEL` requests an optimized build.
 Raw `buck2` commands select their configuration directly. Frozen qualification

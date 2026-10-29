@@ -15,15 +15,16 @@ providers, scheduling, resources, persistence, and argument parsing.
    Prepare and retain this revision's selected pinned Nix tools with
    `bash scripts/buck2-configure.sh --tests`, which publishes Buck configuration
    only after realizing and rooting its selected outputs. Include `--browser`
-   when building or testing the `exomonad-host` package or assembling a runtime bundle:
-   the host test target declares browser inputs even when the selected case
-   does not open a browser. A test filter does not narrow build dependencies. See
-   `docs/swarm-builds.md` for the source outputs, bind mount and resource
-   admission requirements.
-   `just test-lib PACKAGE --exact FULL_NAME --expected-count 1` runs one unit
-   test through its native counted runner. Compile-only target builds do not
-   establish execution evidence. `just verify` is a broad integration gate;
-   do not run it as a routine spot check.
+   when the selected target declares browser inputs. Rust test families own their
+   compiler, runtime resources and isolation; narrowing a selection does not change
+   those inputs. See `docs/swarm-builds.md` and `build/native-targets.json` for
+   declared families, build inputs, bind mounts and resource admission.
+   Use `just test-native` with the owning Rust family or selection alias, then
+   `--exact FULL_NAME --expected-count 1` for one case. Generic `test-lib`,
+   `test-target` and `test-bin` execution is supported only for a homogeneous
+   family; mixed binaries may be compiled or listed, but require a named family
+   to execute. Compile-only builds do not establish execution evidence.
+   `just verify` is a broad integration gate; do not run it as a routine spot check.
 4. To run it, follow `exomonad/docs/getting-started.md`: `exomonad new` creates a
    project workspace with a pinned shared-source submodule, while `exomonad init`
    captures source and starts a run. In this repository
@@ -444,21 +445,30 @@ reports evidence; it does not merge, prune, move branches or block pushes.
   exact pending command and unqualified status, preserving source and evidence.
   Use the smallest affected targets for feedback; reserve full bundle assembly
   and freezing for release qualification.
-- `just test-lib PACKAGE --exact FULL_NAME --expected-count N` selects unit
-  cases; `just test-target PACKAGE TARGET ...` selects an integration target.
-  `just test-bin PACKAGE BINARY ...` selects binary tests. `just test-list`
-  lists the owning libtest executable; listing and linking are not test passes.
-- `just test-native LABEL --pattern PATTERN` forwards arguments to a named
-  Haskell Tasty target. Native runners reject empty selection and preserve
-  declared compiler, source and runtime resources. Rust cases run in separate
-  bounded processes; Tasty selection runs only selected leaves, serially.
-- `build/native-targets.json` is generated from Cargo targets and the reviewed
-  module ownership walk. Cargo metadata owns package/target discovery;
-  `scripts/buck2-first-party.py` enforces integration registration. The source
-  walk establishes ownership, not a proof that a harness contains zero tests.
-  Actual libtest discovery owns execution counts. Empty harnesses remain
+- Run Rust cases through their canonical family or selection alias:
+  `just test-native LABEL --exact FULL_NAME --expected-count N`. Find the owner in
+  `build/native-targets.json`; for example, actor unit families are
+  `//exomonad/actor:exomonad_actor_pure_tests` and
+  `//exomonad/actor:exomonad_actor_owned_tests`. Generic `test-lib`, `test-target`
+  and `test-bin` execution refuses mixed binaries before Buck. `just test-list`
+  may list them, and `just build` may compile them; neither proves execution.
+- A selection alias only narrows its family. Exact selectors may narrow that
+  selection further, but cannot change its compiler, resources, isolation or
+  watchdog policy. The family includes its ignored members without caller
+  overrides. Measurements require deliberate selection; child support entrypoints
+  run only through their actual parent.
+- `just test-native LABEL --pattern PATTERN` selects a named Haskell Tasty target.
+  Native runners reject empty selection and preserve declared compiler, source
+  and runtime resources. Rust cases run in separate bounded processes; Tasty
+  selection runs selected leaves serially.
+- `scripts/buck2-first-party.py` generates `build/native-targets.json` from Cargo
+  targets and the reviewed family ownership map. Cargo owns package/target
+  discovery; actual libtest discovery verifies that every case belongs to exactly
+  one family and rejects stale or empty selections. Retain
+  `discovery/family-discovery.json` with executed reports. Empty harnesses remain
   compile-only and cannot be accepted as executed suites.
-- `just suite PACKAGE` runs its registered integration targets. `just check`
+- `just suite PACKAGE` and `just verify` enumerate ordinary canonical families
+  once and report omitted measurement/support families separately. `just check`
   compiles native consumers without executing tests. `just quick` selects the
   explicit engine unit packages; fixed fixture build actions may need GHC on
   a cold build. `just lint` uses declared formatting/Clippy inputs.
