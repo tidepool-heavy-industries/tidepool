@@ -1130,11 +1130,9 @@ mod tests {
                 assert_eq!(executed, confirmed && !refuses);
                 assert_eq!(result.is_ok(), confirmed && !refuses);
                 if !confirmed {
-                    assert!(
-                        result
-                            .unwrap_err()
-                            .is::<super::super::PreparationCleanupUnconfirmed<i32>>()
-                    );
+                    assert!(result
+                        .unwrap_err()
+                        .is::<super::super::PreparationCleanupUnconfirmed<i32>>());
                 }
             }
         }
@@ -1202,13 +1200,11 @@ mod tests {
             &selected,
         )
         .unwrap();
-        assert!(
-            prepared
-                .artifacts
-                .artifacts()
-                .targets
-                .contains_key(tidepool_runtime::session::PREPARED_SCAFFOLD_TARGET)
-        );
+        assert!(prepared
+            .artifacts
+            .artifacts()
+            .targets
+            .contains_key(tidepool_runtime::session::PREPARED_SCAFFOLD_TARGET));
         assert!(!prepared.artifacts.artifacts().warnings.has_io);
     }
 
@@ -1484,11 +1480,9 @@ mod tests {
             assert_eq!(driver.assertions.len(), expected);
             let cleanup = driver.shutdown_session().await.unwrap();
             assert!(!cleanup.is_empty());
-            assert!(
-                cleanup
-                    .iter()
-                    .all(exomonad_actor::ForestRootShutdown::is_confirmed)
-            );
+            assert!(cleanup
+                .iter()
+                .all(exomonad_actor::ForestRootShutdown::is_confirmed));
             assert!(driver.session.is_none());
             let outcome =
                 counted_check_outcome(&entry, execution, driver.assertions.len(), Ok(cleanup));

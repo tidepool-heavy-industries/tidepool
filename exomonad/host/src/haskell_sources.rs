@@ -32,14 +32,20 @@ pub(crate) fn source_identity() -> Result<String, tidepool_toolchain::cache::Sou
 pub(crate) fn runtime_source_roots() -> Result<[PathBuf; 2], Box<dyn std::error::Error>> {
     let roots = match std::env::var_os(tidepool_toolchain::toolchain::ENV_PRELUDE_DIR) {
         Some(stdlib) => selected_runtime_source_roots(PathBuf::from(stdlib))?,
-        None => [
-            tidepool::haskell_sources::ensure_embedded_stdlib()?,
-            ensure_builtin_exomonad_haskell()?,
-        ],
+        None => builtin_source_roots()?,
     };
     let expected = runtime_capture_identity(&roots)?;
     verify_runtime_capture(&roots, &expected)?;
     Ok(roots)
+}
+
+/// Embedded checks select this binary's library pair independently of runtime
+/// launch overrides. Development builds retain their build-matched source fallback.
+pub(crate) fn builtin_source_roots() -> Result<[PathBuf; 2], Box<dyn std::error::Error>> {
+    Ok([
+        tidepool::haskell_sources::ensure_embedded_stdlib()?,
+        ensure_builtin_exomonad_haskell()?,
+    ])
 }
 
 /// A selected runtime library owns both trees. Missing selected sources refuse

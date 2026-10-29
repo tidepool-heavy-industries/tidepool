@@ -1200,7 +1200,7 @@ pub async fn check_recipe(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let workspace = resolve_workspace(workspace)?;
     let scratch = tempfile::tempdir()?;
-    let selected = workspace::FrozenWorkspace::capture(&workspace, scratch.path())?;
+    let selected = workspace::FrozenWorkspace::capture_for_check(&workspace, scratch.path())?;
     let missing_effects = crate::actor_host::run_compiler_preparation(|settlement| {
         crate::actor_host::validate_workspace_program(&selected, scratch.path(), settlement)?;
         crate::actor_host::spec_effect_preflight(&selected, scratch.path(), settlement)

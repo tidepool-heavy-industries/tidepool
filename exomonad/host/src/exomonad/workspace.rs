@@ -101,6 +101,26 @@ pub struct FrozenWorkspace {
 impl FrozenWorkspace {
     /// Capture inputs for a new run. Existing selections are never replaced.
     pub(crate) fn capture(workspace: &Path, run_root: &Path) -> Result<Self> {
+        Self::capture_with_sources(
+            workspace,
+            run_root,
+            crate::haskell_sources::runtime_source_roots,
+        )
+    }
+
+    pub(crate) fn capture_for_check(workspace: &Path, run_root: &Path) -> Result<Self> {
+        Self::capture_with_sources(
+            workspace,
+            run_root,
+            crate::haskell_sources::builtin_source_roots,
+        )
+    }
+
+    fn capture_with_sources(
+        workspace: &Path,
+        run_root: &Path,
+        sources: impl FnOnce() -> Result<[PathBuf; 2]>,
+    ) -> Result<Self> {
         let directory = run_root.join("workspace");
         let manifest = directory.join("selection.json");
         match std::fs::symlink_metadata(&manifest) {
@@ -108,7 +128,7 @@ impl FrozenWorkspace {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        Self::capture_inputs(workspace, run_root)
+        Self::capture_inputs(workspace, run_root, sources()?)
     }
 
     /// Reopen only this run's retained inputs. Loss or corruption is a refusal;
@@ -257,7 +277,11 @@ impl FrozenWorkspace {
         Ok(frozen)
     }
 
-    fn capture_inputs(workspace: &Path, run_root: &Path) -> Result<Self> {
+    fn capture_inputs(
+        workspace: &Path,
+        run_root: &Path,
+        runtime_sources: [PathBuf; 2],
+    ) -> Result<Self> {
         let directory = run_root.join("workspace");
         let manifest = directory.join("selection.json");
         let (config, config_text) = super::read_project_config(workspace)?;
@@ -268,7 +292,6 @@ impl FrozenWorkspace {
         }
         let model_catalog = config.resolved_catalog()?;
         let base = workspace.join(".exomonad");
-        let runtime_sources = crate::haskell_sources::runtime_source_roots()?;
         let runtime_identity = crate::haskell_sources::runtime_capture_identity(&runtime_sources)?;
         std::fs::create_dir_all(&directory)?;
         let mut files = BTreeMap::new();
