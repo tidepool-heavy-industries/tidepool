@@ -2891,10 +2891,8 @@ const FORWARDED_ENV_NAMES: &[&str] = &[
     "XDG_CONFIG_HOME",
     "TIDEPOOL_COMPILE_CACHE_DIR",
     "TIDEPOOL_BUILD_PRODUCTS_DIR",
-    "TIDEPOOL_CONFIG_DIR",
     "EXOMONAD_INTERACTIVE_CODEX_BIN",
     "EXOMONAD_CODEX_CLOSURE",
-    "EXOMONAD_NIX_STORE_BIN",
     "EXOMONAD_NIX_OFFLINE",
     "CODEX_HOME",
     "CODEX_ROLLOUT_TRACE_ROOT",
@@ -2924,6 +2922,7 @@ fn deployment_environment_unsets(
         .iter()
         .copied()
         .chain(runtime_inputs::environment_names())
+        .chain(runtime_inputs::FORBIDDEN_OVERRIDES.iter().copied())
         .filter(|name| !environment.contains_key(*name))
         .map(str::to_owned)
         .collect()

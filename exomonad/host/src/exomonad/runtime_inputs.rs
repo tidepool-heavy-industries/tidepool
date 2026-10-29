@@ -8,6 +8,17 @@ use serde::Deserialize;
 
 pub(super) const RUNTIME_INPUTS_ENV: &str = "EXOMONAD_RUNTIME_INPUTS";
 
+pub(super) const FORBIDDEN_OVERRIDES: &[&str] = &[
+    "TIDEPOOL_CONFIG_DIR",
+    "TIDEPOOL_TOOLCHAIN_STAMP",
+    "TIDEPOOL_TOOLCHAIN_HANDSHAKE",
+    "TIDEPOOL_OWNED_COMPILER_SERVICE",
+    "TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "LD_AUDIT",
+];
+
 // The serialized names are process environment syntax, not open-ended launch
 // policy. Credentials remain with the provider's external credential owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, serde::Serialize)]
@@ -109,6 +120,8 @@ pub(super) enum RuntimeInputError {
     },
     #[error("runtime input owner returned an invalid launch projection: {0}")]
     InvalidProjection(&'static str),
+    #[error("retained runtime refuses ambient override {0}")]
+    AmbientOverride(&'static str),
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,12 +218,7 @@ impl RunRuntimeInputs {
         {
             return Err(RuntimeInputError::InvalidProjection("host executable"));
         }
-        for (key, value) in &self.environment {
-            if std::env::var(key.name()).ok().as_ref() != Some(value) {
-                return Err(RuntimeInputError::InvalidProjection(key.name()));
-            }
-        }
-        Ok(())
+        validate_environment(&self.environment, |name| std::env::var_os(name))
     }
 
     pub async fn retain(root: &Path) -> Result<Self, RuntimeInputError> {
@@ -302,6 +310,23 @@ impl RunRuntimeInputs {
         }
         Ok(result)
     }
+}
+
+fn validate_environment(
+    selected: &BTreeMap<RuntimeVariable, String>,
+    read: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<(), RuntimeInputError> {
+    for name in FORBIDDEN_OVERRIDES {
+        if read(name).is_some() {
+            return Err(RuntimeInputError::AmbientOverride(name));
+        }
+    }
+    for (key, value) in selected {
+        if read(key.name()).as_deref() != Some(std::ffi::OsStr::new(value)) {
+            return Err(RuntimeInputError::InvalidProjection(key.name()));
+        }
+    }
+    Ok(())
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, RuntimeInputError> {
@@ -428,5 +453,26 @@ mod tests {
             read_issuer(&path, RuntimeKind::Run),
             Err(RuntimeInputError::UnsupportedFormat(_))
         ));
+    }
+
+    #[test]
+    fn matching_selected_inputs_do_not_admit_ambient_authority_overrides() {
+        let selected = BTreeMap::from([(RuntimeVariable::Frontend, "/run/bin/compiler".into())]);
+        let matching = |key: &str| {
+            selected
+                .iter()
+                .find(|(k, _)| k.name() == key)
+                .map(|(_, value)| std::ffi::OsString::from(value))
+        };
+        assert!(validate_environment(&selected, matching).is_ok());
+        assert!(matches!(
+            validate_environment(&selected, |_| None),
+            Err(RuntimeInputError::InvalidProjection("TIDEPOOL_EXTRACT"))
+        ));
+        for name in FORBIDDEN_OVERRIDES {
+            assert!(matches!(validate_environment(&selected, |key| {
+                if key == *name { Some("override".into()) } else { matching(key) }
+            }), Err(RuntimeInputError::AmbientOverride(actual)) if actual == *name));
+        }
     }
 }
