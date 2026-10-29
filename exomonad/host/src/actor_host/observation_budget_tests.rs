@@ -433,9 +433,8 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
             assert_eq!(response["items"][0]["presentation"]["status"], if matches!(name, "wide" | "pruned" | "budgeted" | "late") { "published" } else { "failed" });
             let presentation = response["items"][0]["output"].as_str().unwrap();
             let bindings = response["items"][0]["installedBindings"].as_array().unwrap();
-            assert_eq!(bindings.len(), 1, "command observation retains its issued recovery binding: {response}");
-            let recovery_footer = format!("\nprivate bindings (discarded unless this cell publishes): {}", bindings[0].as_str().unwrap());
-            let authored = presentation.strip_suffix(&recovery_footer).expect("the recovery footer must name the issued binding");
+            assert!(bindings.is_empty(), "command observation must not install a HOST binding: {response}");
+            let authored = presentation;
             if name == "budgeted" {
                 assert!(presentation.len() <= 64 * 1024, "combined output exceeds the aggregate budget");
                 assert!(authored.starts_with('λ') && authored.contains('ω'),
@@ -449,7 +448,7 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
                 let projected = super::embedded_policy::project_workbench_model_output(
                     response.clone(), retry.context.as_ref().unwrap()).unwrap();
                 let output = projected["items"][0]["output"].as_str().unwrap();
-                assert_eq!(output.strip_suffix(&recovery_footer).expect("model output retains the same recovery footer"), format!("explicit handler output\n{}\nlate result retained", "λ".repeat(13000)),
+                assert_eq!(output, format!("explicit handler output\n{}\nlate result retained", "λ".repeat(13000)),
                     "automatic command presentation must not consume later explicit Console allowance");
                 assert!(projected["items"][0].get("value").is_none());
             } else {
