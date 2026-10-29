@@ -534,7 +534,7 @@ async fn production_harness_recursive_captured_helper_and_typed_replies() {
             );
             let root_prefix = transcript(&root);
             let root_operation = operation(host, &root, ROOT_CALL);
-            root.async_call(ROOT_CALL, ROOT);
+            root.concurrent_call(ROOT_CALL, ROOT);
             let root_wait = next(host, &mut requests, &mut pending, &root_path).await;
             unsettled(&root_wait, ROOT_CALL);
             let (child_actor, mut child) = next_descendant(
@@ -593,7 +593,7 @@ async fn production_harness_recursive_captured_helper_and_typed_replies() {
             );
             let child_prefix = transcript(&child);
             let child_operation = operation(host, &child, CHILD_CALL);
-            child.async_call(CHILD_CALL, CHILD);
+            child.concurrent_call(CHILD_CALL, CHILD);
             let child_wait = next(host, &mut requests, &mut pending, &child_path).await;
             unsettled(&child_wait, CHILD_CALL);
             let (grandchild_actor, mut grandchild) = next_descendant(
@@ -753,7 +753,7 @@ async fn production_harness_fresh_default_workspace_shell_and_typed_text_reply()
         let root = next(host, &mut requests, &mut pending, &root_path).await;
         assert_eq!(root.request.model, "gpt-6.1-sol");
         let operation = operation(host, &root, "fresh-default-request");
-        root.async_call("fresh-default-request", FRESH_REQUEST);
+        root.concurrent_call("fresh-default-request", FRESH_REQUEST);
         let root_wait = next(host, &mut requests, &mut pending, &root_path).await;
         unsettled(&root_wait, "fresh-default-request");
         let (child_actor, child) = next_descendant(
@@ -943,7 +943,7 @@ async fn production_review_tool_retains_request_scope_and_fresh_consumer() {
         child = next(host, &mut requests, &mut pending, &reviewer_path).await;
         assert_canonical_command_success(host, &restore_issuer, &restore_operation, &child);
         let operation = child.operation("review-fresh-consumer");
-        child.async_call("review-fresh-consumer", include_str!("fixtures/review_fresh_consumer.hs"));
+        child.concurrent_call("review-fresh-consumer", include_str!("fixtures/review_fresh_consumer.hs"));
         let child_wait = next(host, &mut requests, &mut pending, &reviewer_path).await;
         unsettled(&child_wait, "review-fresh-consumer");
         let (consumer_actor, consumer) = host.while_operation_succeeds(&operation,

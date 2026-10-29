@@ -11,14 +11,9 @@ pub(super) fn scripted_tool_call(
     call_id: &str,
     name: &str,
     input: harness::item::ToolInput,
-    _execution: harness::item::ToolExecution,
 ) -> harness::item::Item {
-    let arguments = match input {
-        harness::item::ToolInput::Custom(source) => serde_json::json!({"source": source}),
-        harness::item::ToolInput::Function(arguments) => arguments,
-        harness::item::ToolInput::InvalidFunction { .. } => {
-            panic!("use an explicit malformed fixture")
-        }
+    let harness::item::ToolInput::Function(arguments) = input else {
+        panic!("scripted calls require function arguments");
     };
     harness::item::Item(serde_json::json!({
         "type": "function_call", "call_id": call_id, "name": name,
@@ -26,16 +21,11 @@ pub(super) fn scripted_tool_call(
     }))
 }
 
-pub(super) fn haskell_call(
-    call_id: &str,
-    source: &str,
-    execution: harness::item::ToolExecution,
-) -> harness::item::Item {
+pub(super) fn haskell_call(call_id: &str, source: &str) -> harness::item::Item {
     scripted_tool_call(
         call_id,
         "haskell",
         harness::item::ToolInput::Function(serde_json::json!({"source": source})),
-        execution,
     )
 }
 
@@ -50,7 +40,6 @@ fn scripted_calls_use_direct_function_arguments_and_result_delivery() {
             "fixture-call",
             "probe",
             ToolInput::Function(arguments.clone()),
-            ToolExecution::Synchronous,
         );
         let roundtrip: Item = serde_json::from_slice(&serde_json::to_vec(&item).unwrap()).unwrap();
         let call = roundtrip.tool_call().unwrap().unwrap();
@@ -2196,19 +2185,14 @@ impl HostedScriptRound {
     }
 
     pub fn call(self, call_id: &str, source: &str) {
-        self.cell(call_id, source, harness::item::ToolExecution::Synchronous);
+        self.source_call(call_id, "haskell_sync", source);
     }
 
     pub fn sync_call_named(self, call_id: &str, name: &str, source: &str) {
-        self.custom_cell(
-            call_id,
-            name,
-            source,
-            harness::item::ToolExecution::Synchronous,
-        );
+        self.source_call(call_id, name, source);
     }
 
-    /// Submit ordered synchronous custom calls in one provider response.
+    /// Submit ordered notebook function calls in one provider response.
     pub fn sync_calls_named(self, calls: &[(&str, &str, &str)]) {
         assert!(!calls.is_empty());
         let mut ids = std::collections::HashSet::new();
@@ -2241,26 +2225,7 @@ impl HostedScriptRound {
         self.function(call_id, "haskell", serde_json::json!({"source":source}));
     }
 
-    pub fn async_call(self, call_id: &str, source: &str) {
-        self.concurrent_call(call_id, source);
-    }
-
-    fn cell(self, call_id: &str, source: &str, execution: harness::item::ToolExecution) {
-        use harness::item::ToolExecution;
-        let name = match execution {
-            ToolExecution::Synchronous => "haskell_sync",
-            ToolExecution::Asynchronous => "haskell",
-        };
-        self.custom_cell(call_id, name, source, execution);
-    }
-
-    fn custom_cell(
-        self,
-        call_id: &str,
-        name: &str,
-        source: &str,
-        _execution: harness::item::ToolExecution,
-    ) {
+    fn source_call(self, call_id: &str, name: &str, source: &str) {
         use harness::item::ToolExecution;
         self.assert_advertised(call_id, name, "function");
         let call = harness::item::Item(serde_json::json!({
@@ -4164,7 +4129,7 @@ mod tests {
             request_id: None,
             request_started_at: std::time::Instant::now(),
         }
-        .async_call("held-capture", "display True");
+        .concurrent_call("held-capture", "display True");
         let response = response.await.unwrap();
         let call = response.items[0].tool_call().unwrap().unwrap();
         assert_eq!(call.name, "haskell");

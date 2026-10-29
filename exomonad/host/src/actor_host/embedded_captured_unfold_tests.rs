@@ -7,7 +7,6 @@ use async_trait::async_trait;
 use futures_util::FutureExt;
 use harness::{
     engine::ResponsesTransport,
-    item::ToolExecution,
     model::{AgentPath, CallId, ConversationIdentity, OperationId, RequestId},
     transport::{ResponsesRequest, ResponsesTurn, TransportError, Usage},
     turn::JobOutput,
@@ -42,11 +41,7 @@ enum HostedScenario {
 }
 
 enum RootStep {
-    Tool {
-        call_id: String,
-        source: String,
-        mode: ToolExecution,
-    },
+    Tool { call_id: String, source: String },
     Finish,
 }
 
@@ -273,13 +268,6 @@ impl CapturedHostTransport {
                             PENDING_CALL
                         },
                         &source,
-                        if self.scenario
-                            == HostedScenario::Captured(CapturedScenario::ConcurrentNominalJoin)
-                        {
-                            ToolExecution::Asynchronous
-                        } else {
-                            ToolExecution::Synchronous
-                        },
                     )]
                 }
                 _ => match self
@@ -290,11 +278,7 @@ impl CapturedHostTransport {
                     .await
                     .expect("scripted root steps remain available")
                 {
-                    RootStep::Tool {
-                        call_id,
-                        source,
-                        mode,
-                    } => {
+                    RootStep::Tool { call_id, source } => {
                         if call_id == "captured-after-interrupt" {
                             assert!(
                                 request
@@ -304,7 +288,7 @@ impl CapturedHostTransport {
                                 "resumed root request must include its durable browser input"
                             );
                         }
-                        vec![haskell_call(&call_id, &source, mode)]
+                        vec![haskell_call(&call_id, &source)]
                     }
                     RootStep::Finish => vec![harness::item::Item(json!({
                         "type":"message", "role":"assistant", "phase":"final_answer",
@@ -888,7 +872,6 @@ async fn root_tool_call(
                     .send(RootStep::Tool {
                         call_id: call_id.into(),
                         source: source.into(),
-                        mode: ToolExecution::Synchronous,
                     })
                     .unwrap();
                 loop {
@@ -2215,7 +2198,7 @@ impl ResponsesTransport for PreflightTransport {
                     .insert(call.clone(), operation)
                     .is_none());
                 self.changed.send_modify(|revision| *revision += 1);
-                vec![haskell_call(&call, &source, ToolExecution::Synchronous)]
+                vec![haskell_call(&call, &source)]
             }
             PreflightStep::IncompleteResponse => {
                 return harness::transport::sse::ResponseAssembly::default()

@@ -125,7 +125,7 @@ mod tests {
                     .unwrap();
                 let observer = first.host_identity();
                 let operation = first.operation("observation-busy");
-                first.async_call("observation-busy", "sleep (seconds 300)");
+                first.concurrent_call("observation-busy", "sleep (seconds 300)");
                 let next = host
                     .context
                     .while_root_live(

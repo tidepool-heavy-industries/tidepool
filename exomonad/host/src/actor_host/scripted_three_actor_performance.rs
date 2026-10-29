@@ -562,7 +562,7 @@ async fn three_actor_capture(concurrent: bool) {
         let parent = OperationId { origin: round.origin(), request: root_head(host), call: CallId(PARENT_CALL.into()) };
         let phase = PhaseClock::begin();
         let scripted_response_hold_ns = round.scripted_response_hold_ns();
-        round.async_call(PARENT_CALL, CAPTURE);
+        round.concurrent_call(PARENT_CALL, CAPTURE);
         let successor = next_root(host, &mut requests, &mut pending).await;
         assert!(!successor.request.input.iter().any(|item| item.0["call_id"] == PARENT_CALL
             && item.0["type"] == "custom_tool_call_output"), "held child replies prevent parent completion");

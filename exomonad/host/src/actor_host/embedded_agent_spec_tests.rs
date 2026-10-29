@@ -555,7 +555,7 @@ async fn accepted_reply_resumes_after_parked_notebook_and_provider_completion() 
             let child = child_path(&host.context, child_node.actor);
             next_hosted_script_round(&mut requests, &mut pending, &child)
                 .await
-                .async_call(
+                .concurrent_call(
                     "deferred-sibling",
                     include_str!("fixtures/deferred_reply_sibling.hs"),
                 );
@@ -564,7 +564,7 @@ async fn accepted_reply_resumes_after_parked_notebook_and_provider_completion() 
                 .expect("actual notebook reaches Jev gate")
                 .unwrap();
             assert_eq!(held.request, "deferred-reply-sibling");
-            next_hosted_script_round(&mut requests, &mut pending, &child).await.async_call(
+            next_hosted_script_round(&mut requests, &mut pending, &child).await.concurrent_call(
                 "deferred-late-cell", include_str!("fixtures/deferred_reply_late.hs"));
             let late = tokio::time::timeout(COLD_DEBUG_CELL_SETTLEMENT_BUDGET, admitted.recv())
                 .await.expect("second actual notebook is admitted before reply").unwrap();
@@ -588,7 +588,7 @@ async fn accepted_reply_resumes_after_parked_notebook_and_provider_completion() 
                 .expect("parent parks on its typed child watch before reply");
             next_hosted_script_round(&mut requests, &mut pending, &child)
                 .await
-                .async_call("deferred-child-reply", "respond (\"first accepted failure\" :: Text)");
+                .concurrent_call("deferred-child-reply", "respond (\"first accepted failure\" :: Text)");
             let child_after = tokio::time::timeout(COLD_DEBUG_CELL_SETTLEMENT_BUDGET, async {
                 let mut waits = 0;
                 loop {
@@ -612,7 +612,7 @@ async fn accepted_reply_resumes_after_parked_notebook_and_provider_completion() 
             assert!(!node.active_requests.is_empty(), "accepted reply still owns its continuation");
             // A second reply is a later invocation, not replacement authority
             // for the accepted value. It waits behind the owned continuation.
-            child_after.async_call("deferred-second-reply", "respond (\"later success\" :: Text)");
+            child_after.concurrent_call("deferred-second-reply", "respond (\"later success\" :: Text)");
             let child_final = next_hosted_script_round(&mut requests, &mut pending, &child).await;
             child_final.finish();
             held.release.send(()).unwrap();

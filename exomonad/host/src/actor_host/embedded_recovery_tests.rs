@@ -147,8 +147,7 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                 vec![super::test_campaign::scripted_tool_call(
                     call,
                     "haskell",
-                    harness::item::ToolInput::Custom(source.into()),
-                    harness::item::ToolExecution::Synchronous,
+                    harness::item::ToolInput::Function(json!({"source":source})),
                 )]
             } else {
                 std::fs::write(self.root.join(format!("{}.settled", self.phase)), "settled")
@@ -222,8 +221,7 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                 Some((call, source)) => vec![super::test_campaign::scripted_tool_call(
                     call,
                     "haskell",
-                    harness::item::ToolInput::Custom(source.into()),
-                    harness::item::ToolExecution::Synchronous,
+                    harness::item::ToolInput::Function(json!({"source":source})),
                 )],
                 None => vec![harness::item::Item(
                     json!({"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"retained persona history"}]}),
