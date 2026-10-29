@@ -52,6 +52,10 @@ pub enum HostWorkCounter {
     InputFdSliceVisit,
     /// Physical graph entries examined or digest lookups attempted, including misses.
     MaterializationGraphVisit,
+    MaterializationCacheVisit,
+    MaterializationCacheEntryVisit,
+    TypeRowOwnerVisit,
+    TypeRowLookup,
     /// Distinct selected graph transports found during FD enumeration.
     /// Unrelated retained graphs are not included.
     InputFdSelectedGraphTransport,
@@ -107,6 +111,10 @@ impl HostWorkCounter {
         Self::InputFdSelectedRowVisit,
         Self::InputFdSliceVisit,
         Self::MaterializationGraphVisit,
+        Self::MaterializationCacheVisit,
+        Self::MaterializationCacheEntryVisit,
+        Self::TypeRowOwnerVisit,
+        Self::TypeRowLookup,
         Self::InputFdSelectedGraphTransport,
         Self::InputFdMetadataVisit,
         Self::InputFdExport,

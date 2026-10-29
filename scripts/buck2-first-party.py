@@ -2691,6 +2691,7 @@ tidepool_buildscript_run(
                 ("toolchain_world_historical_type_history_test", "compiler_world::answer_tests::genuine_historical_type_versions_remain_passive_custody"),
                 ("toolchain_world_produced_value_prefix_test", "artifacts::world_value_selection_tests::real_world_produced_value_prefix_preserves_closed_indexes_without_an_operand"),
                 ("toolchain_world_reference_history_test", "artifacts::world_value_selection_tests::real_world_reference_history_restores_same_owner_and_rejects_crossed_ready"),
+                ("toolchain_host_type_backing_test", "artifacts::world_value_selection_tests::real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer"),
                 ("toolchain_staged_world_first_demands_test", "artifacts::world_value_selection_tests::prior_source_home_links_bind_first_packagefree_and_packageful_targets"),
             ]:
                 world_inputs = compiler_service_test_inputs(

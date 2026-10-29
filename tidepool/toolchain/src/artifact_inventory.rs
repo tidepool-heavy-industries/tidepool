@@ -6774,6 +6774,12 @@ impl ViewLease {
             if !parents_visited && !visited.insert(id) {
                 continue;
             }
+            if !parents_visited {
+                crate::host_work::record_host_work(
+                    crate::host_work::HostWorkCounter::MaterializationCacheVisit,
+                    1,
+                );
+            }
             let source = self
                 .materialization_sources
                 .get(&id)
@@ -6797,6 +6803,10 @@ impl ViewLease {
                 pending.extend(source.parents.iter().rev().copied().map(|id| (id, false)));
                 continue;
             }
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::MaterializationCacheEntryVisit,
+                retained.len() as u64,
+            );
             for materialization in retained.values() {
                 if !materializations
                     .iter()
@@ -6810,7 +6820,7 @@ impl ViewLease {
     }
 
     fn collect_materializations(
-        self: &Arc<Self>,
+        &self,
         materializations: &mut Vec<
             Arc<crate::declaration_context::RetainedArtifactMaterialization>,
         >,
@@ -6819,6 +6829,10 @@ impl ViewLease {
         if !visited.insert(self.materialization.id()) {
             return Ok(());
         }
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::MaterializationCacheVisit,
+            1,
+        );
         let retained = self.lock_materialization()?;
         if !retained
             .keys()
@@ -6826,6 +6840,10 @@ impl ViewLease {
         {
             self.collect_inherited_materializations(materializations, visited)?;
         }
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::MaterializationCacheEntryVisit,
+            retained.len() as u64,
+        );
         for materialization in retained.values() {
             if !materializations
                 .iter()

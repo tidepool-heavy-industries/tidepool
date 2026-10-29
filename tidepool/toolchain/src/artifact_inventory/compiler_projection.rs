@@ -1682,6 +1682,7 @@ impl CheckedProgramExtension<'_> {
                     .map(|(binding, entry)| (incoming.artifacts.lease.as_ref(), *binding, entry))
             }),
             &new_offers,
+            Default::default(),
         )?;
         let artifacts = incoming
             .native_closures
@@ -2918,16 +2919,39 @@ impl ArtifactView {
     }
 
     /// Reuse the exact issued canonical rows and proof owners. This operation
-    /// adds no native roots, decisions, materialization inventory or new scope.
+    /// adds no native roots, decisions or new scope.
     fn append_type_interfaces<'a>(
         &self,
         additions: impl IntoIterator<Item = &'a (ArtifactView, ResolvedCompilerRole)>,
     ) -> Result<Self, CompileError> {
+        let additions = additions.into_iter().collect::<Vec<_>>();
+        let mut sources = BTreeMap::new();
+        let mut accepted = Vec::with_capacity(additions.len());
+        for (source, row) in &additions {
+            sources
+                .entry(source.lease.materialization.id())
+                .or_insert(source);
+            accepted.push(Arc::clone(&row.interface().1));
+        }
+        let mut physical = Vec::new();
+        let mut visited = BTreeSet::new();
+        for source in sources.into_values() {
+            source
+                .lease
+                .collect_materializations(&mut physical, &mut visited)?;
+        }
+        let fixed =
+            crate::declaration_context::RetainedArtifactMaterialization::capture_type_custody(
+                &physical, &accepted,
+            )?
+            .into_iter()
+            .collect();
         self.append_admitted_custody(
             additions.into_iter().map(|(source, row)| {
                 (source.lease.as_ref(), row.interface().0, &row.interface().1)
             }),
             &[],
+            fixed,
         )
     }
 
@@ -2938,6 +2962,7 @@ impl ArtifactView {
         &self,
         bindings: impl IntoIterator<Item = (&'a ViewLease, ArtifactBinding, &'a Arc<ArtifactEntry>)>,
         offers: &[IssuedNativeOffer],
+        fixed: imbl::Vector<Arc<crate::declaration_context::RetainedArtifactMaterialization>>,
     ) -> Result<Self, CompileError> {
         let mut selection = self.lease.selection.as_ref().clone();
         let mut payloads = self.lease.payloads.clone();
@@ -3038,9 +3063,6 @@ impl ArtifactView {
             self.lease.materialization.id(),
             self.lease.materialization.clone(),
         );
-        // New canonical rows carry their immutable bytes in the actual payload
-        // owners. An incoming view's unrelated cached physical files are not
-        // required to materialize those rows.
         let lease = Arc::new(ViewLease {
             admission_roots: self.lease.admission_roots.clone(),
             selection: Arc::new(selection),
@@ -3051,7 +3073,7 @@ impl ArtifactView {
             materialization: MaterializationSource {
                 cache: Arc::new(Mutex::new(BTreeMap::new())),
                 parents: materialization_parents.into_iter().collect(),
-                fixed: Default::default(),
+                fixed,
             },
         });
         // This existing cleanup also releases strong snapshot owners belonging
@@ -10494,6 +10516,168 @@ mod tests {
                 general.capture_graph_selection()
             );
             eprintln!("type projection wide issuer: groups={groups}, cold_ancestor_edges={birth_edges}, warm_ancestor_edges={warm_ancestry_edges}, work={work:?}, old_projection_graph_visits={}", oracle_after.graph_visits - oracle_before.graph_visits);
+        }
+    }
+
+    #[test]
+    fn type_append_detaches_keyed_rows_from_a_wide_warm_physical_issuer() {
+        use crate::host_work::{HostWorkCounter as Counter, HostWorkObservation};
+        let producer_bytes = b"warm TYPE backing producer";
+        let producer = CanonicalProducerIdentity::from_producer_bytes(producer_bytes).sha256();
+        let mut observed = None;
+        for width in [1, 32, 128] {
+            let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
+                Default::default(),
+            ));
+            let mut validation =
+                crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(operation);
+            let native = Arc::new(
+                ArtifactEntry::original(
+                    producer,
+                    crate::certified_products::fixture_finalized_product(
+                        crate::certified_products::tests::original_groups_fixture(
+                            "UnrelatedNative",
+                            (0..width).map(|ordinal| (ordinal, vec![])).collect(),
+                            1,
+                            &BTreeMap::new(),
+                        ),
+                        producer,
+                    ),
+                )
+                .unwrap(),
+            );
+            let required = Arc::new(ArtifactEntry::canonical(
+                crate::certified_products::fixture_module_interface(
+                    producer,
+                    "types",
+                    "Required",
+                    BTreeMap::new(),
+                ),
+            ));
+            let added = Arc::new(ArtifactEntry::canonical(
+                crate::certified_products::fixture_module_interface(
+                    producer,
+                    "types",
+                    "Added",
+                    BTreeMap::from([(
+                        ("types".into(), "Required".into()),
+                        required.descriptor.interface_sha256,
+                    )]),
+                ),
+            ));
+            let another = Arc::new(ArtifactEntry::canonical(
+                crate::certified_products::fixture_module_interface(
+                    producer, "types", "AnotherAdded", BTreeMap::from([(
+                        ("types".into(), "Required".into()), required.descriptor.interface_sha256,
+                    )]),
+                ),
+            ));
+            let mut entries = vec![native, required.clone(), added.clone(), another.clone()];
+            entries.extend((0..width).map(|index| {
+                Arc::new(ArtifactEntry::canonical(
+                    crate::certified_products::fixture_module_interface(
+                        producer,
+                        "unrelated",
+                        &format!("Physical{index}"),
+                        BTreeMap::new(),
+                    ),
+                ))
+            }));
+            let inventory = ArtifactInventory::default();
+            let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
+            let source = CompilerSourceSupport::from_selected_issuance(
+                projection.clone(),
+                inventory
+                    .admit_shared(&inventory.empty_view(), entries)
+                    .unwrap(),
+                &mut validation,
+            )
+            .unwrap();
+            let execution = Arc::new(
+                crate::declaration_context::ExactDeclarationContext::from_authenticated_interfaces(
+                    producer,
+                    source.artifacts(),
+                    projection,
+                )
+                .unwrap(),
+            );
+            let directory = tempfile::tempdir().unwrap();
+            let request = execution
+                .prepare_compilation(directory.path(), producer_bytes)
+                .unwrap();
+            let physical = execution
+                .artifact_view()
+                .retained_materialization(&execution.compiler_metadata_snapshot().unwrap())
+                .unwrap()
+                .unwrap();
+            assert!(physical.test_ownership_shape().1 >= width as usize + 4);
+            let projected = source
+                .selected_interfaces()
+                .unwrap()
+                .type_interfaces_for_owners(vec![added.descriptor.owner.clone()])
+                .unwrap();
+            let other_projected = source.selected_interfaces().unwrap()
+                .type_interfaces_for_owners(vec![another.descriptor.owner.clone()]).unwrap();
+            let baseline_inventory = ArtifactInventory::default();
+            let receiver = Arc::new(ArtifactEntry::original(producer,
+                crate::certified_products::fixture_finalized_product(
+                    crate::certified_products::tests::original_groups_fixture(
+                        "ReceiverNative", vec![(0, vec![])], 1, &BTreeMap::new(),
+                    ), producer,
+                )).unwrap());
+            let baseline_projection = CompilerInputProjection::from_issued_entries(&[receiver.clone()]).unwrap();
+            let baseline = CompilerSourceSupport::from_selected_issuance(
+                baseline_projection,
+                baseline_inventory.admit_shared(&baseline_inventory.empty_view(), vec![receiver]).unwrap(),
+                &mut validation,
+            ).unwrap();
+            assert!(!baseline.native_offers.is_empty());
+            let observation = HostWorkObservation::new();
+            let (changed, owners) = observation
+                .scope(|| baseline.with_type_interfaces(&[&projected, &other_projected], producer))
+                .unwrap();
+            assert_eq!(owners.len(), 3);
+            let work = observation.snapshot();
+            assert_eq!(work.get(Counter::TypeRowOwnerVisit), 1);
+            assert_eq!(work.get(Counter::TypeRowLookup), 3);
+            assert_eq!(work.get(Counter::ArtifactMetadataRowVisit), 0);
+            assert_eq!(work.get(Counter::CompilerMetadataSnapshot), 0);
+            let physical_work = (
+                work.get(Counter::MaterializationCacheVisit),
+                work.get(Counter::MaterializationCacheEntryVisit),
+                work.get(Counter::TypeRowOwnerVisit),
+                work.get(Counter::TypeRowLookup),
+            );
+            if let Some(expected) = observed {
+                assert_eq!(physical_work, expected);
+            }
+            observed = Some(physical_work);
+            assert_eq!(changed.artifacts.lease.materialization.fixed.len(), 1);
+            assert_eq!(
+                changed.artifacts.lease.materialization.fixed[0].test_ownership_shape(),
+                (1, 3)
+            );
+            assert_eq!(changed.artifacts.lease.materialization.parents.len(), 1);
+            assert!(Arc::ptr_eq(&baseline.native_offers, &changed.native_offers));
+            assert!(baseline
+                .native_availability
+                .same_recorded_facts(&changed.native_availability));
+            assert_eq!(
+                baseline.input_decisions.recorded_facts(),
+                changed.input_decisions.recorded_facts()
+            );
+            let weak = Arc::downgrade(&physical);
+            drop(physical);
+            drop(request);
+            drop(execution);
+            drop(projected);
+            drop(other_projected);
+            drop(source);
+            assert!(
+                weak.upgrade().is_none(),
+                "unrelated warm physical rows/groups are released"
+            );
+            eprintln!("warm TYPE physical width={width}, cache/owner/key work={physical_work:?}");
         }
     }
 

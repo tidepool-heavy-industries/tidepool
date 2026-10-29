@@ -1341,6 +1341,172 @@ fn real_world_reference_history_restores_same_owner_and_rejects_crossed_ready() 
 }
 
 #[test]
+#[ignore = "requires the declared rooted compiler service; toolchain_host_type_backing_test owns it"]
+fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer() {
+    let template = include_str!("../../tests/fixtures/world-native/CellTemplate.hs").replace(
+        "{{CELL_IMPORTS}}",
+        "import qualified Tidepool.Aeson.Value as Json\n{{CELL_IMPORTS}}",
+    );
+    let ((endpoint, world, source, prepared), admission) = settle(|| {
+        let (endpoint, world, source) = open_world_with_primary_and_module(
+            None,
+            b"module Module where\n",
+            Some(capture_declared_scaffold_sources()?),
+        )?;
+        let checked = prepare_checked_with_template(
+            &endpoint,
+            &world,
+            &source,
+            "let original = Json.Array [Json.Null, Json.Bool True]".into(),
+            None,
+            &[(901, "original")],
+            template.clone(),
+        )?;
+        Ok((
+            endpoint,
+            world,
+            source,
+            prepare_world_cell_program(checked)?,
+        ))
+    });
+    let original = prepared.seal(&admission).unwrap();
+    drop(prepared);
+    let prototype = crate::checked_cell::ExactHostBindingPrototype::from_checked(
+        original.items()[0].native().unwrap(),
+    )
+    .unwrap();
+    let directory = test_support::compiler_input_directory().unwrap();
+    let warmed = prototype
+        .type_interfaces()
+        .prepare_compilation(directory.path(), endpoint.identity().producer_bytes())
+        .unwrap();
+    let expected = warmed
+        .artifacts
+        .iter()
+        .map(|artifact| {
+            (
+                (
+                    artifact.interface.unit.clone(),
+                    artifact.interface.module.clone(),
+                ),
+                artifact.interface.path.clone(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert!(
+        expected.len() >= 2,
+        "the actual JsonValue prototype has nonempty HOME TYPE dependencies"
+    );
+    let mut interfaces = Vec::new();
+    for (generation, binding) in [(902, "hostFirst"), (903, "hostSecond")] {
+        let (interface, _) = settle(|| {
+            issue_host_binding_interface(
+                prototype.clone(),
+                [29; 32],
+                generation,
+                binding,
+                &[],
+                &mut |_| {},
+            )
+        });
+        let value = interface.value_interface_certificate();
+        assert_eq!(value.type_product().dependencies().len(), expected.len());
+        for dependency in value.type_product().dependencies().values() {
+            let owner = &dependency.entry().descriptor.owner;
+            let physical = dependency
+                .parts()
+                .unwrap()
+                .into_iter()
+                .find(|part| {
+                    part.kind
+                        == crate::declaration_context::original_inputs::OriginalInputKind::Interface
+                })
+                .unwrap();
+            assert_eq!(
+                &physical.path,
+                &expected[&(owner.unit.clone(), owner.module.clone())],
+                "actual host prepare/seal keeps the original physical TYPE input"
+            );
+        }
+        interfaces.push(interface);
+    }
+    assert_ne!(
+        interfaces[0]
+            .value_interface_certificate()
+            .type_product()
+            .leaf_binding(),
+        interfaces[1]
+            .value_interface_certificate()
+            .type_product()
+            .leaf_binding()
+    );
+    drop(warmed);
+    drop(original);
+    drop(prototype);
+    let interface = interfaces.remove(0);
+    let second_interface = interfaces.remove(0);
+    let owner = interface.value_interface_certificate().owner();
+    let symbol = tidepool_repr::execution_schema::SymbolIdentity {
+        unit: "main".into(),
+        module: owner.module_name(),
+        namespace: "value".into(),
+        occurrence: "hostFirst".into(),
+        record_parent: None,
+    };
+    let session_var = tidepool_repr::SessionVarId::from_extract(
+        tidepool_codegen::prepared_program::session_var_id(&owner.module_name(), "hostFirst"),
+    );
+    let second_owner = second_interface.value_interface_certificate().owner();
+    let second_symbol = tidepool_repr::execution_schema::SymbolIdentity {
+        unit: "main".into(),
+        module: second_owner.module_name(),
+        namespace: "value".into(),
+        occurrence: "hostSecond".into(),
+        record_parent: None,
+    };
+    let second_var = tidepool_repr::SessionVarId::from_extract(
+        tidepool_codegen::prepared_program::session_var_id(
+            &second_owner.module_name(),
+            "hostSecond",
+        ),
+    );
+    let (prepared, admission) = settle(|| {
+        let visible = world.with_visible_host_bindings(
+            0,
+            [
+                crate::compiler_world::CompilerWorldHostBinding::from_host_interface(
+                    "hostFirst",
+                    &symbol,
+                    session_var,
+                    1,
+                    interface.clone(),
+                ),
+                crate::compiler_world::CompilerWorldHostBinding::from_host_interface(
+                    "hostSecond",
+                    &second_symbol,
+                    second_var,
+                    1,
+                    second_interface.clone(),
+                ),
+            ],
+        )?;
+        let checked = prepare_checked_with_template(
+            &endpoint,
+            visible.world(),
+            &source,
+            "let observed = Json.Array [hostFirst, hostSecond]".into(),
+            None,
+            &[(904, "observed")],
+            template,
+        )?;
+        prepare_world_cell_program(checked)
+    });
+    let consumer = prepared.seal(&admission).unwrap();
+    assert_eq!(consumer.items().len(), 1);
+    assert!(consumer.items()[0].native().is_some());
+}
+
+#[test]
 #[ignore = "requires the declared rooted compiler service"]
 fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
     let mut ingress = Vec::new();

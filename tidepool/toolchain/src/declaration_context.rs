@@ -8079,7 +8079,13 @@ impl RetainedArtifactMaterialization {
         let mut observed = Vec::new();
         let mut visited = BTreeSet::new();
         for owner in owners {
-            owner.visit_owners(&mut visited, &mut |owner| observed.push(owner));
+            owner.visit_owners(&mut visited, &mut |owner| {
+                crate::host_work::record_host_work(
+                    crate::host_work::HostWorkCounter::TypeRowOwnerVisit,
+                    1,
+                );
+                observed.push(owner);
+            });
         }
         observed
     }
@@ -8089,10 +8095,10 @@ impl RetainedArtifactMaterialization {
         entry: &ArtifactEntry,
         require_value_issuer: bool,
     ) -> Result<Option<Arc<RetainedArtifactRow>>, CompileError> {
-        for row in owners
-            .iter()
-            .filter_map(|owner| owner.rows.get(&entry.descriptor.id))
-        {
+        for row in owners.iter().filter_map(|owner| {
+            crate::host_work::record_host_work(crate::host_work::HostWorkCounter::TypeRowLookup, 1);
+            owner.rows.get(&entry.descriptor.id)
+        }) {
             if require_value_issuer
                 && !matches!(&row.value_custody, ValueRowCustody::Private(issued) if issued.same_issued_facts(entry))
             {
@@ -8103,6 +8109,42 @@ impl RetainedArtifactMaterialization {
             }
         }
         Ok(None)
+    }
+
+    /// Detach only already owned physical rows for the accepted TYPE entries.
+    /// Cold entries remain unmaterialized; incoming caches confer no authority.
+    pub(crate) fn capture_type_custody(
+        owners: &[Arc<Self>],
+        entries: &[Arc<ArtifactEntry>],
+    ) -> Result<Option<Arc<Self>>, CompileError> {
+        let candidates = Self::type_row_owners(owners);
+        let mut rows = imbl::OrdMap::new();
+        for entry in entries {
+            crate::host_work::checkpoint()?;
+            let require_value_issuer = matches!(
+                &entry.payload,
+                ArtifactPayload::Interface(_, JoinedInterfaceRole::ValueInterface)
+            );
+            if let Some(row) = Self::borrow_type_row(&candidates, entry, require_value_issuer)? {
+                rows.insert(entry.descriptor.id, row);
+            }
+        }
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Self {
+            checked_value_product: None,
+            kind: MaterializationKind::Issued,
+            _directory: None,
+            _parents: Vec::new(),
+            rows,
+            package_rows: Default::default(),
+            groups: Default::default(),
+            execution_scope: None,
+            graph_paths: Arc::new(BTreeMap::new()),
+            #[cfg(test)]
+            payload_work: recovery_artifacts::RecoveryArtifactWork::default(),
+        })))
     }
 
     #[cfg(test)]
@@ -28283,6 +28325,197 @@ mod tests {
         let error = source.close_request(None, &conflicting).unwrap_err();
         assert!(
             matches!(error, CompileError::ArtifactInventory(error) if error.failure == ArtifactInventoryFailure::OwnerConflict { owner })
+        );
+    }
+
+    #[test]
+    fn host_type_append_reuses_warm_dependencies_and_releases_unselected_owners() {
+        for warm in [false, true] {
+            let (consumer, producer, rows, producer_owner, paths) = {
+                let (context, producer) = metadata_fixture();
+                let selected = context
+                    .compiler_source_support()
+                    .selected_interfaces()
+                    .unwrap();
+                let types = SelectedTypeInterfaces {
+                    support: selected
+                        .type_interfaces_for_owners(vec![
+                            identity("fixture", "Alpha"),
+                            identity("fixture", "Beta"),
+                        ])
+                        .unwrap(),
+                    producer: Sha256::digest(&producer).into(),
+                    identity: OnceLock::new(),
+                };
+                let directory = tempfile::tempdir().unwrap();
+                let prepared = warm.then(|| {
+                    types
+                        .prepare_compilation(directory.path(), &producer)
+                        .unwrap()
+                });
+                let producer_owner = prepared
+                    .as_ref()
+                    .map(|request| Arc::downgrade(&request.materialization));
+                let mut outputs = Vec::new();
+                for module in ["HostFirst", "HostSecond"] {
+                    let canonical = crate::certified_products::fixture_module_interface(
+                        types.producer,
+                        "fixture",
+                        module,
+                        BTreeMap::new(),
+                    );
+                    let certificate = Arc::new(
+                        CertifiedValueInterface::from_checked_compilation(
+                            types.producer,
+                            identity("fixture", module),
+                            canonical.interface_bytes().to_vec(),
+                            canonical.package_imports_bytes().to_vec(),
+                            vec![identity("fixture", "Alpha"), identity("fixture", "Beta")],
+                        )
+                        .unwrap(),
+                    );
+                    // Host offers prepare their prototype before sealing each
+                    // fresh interface through this same append/capture path.
+                    let extended = types
+                        .with_host_value_interfaces(&[certificate.clone()])
+                        .unwrap();
+                    let (product, interfaces) =
+                        RetainedArtifactMaterialization::capture_checked_value(
+                            extended.compiler_source_support(),
+                            CheckedValueRowSource::Fresh(&certificate),
+                        )
+                        .unwrap();
+                    assert_eq!(product.dependencies.len(), 2);
+                    if let Some(prepared) = &prepared {
+                        for (binding, dependency) in &product.dependencies {
+                            assert!(
+                                Arc::ptr_eq(
+                                    &prepared.materialization.rows[&binding.artifact],
+                                    &dependency.row,
+                                ),
+                                "warm dependencies retain their actual row handles"
+                            );
+                        }
+                    }
+                    assert!(product
+                        .leaf
+                        .row
+                        .matches_type_entry(product.leaf.entry())
+                        .unwrap());
+                    outputs.push((product, interfaces));
+                }
+                assert!(!Arc::ptr_eq(&outputs[0].0.leaf.row, &outputs[1].0.leaf.row));
+                let baseline = ExactDeclarationContext::new(&[], &[], vec![]).unwrap();
+                let inputs = outputs
+                    .iter()
+                    .map(|(_, types)| types.compiler_source_support())
+                    .collect::<Vec<_>>();
+                let (joined, owners) = baseline
+                    .compiler_source_support()
+                    .with_type_interfaces(&inputs, types.producer)
+                    .unwrap();
+                assert_eq!(
+                    owners.len(),
+                    4,
+                    "overlapping dependencies are accepted once"
+                );
+                let rows = outputs
+                    .iter()
+                    .map(|(product, _)| Arc::downgrade(&product.leaf.row))
+                    .chain(
+                        outputs[0]
+                            .0
+                            .dependencies
+                            .values()
+                            .map(|row| Arc::downgrade(&row.row)),
+                    )
+                    .collect::<Vec<_>>();
+                let paths = outputs
+                    .iter()
+                    .map(|(product, _)| product.leaf.row.interface.path.clone())
+                    .collect::<Vec<_>>();
+                let consumer = SelectedTypeInterfaces {
+                    support: joined,
+                    producer: types.producer,
+                    identity: OnceLock::new(),
+                };
+                (consumer, producer, rows, producer_owner, paths)
+            };
+            if let Some(owner) = producer_owner {
+                assert!(
+                    owner.upgrade().is_none(),
+                    "detached rows retain no producing materialization"
+                );
+            }
+            assert!(rows.iter().all(|row| row.upgrade().is_some()));
+            assert!(paths.iter().all(|path| path.is_file()));
+            let directory = tempfile::tempdir().unwrap();
+            let request = consumer
+                .prepare_compilation(directory.path(), &producer)
+                .unwrap();
+            assert_eq!(
+                request.materialization.payload_work.written_bytes, 0,
+                "the first consumer materialization reuses all selected physical rows"
+            );
+            request.validate_artifacts().unwrap();
+            drop(request);
+            drop(consumer);
+            assert!(rows.iter().all(|row| row.upgrade().is_none()));
+            assert!(paths.iter().all(|path| !path.exists()));
+        }
+    }
+
+    #[test]
+    fn type_custody_capture_is_cold_allocation_free_and_checks_value_issuer() {
+        let (context, producer) = metadata_fixture();
+        let selected = context
+            .compiler_source_support()
+            .selected_interfaces()
+            .unwrap();
+        let entry = selected.get(&identity("fixture", "Value")).unwrap().clone();
+        assert!(
+            RetainedArtifactMaterialization::capture_type_custody(&[], &[entry.clone()])
+                .unwrap()
+                .is_none()
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let request = context
+            .prepare_compilation(directory.path(), &producer)
+            .unwrap();
+        let owner = request.materialization.clone();
+        let retained = RetainedArtifactMaterialization::capture_type_custody(
+            std::slice::from_ref(&owner),
+            &[entry.clone()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(retained.test_ownership_shape(), (1, 1));
+        assert!(retained.groups.is_empty());
+        assert!(retained.package_rows.is_empty());
+        assert!(retained.graph_paths.is_empty());
+        assert!(retained.execution_scope.is_none());
+        assert!(Arc::ptr_eq(
+            &retained.rows[&entry.descriptor.id],
+            &owner.rows[&entry.descriptor.id]
+        ));
+        let ArtifactPayload::Interface(interface, role) = &entry.payload else {
+            panic!("value fixture")
+        };
+        let foreign = Arc::new(ArtifactEntry::interface(
+            interface.clone(),
+            *role,
+            entry.requirements.clone(),
+        ));
+        assert_eq!(entry.descriptor.id, foreign.descriptor.id);
+        assert!(!entry.same_issued_facts(&foreign));
+        assert!(
+            RetainedArtifactMaterialization::capture_type_custody(
+                std::slice::from_ref(&owner),
+                &[foreign],
+            )
+            .unwrap()
+            .is_none(),
+            "equal bytes cannot substitute another private value issuer"
         );
     }
 
