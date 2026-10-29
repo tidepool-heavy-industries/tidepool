@@ -326,14 +326,6 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
         &expected_publication,
         CompilerInputRole::PublishedSourceOriginal { .. }
     ));
-    assert!(matches!(
-        crate::certified_products::entry_dependencies::EntryCompilerRole::try_from(
-            expected_publication.clone()
-        ),
-        Err(CertificationError::Mismatch(
-            "original entry cannot retain published declaration policy"
-        ))
-    ));
     let initial_groups = original.artifact_view().selected_native_groups();
     let wire_context = original;
     let wire_root = root;

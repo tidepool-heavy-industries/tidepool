@@ -1856,24 +1856,6 @@ pub(crate) enum CandidateOrigin {
     Ordinary,
 }
 
-/// Ordinary cache policy retains exact ordered include roots.
-#[cfg(test)]
-pub(crate) fn select(
-    endpoint_identity: &[u8],
-    include: &[PathBuf],
-    scratch: &Path,
-) -> Option<CandidateSet> {
-    select_records(
-        endpoint_identity,
-        include,
-        scratch,
-        ordinary_records(endpoint_identity, include, false)?
-            .into_iter()
-            .map(|r| (r, CandidateOrigin::Ordinary))
-            .collect(),
-    )
-}
-
 /// Exact owners and planned generated modules are issued by the owning compile
 /// request after its context and checked values have been admitted.
 #[derive(Debug)]
@@ -5375,7 +5357,8 @@ pub(crate) mod tests {
         unsafe {
             std::env::set_var("TIDEPOOL_COMPILE_CACHE_DIR", root);
         }
-        select(b"endpoint", &[root.into()], scratch)
+        select_configured(b"endpoint", &[root.into()], scratch)
+            .expect("ordinary candidate selection should read the configured cache")
     }
 
     #[test]
