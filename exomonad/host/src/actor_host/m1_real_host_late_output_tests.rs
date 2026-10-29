@@ -105,18 +105,31 @@ impl ResponsesTransport for FinalCellTransport {
         prepared: harness::transport::PreparedProviderRequest,
     ) -> Result<ResponsesTurn, TransportError> {
         let request = prepared.request().clone();
-        if !request.tools_allowed.as_ref().is_some_and(Vec::is_empty)
-            && self.normal_rounds.fetch_add(1, Ordering::SeqCst) == 0
-        {
+        let normal_round = (!request.tools_allowed.as_ref().is_some_and(Vec::is_empty))
+            .then(|| self.normal_rounds.fetch_add(1, Ordering::SeqCst) + 1);
+        if normal_round == Some(1) {
             assert!(request.tools.iter().any(|tool| tool["name"] == "haskell"));
             return Ok(ResponsesTurn {
                 response_id: "m1-final-cell-start".into(),
                 items: vec![Item(json!({
                     "type":"function_call", "call_id":CELL_CALL_ID, "name":"haskell",
-                    "arguments":{"source":"_ <- do { sleep (seconds 3); display (40 + 2 :: Int) }"}
+                    "arguments":{"source":include_str!("fixtures/final_result_command_gate.hs")}
                 }))],
                 usage: Usage::default(),
             });
+        }
+        if normal_round == Some(2) {
+            let final_outputs = outputs(&request).collect::<Vec<_>>();
+            assert_eq!(
+                final_outputs.len(),
+                1,
+                "the first successor inference must already contain the final result"
+            );
+            assert!(
+                explicit_cell_display_matches(final_outputs[0], CELL_CALL_ID, "42"),
+                "the first successor lost the exact final result: {:?}",
+                final_outputs[0]
+            );
         }
         let (reply, response) = oneshot::channel();
         self.requests
@@ -139,13 +152,14 @@ async fn armed_operation(
     host: &HostedTestRuntime,
     target: &harness::embedding::HostIdentity,
 ) -> OperationId {
-    tokio::time::timeout(Duration::from_secs(180), async {
+    host.while_host_running(tokio::time::timeout(Duration::from_secs(180), async {
         loop {
             let claims = host
                 .runtime
                 .store()
                 .claims(&CallId(CELL_CALL_ID.into()))
                 .unwrap();
+            assert!(claims.len() <= 1, "no successor may inherit the unanswered operation");
             if let [claim] = claims.as_slice() {
                 let operation = claim.operation.clone();
                 let context = exomonad_tool::ToolInvocationContext {
@@ -155,11 +169,11 @@ async fn armed_operation(
                     call_id: CELL_CALL_ID.into(),
                     namespace: None,
                 };
-                if host
-                    .context
-                    .actor
-                    .hosted_workbench_waiting(&context)
-                    .is_some()
+                if let Some(output) = host.runtime.scheduler().output(&operation).await.unwrap() {
+                    panic!("resident operation settled before the command gate was released: {output:?}");
+                }
+                if host.context.config.workspace.join(".exomonad/state/final-result-ready").exists()
+                    && host.context.actor.hosted_workbench_waiting(&context).is_some()
                 {
                     assert_eq!(claim.state, ClaimState::Pending);
                     assert!(host
@@ -188,9 +202,10 @@ async fn armed_operation(
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    })
+    }))
     .await
-    .expect("resident Haskell must arm its actual Sleep before the final result")
+    .expect("the host remains live while the native command gate arms")
+    .expect("resident Haskell must arm its native command wait before the final result")
 }
 
 fn assert_retained_result(host: &HostedTestRuntime, operation: &OperationId) {
@@ -262,9 +277,19 @@ async fn real_host_retains_final_haskell_result_across_compaction() {
         requests,
         normal_rounds: AtomicUsize::new(0),
     });
-    let host = HostedTestRuntime::start(&settings, &transport)
-        .await
-        .expect("production embedded host should start");
+    let host = HostedTestRuntime::start_configured_with_command_resources(
+        &settings,
+        &transport,
+        exomonad_node::command_resources::CommandResourcePolicy {
+            general_bytes: 2 * exomonad_node::command_resources::GIB,
+            protected_bytes: 0,
+            swap_max_bytes: 0,
+            ..Default::default()
+        },
+        super::test_campaign::configure_command_path,
+    )
+    .await
+    .expect("production embedded host with admitted command resources should start");
     host.run_scenario(|host| {
         Box::pin(async move {
             let client = reqwest::Client::new();
@@ -285,6 +310,10 @@ async fn real_host_retains_final_haskell_result_across_compaction() {
                 .unwrap()
                 .to_owned();
             let target = browser_target(&host.context);
+            let state = host.context.config.workspace.join(".exomonad/state");
+            std::fs::create_dir_all(&state).unwrap();
+            let release = state.join("final-result-release");
+            assert!(!release.exists());
             submit_host_input(
                 &client,
                 host.address,
@@ -295,13 +324,12 @@ async fn real_host_retains_final_haskell_result_across_compaction() {
             )
             .await;
             let operation = armed_operation(host, &target).await;
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), receiver.recv())
-                    .await
-                    .is_err(),
-                "inference and compaction must wait for the final resident result"
-            );
-            let before_compaction = issued(&mut receiver).await;
+            assert!(!release.exists(), "the native command is still held");
+            std::fs::write(&release, "release").unwrap();
+            let before_compaction = host
+                .while_operation_succeeds(&operation, issued(&mut receiver))
+                .await
+                .expect("the command and resident cell succeed before successor inference");
             assert!(matches!(
                 host.runtime.scheduler().output(&operation).await.unwrap(),
                 Some(JobOutput::Completed(Ok(_)))
