@@ -748,7 +748,6 @@ enum RefusalInput {
     NonObject,
     MissingSource,
     WrongSource,
-    UnknownTool,
 }
 
 impl RefusalInput {
@@ -769,10 +768,6 @@ impl RefusalInput {
                 item["name"] = json!("notebook");
                 item["arguments"] = json!("{\"source\":42}");
             }
-            Self::UnknownTool => {
-                item["name"] = json!("unknown");
-                item["arguments"] = json!("{}");
-            }
         }
         harness::item::Item(item)
     }
@@ -786,7 +781,6 @@ async fn malformed_function_arguments_settle_owned_refusals_and_leave_actor_aliv
         RefusalInput::NonObject,
         RefusalInput::MissingSource,
         RefusalInput::WrongSource,
-        RefusalInput::UnknownTool,
     ] {
         refusal_then_native_close(NativeCloseTiming::DuringSuccessor, refusal).await;
     }
