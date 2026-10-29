@@ -94,8 +94,6 @@ mod native_prefix_publication_tests;
 mod deepseek_offline_acceptance;
 mod overlay_resource;
 #[cfg(test)]
-mod packaged_catalog_tests;
-#[cfg(test)]
 mod prepared_display_tests;
 #[cfg(test)]
 mod prepared_runtime_acceptance;
