@@ -286,9 +286,11 @@ Additional focused execution targets include:
 | `//bridge/haskell:planned_declaration` | Original declaration/interface authority suite |
 | `//bridge/haskell:source_boot_product_reuse` | SOURCE/boot product reuse and invalidation suite |
 
-Bundle process checks and executed acceptance belong to the central native
-qualification owner; see `build/package/README.md` for its frozen descriptor and
-report commands.
+The package owner supplies the local runtime and retained input contract; see
+`build/package/README.md` for its build, startup and verification commands.
+Builds, input-record checks and CLI entrypoint controls do not establish a live
+Persona workflow. Retain executed workflow and cleanup evidence for the exact
+source/profile/runtime selection; portable distribution remains deferred.
 
 Rust execution requirements belong to canonical test families declared by
 `scripts/buck2-first-party.py`. The generator emits each family's fixed compiler,
