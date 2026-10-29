@@ -15,14 +15,8 @@ fn dev_fallbacks() -> tidepool_toolchain::toolchain::StdlibFallbacks {
     }
 }
 
-/// Resolve the configured deployment's immutable stdlib, or the development
-/// overrides and embedded fallback when no catalog is configured.
+/// Resolve the selected source root or this binary's development/embedded fallback.
 pub fn ensure_stdlib() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if let Some(selection) = tidepool_toolchain::toolchain::configured_module_source_selection()? {
-        let root = selection.root(tidepool_toolchain::toolchain::NativeSourceRole::Stdlib);
-        verify_runtime_capture(&root)?;
-        return Ok(root);
-    }
     let fallbacks = tidepool_toolchain::toolchain::StdlibFallbacks {
         bundle: Some(ensure_builtin_stdlib()?),
         ..dev_fallbacks()
@@ -33,11 +27,6 @@ pub fn ensure_stdlib() -> Result<PathBuf, Box<dyn std::error::Error>> {
 /// Select this binary's immutable library independently of launch cwd and
 /// overrides, or validate the build-bound source tree in development mode.
 pub fn ensure_embedded_stdlib() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if let Some(selection) = tidepool_toolchain::toolchain::configured_module_source_selection()? {
-        let root = selection.root(tidepool_toolchain::toolchain::NativeSourceRole::Stdlib);
-        verify_runtime_capture(&root)?;
-        return Ok(root);
-    }
     let root = ensure_builtin_stdlib()?;
     verify_runtime_capture(&root)?;
     Ok(root)

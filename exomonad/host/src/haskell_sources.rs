@@ -30,13 +30,42 @@ pub(crate) fn source_identity() -> Result<String, tidepool_toolchain::cache::Sou
 /// Resolve a run's library roots, retaining a configured deployment's final
 /// source paths. A dev build refuses source bytes changed after its build.
 pub(crate) fn runtime_source_roots() -> Result<[PathBuf; 2], Box<dyn std::error::Error>> {
-    let roots = [
-        tidepool::haskell_sources::ensure_embedded_stdlib()?,
-        ensure_builtin_exomonad_haskell()?,
-    ];
+    let roots = match std::env::var_os(tidepool_toolchain::toolchain::ENV_PRELUDE_DIR) {
+        Some(stdlib) => selected_runtime_source_roots(PathBuf::from(stdlib))?,
+        None => [
+            tidepool::haskell_sources::ensure_embedded_stdlib()?,
+            ensure_builtin_exomonad_haskell()?,
+        ],
+    };
     let expected = runtime_capture_identity(&roots)?;
     verify_runtime_capture(&roots, &expected)?;
     Ok(roots)
+}
+
+/// A selected runtime library owns both trees. Missing selected sources refuse
+/// before any development checkout or embedded fallback can contribute bytes.
+fn selected_runtime_source_roots(
+    stdlib: PathBuf,
+) -> Result<[PathBuf; 2], Box<dyn std::error::Error>> {
+    if !tidepool_toolchain::toolchain::is_stdlib_root(&stdlib) {
+        return Err(format!(
+            "selected runtime stdlib is unavailable: {}",
+            stdlib.display()
+        )
+        .into());
+    }
+    let actors = stdlib
+        .parent()
+        .ok_or("selected runtime stdlib has no source parent")?
+        .join("actors");
+    if !is_actors_root(&actors) {
+        return Err(format!(
+            "selected runtime actors are unavailable: {}",
+            actors.display()
+        )
+        .into());
+    }
+    Ok([stdlib, actors])
 }
 
 /// The capture must compare its copied bytes with the binary's fixed dev
@@ -121,7 +150,8 @@ fn is_actors_root(dir: &Path) -> bool {
 /// embedded bundle when this build carries one, otherwise the checkout's
 /// `bridge/haskell/actors` located on disk.
 pub fn ensure_exomonad_haskell() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    ensure_builtin_exomonad_haskell()
+    let [_, actors] = runtime_source_roots()?;
+    Ok(actors)
 }
 
 fn ensure_builtin_exomonad_haskell() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -144,6 +174,43 @@ fn ensure_builtin_exomonad_haskell() -> Result<PathBuf, Box<dyn std::error::Erro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_runtime_pair_ignores_a_divergent_checkout_and_refuses_missing_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("selected");
+        let stdlib = selected.join("lib");
+        let actors = selected.join("actors");
+        std::fs::create_dir_all(stdlib.join("Tidepool")).unwrap();
+        std::fs::create_dir_all(actors.join("Tidepool")).unwrap();
+        std::fs::write(
+            stdlib.join("Tidepool/Prelude.hs"),
+            "module Tidepool.Prelude where\n",
+        )
+        .unwrap();
+        std::fs::write(
+            actors.join("Tidepool/Check.hs"),
+            "module Tidepool.Check where\n",
+        )
+        .unwrap();
+        let checkout = root.path().join("checkout");
+        let divergent = checkout.join("bridge/haskell/actors");
+        std::fs::create_dir_all(divergent.join("Tidepool")).unwrap();
+        std::fs::write(
+            divergent.join("Tidepool/Check.hs"),
+            "module Divergent where\n",
+        )
+        .unwrap();
+        assert_eq!(find_actors_from(&checkout), Some(divergent));
+        assert_eq!(
+            selected_runtime_source_roots(stdlib.clone()).unwrap(),
+            [stdlib.clone(), actors.clone()]
+        );
+        std::fs::remove_dir_all(actors).unwrap();
+        assert!(selected_runtime_source_roots(stdlib.clone()).is_err());
+        std::fs::remove_dir_all(stdlib.clone()).unwrap();
+        assert!(selected_runtime_source_roots(stdlib).is_err());
+    }
 
     #[test]
     fn find_actors_from_locates_bridge_haskell_actors_from_any_descendant() {
