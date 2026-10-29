@@ -1133,6 +1133,27 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
             self.assertNotIn(name, group["resource_env"])
         self.assertNotIn("case_compiler_modes", group)
 
+    def test_recipe_assertion_checks_use_rooted_compiler_owners(self):
+        result = self.generate("--package", "exomonad-host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        group = self.rule("exomonad/host", "facade_recipe_assertion_checks", "tidepool_rust_test_cases")
+        self.assertEqual(group["exact_tests"], [
+            "actor_host::recipe_checks::tests::configured_checks_require_counted_assertions_after_confirmed_cleanup",
+            "actor_host::recipe_checks::tests::recipe_preparation_uses_one_runtime_source_transaction",
+            "actor_host::recipe_checks::prepared_contract_tests::prepared_recipe_receipts_and_assertions_execute_all_eight_cases",
+        ])
+        self.assertEqual(group["expected_count"], 3)
+        self.assertEqual(group["case_compiler_modes"], dict.fromkeys(group["exact_tests"], "owned-resident"))
+        self.assertEqual(group["resource_env"]["TIDEPOOL_COMPILER_DEPLOYMENT"],
+                         "$(location //build/package:compiler_service_deployment)/compiler-deployment.json")
+        self.assertEqual(group["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
+                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
+        self.assertIn("//build/package:compiler_service_deployment", group["resources"])
+        self.assertNotIn("//build/package:compiler_deployment", group["resources"])
+        self.assertNotIn("//build/package:tidepool_extract_runtime_libraries", group["resources"])
+        for name in ("LD_LIBRARY_PATH", "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES"):
+            self.assertNotIn(name, group["resource_env"])
+
     def test_actor_skill_discovery_consumes_the_recorded_workspace_bundle(self):
         actor = self.package('exomonad-actor', 'exomonad/actor', [
             ('exomonad_actor', 'lib', 'src/lib.rs'),

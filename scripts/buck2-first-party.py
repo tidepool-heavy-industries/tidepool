@@ -1901,6 +1901,11 @@ def facade_test_cases(binary):
         ("facade_prepared_recipe_contract_test", [
             "actor_host::recipe_checks::prepared_contract_tests::prepared_recipe_receipts_and_assertions_execute_all_eight_cases",
         ], prepared_recipe_inputs.env, prepared_recipe_inputs.resource_env, prepared_recipe_inputs.resources, True, False, 600),
+        ("facade_recipe_assertion_checks", [
+            "actor_host::recipe_checks::tests::configured_checks_require_counted_assertions_after_confirmed_cleanup",
+            "actor_host::recipe_checks::tests::recipe_preparation_uses_one_runtime_source_transaction",
+            "actor_host::recipe_checks::prepared_contract_tests::prepared_recipe_receipts_and_assertions_execute_all_eight_cases",
+        ], host_env, stateful_paths, stateful_resources, True, False, 600),
         ("facade_recipe_source_capture_test", [
             "exomonad::workspace::source_capture_tests::background_command_recipe_capture_records_seven_cells_without_validating_assertions",
         ], capture_recipe_inputs.env, capture_recipe_inputs.resource_env, capture_recipe_inputs.resources, True, False, 600),
@@ -1980,6 +1985,7 @@ def facade_test_cases(binary):
             "facade_command_id_tests",
             "facade_command_id_backend_test",
             "facade_owned_compiler_admission_tests",
+            "facade_recipe_assertion_checks",
             "facade_stateful_lifecycle_tests",
             "facade_failure_prefix_test",
             "facade_terminal_transfer_test",

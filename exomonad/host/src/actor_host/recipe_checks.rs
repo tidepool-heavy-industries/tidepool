@@ -1456,26 +1456,26 @@ mod tests {
     async fn configured_checks_require_counted_assertions_after_confirmed_cleanup() {
         use super::*;
         let workspace = tempfile::tempdir().unwrap();
-        crate::exomonad::workspace::copy_authored(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../exomonad/examples/workspace"),
-            workspace.path(),
-        )
-        .unwrap();
         let authored = workspace.path().join(".exomonad");
+        std::fs::create_dir_all(authored.join("Project")).unwrap();
+        std::fs::write(
+            authored.join("config.toml"),
+            "[defaults]\nmodel = 'gpt-6.1-sol'\neffort = 'low'\n[haskell]\nsource_roots = ['.']\nmodules = []\nchecks = ['Project.AssertionCoverage.empty']\n",
+        ).unwrap();
         std::fs::write(
             authored.join("Project/AssertionCoverage.hs"),
             include_str!("fixtures/recipe_assertion_coverage.hs"),
         )
         .unwrap();
-        crate::exomonad::edit_fixture_project_config(&authored, |project| {
-            project.haskell.modules = vec!["Project.AssertionCoverage".into()];
-            project.haskell.checks = vec!["Project.AssertionCoverage.empty".into()];
-        });
         let selection = tempfile::tempdir().unwrap();
         let selected = FrozenWorkspace::capture(workspace.path(), selection.path()).unwrap();
         // Source capture and preparation do not require runtime assertions.
         let refusal = run(workspace.path(), &selected, None).await.unwrap_err();
-        let refusal = refusal.downcast_ref::<ConfiguredCheckFailure>().unwrap();
+        let refusal = refusal
+            .downcast_ref::<ConfiguredCheckFailure>()
+            .unwrap_or_else(|| {
+                panic!("configured check failed before its counted outcome: {refusal}")
+            });
         assert!(matches!(
             refusal.primary,
             Some(CheckFailure::NoAssertions { .. })
