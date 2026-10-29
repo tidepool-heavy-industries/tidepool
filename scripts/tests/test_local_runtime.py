@@ -186,3 +186,20 @@ class LocalRuntimeTests(unittest.TestCase):
         self.assertEqual(error["kind"], "runtime-input-error")
         self.assertEqual(error["error"]["kind"], "Io")
         self.assertEqual(result.stdout, "")
+
+    def test_dispatch_credentials_survive_while_ambient_compiler_routes_are_removed(self):
+        record = owner.verify(self.manifest)
+        selected = {"TIDEPOOL_OWNED_COMPILER_SERVICE": "old-test-service",
+                    "TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT": "old-endpoint",
+                    "TIDEPOOL_EXTRACT_DAEMON_SOCKET": "old-socket",
+                    "TIDEPOOL_TOOLCHAIN_STAMP": "old-stamp",
+                    "TIDEPOOL_TOOLCHAIN_HANDSHAKE": "old-handshake",
+                    "LD_LIBRARY_PATH": "/ambient/loader",
+                    "DEEPSEEK_API_KEY": "dispatch-only"}
+        with patch.dict(os.environ, selected, clear=True):
+            environment = owner.execution_environment(record)
+        self.assertEqual(environment["DEEPSEEK_API_KEY"], "dispatch-only")
+        self.assertNotIn("dispatch-only", json.dumps(record))
+        for name in selected.keys() - {"DEEPSEEK_API_KEY"}:
+            self.assertNotIn(name, environment)
+        self.assertEqual(environment["TIDEPOOL_EXTRACT"], record["programs"]["frontend"]["path"])

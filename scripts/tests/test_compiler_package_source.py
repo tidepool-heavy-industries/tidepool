@@ -1,17 +1,12 @@
 """Compiler package-source authority and retirement controls."""
 import importlib.util
 
-import ast
 
-import re
 
 import contextlib
 
-import io
 
-import errno
 
-import hashlib
 
 import json
 
@@ -19,7 +14,6 @@ import os
 
 from pathlib import Path
 
-import signal
 
 import stat
 
@@ -29,17 +23,14 @@ import tempfile
 
 import subprocess
 
-import shutil
 
-import sys
 
-import time
 
 from types import SimpleNamespace
 
 import unittest
 
-from unittest.mock import ANY, patch
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[2] / 'build/package/qualification.py'
 
@@ -591,6 +582,38 @@ class CompilerServicePackageTests(unittest.TestCase):
                     closure, pins = qualification.pin_nix_closure(root / 'frozen', tools, [alias])
                 self.assertEqual(set(closure['roots']), {str(tools), str(alias)})
                 self.assertTrue(any(Path(item['path']).readlink() == alias for item in pins))
+
+    def test_runtime_pin_uses_owned_child_after_publishing_its_exact_plan(self):
+        with tempfile.TemporaryDirectory() as temporary, self.declared_provider(Path(temporary)) as provider:
+            root = Path(temporary) / 'runtime'
+            tools = Path(provider.record['runtime_tools'])
+            original = qualification._package_subprocess
+            observed = []
+            def owned(command, **options):
+                if '--add-root' in command:
+                    plan = json.loads((root / 'share/exomonad/closure-retention.json').read_text())
+                    target = command[command.index('--add-root') + 1]
+                    self.assertEqual(plan['status'], 'acquiring')
+                    self.assertIn(target, [item['path'] for item in plan['roots']])
+                    observed.append(target)
+                return original(command, **options)
+            with patch.object(qualification, '_package_subprocess', side_effect=owned):
+                _, pins = qualification.pin_nix_closure(root, tools, [tools])
+            self.assertEqual(observed, [item['path'] for item in pins])
+            self.assertTrue(observed)
+            plan = json.loads((root / 'share/exomonad/closure-retention.json').read_text())
+            self.assertEqual(plan['status'], 'retained')
+
+    def test_interrupted_runtime_pin_retains_the_unsettled_plan(self):
+        with tempfile.TemporaryDirectory() as temporary, self.declared_provider(Path(temporary)) as provider:
+            root = Path(temporary) / 'runtime'
+            tools = Path(provider.record['runtime_tools'])
+            with patch.object(qualification, '_package_subprocess', side_effect=InterruptedError('interrupted')):
+                with self.assertRaises(InterruptedError):
+                    qualification.pin_nix_closure(root, tools, [tools])
+            plan = json.loads((root / 'share/exomonad/closure-retention.json').read_text())
+            self.assertEqual(plan['status'], 'acquiring')
+            self.assertTrue(all(item['status'] == 'planned' for item in plan['roots']))
 
     def test_changed_profile_refuses_before_service_side_effects(self):
         with tempfile.TemporaryDirectory() as temporary, self.declared_provider(Path(temporary)) as provider:

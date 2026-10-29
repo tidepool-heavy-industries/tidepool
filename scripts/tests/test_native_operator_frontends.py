@@ -1,5 +1,4 @@
 """Process regressions for thin native operator command orchestration."""
-import json
 import os
 from pathlib import Path
 import shutil

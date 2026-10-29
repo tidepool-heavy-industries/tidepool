@@ -18,7 +18,6 @@ import errno
 from contextlib import contextmanager
 
 
-from enum import Enum
 
 
 import hashlib
@@ -36,7 +35,6 @@ import os
 from pathlib import Path
 
 
-from pathlib import PurePosixPath
 
 
 import re
@@ -45,7 +43,6 @@ import re
 import shutil
 
 
-import shlex
 
 
 import signal
@@ -69,7 +66,6 @@ import tempfile
 import time
 
 
-import tomllib
 
 
 from typing import NamedTuple
@@ -79,6 +75,7 @@ HARNESS_PERFORMANCE_REPORTER = "scripts/harness-usecase-perf-report.py"
 
 
 UNSET_ENVIRONMENT = (
+    "TIDEPOOL_OWNED_COMPILER_SERVICE",
     "TIDEPOOL_TOOLCHAIN_STAMP", "TIDEPOOL_TOOLCHAIN_HANDSHAKE", "TIDEPOOL_CONFIG_DIR",
     "TIDEPOOL_CACHE_DIR", "TIDEPOOL_COMPILE_CACHE_DIR", "TIDEPOOL_BUILD_PRODUCTS_DIR",
     "TIDEPOOL_EXTRACT_DAEMON_SOCKET", "TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT", "TIDEPOOL_COMPILER_MODULES",
@@ -611,6 +608,8 @@ def _package_subprocess(command, *, stdout_only=False, **options):
         except OSError:
             os._exit(126)
 
+    if not options.get("capture_output"):
+        options.setdefault("stderr", subprocess.PIPE)
     operation = subprocess.check_output if stdout_only else subprocess.run
     return operation(command, preexec_fn=inherit_parent_lifetime, **options)
 
@@ -638,7 +637,7 @@ def pin_nix_closure(root: Path, tools: Path, selected: list[Path]) -> tuple[dict
         target = root / "share/exomonad/gc-roots" / hashlib.sha256(selected_root.encode()).hexdigest()
         target.parent.mkdir(parents=True, exist_ok=True)
         command = [str(tools / "bin/nix-store"), "--add-root", str(target), "--indirect", "--realise", selected_root]
-        subprocess.run(command, check=True, capture_output=True, timeout=60)
+        _package_subprocess(command, check=True, capture_output=True, timeout=60)
         if not _package_root_present({"path": str(target), "store_path": selected_root}):
             raise ValueError(f"Nix did not retain the requested deployment root: {target}")
         pinned.append({"path": str(target), "store_path": selected_root, "command": command, "exit_code": 0})
@@ -792,7 +791,7 @@ def _package_loader_roots(programs: list[Path], environment: dict) -> list[Path]
             continue
         loader = nix_path(Path(interpreter))
         result.extend(_package_nix_roots(Path(interpreter)))
-        loaded = subprocess.run([str(loader), "--list", str(program)], env=environment,
+        loaded = _package_subprocess([str(loader), "--list", str(program)], env=environment,
                                 capture_output=True, text=True, check=True, timeout=60)
         if "not found" in loaded.stdout:
             raise ValueError(f"unresolved supported package loader dependency: {program}")
@@ -824,15 +823,16 @@ def declare_compiler_service_source(args) -> Path:
     output.mkdir(parents=True, exist_ok=False)
     environment = _package_environment(libdir)
     authority_path = output / "compiler-deployment.json"
-    subprocess.run([str(frontend), "--compiler-deployment-manifest", str(authority_path)],
-                   env={**environment, "TIDEPOOL_EXTRACT_WORKER": str(worker)}, check=True, timeout=60)
+    _package_subprocess([str(frontend), "--compiler-deployment-manifest", str(authority_path)],
+                        env={**environment, "TIDEPOOL_EXTRACT_WORKER": str(worker)},
+                        check=True, capture_output=True, timeout=60)
     authority = json.loads(authority_path.read_text())
     if (authority.get("schema") != 2 or authority.get("package_source") != {"kind": "observation-only"}
             or any(authority.get(key) != str(value) for key, value in
             (("frontend_path", frontend), ("worker_path", worker), ("ghc_libdir", libdir)))):
         raise ValueError("compiler service declaration does not match actual frontend/worker/libdir")
     with tempfile.TemporaryFile() as captured:
-        subprocess.run([str(worker), "--capture-supported-package-profile-v2"], env=environment,
+        _package_subprocess([str(worker), "--capture-supported-package-profile-v2"], env=environment,
                        stdout=captured, check=True, timeout=120)
         captured.seek(0)
         body = captured.read(PACKAGE_PROFILE_LIMIT + 1)
@@ -866,9 +866,9 @@ def declare_compiler_service_source(args) -> Path:
     profile = output / "compiler-package-profile-v1"
     profile.write_bytes(wrapper)
     profile_hash = sha256(profile)
-    profile_store = subprocess.check_output(
+    profile_store = _package_subprocess(
         [str(tools / "bin/nix-store"), "--print-fixed-path", "sha256", profile_hash, profile.name],
-        text=True, timeout=60).strip()
+        stdout_only=True, text=True, timeout=60).strip()
     if not re.fullmatch(r"/nix/store/[a-z0-9]{32}-compiler-package-profile-v1", profile_store):
         raise ValueError("Nix did not predict the immutable package profile path")
     provider = output / "qualification.py"
@@ -1404,20 +1404,20 @@ def workspace_gitlink(path: Path) -> dict:
 
 
 def verify_workspace_bundle(bundle: Path, record: dict, git: Path) -> None:
-    heads = subprocess.check_output([str(git), "bundle", "list-heads", str(bundle)], text=True)
+    heads = _package_subprocess([str(git), "bundle", "list-heads", str(bundle)], stdout_only=True, text=True)
     if heads != f'{record["revision"]} HEAD\n{record["revision"]} refs/heads/workspace\n':
         raise ValueError("workspace Git bundle differs from its exact recorded Gitlink")
     # Import into an empty repository to reject prerequisite-only or damaged
     # bundles. Git verifies the original commit and all reachable object hashes.
     with tempfile.TemporaryDirectory(prefix="qualify-workspace-git-") as temporary:
         repository = Path(temporary) / "workspace.git"
-        subprocess.run([str(git), "-c", "protocol.file.allow=always", "clone", "--quiet",
+        _package_subprocess([str(git), "-c", "protocol.file.allow=always", "clone", "--quiet",
                         "--bare", "--", str(bundle), str(repository)], check=True)
-        actual = subprocess.check_output([str(git), "-C", str(repository), "rev-parse",
-                                          "refs/heads/workspace^{commit}"], text=True).strip()
+        actual = _package_subprocess([str(git), "-C", str(repository), "rev-parse",
+                                     "refs/heads/workspace^{commit}"], stdout_only=True, text=True).strip()
         if actual != record["revision"]:
             raise ValueError("workspace bundle contains a different commit object")
-        subprocess.run([str(git), "-C", str(repository), "fsck", "--no-dangling"], check=True,
+        _package_subprocess([str(git), "-C", str(repository), "fsck", "--no-dangling"], check=True,
                        stdout=subprocess.DEVNULL)
 
 
@@ -2228,8 +2228,22 @@ def main(argv=None) -> int:
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         category = ("Command" if isinstance(error, subprocess.SubprocessError)
                     else "Io" if isinstance(error, OSError) else "InvalidInputs")
+        message = _package_failure(error)
+        if args.command == "retain-run-runtime" and isinstance(error, subprocess.SubprocessError):
+            diagnostic = args.run_root / "runtime-admission-error.json"
+            try:
+                _private_package_directory(args.run_root)
+                def stream_text(value):
+                    return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
+                write_private_json(diagnostic, {"schema": 1, "kind": "runtime-command-failure",
+                    "command": getattr(error, "cmd", None), "message": str(error),
+                    "stdout": stream_text(getattr(error, "stdout", None)),
+                    "stderr": stream_text(getattr(error, "stderr", None))})
+                message += "; diagnostic=" + str(diagnostic)
+            except (OSError, ValueError) as publication_error:
+                message += "; diagnostic publication failed: " + str(publication_error)
         print(json.dumps({"schema": 1, "kind": "runtime-input-error",
-                          "error": {"kind": category, "message": str(error)}}), file=sys.stderr)
+                          "error": {"kind": category, "message": message}}), file=sys.stderr)
         return 1
 
 

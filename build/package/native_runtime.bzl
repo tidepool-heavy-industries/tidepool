@@ -4,8 +4,10 @@
 def _local_runtime_impl(ctx):
     output = ctx.actions.declare_output("local-runtime", dir = True)
     command = cmd_args(ctx.attrs.qualification[RunInfo], "assemble-local-runtime", "--output", output.as_output())
-    for name in ["host", "view_helper", "frontend", "worker", "sources", "assets", "workspace_gitlink", "workspace_git_bundle", "runtime_tools", "ghc_libdir", "entrypoint_template"]:
+    for name in ["host", "view_helper", "frontend", "worker", "sources", "assets", "workspace_gitlink", "workspace_git_bundle", "entrypoint_template"]:
         command.add("--" + name.replace("_", "-"), getattr(ctx.attrs, name))
+    command.add("--runtime-tools", ctx.attrs.runtime_tools_root, "--ghc-libdir", ctx.attrs.ghc_libdir_root)
+    command.add(cmd_args(hidden = [ctx.attrs.runtime_tools, ctx.attrs.ghc_libdir]))
     command.add("--profile", ctx.attrs.profile)
     ctx.actions.run(command, category = "local_runtime")
     return [DefaultInfo(default_output = output), RunInfo(args = cmd_args(output.project("bin/exomonad")))]
@@ -23,7 +25,9 @@ local_runtime = rule(
         "workspace_gitlink": attrs.source(),
         "workspace_git_bundle": attrs.source(),
         "runtime_tools": attrs.source(),
+        "runtime_tools_root": attrs.string(),
         "ghc_libdir": attrs.source(),
+        "ghc_libdir_root": attrs.string(),
         "entrypoint_template": attrs.source(default = "//build/package:native_entrypoint"),
         "qualification": attrs.exec_dep(default = "//build/package:qualification_script", providers = [RunInfo]),
         "profile": attrs.enum(["fast-dev", "debug", "production"]),

@@ -122,7 +122,9 @@ local_runtime(
     workspace_gitlink = "//build/rust:workspace_gitlink",
     workspace_git_bundle = "//build/rust:workspace_git_bundle",
     runtime_tools = "toolchains//:exomonad_runtime_tools",
+    runtime_tools_root = read_root_config("nix", "exomonad_runtime_tools"),
     ghc_libdir = "toolchains//:ghc_libdir",
+    ghc_libdir_root = read_root_config("nix", "ghc_libdir"),
     profile = selected_native_profile(),
     visibility = ["PUBLIC"],
 )
