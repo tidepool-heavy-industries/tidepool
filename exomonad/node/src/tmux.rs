@@ -90,12 +90,11 @@ pub struct TmuxLaunch {
     pub cwd: PathBuf,
     pub program: String,
     pub args: Vec<String>,
-    /// Values are passed with tmux's `-e`, never interpolated into the shell
-    /// command that starts the application.
+    /// Values are passed as literal arguments to env after tmux constructs the
+    /// pane environment. No login shell may rewrite the selected inputs.
     pub environment: BTreeMap<String, String>,
     /// Names removed from the inherited tmux-server environment for this
-    /// process. Tmux has no per-window unset flag, so the launch command uses
-    /// `env -u` before executing the exact program.
+    /// process, removed by env before executing the exact program.
     pub unset_environment: BTreeSet<String>,
 }
 
@@ -465,17 +464,15 @@ impl TmuxSession {
             .arg("-t")
             .arg(self.name.as_str())
             .arg("-n")
-            .arg(&launch.window_name)
+            .arg(tmux_argument(&launch.window_name))
             .arg("-c")
-            .arg(&launch.cwd);
-        for (name, value) in &launch.environment {
-            command.arg("-e").arg(format!("{name}={value}"));
-        }
+            .arg(tmux_argument(&launch.cwd));
         command
             .arg("-P")
             .arg("-F")
             .arg("#{pane_id}")
-            .arg(render_shell_command(launch));
+            .arg("--")
+            .args(launch_arguments(launch));
         command
     }
 
@@ -487,23 +484,27 @@ impl TmuxSession {
             .arg("-s")
             .arg(self.name.as_str())
             .arg("-n")
-            .arg(&launch.window_name)
+            .arg(tmux_argument(&launch.window_name))
             .arg("-c")
-            .arg(&launch.cwd);
-        for (name, value) in &launch.environment {
-            command.arg("-e").arg(format!("{name}={value}"));
-        }
+            .arg(tmux_argument(&launch.cwd));
         command
             .arg("-P")
             .arg("-F")
             .arg("#{pane_id}")
-            .arg(render_shell_command(launch));
+            .arg("--")
+            .args(launch_arguments(launch));
         command
     }
 }
 
 fn validate_launch(launch: &TmuxLaunch) -> Result<(), TmuxNodeError> {
-    if launch.program.is_empty() || launch.program.as_bytes().contains(&0) {
+    // env treats any word containing '=' as an assignment, even after --.
+    // Refuse that executable spelling before launching, rather than running a
+    // different command or printing the inherited environment.
+    if launch.program.is_empty()
+        || launch.program.as_bytes().contains(&0)
+        || launch.program.contains('=')
+    {
         return Err(TmuxNodeError::InvalidProgram);
     }
     for name in launch
@@ -554,31 +555,35 @@ fn parse_pane_status(value: &str) -> Result<TmuxPaneStatus, TmuxNodeError> {
     Ok(TmuxPaneStatus { dead, exit_status })
 }
 
-fn render_shell_command(launch: &TmuxLaunch) -> String {
-    let unsets = launch
-        .unset_environment
-        .iter()
-        .flat_map(|name| ["-u", name.as_str()]);
-    let command =
-        std::iter::once(launch.program.as_str()).chain(launch.args.iter().map(String::as_str));
-    let words = if launch.unset_environment.is_empty() {
-        command.collect::<Vec<_>>()
-    } else {
-        std::iter::once("env")
-            .chain(unsets)
-            .chain(std::iter::once("--"))
-            .chain(command)
-            .collect()
-    };
-    words
-        .into_iter()
-        .map(quote_shell_word)
-        .collect::<Vec<_>>()
-        .join(" ")
+fn launch_arguments(launch: &TmuxLaunch) -> Vec<std::ffi::OsString> {
+    // Multiple command arguments make tmux exec directly. Always using env
+    // also handles a program with no arguments and restores PATH after tmux's
+    // own PATH selection, which can override its -e options.
+    let mut arguments = vec!["env".to_owned()];
+    for name in &launch.unset_environment {
+        arguments.extend(["-u".into(), name.clone()]);
+    }
+    arguments.push("--".into());
+    arguments.extend(
+        launch
+            .environment
+            .iter()
+            .map(|(name, value)| format!("{name}={value}")),
+    );
+    arguments.push(launch.program.clone());
+    arguments.extend(launch.args.iter().cloned());
+    arguments.into_iter().map(tmux_argument).collect()
 }
 
-fn quote_shell_word(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+fn tmux_argument(value: impl AsRef<std::ffi::OsStr>) -> std::ffi::OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    // tmux parses a final semicolon as its own command separator even in an
+    // argv invocation. It removes one immediately preceding escape.
+    let mut bytes = value.as_ref().as_bytes().to_vec();
+    if bytes.ends_with(b";") {
+        bytes.insert(bytes.len() - 1, b'\\');
+    }
+    std::ffi::OsString::from_vec(bytes)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -591,7 +596,7 @@ pub enum TmuxNodeError {
     InvalidPaneStatus(String),
     #[error("tmux pane {0:?} does not belong to the owned session")]
     PaneNotOwned(String),
-    #[error("tmux launch program is empty or contains NUL")]
+    #[error("tmux launch program must be nonempty and contain neither NUL nor '='")]
     InvalidProgram,
     #[error("invalid tmux launch environment name {0:?}")]
     InvalidEnvironmentName(String),
@@ -650,16 +655,121 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert_eq!(&args[..2], ["-L", "sock"]);
-        assert!(args
-            .windows(2)
-            .any(|pair| pair == ["-e", "EXOMONAD_ACTOR=1:2 with spaces"]));
-        assert!(args
-            .windows(2)
-            .any(|pair| pair == ["-e", "TOKEN=not shell-expanded: $HOME"]));
+        assert!(args.contains(&"EXOMONAD_ACTOR=1:2 with spaces".into()));
+        assert!(args.contains(&"TOKEN=not shell-expanded: $HOME".into()));
         assert_eq!(
-            args.last().unwrap(),
-            "'env' '-u' 'STALE_TOOL' '--' '/tmp/exomonad node' 'host' 'apostrophe'\\''s'"
+            &args[args.len() - 3..],
+            ["/tmp/exomonad node", "host", "apostrophe's"]
         );
+    }
+
+    #[tokio::test]
+    async fn pane_launch_preserves_exact_environment_and_literal_arguments() {
+        struct Server(String);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "test owns this isolated tmux server"
+                )]
+                let _ = std::process::Command::new("tmux")
+                    .args(["-L", &self.0, "kill-server"])
+                    .output();
+            }
+        }
+        let server = Server(format!("exomonad-env-{}", uuid::Uuid::new_v4().simple()));
+        let session = TmuxSession::with_socket("environment", &server.0).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().join("work;");
+        std::fs::create_dir(&cwd).unwrap();
+        let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|path| path.join("sh"))
+            .find(|path| path.is_file())
+            .expect("declared test tools include sh");
+        let literal = [
+            "",
+            ";",
+            "ends;",
+            "\\;",
+            "ends\\;",
+            "\\\\;",
+            "tail\\",
+            "apostrophe's",
+            "$HOME",
+            "x=y",
+            "line\nbreak",
+        ];
+        let selected_path = "/selected/runtime/tools:/selected/run/bin";
+        let token = "literal $HOME ' \\;";
+        let mut launch = TmuxLaunch {
+            window_name: "initial;".into(),
+            cwd: cwd.clone(),
+            program: shell.to_str().unwrap().into(),
+            args: vec!["-c".into(), "printf '%s\\0' \"$PATH\" \"$TOKEN\" \"${STALE_TOOL-unset}\" \"$@\" > \"$REPORT\"; read -r ignored".into(), "probe".into()],
+            environment: BTreeMap::from([
+                ("PATH".into(), selected_path.into()),
+                ("TOKEN".into(), token.into()),
+            ]),
+            unset_environment: BTreeSet::from(["STALE_TOOL".into()]),
+        };
+        launch
+            .args
+            .extend(literal.iter().map(|value| (*value).into()));
+        for index in 0..3 {
+            let report = directory.path().join(format!("report-{index}"));
+            launch
+                .environment
+                .insert("REPORT".into(), report.to_str().unwrap().into());
+            if index == 0 {
+                session.create(&launch).await.unwrap();
+            } else {
+                assert!(session
+                    .command()
+                    .args(["set-environment", "-g", "STALE_TOOL", "inherited"])
+                    .status()
+                    .await
+                    .unwrap()
+                    .success());
+                launch.window_name = "next;".into();
+                if index == 2 {
+                    use std::os::unix::fs::PermissionsExt;
+                    let executable = directory.path().join("unary-probe");
+                    std::fs::write(
+                        &executable,
+                        format!("#!{}\n{}\n", shell.display(), launch.args[1]),
+                    )
+                    .unwrap();
+                    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    launch.program = executable.to_str().unwrap().into();
+                    launch.args.clear();
+                }
+                session.spawn_window(&launch).await.unwrap();
+            }
+            let expected = [selected_path, token, "unset"]
+                .into_iter()
+                .chain(
+                    literal
+                        .iter()
+                        .copied()
+                        .take(if index == 2 { 0 } else { literal.len() }),
+                )
+                .map(|value| format!("{value}\0"))
+                .collect::<String>();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let observed = std::fs::read(&report).unwrap_or_default();
+                if observed == expected.as_bytes() {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "pane {index} changed selected environment/argv: {observed:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        session.kill().await.unwrap();
     }
 
     #[test]
@@ -708,6 +818,14 @@ mod tests {
         assert!(matches!(
             validate_launch(&launch),
             Err(TmuxNodeError::ConflictingEnvironmentName(name)) if name == "SAME"
+        ));
+
+        launch.environment.clear();
+        launch.unset_environment.clear();
+        launch.program = "/tmp/program=assignment".into();
+        assert!(matches!(
+            validate_launch(&launch),
+            Err(TmuxNodeError::InvalidProgram)
         ));
     }
 

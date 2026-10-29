@@ -154,7 +154,7 @@ impl SystemdSlice {
         SliceLimits::parse(&String::from_utf8_lossy(&output.stdout))
     }
 
-    /// Keep arguments separate until the existing tmux launcher quotes them.
+    /// Keep arguments separate through the tmux launcher and process exec.
     pub fn scope(&self, command: ProcessInvocation) -> ProcessInvocation {
         self.wrap(command, Vec::new())
     }
