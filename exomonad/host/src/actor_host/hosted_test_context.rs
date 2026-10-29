@@ -1,6 +1,6 @@
 //! Hosted acceptance executes the application entrypoint and observes its owners.
 
-use super::test_campaign::WorkspacePreparation;
+use super::test_campaign::{FixturePreparationError, WorkspacePreparation};
 
 use super::*;
 use futures_util::FutureExt;
@@ -73,6 +73,7 @@ pub(super) enum StartupFailure {
 #[derive(Debug)]
 pub(super) enum HostedStartupError {
     Setup(String),
+    FixturePreparation(FixturePreparationError),
     Refused {
         failure: StartupFailure,
         cleanup: CleanupOutcome,
@@ -86,10 +87,26 @@ impl From<String> for HostedStartupError {
     }
 }
 
+impl From<FixturePreparationError> for HostedStartupError {
+    fn from(error: FixturePreparationError) -> Self {
+        Self::FixturePreparation(error)
+    }
+}
+
 impl std::fmt::Display for HostedStartupError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Setup(detail) | Self::Refused { detail, .. } => formatter.write_str(detail),
+            Self::FixturePreparation(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for HostedStartupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::FixturePreparation(error) => Some(error),
+            Self::Setup(_) | Self::Refused { .. } => None,
         }
     }
 }

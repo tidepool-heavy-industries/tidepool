@@ -1726,17 +1726,31 @@ impl From<()> for WorkspacePreparation {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum FixturePreparationError {
+    #[error("fresh fixture captured workspace_inputs before finalization; author files in the callback, or explicitly select WorkspacePreparation::Supplied for retained/refusal evidence")]
+    FreshAlreadyCaptured,
+    #[error("fresh scripted fixture already authored an inference catalog; leave derivation to finalization, or explicitly select WorkspacePreparation::Authored to test that catalog")]
+    AuthoredCatalog,
+    #[error("read authored fixture configuration: {0}")]
+    ReadConfig(#[source] std::io::Error),
+    #[error("parse authored fixture configuration: {0}")]
+    ParseConfig(#[source] toml::de::Error),
+    #[error("freeze final fixture workspace: {0}")]
+    Capture(#[source] Box<dyn std::error::Error>),
+}
+
 /// Finalize fresh authored inputs once, after every fixture setting is selected.
 /// Supplied evidence is neither rewritten nor recaptured.
 pub(super) fn finalize_fixture_workspace(
     config: &mut ActorHostConfig,
     preparation: WorkspacePreparation,
-) -> Result<(), String> {
+) -> Result<(), FixturePreparationError> {
     if matches!(preparation, WorkspacePreparation::Supplied) {
         return Ok(());
     }
     if config.workspace_inputs.is_some() {
-        return Err("fresh fixture captured workspace_inputs before finalization; author files in the callback, or explicitly select WorkspacePreparation::Supplied for retained/refusal evidence".into());
+        return Err(FixturePreparationError::FreshAlreadyCaptured);
     }
     let authored = config.workspace.join(".exomonad");
     if matches!(preparation, WorkspacePreparation::FreshScripted) {
@@ -1751,11 +1765,11 @@ pub(super) fn finalize_fixture_workspace(
             );
         }
         let text = std::fs::read_to_string(authored.join("config.toml"))
-            .map_err(|error| format!("read authored fixture configuration: {error}"))?;
-        let project: crate::exomonad::ExomonadConfig = toml::from_str(&text)
-            .map_err(|error| format!("parse authored fixture configuration: {error}"))?;
+            .map_err(FixturePreparationError::ReadConfig)?;
+        let project: crate::exomonad::ExomonadConfig =
+            toml::from_str(&text).map_err(FixturePreparationError::ParseConfig)?;
         if project.inference.is_some() {
-            return Err("fresh scripted fixture already authored an inference catalog; leave derivation to finalization, or explicitly select WorkspacePreparation::Authored to test that catalog".into());
+            return Err(FixturePreparationError::AuthoredCatalog);
         }
         crate::exomonad::edit_fixture_project_config(&authored, |project| {
             project.launch.embedded = config.embedded.clone();
@@ -1768,7 +1782,7 @@ pub(super) fn finalize_fixture_workspace(
             &config.workspace,
             &config.run_directory.path(),
         )
-        .map_err(|error| format!("freeze final fixture workspace: {error}"))?,
+        .map_err(FixturePreparationError::Capture)?,
     );
     Ok(())
 }
@@ -1843,11 +1857,11 @@ fn scripted_catalog_creation_carries_host_settings_into_frozen_inputs() {
         let identity = frozen.identity().to_owned();
         let path = repository.path().join(".exomonad/config.toml");
         let bytes = std::fs::read(&path).unwrap();
-        assert!(
+        assert!(matches!(
             finalize_fixture_workspace(&mut config, WorkspacePreparation::FreshScripted)
-                .unwrap_err()
-                .contains("captured workspace_inputs before finalization")
-        );
+                .unwrap_err(),
+            FixturePreparationError::FreshAlreadyCaptured
+        ));
         finalize_fixture_workspace(&mut config, WorkspacePreparation::Supplied).unwrap();
         assert_eq!(
             config.workspace_inputs.as_ref().unwrap().identity(),
@@ -1956,10 +1970,7 @@ fn prepared_scaffold_captures_the_final_catalog_once() {
     let authored_bytes = std::fs::read(&path).unwrap();
     let refusal =
         finalize_fixture_workspace(&mut config, WorkspacePreparation::FreshScripted).unwrap_err();
-    assert!(
-        refusal.contains("already authored an inference catalog"),
-        "{refusal}"
-    );
+    assert!(matches!(refusal, FixturePreparationError::AuthoredCatalog));
     assert!(config.workspace_inputs.is_none());
     assert!(!authored_run
         .path()
