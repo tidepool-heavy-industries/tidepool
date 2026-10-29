@@ -220,19 +220,31 @@ utf8Bytes = T.foldl' (\bytes character -> bytes + width character) 0
       | ord character < 0x10000 = 3
       | otherwise = 4
 
+-- A lookup can observe an existing ID. Any other request fails the oracle.
+runLookup :: Eff '[Commands, State.State [Text]] a -> (a, [Text])
+runLookup action =
+  let (answer, keys) = run (State.runState [] (interpret handle action))
+   in (answer, reverse keys)
+  where
+    handle :: Commands a -> Eff '[State.State [Text]] a
+    handle (CommandStatusWith key) = do
+      State.modify (key :)
+      pure (if key == "unknown-job" then Left Cmd.CommandJobNotFound else Right Cmd.CommandRunning)
+    handle _ = error "command lookup issued a non-status operation"
+
 lookupTests :: [TestTree]
 lookupTests =
   [ testCase "lookup resolves a known command ID without starting work" $
-      let (answer, events) = runCommands (Cmd.tryLookupJob "known-job")
-      in check "known command lookup failed" (either (const False) (const True) answer && null events)
+      let (answer, events) = runLookup (Cmd.tryLookupJob "known-job")
+      in check "known command lookup failed" (either (const False) (const True) answer && events == ["known-job"])
   , testCase "lookup preserves an unknown command refusal" $
-      let (answer, events) = runCommands (Cmd.tryLookupJob "unknown-job")
-      in check "unknown command lookup lost its typed refusal" (answer == Left Cmd.CommandJobNotFound && null events)
+      let (answer, events) = runLookup (Cmd.tryLookupJob "unknown-job")
+      in check "unknown command lookup lost its typed refusal" (answer == Left Cmd.CommandJobNotFound && events == ["unknown-job"])
   , testCase "ordinary explicit lookup binding remains usable" $
-      let (answer, events) = runCommands $ do
+      let (answer, events) = runLookup $ do
             retained <- Cmd.lookupJob "known-job"
             Cmd.status retained
-      in check "looked-up binding cannot be observed" (answer == Cmd.CommandRunning && null events)
+      in check "looked-up binding cannot be observed" (answer == Cmd.CommandRunning && events == ["known-job", "known-job"])
   ]
 
 observationTests :: [TestTree]
