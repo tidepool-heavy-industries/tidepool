@@ -1060,7 +1060,10 @@ fn canonical_exports(exports: &[DeclarationExport]) -> Vec<DeclarationExport> {
 }
 
 impl DeclarationPublicationBase {
-    fn selected_facts(&self) -> Result<PublicationSelection, SessionError> {
+    fn selected_facts(
+        &self,
+        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
+    ) -> Result<PublicationSelection, SessionError> {
         let mut exports = self
             .current_public
             .as_ref()
@@ -1071,11 +1074,14 @@ impl DeclarationPublicationBase {
             .as_ref()
             .map(|tip| tip.instances.clone())
             .unwrap_or_default();
-        let mut families = self
-            .current_public
-            .as_ref()
-            .map(|tip| tip.families.clone())
-            .unwrap_or_default();
+        let mut families = match &self.current_public {
+            Some(tip) => tip.families.clone(),
+            None => super::lexical_projection::initial_family_closure(
+                self.public_context.as_ref(),
+                &self.includes,
+                settlement,
+            )?,
+        };
         for write in self.intent.writes() {
             exports.retain(|export| !write.retractions.contains(&export.head));
             for introduced in write.evidence.introduced_exports() {
@@ -1156,7 +1162,7 @@ impl DeclarationPublicationBase {
         self,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<CertifiedDeclarationPublication, SessionError> {
-        let selection = self.selected_facts()?;
+        let selection = self.selected_facts(settlement)?;
         if let Some(projection) = self.reusable_projection(&selection) {
             let generation = self.reservation.generation;
             return Ok(CertifiedDeclarationPublication::Accepted(
@@ -1703,7 +1709,7 @@ pub(in crate::session) mod tests {
         base: DeclarationPublicationBase,
         report: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> AcceptedDeclarationPublication {
-        let selection = base.selected_facts().unwrap();
+        let selection = base.selected_facts(report).unwrap();
         match base.certify_new_join(selection, report).unwrap() {
             CertifiedDeclarationPublication::Accepted(accepted) => accepted,
             CertifiedDeclarationPublication::Rejected(_) => panic!("independent GHC join refused"),

@@ -7648,6 +7648,24 @@ impl PublicationJoinInputs {
 }
 
 impl DeclarationJoinInputs {
+    /// Observe the complete family inventory of these selected, owned interfaces.
+    /// This does not select lexical instances or inspect other retained custody.
+    pub fn inspect_family_closure(
+        &self,
+        includes: &[PathBuf],
+        settlement: &mut dyn FnMut(tidepool_extract_cmd::CompilerTransactionClose),
+    ) -> Result<Vec<crate::declaration_join::ExportIdentity>, CompileError> {
+        let outcome = self.0.inspect(includes, settlement)?;
+        match outcome.decision {
+            crate::declaration_join::JoinDecision::Accepted => outcome
+                .family_closure
+                .ok_or_else(|| failure("accepted interface inspection has no family closure")),
+            crate::declaration_join::JoinDecision::Rejected { diagnostic, .. } => {
+                Err(failure(diagnostic))
+            }
+        }
+    }
+
     pub fn interface(&self, owner: &ExactModuleIdentity) -> Option<&ExactIfaceArtifact> {
         self.0.interface(owner)
     }

@@ -200,9 +200,10 @@ pub(super) fn prepare_authored_projection(
             .unwrap_or_default(),
         evidence.instances(),
     )?;
-    let mut families = baseline
-        .map(|prior| prior.families.clone())
-        .unwrap_or_default();
+    let mut families = match baseline {
+        Some(prior) => prior.families.clone(),
+        None => initial_family_closure(initial_context, includes, settlement)?,
+    };
     families.extend_from_slice(evidence.family_closure());
     families.sort();
     families.dedup();
@@ -229,6 +230,21 @@ pub(super) fn prepare_authored_projection(
         projection,
         surface,
     }))
+}
+
+/// A source-initialized scope can retain interfaces before its first notebook
+/// declaration. Their families are compiler facts, separate from lexical selection.
+pub(super) fn initial_family_closure(
+    context: Option<&Arc<ExactDeclarationContext>>,
+    includes: &[PathBuf],
+    settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
+) -> Result<Vec<ExportIdentity>, SessionError> {
+    match context {
+        Some(context) => Ok(context
+            .declaration_join_inputs(Arc::new(tempfile::tempdir()?))?
+            .inspect_family_closure(includes, settlement)?),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Both cumulative private views and selected actor membranes use this issuer.
