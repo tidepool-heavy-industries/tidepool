@@ -74,7 +74,7 @@ import Tidepool.ExactHydration (forkExactContext, freshExactContext, ExactIfaceA
   emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, selectHydratedInterfaceInputs, hydrateInterfaceInputsWithPrior, admitCheckedValueInterface,
   readVerifiedExactIfaceClosure, captureCompletedInterfaceInputs, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, checkCapturedSessionInterface,
   newOriginalInterfaceArtifactsWithSessionCaptures, serializeOriginalInterface,
-  InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..))
+  InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), ChangedSessionAllocation(..))
 import Tidepool.Session
   ( SessionModule(..), SessionModuleKind(..), Generation(..), sessionModuleString, sessionHiPath
   , mkThinSessionIface, writeSessionIface, injectSessionIfaceWithBindings
@@ -379,7 +379,7 @@ verifyCompletedInterfaceMerges libdir work environment = do
   assert (decodedIdentity /= actualIdentity) "raw decoded input silently claimed a completed Session allocation"
   expectInterfaceFailure "retention replaced an independently decoded Session allocation"
     (InterfacePhaseHomeConflict ("main",sessionModuleString selected)
-      (PhaseHomeSessionAllocationChanged RetainInstalledHomes False False))
+      (PhaseHomeSessionAllocationChanged RetainInstalledHomes InterfaceAndDetails))
     (retainInstalledInterfaceInputs (hydratedExactEnvironment decodedOwner) completed)
   expectInterfaceFailure "acquisition replaced an independently decoded Session allocation"
     (InterfacePhaseHomeConflict ("main",sessionModuleString selected)

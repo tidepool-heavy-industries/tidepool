@@ -3266,7 +3266,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     originalEnvironment
               refused <- try (bindHydratedInterfacePhase selectedPrefix crossed)
               case refused of
-                Left (InterfacePhaseHomeConflict owner (PhaseHomeMetadataMismatch BindHydratedPhase expected present))
+                Left (InterfacePhaseHomeConflict owner (PhaseHomeMetadataMismatch {phaseConflictOperation=BindHydratedPhase,phaseConflictExpected=expected,phaseConflictObserved=present}))
                   | owner == ("main","CarriedFreshSource")
                   , phaseHomeOwner expected == owner
                   , phaseHomeOwner present == owner

@@ -203,7 +203,7 @@ import Tidepool.ExactHydration
   , runExactInterfaceOperation, readCheckedValueImportAuthority, readExactIfaceArtifacts, hydrateExactScope
   , readVerifiedExactIfaceClosure, readVerifiedExactIfaceClosureWithCheckedValues
   , selectVerifiedExactInterfaces, selectVerifiedValueInterfaces, checkedValueImportAuthorityFromVerified
-  , selectCapturedInterfaceInputs, hydrateInterfaceInputs, hydratedClosureAsCapturedInputs, hydratedExactInputs, hydratedExactEnvironment, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..)
+  , selectCapturedInterfaceInputs, hydrateInterfaceInputs, hydratedClosureAsCapturedInputs, hydratedExactInputs, hydratedExactEnvironment, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), ChangedSessionAllocation(..)
   , captureCompletedInterfaceInputs, emptyHydratedInterfaceClosure, hydratedInterfaceProduct
   , retainInstalledInterfaceInputs
   , captureProtectedTemplateImports, renderProtectedTemplateImports
@@ -6287,7 +6287,7 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
               , getOccString identifier == "x"]) $
             fail "details corruption control retained the captured value's semantic table"
           requireFailure "retention accepted deliberately substituted Session details"
-            (InterfacePhaseHomeConflict key (PhaseHomeSessionAllocationChanged RetainInstalledHomes True False))
+            (InterfacePhaseHomeConflict key (PhaseHomeSessionAllocationChanged RetainInstalledHomes DetailsOnly))
             (retainInstalledInterfaceInputs substitutedEnvironment closure)
           requireFailure "retention installed a missing capture" (InterfaceHydratedHomeMissing key)
             (retainInstalledInterfaceInputs absent closure)
@@ -6301,7 +6301,7 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
               == mi_iface_hash (mi_final_exts (hm_iface captureHome))) $
             fail "reinjection control changed bytes instead of the compiler allocation"
           requireFailure "retention accepted another same-hash capture allocation"
-            (InterfacePhaseHomeConflict key (PhaseHomeSessionAllocationChanged RetainInstalledHomes False False))
+            (InterfacePhaseHomeConflict key (PhaseHomeSessionAllocationChanged RetainInstalledHomes InterfaceAndDetails))
             (retainInstalledInterfaceInputs replacement closure)
           requireFailure "generic acquisition replaced another captured allocation"
             (InterfacePhaseHomeConflict key (PhaseHomeInterfaceAllocationChanged SelectPreKnotHome))

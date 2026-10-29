@@ -31,7 +31,7 @@ module Tidepool.ExactHydration
   , capturedSessionInterfaceFor, checkCapturedSessionInterface
   , InterfaceInputFailure(..)
   , PhaseHomeOperation(..), PhaseHomeMetadata(..), PhaseHomeMembershipChange(..)
-  , PhaseHomeConflictReason(..), phaseHomeMetadata
+  , ChangedSessionAllocation(..), PhaseHomeConflictReason(..), phaseHomeMetadata
   , readVerifiedExactIfaceClosure
   , readVerifiedExactIfaceClosureWithCheckedValues, readVerifiedExactIfaceClosureWithCheckedValuesReader
   , selectVerifiedExactInterfaces
@@ -246,10 +246,17 @@ data PhaseHomeMetadata = PhaseHomeMetadata
 data PhaseHomeMembershipChange = PhaseHomeAdded | PhaseHomeRemoved
   deriving (Eq,Show)
 
+data ChangedSessionAllocation = InterfaceOnly | DetailsOnly | InterfaceAndDetails
+  deriving (Eq,Show)
+
 -- These facts describe the failed check without inspecting any additional
 -- interface or details allocations.
 data PhaseHomeConflictReason
-  = PhaseHomeMetadataMismatch PhaseHomeOperation PhaseHomeMetadata PhaseHomeMetadata
+  = PhaseHomeMetadataMismatch
+      { phaseConflictOperation :: PhaseHomeOperation
+      , phaseConflictExpected :: PhaseHomeMetadata
+      , phaseConflictObserved :: PhaseHomeMetadata
+      }
   | PhaseHomeSourceKindMismatch PhaseHomeOperation HscSource
   | PhaseHomeZeroFingerprint PhaseHomeOperation
   | PhaseHomeBootConflict PhaseHomeOperation
@@ -257,8 +264,12 @@ data PhaseHomeConflictReason
   | PhaseHomeDecodedValueAlreadyAdmitted PhaseHomeOperation
   | PhaseHomeInterfaceAllocationChanged PhaseHomeOperation
   | PhaseHomeDetailsAllocationChanged PhaseHomeOperation
-  | PhaseHomeSessionAllocationChanged PhaseHomeOperation Bool Bool
-  | PhaseHomeAllocationChanged PhaseHomeOperation PhaseHomeMetadata PhaseHomeMetadata
+  | PhaseHomeSessionAllocationChanged PhaseHomeOperation ChangedSessionAllocation
+  | PhaseHomeAllocationChanged
+      { phaseConflictOperation :: PhaseHomeOperation
+      , phaseConflictExpected :: PhaseHomeMetadata
+      , phaseConflictObserved :: PhaseHomeMetadata
+      }
   | PhaseHomeMembershipChanged PhaseHomeOperation PhaseHomeMembershipChange
   deriving (Eq,Show)
 
@@ -2178,19 +2189,27 @@ checkInstalledInterfaceAllocation operation key owner present = do
   presentDetails <- evaluate (hm_details present) >>= makeStableName
   let sameInterface = expectedInterface == presentInterface
       sameDetails = expectedDetails == presentDetails
-      (sameAllocation,failure) = case owner of
-        SessionHomeInterface _ -> (sameInterface && sameDetails,InterfacePhaseHomeConflict key
-          (PhaseHomeSessionAllocationChanged operation sameInterface sameDetails))
-        HydratedOriginalInterface {} -> (sameDetails,InterfaceCompletedOwnerConflict key)
-        FinalizedHomeInterface {} -> (sameDetails,InterfaceCompletedOwnerConflict key)
+      failure = case owner of
+        SessionHomeInterface _ -> case (sameInterface,sameDetails) of
+          (True,True) -> Nothing
+          (False,True) -> Just (InterfacePhaseHomeConflict key
+            (PhaseHomeSessionAllocationChanged operation InterfaceOnly))
+          (True,False) -> Just (InterfacePhaseHomeConflict key
+            (PhaseHomeSessionAllocationChanged operation DetailsOnly))
+          (False,False) -> Just (InterfacePhaseHomeConflict key
+            (PhaseHomeSessionAllocationChanged operation InterfaceAndDetails))
+        HydratedOriginalInterface {} ->
+          if sameDetails then Nothing else Just (InterfaceCompletedOwnerConflict key)
+        FinalizedHomeInterface {} ->
+          if sameDetails then Nothing else Just (InterfaceCompletedOwnerConflict key)
       suffix = fst key ++ ":" ++ snd key
-  unless sameAllocation $ do
+  forM_ failure $ \conflict -> do
     timing <- readTimingEnabled
     emitCount timing ("interface_retention.iface_allocation_mismatch." ++ suffix)
       (if sameInterface then 0 else 1)
     emitCount timing ("interface_retention.details_allocation_mismatch." ++ suffix)
       (if sameDetails then 0 else 1)
-    throwIO failure
+    throwIO conflict
   unless sameInterface $ do
     timing <- readTimingEnabled
     emitCount timing ("interface_retention.ordinary_header_view." ++ suffix) 1
