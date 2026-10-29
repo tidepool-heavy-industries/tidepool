@@ -156,13 +156,24 @@ fn run_value(
     else {
         panic!("real checked binding")
     };
-    session.run_bind_with_sites(
-        "checkedStart",
-        compiled.code(),
-        &bound[0],
-        reservation.generation(),
-        report,
-    )
+    if reservation.item().kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Expression {
+        let lift = reservation.item().expression_lift().unwrap().unwrap();
+        session.run_observation_with_sites(
+            compiled.code(),
+            &bound[0],
+            reservation.generation(),
+            lift == tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful,
+            report,
+        )
+    } else {
+        session.run_bind_with_sites(
+            "checkedStart",
+            compiled.code(),
+            &bound[0],
+            reservation.generation(),
+            report,
+        )
+    }
 }
 
 #[test]
@@ -383,6 +394,38 @@ fn post_commit_completion_error_preserves_new_prefix_and_authored_progress() {
     assert!(
         matches!(&private.authored, PrivateAuthoredProgram::Active { prefix, predecessor, .. } if prefix.ptr_eq(&Arc::downgrade(&sibling)) && Arc::ptr_eq(predecessor, state.snapshot().world()))
     );
+    drop(private);
+    drop(state);
+
+    let (execution, prefix, checked, _cancellation) = fixture
+        .prepare("type NewReservedMarker = Int\nnewAnswer <- pure (42 :: NewReservedMarker)");
+    let sibling = prefix.clone();
+    let newer = fixture
+        .action(|session, _| {
+            session.start_checked_item(
+                prefix.clone(),
+                checked.checked_item(0).unwrap(),
+                |session, admission| {
+                    session.adopt_checked_declaration(admission)?;
+                    session
+                        .state
+                        .reserve_checked_item_start(prefix, checked.checked_item(1).unwrap())
+                },
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let next = sibling.snapshot();
+    assert_eq!(next.compiler_prefix.next_item(), 1);
+    assert!(
+        matches!(&sibling.state.lock().phase, CellPhase::Reserved(current) if Arc::ptr_eq(current, &newer.admission().ticket))
+    );
+    assert!(matches!(
+        execution.state.lock().authored,
+        PrivateAuthoredProgram::Active { .. }
+    ));
+    drop(newer);
+    assert_failed(&execution, &sibling, &next);
 }
 
 #[test]
@@ -412,6 +455,68 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
             PrivateAuthoredProgram::Ready(_)
         ));
     }
+    let (execution, prefix, checked, _cancellation) = fixture.prepare("43 :: Int");
+    let sibling = prefix.clone();
+    let (outcome, name) = fixture
+        .action(|session, report| {
+            session.start_checked_item(
+                prefix,
+                checked.checked_item(0).unwrap(),
+                |session, admission| {
+                    assert_eq!(
+                        admission.item().kind(),
+                        tidepool_toolchain::checked_cell::CheckedItemKind::Expression
+                    );
+                    let name = admission.observation_name().unwrap().to_owned();
+                    run_value(session, admission, report).map(|outcome| (outcome, name))
+                },
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
+    assert!(fixture
+        .session
+        .current_binding_in(execution.private_scope(), &name)
+        .is_some());
+    assert!(matches!(sibling.state.lock().phase, CellPhase::Complete(_)));
+    assert!(matches!(
+        execution.state.lock().authored,
+        PrivateAuthoredProgram::Ready(_)
+    ));
+
+    let (execution, prefix, checked, _cancellation) =
+        fixture.prepare("runningAnswer <- pure (41 :: Int)");
+    let sibling = prefix.clone();
+    let running = fixture
+        .action(|session, _| {
+            session.start_checked_item(
+                prefix,
+                checked.checked_item(0).unwrap(),
+                |session, admission| {
+                    let execution = admission.prefix().cell_program().items()[0]
+                        .native()
+                        .unwrap()
+                        .clone();
+                    admission.prefix().start(
+                        &session.state,
+                        session.run_context().lexical_scope,
+                        execution,
+                    )
+                },
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert!(matches!(sibling.state.lock().phase, CellPhase::Running(_)));
+    assert!(matches!(
+        execution.state.lock().authored,
+        PrivateAuthoredProgram::Active { .. }
+    ));
+    let before = sibling.snapshot();
+    drop(running);
+    assert_failed(&execution, &sibling, &before);
+
     let (execution, prefix, checked, _cancellation) =
         fixture.prepare("answer <- do { putStrLn \"park\"; pure (42 :: Int) }");
     fixture
