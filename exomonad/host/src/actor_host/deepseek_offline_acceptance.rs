@@ -485,10 +485,10 @@ fn bash(round: Round, call: &str, cmd: String) {
     round.call(
         call,
         "bash",
-        json!({"arguments":{"cmd":cmd, "workdir":null, "environment":null,
+        json!({"cmd":cmd, "workdir":null, "environment":null,
         "memory_mib":null, "tty":null, "stdin":null, "yield_time_ms":30000,
         "max_output_bytes":4096, "focus":null, "background":false,
-        "intent":"offline hosted Rust fixture compile and verification"},"delivery":"wait"}),
+        "intent":"offline hosted Rust fixture compile and verification"}),
     );
 }
 
@@ -629,8 +629,13 @@ async fn hosted_persona_handles_progress_while_commands_and_requests_are_pending
                 "Persona.Spec.runtimeSpec",
                 |_, project| {
                     project.haskell.source_roots = vec![".".into(), "workspace".into()];
+                    project
+                        .haskell
+                        .modules
+                        .retain(|module| module != "Jev.Operators");
                 },
             );
+            std::fs::remove_file(config.workspace.join(".exomonad/Jev/Operators.hs")).unwrap();
             configure_command_path(config);
             configure_provider_catalog(config, &auth);
             super::test_campaign::WorkspacePreparation::Authored
@@ -742,13 +747,24 @@ async fn hosted_persona_handles_progress_while_commands_and_requests_are_pending
         assert_eq!(root.output("handle-command-launch"), launch_output);
         assert_eq!(std::fs::read_to_string(&effects).unwrap(), format!("{marker}\n"));
         let good = issued_call(&root, "handle-good-after-refusal");
-        root.call("handle-good-after-refusal", "haskell", json!({"source":"display (41 + 1 == (42 :: Int))"}));
+        root.call("handle-good-after-refusal", "haskell", json!({"source":format!(
+            "retainedJob <- Cmd.lookupJob (pack {job:?})\nretainedStatus <- Cmd.status retainedJob\ndisplay (providerHandleValue + 1 == (42 :: Int) && case retainedStatus of {{ Cmd.CommandFinished result -> Cmd.commandOutcome result == Cmd.CommandExited 0 && Cmd.commandCleanup result == Cmd.CommandClean; _ -> False }})"
+        )}));
         let root = driver.next(host, actor).await;
         display_true(host, &good, &root);
         assert_eq!(host.context.actor.identity(), actor);
         assert!(host.context.actor.terminal().get().is_none());
-        root.call("handle-review-retire", "haskell", json!({"source":"retiredReviewer <- stopAgent handleReviewer\ndisplay retiredReviewer"}));
+        let retire = issued_call(&root, "handle-review-retire");
+        root.call("handle-review-retire", "haskell", json!({"source":"retiredReviewer <- stopAgent handleReviewer\ndisplay (case retiredReviewer of { StoppedNow -> True; AlreadyStopped -> True; StoppedReleasing -> True; _ -> False })"}));
         let root = driver.next(host, actor).await;
+        display_true(host, &retire, &root);
+        let installed = host.context.observer.installation(reviewer).await;
+        let terminal = installed.actor.terminal();
+        tokio::time::timeout(Duration::from_secs(30), terminal.wait()).await
+            .expect("the exact reviewer retires after the explicit stop");
+        let cleanup = terminal.cleanup().expect("reviewer retirement retains cleanup evidence");
+        assert_eq!(cleanup.actor(), reviewer);
+        assert!(cleanup.is_confirmed(), "{cleanup:?}");
         root.finish("handle-history-finished");
         assert!(driver.pending_http.is_empty());
         assert!(driver.pending_rounds.is_empty());
