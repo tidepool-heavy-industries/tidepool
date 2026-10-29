@@ -328,12 +328,24 @@ mod tests {
             std::fs::read(root.path().join(SELECTION)).unwrap(),
             selection
         );
-        std::fs::create_dir(first.owner()).unwrap();
-        std::fs::write(first.owner().join("owned-service.json"), b"{}").unwrap();
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(first.owner())
+            .unwrap();
+        let mut malformed = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(first.owner().join("owned-service.json"))
+            .unwrap();
+        malformed.write_all(b"{}").unwrap();
         let invalid = CompilerService::issue(root.path())
             .err()
             .unwrap()
             .to_string();
+        assert!(invalid.contains("missing field"), "{invalid}");
         assert!(invalid.contains("retained"), "{invalid}");
         assert_eq!(
             std::fs::read(root.path().join(SELECTION)).unwrap(),
