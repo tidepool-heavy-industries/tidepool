@@ -154,6 +154,34 @@
       "contract": {
         "binary": "//bridge/handlers:tidepool_handlers_unit_tests_binary",
         "families": {
+          "live": {
+            "compiler": "portable",
+            "disposition": "manual_measurement",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+            },
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "handlers::llm::tests::live_tests",
+                "handlers::jev::tests::live_tests",
+                "handlers::web::tests::live_tests"
+              ]
+            },
+            "resource_env": [
+              "LD_LIBRARY_PATH",
+              "TIDEPOOL_COMPILER_DEPLOYMENT",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
           "ordinary": {
             "compiler": "portable",
             "disposition": "ordinary",
@@ -162,7 +190,17 @@
             },
             "isolation": "process",
             "members": {
-              "all": true
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [
+                "handlers::llm::tests::live_tests",
+                "handlers::jev::tests::live_tests",
+                "handlers::web::tests::live_tests"
+              ],
+              "modules": [
+                "handlers",
+                "tests"
+              ]
             },
             "resource_env": [
               "LD_LIBRARY_PATH",
@@ -179,9 +217,13 @@
         "schema": 1
       },
       "targets": {
+        "live": {
+          "disposition": "manual_measurement",
+          "target": "//bridge/handlers:tidepool_handlers_live_tests"
+        },
         "ordinary": {
           "disposition": "ordinary",
-          "target": "//bridge/handlers:tidepool_handlers_unit_tests"
+          "target": "//bridge/handlers:tidepool_handlers_ordinary_tests"
         }
       }
     },
@@ -1838,13 +1880,50 @@
       "contract": {
         "binary": "//exomonad/node:exomonad_node_unit_tests_binary",
         "families": {
+          "measurements": {
+            "compiler": "none",
+            "disposition": "manual_measurement",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "host_command::tests::measurements",
+                "command_resources::tests::measurements"
+              ]
+            },
+            "resource_env": [
+              "EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
           "ordinary": {
             "compiler": "none",
             "disposition": "ordinary",
             "env": {},
             "isolation": "process",
             "members": {
-              "all": true
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [
+                "host_command::tests::measurements",
+                "command_resources::tests::measurements"
+              ],
+              "modules": [
+                "copy_admission",
+                "host_command",
+                "inbox",
+                "mount_namespace",
+                "network",
+                "process_boundary",
+                "process_supervisor",
+                "systemd_slice",
+                "tmux",
+                "command_resources"
+              ]
             },
             "resource_env": [
               "EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY",
@@ -1856,9 +1935,13 @@
         "schema": 1
       },
       "targets": {
+        "measurements": {
+          "disposition": "manual_measurement",
+          "target": "//exomonad/node:exomonad_node_measurements_tests"
+        },
         "ordinary": {
           "disposition": "ordinary",
-          "target": "//exomonad/node:exomonad_node_unit_tests"
+          "target": "//exomonad/node:exomonad_node_ordinary_tests"
         }
       }
     },
@@ -1867,13 +1950,54 @@
       "contract": {
         "binary": "//exomonad/node:overlay_rotation_binary",
         "families": {
+          "delegated": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "delegated",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "delegated_tests"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ],
+            "service_slice": "tidepool-completion-build.slice"
+          },
+          "measurements": {
+            "compiler": "none",
+            "disposition": "manual_measurement",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "measurements"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
           "ordinary": {
             "compiler": "none",
             "disposition": "ordinary",
             "env": {},
             "isolation": "process",
             "members": {
-              "all": true
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [],
+              "root_module": true
             },
             "resource_env": [
               "TIDEPOOL_TEST_SYSTEMCTL",
@@ -1884,9 +2008,17 @@
         "schema": 1
       },
       "targets": {
+        "delegated": {
+          "disposition": "ordinary",
+          "target": "//exomonad/node:overlay_rotation_delegated_tests"
+        },
+        "measurements": {
+          "disposition": "manual_measurement",
+          "target": "//exomonad/node:overlay_rotation_measurements_tests"
+        },
         "ordinary": {
           "disposition": "ordinary",
-          "target": "//exomonad/node:overlay_rotation"
+          "target": "//exomonad/node:overlay_rotation_ordinary_tests"
         }
       }
     },
@@ -2331,13 +2463,52 @@
       "contract": {
         "binary": "//tidepool/codegen:tidepool_codegen_unit_tests_binary",
         "families": {
+          "measurements": {
+            "compiler": "none",
+            "disposition": "manual_measurement",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "prepared_program::foreign_apply_tests::measurements"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_FREER_RESUME_FIXTURE_DIR",
+              "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
           "ordinary": {
             "compiler": "none",
             "disposition": "ordinary",
             "env": {},
             "isolation": "process",
             "members": {
-              "all": true
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [
+                "prepared_program::foreign_apply_tests::measurements"
+              ],
+              "modules": [
+                "binding_table",
+                "descriptor_bridge",
+                "entry_abi",
+                "host_fns",
+                "machine_state",
+                "native_stack",
+                "old_space",
+                "pipeline",
+                "prepared_program",
+                "resource_ledger",
+                "scope",
+                "stack_map",
+                "suspension"
+              ]
             },
             "resource_env": [
               "TIDEPOOL_FREER_RESUME_FIXTURE_DIR",
@@ -2350,9 +2521,13 @@
         "schema": 1
       },
       "targets": {
+        "measurements": {
+          "disposition": "manual_measurement",
+          "target": "//tidepool/codegen:tidepool_codegen_measurements_tests"
+        },
         "ordinary": {
           "disposition": "ordinary",
-          "target": "//tidepool/codegen:tidepool_codegen_unit_tests"
+          "target": "//tidepool/codegen:tidepool_codegen_ordinary_tests"
         }
       }
     },
@@ -2423,7 +2598,32 @@
             "env": {},
             "isolation": "process",
             "members": {
-              "all": true
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [],
+              "root_module": true
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_BASH",
+              "TIDEPOOL_TEST_PYTHON",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN",
+              "TIDEPOOL_TEST_WORKER_FIXTURE"
+            ]
+          },
+          "process_helpers": {
+            "compiler": "none",
+            "disposition": "support_process",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "process_helpers"
+              ]
             },
             "resource_env": [
               "TIDEPOOL_TEST_BASH",
@@ -2439,7 +2639,11 @@
       "targets": {
         "ordinary": {
           "disposition": "ordinary",
-          "target": "//tidepool/extract-cmd:build_products_frontend"
+          "target": "//tidepool/extract-cmd:build_products_frontend_ordinary_tests"
+        },
+        "process_helpers": {
+          "disposition": "support_process",
+          "target": "//tidepool/extract-cmd:build_products_frontend_process_helpers_tests"
         }
       }
     },
@@ -2497,6 +2701,32 @@
       "contract": {
         "binary": "//tidepool/extract-cmd:daemon_integration_binary",
         "families": {
+          "measurements": {
+            "compiler": "rooted",
+            "disposition": "manual_measurement",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+            },
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "native_fairness::measurements"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
           "portable": {
             "compiler": "portable",
             "disposition": "ordinary",
@@ -2549,6 +2779,27 @@
               "TIDEPOOL_TEST_SYSTEMD_RUN"
             ]
           },
+          "pure": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [
+                "native_fairness::measurements"
+              ],
+              "modules": [
+                "native_fairness",
+                "compiler_inputs"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
           "rooted": {
             "compiler": "rooted",
             "disposition": "ordinary",
@@ -2581,6 +2832,10 @@
         "schema": 1
       },
       "targets": {
+        "measurements": {
+          "disposition": "manual_measurement",
+          "target": "//tidepool/extract-cmd:daemon_integration_measurements_tests"
+        },
         "portable": {
           "disposition": "ordinary",
           "target": "//tidepool/extract-cmd:daemon_integration_portable_tests"
@@ -2588,6 +2843,10 @@
         "process_helpers": {
           "disposition": "support_process",
           "target": "//tidepool/extract-cmd:daemon_integration_process_helpers_tests"
+        },
+        "pure": {
+          "disposition": "ordinary",
+          "target": "//tidepool/extract-cmd:daemon_integration_pure_tests"
         },
         "rooted": {
           "disposition": "ordinary",
@@ -2729,7 +2988,23 @@
             "env": {},
             "isolation": "process",
             "members": {
-              "all": true
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [
+                "process::tests::process_helpers"
+              ],
+              "modules": [
+                "daemon",
+                "endpoint",
+                "frontend",
+                "native_demand",
+                "package_source",
+                "process",
+                "request",
+                "resources",
+                "service",
+                "tests"
+              ]
             },
             "resource_env": [
               "TIDEPOOL_TEST_BASH",
@@ -2738,6 +3013,24 @@
               "TIDEPOOL_TEST_SYSTEMD_RUN",
               "TIDEPOOL_TEST_WORKER_FIXTURE"
             ]
+          },
+          "process_helpers": {
+            "compiler": "none",
+            "disposition": "support_process",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "process::tests::process_helpers"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
           }
         },
         "schema": 1
@@ -2745,7 +3038,11 @@
       "targets": {
         "ordinary": {
           "disposition": "ordinary",
-          "target": "//tidepool/extract-cmd:tidepool_extract_cmd_unit_tests"
+          "target": "//tidepool/extract-cmd:tidepool_extract_cmd_ordinary_tests"
+        },
+        "process_helpers": {
+          "disposition": "support_process",
+          "target": "//tidepool/extract-cmd:tidepool_extract_cmd_process_helpers_tests"
         }
       }
     },
@@ -3170,7 +3467,7 @@
           ]
         },
         "//tidepool/runtime:runtime_world_disposal_history_test": {
-          "family": "owned",
+          "family": "active_only",
           "tests": [
             "session::resident::activation_input_tests::world_disposal_history::released_compiler_world_restores_while_retained_native_custody_executes"
           ]
@@ -3249,6 +3546,101 @@
       "contract": {
         "binary": "//tidepool/runtime:tidepool_runtime_unit_tests",
         "families": {
+          "active_only": {
+            "compiler": "owned-rooted",
+            "disposition": "ordinary",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1",
+              "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES": "0",
+              "TIDEPOOL_TEST_TRACE_PROFILE": "full"
+            },
+            "isolation": "delegated",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "session::resident::activation_input_tests::world_disposal_history"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_FREER_RESUME_FIXTURE_DIR",
+              "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR",
+              "TIDEPOOL_GHC",
+              "TIDEPOOL_HASKELL_ACTORS_DIR",
+              "TIDEPOOL_M3_FIXTURE_DIR",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ],
+            "service_slice": "tidepool-completion-build.slice"
+          },
+          "direct_measurements": {
+            "compiler": "portable",
+            "disposition": "manual_measurement",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+            },
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "session::turn::scaling_tests::direct_measurements"
+              ]
+            },
+            "resource_env": [
+              "LD_LIBRARY_PATH",
+              "TIDEPOOL_COMPILER_DEPLOYMENT",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_FREER_RESUME_FIXTURE_DIR",
+              "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR",
+              "TIDEPOOL_GHC",
+              "TIDEPOOL_HASKELL_ACTORS_DIR",
+              "TIDEPOOL_M3_FIXTURE_DIR",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
+          "durable_measurements": {
+            "compiler": "owned-rooted",
+            "disposition": "manual_measurement",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+            },
+            "isolation": "delegated",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "session::turn::scaling_tests::durable_measurements"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_FREER_RESUME_FIXTURE_DIR",
+              "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR",
+              "TIDEPOOL_GHC",
+              "TIDEPOOL_HASKELL_ACTORS_DIR",
+              "TIDEPOOL_M3_FIXTURE_DIR",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ],
+            "service_slice": "tidepool-completion-build.slice"
+          },
           "fresh_process": {
             "compiler": "rooted",
             "disposition": "ordinary",
@@ -3294,7 +3686,11 @@
               "exclude_modules": [
                 "session::render",
                 "session::binding_table",
-                "session::resident::exact_recovery_acceptance_tests"
+                "session::resident::exact_recovery_acceptance_tests",
+                "session::resident::activation_input_tests::world_disposal_history",
+                "session::turn::scaling_tests::direct_measurements",
+                "session::turn::scaling_tests::durable_measurements",
+                "session::turn::compiler_packet_replay"
               ],
               "modules": [
                 "session",
@@ -3317,6 +3713,36 @@
               "TIDEPOOL_TEST_SYSTEMD_RUN"
             ],
             "service_slice": "tidepool-completion-build.slice"
+          },
+          "packet_replay": {
+            "compiler": "owned-rooted",
+            "disposition": "manual_measurement",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+            },
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "session::turn::compiler_packet_replay"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_FREER_RESUME_FIXTURE_DIR",
+              "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR",
+              "TIDEPOOL_GHC",
+              "TIDEPOOL_HASKELL_ACTORS_DIR",
+              "TIDEPOOL_M3_FIXTURE_DIR",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
           },
           "process_helpers": {
             "compiler": "rooted",
@@ -3374,6 +3800,18 @@
         "schema": 1
       },
       "targets": {
+        "active_only": {
+          "disposition": "ordinary",
+          "target": "//tidepool/runtime:tidepool_runtime_active_only_tests"
+        },
+        "direct_measurements": {
+          "disposition": "manual_measurement",
+          "target": "//tidepool/runtime:tidepool_runtime_direct_measurements_tests"
+        },
+        "durable_measurements": {
+          "disposition": "manual_measurement",
+          "target": "//tidepool/runtime:tidepool_runtime_durable_measurements_tests"
+        },
         "fresh_process": {
           "disposition": "ordinary",
           "target": "//tidepool/runtime:tidepool_runtime_fresh_process_tests"
@@ -3381,6 +3819,10 @@
         "owned": {
           "disposition": "ordinary",
           "target": "//tidepool/runtime:tidepool_runtime_owned_tests"
+        },
+        "packet_replay": {
+          "disposition": "manual_measurement",
+          "target": "//tidepool/runtime:tidepool_runtime_packet_replay_tests"
         },
         "process_helpers": {
           "disposition": "support_process",
@@ -3757,9 +4199,9 @@
           ]
         },
         "//tidepool/toolchain:toolchain_world_reference_history_test": {
-          "family": "owned",
+          "family": "active_only",
           "tests": [
-            "artifacts::world_value_selection_tests::real_world_reference_history_restores_same_owner_and_rejects_crossed_ready"
+            "artifacts::world_value_selection_tests::active_only::real_world_reference_history_restores_same_owner_and_rejects_crossed_ready"
           ]
         },
         "//tidepool/toolchain:toolchain_world_value_selection_test": {
@@ -3779,15 +4221,21 @@
       "contract": {
         "binary": "//tidepool/toolchain:tidepool_toolchain_unit_tests_binary",
         "families": {
-          "owned": {
+          "active_only": {
             "compiler": "owned-rooted",
             "disposition": "ordinary",
             "env": {
-              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+              "TIDEPOOL_KEEP_TEST_LOGS": "1",
+              "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES": "0"
             },
             "isolation": "process",
             "members": {
-              "all": true
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "artifacts::world_value_selection_tests::active_only"
+              ]
             },
             "resource_env": [
               "TIDEPOOL_CATALOG_QUALIFICATION_SCRIPT",
@@ -3800,14 +4248,160 @@
               "TIDEPOOL_TEST_SYSTEMCTL",
               "TIDEPOOL_TEST_SYSTEMD_RUN"
             ]
+          },
+          "owned": {
+            "compiler": "owned-rooted",
+            "disposition": "ordinary",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+            },
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [
+                "module_candidates::fixture_packets::process_helpers",
+                "module_candidates::fixture_packets::codec",
+                "recovery_artifacts::tests::process_helpers",
+                "certified_products::tests::measurements",
+                "recovery_artifacts::tests::measurements",
+                "module_candidates::codec_measurement",
+                "module_candidates::tests::retained_diagnostics",
+                "checked_cell::tests::external_vectors",
+                "artifacts::world_value_selection_tests::active_only",
+                "module_candidates::fixture_packets::packet_helpers"
+              ],
+              "modules": [
+                "activation_preview",
+                "artifact_inventory",
+                "artifacts",
+                "cache",
+                "cell_plan",
+                "certified_products",
+                "checked_cell",
+                "compile_input",
+                "compiler_world",
+                "host_work",
+                "declaration_context",
+                "declaration_join",
+                "diag",
+                "digest",
+                "exact_context",
+                "execution_source",
+                "failclass",
+                "module_candidates",
+                "owned_input_arena",
+                "paths",
+                "prepared_artifact",
+                "recovery_artifacts",
+                "source_bundle",
+                "timing",
+                "toolchain",
+                "turn_observations"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_CATALOG_QUALIFICATION_SCRIPT",
+              "TIDEPOOL_CATALOG_TEST_PYTHON",
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
+          "packet_helpers": {
+            "compiler": "owned-rooted",
+            "disposition": "support_process",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+            },
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "module_candidates::fixture_packets::packet_helpers"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
+          "process_helpers": {
+            "compiler": "none",
+            "disposition": "support_process",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "module_candidates::fixture_packets::process_helpers",
+                "module_candidates::fixture_packets::codec",
+                "recovery_artifacts::tests::process_helpers"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
+          "retained_diagnostics": {
+            "compiler": "none",
+            "disposition": "manual_measurement",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "certified_products::tests::measurements",
+                "recovery_artifacts::tests::measurements",
+                "module_candidates::codec_measurement",
+                "module_candidates::tests::retained_diagnostics",
+                "checked_cell::tests::external_vectors"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
           }
         },
         "schema": 1
       },
       "targets": {
+        "active_only": {
+          "disposition": "ordinary",
+          "target": "//tidepool/toolchain:tidepool_toolchain_active_only_tests"
+        },
         "owned": {
           "disposition": "ordinary",
-          "target": "//tidepool/toolchain:tidepool_toolchain_unit_tests"
+          "target": "//tidepool/toolchain:tidepool_toolchain_owned_tests"
+        },
+        "packet_helpers": {
+          "disposition": "support_process",
+          "target": "//tidepool/toolchain:tidepool_toolchain_packet_helpers_tests"
+        },
+        "process_helpers": {
+          "disposition": "support_process",
+          "target": "//tidepool/toolchain:tidepool_toolchain_process_helpers_tests"
+        },
+        "retained_diagnostics": {
+          "disposition": "manual_measurement",
+          "target": "//tidepool/toolchain:tidepool_toolchain_retained_diagnostics_tests"
         }
       }
     }

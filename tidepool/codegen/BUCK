@@ -295,15 +295,6 @@ tidepool_rust_isolated_test(
         "tidepool/codegen/src/prepared_program/tests.rs",
     ],
     execution_contract = ":tidepool_codegen_unit_tests_binary_execution_contract",
-    execution_family = "ordinary",
-    resources = [
-        "//bridge/haskell:freer_resume_prepared",
-        "//bridge/haskell:freer_retention_prepared",
-    ],
-    resource_env = {
-        "TIDEPOOL_FREER_RESUME_FIXTURE_DIR": "$(location //bridge/haskell:freer_resume_prepared)",
-        "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR": "$(location //bridge/haskell:freer_retention_prepared)",
-    },
     visibility = ["PUBLIC"],
 )
 
@@ -437,7 +428,45 @@ test_execution_contract(
 
 test_execution_contract(
     name = "tidepool_codegen_unit_tests_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//tidepool/codegen:tidepool_codegen_unit_tests_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"TIDEPOOL_FREER_RESUME_FIXTURE_DIR\", \"TIDEPOOL_FREER_RETENTION_FIXTURE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//tidepool/codegen:tidepool_codegen_unit_tests_binary\", \"families\": {\"measurements\": {\"compiler\": \"none\", \"disposition\": \"manual_measurement\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"prepared_program::foreign_apply_tests::measurements\"]}, \"resource_env\": [\"TIDEPOOL_FREER_RESUME_FIXTURE_DIR\", \"TIDEPOOL_FREER_RETENTION_FIXTURE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [\"prepared_program::foreign_apply_tests::measurements\"], \"modules\": [\"binding_table\", \"descriptor_bridge\", \"entry_abi\", \"host_fns\", \"machine_state\", \"native_stack\", \"old_space\", \"pipeline\", \"prepared_program\", \"resource_ledger\", \"scope\", \"stack_map\", \"suspension\"]}, \"resource_env\": [\"TIDEPOOL_FREER_RESUME_FIXTURE_DIR\", \"TIDEPOOL_FREER_RETENTION_FIXTURE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "tidepool_codegen_ordinary_tests",
+    binary = ":tidepool_codegen_unit_tests_binary",
+    execution_contract = ":tidepool_codegen_unit_tests_binary_execution_contract",
+    execution_family = "ordinary",
+    resources = [
+        "//bridge/haskell:freer_resume_prepared",
+        "//bridge/haskell:freer_retention_prepared",
+    ],
+    resource_env = {
+        "TIDEPOOL_FREER_RESUME_FIXTURE_DIR": "$(location //bridge/haskell:freer_resume_prepared)",
+        "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR": "$(location //bridge/haskell:freer_retention_prepared)",
+    },
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "tidepool_codegen_measurements_tests",
+    binary = ":tidepool_codegen_unit_tests_binary",
+    execution_contract = ":tidepool_codegen_unit_tests_binary_execution_contract",
+    execution_family = "measurements",
+    resources = [
+        "//bridge/haskell:freer_resume_prepared",
+        "//bridge/haskell:freer_retention_prepared",
+    ],
+    resource_env = {
+        "TIDEPOOL_FREER_RESUME_FIXTURE_DIR": "$(location //bridge/haskell:freer_resume_prepared)",
+        "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR": "$(location //bridge/haskell:freer_retention_prepared)",
+    },
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
     visibility = ["PUBLIC"],
 )
 

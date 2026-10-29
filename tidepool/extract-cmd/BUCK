@@ -7,10 +7,8 @@ load("@prelude//rust:sources.bzl", "rust_filegroup")
 rust_filegroup(
     name = "tidepool_extract_cmd_sources",
     mapped_srcs = {
-        "//bridge/haskell:extract_request_source": "bridge/haskell/src/Tidepool/ExtractRequest.hs",
         "//bridge/haskell:worker_server_source": "bridge/haskell/src/Tidepool/WorkerServer.hs",
         "//bridge/haskell:rust_input_test_cell_splitter_fixtures_logging_producer_shape_txt": "bridge/haskell/test-cell-splitter/fixtures/logging/producer-shape.txt",
-        "//build/package:owned_service_report_source": "build/package/owned_service_report.py",
         "Cargo.toml": "tidepool/extract-cmd/Cargo.toml",
         "src/daemon.rs": "tidepool/extract-cmd/src/daemon.rs",
         "src/diagnostics.rs": "tidepool/extract-cmd/src/diagnostics.rs",
@@ -58,7 +56,6 @@ rust_filegroup(
         "//bridge/haskell:extract_request_source": "bridge/haskell/src/Tidepool/ExtractRequest.hs",
         "//bridge/haskell:worker_server_source": "bridge/haskell/src/Tidepool/WorkerServer.hs",
         "//bridge/haskell:rust_input_test_cell_splitter_fixtures_logging_producer_shape_txt": "bridge/haskell/test-cell-splitter/fixtures/logging/producer-shape.txt",
-        "//build/package:owned_service_report_source": "build/package/owned_service_report.py",
         "Cargo.toml": "tidepool/extract-cmd/Cargo.toml",
         "src/daemon.rs": "tidepool/extract-cmd/src/daemon.rs",
         "src/diagnostics.rs": "tidepool/extract-cmd/src/diagnostics.rs",
@@ -164,17 +161,6 @@ tidepool_rust_isolated_test(
         "tidepool/extract-cmd/src/fixtures/build_products_worker.rs",
     ],
     execution_contract = ":tidepool_extract_cmd_unit_tests_binary_execution_contract",
-    execution_family = "ordinary",
-    resources = [
-        ":build_products_worker_fixture",
-        "toolchains//:bash",
-        "toolchains//:python",
-    ],
-    resource_env = {
-        "TIDEPOOL_TEST_BASH": "$(exe toolchains//:bash)",
-        "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
-        "TIDEPOOL_TEST_WORKER_FIXTURE": "$(exe :build_products_worker_fixture)",
-    },
     visibility = ["PUBLIC"],
 )
 
@@ -214,17 +200,6 @@ tidepool_rust_isolated_test(
         "tidepool/extract-cmd/tests/build_products_frontend.rs",
     ],
     execution_contract = ":build_products_frontend_binary_execution_contract",
-    execution_family = "ordinary",
-    resources = [
-        ":build_products_worker_fixture",
-        "toolchains//:bash",
-        "toolchains//:python",
-    ],
-    resource_env = {
-        "TIDEPOOL_TEST_BASH": "$(exe toolchains//:bash)",
-        "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
-        "TIDEPOOL_TEST_WORKER_FIXTURE": "$(exe :build_products_worker_fixture)",
-    },
     compile_env = {"CARGO_BIN_EXE_tidepool-extract": "$(location //tidepool/extract-cmd:tidepool-extract)"},
     visibility = ["PUBLIC"],
 )
@@ -595,7 +570,49 @@ filegroup(
 
 test_execution_contract(
     name = "build_products_frontend_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//tidepool/extract-cmd:build_products_frontend_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"TIDEPOOL_TEST_BASH\", \"TIDEPOOL_TEST_PYTHON\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\", \"TIDEPOOL_TEST_WORKER_FIXTURE\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//tidepool/extract-cmd:build_products_frontend_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [], \"root_module\": true}, \"resource_env\": [\"TIDEPOOL_TEST_BASH\", \"TIDEPOOL_TEST_PYTHON\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\", \"TIDEPOOL_TEST_WORKER_FIXTURE\"]}, \"process_helpers\": {\"compiler\": \"none\", \"disposition\": \"support_process\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"process_helpers\"]}, \"resource_env\": [\"TIDEPOOL_TEST_BASH\", \"TIDEPOOL_TEST_PYTHON\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\", \"TIDEPOOL_TEST_WORKER_FIXTURE\"]}}, \"schema\": 1}",
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "build_products_frontend_ordinary_tests",
+    binary = ":build_products_frontend_binary",
+    execution_contract = ":build_products_frontend_binary_execution_contract",
+    execution_family = "ordinary",
+    resources = [
+        ":build_products_worker_fixture",
+        "toolchains//:bash",
+        "toolchains//:python",
+    ],
+    resource_env = {
+        "TIDEPOOL_TEST_BASH": "$(exe toolchains//:bash)",
+        "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
+        "TIDEPOOL_TEST_WORKER_FIXTURE": "$(exe :build_products_worker_fixture)",
+    },
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "build_products_frontend_process_helpers_tests",
+    binary = ":build_products_frontend_binary",
+    execution_contract = ":build_products_frontend_binary_execution_contract",
+    execution_family = "process_helpers",
+    resources = [
+        ":build_products_worker_fixture",
+        "toolchains//:bash",
+        "toolchains//:python",
+    ],
+    resource_env = {
+        "TIDEPOOL_TEST_BASH": "$(exe toolchains//:bash)",
+        "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
+        "TIDEPOOL_TEST_WORKER_FIXTURE": "$(exe :build_products_worker_fixture)",
+    },
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
     visibility = ["PUBLIC"],
 )
 
@@ -607,7 +624,7 @@ test_execution_contract(
 
 test_execution_contract(
     name = "daemon_integration_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//tidepool/extract-cmd:daemon_integration_binary\", \"families\": {\"portable\": {\"compiler\": \"portable\", \"disposition\": \"ordinary\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [], \"root_module\": true}, \"resource_env\": [\"LD_LIBRARY_PATH\", \"TIDEPOOL_COMPILER_DEPLOYMENT\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"process_helpers\": {\"compiler\": \"rooted\", \"disposition\": \"support_process\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"rooted_controls::process_helpers\"]}, \"resource_env\": [\"TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT\", \"TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"rooted\": {\"compiler\": \"rooted\", \"disposition\": \"ordinary\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [\"rooted_controls::process_helpers\"], \"modules\": [\"rooted_controls\"]}, \"resource_env\": [\"TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT\", \"TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//tidepool/extract-cmd:daemon_integration_binary\", \"families\": {\"measurements\": {\"compiler\": \"rooted\", \"disposition\": \"manual_measurement\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"native_fairness::measurements\"]}, \"resource_env\": [\"TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT\", \"TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"portable\": {\"compiler\": \"portable\", \"disposition\": \"ordinary\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [], \"root_module\": true}, \"resource_env\": [\"LD_LIBRARY_PATH\", \"TIDEPOOL_COMPILER_DEPLOYMENT\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"process_helpers\": {\"compiler\": \"rooted\", \"disposition\": \"support_process\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"rooted_controls::process_helpers\"]}, \"resource_env\": [\"TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT\", \"TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"pure\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [\"native_fairness::measurements\"], \"modules\": [\"native_fairness\", \"compiler_inputs\"]}, \"resource_env\": [\"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"rooted\": {\"compiler\": \"rooted\", \"disposition\": \"ordinary\", \"env\": {\"TIDEPOOL_KEEP_TEST_LOGS\": \"1\"}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [\"rooted_controls::process_helpers\"], \"modules\": [\"rooted_controls\"]}, \"resource_env\": [\"TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT\", \"TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG\", \"TIDEPOOL_EXTRACT\", \"TIDEPOOL_EXTRACT_WORKER\", \"TIDEPOOL_PRELUDE_DIR\", \"TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
     visibility = ["PUBLIC"],
 )
 
@@ -627,6 +644,43 @@ tidepool_rust_test_cases(
         "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_deployment)",
         "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
         "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES": "$(location //build/package:tidepool_extract_runtime_libraries)",
+        "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
+        "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
+        "TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR": "$(location //bridge/haskell:retained_import_test_sources)",
+    },
+    haskell_worker = True,
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "daemon_integration_pure_tests",
+    binary = ":daemon_integration_binary",
+    execution_contract = ":daemon_integration_binary_execution_contract",
+    execution_family = "pure",
+
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "daemon_integration_measurements_tests",
+    binary = ":daemon_integration_binary",
+    execution_contract = ":daemon_integration_binary_execution_contract",
+    execution_family = "measurements",
+    resources = [
+        "//bridge/haskell:facade_embedded_sources",
+        "//bridge/haskell:retained_import_test_sources",
+        "//build/package:compiler_service_deployment",
+    ],
+    resource_env = {
+        "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT": "$(location //build/package:compiler_service_deployment)/compiler-deployment.json",
+        "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin",
+        "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
         "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
         "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
         "TIDEPOOL_RETAINED_IMPORT_FIXTURE_DIR": "$(location //bridge/haskell:retained_import_test_sources)",
@@ -768,7 +822,40 @@ test_execution_contract(
 
 test_execution_contract(
     name = "tidepool_extract_cmd_unit_tests_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//tidepool/extract-cmd:tidepool_extract_cmd_unit_tests_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"TIDEPOOL_TEST_BASH\", \"TIDEPOOL_TEST_PYTHON\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\", \"TIDEPOOL_TEST_WORKER_FIXTURE\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//tidepool/extract-cmd:tidepool_extract_cmd_unit_tests_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [\"process::tests::process_helpers\"], \"modules\": [\"daemon\", \"endpoint\", \"frontend\", \"native_demand\", \"package_source\", \"process\", \"request\", \"resources\", \"service\", \"tests\"]}, \"resource_env\": [\"TIDEPOOL_TEST_BASH\", \"TIDEPOOL_TEST_PYTHON\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\", \"TIDEPOOL_TEST_WORKER_FIXTURE\"]}, \"process_helpers\": {\"compiler\": \"none\", \"disposition\": \"support_process\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"process::tests::process_helpers\"]}, \"resource_env\": [\"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "tidepool_extract_cmd_ordinary_tests",
+    binary = ":tidepool_extract_cmd_unit_tests_binary",
+    execution_contract = ":tidepool_extract_cmd_unit_tests_binary_execution_contract",
+    execution_family = "ordinary",
+    resources = [
+        ":build_products_worker_fixture",
+        "toolchains//:bash",
+        "toolchains//:python",
+    ],
+    resource_env = {
+        "TIDEPOOL_TEST_BASH": "$(exe toolchains//:bash)",
+        "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
+        "TIDEPOOL_TEST_WORKER_FIXTURE": "$(exe :build_products_worker_fixture)",
+    },
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "tidepool_extract_cmd_process_helpers_tests",
+    binary = ":tidepool_extract_cmd_unit_tests_binary",
+    execution_contract = ":tidepool_extract_cmd_unit_tests_binary_execution_contract",
+    execution_family = "process_helpers",
+
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
     visibility = ["PUBLIC"],
 )
 

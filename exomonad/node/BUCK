@@ -148,13 +148,6 @@ tidepool_rust_isolated_test(
         "exomonad/node/src/lib.rs",
     ],
     execution_contract = ":exomonad_node_unit_tests_binary_execution_contract",
-    execution_family = "ordinary",
-    resources = [
-        ":inbox_directory_fault_shared",
-    ],
-    resource_env = {
-        "EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY": "$(location :inbox_directory_fault_shared)",
-    },
     visibility = ["PUBLIC"],
 )
 
@@ -241,9 +234,6 @@ tidepool_rust_isolated_test(
         "exomonad/node/tests/overlay_rotation.rs",
     ],
     execution_contract = ":overlay_rotation_binary_execution_contract",
-    execution_family = "ordinary",
-
-    companion_executables = {"exomonad-view-helper": ":view_helper_fixture"},
     visibility = ["PUBLIC"],
 )
 
@@ -307,13 +297,83 @@ test_execution_contract(
 
 test_execution_contract(
     name = "exomonad_node_unit_tests_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//exomonad/node:exomonad_node_unit_tests_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//exomonad/node:exomonad_node_unit_tests_binary\", \"families\": {\"measurements\": {\"compiler\": \"none\", \"disposition\": \"manual_measurement\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"host_command::tests::measurements\", \"command_resources::tests::measurements\"]}, \"resource_env\": [\"EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [\"host_command::tests::measurements\", \"command_resources::tests::measurements\"], \"modules\": [\"copy_admission\", \"host_command\", \"inbox\", \"mount_namespace\", \"network\", \"process_boundary\", \"process_supervisor\", \"systemd_slice\", \"tmux\", \"command_resources\"]}, \"resource_env\": [\"EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "exomonad_node_ordinary_tests",
+    binary = ":exomonad_node_unit_tests_binary",
+    execution_contract = ":exomonad_node_unit_tests_binary_execution_contract",
+    execution_family = "ordinary",
+    resources = [
+        ":inbox_directory_fault_shared",
+    ],
+    resource_env = {
+        "EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY": "$(location :inbox_directory_fault_shared)",
+    },
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "exomonad_node_measurements_tests",
+    binary = ":exomonad_node_unit_tests_binary",
+    execution_contract = ":exomonad_node_unit_tests_binary_execution_contract",
+    execution_family = "measurements",
+    resources = [
+        ":inbox_directory_fault_shared",
+    ],
+    resource_env = {
+        "EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY": "$(location :inbox_directory_fault_shared)",
+    },
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
     visibility = ["PUBLIC"],
 )
 
 test_execution_contract(
     name = "overlay_rotation_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//exomonad/node:overlay_rotation_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//exomonad/node:overlay_rotation_binary\", \"families\": {\"delegated\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"delegated\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"delegated_tests\"]}, \"resource_env\": [\"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"], \"service_slice\": \"tidepool-completion-build.slice\"}, \"measurements\": {\"compiler\": \"none\", \"disposition\": \"manual_measurement\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"measurements\"]}, \"resource_env\": [\"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [], \"root_module\": true}, \"resource_env\": [\"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "overlay_rotation_ordinary_tests",
+    binary = ":overlay_rotation_binary",
+    execution_contract = ":overlay_rotation_binary_execution_contract",
+    execution_family = "ordinary",
+    companion_executables = {'exomonad-view-helper': ':view_helper_fixture'},
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "overlay_rotation_delegated_tests",
+    binary = ":overlay_rotation_binary",
+    execution_contract = ":overlay_rotation_binary_execution_contract",
+    execution_family = "delegated",
+    companion_executables = {'exomonad-view-helper': ':view_helper_fixture'},
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "overlay_rotation_measurements_tests",
+    binary = ":overlay_rotation_binary",
+    execution_contract = ":overlay_rotation_binary_execution_contract",
+    execution_family = "measurements",
+    companion_executables = {'exomonad-view-helper': ':view_helper_fixture'},
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
     visibility = ["PUBLIC"],
 )
 

@@ -5,7 +5,7 @@ mod codec;
 
 use super::*;
 use crate::certified_products::{
-    CapturedProducts, CertifiedProducts, ParsedModuleProducts, certify_products, decode_receipt_in,
+    certify_products, decode_receipt_in, CapturedProducts, CertifiedProducts, ParsedModuleProducts,
 };
 use crate::declaration_context::ExactDeclarationContext;
 use crate::declaration_join::ExactModuleIdentity;
@@ -851,17 +851,15 @@ mod packet_helpers {
         )));
         assert!(type_support.native_offers().is_empty());
         assert!(type_support.artifacts().selected_native_groups().is_empty());
-        assert!(
-            type_context
-                .module_interfaces()
-                .iter()
-                .any(|interface| interface.unit() == owner.unit
-                    && interface.module() == owner.module
-                    && interface.origin()
-                        == crate::certified_products::CanonicalOrigin::NativeAuthoredDeclaration {
-                            generation
-                        })
-        );
+        assert!(type_context
+            .module_interfaces()
+            .iter()
+            .any(|interface| interface.unit() == owner.unit
+                && interface.module() == owner.module
+                && interface.origin()
+                    == crate::certified_products::CanonicalOrigin::NativeAuthoredDeclaration {
+                        generation
+                    }));
         let request_root = fresh_fixture_request_root(&packet);
         let scope = Arc::new(context)
             .prepare_fixture_compilation(&request_root, endpoint.identity().producer_bytes())
@@ -954,20 +952,16 @@ fn published_fixture_intent_refuses_malformed_or_combined_selections() {
         &fixture_intent(&published),
         FixtureProducerContext::Published,
     );
-    assert!(
-        std::panic::catch_unwind(|| require_fixture_context(
-            &fixture_intent(&ordinary),
-            FixtureProducerContext::Published
-        ))
-        .is_err()
-    );
-    assert!(
-        std::panic::catch_unwind(|| require_fixture_context(
-            &fixture_intent(&published),
-            FixtureProducerContext::Finite
-        ))
-        .is_err()
-    );
+    assert!(std::panic::catch_unwind(|| require_fixture_context(
+        &fixture_intent(&ordinary),
+        FixtureProducerContext::Published
+    ))
+    .is_err());
+    assert!(std::panic::catch_unwind(|| require_fixture_context(
+        &fixture_intent(&published),
+        FixtureProducerContext::Finite
+    ))
+    .is_err());
     let mut mutations = Vec::new();
     let mut unknown = ordinary.clone();
     unknown[0] = Value::Text("unknown".into());
