@@ -105,12 +105,12 @@ For the maintained single-case browser gate:
 swarm-build just test-native //exomonad/host:facade_browser_test
 ```
 
-For individual M2 cases, discover the current owning libtest names with
-`swarm-build just test-list exomonad-host libraries`, then use
-`swarm-build just test-lib exomonad-host --ignored --exact FULL_NAME
---expected-count 1` with the case's required compiler mode and timeout. Inspect
-the selected target's resource declarations before execution. Linking or listing
-a test does not establish a passing gate.
+Named test families own compiler modes, runtime resources, ignored status,
+counts and watchdogs. Aliases may narrow family membership; callers do not
+select those inputs per case. M2's canonical named-family migration and
+qualification are pending. The behavior descriptions above do not establish a
+supported M2 execution route or a passing gate. Linking or listing a test does
+not establish execution.
 
 The historical `qualification.py run --cohort m1/m2` commands are unavailable.
 The [package guide](../../../build/package/README.md) now describes local runtime
