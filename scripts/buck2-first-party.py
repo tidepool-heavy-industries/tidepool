@@ -2219,6 +2219,8 @@ tidepool_buildscript_run(
                         "resident_workbench::request_tests::public_host_input_acceptance_and_abandonment_preserve_owned_bindings",
                         "resident_workbench::request_tests::reconstructed_public_host_cleanup_observes_existing_child_teardown",
                         "resident_workbench::request_tests::reconstructed_parked_abort_observes_existing_child_teardown",
+                        "resident_workbench::request_tests::retiring_a_child_session_defers_then_completes_once_custody_clears",
+                        "resident_workbench::request_tests::dropping_the_task_that_holds_an_armed_parked_hole_guard_aborts_the_hole",
                         "resident_workbench::request_tests::private_input_retirement_refusal_retains_original_cleanup_owner",
                         "resident_workbench::request_tests::retired_source_private_inputs_retire_through_cleanup_checkout",
                     ]) + "},"] if package_name == "exomonad-actor" else []),

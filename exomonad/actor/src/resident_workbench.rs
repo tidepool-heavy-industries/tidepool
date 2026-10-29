@@ -9472,7 +9472,7 @@ where
         let held_since = std::time::Instant::now();
         let image_registry = self.image_registry.clone();
         let source = self.source.config.clone();
-        let child_cleanup = self.sharing();
+        let child_cleanup = Arc::clone(&self.machines);
 
         enum Settlement {
             Restore(Vec<String>),
@@ -9521,7 +9521,6 @@ where
                 // Preserve the dedicated-child eligibility policy. This is
                 // another opportunity to drain its existing deferred custody.
                 let pending_owner = child_cleanup
-                    .machines
                     .pending_child_teardown
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -9555,7 +9554,6 @@ where
                         } => {
                             checkout.retire(reason);
                             child_cleanup
-                                .machines
                                 .finish_child_session_teardown(session_id, expected_child.as_ref());
                         }
                     }
@@ -9573,9 +9571,7 @@ where
                     checkout.retire(format!(
                         "machine became unavailable: a resident turn panicked ({message})"
                     ));
-                    child_cleanup
-                        .machines
-                        .finish_child_session_teardown(session_id, None);
+                    child_cleanup.finish_child_session_teardown(session_id, None);
                     tracing::info!(actor = %actor, session = ?session_id,
                         held_ms = held_since.elapsed().as_millis(),
                         "resident machine checkout released (panic)");
