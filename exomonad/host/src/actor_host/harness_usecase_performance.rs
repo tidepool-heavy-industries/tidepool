@@ -379,7 +379,6 @@ async fn notebook_phases(history: NotebookHistory, phases: &[Phase]) {
             "provider_calls": round.provider_calls.load(Ordering::SeqCst),
             "context_items": round.request.input.len(),
             "context_json_bytes": serde_json::to_vec(&round.request.input).unwrap().len(),
-            "workspace_preparation_ns": fixture.preparation_elapsed_ns(),
             "host_start_readiness_ns": fixture.startup_readiness_elapsed_ns(),
             "cold_scope": "fresh host/session; daemon and artifact cache history recorded externally",
         }),

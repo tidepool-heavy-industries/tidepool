@@ -655,7 +655,6 @@ async fn authored_persona_directory_reads_leave_later_cells_usable() {
             &host.runtime.store(), &origin, &after_reuse.settled_output("persona-later-reuse")),
             vec![notes, memory, "2".to_owned()]);
 
-        let installation = host.context.observer.installation(host.context.actor.identity()).await;
         after_reuse.finish();
     })).await;
 }

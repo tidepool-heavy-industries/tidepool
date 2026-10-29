@@ -564,7 +564,6 @@ class HarnessUsecasePerfReportTests(unittest.TestCase):
         activation["logical_compiler_requests"] = 0
         if cohort == "three-actor-capture":
             activation["sequence"] = 0
-            activation["workspace_preparation_ns"] = 11_000
             activation["host_start_readiness_ns"] = 7_000
         measured_phase = {"harness-eight-phase": "reuse-retained", "three-actor-capture": "root-fork-capture",
                           "persona-workbench": "warm-context-read-first",
@@ -1120,7 +1119,6 @@ class HarnessUsecasePerfReportTests(unittest.TestCase):
         rows[0]["workload_roster"] = list(reporter.THREE_ACTOR_PHASES)
         rows[1]["sequence"] = 0
         rows[1]["logical_compiler_requests"] = 0
-        rows[1]["workspace_preparation_ns"] = 11_000
         rows[1]["host_start_readiness_ns"] = 7_000
         rows[2:] = [
             {"schema": 1, "phase": phase, "sequence": index, "completed": True,
@@ -1141,7 +1139,7 @@ class HarnessUsecasePerfReportTests(unittest.TestCase):
         self.assertEqual(report["phase_coverage"]["expected_count"], 9)
         self.assertTrue(report["phase_coverage"]["complete"])
         self.assertEqual(report["phase_measurements"]["status"], "complete")
-        self.assertEqual(report["activation_timing"]["workspace_preparation_ns"], 11_000)
+        self.assertNotIn("workspace_preparation_ns", report["activation_timing"])
         self.assertEqual(report["activation_timing"]["host_start_readiness_ns"], 7_000)
         root_fork = next(phase for phase in report["phases"] if phase["phase"] == "root-fork-capture")
         self.assertEqual(root_fork["phase_record"]["boundary_kind"], "native")
@@ -1154,12 +1152,12 @@ class HarnessUsecasePerfReportTests(unittest.TestCase):
         self.assertEqual(first["behavior_role"], "first")
         self.assertEqual(repeated["behavior_role"], "retained_action_reuse")
 
-    def test_recursive_measurement_requires_prep_start_and_scripted_response_timings(self):
+    def test_recursive_measurement_requires_readiness_and_scripted_response_timings(self):
         record = self.make_complete_case("three-actor-capture")
         phase_path = self.root / "artifacts/phases.jsonl"
         rows = reporter.read_jsonl(phase_path)
         activation = next(row for row in rows if row["phase"] == "activation")
-        del activation["workspace_preparation_ns"]
+        del activation["host_start_readiness_ns"]
         root_setup = next(row for row in rows if row["phase"] == "root-setup")
         del root_setup["scripted_response_hold_ns"]
         self.write_jsonl(phase_path, rows)

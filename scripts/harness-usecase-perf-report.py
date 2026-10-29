@@ -1347,9 +1347,6 @@ def analyze(record_path):
     activation_evidence = activation.get("evidence", {}) if activation else {}
     if not isinstance(activation_evidence, dict):
         activation_evidence = {}
-    workspace_preparation_ns = (activation.get("workspace_preparation_ns") if activation else None)
-    if workspace_preparation_ns is None:
-        workspace_preparation_ns = activation_evidence.get("workspace_preparation_ns")
     host_start_readiness_ns = (activation.get("host_start_readiness_ns") if activation else None)
     if host_start_readiness_ns is None:
         host_start_readiness_ns = activation_evidence.get("host_start_readiness_ns")
@@ -1358,11 +1355,9 @@ def analyze(record_path):
             continue
         invalid_fields = [name for name in ("wall_ns", "logical_compiler_requests")
                           if type(phase.get(name)) is not int or phase[name] < 0]
-        if cohort_name == "three-actor-capture" and phase["phase"] == "activation":
-            invalid_fields.extend(name for name, value in (
-                ("workspace_preparation_ns", workspace_preparation_ns),
-                ("host_start_readiness_ns", host_start_readiness_ns),
-            ) if type(value) is not int or value < 0)
+        if (cohort_name == "three-actor-capture" and phase["phase"] == "activation"
+                and (type(host_start_readiness_ns) is not int or host_start_readiness_ns < 0)):
+            invalid_fields.append("host_start_readiness_ns")
         if cohort_name == "three-actor-capture" and phase["phase"] in PROVIDER_RESPONSE_PHASES:
             if type(phase.get("scripted_response_hold_ns")) is not int or phase["scripted_response_hold_ns"] < 0:
                 invalid_fields.append("scripted_response_hold_ns")
@@ -1567,9 +1562,8 @@ def analyze(record_path):
         },
         "activation": activation,
         "activation_timing": {
-            "workspace_preparation_ns": nonnegative_integer(workspace_preparation_ns),
             "host_start_readiness_ns": nonnegative_integer(host_start_readiness_ns),
-            "scope": "workspace preparation and production readiness are separate nested startup intervals",
+            "scope": "measured production host startup readiness interval",
         },
         "phase_coverage": phase_coverage,
         "phase_measurements": {
