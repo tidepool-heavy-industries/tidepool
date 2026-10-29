@@ -5769,9 +5769,9 @@ mod tests {
             [
                 "--owned-daemon-serve",
                 "/tmp/run/compiler-owners/selected",
-                "--persistent",
                 "--socket",
                 "/tmp/run/compiler.sock",
+                "--persistent",
                 "--workers",
                 "1",
                 "--rss-ceiling-mb",
