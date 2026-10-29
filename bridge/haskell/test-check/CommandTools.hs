@@ -88,7 +88,7 @@ tests = testGroup "command tools"
         [ (executeInput Nothing Nothing) {Tools.memory_mib = Just 0}
         , (executeInput Nothing Nothing) {Tools.tty = Just True, Tools.stdin = Just True}
         , executeInput (Just (-1)) Nothing
-        , (executeInput Nothing Nothing) {Tools.max_output_bytes = Just 0} ]
+        , Tools.Execute "printf λ" Nothing Nothing Nothing Nothing Nothing Nothing (Just 0) Nothing Nothing Nothing ]
   , testCase "accepted input is not followed by output rendering" $
       let (view, events) = runCommands (Tools.writeInput (Tools.WriteInput "input-job" (Just "λ") Nothing Nothing (Just 1024)))
        in check "write acknowledgment changed" (events == [InputSubmitted "input-job" "λ"] && case Tools.facts view of
