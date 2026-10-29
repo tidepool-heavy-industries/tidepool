@@ -3412,7 +3412,15 @@ async fn source_named_bash_soak_retains_one_hundred_command_receipts() {
                 assert_eq!(value["cleanup"], "CleanupClean", "{value}");
                 let job = value["session_id"].as_str().unwrap().to_owned();
                 assert!(jobs.insert(job.clone()), "each command owns a distinct job");
-                assert!(item["output"].as_str().unwrap().contains(&format!("soak-{index}")), "{item}");
+                let output = item["output"].as_str().unwrap();
+                let (session_line, body) = output.split_once('\n').expect("rendered command session header");
+                assert_eq!(session_line, format!("session_id: {job}"), "{item}");
+                let (_, stdout) = body.split_once('\n').expect("rendered terminal header precedes complete output");
+                let expected_stdout = format!("soak-{index}\n");
+                assert_eq!(stdout, expected_stdout, "the exact operation retains its own stdout: {item}");
+                assert_eq!(value["complete"], true, "{item}");
+                assert_eq!(value["stdout_end"], expected_stdout.len(), "{item}");
+                assert_eq!(value["stderr_end"], 0, "{item}");
                 let projected = super::embedded_policy::project_retained_result(&stored, operation)
                     .unwrap().expect("the owner accepts its native result format");
                 assert_eq!(round.settled_output(&operation.call.0), projected,
