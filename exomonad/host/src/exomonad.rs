@@ -4944,7 +4944,7 @@ mod tests {
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
-            while fixture.session.pane_status(&pane).await.unwrap().is_some() {
+            while fixture.session.list_panes().await.unwrap().contains(&pane) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
