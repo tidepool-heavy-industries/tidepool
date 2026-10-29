@@ -1340,6 +1340,45 @@ source = "git+https://example.invalid/tokio-tungstenite?rev=aaaaaaaaaaaaaaaaaaaa
 
 
 
+    def test_library_test_fixture_ownership_precedes_external_input_lookup(self):
+        fixtures = declared_generator_list("LIBRARY_TEST_FIXTURES")
+        toolchain_fixtures = fixtures[("tidepool-toolchain", "tidepool_toolchain")]
+        self.write("tidepool/toolchain/src/lib.rs", "pub mod outer {\n#[cfg(test)]\nmod checks {\n"
+                   + "\n".join(f'const FIXTURE_{index}: &[u8] = include_bytes!("../../../{relative}");'
+                               for index, relative in enumerate(sorted(toolchain_fixtures)))
+                   + "\n}\n}\n")
+        self.write("build/package/owned_service_report.py", "codec = True\n")
+        self.write("bridge/haskell/src/Tidepool/ExtractRequest.hs", "module Tidepool.ExtractRequest where\n")
+        self.write("bridge/haskell/src/Tidepool/WorkerServer.hs", "module Tidepool.WorkerServer where\n")
+        self.write("tidepool/extract-cmd/src/lib.rs", '''
+pub mod outer {
+    pub const WORKER: &str = include_str!("../../../bridge/haskell/src/Tidepool/WorkerServer.hs");
+    #[cfg(test)]
+    mod checks {
+        mod nested {
+            const REQUEST: &str = include_str!("../../../bridge/haskell/src/Tidepool/ExtractRequest.hs");
+            const CODEC: &[u8] = include_bytes!("../../../build/package/owned_service_report.py");
+        }
+    }
+}
+''')
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for directory, library, excluded in (
+            ("tidepool/toolchain", "tidepool_toolchain", toolchain_fixtures),
+            ("tidepool/extract-cmd", "tidepool_extract_cmd",
+             {"bridge/haskell/src/Tidepool/ExtractRequest.hs", "build/package/owned_service_report.py"}),
+        ):
+            with self.subTest(library=library):
+                _, groups = self.groups(directory)
+                production = set(groups[library + "_sources"].values())
+                tests = set(groups[library + "_unit_tests_sources"].values())
+                self.assertTrue(excluded.isdisjoint(production), production & excluded)
+                self.assertTrue(excluded.issubset(tests), excluded - tests)
+        _, extract = self.groups("tidepool/extract-cmd")
+        for name in ("tidepool_extract_cmd_sources", "tidepool_extract_cmd_unit_tests_sources"):
+            self.assertIn("bridge/haskell/src/Tidepool/WorkerServer.hs", extract[name].values())
+
     def test_toolchain_unit_target_declares_legacy_and_v4_join_fixtures(self):
         result = self.generate()
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -692,6 +692,9 @@ def source_inputs(package, target, features=(), test_target=False):
                 label = "toolchains//:workspace_git_resource[source_" + workspace_relative.replace("/", "_").replace(".", "_").replace("-", "_") + "]"
                 external[label] = repo_relative
                 continue
+            # An external input owner does not make test-only bytes production inputs.
+            if repo_relative in LIBRARY_TEST_FIXTURES.get((package["name"], target["name"]), set()):
+                continue
             if repo_relative in external_labels:
                 external[external_labels[repo_relative]] = repo_relative
                 continue
@@ -704,8 +707,6 @@ def source_inputs(package, target, features=(), test_target=False):
                 }
             ):
                 external["//exomonad/examples/workspace:facade_scaffold_sources"] = "exomonad/examples/workspace"
-                continue
-            if repo_relative in LIBRARY_TEST_FIXTURES.get((package["name"], target["name"]), set()):
                 continue
             if repo_relative.startswith("bridge/haskell/") and repo_relative not in external_labels:
                 relative = repo_relative.removeprefix("bridge/haskell/")
