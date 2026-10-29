@@ -51,13 +51,14 @@ impl RetirementDiagnosticEvidence {
     }
 
     pub(crate) fn unobserved_publication(error: &ResidentActorWorkbenchError) -> Self {
+        let facts = error.failure_facts();
         Self {
             detail: error.to_string(),
-            diagnostic: error.failure_diagnostic(),
+            diagnostic: facts.diagnostic,
             observation:
                 crate::resident_workbench::ActorGenerationPublicationRefusalObservation::Failed {
-                    cause: error.publication_failure_cause(),
-                    execution: error.execution_failure_kind(),
+                    cause: facts.publication,
+                    execution: facts.execution,
                     requires_recovery: true,
                 },
             retirement: None,
@@ -101,7 +102,7 @@ impl RetirementDiagnosticEvidence {
                 crate::resident_workbench::ActorGenerationCommit::Refused(detail)
                 | crate::resident_workbench::ActorGenerationCommit::Unconfirmed(detail),
             ) => (detail.to_string(), detail.failure_diagnostic()),
-            Err(error) => (error.to_string(), error.failure_diagnostic()),
+            Err(error) => (error.to_string(), error.failure_facts().diagnostic),
             Ok(crate::resident_workbench::ActorGenerationCommit::Published { .. }) => {
                 unreachable!("successful publication has no failure diagnostic")
             }

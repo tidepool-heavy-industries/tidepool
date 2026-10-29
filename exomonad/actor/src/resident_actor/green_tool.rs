@@ -324,9 +324,7 @@ where
             if let Some(mut frontier) = execution.apply(self, context, completion)? {
                 cursor.scopes = frontier.scopes;
                 let result = frontier.result.take().expect("ready native tool frontier");
-                if result.is_ok()
-                    || matches!(&result, Err(ResidentActorWorkbenchError::Delivered(_)))
-                {
+                if checkpoint_capture_delivered(&result) {
                     if let Some(child) = frontier
                         .attachment
                         .and_then(|attachment| attachment.observed_child)

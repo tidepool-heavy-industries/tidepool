@@ -1835,9 +1835,9 @@ mod tests {
             .into_initial_generation()
             .err()
             .expect("a typed unconfirmed outcome cannot finish startup");
-        assert!(failure.requires_recovery());
+        assert!(failure.failure_facts().requires_recovery);
         assert_eq!(
-            failure.publication_failure_cause(),
+            failure.failure_facts().publication,
             ActorPublicationFailureCause::RecoveryStore(StoreErrorKind::RecoveryRequired)
         );
         let crate::ResidentActorWorkbenchError::PublicationSettlement { failure } = failure else {
@@ -1863,7 +1863,7 @@ mod tests {
             tidepool_runtime::RuntimeError::SourceAdmission(source.clone()),
         ));
         assert_eq!(
-            error.publication_failure_cause(),
+            error.failure_facts().publication,
             Cause::SourceAdmission(source)
         );
         for kind in [
@@ -1881,7 +1881,7 @@ mod tests {
                 ))),
             ));
             assert_eq!(
-                error.publication_failure_cause(),
+                error.failure_facts().publication,
                 Cause::RecoveryStore(kind)
             );
         }
@@ -1893,12 +1893,12 @@ mod tests {
             crate::WorkbenchDiagnosticRefusal::InvocationChanged,
         );
         assert_eq!(
-            error.publication_failure_cause(),
+            error.failure_facts().publication,
             super::super::ActorPublicationFailureCause::OperationDiagnostic(
                 crate::WorkbenchDiagnosticRefusal::InvocationChanged,
             )
         );
-        assert!(!error.requires_recovery());
+        assert!(!error.failure_facts().requires_recovery);
     }
 
     #[test]
@@ -1940,11 +1940,11 @@ mod tests {
                 };
                 let error = crate::ResidentActorWorkbenchError::Resident(resident);
                 assert_eq!(
-                    error.publication_failure_cause(),
+                    error.failure_facts().publication,
                     Cause::RecoveryStore(kind)
                 );
                 assert_eq!(
-                    error.requires_recovery(),
+                    error.failure_facts().requires_recovery,
                     kind == StoreErrorKind::RecoveryRequired
                 );
             }
@@ -1973,9 +1973,9 @@ mod tests {
         let primary = refusal.outcome().clone();
         drop(fixture.preparation.take());
         let error = refusal.refuse_retirement(&mut original).unwrap_err();
-        assert!(error.requires_recovery());
+        assert!(error.failure_facts().requires_recovery);
         assert_eq!(
-            error.execution_failure_kind(),
+            error.failure_facts().execution,
             Some(tidepool_runtime::session::PreparedFailureKind::Cancelled)
         );
         let crate::ResidentActorWorkbenchError::PublicationSettlement { failure } = error else {
@@ -2007,9 +2007,9 @@ mod tests {
         let Err(error) = outcome.as_ref() else {
             panic!("the body remains unconfirmed")
         };
-        assert!(error.requires_recovery());
+        assert!(error.failure_facts().requires_recovery);
         assert_eq!(
-            error.execution_failure_kind(),
+            error.failure_facts().execution,
             Some(tidepool_runtime::session::PreparedFailureKind::Cancelled)
         );
         fixture.assert_candidate_unavailable();
@@ -2077,9 +2077,9 @@ mod tests {
                 let Err(error) = outcome.as_ref() else {
                     panic!("the contradictory observed outcome retains uncertainty")
                 };
-                assert!(error.requires_recovery());
+                assert!(error.failure_facts().requires_recovery);
                 assert_eq!(
-                    error.execution_failure_kind(),
+                    error.failure_facts().execution,
                     if refused {
                         None
                     } else {
@@ -2147,9 +2147,9 @@ mod tests {
                 else {
                     panic!("failed restoration must retain both outcomes")
                 };
-                assert!(error.requires_recovery());
+                assert!(error.failure_facts().requires_recovery);
                 assert_eq!(
-                    error.execution_failure_kind(),
+                    error.failure_facts().execution,
                     if visible {
                         None
                     } else {
@@ -2307,9 +2307,9 @@ mod tests {
                 } else {
                     owner.unobserved(primary)
                 };
-                assert!(error.requires_recovery());
+                assert!(error.failure_facts().requires_recovery);
                 assert_eq!(
-                    error.execution_failure_kind(),
+                    error.failure_facts().execution,
                     Some(tidepool_runtime::session::PreparedFailureKind::Cancelled)
                 );
                 let crate::ResidentActorWorkbenchError::PublicationSettlement { failure } = error

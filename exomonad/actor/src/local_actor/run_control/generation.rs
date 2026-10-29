@@ -309,7 +309,7 @@ impl InitialGenerationPublicationError {
             | Self::NotificationRefused => true,
             Self::NotStarted(preparation::PublicationNonStartKind::SpawnFailed) => true,
             Self::Body(outcome) => match outcome.as_ref() {
-                Err(error) => error.requires_recovery(),
+                Err(error) => error.failure_facts().requires_recovery,
                 Ok(ActorGenerationCommit::Unconfirmed(_)) => true,
                 Ok(ActorGenerationCommit::Refused(_) | ActorGenerationCommit::Published { .. }) => {
                     false

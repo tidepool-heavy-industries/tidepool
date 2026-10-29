@@ -3063,39 +3063,42 @@ pub enum ResidentError {
     /// cross-store shadow retract (a value bind evicting a same-name declaration head).
     #[error(transparent)]
     Session(#[from] SessionError),
+    /// Native completion produced output, but collection or checked capture failed.
+    #[error("{source}")]
+    TurnFinalization {
+        #[source]
+        source: Box<ResidentError>,
+        output: Vec<String>,
+    },
     /// The prepared engine refused or failed the turn.
     #[error("prepared engine: {0}")]
     Prepared(#[from] PreparedRuntimeError),
 }
 
 impl ResidentError {
-    /// Authored evaluation failures, excluding integrity and resource failures.
-    pub fn is_language_failure(&self) -> bool {
-        let execution = match self {
-            Self::Prepared(PreparedRuntimeError::Run(error))
-            | Self::Run(RuntimeError::Prepared(PreparedRuntimeError::Run(error))) => error,
-            _ => return false,
-        };
-        matches!(execution, tidepool_codegen::prepared_program::ExecutionError::Runtime(failure) if matches!(
-            failure.cause,
-            tidepool_codegen::host_fns::RuntimeError::UserError
-                | tidepool_codegen::host_fns::RuntimeError::UserErrorMsg(_)
-                | tidepool_codegen::host_fns::RuntimeError::Undefined
-                | tidepool_codegen::host_fns::RuntimeError::RaisedException
-                | tidepool_codegen::host_fns::RuntimeError::RaisedExceptionMessage(_)
-                | tidepool_codegen::host_fns::RuntimeError::PatternMatchFailure(_)
-        ))
+    /// Transfer completed output once without consuming the typed failure.
+    pub fn take_finalization_output(&mut self) -> Vec<String> {
+        match self {
+            Self::TurnFinalization { output, .. } => std::mem::take(output),
+            Self::ActivationInputConsumed { source, .. }
+            | Self::ActivationMountCommitted { source, .. } => source.take_finalization_output(),
+            Self::ChildCallbackCleanup { rejection, .. } => rejection.take_finalization_output(),
+            _ => Vec::new(),
+        }
     }
 
-    /// Whether this failure is only an observation budget running out
-    /// somewhere in the turn — materializing a display value, or observing a
-    /// suspended effect's own request so it can be classified and dispatched
-    /// — rather than a fault in the program, the heap, or the value. A
-    /// caller that only needs to know whether the size limit tripped (as
-    /// opposed to reading the specific failure) uses this instead of
-    /// matching the `Prepared`/`Run`/`Observation` chain itself.
-    pub fn is_observation_budget_exhausted(&self) -> bool {
-        matches!(self, Self::Prepared(error) if is_observation_budget_exhausted(error))
+    fn turn_finalization(outcome: ResidentOutcome, source: ResidentError) -> Self {
+        let output = match outcome {
+            ResidentOutcome::Completed { output, .. }
+            | ResidentOutcome::BindingsCommitted { output }
+            | ResidentOutcome::SupersededReturn { output, .. }
+            | ResidentOutcome::Suspended { output, .. }
+            | ResidentOutcome::Deferred { output, .. } => output,
+        };
+        Self::TurnFinalization {
+            source: Box::new(source),
+            output,
+        }
     }
 }
 
@@ -3119,42 +3122,6 @@ impl ResidentResumeError {
     }
 }
 
-impl ResidentError {
-    /// Which workbench failure layer this error belongs to — see
-    /// [`crate::session::workbench::WorkbenchFailureLayer`]. Install errors
-    /// are refused before this prepared program runs; earlier input units may
-    /// already have committed effects. `None` covers an ordinary
-    /// program-language fault (a pattern match failure, a case trap, a
-    /// bootstrap or table-merge failure) that never reached an effect
-    /// boundary or the observation step, and any error this classification
-    /// does not yet cover.
-    ///
-    /// The prepared engine distinguishes handler failures from observation
-    /// failures. The tolerated
-    /// budget-exhausted case [`is_observation_budget_exhausted`] handles
-    /// separately, before a hard error like this one is ever produced).
-    #[must_use]
-    pub fn failure_layer(&self) -> Option<crate::session::workbench::WorkbenchFailureLayer> {
-        use crate::session::workbench::WorkbenchFailureLayer;
-        match self {
-            Self::Run(RuntimeError::Jit(_)) => Some(WorkbenchFailureLayer::Effect),
-            Self::Prepared(prepared) => match prepared.stage() {
-                super::prepared::PreparedFailureStage::Install => {
-                    Some(WorkbenchFailureLayer::Install)
-                }
-                super::prepared::PreparedFailureStage::Run => match prepared {
-                    PreparedRuntimeError::Run(
-                        tidepool_codegen::prepared_program::ExecutionError::Observation(_),
-                    ) => Some(WorkbenchFailureLayer::Observation),
-                    PreparedRuntimeError::Handler { .. } => Some(WorkbenchFailureLayer::Effect),
-                    _ => None,
-                },
-            },
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod failure_layer_tests {
     use super::*;
@@ -3171,11 +3138,11 @@ mod failure_layer_tests {
         ));
 
         assert_eq!(
-            install.failure_layer(),
+            install.failure_facts().layer(),
             Some(WorkbenchFailureLayer::Install)
         );
         assert_eq!(
-            compile.failure_layer(),
+            compile.failure_facts().layer(),
             Some(WorkbenchFailureLayer::Install)
         );
         assert_eq!(
@@ -3193,10 +3160,10 @@ mod failure_layer_tests {
             ResidentError::Prepared(PreparedRuntimeError::Run(ExecutionError::NotQuiescent));
 
         assert_eq!(
-            observation.failure_layer(),
+            observation.failure_facts().layer(),
             Some(WorkbenchFailureLayer::Observation)
         );
-        assert_eq!(language.failure_layer(), None);
+        assert_eq!(language.failure_facts().layer(), None);
         assert_eq!(
             PreparedRuntimeError::Run(ExecutionError::NotQuiescent).stage(),
             PreparedFailureStage::Run
@@ -4232,13 +4199,15 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
         // binding or its completed effects. Keep the handle and report the cut.
         SettlePlan::Bind(ValueTier::ForceData) => match engine.observe(program, handle) {
             Ok(value) => Ok(PreparedRun::Done { handle, value }),
-            Err(error) if is_observation_budget_exhausted(&error) => Ok(PreparedRun::Done {
-                handle,
-                value: HaskellValue::Con(
-                    tidepool_codegen::observation::OVERSIZE_SENTINEL,
-                    Vec::new(),
-                ),
-            }),
+            Err(error) if error.failure_facts().fallback().is_observation_budget() => {
+                Ok(PreparedRun::Done {
+                    handle,
+                    value: HaskellValue::Con(
+                        tidepool_codegen::observation::OVERSIZE_SENTINEL,
+                        Vec::new(),
+                    ),
+                })
+            }
             Err(error) => {
                 engine.release(handle);
                 Err(error)
@@ -4262,7 +4231,7 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
                 // field stays retained and is a sound binding.
                 match engine.observe(program, *field) {
                     Ok(_) => {}
-                    Err(error) if is_observation_budget_exhausted(&error) => {}
+                    Err(error) if error.failure_facts().fallback().is_observation_budget() => {}
                     Err(error) => {
                         engine.release(*field);
                         // The failing field is released; release the rest.
@@ -4280,18 +4249,6 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
             Ok(PreparedRun::Projected { fields })
         }
     }
-}
-
-/// Whether `error` is only the observation budget running out while
-/// materializing a value for display.
-///
-/// This is the one observation failure that says nothing about the program,
-/// the heap, or the value: the traversal simply stopped. Every other variant
-/// — an unauthenticated address, a descriptor integrity error, an
-/// unobservable object kind — reports that something is actually wrong, and
-/// must still fail the unit.
-fn is_observation_budget_exhausted(error: &PreparedRuntimeError) -> bool {
-    matches!(error, PreparedRuntimeError::Run(inner) if inner.is_observation_budget_exhausted())
 }
 
 type ContinuationResourceOwner = Arc<dyn std::any::Any + Send + Sync>;
@@ -9663,7 +9620,9 @@ where
         // turn's failure.
         if let Some(engine) = self.state.prepared_mut() {
             if engine.disposition() == tidepool_codegen::machine::MachineDisposition::Reusable {
-                engine.quiesce_and_collect()?;
+                if let Err(error) = engine.quiesce_and_collect() {
+                    return Err(ResidentError::turn_finalization(outcome, error.into()));
+                }
             }
         }
         if matches!(
@@ -9672,9 +9631,13 @@ where
         ) {
             if let Some(captured) = captured {
                 let (ticket, values) = captured.into_parts();
-                if let super::admission::CheckedCaptureSettlement::Discarded(bindings) =
-                    ticket.settle(&mut self.state, values)?
-                {
+                let settled = match ticket.settle(&mut self.state, values) {
+                    Ok(settled) => settled,
+                    Err(error) => {
+                        return Err(ResidentError::turn_finalization(outcome, error.into()));
+                    }
+                };
+                if let super::admission::CheckedCaptureSettlement::Discarded(bindings) = settled {
                     self.settle_dropped_custody();
                     return Ok(match outcome {
                         ResidentOutcome::Completed { output, result } => {
@@ -13948,10 +13911,12 @@ mod authored_publication_tests {
                 .as_ref()
                 .err()
                 .expect("real transferred A must refuse under unrelated valid B");
-            assert_eq!(
-                failure.source_admission,
-                Some(super::super::SourceAdmissionError::StaleSourceLease)
-            );
+            assert!(matches!(
+                failure.cause,
+                crate::session::CellCheckCause::SourceAdmission(
+                    super::super::SourceAdmissionError::StaleSourceLease
+                )
+            ));
             assert!(matches!(
                 refused.close(),
                 crate::CompilerTransactionClose::NotStarted
@@ -16250,6 +16215,10 @@ pub(in crate::session) mod exact_recovery_acceptance_tests;
 mod paired_publication_tests;
 
 #[cfg(test)]
+#[path = "turn_finalization_tests.rs"]
+mod turn_finalization_tests;
+
+#[cfg(test)]
 #[path = "activation_input_tests.rs"]
 mod activation_input_tests;
 
@@ -17275,7 +17244,11 @@ mod tool_presentation_failure_tests {
             let error = ResidentError::Prepared(PreparedRuntimeError::Run(
                 ExecutionError::Runtime(MachineFailure { cause, disposition }),
             ));
-            assert_eq!(error.is_language_failure(), authored);
+            assert_eq!(
+                error.failure_facts().fallback()
+                    == crate::failclass::FailureFallback::AuthoredRuntime,
+                authored
+            );
         }
     }
 }

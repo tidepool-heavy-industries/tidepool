@@ -1427,7 +1427,10 @@ mod tests {
                     .compiler_close
                     .as_ref()
                     .is_some_and(|close| close.resources_retired()));
-                failure.error
+                match failure.cause {
+                    tidepool_runtime::session::CellCheckCause::Compiler(error) => error,
+                    cause => panic!("fixture cell failed outside compilation: {cause:?}"),
+                }
             })
         }
         let begin = |session: &mut FixtureSession| {

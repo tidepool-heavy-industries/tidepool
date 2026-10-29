@@ -9,7 +9,7 @@ fn kernel_failure_roundtrip_keeps_compiler_diagnostic_and_plain_failure() {
     for original in [compiler, crate::KernelBehaviorError::new("scope released")] {
         let expected = original.clone();
         let retained = ResidentActorWorkbenchError::from(original);
-        assert_eq!(retained.failure_diagnostic(), expected.diagnostic);
+        assert_eq!(retained.failure_facts().diagnostic, expected.diagnostic);
         assert_eq!(retained.into_kernel_behavior_error(), expected);
     }
 }
@@ -25,7 +25,8 @@ fn activation_committed_failure_preserves_compiler_infrastructure_diagnostic() {
         }),
     };
     let diagnostic = error
-        .failure_diagnostic()
+        .failure_facts()
+        .diagnostic
         .expect("committed diagnostic retained");
     assert_eq!(diagnostic.class, FailureClass::Infra);
     assert_eq!(
@@ -82,7 +83,7 @@ fn activation_compile_failure_keeps_stage_typed_diagnostics_and_bounded_text() {
                 message: message.clone(),
             }]),
         };
-        let diagnostic = error.failure_diagnostic().unwrap();
+        let diagnostic = error.failure_facts().diagnostic.unwrap();
         assert_eq!(diagnostic.class, FailureClass::UserHaskell);
         assert_eq!(
             diagnostic.cause,
@@ -125,7 +126,9 @@ fn parser_failure_routes_source_only_and_preserves_non_source_classes() {
         source.items.is_none(),
         "a parser failure has no accepted source plan"
     );
-    let CompileError::Diagnostics(retained) = source.error else {
+    let tidepool_runtime::session::CellCheckCause::Compiler(CompileError::Diagnostics(retained)) =
+        source.cause
+    else {
         panic!("source diagnostic lost")
     };
     assert_eq!(retained[0].message, diagnostic.message);
@@ -139,11 +142,11 @@ fn parser_failure_routes_source_only_and_preserves_non_source_classes() {
     ] {
         let expected = classify_compile(&error);
         let mapped = cell_check_error(error.into(), ":}");
-        assert!(matches!(
-            mapped,
-            ResidentActorWorkbenchError::CompileInfrastructure(_)
-        ));
-        let actual = mapped.failure_diagnostic().expect("classified failure");
+        assert!(matches!(mapped, ResidentActorWorkbenchError::CellCheck(_)));
+        let actual = mapped
+            .failure_facts()
+            .diagnostic
+            .expect("classified failure");
         assert_eq!(actual.class, expected.class);
         assert_eq!(actual.phase, expected.phase);
         assert_eq!(actual.cause, expected.cause);
@@ -155,7 +158,8 @@ fn preflight_infrastructure_failure_keeps_compiler_class_and_cause() {
     let failure = CompileError::MissingOutput(std::path::PathBuf::from("missing-output")).into();
     let error = cell_check_error(failure, "authored cell");
     let diagnostic = error
-        .failure_diagnostic()
+        .failure_facts()
+        .diagnostic
         .expect("compile failure classified");
     assert_eq!(diagnostic.class, FailureClass::Infra);
     assert_eq!(
@@ -167,9 +171,7 @@ fn preflight_infrastructure_failure_keeps_compiler_class_and_cause() {
         Some(tidepool_toolchain::failclass::CompileFailureCause::MissingOutput)
     );
     assert!(error.to_string().contains("missing-output"));
-    assert!(error
-        .to_string()
-        .starts_with("resident workbench compiler infrastructure failed:"));
+    assert!(error.to_string().contains("missing-output"));
 }
 
 #[test]
@@ -210,7 +212,8 @@ fn renderer_production_keeps_action_and_unconfirmed_close_together() {
         CompileError::ExtractFailed(detail) if detail == "primary renderer action"
     ));
     let diagnostic = error
-        .failure_diagnostic()
+        .failure_facts()
+        .diagnostic
         .expect("compound renderer failure retains infrastructure evidence");
     assert_eq!(diagnostic.class, FailureClass::Infra);
     assert_eq!(
@@ -220,8 +223,8 @@ fn renderer_production_keeps_action_and_unconfirmed_close_together() {
     assert!(diagnostic.message.contains("primary renderer action"));
     assert!(diagnostic.message.contains("compiler close is unconfirmed"));
     assert!(error.to_string().contains("primary renderer action"));
-    assert!(!error.is_tool_presentation_failure());
-    assert!(error.requires_recovery());
+    assert!(!error.failure_facts().fallback().permits_presentation());
+    assert!(error.failure_facts().requires_recovery);
 }
 
 #[test]
@@ -240,14 +243,15 @@ fn renderer_production_keeps_action_and_publication_refusal_together() {
         producer_join: None,
     };
     let diagnostic = error
-        .failure_diagnostic()
+        .failure_facts()
+        .diagnostic
         .expect("compound renderer failure retains infrastructure evidence");
     assert_eq!(diagnostic.class, FailureClass::Infra);
     assert!(diagnostic.message.contains("primary renderer action"));
     assert!(diagnostic.message.contains("compiler publication failed"));
     assert!(error.to_string().contains("primary renderer action"));
-    assert!(!error.is_tool_presentation_failure());
-    assert!(error.requires_recovery());
+    assert!(!error.failure_facts().fallback().permits_presentation());
+    assert!(error.failure_facts().requires_recovery);
 }
 
 #[test]
@@ -271,12 +275,18 @@ fn renderer_clean_admission_failure_preserves_the_resident_recovery_requirement(
             )),
             producer_join: None,
         };
-        assert_eq!(renderer.requires_recovery(), original.requires_recovery());
         assert_eq!(
-            renderer.requires_recovery(),
+            renderer.failure_facts().requires_recovery,
+            original.failure_facts().requires_recovery
+        );
+        assert_eq!(
+            renderer.failure_facts().requires_recovery,
             kind == StoreErrorKind::RecoveryRequired
         );
-        assert_eq!(renderer.failure_diagnostic(), original.failure_diagnostic());
+        assert_eq!(
+            renderer.failure_facts().diagnostic,
+            original.failure_facts().diagnostic
+        );
     }
 }
 
@@ -307,15 +317,15 @@ fn renderer_language_failure_keeps_primary_when_original_source_is_fenced() {
         producer_join: None,
         admission: Box::new(ResidentActorWorkbenchError::SourceAdmission(refusal)),
     };
-    let diagnostic = error.failure_diagnostic().unwrap();
+    let diagnostic = error.failure_facts().diagnostic.unwrap();
     assert_eq!(diagnostic.class, FailureClass::UserHaskell);
     assert!(diagnostic
         .message
         .contains("retained renderer source diagnostic"));
     assert!(diagnostic.message.contains("Fenced"));
-    assert!(!error.is_tool_presentation_failure());
-    assert!(!error.is_observation_budget_exhausted());
-    assert!(!error.requires_recovery());
+    assert!(!error.failure_facts().fallback().permits_presentation());
+    assert!(!error.failure_facts().fallback().is_observation_budget());
+    assert!(!error.failure_facts().requires_recovery);
     let ResidentActorWorkbenchError::RendererAdmission {
         failure, admission, ..
     } = error
@@ -353,10 +363,10 @@ fn renderer_admission_failure_keeps_independent_recovery_requirement() {
             )),
         };
         assert_eq!(
-            error.requires_recovery(),
+            error.failure_facts().requires_recovery,
             kind == StoreErrorKind::RecoveryRequired
         );
-        let diagnostic = error.failure_diagnostic().unwrap();
+        let diagnostic = error.failure_facts().diagnostic.unwrap();
         assert_eq!(
             diagnostic.cause,
             Some(tidepool_toolchain::failclass::CompileFailureCause::MissingOutput)
@@ -366,4 +376,231 @@ fn renderer_admission_failure_keeps_independent_recovery_requirement() {
             .message
             .contains("independent admission obligation"));
     }
+}
+
+#[test]
+fn turn_finalization_preserves_native_and_session_failure_classification() {
+    use tidepool_codegen::prepared_program::ExecutionError;
+    use tidepool_runtime::session::{SessionError, StoreError, StoreErrorKind};
+    for native in [false, true] {
+        let cause = if native {
+            ResidentError::Prepared(tidepool_runtime::session::PreparedRuntimeError::Run(
+                ExecutionError::Invariant("collection refused"),
+            ))
+        } else {
+            ResidentError::Session(SessionError::RecoveryStore(Box::new(StoreError {
+                path: "finalization.db".into(),
+                kind: StoreErrorKind::RecoveryRequired,
+                detail: "publication uncertainty".into(),
+            })))
+        };
+        let expected_diagnostic = cause.failure_facts().diagnostic().cloned();
+        let expected_kind = cause.failure_facts().kind();
+        let expected_layer = cause.failure_facts().layer();
+        let expected_publication = runtime_publication_cause(
+            &cause.failure_facts(),
+            ActorPublicationFailureCause::Resident,
+        );
+        let error = ResidentActorWorkbenchError::Resident(ResidentError::TurnFinalization {
+            source: Box::new(cause),
+            output: vec!["produced output".into()],
+        });
+        assert_eq!(error.failure_facts().diagnostic, expected_diagnostic);
+        assert_eq!(error.failure_facts().execution, expected_kind);
+        assert_eq!(error.failure_facts().publication, expected_publication);
+        assert_eq!(error.failure_facts().requires_recovery, !native);
+        assert!(!error.failure_facts().fallback().permits_presentation());
+        let ResidentActorWorkbenchError::Resident(inner) = error else {
+            unreachable!()
+        };
+        assert_eq!(inner.failure_facts().layer(), expected_layer);
+        assert!(
+            inner.failure_facts().fallback()
+                != tidepool_runtime::failclass::FailureFallback::AuthoredRuntime
+        );
+        assert!(!inner.failure_facts().fallback().is_observation_budget());
+    }
+}
+
+#[test]
+fn compound_facts_preserve_primary_evidence_and_veto_fallback() {
+    use tidepool_codegen::{
+        host_fns::RuntimeError as Cause,
+        machine_state::{MachineDisposition, MachineFailure},
+        prepared_program::{ExecutionError, ObservationFailure},
+    };
+    use tidepool_runtime::failclass::FailureFallback;
+    use tidepool_runtime::session::{
+        PreparedFailureKind, PreparedRuntimeError, SessionError, StoreError, StoreErrorKind,
+    };
+    let recovery = || {
+        ResidentActorWorkbenchError::Resident(ResidentError::Session(SessionError::RecoveryStore(
+            Box::new(StoreError {
+                path: "compound-store".into(),
+                kind: StoreErrorKind::RecoveryRequired,
+                detail: "independent cleanup".into(),
+            }),
+        )))
+    };
+    let cases = [
+        (
+            ResidentActorWorkbenchError::Delivered(ResidentError::Prepared(
+                PreparedRuntimeError::Run(ExecutionError::Runtime(MachineFailure {
+                    cause: Cause::UserErrorMsg("ordinary".into()),
+                    disposition: MachineDisposition::Reusable,
+                })),
+            )),
+            Some(PreparedFailureKind::Language),
+            true,
+            FailureResponseDelivery::Consumed,
+        ),
+        (
+            ResidentActorWorkbenchError::Resident(ResidentError::Prepared(
+                PreparedRuntimeError::Run(ExecutionError::Observation(
+                    ObservationFailure::BudgetExceeded { limit: 2 },
+                )),
+            )),
+            Some(PreparedFailureKind::Language),
+            true,
+            FailureResponseDelivery::Unspecified,
+        ),
+        (
+            ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::ExplicitCancellation,
+            ),
+            Some(PreparedFailureKind::Cancelled),
+            false,
+            FailureResponseDelivery::Unspecified,
+        ),
+        (
+            ResidentActorWorkbenchError::Compile(CompileError::Diagnostics(vec![])),
+            None,
+            false,
+            FailureResponseDelivery::Unspecified,
+        ),
+    ];
+    for (primary, kind, presentation, delivery) in cases {
+        let facts = primary.failure_facts();
+        assert_eq!(facts.execution, kind);
+        assert_eq!(facts.fallback().permits_presentation(), presentation);
+        assert_eq!(facts.delivery, delivery);
+        assert!(!facts.requires_recovery);
+        let expected = (facts.layer, facts.diagnostic, facts.publication);
+        let wrapped = ResidentActorWorkbenchError::FinalizationAfterFailure {
+            primary: Box::new(primary),
+            secondary: Box::new(recovery()),
+        };
+        let facts = wrapped.failure_facts();
+        assert_eq!(facts.execution, kind);
+        assert_eq!(
+            (
+                facts.layer,
+                facts.diagnostic.clone(),
+                facts.publication.clone()
+            ),
+            expected
+        );
+        assert_eq!(facts.delivery, delivery);
+        assert!(facts.requires_recovery);
+        assert_eq!(facts.fallback(), FailureFallback::Forbidden);
+    }
+    let request = crate::RequestId(71);
+    let primary = ResidentActorWorkbenchError::RequestReplyRefused {
+        request,
+        refusal: crate::RequestReplyAdmissionError::Unavailable("exact refusal".into()),
+    };
+    let wrapped = ResidentActorWorkbenchError::FinalizationAfterFailure {
+        primary: Box::new(primary),
+        secondary: Box::new(ResidentActorWorkbenchError::InvocationCancelled(
+            crate::WorkbenchCancellationCause::ExplicitCancellation,
+        )),
+    };
+    let facts = wrapped.failure_facts();
+    assert_eq!(
+        facts.execution, None,
+        "secondary cancellation must not replace primary kind"
+    );
+    assert!(
+        matches!(facts.reply_refusal, Some((retained, crate::RequestReplyAdmissionError::Unavailable(ref detail))) if retained == request && detail == "exact refusal")
+    );
+    assert_eq!(facts.fallback(), FailureFallback::Forbidden);
+    let binding = ResidentActorWorkbenchError::ActivationBindingCommitted {
+        binding: tidepool_repr::SessionVarId::from_extract(72),
+        source: Box::new(ResidentActorWorkbenchError::CompletedResultObservation {
+            detail: "display".into(),
+            recovered_bindings: vec!["retained".into()],
+        }),
+    };
+    assert_eq!(binding.failure_facts().bindings, &["retained"]);
+    assert_eq!(
+        binding.failure_facts().fallback(),
+        FailureFallback::Forbidden
+    );
+}
+
+#[test]
+fn nested_failure_history_retains_delivery_and_publication_envelope() {
+    use tidepool_codegen::{
+        host_fns::RuntimeError as Cause,
+        machine_state::{MachineDisposition, MachineFailure},
+        prepared_program::ExecutionError,
+    };
+    use tidepool_runtime::failclass::FailureFallback;
+    use tidepool_runtime::session::{
+        PreparedFailureKind, PreparedRuntimeError, SessionError, StoreError, StoreErrorKind,
+        WorkbenchFailureLayer,
+    };
+    let native = ResidentError::Prepared(PreparedRuntimeError::Run(ExecutionError::Runtime(
+        MachineFailure {
+            cause: Cause::UserErrorMsg("ordinary cause".into()),
+            disposition: MachineDisposition::Reusable,
+        },
+    )));
+    let mut error = ResidentActorWorkbenchError::FinalizationAfterFailure {
+        primary: Box::new(ResidentActorWorkbenchError::Delivered(
+            ResidentError::TurnFinalization {
+                source: Box::new(native),
+                output: vec!["prior output".into()],
+            },
+        )),
+        secondary: Box::new(ResidentActorWorkbenchError::Resident(
+            ResidentError::Session(SessionError::RecoveryStore(Box::new(StoreError {
+                path: "secondary".into(),
+                kind: StoreErrorKind::RecoveryRequired,
+                detail: "secondary cleanup".into(),
+            }))),
+        )),
+    };
+    let facts = error.failure_facts();
+    assert_eq!(facts.execution, Some(PreparedFailureKind::Language));
+    assert_eq!(facts.layer, Some(WorkbenchFailureLayer::Effect));
+    assert_eq!(
+        facts.diagnostic.unwrap().phase,
+        tidepool_toolchain::failclass::Phase::Run
+    );
+    assert_eq!(facts.publication, ActorPublicationFailureCause::Delivered);
+    assert_eq!(facts.delivery, FailureResponseDelivery::Consumed);
+    assert!(facts.requires_recovery);
+    assert_eq!(facts.fallback, FailureFallback::Forbidden);
+    assert_eq!(error.take_finalization_output(), ["prior output"]);
+    assert!(error.take_finalization_output().is_empty());
+    let publication = ResidentActorWorkbenchError::PublicationSettlement {
+        failure: Box::new(ActorPublicationSettlementFailure {
+            outcome: Arc::new(Err(error)),
+            settlement: PublicationSettlementError::ReopenAttempted,
+        }),
+    };
+    let facts = publication.failure_facts();
+    assert_eq!(facts.execution, Some(PreparedFailureKind::Language));
+    assert_eq!(facts.layer, Some(WorkbenchFailureLayer::Effect));
+    let diagnostic = facts.diagnostic.unwrap();
+    assert_eq!(diagnostic.class, FailureClass::Infra);
+    assert_eq!(
+        diagnostic.phase,
+        tidepool_toolchain::failclass::Phase::Install
+    );
+    assert_eq!(facts.publication, ActorPublicationFailureCause::Delivered);
+    assert_eq!(facts.delivery, FailureResponseDelivery::Consumed);
+    assert!(facts.requires_recovery);
+    assert_eq!(facts.fallback, FailureFallback::Forbidden);
 }

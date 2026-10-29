@@ -1642,7 +1642,7 @@ where
         let output = frame.output();
         let revision = frame.revision();
         let (delivered, disposition, detail) = match answer {
-            Err(error) if error.is_observation_budget_exhausted() => (
+            Err(error) if error.failure_facts().fallback().is_observation_budget() => (
                 output.to_owned(),
                 Disposition::Abstained(
                     "tool result too large for the slot to relay through its own effects".into(),
@@ -2923,7 +2923,7 @@ fn private_publication_rejection(
     // A run fence remains a recovery requirement even if cancellation also
     // wins this invocation. Retain the exact failure and completed receipts.
     control.publication_decision().terminate();
-    let publication = if source.requires_recovery() {
+    let publication = if source.failure_facts().requires_recovery {
         WorkbenchPublicationOutcome::RecoveryRequired {
             detail: source.to_string(),
         }

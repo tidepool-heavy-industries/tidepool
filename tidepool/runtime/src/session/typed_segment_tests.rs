@@ -435,8 +435,16 @@ fn execute_semantic_cell(
                 |owner, report| prepare_cell_program_admitted(owner, admission, report),
             )
             .map_err(|error| ResidentError::Run(error.into()))?;
-        let (checked, program) = finish_cell_program_admitted(settled)
-            .map_err(|failure| crate::session::SessionError::Compile(failure.error))?;
+        let (checked, program) =
+            finish_cell_program_admitted(settled).map_err(|failure| match failure.cause {
+                crate::session::CellCheckCause::Compiler(error) => {
+                    crate::session::SessionError::Compile(error)
+                }
+                crate::session::CellCheckCause::SourceAdmission(error) => {
+                    crate::session::SessionError::SourceAdmission(error)
+                }
+                crate::session::CellCheckCause::Session(error) => *error,
+            })?;
         observe(&program);
         if let SemanticChecks::Shape(shape) = checks {
             assert_segment_shape(&program, shape);

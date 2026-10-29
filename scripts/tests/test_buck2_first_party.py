@@ -1604,6 +1604,7 @@ const REVIEW_PROMPT: &str = include_str!("../../../exomonad/examples/workspace/.
         cases = {}
         for name in ("facade_process_tests", "facade_host_tests", "facade_host_raw_test",
                      "facade_root_startup_source_test", "facade_root_declaration_recovery_test",
+                     "facade_failure_prefix_test",
                      "facade_reload_supersession_test",
                      "facade_introspection_service_test",
                      "facade_late_output_test", "facade_browser_test", "exomonad_host_unit_tests_all"):
@@ -1643,6 +1644,18 @@ const REVIEW_PROMPT: &str = include_str!("../../../exomonad/examples/workspace/.
         self.assertEqual(supersession["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
                          "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
         self.assertIn("//build/package:compiler_service_deployment", supersession["resources"])
+        prefix = cases["facade_failure_prefix_test"]
+        self.assertEqual(prefix["exact_tests"], [
+            "actor_host::native_prefix_publication_tests::notebook_failed_cells_preserve_public_state_and_receipts",
+        ])
+        self.assertEqual(prefix["expected_count"], 1)
+        self.assertEqual(prefix["case_compiler_modes"], {
+            name: "owned-resident" for name in prefix["exact_tests"]
+        })
+        self.assertEqual(prefix["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
+                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
+        self.assertIn("//build/package:compiler_service_deployment", prefix["resources"])
+        self.assertNotIn("//build/package:compiler_deployment", prefix["resources"])
         startup = cases["facade_root_startup_source_test"]
         self.assertEqual(startup["exact_tests"], [
             "actor_host::startup_context_acceptance_tests::released_root_startup_already_owns_its_source_generation",

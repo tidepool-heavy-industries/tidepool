@@ -138,7 +138,7 @@ impl PublicationWriter {
             else {
                 panic!("captured-A publication must fail before visibility");
             };
-            match error.publication_failure_cause() {
+            match error.failure_facts().publication {
                 crate::resident_workbench::ActorPublicationFailureCause::SourceAdmission(
                     tidepool_runtime::session::SourceAdmissionError::Closed {
                         scope,

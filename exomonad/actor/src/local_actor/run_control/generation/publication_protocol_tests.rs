@@ -136,7 +136,7 @@ impl RunControlClient {
             let error = ResidentActorWorkbenchError::InitialPublication {
                 source: Box::new(error),
             };
-            assert_eq!(error.requires_recovery(), retained);
+            assert_eq!(error.failure_facts().requires_recovery, retained);
             assert_eq!(owner.settled_obligations(), !retained);
             assert!(owner.confirmed_generation().is_none());
             assert!(state.current_generation().is_none());

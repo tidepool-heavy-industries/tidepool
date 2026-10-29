@@ -1391,7 +1391,9 @@ RUNTIME_CHECKED_CAPTURE_CASES = ["session::resident::authored_publication_tests:
 )] + ["session::admission::scoped_inputs::tests::"
       "historical_native_authorization_requires_actual_stage_terminal_and_admitted_value",
       "session::admission::scoped_inputs::tests::"
-      "same_stage_native_authorization_uses_exact_producer_and_rejects_unselected_inputs"]
+      "same_stage_native_authorization_uses_exact_producer_and_rejects_unselected_inputs",
+      "session::resident::turn_finalization_tests::"
+      "capture_refusal_retains_actual_output_without_publishing_values"]
 RUNTIME_PARKED_CAPTURE_CASES = ["session::turn::scaling_tests::typed_segment_tests::" + name for name in (
     "checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects",
     "historical_native_captures_bind_the_original_value_after_shadowing",
@@ -1728,6 +1730,9 @@ def facade_test_cases(binary):
             "actor_host::source_reload_tests::a_reloaded_module_starts_a_fresh_notebook_and_preserves_issued_bindings",
             "actor_host::documentation_tests::stateful_recipe_controls_keep_sources_and_use_explicit_fresh_starts",
         ], host_env, stateful_paths, stateful_resources, True, False, 600),
+        ("facade_failure_prefix_test", [
+            "actor_host::native_prefix_publication_tests::notebook_failed_cells_preserve_public_state_and_receipts",
+        ], host_env, service_host_paths, service_host_resources, True, False, 900),
         ("facade_root_declaration_recovery_test", [
             "actor_host::root_declaration_recovery::tests::cold_root_readback_requires_the_exact_persisted_actor_incarnation",
         ], host_env, service_host_paths, service_host_resources, True, False, 900),
@@ -1912,6 +1917,7 @@ def facade_test_cases(binary):
                           f"    expected_count = {len(tests)},"])
         if name in (
             "facade_stateful_lifecycle_tests",
+            "facade_failure_prefix_test",
             "facade_root_startup_source_test",
             "facade_root_declaration_recovery_test",
             "facade_introspection_service_test",

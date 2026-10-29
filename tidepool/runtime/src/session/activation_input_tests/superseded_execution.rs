@@ -587,7 +587,11 @@ fn retired_source_discards_failed_and_cancelled_suffixes_without_losing_prior_wr
                 "{error:?}"
             );
         } else {
-            assert!(error.is_language_failure(), "{error:?}");
+            assert!(
+                error.failure_facts().fallback()
+                    == crate::failclass::FailureFallback::AuthoredRuntime,
+                "{error:?}"
+            );
         }
         let proof = retire(&resident);
         let before = resident.public_visibility_snapshot_in(resident.public_scope());

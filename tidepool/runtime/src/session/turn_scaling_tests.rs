@@ -1778,7 +1778,15 @@ where
             None,
             |_| compile_cell(),
         )
-        .map_err(|failure| crate::session::SessionError::Compile(failure.error))?;
+        .map_err(|failure| match failure.cause {
+            crate::session::CellCheckCause::Compiler(error) => {
+                crate::session::SessionError::Compile(error)
+            }
+            crate::session::CellCheckCause::SourceAdmission(error) => {
+                crate::session::SessionError::SourceAdmission(error)
+            }
+            crate::session::CellCheckCause::Session(error) => *error,
+        })?;
         observe(&program);
         assert!(!checked.items.is_empty());
         if matches!(

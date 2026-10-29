@@ -213,7 +213,7 @@ fn publication_error_obeys_the_cancellation_arbiter_and_retains_diagnostics() {
                 point: failure.point,
                 total: failure.total,
                 publication: failure.publication,
-                diagnostic: failure.source.failure_diagnostic(),
+                diagnostic: failure.source.failure_facts().diagnostic,
                 detail: failure.source.to_string(),
             },
         ));
@@ -408,7 +408,7 @@ async fn sibling_fence_before_preflight(cancel: bool, client: crate::CompilerPre
         )),
     };
     assert!(
-        error.requires_recovery(),
+        error.failure_facts().requires_recovery,
         "preflight refused with {error:?}"
     );
     let failure = private_publication_rejection(
@@ -597,7 +597,7 @@ fn active_unit_failure_keeps_receipts_and_typed_cause_through_publication_failur
             WorkbenchFailurePoint::InputUnit { index: 1 }
         ));
         assert_eq!(
-            failure.source.execution_failure_kind(),
+            failure.source.failure_facts().execution,
             cancelled.then_some(tidepool_runtime::session::PreparedFailureKind::Cancelled)
         );
         let ResidentActorWorkbenchError::FinalizationAfterFailure { primary, secondary } =
@@ -690,7 +690,7 @@ fn current_unit_output_survives_ordinary_failure_without_claiming_cancellation()
             )
         };
         let failure = workbench_failure_from_active_unit(&mut cursor, 3, source);
-        assert_eq!(failure.source.execution_failure_kind(), None);
+        assert_eq!(failure.source.failure_facts().execution, None);
         assert_eq!(failure.receipts.len(), 2);
         assert_eq!(failure.receipts[0], receipt());
         let current = &failure.receipts[1];

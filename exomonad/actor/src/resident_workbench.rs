@@ -520,7 +520,9 @@ fn explain_source_order(
     failure: &mut tidepool_runtime::session::CellCheckFailure,
     cell_source: &str,
 ) {
-    let CompileError::Diagnostics(diagnostics) = &mut failure.error else {
+    let tidepool_runtime::session::CellCheckCause::Compiler(CompileError::Diagnostics(diagnostics)) =
+        &mut failure.cause
+    else {
         return;
     };
     let Some(collision) =
@@ -552,19 +554,9 @@ fn cell_check_error(
     failure: tidepool_runtime::session::CellCheckFailure,
     cell_source: &str,
 ) -> ResidentActorWorkbenchError {
-    if let Some(error) = &failure.source_admission {
-        return error.clone().into();
-    }
-    if classify_compile(&failure.error).class == FailureClass::UserHaskell {
-        let mut failure = failure;
-        explain_source_order(&mut failure, cell_source);
-        ResidentActorWorkbenchError::CellCheck(failure)
-    } else {
-        let mut diagnostic = classify_compile(&failure.error);
-        diagnostic.message =
-            tidepool_runtime::session::render_cell_compile_error(&failure.error, cell_source);
-        ResidentActorWorkbenchError::CompileInfrastructure(diagnostic)
-    }
+    let mut failure = failure;
+    explain_source_order(&mut failure, cell_source);
+    ResidentActorWorkbenchError::CellCheck(failure)
 }
 
 #[cfg(test)]
@@ -2848,12 +2840,12 @@ fn publication_failure_observation(
         }
         Ok(ActorGenerationCommit::Refused(ActorGenerationPublicationIssue::Durable(error))) => {
             Observation::Failed {
-                cause: publication_session_failure_cause(
-                    error,
+                cause: runtime_publication_cause(
+                    &error.failure_facts(),
                     ActorPublicationFailureCause::Resident,
                 ),
                 execution: None,
-                requires_recovery: session_error_requires_recovery(error),
+                requires_recovery: error.failure_facts().requires_recovery(),
             }
         }
         Ok(ActorGenerationCommit::Unconfirmed(issue)) => Observation::Failed {
@@ -2861,21 +2853,22 @@ fn publication_failure_observation(
                 ActorGenerationPublicationIssue::Detail(_) => {
                     ActorPublicationFailureCause::PublicationSettlement
                 }
-                ActorGenerationPublicationIssue::Durable(error) => {
-                    publication_session_failure_cause(
-                        error,
-                        ActorPublicationFailureCause::PublicationSettlement,
-                    )
-                }
+                ActorGenerationPublicationIssue::Durable(error) => runtime_publication_cause(
+                    &error.failure_facts(),
+                    ActorPublicationFailureCause::PublicationSettlement,
+                ),
             },
             execution: None,
             requires_recovery: true,
         },
-        Err(error) => Observation::Failed {
-            cause: error.publication_failure_cause(),
-            execution: error.execution_failure_kind(),
-            requires_recovery: error.requires_recovery(),
-        },
+        Err(error) => {
+            let facts = error.failure_facts();
+            Observation::Failed {
+                cause: facts.publication,
+                execution: facts.execution,
+                requires_recovery: facts.requires_recovery,
+            }
+        }
     })
 }
 
@@ -8297,172 +8290,6 @@ fn activation_compile_diagnostic(
     diagnostic
 }
 
-fn resident_prepared_failure_kind(
-    error: &ResidentError,
-) -> Option<tidepool_runtime::session::PreparedFailureKind> {
-    match error {
-        ResidentError::Prepared(error)
-        | ResidentError::Run(tidepool_runtime::RuntimeError::Prepared(error)) => Some(error.kind()),
-        ResidentError::ActivationInputConsumed { source, .. }
-        | ResidentError::ActivationMountCommitted { source, .. } => {
-            resident_prepared_failure_kind(source)
-        }
-        _ => None,
-    }
-}
-
-fn activation_renderer_failure_kind(
-    failure: &tidepool_runtime::session::turn::ActivationRendererFailure,
-) -> Option<tidepool_runtime::session::PreparedFailureKind> {
-    use tidepool_runtime::session::turn::ActivationRendererFailure;
-    match failure {
-        ActivationRendererFailure::Frontend(_) => None,
-        ActivationRendererFailure::Admission(error) => resident_prepared_failure_kind(error),
-        ActivationRendererFailure::Native(error) => Some(error.kind()),
-    }
-}
-
-fn activation_renderer_failure_is_presentation_failure(
-    failure: &tidepool_runtime::session::turn::ActivationRendererFailure,
-) -> bool {
-    use tidepool_runtime::session::turn::ActivationRendererFailure;
-    match failure {
-        ActivationRendererFailure::Frontend(failure) => {
-            classify_compile(&failure.error).class == FailureClass::UserHaskell
-        }
-        ActivationRendererFailure::Admission(error) => {
-            error.is_language_failure() || error.is_observation_budget_exhausted()
-        }
-        ActivationRendererFailure::Native(_) => false,
-    }
-}
-
-fn activation_renderer_failure_is_budget_exhausted(
-    failure: &tidepool_runtime::session::turn::ActivationRendererFailure,
-) -> bool {
-    use tidepool_runtime::session::turn::ActivationRendererFailure;
-    match failure {
-        ActivationRendererFailure::Frontend(_) | ActivationRendererFailure::Native(_) => false,
-        ActivationRendererFailure::Admission(error) => error.is_observation_budget_exhausted(),
-    }
-}
-
-fn resident_error_diagnostic(
-    error: &ResidentError,
-) -> Option<tidepool_toolchain::failclass::FailureEnvelope> {
-    match error {
-        ResidentError::Session(error) => Some(tidepool_runtime::failclass::classify_session(error)),
-        ResidentError::Run(error) => Some(tidepool_runtime::failclass::classify(error)),
-        ResidentError::Prepared(error) => {
-            Some(tidepool_runtime::failclass::classify_prepared(error))
-        }
-        _ => None,
-    }
-}
-
-fn resident_error_requires_recovery(error: &ResidentError) -> bool {
-    match error {
-        ResidentError::Session(error) => session_error_requires_recovery(error),
-        ResidentError::Run(error) => runtime_error_requires_recovery(error),
-        ResidentError::ActivationInputConsumed { source, .. }
-        | ResidentError::ActivationMountCommitted { source, .. } => {
-            resident_error_requires_recovery(source)
-        }
-        _ => false,
-    }
-}
-
-fn runtime_error_requires_recovery(error: &tidepool_runtime::RuntimeError) -> bool {
-    match error {
-        tidepool_runtime::RuntimeError::Session(error) => session_error_requires_recovery(error),
-        tidepool_runtime::RuntimeError::CompilerClose {
-            primary: Some(primary),
-            ..
-        } => runtime_error_requires_recovery(primary),
-        _ => false,
-    }
-}
-
-fn session_error_requires_recovery(error: &tidepool_runtime::session::SessionError) -> bool {
-    use tidepool_runtime::session::{SessionError, StoreErrorKind, StoreRefusal};
-    match error {
-        SessionError::RecoveryStore(error) => error.kind == StoreErrorKind::RecoveryRequired,
-        SessionError::RecoveryStoreRefused(StoreRefusal::Storage(error)) => {
-            error.kind == StoreErrorKind::RecoveryRequired
-        }
-        _ => false,
-    }
-}
-
-fn activation_renderer_failure_diagnostic(
-    failure: &tidepool_runtime::session::turn::ActivationRendererFailure,
-) -> Option<tidepool_toolchain::failclass::FailureEnvelope> {
-    use tidepool_runtime::session::turn::ActivationRendererFailure;
-    match failure {
-        ActivationRendererFailure::Frontend(failure) => {
-            Some(activation_compile_diagnostic(&failure.error))
-        }
-        ActivationRendererFailure::Admission(error) => resident_error_diagnostic(error),
-        ActivationRendererFailure::Native(error) => {
-            Some(tidepool_runtime::failclass::classify_prepared(error))
-        }
-    }
-}
-
-/// Preserve a renderer action failure together with its independent close or
-/// publication obligation. The secondary infrastructure fact owns the
-/// envelope's class/cause so callers cannot mistake the pair for an ordinary
-/// language refusal.
-fn renderer_production_diagnostic(
-    failure: &tidepool_runtime::session::RendererProductionFailure<
-        tidepool_runtime::session::turn::ActivationRendererFailure,
-    >,
-) -> Option<tidepool_toolchain::failclass::FailureEnvelope> {
-    use tidepool_runtime::session::RendererProductionFailure;
-    let primary = match failure {
-        RendererProductionFailure::Compile(error) => {
-            return activation_renderer_failure_diagnostic(error)
-        }
-        RendererProductionFailure::ProducerLost { .. } => None,
-        RendererProductionFailure::CloseUnconfirmed { action_error, .. }
-        | RendererProductionFailure::Publication { action_error, .. } => action_error
-            .as_ref()
-            .and_then(activation_renderer_failure_diagnostic),
-    };
-    let mut secondary = match failure {
-        RendererProductionFailure::ProducerLost { .. } => {
-            tidepool_toolchain::failclass::FailureEnvelope::new(
-                FailureClass::Infra,
-                tidepool_toolchain::failclass::Phase::Compile,
-                failure.to_string(),
-            )
-        }
-        RendererProductionFailure::CloseUnconfirmed { close, .. } => {
-            let mut envelope = tidepool_toolchain::failclass::FailureEnvelope::new(
-                FailureClass::Infra,
-                tidepool_toolchain::failclass::Phase::Compile,
-                format!("compiler close is unconfirmed: {close:?}"),
-            );
-            envelope.cause =
-                Some(tidepool_toolchain::failclass::CompileFailureCause::CompilerCloseUnconfirmed);
-            envelope
-        }
-        RendererProductionFailure::Publication { error, close, .. } => {
-            let mut envelope = classify_compile(&CompileError::from(*error));
-            envelope.message = format!("compiler publication failed: {error}; close: {close:?}");
-            envelope
-        }
-        RendererProductionFailure::Compile(_) => unreachable!("handled above"),
-    };
-    if let Some(primary) = primary {
-        secondary.message = format!(
-            "primary action failed: {}\n{}",
-            primary.message, secondary.message
-        );
-    }
-    Some(secondary)
-}
-
 fn admit_explicit_effects(
     requested: Vec<crate::ActorEffectKey>,
     support: &[exomonad_tool::ToolEffectKey],
@@ -8679,6 +8506,10 @@ pub enum ResidentActorWorkbenchError {
     ToolDeclarations(serde_json::Error),
 }
 
+mod failure;
+use failure::runtime_publication_cause;
+pub(crate) use failure::FailureResponseDelivery;
+
 impl ResidentActorWorkbenchError {
     /// Keep an independently failed operation and a genuine native-abort failure.
     pub(crate) fn after_abort(self, abort: Result<(), Self>) -> Self {
@@ -8691,334 +8522,22 @@ impl ResidentActorWorkbenchError {
         }
     }
 
-    pub(crate) fn publication_failure_cause(&self) -> ActorPublicationFailureCause {
-        use ActorPublicationFailureCause as Cause;
+    /// Output belongs to the failed active unit, independently of its diagnostic.
+    pub(crate) fn take_finalization_output(&mut self) -> Vec<String> {
         match self {
-            Self::Checkpoint(error) => Cause::Checkpoint(*error),
-            Self::CheckpointCleanup(error) => Cause::CheckpointCleanup(*error),
-            Self::SpawnAdmission(error) => Cause::SpawnAdmission(error.clone()),
-            Self::FinalizationAfterFailure { primary, .. } => primary.publication_failure_cause(),
-            Self::SourceAdmission(source) => Cause::SourceAdmission(source.clone()),
-            Self::OperationDiagnostic(refusal) => Cause::OperationDiagnostic(*refusal),
-            Self::RequestReplyRefused { .. } => Cause::RequestAdmission,
-            Self::UnsupportedToolSurface { .. } => Cause::ToolSurface,
-            Self::Directory(_) => Cause::Directory,
-            Self::CompilerCleanupOwnerUnavailable => Cause::CleanupOwnerUnavailable,
-            Self::CompilerCleanupAdmissionClosed => Cause::CleanupAdmissionClosed,
+            Self::Resident(error) | Self::Delivered(error) => error.take_finalization_output(),
+            Self::FinalizationAfterFailure { primary, .. } => primary.take_finalization_output(),
             Self::PrivatePublication { source, .. }
-            | Self::ActivationBindingCommitted { source, .. } => source.publication_failure_cause(),
-            Self::PreparationAdmission(source) => source.publication_failure_cause(),
-            Self::ContinuationHandoff { .. } => Cause::ContinuationHandoff,
-            Self::RetiredBeforeAdmission(_) => Cause::ActorRetired,
-            Self::InvocationCancelled(_) => Cause::InvocationCancelled,
-            Self::CompileView(_) => Cause::CompileView,
-            Self::Checkout(_) => Cause::Checkout,
-            Self::Compile(_) => Cause::Compilation,
-            Self::WorldInspection(_) => Cause::WorldInspection,
-            Self::CellCheck(_) => Cause::CellCheck,
-            Self::CompileInfrastructure(_) => Cause::CompileInfrastructure,
-            Self::PreparedEntryAbsent { .. } => Cause::PreparedEntryAbsent,
-            Self::PublicationSettlement { failure } => match failure.outcome.as_ref() {
-                Err(primary) => primary.publication_failure_cause(),
-                Ok(
-                    ActorGenerationCommit::Refused(ActorGenerationPublicationIssue::Durable(error))
-                    | ActorGenerationCommit::Unconfirmed(ActorGenerationPublicationIssue::Durable(
-                        error,
-                    )),
-                ) => publication_session_failure_cause(error, Cause::PublicationSettlement),
-                Ok(_) => Cause::PublicationSettlement,
-            },
-            Self::Resident(error) => publication_resident_failure_cause(error, Cause::Resident),
-            Self::Delivered(error) => publication_resident_failure_cause(error, Cause::Delivered),
-            Self::MachineLost => Cause::MachineLost,
-            Self::Join(error) if error.is_cancelled() => Cause::NativeTaskCancelled,
-            Self::Join(_) => Cause::NativeTaskPanicked,
-            Self::InputCompilation { .. } => Cause::InputCompilation,
-            Self::RendererProduction { .. } => Cause::RendererProduction,
-            Self::RendererAdmission { .. } => Cause::RendererAdmission,
-            Self::InputMount(_) => Cause::InputMount,
-            Self::ActivationPreviewSuspended { .. } => Cause::ActivationPreviewSuspended,
-            Self::Inspection(_) => Cause::Inspection,
-            Self::InspectionScopeChanged { .. } => Cause::InspectionScopeChanged,
-            Self::InspectionWorldUnavailable(_) => Cause::InspectionWorldUnavailable,
-            Self::InspectionWorldRejected(reason) => Cause::InspectionWorldRejected(*reason),
-            Self::CompletedResultObservation { .. } => Cause::CompletedResultObservation,
-            Self::UnavailableInterpreterSupport { .. } => Cause::InterpreterSupport,
-            Self::InitialPublication { .. } => Cause::PublicationSettlement,
-            Self::ActorProtocol(_) | Self::NoWinningCancellation => Cause::ActorProtocol,
-            Self::PublicOwner(_) => Cause::PublicOwner,
-            Self::Kernel(_) => Cause::Kernel,
-            Self::ToolDeclaration(_) => Cause::ToolDeclaration,
-            Self::UnsupportedRequest { .. } => Cause::UnsupportedRequest,
-            Self::RequestDecode { .. } => Cause::RequestDecode,
-            Self::Bridge(_) => Cause::Bridge,
-            Self::InteractiveSessionCapture(_) => Cause::InteractiveSessionCapture,
-            Self::StartCapture(_) => Cause::StartCapture,
-            Self::WaitCapture(_) => Cause::WaitCapture,
-            Self::ToolDispatch(_) => Cause::ToolDispatch,
-            Self::ToolDeclarations(_) => Cause::ToolDeclarations,
-        }
-    }
-}
-
-fn publication_resident_failure_cause(
-    error: &ResidentError,
-    fallback: ActorPublicationFailureCause,
-) -> ActorPublicationFailureCause {
-    match error {
-        ResidentError::Session(error) => publication_session_failure_cause(error, fallback),
-        ResidentError::Run(error) => publication_runtime_failure_cause(error, fallback),
-        ResidentError::ActivationInputConsumed { source, .. }
-        | ResidentError::ActivationMountCommitted { source, .. } => {
-            publication_resident_failure_cause(source, fallback)
-        }
-        _ => fallback,
-    }
-}
-
-fn publication_runtime_failure_cause(
-    error: &tidepool_runtime::RuntimeError,
-    fallback: ActorPublicationFailureCause,
-) -> ActorPublicationFailureCause {
-    use tidepool_runtime::RuntimeError;
-    match error {
-        RuntimeError::SourceAdmission(source) => {
-            ActorPublicationFailureCause::SourceAdmission(source.clone())
-        }
-        RuntimeError::Session(error) => publication_session_failure_cause(error, fallback),
-        RuntimeError::CompilerClose {
-            primary: Some(primary),
-            ..
-        } => publication_runtime_failure_cause(primary, fallback),
-        _ => fallback,
-    }
-}
-
-fn publication_session_failure_cause(
-    error: &tidepool_runtime::session::SessionError,
-    fallback: ActorPublicationFailureCause,
-) -> ActorPublicationFailureCause {
-    use tidepool_runtime::session::{SessionError, StoreRefusal};
-    use ActorPublicationFailureCause as Cause;
-    match error {
-        SessionError::SourceAdmission(source) => Cause::SourceAdmission(source.clone()),
-        SessionError::Io(error) => Cause::Io(error.kind()),
-        SessionError::RecoveryStore(error) => Cause::RecoveryStore(error.kind),
-        SessionError::RecoveryStoreRefused(StoreRefusal::Storage(error)) => {
-            Cause::RecoveryStore(error.kind)
-        }
-        SessionError::RecoveryStoreRefused(_) => Cause::RecoveryStoreRefused,
-        _ => fallback,
-    }
-}
-
-impl ResidentActorWorkbenchError {
-    pub(crate) fn request_reply_refusal(
-        &self,
-    ) -> Option<(crate::RequestId, crate::RequestReplyAdmissionError)> {
-        match self {
-            Self::RequestReplyRefused { request, refusal } => Some((*request, refusal.clone())),
-            Self::FinalizationAfterFailure { primary, .. } => primary.request_reply_refusal(),
-            Self::PrivatePublication { source, .. }
-            | Self::ActivationBindingCommitted { source, .. } => source.request_reply_refusal(),
-            Self::PublicationSettlement { failure } => failure
-                .outcome
-                .as_ref()
-                .as_ref()
-                .err()
-                .and_then(|source| source.request_reply_refusal()),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn execution_failure_kind(
-        &self,
-    ) -> Option<tidepool_runtime::session::PreparedFailureKind> {
-        match self {
-            Self::FinalizationAfterFailure { primary, .. } => primary.execution_failure_kind(),
-            Self::InvocationCancelled(_) => {
-                Some(tidepool_runtime::session::PreparedFailureKind::Cancelled)
-            }
-            Self::PublicationSettlement { failure } => failure
-                .outcome
-                .as_ref()
-                .as_ref()
-                .err()
-                .and_then(|primary| primary.execution_failure_kind()),
-            Self::Resident(error) | Self::Delivered(error) => resident_prepared_failure_kind(error),
-            Self::RendererProduction { failure, .. } | Self::RendererAdmission { failure, .. } => {
-                match failure.as_ref() {
-                    tidepool_runtime::session::RendererProductionFailure::Compile(error) => {
-                        activation_renderer_failure_kind(error)
-                    }
-                    tidepool_runtime::session::RendererProductionFailure::CloseUnconfirmed {
-                        action_error,
-                        ..
-                    }
-                    | tidepool_runtime::session::RendererProductionFailure::Publication {
-                        action_error,
-                        ..
-                    } => action_error
-                        .as_ref()
-                        .and_then(activation_renderer_failure_kind),
-                    tidepool_runtime::session::RendererProductionFailure::ProducerLost {
-                        ..
-                    } => None,
-                }
-            }
-            Self::PrivatePublication { source, .. }
-            | Self::ActivationBindingCommitted { source, .. } => source.execution_failure_kind(),
-            Self::PreparationAdmission(source) => source.execution_failure_kind(),
-            _ => None,
-        }
-    }
-
-    /// The run owner must stop admission and recover before any further execution.
-    pub fn requires_recovery(&self) -> bool {
-        match self {
-            Self::FinalizationAfterFailure { primary, secondary } => {
-                primary.requires_recovery() || secondary.requires_recovery()
-            }
-            Self::PublicationSettlement { .. } => true,
-            Self::InitialPublication { source } => source.requires_recovery(),
-            Self::PrivatePublication { source, .. }
-            | Self::ActivationBindingCommitted { source, .. } => source.requires_recovery(),
-            Self::PreparationAdmission(source) => source.requires_recovery(),
-            Self::RendererAdmission { admission, .. } if admission.requires_recovery() => true,
-            Self::RendererProduction { failure, .. } | Self::RendererAdmission { failure, .. } => {
-                match failure.as_ref() {
-                    tidepool_runtime::session::RendererProductionFailure::Compile(
-                        tidepool_runtime::session::turn::ActivationRendererFailure::Admission(
-                            error,
-                        ),
-                    ) => resident_error_requires_recovery(error),
-                    tidepool_runtime::session::RendererProductionFailure::Compile(_) => false,
-                    tidepool_runtime::session::RendererProductionFailure::ProducerLost {
-                        ..
-                    }
-                    | tidepool_runtime::session::RendererProductionFailure::CloseUnconfirmed {
-                        ..
-                    }
-                    | tidepool_runtime::session::RendererProductionFailure::Publication {
-                        ..
-                    } => true,
-                }
-            }
-            Self::Resident(error) | Self::Delivered(error) => {
-                resident_error_requires_recovery(error)
-            }
-            _ => false,
+            | Self::ActivationBindingCommitted { source, .. } => source.take_finalization_output(),
+            _ => Vec::new(),
         }
     }
 
     pub(crate) fn into_kernel_behavior_error(self) -> crate::KernelBehaviorError {
-        crate::KernelBehaviorError::with_diagnostic(self.to_string(), self.failure_diagnostic())
-    }
-
-    pub(crate) fn recovered_bindings(&self) -> &[String] {
-        match self {
-            Self::FinalizationAfterFailure { primary, .. } => primary.recovered_bindings(),
-            Self::CompletedResultObservation {
-                recovered_bindings, ..
-            } => recovered_bindings,
-            _ => &[],
-        }
-    }
-
-    pub(crate) fn failure_diagnostic(
-        &self,
-    ) -> Option<tidepool_toolchain::failclass::FailureEnvelope> {
-        match self {
-            Self::FinalizationAfterFailure { primary, .. } => primary.failure_diagnostic(),
-            Self::InvocationCancelled(_) => None,
-            Self::PrivatePublication { source, .. }
-            | Self::ActivationBindingCommitted { source, .. } => source.failure_diagnostic(),
-            Self::Compile(error) => Some(activation_compile_diagnostic(error)),
-            Self::CellCheck(failure) => Some(activation_compile_diagnostic(&failure.error)),
-            Self::InputCompilation { error, .. } => Some(activation_compile_diagnostic(error)),
-            Self::RendererProduction { failure, .. } => renderer_production_diagnostic(failure),
-            Self::RendererAdmission {
-                failure, admission, ..
-            } => {
-                let mut primary = renderer_production_diagnostic(failure)?;
-                primary.message = format!(
-                    "{}\nfresh preview admission failed: {}",
-                    primary.message, admission,
-                );
-                Some(primary)
-            }
-            Self::PublicationSettlement { failure } => {
-                Some(tidepool_toolchain::failclass::FailureEnvelope::new(
-                    FailureClass::Infra,
-                    tidepool_toolchain::failclass::Phase::Install,
-                    failure.to_string(),
-                ))
-            }
-            Self::CompileInfrastructure(diagnostic) => Some(diagnostic.clone()),
-            Self::Kernel(error) => error.diagnostic.clone(),
-            Self::Resident(ResidentError::Session(error))
-            | Self::Delivered(ResidentError::Session(error)) => {
-                Some(tidepool_runtime::failclass::classify_session(error))
-            }
-            Self::Resident(ResidentError::Run(error))
-            | Self::Delivered(ResidentError::Run(error)) => {
-                Some(tidepool_runtime::failclass::classify(error))
-            }
-            Self::Resident(ResidentError::Prepared(error))
-            | Self::Delivered(ResidentError::Prepared(error)) => {
-                Some(tidepool_runtime::failclass::classify_prepared(error))
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn is_tool_presentation_failure(&self) -> bool {
-        match self {
-            Self::CompletedResultObservation { .. } => true,
-            Self::Resident(error) | Self::Delivered(error) => {
-                error.is_language_failure() || error.is_observation_budget_exhausted()
-            }
-            Self::RendererProduction { failure, .. } => match failure.as_ref() {
-                tidepool_runtime::session::RendererProductionFailure::Compile(error) => {
-                    activation_renderer_failure_is_presentation_failure(error)
-                }
-                tidepool_runtime::session::RendererProductionFailure::CloseUnconfirmed {
-                    ..
-                }
-                | tidepool_runtime::session::RendererProductionFailure::Publication { .. }
-                | tidepool_runtime::session::RendererProductionFailure::ProducerLost { .. } => {
-                    false
-                }
-            },
-            _ => false,
-        }
-    }
-
-    /// Whether this failure is only an observation budget running out
-    /// somewhere in the turn, rather than a fault in the program, the heap,
-    /// the value, or the actor protocol around it. `Resident` and
-    /// `Delivered` are the two shapes that wrap a `ResidentError`, at
-    /// either position (before or after an effect's answer was consumed);
-    /// every other variant reports something that is actually wrong.
-    pub(crate) fn is_observation_budget_exhausted(&self) -> bool {
-        match self {
-            Self::Resident(error) | Self::Delivered(error) => {
-                error.is_observation_budget_exhausted()
-            }
-            Self::RendererProduction { failure, .. } => match failure.as_ref() {
-                tidepool_runtime::session::RendererProductionFailure::Compile(error) => {
-                    activation_renderer_failure_is_budget_exhausted(error)
-                }
-                tidepool_runtime::session::RendererProductionFailure::CloseUnconfirmed {
-                    ..
-                }
-                | tidepool_runtime::session::RendererProductionFailure::Publication { .. }
-                | tidepool_runtime::session::RendererProductionFailure::ProducerLost { .. } => {
-                    false
-                }
-            },
-            _ => false,
-        }
+        crate::KernelBehaviorError::with_diagnostic(
+            self.to_string(),
+            self.failure_facts().diagnostic,
+        )
     }
 }
 
@@ -10241,8 +9760,6 @@ where
                     let step = start_fragment_settlement(
                         session,
                         context,
-                        1,
-                        "agent spec installation".into(),
                         WorkbenchDisplay::Discard,
                         warnings,
                         outcome,
@@ -10505,9 +10022,6 @@ where
                 start_fragment_settlement(
                     session,
                     context,
-                    1,
-                    // A tool invocation has no submitted cell to point at.
-                    String::new(),
                     WorkbenchDisplay::ToolDispatch,
                     Vec::new(),
                     outcome,
@@ -10574,9 +10088,6 @@ where
                 start_fragment_settlement(
                     session,
                     context,
-                    1,
-                    // A slot invocation has no submitted cell to point at.
-                    String::new(),
                     WorkbenchDisplay::Tool,
                     Vec::new(),
                     outcome,
@@ -10926,21 +10437,11 @@ where
                         ));
                     }
                     Ok(outcome) => decode_activation_observation(outcome).map_err(committed)?,
-                    Err(error) if error.is_observation_budget_exhausted() => {
+                    Err(error) if error.failure_facts().fallback().is_observation_budget() => {
                         ActivationPreviewOutcome::Unavailable(ActivationPreviewUnavailable::Budget)
                     }
-                    Err(ResidentError::Prepared(prepared))
-                        if matches!(
-                            &prepared,
-                            tidepool_runtime::session::PreparedRuntimeError::Run(
-                                tidepool_codegen::prepared_program::ExecutionError::Runtime(_)
-                            )
-                        ) && prepared.kind()
-                            == tidepool_runtime::session::PreparedFailureKind::Language =>
-                    {
-                        ActivationPreviewOutcome::Unavailable(
-                            ActivationPreviewUnavailable::Language,
-                        )
+                    Err(error) if error.failure_facts().fallback().permits_preview_unavailable() => {
+                        ActivationPreviewOutcome::Unavailable(ActivationPreviewUnavailable::Language)
                     }
                     Err(error) => {
                         return Err(committed(ResidentActorWorkbenchError::Resident(error)))
@@ -12044,7 +11545,6 @@ where
                         begin_ready_bind_in_checkout(
                             session,
                             context,
-                            &block,
                             bound,
                             compiled,
                             generation,
@@ -12374,7 +11874,6 @@ where
 fn finish_bind_step<H, O>(
     session: &mut ResidentSession<H, O>,
     context: &crate::ActorSessionContext,
-    block: &ParsedBlock,
     bound: Vec<BoundBinder>,
     warnings: Vec<String>,
     captured: bool,
@@ -12392,21 +11891,12 @@ where
             captured,
         }
     };
-    start_fragment_settlement(
-        session,
-        context,
-        block.ordinal,
-        block.source.clone(),
-        display,
-        warnings,
-        outcome,
-    )
+    start_fragment_settlement(session, context, display, warnings, outcome)
 }
 
 fn begin_ready_bind_in_checkout<H, O>(
     session: &mut ResidentSession<H, O>,
     context: &crate::ActorSessionContext,
-    block: &ParsedBlock,
     bound: Vec<BoundBinder>,
     compiled: CompiledTurn,
     generation: tidepool_repr::Generation,
@@ -12454,7 +11944,6 @@ where
     finish_bind_step(
         session,
         context,
-        block,
         bound,
         warnings,
         observation.is_some(),
@@ -12479,8 +11968,6 @@ mod declaration_receipt_tests;
 fn start_fragment_settlement<H, O>(
     session: &mut ResidentSession<H, O>,
     context: &crate::ActorSessionContext,
-    input_ordinal: usize,
-    cell_text: String,
     display: WorkbenchDisplay,
     warnings: Vec<String>,
     outcome: Result<ResidentOutcome, ResidentError>,
@@ -12503,37 +11990,8 @@ where
             },
             outcome,
         ),
-        Err(ResidentError::Run(error)) => Ok(ResidentWorkbenchStep::Rejected(
-            render_runtime_rejection(input_ordinal, &error, &cell_text).into(),
-        )),
-        // Haskell language failures are user-level rejections; integrity and
-        // infrastructure failures stay infrastructure errors.
-        Err(ResidentError::Prepared(error))
-            if error.kind() == tidepool_runtime::session::PreparedFailureKind::Language =>
-        {
-            Ok(ResidentWorkbenchStep::Rejected(
-                render_cell_runtime_failure(input_ordinal, &error.to_string(), &cell_text).into(),
-            ))
-        }
         Err(error) => Err(ResidentActorWorkbenchError::Resident(error)),
     }
-}
-
-fn render_runtime_rejection(
-    input_ordinal: usize,
-    error: &tidepool_runtime::RuntimeError,
-    cell_text: &str,
-) -> String {
-    let detail = error.to_string();
-    render_cell_runtime_failure(input_ordinal, &detail, cell_text)
-}
-
-/// One rendering for every route's user-level runtime failure, so a mistake
-/// a cell made reads the same whichever engine reported it.
-fn render_cell_runtime_failure(input_ordinal: usize, detail: &str, cell_text: &str) -> String {
-    let detail = tidepool_runtime::session::runtime_failure_advice(detail, cell_text)
-        .unwrap_or_else(|| detail.to_owned());
-    format!("<cell item {input_ordinal}>: runtime error: {detail}")
 }
 
 fn render_tool_fragment_result(
@@ -22274,7 +21732,7 @@ pub(crate) mod request_tests {
             let ResidentActorWorkbenchError::CellCheck(failure) = error else {
                 panic!("the authored type error lost its typed compiler refusal: {error:?}");
             };
-            assert_eq!(classify_compile(&failure.error).class, FailureClass::UserHaskell);
+            assert_eq!(failure.failure_facts().diagnostic().unwrap().class, FailureClass::UserHaskell);
             drop(failed);
             fixture
                 .workbench
@@ -22376,15 +21834,15 @@ pub(crate) mod request_tests {
                 if correct {
                     assert!(matches!(result, Ok(ResidentWorkbenchStep::Committed { .. })), "actual input must execute");
                 } else {
-                    // This item executes directly; no effect response has been
-                    // delivered. Its authored exception is an ordinary rejection.
-                    let rejection = match result {
-                        Ok(ResidentWorkbenchStep::Rejected(rejection)) => rejection,
-                        Ok(step) => panic!("wrong payload must reject: {}", describe_step(&step)),
-                        Err(error) => panic!("wrong payload must reject, not fail infrastructure: {error:?}"),
+                    let error = match result {
+                        Err(error) => error,
+                        Ok(step) => panic!("authored runtime failure must stay typed: {}", describe_step(&step)),
                     };
-                    assert!(rejection.output.starts_with("<cell item 1>: runtime error: "), "{rejection:?}");
-                    assert!(rejection.output.contains("wrong actual JSON input"), "{rejection:?}");
+                    let facts = error.failure_facts();
+                    assert_eq!(facts.execution, Some(tidepool_runtime::session::PreparedFailureKind::Language));
+                    assert_eq!(facts.diagnostic.as_ref().unwrap().phase, tidepool_toolchain::failclass::Phase::Run);
+                    assert!(facts.diagnostic.as_ref().unwrap().message.contains("wrong actual JSON input"));
+                    assert!(!facts.requires_recovery);
                 }
                 frontend.access.with_machine(context.clone(), move |session, context, _| {
                     let scope = context.placement.lexical_scope;
@@ -23037,7 +22495,7 @@ pub(crate) mod request_tests {
                         assert_eq!(output, "[bound frontendAnswer]");
                     } else {
                         let failure = resumed.expect_err("a wrong expected name must fail before commit");
-                        assert!(matches!(&failure, ResidentActorWorkbenchError::Delivered(error) if error.is_language_failure()), "{failure:?}");
+                        assert!(matches!(&failure, ResidentActorWorkbenchError::Delivered(error) if error.failure_facts().fallback() == tidepool_runtime::failclass::FailureFallback::AuthoredRuntime), "{failure:?}");
                         use tidepool_runtime::session::PreparedRuntimeError;
                         let execution = match &failure {
                             ResidentActorWorkbenchError::Delivered(ResidentError::Prepared(PreparedRuntimeError::Run(execution)))
@@ -26255,7 +25713,7 @@ pub(crate) mod request_tests {
             .into_initial_generation()
             .err()
             .expect("unconfirmed publication cannot finish startup");
-        assert!(error.requires_recovery());
+        assert!(error.failure_facts().requires_recovery);
         let ResidentActorWorkbenchError::PublicationSettlement { failure } = error else {
             panic!("startup must retain its typed publication obligation");
         };
@@ -26271,7 +25729,7 @@ pub(crate) mod request_tests {
             .into_initial_generation()
             .err()
             .expect("ordinary refusal cannot finish startup");
-        assert!(!refusal.requires_recovery());
+        assert!(!refusal.failure_facts().requires_recovery);
         assert!(matches!(
             refusal,
             ResidentActorWorkbenchError::ActorProtocol(_)
@@ -27055,7 +26513,7 @@ pub(crate) mod request_tests {
         let Err(error @ ResidentActorWorkbenchError::PublicationSettlement { .. }) = result else {
             panic!("lost publication owner must retain uncertainty")
         };
-        assert!(error.requires_recovery());
+        assert!(error.failure_facts().requires_recovery);
         let ResidentActorWorkbenchError::PublicationSettlement { failure } = error else {
             unreachable!()
         };
@@ -36747,10 +36205,10 @@ pub(crate) mod request_tests {
                 >,
                 Option<&tokio::task::JoinError>,
             ) {
-                assert!(error.requires_recovery());
-                assert!(!error.is_tool_presentation_failure());
+                assert!(error.failure_facts().requires_recovery);
+                assert!(!error.failure_facts().fallback().permits_presentation());
                 assert_eq!(
-                    error.failure_diagnostic().unwrap().class,
+                    error.failure_facts().diagnostic.unwrap().class,
                     FailureClass::Infra
                 );
                 match error {
@@ -39023,7 +38481,6 @@ pub(crate) mod request_tests {
                                     let step = begin_ready_bind_in_checkout(
                                         session,
                                         context,
-                                        &block,
                                         bound,
                                         compiled,
                                         generation,

@@ -382,22 +382,31 @@ fn encode_checked_expression(plan: &CheckedExpressionPlan) -> CborValue {
 /// Checking failure with the GHC source plan, when lexing/classification succeeded.
 /// A failed check never makes the plan executable: it carries no trusted pins.
 #[derive(Debug, thiserror::Error)]
-#[error("{error}")]
+#[error("{cause}")]
 pub struct CellCheckFailure {
     /// Actual outer close, after the settled finisher has paired this failure.
     /// Absence is not evidence of a clean or unstarted compiler transaction.
     pub compiler_close: Option<crate::CompilerTransactionClose>,
-    pub source_admission: Option<super::SourceAdmissionError>,
-    pub error: CompileError,
+    #[source]
+    pub cause: CellCheckCause,
     pub items: Option<Vec<CellAnalysisItem>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CellCheckCause {
+    #[error(transparent)]
+    Compiler(CompileError),
+    #[error(transparent)]
+    SourceAdmission(super::SourceAdmissionError),
+    #[error(transparent)]
+    Session(Box<super::SessionError>),
 }
 
 impl From<CompileError> for CellCheckFailure {
     fn from(error: CompileError) -> Self {
         Self {
-            error,
+            cause: CellCheckCause::Compiler(error),
             items: None,
-            source_admission: None,
             compiler_close: None,
         }
     }
@@ -406,9 +415,8 @@ impl From<CompileError> for CellCheckFailure {
 impl From<super::SourceAdmissionError> for CellCheckFailure {
     fn from(error: super::SourceAdmissionError) -> Self {
         Self {
-            error: CompileError::ExtractFailed(error.to_string()),
+            cause: CellCheckCause::SourceAdmission(error),
             items: None,
-            source_admission: Some(error),
             compiler_close: None,
         }
     }
@@ -419,8 +427,11 @@ impl From<super::SessionError> for CellCheckFailure {
         match error {
             super::SessionError::Compile(error) => error.into(),
             super::SessionError::SourceAdmission(error) => error.into(),
-            super::SessionError::Io(error) => CompileError::Io(error).into(),
-            error => CompileError::ExtractFailed(error.to_string()).into(),
+            error => Self {
+                cause: CellCheckCause::Session(Box::new(error)),
+                items: None,
+                compiler_close: None,
+            },
         }
     }
 }
@@ -924,72 +935,6 @@ pub fn ambiguous_type_advice(message: &str, submitted: &str) -> Option<String> {
     let unresolved_overlap = message.contains("Overlapping instances for")
         && message.contains("The choice depends on the instantiation of");
     (unresolved_overlap || message.contains("ZonkAny")).then(|| AMBIGUOUS_TYPE_ADVICE.to_owned())
-}
-
-/// GHC's `MonadFail` desugaring for a refutable bind in a `do` block, as it
-/// reaches a cell: an exception whose text points at the generated wrapper.
-const DO_BLOCK_PATTERN_FAILURE: &str = "Pattern match failure in 'do' block at ";
-
-/// Turn a runtime failure that is really a user-level mistake into a cell-level
-/// message about the cell.
-///
-/// A refutable bind — `Right handle <- createWorktree …` — desugars to
-/// `fail`, which raises. The concise form is the right thing to write in a
-/// throwaway cell, so this does not discourage it; what reaches the reader is
-/// the problem. Today that is "prepared execution failed: Haskell exception
-/// raised: Pattern match failure in 'do' block at /tmp/…/Expr.hs:78:1-10":
-/// three layers of engine detail and a location inside a generated wrapper the
-/// reader never wrote, and no mention of which bind or what it was given. The
-/// bind is recovered from the submitted cell rather than from the wrapper's
-/// coordinates, and the reader is told how to see the value if they want it.
-#[must_use]
-pub fn runtime_failure_advice(message: &str, cell_text: &str) -> Option<String> {
-    if !message.contains(DO_BLOCK_PATTERN_FAILURE) {
-        return None;
-    }
-    let binds = refutable_binds(cell_text);
-    let Some((line, pattern, bound)) = binds.first() else {
-        return Some(
-            "a pattern bind did not match, so the cell stopped there; \
-             bind that value plainly to see what it was"
-                .to_owned(),
-        );
-    };
-    let name = bound.as_deref().unwrap_or("result");
-    let where_ = if binds.len() == 1 {
-        format!("`{pattern}` on line {line}")
-    } else {
-        format!("a pattern bind, first `{pattern}` on line {line},")
-    };
-    Some(format!(
-        "{where_} did not match, so the cell stopped there; the value is not \
-         shown, so bind it plainly (`{name} <- …`) to see what it was"
-    ))
-}
-
-/// Lines of `cell_text` that bind through a refutable constructor pattern,
-/// as (1-based line, the pattern as written, the last name it binds).
-fn refutable_binds(cell_text: &str) -> Vec<(usize, String, Option<String>)> {
-    cell_text
-        .lines()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            let (left, _) = line.split_once("<-")?;
-            let pattern = left.trim();
-            let mut words = pattern.split_whitespace();
-            // A constructor pattern starts with an upper-case name; a plain
-            // binder or a tuple does not, and neither can fail to match.
-            let head = words.next()?;
-            if !head.starts_with(char::is_uppercase) {
-                return None;
-            }
-            let bound = words
-                .last()
-                .filter(|word| word.starts_with(char::is_lowercase))
-                .map(str::to_owned);
-            Some((index + 1, pattern.to_owned(), bound))
-        })
-        .collect()
 }
 
 /// Recognize GHC's `Ambiguous occurrence` diagnostic when the competing
@@ -3341,9 +3286,7 @@ fn prepare_cell_program_admitted_inner(
         tracing::debug_span!(target: "exomonad_harness::timing", "cell_program.setup").entered();
     let reservation = admission.world_reservation();
     {
-        let reference = admission
-            .world_source_reference()
-            .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
+        let reference = admission.world_source_reference()?;
         let revision = reference
             .sha256()
             .iter()
@@ -4605,9 +4548,8 @@ fn parse_classify_export_item(v: &serde_json::Value) -> Result<ExportItem, Compi
 mod ambiguity_advice_tests {
     use super::{
         ambiguous_type_advice, constructor_advice, is_cell_pure_dispatch_ambiguity,
-        refutable_binds, render_cell_compile_error, runtime_failure_advice,
-        same_cell_value_collisions, AMBIGUOUS_TYPE_ADVICE, CELL_PURE_DISPATCH_ADVICE,
-        LITERAL_ANNOTATION_ADVICE, SPLIT_SIGNATURE_ADVICE,
+        render_cell_compile_error, same_cell_value_collisions, AMBIGUOUS_TYPE_ADVICE,
+        CELL_PURE_DISPATCH_ADVICE, LITERAL_ANNOTATION_ADVICE, SPLIT_SIGNATURE_ADVICE,
     };
     use crate::CompileError;
 
@@ -5112,58 +5054,6 @@ mod ambiguity_advice_tests {
         assert!(!rendered.contains("Cmd.readStdout"), "{rendered}");
     }
 
-    /// The exact text a cell gets today for `Right handle <- createWorktree …`
-    /// when the worktree does not exist. Three layers of engine detail and a
-    /// location in a generated wrapper; the reader wrote neither.
-    const DO_BLOCK_FAILURE: &str = "prepared execution failed: Haskell exception raised: Pattern match failure in 'do' block at /tmp/nix-shell.FG8yXG/.tmpdKgy0W/Expr.hs:78:1-10";
-
-    #[test]
-    fn a_failed_pattern_bind_names_the_bind_and_says_to_inspect_the_value() {
-        let cell =
-            "Right tree <- createWorktree (fromRef (GitRef \"exomonad/dry8\") \"merge\")\ntree";
-        assert_eq!(
-            runtime_failure_advice(DO_BLOCK_FAILURE, cell).unwrap(),
-            "`Right tree` on line 1 did not match, so the cell stopped there; \
-             the value is not shown, so bind it plainly (`tree <- …`) to see what it was"
-        );
-    }
-
-    #[test]
-    fn several_refutable_binds_name_the_first_without_claiming_which_failed() {
-        let cell = "x <- pure 1\nJust a <- pure Nothing\nRight b <- pure (Left 2)";
-        let advice = runtime_failure_advice(DO_BLOCK_FAILURE, cell).unwrap();
-        assert!(
-            advice.starts_with("a pattern bind, first `Just a` on line 2,"),
-            "{advice}"
-        );
-    }
-
-    /// A cell with no refutable bind at all still gets the recovery, because
-    /// the failing bind may be inside a `where` or a helper this cell called.
-    #[test]
-    fn a_pattern_failure_with_nothing_to_point_at_still_says_what_to_do() {
-        let advice = runtime_failure_advice(DO_BLOCK_FAILURE, "runEverything").unwrap();
-        assert!(advice.contains("bind that value plainly"), "{advice}");
-    }
-
-    /// Every other runtime failure keeps its own words.
-    #[test]
-    fn an_unrelated_runtime_failure_is_left_alone() {
-        assert_eq!(
-            runtime_failure_advice("prepared execution failed: division by zero", "1 `div` 0"),
-            None
-        );
-    }
-
-    /// A tuple or plain binder cannot fail to match, so neither is offered as
-    /// the culprit.
-    #[test]
-    fn only_constructor_patterns_count_as_refutable() {
-        assert!(refutable_binds("(a, b) <- pure (1, 2)").is_empty());
-        assert!(refutable_binds("value <- pure 1").is_empty());
-        assert_eq!(refutable_binds("Just v <- pure Nothing").len(), 1);
-    }
-
     /// A plain single-generation ambiguous occurrence (e.g. a field name that
     /// also happens to be an imported top-level value, with no second
     /// `Tidepool.Session.Lib.G<n>` candidate) is not a redeclaration and GHC's
@@ -5454,7 +5344,10 @@ mod tests {
             let (checked, program) = tidepool_testing::with_settlement(|settlement| {
                 compile_cell_program_admitted(admission.clone(), settlement)
             })
-            .map_err(|failure| failure.error)?;
+            .map_err(|failure| match failure.cause {
+                CellCheckCause::Compiler(error) => error,
+                other => panic!("fixture cell failed outside compilation: {other:?}"),
+            })?;
             Ok(CheckedHomeCell {
                 admission,
                 checked,
@@ -6231,7 +6124,10 @@ mod tests {
                 tidepool_testing::with_settlement(|settlement| {
                     compile_cell_program_admitted(admission, settlement)
                 })
-                .map_err(|failure| failure.error)
+                .map_err(|failure| match failure.cause {
+                    CellCheckCause::Compiler(error) => error,
+                    other => panic!("fixture cell failed outside compilation: {other:?}"),
+                })
             });
             if valid {
                 let (_, program) = result.expect("new captured source repairs the dependency");
@@ -6632,7 +6528,7 @@ mod tests {
                 |close| *observed.borrow_mut() = Some(close),
                 |owner, report| {
                     let result = prepare_cell_program_admitted(owner, admission, report);
-                    assert!(matches!(result.as_ref().err().expect("real invalid source must fail").error, CompileError::Diagnostics(_)));
+                    assert!(matches!(result.as_ref().err().expect("real invalid source must fail").cause, CellCheckCause::Compiler(CompileError::Diagnostics(_))));
                     match closure {
                         Closure::Clean => {},
                         Closure::SyntheticUnknown => {
@@ -6671,16 +6567,17 @@ mod tests {
                 .expect("actual primary failure");
             assert!(before_finish.compiler_close.is_none());
             let item_count = before_finish.items.as_ref().map(Vec::len);
-            let expected_diagnostics = match &before_finish.error {
-                CompileError::Diagnostics(diagnostics) => diagnostics.clone(),
+            let expected_diagnostics = match &before_finish.cause {
+                CellCheckCause::Compiler(CompileError::Diagnostics(diagnostics)) => {
+                    diagnostics.clone()
+                }
                 _ => unreachable!(),
             };
             let failure = finish_cell_program_admitted(outcome).unwrap_err();
             assert_eq!(failure.compiler_close.as_ref(), Some(&actual));
-            assert_eq!(failure.source_admission, None);
             assert_eq!(failure.items.as_ref().map(Vec::len), item_count);
             assert!(
-                matches!(&failure.error, CompileError::Diagnostics(diagnostics) if diagnostics == &expected_diagnostics)
+                matches!(&failure.cause, CellCheckCause::Compiler(CompileError::Diagnostics(diagnostics)) if diagnostics == &expected_diagnostics)
             );
             assert_eq!(
                 tidepool_extract_cmd::extract_spawn_count() - before,
@@ -6753,7 +6650,7 @@ mod tests {
             Some(crate::CompilerTransactionClose::Clean)
         ));
         assert!(
-            matches!(failure.error, CompileError::Io(ref error) if error.kind() == std::io::ErrorKind::Interrupted)
+            matches!(failure.cause, CellCheckCause::Compiler(CompileError::Io(ref error)) if error.kind() == std::io::ErrorKind::Interrupted)
         );
         assert_eq!(
             tidepool_extract_cmd::extract_spawn_count(),
@@ -6957,8 +6854,8 @@ mod tests {
         assert_eq!(after - before, 1);
         let failure = finish_cell_program_admitted(outcome).unwrap_err();
         assert!(matches!(
-            failure.error,
-            CompileError::CompilerPreparationRetired(_)
+            failure.cause,
+            CellCheckCause::Compiler(CompileError::CompilerPreparationRetired(_))
         ));
         drop(failure);
         assert!(
@@ -7025,10 +6922,10 @@ mod tests {
         );
         let failure = finish_cell_program_admitted(reassociated).unwrap_err();
         assert!(matches!(
-            failure.error,
-            CompileError::CompilerPublication(
+            failure.cause,
+            CellCheckCause::Compiler(CompileError::CompilerPublication(
                 crate::CompilerTransactionPublicationError::DifferentOwner,
-            )
+            ))
         ));
         assert_eq!(tidepool_extract_cmd::extract_spawn_count() - before, 1);
         assert!(

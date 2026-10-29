@@ -33,7 +33,6 @@ fn prepare(
         compile_cell_program_admitted(admission, settlement)
     })
     .map_err(|failure| {
-        assert!(failure.source_admission.is_none(), "{failure:?}");
         assert!(
             failure
                 .compiler_close
@@ -41,7 +40,10 @@ fn prepare(
                 .is_some_and(|close| close.resources_retired()),
             "a GHC refusal must retain its confirmed outer close: {failure:?}"
         );
-        failure.error
+        match failure.cause {
+            super::CellCheckCause::Compiler(error) => error,
+            other => panic!("fixture failed outside compilation: {other:?}"),
+        }
     })
 }
 

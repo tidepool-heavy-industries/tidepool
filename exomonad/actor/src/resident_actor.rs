@@ -2626,7 +2626,13 @@ fn failed_checkpoint_cleanup_response(
 }
 
 fn checkpoint_capture_delivered<T>(resumed: &Result<T, ResidentActorWorkbenchError>) -> bool {
-    resumed.is_ok() || matches!(resumed, Err(ResidentActorWorkbenchError::Delivered(_)))
+    resumed.as_ref().map_or_else(
+        |error| {
+            error.failure_facts().delivery
+                == crate::resident_workbench::FailureResponseDelivery::Consumed
+        },
+        |_| true,
+    )
 }
 
 /// The active unit owns its evidence even when no operation or binding was issued.
@@ -2641,7 +2647,7 @@ fn current_unit_failure_receipt(
     {
         Some(index) => index,
         None => {
-            let failure_layer = resident_actor_failure_layer(&failure.source);
+            let failure_layer = failure.source.failure_facts().layer;
             failure.receipts.push(WorkbenchItemReceipt {
                 presentation: None,
                 diagnostics: Vec::new(),
@@ -2649,7 +2655,7 @@ fn current_unit_failure_receipt(
                 kind: None,
                 span: None,
                 source_items: Vec::new(),
-                status: if failure.source.execution_failure_kind()
+                status: if failure.source.failure_facts().execution
                     == Some(tidepool_runtime::session::PreparedFailureKind::Cancelled)
                 {
                     WorkbenchItemStatus::Stopped
@@ -2681,9 +2687,9 @@ fn workbench_failure_after_operations(
     mut operations: Vec<WorkbenchOperationReceipt>,
 ) -> WorkbenchExecutionFailure {
     settle_prepared_operations(&mut operations, WorkbenchOperationDisposition::Unknown);
-    let failure_layer = resident_actor_failure_layer(&source);
-    let recovered_bindings = source.recovered_bindings().to_vec();
-    let cancelled = source.execution_failure_kind()
+    let failure_layer = source.failure_facts().layer;
+    let recovered_bindings = source.failure_facts().bindings.to_vec();
+    let cancelled = source.failure_facts().execution
         == Some(tidepool_runtime::session::PreparedFailureKind::Cancelled);
     let mut failure = WorkbenchExecutionFailure {
         receipts: completed.to_vec(),
@@ -2753,9 +2759,14 @@ fn workbench_failure_from_active_unit(
         &std::mem::take(&mut cursor.unit.recovered_bindings),
     );
     let output = std::mem::take(&mut cursor.unit.effect_output);
-    if !output.is_empty() {
+    let runtime_output = failure.source.take_finalization_output();
+    if !output.is_empty() || !runtime_output.is_empty() {
         let receipt = current_unit_failure_receipt(&mut failure, cursor.index);
-        let prefix = render_effect_output(&output);
+        let mut lines = runtime_output;
+        if !output.is_empty() {
+            lines.insert(0, render_effect_output(&output));
+        }
+        let prefix = lines.join("\n");
         receipt.output = if receipt.output.is_empty() {
             prefix
         } else {
@@ -2818,42 +2829,6 @@ fn reload_receipt(outcome: &str, started: std::time::Instant, lines: Vec<String>
         started.elapsed().as_secs_f64(),
         lines.join("\n")
     )
-}
-
-/// Which failure layer produced `error`, for a receipt built from it.
-/// `Compile`/`CellCheck`/`CompileInfrastructure` never ran an effect at all;
-/// `Resident`/`Delivered` wrap a [`tidepool_runtime::session::ResidentError`],
-/// which already distinguishes an effect failure from an observation one —
-/// see [`tidepool_runtime::session::ResidentError::failure_layer`]. A
-/// `Delivered` error whose inner error that classification does not cover is
-/// still known to be post-commit (its doc: the response was already handed
-/// to the machine before this failed), so it defaults to `Effect` rather
-/// than staying unclassified.
-fn resident_actor_failure_layer(
-    error: &ResidentActorWorkbenchError,
-) -> Option<WorkbenchFailureLayer> {
-    match error {
-        ResidentActorWorkbenchError::FinalizationAfterFailure { primary, .. } => {
-            resident_actor_failure_layer(primary)
-        }
-        ResidentActorWorkbenchError::Compile(_)
-        | ResidentActorWorkbenchError::CellCheck(_)
-        | ResidentActorWorkbenchError::InputCompilation { .. }
-        | ResidentActorWorkbenchError::CompileInfrastructure(_) => {
-            Some(WorkbenchFailureLayer::Compile)
-        }
-        ResidentActorWorkbenchError::Resident(inner) => inner.failure_layer(),
-        ResidentActorWorkbenchError::CompletedResultObservation { .. } => {
-            Some(WorkbenchFailureLayer::Observation)
-        }
-        ResidentActorWorkbenchError::Delivered(inner) => Some(
-            inner
-                .failure_layer()
-                .unwrap_or(WorkbenchFailureLayer::Effect),
-        ),
-        ResidentActorWorkbenchError::InvocationCancelled(_) => None,
-        _ => None,
-    }
 }
 
 fn record_workbench_operation(
@@ -2925,9 +2900,13 @@ fn record_workbench_operation(
 fn disposition_for_non_command_failure(
     error: &ResidentActorWorkbenchError,
 ) -> WorkbenchOperationDisposition {
-    match error {
-        ResidentActorWorkbenchError::Delivered(_) => WorkbenchOperationDisposition::Committed,
-        _ => WorkbenchOperationDisposition::Unknown,
+    match error.failure_facts().delivery {
+        crate::resident_workbench::FailureResponseDelivery::Consumed => {
+            WorkbenchOperationDisposition::Committed
+        }
+        crate::resident_workbench::FailureResponseDelivery::Unspecified => {
+            WorkbenchOperationDisposition::Unknown
+        }
     }
 }
 
@@ -3340,7 +3319,10 @@ fn install_cell_preparation(
         .to_owned();
     let (checked, prepared) = match prepared_result {
         Ok(checked) => checked,
-        Err(ResidentActorWorkbenchError::CellCheck(failure)) => {
+        Err(ResidentActorWorkbenchError::CellCheck(failure))
+            if failure.failure_facts().fallback()
+                == tidepool_runtime::failclass::FailureFallback::CompileDiagnostic =>
+        {
             return Ok(Some(KernelStep::Continue(cell_check_rejection(
                 failure,
                 &cell_source,
@@ -3448,7 +3430,7 @@ where
     let reply_refusal = result
         .as_ref()
         .err()
-        .and_then(|failure| failure.source.request_reply_refusal());
+        .and_then(|failure| failure.source.failure_facts().reply_refusal);
     let result = match (result, checkpoint_cleanup_failure) {
         (result, None) => result,
         (Err(failure), Some(cleanup)) => Err(WorkbenchExecutionFailure {
@@ -3509,14 +3491,15 @@ fn workbench_invocation_failure(
             diagnostic: None,
         };
     }
+    let facts = source.failure_facts();
     KernelInvocationFailure::Workbench(crate::KernelWorkbenchFailure {
-        execution_failure_kind: source.execution_failure_kind(),
+        execution_failure_kind: facts.execution,
         actor,
         receipts: failure.receipts,
         point: failure.point,
         publication: failure.publication,
         total: failure.total,
-        diagnostic: source.failure_diagnostic(),
+        diagnostic: facts.diagnostic,
         detail: source.to_string(),
     })
 }
@@ -4765,6 +4748,8 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         actor: ActorRef,
         error: ResidentActorWorkbenchError,
     ) -> KernelInvocationFailure {
+        // Only standalone cancellation can use this terminal form. A wrapper
+        // may also own a cleanup failure that must survive the conversion.
         match error {
             ResidentActorWorkbenchError::InvocationCancelled(_) => {
                 KernelInvocationFailure::Cancelled { actor }
@@ -11344,9 +11329,8 @@ where
                     let started = match started {
                         Ok(step) => step,
                         Err(source) => {
-                            return Err(workbench_failure(
-                                &cursor.receipts,
-                                cursor.index,
+                            return Err(workbench_failure_from_active_unit(
+                                cursor,
                                 request.items.len(),
                                 source,
                             ));
@@ -11400,7 +11384,7 @@ where
                             }
                             Err(source)
                                 if cursor.unit.semantic_value.is_some()
-                                    && source.is_tool_presentation_failure() =>
+                                    && source.failure_facts().fallback().permits_presentation() =>
                             {
                                 let detail =
                                     crate::bound_workbench_display(&source.to_string(), 2048);
@@ -11863,7 +11847,7 @@ where
                     output: "The handler completed; presentation or cleanup did not finish.".into(),
                     value: None,
                     diagnostics: Vec::new(),
-                    failure_layer: resident_actor_failure_layer(&failure.source),
+                    failure_layer: failure.source.failure_facts().layer,
                     warnings: Vec::new(),
                     installed_bindings: Vec::new(),
                     operations: execution_state.cursor.unit.operations.clone(),
@@ -13248,7 +13232,7 @@ where
                 receipts: Vec::new(),
                 actor: context.actor,
                 detail: error.to_string(),
-                diagnostic: error.failure_diagnostic(),
+                diagnostic: error.failure_facts().diagnostic,
             })?;
             let operation = WorkbenchOperationReceipt {
                 display_publication: None,
@@ -15493,8 +15477,10 @@ fn cell_check_rejection(
             failure_layer: None,
         })
         .collect::<Vec<_>>();
-    match &failure.error {
-        tidepool_runtime::CompileError::Diagnostics(diagnostics) => {
+    match &failure.cause {
+        tidepool_runtime::session::CellCheckCause::Compiler(
+            tidepool_runtime::CompileError::Diagnostics(diagnostics),
+        ) => {
             for diagnostic in diagnostics {
                 let index = checked
                     .map(|analysis| cell_diagnostic_item_index(diagnostic, analysis))
@@ -15522,12 +15508,16 @@ fn cell_check_rejection(
                 }
             }
         }
-        error => {
+        tidepool_runtime::session::CellCheckCause::Compiler(error) => {
             let rejection = tidepool_runtime::session::render_cell_compile_rejection(error, source);
             items[0].status = WorkbenchItemStatus::Rejected;
             items[0].failure_layer = Some(WorkbenchFailureLayer::Compile);
             items[0].output = rejection.output;
             items[0].diagnostics = rejection.diagnostics;
+        }
+        tidepool_runtime::session::CellCheckCause::SourceAdmission(_)
+        | tidepool_runtime::session::CellCheckCause::Session(_) => {
+            unreachable!("only a compiler diagnostic is rejectable")
         }
     }
     workbench_response(WorkbenchRunStatus::Rejected, items, 0, total, checked)
@@ -15978,6 +15968,60 @@ async fn tracked_stopped_projection(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finalization_failure_receipt_consumes_output_once_without_success() {
+        use super::*;
+        use tidepool_runtime::session::SessionError;
+        for delivered in [false, true] {
+            let mut cursor = WorkbenchCursor::default();
+            cursor.index = 2;
+            cursor
+                .unit
+                .effect_output
+                .push(WorkbenchEffectOutput::Explicit("actor output".into()));
+            let error = ResidentError::TurnFinalization {
+                source: Box::new(ResidentError::Session(SessionError::StaleStagedDeclaration)),
+                output: vec![
+                    "native output".into(),
+                    String::new(),
+                    "last native output".into(),
+                ],
+            };
+            let source = if delivered {
+                ResidentActorWorkbenchError::Delivered(error)
+            } else {
+                ResidentActorWorkbenchError::Resident(error)
+            };
+            let mut failure = workbench_failure_from_active_unit(&mut cursor, 3, source);
+            assert_eq!(failure.receipts.len(), 1);
+            let receipt = &failure.receipts[0];
+            assert_eq!(receipt.index, 2);
+            let output = "actor output\nnative output\n\nlast native output";
+            assert_eq!(
+                receipt.output,
+                if delivered {
+                    format!(
+                        "{output}\n{}",
+                        failure_layer_output_hint(Some(WorkbenchFailureLayer::Effect))
+                    )
+                } else {
+                    output.to_owned()
+                }
+            );
+            assert!(receipt.value.is_none());
+            assert!(receipt.installed_bindings.is_empty());
+            assert!(receipt.operations.is_empty());
+            assert!(cursor.unit.effect_output.is_empty());
+            assert!(failure.source.take_finalization_output().is_empty());
+            assert!(!failure.source.to_string().contains("native output"));
+            let repeated = workbench_failure_from_active_unit(&mut cursor, 3, failure.source);
+            assert!(repeated
+                .receipts
+                .iter()
+                .all(|receipt| !receipt.output.contains("native output")));
+        }
+    }
+
     proptest::proptest! {
         #[test]
         fn cell_warning_groups_keep_attribution_errors_and_cell_independence(copies in 2usize..8) {
@@ -16826,7 +16870,7 @@ mod tests {
                 }]),
             };
             let response = super::cell_check_rejection(tidepool_runtime::session::CellCheckFailure {
-                error: tidepool_runtime::CompileError::Diagnostics(diagnostics), items, source_admission: None, compiler_close: None,
+                cause: tidepool_runtime::session::CellCheckCause::Compiler(tidepool_runtime::CompileError::Diagnostics(diagnostics)), items, compiler_close: None,
             }, "-- λ\n:}");
             prop_assert_eq!(response.status, WorkbenchRunStatus::Rejected);
             prop_assert_eq!(response.items.len(), 1);

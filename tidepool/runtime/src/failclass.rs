@@ -20,21 +20,9 @@ pub use tidepool_toolchain::failclass::{classify_compile, FailureClass, FailureE
 /// classifier above.
 #[must_use]
 pub fn classify(err: &RuntimeError) -> FailureEnvelope {
-    match err {
-        RuntimeError::Compile(c) => classify_compile(c),
-        RuntimeError::Session(error) => classify_session(error),
-        RuntimeError::SourceAdmission(_) | RuntimeError::CompilerClose { .. } => {
-            FailureEnvelope::new(FailureClass::Runtime, Phase::Compile, err.to_string())
-        }
-        RuntimeError::Jit(_) => {
-            FailureEnvelope::new(FailureClass::Runtime, Phase::Run, err.to_string())
-        }
-        RuntimeError::Prepared(prepared) => {
-            let mut diagnostic = classify_prepared(prepared);
-            diagnostic.message = err.to_string();
-            diagnostic
-        }
-    }
+    err.failure_facts()
+        .diagnostic
+        .expect("runtime errors always own a diagnostic")
 }
 
 /// Retain the owning prepared operation's install/run stage at actor boundaries.
@@ -126,6 +114,377 @@ pub fn classify_session(err: &SessionError) -> FailureEnvelope {
     }
 }
 
+/// Which limited frontend fallback this failure actually permits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureFallback {
+    Forbidden,
+    /// Reusable authored error: eligible for presentation or unavailable preview.
+    AuthoredRuntime,
+    /// Other reusable native runtime failure: eligible for unavailable preview.
+    ReusableRuntime,
+    ObservationBudget,
+    ResultObservation,
+    CompileDiagnostic,
+}
+
+impl FailureFallback {
+    pub fn is_observation_budget(self) -> bool {
+        self == Self::ObservationBudget
+    }
+    pub fn permits_preview_unavailable(self) -> bool {
+        matches!(self, Self::AuthoredRuntime | Self::ReusableRuntime)
+    }
+
+    pub fn permits_presentation(self) -> bool {
+        matches!(
+            self,
+            Self::AuthoredRuntime | Self::ObservationBudget | Self::ResultObservation
+        )
+    }
+}
+
+/// Exact refusal facts issued by the runtime owner, independent of frontend context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeFailureRefusal {
+    SourceAdmission(crate::session::SourceAdmissionError),
+    Io(std::io::ErrorKind),
+    RecoveryStore(crate::session::StoreErrorKind),
+    RecoveryStoreRefused,
+}
+
+/// One projection of a runtime failure and its independent cleanup obligations.
+/// Frontends may report these facts; they do not authorize retry or publication.
+#[derive(Debug, Clone)]
+pub struct RuntimeFailureFacts {
+    kind: Option<crate::session::PreparedFailureKind>,
+    layer: Option<crate::session::WorkbenchFailureLayer>,
+    diagnostic: Option<FailureEnvelope>,
+    refusal: Option<RuntimeFailureRefusal>,
+    requires_recovery: bool,
+    fallback: FailureFallback,
+}
+
+impl RuntimeFailureFacts {
+    fn empty() -> Self {
+        Self {
+            kind: None,
+            layer: None,
+            diagnostic: None,
+            refusal: None,
+            requires_recovery: false,
+            fallback: FailureFallback::Forbidden,
+        }
+    }
+
+    pub fn kind(&self) -> Option<crate::session::PreparedFailureKind> {
+        self.kind
+    }
+    pub fn layer(&self) -> Option<crate::session::WorkbenchFailureLayer> {
+        self.layer
+    }
+    pub fn diagnostic(&self) -> Option<&FailureEnvelope> {
+        self.diagnostic.as_ref()
+    }
+    pub fn refusal(&self) -> Option<&RuntimeFailureRefusal> {
+        self.refusal.as_ref()
+    }
+    pub fn requires_recovery(&self) -> bool {
+        self.requires_recovery
+    }
+    pub fn fallback(&self) -> FailureFallback {
+        self.fallback
+    }
+
+    fn forbid_fallback(mut self) -> Self {
+        self.fallback = FailureFallback::Forbidden;
+        self
+    }
+}
+
+/// Compile classification and fallback policy shared by runtime and frontend owners.
+pub fn compile_failure_facts(error: &CompileError) -> RuntimeFailureFacts {
+    let diagnostic = classify_compile(error);
+    let mut facts = RuntimeFailureFacts {
+        layer: Some(crate::session::WorkbenchFailureLayer::Compile),
+        fallback: if diagnostic.class == FailureClass::UserHaskell {
+            FailureFallback::CompileDiagnostic
+        } else {
+            FailureFallback::Forbidden
+        },
+        diagnostic: Some(diagnostic),
+        ..RuntimeFailureFacts::empty()
+    };
+    match error {
+        CompileError::CompilerCloseUnconfirmed(outcome)
+        | CompileError::CompilerActionRetired(outcome) => {
+            facts.requires_recovery = !outcome.close.resources_retired();
+            facts.fallback = FailureFallback::Forbidden;
+        }
+        CompileError::CompilerPreparationCloseUnconfirmed(_) => {
+            facts.requires_recovery = true;
+            facts.fallback = FailureFallback::Forbidden;
+        }
+        CompileError::CompilerPreparationRetired(evidence) => {
+            facts.requires_recovery =
+                !crate::CompilerTransactionClose::Retired((**evidence).clone()).resources_retired();
+            facts.fallback = FailureFallback::Forbidden;
+        }
+        CompileError::NativeDemandRefused { refusal, execution } => {
+            let primary = compile_failure_facts(refusal);
+            facts.requires_recovery = primary.requires_recovery;
+            if primary.fallback == FailureFallback::Forbidden
+                || matches!(
+                    execution,
+                    tidepool_toolchain::NativeDemandExecution::Failed(_)
+                )
+            {
+                facts.fallback = FailureFallback::Forbidden;
+            }
+        }
+        _ => {}
+    }
+    facts
+}
+
+impl SessionError {
+    pub fn failure_facts(&self) -> RuntimeFailureFacts {
+        use crate::session::{StoreErrorKind, StoreRefusal};
+        if let Self::Compile(error) = self {
+            return compile_failure_facts(error);
+        }
+        let refusal = match self {
+            Self::SourceAdmission(error) => {
+                Some(RuntimeFailureRefusal::SourceAdmission(error.clone()))
+            }
+            Self::Io(error) => Some(RuntimeFailureRefusal::Io(error.kind())),
+            Self::RecoveryStore(error) => Some(RuntimeFailureRefusal::RecoveryStore(error.kind)),
+            Self::RecoveryStoreRefused(StoreRefusal::Storage(error)) => {
+                Some(RuntimeFailureRefusal::RecoveryStore(error.kind))
+            }
+            Self::RecoveryStoreRefused(_) => Some(RuntimeFailureRefusal::RecoveryStoreRefused),
+            _ => None,
+        };
+        RuntimeFailureFacts {
+            requires_recovery: matches!(
+                refusal,
+                Some(RuntimeFailureRefusal::RecoveryStore(
+                    StoreErrorKind::RecoveryRequired
+                ))
+            ),
+            refusal,
+            diagnostic: Some(classify_session(self)),
+            ..RuntimeFailureFacts::empty()
+        }
+    }
+}
+
+impl PreparedRuntimeError {
+    pub fn failure_facts(&self) -> RuntimeFailureFacts {
+        use crate::session::WorkbenchFailureLayer as Layer;
+        use tidepool_codegen::prepared_program::ExecutionError;
+        let mut facts = RuntimeFailureFacts {
+            kind: Some(self.kind()),
+            layer: match self.stage() {
+                PreparedFailureStage::Install => Some(Layer::Install),
+                PreparedFailureStage::Run => match self {
+                    Self::Run(ExecutionError::Observation(_)) => Some(Layer::Observation),
+                    Self::Handler { .. } => Some(Layer::Effect),
+                    _ => None,
+                },
+            },
+            diagnostic: Some(classify_prepared(self)),
+            ..RuntimeFailureFacts::empty()
+        };
+        match self {
+            Self::SourceAdmission(error) => {
+                facts.refusal = Some(RuntimeFailureRefusal::SourceAdmission(error.clone()))
+            }
+            Self::NativeSourceEvidence(error) => {
+                facts.requires_recovery = compile_failure_facts(error).requires_recovery;
+            }
+            Self::CheckedInputs(error) => {
+                let nested = error.failure_facts();
+                facts.refusal = nested.refusal;
+                facts.requires_recovery = nested.requires_recovery;
+            }
+            Self::InstallCleanup { primary, cleanup } => {
+                let primary = primary.failure_facts();
+                let cleanup = cleanup.failure_facts();
+                facts.refusal = primary.refusal;
+                facts.requires_recovery = primary.requires_recovery || cleanup.requires_recovery;
+                // The prepared owner keeps its Integrity/Install classification.
+            }
+            Self::Run(error) if error.is_observation_budget_exhausted() => {
+                facts.fallback = FailureFallback::ObservationBudget;
+            }
+            Self::Run(ExecutionError::Runtime(failure))
+                if self.kind() == crate::session::PreparedFailureKind::Language =>
+            {
+                facts.fallback = if matches!(
+                    failure.cause,
+                    tidepool_codegen::host_fns::RuntimeError::UserError
+                        | tidepool_codegen::host_fns::RuntimeError::UserErrorMsg(_)
+                        | tidepool_codegen::host_fns::RuntimeError::Undefined
+                        | tidepool_codegen::host_fns::RuntimeError::RaisedException
+                        | tidepool_codegen::host_fns::RuntimeError::RaisedExceptionMessage(_)
+                        | tidepool_codegen::host_fns::RuntimeError::PatternMatchFailure(_)
+                ) {
+                    FailureFallback::AuthoredRuntime
+                } else {
+                    FailureFallback::ReusableRuntime
+                };
+            }
+            _ => {}
+        }
+        facts
+    }
+}
+
+impl RuntimeError {
+    pub fn failure_facts(&self) -> RuntimeFailureFacts {
+        match self {
+            Self::Session(error) => error.failure_facts(),
+            Self::Prepared(error) => {
+                let mut facts = error.failure_facts();
+                facts
+                    .diagnostic
+                    .as_mut()
+                    .expect("prepared diagnostic")
+                    .message = self.to_string();
+                facts
+            }
+            Self::CompilerClose { primary, close } => {
+                let mut facts = primary
+                    .as_ref()
+                    .map_or_else(RuntimeFailureFacts::empty, |error| error.failure_facts());
+                facts.requires_recovery |= !close.resources_retired();
+                facts.diagnostic = Some(FailureEnvelope::new(
+                    FailureClass::Runtime,
+                    Phase::Compile,
+                    self.to_string(),
+                ));
+                facts.forbid_fallback()
+            }
+            Self::SourceAdmission(error) => RuntimeFailureFacts {
+                refusal: Some(RuntimeFailureRefusal::SourceAdmission(error.clone())),
+                diagnostic: Some(FailureEnvelope::new(
+                    FailureClass::Runtime,
+                    Phase::Compile,
+                    self.to_string(),
+                )),
+                ..RuntimeFailureFacts::empty()
+            },
+            Self::Compile(error) => compile_failure_facts(error),
+            Self::Jit(_) => RuntimeFailureFacts {
+                layer: Some(crate::session::WorkbenchFailureLayer::Effect),
+                diagnostic: Some(FailureEnvelope::new(
+                    FailureClass::Runtime,
+                    Phase::Run,
+                    self.to_string(),
+                )),
+                ..RuntimeFailureFacts::empty()
+            },
+        }
+    }
+}
+
+impl crate::session::CellCheckFailure {
+    pub fn failure_facts(&self) -> RuntimeFailureFacts {
+        use crate::session::CellCheckCause;
+        let mut facts = match &self.cause {
+            CellCheckCause::Compiler(error) => compile_failure_facts(error),
+            CellCheckCause::SourceAdmission(error) => RuntimeFailureFacts {
+                refusal: Some(RuntimeFailureRefusal::SourceAdmission(error.clone())),
+                ..RuntimeFailureFacts::empty()
+            },
+            CellCheckCause::Session(error) => error.failure_facts(),
+        };
+        // The check owns its phase even when admission or native session state refused it.
+        facts.layer = Some(crate::session::WorkbenchFailureLayer::Compile);
+        if let Some(close) = &self.compiler_close {
+            facts.requires_recovery |= !close.resources_retired();
+            if !matches!(
+                close,
+                crate::CompilerTransactionClose::Clean
+                    | crate::CompilerTransactionClose::NotStarted
+            ) {
+                facts = facts.forbid_fallback();
+            }
+        }
+        facts
+    }
+}
+
+impl crate::session::WorldInspectionError {
+    pub fn failure_facts(&self) -> RuntimeFailureFacts {
+        match self {
+            Self::Runtime(error) => error.failure_facts(),
+            Self::CompilerClose { primary, close } => {
+                let mut facts = primary
+                    .as_ref()
+                    .map_or_else(RuntimeFailureFacts::empty, |error| error.failure_facts());
+                facts.requires_recovery |= !close.resources_retired();
+                facts.diagnostic = Some(FailureEnvelope::new(
+                    FailureClass::Infra,
+                    Phase::Compile,
+                    self.to_string(),
+                ));
+                facts.forbid_fallback()
+            }
+            Self::UnsupportedSource
+            | Self::SourceUnavailable(_)
+            | Self::SourceUnreadable(_)
+            | Self::UnknownBindingNamespace(_) => RuntimeFailureFacts::empty(),
+        }
+    }
+}
+
+impl crate::session::ResidentError {
+    pub fn failure_facts(&self) -> RuntimeFailureFacts {
+        match self {
+            Self::Session(error) => error.failure_facts(),
+            Self::Run(error) => error.failure_facts(),
+            Self::Prepared(error) => error.failure_facts(),
+            Self::TurnFinalization { source, .. }
+            | Self::ActivationInputConsumed { source, .. }
+            | Self::ActivationMountCommitted { source, .. } => {
+                source.failure_facts().forbid_fallback()
+            }
+            Self::ChildCallbackCleanup { rejection, cleanup } => {
+                let mut facts = rejection.failure_facts().forbid_fallback();
+                facts.requires_recovery |= cleanup.failure_facts().requires_recovery;
+                facts
+            }
+            Self::UnauthenticatedChildCallback
+            | Self::ProvenanceCodeOwnerMismatch
+            | Self::UnsupportedCheckedTurn
+            | Self::InvalidPresentationContinuation
+            | Self::BindingAlias(_)
+            | Self::ForeignCustody
+            | Self::CleanupOwnerMismatch
+            | Self::InvalidRequestReceiverSite { .. }
+            | Self::RequestReceiverRealmMismatch { .. }
+            | Self::UnissuedRequestReceiverSite { .. }
+            | Self::MissingRequestReceiverEntry { .. }
+            | Self::MissingOriginalSourceContinuation { .. }
+            | Self::MissingOriginalSource { .. }
+            | Self::AmbiguousOriginalSource { .. }
+            | Self::InvalidActivationInput { .. }
+            | Self::MissingActivationInputWitness { .. }
+            | Self::AmbiguousActivationInputOriginalContext { .. }
+            | Self::UnauthenticatedActivationInputWitness { .. }
+            | Self::ActivationInputTypeMismatch { .. }
+            | Self::ActivationPreviewRefused { .. }
+            | Self::StaleStartupEntry
+            | Self::UnsealedStartupEntry
+            | Self::WrongContinuation { .. }
+            | Self::EvalThread(_)
+            | Self::TableCollision(_)
+            | Self::ProgramProvenance(_) => RuntimeFailureFacts::empty(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +549,167 @@ mod tests {
             SessionError::Compile(CompileError::Asks(_))
         ));
         assert_eq!(classify_session(&asks).class, FailureClass::VersionSkew);
+    }
+
+    #[test]
+    fn failure_facts_keep_disposition_and_independent_fallback_permissions() {
+        use crate::session::{PreparedFailureKind as Kind, ResidentError};
+        use tidepool_codegen::{
+            host_fns::RuntimeError as Cause,
+            machine_state::{MachineDisposition, MachineFailure},
+            prepared_program::{ExecutionError, ObservationFailure},
+        };
+        for (cause, disposition, kind, presentation, preview) in [
+            (
+                Cause::UserErrorMsg("ordinary".into()),
+                MachineDisposition::Reusable,
+                Kind::Language,
+                true,
+                true,
+            ),
+            (
+                Cause::UserErrorMsg("unavailable".into()),
+                MachineDisposition::Unavailable,
+                Kind::Integrity,
+                false,
+                false,
+            ),
+            (
+                Cause::DivisionByZero,
+                MachineDisposition::Reusable,
+                Kind::Language,
+                false,
+                true,
+            ),
+            (
+                Cause::HeapOverflow,
+                MachineDisposition::Reusable,
+                Kind::Language,
+                false,
+                true,
+            ),
+            (
+                Cause::Cancelled,
+                MachineDisposition::Reusable,
+                Kind::Cancelled,
+                false,
+                false,
+            ),
+        ] {
+            let error = ResidentError::Prepared(PreparedRuntimeError::Run(
+                ExecutionError::Runtime(MachineFailure { cause, disposition }),
+            ));
+            let facts = error.failure_facts();
+            assert_eq!(facts.kind(), Some(kind));
+            assert_eq!(facts.fallback().permits_presentation(), presentation);
+            assert_eq!(facts.fallback().permits_preview_unavailable(), preview);
+            assert!(!facts.requires_recovery());
+            let wrapped = ResidentError::TurnFinalization {
+                source: Box::new(error),
+                output: vec!["retained".into()],
+            };
+            let wrapped = wrapped.failure_facts();
+            assert_eq!(wrapped.kind(), Some(kind));
+            assert_eq!(wrapped.fallback(), FailureFallback::Forbidden);
+        }
+        let budget = PreparedRuntimeError::Run(ExecutionError::Observation(
+            ObservationFailure::BudgetExceeded { limit: 1 },
+        ));
+        let facts = budget.failure_facts();
+        assert_eq!(facts.fallback(), FailureFallback::ObservationBudget);
+        assert!(!facts.fallback().permits_preview_unavailable());
+        let cleanup = PreparedRuntimeError::InstallCleanup {
+            primary: Box::new(budget),
+            cleanup: Box::new(PreparedRuntimeError::Run(ExecutionError::NotQuiescent)),
+        };
+        let facts = cleanup.failure_facts();
+        assert_eq!(facts.kind(), Some(Kind::Integrity));
+        assert_eq!(
+            facts.layer(),
+            Some(crate::session::WorkbenchFailureLayer::Install)
+        );
+        assert_eq!(facts.diagnostic().unwrap().phase, Phase::Install);
+        assert_eq!(facts.fallback(), FailureFallback::Forbidden);
+    }
+
+    #[test]
+    fn cell_check_causes_and_close_evidence_remain_independent() {
+        use crate::session::{
+            CellCheckCause, CellCheckFailure, SourceAdmissionError, WorldInspectionError,
+        };
+        use tidepool_extract_cmd::{
+            CompilerTransactionClose as Close, CompilerTransactionCloseEvidence,
+            CompilerTransactionCloseReason, CompilerTransactionRetirement,
+        };
+        let unconfirmed = Close::Unconfirmed(CompilerTransactionCloseEvidence::new(
+            CompilerTransactionCloseReason::FailedRequest,
+            CompilerTransactionRetirement::DaemonUnobserved { disconnect: None },
+        ));
+        for close in [Close::Clean, unconfirmed.clone()] {
+            let mut failure: CellCheckFailure = CompileError::Diagnostics(vec![]).into();
+            failure.compiler_close = Some(close.clone());
+            let facts = failure.failure_facts();
+            assert_eq!(facts.diagnostic().unwrap().class, FailureClass::UserHaskell);
+            assert_eq!(facts.requires_recovery(), !close.resources_retired());
+            assert_eq!(
+                facts.fallback() == FailureFallback::CompileDiagnostic,
+                close.is_clean()
+            );
+        }
+        let compile = SessionError::Compile(CompileError::Diagnostics(vec![]));
+        assert_eq!(
+            compile.failure_facts().fallback(),
+            FailureFallback::CompileDiagnostic
+        );
+        assert_eq!(
+            compile.failure_facts().layer(),
+            Some(crate::session::WorkbenchFailureLayer::Compile)
+        );
+        let source = SourceAdmissionError::StaleSourceLease;
+        let failure: CellCheckFailure = source.clone().into();
+        assert!(matches!(failure.cause, CellCheckCause::SourceAdmission(_)));
+        assert_eq!(
+            failure.failure_facts().layer(),
+            Some(crate::session::WorkbenchFailureLayer::Compile)
+        );
+        assert_eq!(
+            failure.failure_facts().refusal(),
+            Some(&RuntimeFailureRefusal::SourceAdmission(source))
+        );
+        assert_eq!(
+            failure.failure_facts().fallback(),
+            FailureFallback::Forbidden
+        );
+        let failure: CellCheckFailure = SessionError::StaleStagedDeclaration.into();
+        assert!(matches!(failure.cause, CellCheckCause::Session(_)));
+        assert_eq!(
+            failure.failure_facts().layer(),
+            Some(crate::session::WorkbenchFailureLayer::Compile)
+        );
+        assert_eq!(
+            failure.failure_facts().diagnostic().unwrap().class,
+            FailureClass::Runtime
+        );
+        let Close::Unconfirmed(evidence) = &unconfirmed else {
+            unreachable!()
+        };
+        let compiler_close =
+            CompileError::CompilerPreparationCloseUnconfirmed(Box::new(evidence.clone()));
+        assert!(compile_failure_facts(&compiler_close).requires_recovery());
+        let native = PreparedRuntimeError::NativeSourceEvidence(Box::new(compiler_close));
+        assert!(native.failure_facts().requires_recovery());
+        assert_eq!(
+            native.failure_facts().fallback(),
+            FailureFallback::Forbidden
+        );
+        let error = WorldInspectionError::Runtime(RuntimeError::CompilerClose {
+            primary: Some(Box::new(RuntimeError::Compile(CompileError::Diagnostics(
+                vec![],
+            )))),
+            close: unconfirmed,
+        });
+        assert!(error.failure_facts().requires_recovery());
+        assert_eq!(error.failure_facts().fallback(), FailureFallback::Forbidden);
     }
 
     #[test]

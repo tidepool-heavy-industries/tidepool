@@ -444,26 +444,16 @@ fn compiler_query_failure(
     query: &CompilerQuery,
     error: ResidentActorWorkbenchError,
 ) -> CompilerQueryAnswer {
-    let compile = match &error {
-        ResidentActorWorkbenchError::Compile(error)
-        | ResidentActorWorkbenchError::Resident(ResidentError::Run(
-            tidepool_runtime::RuntimeError::Compile(error),
-        ))
-        | ResidentActorWorkbenchError::WorldInspection(
-            tidepool_runtime::session::WorldInspectionError::Runtime(
-                tidepool_runtime::RuntimeError::Compile(error),
-            ),
-        ) => Some(error),
-        _ => None,
-    };
+    let facts = error.failure_facts();
     if matches!(
         query,
         CompilerQuery::TypeOfExpression { .. } | CompilerQuery::TypeSearch { .. }
     ) {
-        if let Some(failure) = compile
-            .map(classify_compile)
-            .filter(|failure| failure.class == FailureClass::UserHaskell)
-        {
+        if let Some(failure) = facts.diagnostic.filter(|failure| {
+            facts.fallback == tidepool_runtime::failclass::FailureFallback::CompileDiagnostic
+                && !facts.requires_recovery
+                && failure.class == FailureClass::UserHaskell
+        }) {
             return CompilerQueryAnswer::ExpressionRejected(vec![Diagnostic::error(
                 failure.message,
             )]);
@@ -1207,6 +1197,39 @@ fn scoped_structured_answer(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compile_rejection_does_not_hide_secondary_cleanup_failure() {
+        use super::*;
+        use tidepool_runtime::session::{SessionError, StoreError, StoreErrorKind};
+        let query = CompilerQuery::TypeOfExpression {
+            expected_scope: None,
+            expression: "invalid".into(),
+        };
+        let compiler = || {
+            ResidentActorWorkbenchError::Compile(tidepool_runtime::CompileError::Diagnostics(
+                vec![],
+            ))
+        };
+        assert!(matches!(
+            compiler_query_failure(&query, compiler()),
+            CompilerQueryAnswer::ExpressionRejected(_)
+        ));
+        let error = ResidentActorWorkbenchError::FinalizationAfterFailure {
+            primary: Box::new(compiler()),
+            secondary: Box::new(ResidentActorWorkbenchError::Resident(
+                ResidentError::Session(SessionError::RecoveryStore(Box::new(StoreError {
+                    path: "query-cleanup".into(),
+                    kind: StoreErrorKind::RecoveryRequired,
+                    detail: "secondary obligation".into(),
+                }))),
+            )),
+        };
+        assert!(matches!(
+            compiler_query_failure(&query, error),
+            CompilerQueryAnswer::CompilerUnavailable(_)
+        ));
+    }
+
     use super::*;
     use tidepool_toolchain::compiler_world::{
         WorldObservationOutcome as O, WorldObservationQuestion as Q, WorldQueryRejection,

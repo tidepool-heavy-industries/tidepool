@@ -190,8 +190,10 @@ fn physical_cell_response_without_end_ack_refuses_publication() {
     let close = format!("{:?}", outcome.close());
     let failure = turn::finish_cell_program_admitted(outcome).unwrap_err();
     assert!(matches!(
-        &failure.error,
-        tidepool_toolchain::CompileError::CompilerPreparationCloseUnconfirmed(_)
+        &failure.cause,
+        crate::session::CellCheckCause::Compiler(
+            tidepool_toolchain::CompileError::CompilerPreparationCloseUnconfirmed(_)
+        )
     ));
     assert_eq!(
         resident

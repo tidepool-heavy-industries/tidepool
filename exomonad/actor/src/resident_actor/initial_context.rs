@@ -517,20 +517,22 @@ mod tests {
         ];
         for source in sources {
             assert_eq!(
-                source.execution_failure_kind(),
+                source.failure_facts().execution,
                 Some(PreparedFailureKind::Cancelled)
             );
         }
         assert_eq!(
             ResidentActorWorkbenchError::ActorProtocol("prepared execution cancelled".into())
-                .execution_failure_kind(),
+                .failure_facts()
+                .execution,
             None
         );
         assert_eq!(
             ResidentActorWorkbenchError::Resident(ResidentError::Prepared(
                 PreparedRuntimeError::MachineNotInstalled
             ))
-            .execution_failure_kind(),
+            .failure_facts()
+            .execution,
             Some(PreparedFailureKind::Rejected)
         );
         for (disposition, expected) in [
@@ -553,7 +555,7 @@ mod tests {
                     ),
                 ),
             ));
-            assert_eq!(source.execution_failure_kind(), Some(expected));
+            assert_eq!(source.failure_facts().execution, Some(expected));
         }
     }
 }

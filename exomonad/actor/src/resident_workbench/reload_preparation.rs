@@ -234,9 +234,9 @@ where
                     ));
                 }
                 Err(error)
-                    if error.failure_diagnostic().is_some_and(|diagnostic| {
-                        diagnostic.class == tidepool_toolchain::failclass::FailureClass::UserHaskell
-                    }) =>
+                    if error.failure_facts().fallback()
+                        == tidepool_runtime::failclass::FailureFallback::CompileDiagnostic
+                        && !error.failure_facts().requires_recovery =>
                 {
                     return Ok(ReloadPreparationOutcome::Settled(
                         SrReloadOutcome::ReloadRejected(

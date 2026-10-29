@@ -5778,7 +5778,10 @@ fn activation_task_input_preserves_parent_action_row_across_child_facade() {
     .err()
     .expect("captured parent action cannot be retyped to the child empty effect row");
     assert!(
-        matches!(failure.error, crate::CompileError::Diagnostics(_)),
+        matches!(
+            failure.cause,
+            crate::session::CellCheckCause::Compiler(crate::CompileError::Diagnostics(_))
+        ),
         "{failure:?}"
     );
     assert_eq!(
