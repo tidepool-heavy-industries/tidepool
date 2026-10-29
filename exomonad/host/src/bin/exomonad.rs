@@ -138,6 +138,16 @@ enum Command {
         #[arg(long, value_name = "MODULE.FUNCTION")]
         recipe: Option<String>,
     },
+    /// Execute a check under the frontend-owned compiler service.
+    #[command(hide = true)]
+    CheckWorker {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        recipes: bool,
+        #[arg(long)]
+        recipe: Option<String>,
+    },
     /// Create a project-local actor run in its own tmux session.
     Init {
         /// Repository the ensemble will work in. Defaults to the current project.
@@ -465,6 +475,12 @@ async fn run(command: Command) -> Result<(), HostCommandError> {
             .map_err(HostCommandError::other)
         }
         Command::Check {
+            workspace,
+            recipes,
+            recipe,
+        } => exomonad_host::exomonad::check_with_owned_compiler(workspace, recipes, recipe)
+            .map_err(HostCommandError::other),
+        Command::CheckWorker {
             workspace,
             recipes,
             recipe,

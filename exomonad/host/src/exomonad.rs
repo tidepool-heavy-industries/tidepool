@@ -23,6 +23,7 @@ use tracing_subscriber::Layer;
 pub(crate) const STATUS_VERSION: u32 = 5;
 // Root startup includes up to five minutes of resource admission before launch.
 const INTERACTIVE_START_TIMEOUT: Duration = Duration::from_secs(420);
+mod compiler_service;
 mod inference_selection;
 mod launch_preflight;
 pub(crate) mod model_catalog;
@@ -1084,8 +1085,19 @@ pub enum RecoveryStage {
     RestoringActors,
 }
 
-/// Check the authored next-swarm selection without touching native execution.
-/// The capture is temporary; compilation uses the normal toolchain cache.
+/// Replace this CLI process with the compiler's finite workload owner. The
+/// frontend owns the actual check child and its compiler retirement evidence.
+pub fn check_with_owned_compiler(
+    workspace: Option<PathBuf>,
+    recipes: bool,
+    recipe: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let workspace = resolve_workspace(workspace)?;
+    compiler_service::exec_check(&workspace, recipes, recipe.as_deref())
+}
+
+/// Check the authored next-swarm selection through its issued compiler service.
+/// The temporary capture never starts actors or provider work.
 pub async fn check(
     workspace: Option<PathBuf>,
     recipes: bool,
@@ -1100,6 +1112,9 @@ pub async fn check_recipe(
     recipes: bool,
     recipe: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // The hidden child entry is not an authority bypass. It accepts only the
+    // exact rooted service issued to this workload by the compiler frontend.
+    compiler_service::admit_check_endpoint()?;
     let workspace = resolve_workspace(workspace)?;
     let scratch = tempfile::tempdir()?;
     let selected = workspace::FrozenWorkspace::capture(&workspace, scratch.path())?;
@@ -1333,9 +1348,11 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
         .to_str()
         .ok_or_else(|| runtime_error("compiler executable path is not UTF-8"))?
         .to_owned();
+    let compiler_service = compiler_service::CompilerService::issue(&run_root)?;
     let mut compiler_launch = compiler_daemon_launch(
         &workspace,
         &compiler_socket,
+        compiler_service.owner(),
         compiler_program,
         &run_id,
         &compiler_log_path,
@@ -1351,36 +1368,21 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
     ));
     compiler_launch.program = scoped_compiler.program;
     compiler_launch.args = scoped_compiler.args;
-    let daemon_launch = tmux.create(&compiler_launch).await;
-    if let Err(error) = daemon_launch {
-        write_startup_failure(
-            &status_path,
-            &run_id,
-            &workspace,
-            &session_name,
-            &agent,
-            &error,
-        )?;
-        return Err(HostCommandError::other(error));
+    if let Err(error) = tmux.create(&compiler_launch).await {
+        return Err(
+            settle_startup_failure(&run_root, &coordinates, &compiler_service, &error).await,
+        );
     }
-    if let Err(error) =
-        wait_until_compiler_daemon(&tmux, &compiler_socket, &compiler_deployment).await
-    {
-        write_startup_failure(
-            &status_path,
-            &run_id,
-            &workspace,
-            &session_name,
-            &agent,
+    if let Err(error) = compiler_service.wait_ready(&compiler_deployment).await {
+        return Err(settle_startup_failure(
+            &run_root,
+            &coordinates,
+            &compiler_service,
             error.as_ref(),
-        )?;
-        if let Err(kill_error) = tmux.kill().await {
-            tracing::warn!(%kill_error, "cannot kill tmux session after startup failure");
-        }
-        return Err(error.into());
+        )
+        .await);
     }
-
-    launch_host_window(
+    if let Err(error) = launch_host_window(
         &coordinates,
         &run_root,
         &executable,
@@ -1390,7 +1392,12 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
         &configuration.launch.host_filesystem,
         &tmux,
     )
-    .await?;
+    .await
+    {
+        return Err(
+            settle_startup_failure(&run_root, &coordinates, &compiler_service, &error).await,
+        );
+    }
     println!("log:    {}", log_path.display());
     println!(
         "compiler: {} (tmux window Compiler)",
@@ -1400,10 +1407,13 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
     let interactive = match wait_until_interactive(&tmux, &status_path, &run_id).await {
         Ok(interactive) => interactive,
         Err(failure) => {
-            return Err(runtime_error(format!(
-                "{failure}; session {session_name:?} retained for inspection; native execution may still be running. Status: {}",
-                status_path.display()
-            )).into());
+            return Err(settle_startup_failure(
+                &run_root,
+                &coordinates,
+                &compiler_service,
+                &failure,
+            )
+            .await);
         }
     };
     match &interactive.phase {
@@ -1492,15 +1502,11 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
     let compiler_socket = run_root.join("compiler.sock");
     let deployment =
         tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::Configured(authority);
-    let compiler_ready = match tidepool_extract_cmd::preflight_compiler_daemon(&compiler_socket) {
-        Ok(ready) => {
-            deployment
-                .admit_service_preflight(&ready)
-                .map_err(boot_refusal)?;
-            true
-        }
-        Err(_) => false,
-    };
+    let mut compiler_service =
+        compiler_service::CompilerService::read(&run_root).map_err(boot_refusal)?;
+    let compiler_ready = compiler_service
+        .can_reuse(&deployment)
+        .map_err(boot_refusal)?;
     stop_host_unit(
         Path::new("systemctl"),
         &format!("exomonad-host-{run_id}.service"),
@@ -1515,9 +1521,12 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
         .ok_or_else(|| boot_refusal("host epoch exhausted"))?;
     let tmux = TmuxSession::new(coordinates.session.clone()).map_err(HostCommandError::other)?;
     if !compiler_ready {
+        compiler_service =
+            compiler_service::CompilerService::issue(&run_root).map_err(boot_refusal)?;
         let mut launch = compiler_daemon_launch(
             &coordinates.workspace,
             &compiler_socket,
+            compiler_service.owner(),
             compiler.display().to_string(),
             run_id,
             &exomonad_compiler_log_path(&coordinates.workspace, run_id),
@@ -1533,18 +1542,27 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
         ));
         launch.program = scoped.program;
         launch.args = scoped.args;
-        if tmux.exists().await.map_err(HostCommandError::other)? {
-            tmux.spawn_window(&launch)
-                .await
-                .map_err(HostCommandError::other)?;
+        let launched = if tmux.exists().await.map_err(HostCommandError::other)? {
+            tmux.spawn_window(&launch).await
         } else {
-            tmux.create(&launch)
-                .await
-                .map_err(HostCommandError::other)?;
+            tmux.create(&launch).await
+        };
+        if let Err(error) = launched {
+            return Err(
+                settle_startup_failure(&run_root, &coordinates, &compiler_service, &error).await,
+            );
         }
-        wait_until_compiler_daemon(&tmux, &compiler_socket, &deployment).await?;
+        if let Err(error) = compiler_service.wait_ready(&deployment).await {
+            return Err(settle_startup_failure(
+                &run_root,
+                &coordinates,
+                &compiler_service,
+                error.as_ref(),
+            )
+            .await);
+        }
     }
-    launch_host_window(
+    if let Err(error) = launch_host_window(
         &coordinates,
         &run_root,
         &executable,
@@ -1554,14 +1572,28 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
         &configuration.launch.host_filesystem,
         &tmux,
     )
-    .await?;
-    wait_until_interactive_generation(
+    .await
+    {
+        return Err(
+            settle_startup_failure(&run_root, &coordinates, &compiler_service, &error).await,
+        );
+    }
+    if let Err(error) = wait_until_interactive_generation(
         &tmux,
         &run_root.join("status.json"),
         run_id,
         minimum_generation,
     )
-    .await?;
+    .await
+    {
+        return Err(settle_startup_failure(
+            &run_root,
+            &coordinates,
+            &compiler_service,
+            error.as_ref(),
+        )
+        .await);
+    }
     Ok(())
 }
 
@@ -1652,15 +1684,26 @@ async fn stop_admitted_run(
     root: &Path,
     coordinates: &RunLaunchCoordinates,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let compiler = compiler_service::CompilerService::read(root)?;
+    stop_run_resources(root, coordinates, &compiler).await
+}
+
+async fn stop_run_resources(
+    root: &Path,
+    coordinates: &RunLaunchCoordinates,
+    compiler: &compiler_service::CompilerService,
+) -> Result<(), Box<dyn std::error::Error>> {
     stop_host_unit(
         Path::new("systemctl"),
         &format!("exomonad-host-{}.service", coordinates.run_id),
     )
     .await?;
     wait_for_host_release(root).await?;
-    TmuxSession::new(coordinates.session.clone())?
-        .kill()
-        .await?;
+    compiler.stop().await?;
+    let tmux = TmuxSession::new(coordinates.session.clone())?;
+    if tmux.exists().await? {
+        tmux.kill().await?;
+    }
     Ok(())
 }
 
@@ -1726,6 +1769,7 @@ async fn stop_host_unit(systemctl: &Path, unit: &str) -> Result<(), Box<dyn std:
 fn compiler_daemon_launch(
     workspace: &Path,
     socket: &Path,
+    owner: &Path,
     program: String,
     run_id: &str,
     log_path: &Path,
@@ -1753,7 +1797,8 @@ fn compiler_daemon_launch(
         window_name: "Compiler".into(),
         cwd: workspace.into(),
         program,
-        args: tidepool_extract_cmd::persistent_daemon_arguments(
+        args: tidepool_extract_cmd::owned_daemon_serve_arguments(
+            owner,
             socket,
             log_path,
             run_id,
@@ -1803,6 +1848,34 @@ fn host_environment(compiler_socket: &Path) -> std::collections::BTreeMap<String
         compiler_socket.display().to_string(),
     );
     environment
+}
+
+/// Settle in the same order as intentional shutdown. Any failed observation
+/// retains the remaining processes and the exact owner evidence for inspection.
+async fn settle_startup_failure(
+    run_root: &Path,
+    coordinates: &RunLaunchCoordinates,
+    compiler: &compiler_service::CompilerService,
+    cause: &dyn std::fmt::Display,
+) -> HostCommandError {
+    let cleanup = stop_run_resources(run_root, coordinates, compiler).await;
+    let failure = match cleanup {
+        Ok(()) => runtime_error(format!("{cause}; startup resources settled; compiler owner evidence: {}", compiler.owner().display())),
+        Err(cleanup) => runtime_error(format!("{cause}; additionally startup cleanup failed: {cleanup}; remaining processes and compiler owner evidence retained at {}", compiler.owner().display())),
+    };
+    match write_startup_failure(
+        &run_root.join("status.json"),
+        &coordinates.run_id,
+        &coordinates.workspace,
+        &coordinates.session,
+        &coordinates.agent,
+        failure.as_ref(),
+    ) {
+        Ok(()) => HostCommandError::other(failure),
+        Err(publication) => HostCommandError::other(runtime_error(format!(
+            "{failure}; additionally could not publish startup failure: {publication}"
+        ))),
+    }
 }
 
 fn write_startup_failure(
@@ -1861,40 +1934,6 @@ fn write_actor_observations(
     }
     persist_status(status_path, &status)?;
     Ok(true)
-}
-
-async fn wait_until_compiler_daemon(
-    tmux: &TmuxSession,
-    socket: &Path,
-    deployment: &tidepool_toolchain::toolchain::CompilerDeploymentConfiguration,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let socket = socket.to_owned();
-    tokio::time::timeout(COMPILER_DAEMON_START_TIMEOUT, async {
-        loop {
-            let candidate = socket.clone();
-            let ready = tidepool_runtime::spawn_blocking_in_span(move || {
-                tidepool_extract_cmd::preflight_compiler_daemon(&candidate)
-            })
-            .await
-            .map_err(|error| runtime_error(format!("compiler preflight task failed: {error}")))?;
-            if let Ok(identity) = ready {
-                deployment.admit_service_preflight(&identity)?;
-                return Ok(());
-            }
-            if !tmux.exists().await? {
-                return Err(runtime_error(
-                    "compiler daemon exited before becoming ready",
-                ));
-            }
-            tokio::time::sleep(COMPILER_DAEMON_POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .map_err(|_| {
-        runtime_error(format!(
-            "compiler daemon did not become ready within {COMPILER_DAEMON_START_TIMEOUT:?}"
-        ))
-    })?
 }
 
 async fn read_bounded_diagnostics(
@@ -2411,12 +2450,6 @@ fn settle_host_result(
 }
 
 async fn preflight(workspace: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    tidepool_toolchain::toolchain::bind_extract_endpoint().map_err(|error| {
-        runtime_error(format!(
-            "{error}. Launch through `just exomonad-console` or `just exomonad-init` for the matched local toolchain."
-        ))
-    })?;
-
     #[allow(
         clippy::disallowed_methods,
         reason = "short synchronous probe: Bubblewrap capability check, timeout-bounded and immediately .wait()-ed"
@@ -4770,6 +4803,7 @@ mod tests {
         let launch = compiler_daemon_launch(
             Path::new("/tmp/workspace"),
             Path::new("/tmp/compiler.sock"),
+            Path::new("/tmp/compiler-owner"),
             "/tmp/compiler".into(),
             "run",
             Path::new("/tmp/compiler.log"),
@@ -4789,6 +4823,7 @@ mod tests {
         let explicit_launch = compiler_daemon_launch(
             Path::new("/tmp/workspace"),
             Path::new("/tmp/compiler.sock"),
+            Path::new("/tmp/compiler-owner"),
             "/tmp/compiler".into(),
             "run",
             Path::new("/tmp/compiler.log"),
@@ -4804,6 +4839,7 @@ mod tests {
         assert!(compiler_daemon_launch(
             Path::new("/tmp/workspace"),
             Path::new("/tmp/compiler.sock"),
+            Path::new("/tmp/compiler-owner"),
             "/tmp/compiler".into(),
             "run",
             Path::new("/tmp/compiler.log"),
@@ -4821,6 +4857,7 @@ mod tests {
         let launch = compiler_daemon_launch(
             workspace,
             socket,
+            Path::new("/tmp/run/compiler-owners/selected"),
             "/tmp/tidepool-extract".into(),
             "run-1",
             log_path,
@@ -4845,10 +4882,10 @@ mod tests {
         assert_eq!(
             launch.args,
             [
-                "--daemon",
+                "--owned-daemon-serve",
+                "/tmp/run/compiler-owners/selected",
                 "--socket",
                 "/tmp/run/compiler.sock",
-                "--persistent",
                 "--workers",
                 "1",
                 "--rss-ceiling-mb",
@@ -4866,6 +4903,7 @@ mod tests {
         let configured_launch = compiler_daemon_launch(
             workspace,
             socket,
+            Path::new("/tmp/run/compiler-owners/selected"),
             "/tmp/tidepool-extract".into(),
             "run-1",
             log_path,

@@ -392,10 +392,11 @@ full. `EXOMONAD_TRACE=info` leaves content out. The directory is ignored by Git.
 
 ## Stopping and cleaning up
 
-Use `exomonad restart --run-id <run>` to reopen the same run with its retained source, configuration and runtime products. `init --recreate` creates a fresh run.
+Use `exomonad restart --run-id <run>` to reopen the same run with its retained source, configuration and runtime products. It verifies and reuses the selected live compiler service. A successor compiler epoch is admitted only after the predecessor has a successful complete retirement receipt. Missing or inaccessible owner evidence, an unexpected endpoint, and unconfirmed compiler-owner loss refuse restart and retain evidence for inspection; automatic recovery from compiler loss is unsupported. `init --recreate` creates a fresh run after orderly retirement of the previous one.
 
-Use `exomonad stop --run-id <run>` for intentional shutdown;
-stopping only tmux leaves the supervised host running. A host failure restarts
+Use `exomonad stop --run-id <run>` for intentional shutdown. It stops the supervised host, observes physical host lease release, requests STOP for the exact selected compiler epoch, and waits for worker and socket retirement, daemon reap and source settlement before removing tmux. An incomplete cleanup retains the remaining processes and owner evidence. Compiler epoch evidence is selected by `compiler-owner.json` under the run and retained in a fresh `compiler-owners/<UUID>` directory outside the immutable runtime input inventory.
+
+Stopping only tmux leaves the supervised host running. A host failure restarts
 with backoff and a finite retry limit. Embedded host recovery reopens the same
 run under its exclusive incarnation lock and follows the exact root startup
 chain. It verifies the accepted source and compiler-issued bootstrap identity,
