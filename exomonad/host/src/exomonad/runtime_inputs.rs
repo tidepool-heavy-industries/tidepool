@@ -508,12 +508,10 @@ mod tests {
                 ))
             ));
         }
-        assert!(
-            validate_environment(root, &selected, |key| {
-                (key == "TIDEPOOL_EXTRACT_DAEMON_SOCKET")
-                    .then(|| root.join("compiler.sock").into_os_string())
-            })
-            .is_ok()
-        );
+        assert!(validate_environment(root, &selected, |key| {
+            (key == "TIDEPOOL_EXTRACT_DAEMON_SOCKET")
+                .then(|| root.join("compiler.sock").into_os_string())
+        })
+        .is_ok());
     }
 }
