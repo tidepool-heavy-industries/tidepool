@@ -1105,6 +1105,17 @@ pub async fn check(
     check_recipe(workspace, recipes, None).await
 }
 
+/// Child entry for the public finite check owner. Endpoint issuance is
+/// required here before entering the ordinary compiler transaction consumer.
+pub async fn check_worker(
+    workspace: Option<PathBuf>,
+    recipes: bool,
+    recipe: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    compiler_service::admit_check_endpoint()?;
+    check_recipe(workspace, recipes, recipe).await
+}
+
 /// Check a workspace, optionally running one configured recipe by its exact
 /// `MODULE.FUNCTION` entry.
 pub async fn check_recipe(
@@ -1112,9 +1123,6 @@ pub async fn check_recipe(
     recipes: bool,
     recipe: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // The hidden child entry is not an authority bypass. It accepts only the
-    // exact rooted service issued to this workload by the compiler frontend.
-    compiler_service::admit_check_endpoint()?;
     let workspace = resolve_workspace(workspace)?;
     let scratch = tempfile::tempdir()?;
     let selected = workspace::FrozenWorkspace::capture(&workspace, scratch.path())?;
@@ -1866,9 +1874,6 @@ async fn settle_startup_failure(
     match write_startup_failure(
         &run_root.join("status.json"),
         &coordinates.run_id,
-        &coordinates.workspace,
-        &coordinates.session,
-        &coordinates.agent,
         failure.as_ref(),
     ) {
         Ok(()) => HostCommandError::other(failure),
@@ -1881,23 +1886,10 @@ async fn settle_startup_failure(
 fn write_startup_failure(
     status_path: &Path,
     run_id: &str,
-    workspace: &Path,
-    session_name: &str,
-    agent: &ExomonadAgentDefaults,
     error: &dyn std::fmt::Display,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    write_status(
-        status_path,
-        &RunStatus::new(
-            run_id,
-            workspace,
-            session_name,
-            agent.clone(),
-            RunPhase::Failed {
-                error: error.to_string(),
-            },
-        ),
-    )
+    let status = decode_run_status(&std::fs::read(status_path)?)?;
+    write_coordination_failure(status_path, run_id, status.host_generation, None, error)
 }
 
 fn write_coordination_failure(
@@ -4567,6 +4559,56 @@ mod tests {
         let retained = std::fs::read(&path).unwrap();
         assert!(!write_actor_observations(&path, "run-1", 1, Vec::new()).unwrap());
         assert!(write_coordination_failure(&path, "run-1", 1, None, &"stale host").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), retained);
+    }
+
+    #[test]
+    fn startup_failure_preserves_recovered_generation_and_observations() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status.json");
+        let predecessor = ActorRef::first(exomonad_actor::ActorId(7));
+        let successor = ActorRef {
+            id: predecessor.id,
+            incarnation: exomonad_actor::Incarnation(2),
+        };
+        let mut status = RunStatus::new(
+            "run-1",
+            directory.path(),
+            "exomonad-work",
+            test_agent_defaults(),
+            RunPhase::Recovering {
+                stage: RecoveryStage::RestoringActors,
+                restored_source: Some("accepted-source".into()),
+            },
+        )
+        .at_generation(2);
+        status.actors = Some(vec![serde_json::from_value(serde_json::json!({
+            "identity":{"run":"run-1","actor":"/root","incarnation":"2"},
+            "parent":null,"kind":"model","lifecycle":"waiting","modelConversation":"/root"
+        }))
+        .unwrap()]);
+        status.unavailable_actors = vec!["9-1".into()];
+        status.recovered_actors = vec![RecoveredActorObservation {
+            predecessor,
+            actor: successor,
+        }];
+        status.lost_state = recovery_lost_state(2);
+        status.resource_service.healthy = Some(false);
+        status.run_storage.bytes = 42;
+        write_status(&path, &status).unwrap();
+        let mut expected = decode_run_status(&std::fs::read(&path).unwrap()).unwrap();
+        let failure = "host launch failed; additionally startup cleanup failed: retained owner";
+        write_startup_failure(&path, "run-1", &failure).unwrap();
+        expected.phase = RunPhase::Failed {
+            error: failure.into(),
+        };
+        let observed = decode_run_status(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(observed).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        let retained = std::fs::read(&path).unwrap();
+        assert!(write_startup_failure(&path, "different-run", &"wrong run").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), retained);
     }
 

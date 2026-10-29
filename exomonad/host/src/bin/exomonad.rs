@@ -497,7 +497,7 @@ async fn run(command: Command) -> Result<(), HostCommandError> {
                         ))
                     })?;
             }
-            exomonad_host::exomonad::check_recipe(workspace, recipes, recipe)
+            exomonad_host::exomonad::check_worker(workspace, recipes, recipe)
                 .await
                 .map_err(HostCommandError::other)
         }
