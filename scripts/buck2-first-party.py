@@ -1280,6 +1280,36 @@ def actor_terminal_retirement_test_cases(binary):
     ])
 
 
+def actor_command_id_test_cases(binary, *, integration=False):
+    """Command IDs and host custody execute with their declared service owner."""
+    if not integration:
+        groups = [("actor_command_id_custody_tests", ["resident_workbench::request_tests::" + name for name in (
+            "json_mounts_retain_original_checked_interfaces",
+            "successful_private_cell_publishes_declarations_and_accepted_host_writes_only",
+            "cancelled_unaccepted_host_write_retires_original_without_publication",
+        )], False, 600)]
+    else:
+        groups = [("actor_command_id_binding_tests", ["resident_local_actor::" + name for name in (
+            "resident_explicit_command_binding_returns_reference_without_command_presentation",
+            "resident_failed_cell_discards_command_binding_and_retains_job_output",
+        )], False, 600)]
+    rules = []
+    for name, tests, ignored, timeout in groups:
+        inputs = compiler_service_test_inputs("exomonad-actor", name)
+        rules.append("\n".join([
+            "tidepool_rust_test_cases(", f"    name = {json.dumps(name)},",
+            f"    binary = {json.dumps(':' + binary)},",
+            "    exact_tests = [", render_strings(tests, 8), "    ],",
+            f"    expected_count = {len(tests)},", f"    ignored = {ignored},",
+            "    jobs = 1,", f"    timeout = {timeout},",
+            f"    test_rule_timeout_ms = {(len(tests) * timeout + 60) * 1000},",
+            '    case_compiler_modes = {' + ", ".join(json.dumps(test) + ': "owned-resident"' for test in tests) + "},",
+            "    delegated_service = True,", '    service_slice = "tidepool-completion-build.slice",',
+            runtime_arguments(inputs), '    visibility = ["PUBLIC"],', ")", "",
+        ]))
+    return "\n".join(rules)
+
+
 def actor_private_publication_test_cases(binary):
     """Private histories retain both finite fixture and owned World resources."""
     tests = ["resident_workbench::request_tests::" + name for name in (
@@ -1487,7 +1517,7 @@ RUNTIME_PREPARED_RESIDENCY_ADMISSION_CASES = ["prepared_residency::" + name for 
     "structural_resume_classifies_rejection_and_consumed_failure",
     "root_installation_checks_the_original_source_gate_before_mutation",
     "resident_turn_carries_worker_certified_import_owners",
-    "host_carrier_mounts_json_text_and_job_payloads_from_one_compile_each",
+    "host_carrier_mounts_json_and_text_payloads_from_one_compile_each",
     "retired_carrier_binding_captured_by_declaration_fails_to_compile_not_hang",
     "failed_carrier_mount_leaves_no_stub_source",
     "different_incarnations_sharing_one_root_do_not_cross_read_same_named_generations",
@@ -1733,6 +1763,16 @@ def facade_test_cases(binary):
             "actor_host::agent_spec_tests::an_unbound_result_runs_the_hook_without_issuing_a_hidden_binding",
             "actor_host::agent_spec_tests::a_slot_that_fails_preserves_tool_success_and_logs_only",
         ], host_env, service_host_paths, service_host_resources, True, False, 600),
+        ("facade_command_id_tests", ["actor_host::command_jobs_tests::" + name for name in (
+            "structured_bash_uses_compiled_handler_and_shared_command_owner",
+            "structured_bash_timeout_preserves_the_command_for_haskell_continuation",
+            "structured_shell_tools_retain_sessions_and_navigate_without_reexecution",
+            "inherited_command_is_readable_without_transferring_control_or_display_position",
+            "background_bash_returns_at_once_and_its_notice_carries_the_source",
+        )], host_env, service_host_paths, service_host_resources, True, False, 600),
+        ("facade_command_id_backend_test", [
+            "actor_host::embedded_command_tests::embedded_host_hands_out_and_executes_the_resident_command_backend",
+        ], host_env, service_host_paths, service_host_resources, True, True, 1200),
         ("facade_owned_compiler_admission_tests", owned_check_admission,
          host_env, service_host_paths, service_host_resources, True, True, 600),
         ("facade_stateful_lifecycle_tests", [
@@ -1934,6 +1974,8 @@ def facade_test_cases(binary):
                           f"    expected_count = {len(tests)},"])
         if name in (
             "facade_after_tool_projection_tests",
+            "facade_command_id_tests",
+            "facade_command_id_backend_test",
             "facade_owned_compiler_admission_tests",
             "facade_stateful_lifecycle_tests",
             "facade_failure_prefix_test",
@@ -1952,7 +1994,7 @@ def facade_test_cases(binary):
             lines.append('    case_compiler_modes = {' + ", ".join(
                 json.dumps(test) + ': "owned-resident"' for test in tests
             ) + "},")
-        if name == "facade_after_tool_projection_tests":
+        if name in ("facade_after_tool_projection_tests", "facade_command_id_tests", "facade_command_id_backend_test"):
             lines.extend(["    delegated_service = True,", '    service_slice = "tidepool-completion-build.slice",'])
         if name in ("facade_outer_restart_test", "facade_outer_restart_positive_test"):
             lines.extend(["    delegated_service = True,", '    service_slice = "tidepool-completion-build.slice",',
@@ -2813,6 +2855,7 @@ tidepool_buildscript_run(
             rules.append(actor_observation_test_cases(unit_target["name"]))
             rules.append(actor_terminal_retirement_test_cases(unit_target["name"]))
             rules.append(actor_private_publication_test_cases(unit_target["name"]))
+            rules.append(actor_command_id_test_cases(unit_target["name"]))
     selected_tests = [target for target in tests if not (
         package_name == "tidepool-runtime" and target["name"] == "compile_fail"
     )]
@@ -2853,6 +2896,8 @@ tidepool_buildscript_run(
             )
         )
         NATIVE_TARGETS[package_name]["integration"][target["name"]] = {"test_build": "//" + CURRENT_DIR + ":" + target["name"] + "_binary", "test": "//" + CURRENT_DIR + ":" + target["name"]}
+        if package_name == "exomonad-actor" and target["name"] == "actor":
+            rules.append(actor_command_id_test_cases(target["name"] + "_binary", integration=True))
         if package_name == "tidepool-extract-cmd" and target["name"] == "daemon_integration":
             service_inputs = compiler_service_test_inputs(
                 package_name, target["name"], unit=False
