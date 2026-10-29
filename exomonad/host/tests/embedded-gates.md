@@ -73,8 +73,8 @@ parent cells, post-failure reader cells and checkpoint reuse. This semantic
 budget includes whole-cell compilation, validation and native attachment;
 it makes no speed claim. Typed child reply settlement keeps its 90-second
 budget, provider branch/read observations keep 120 seconds, and host readiness
-and termination keep 30 seconds. Select an explicit outer watchdog for each
-counted native run; the removed frozen descriptor no longer supplies M2 defaults.
+and termination keep 30 seconds. Named families own outer watchdog policy;
+M2's canonical family migration and its watchdog defaults remain pending.
 Optimized
 performance acceptance remains separate, including its one-second p95 and
 ten-second cold limits.
