@@ -1217,6 +1217,35 @@ mod tests {
     // Workspace tests supply a private selection mirror. Production constructs
     // that mirror only from the toolchain's admitted immutable module package.
     #[test]
+    fn capture_retry_does_not_resurrect_deleted_modules_from_an_incomplete_attempt() {
+        let project = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let authored = project.path().join(".exomonad");
+        std::fs::create_dir(&authored).unwrap();
+        std::fs::write(authored.join("config.toml"), "[defaults]\nmodel = 'gpt-6-sol'\n[haskell]\nsource_roots = ['.']\nmodules = ['Required']\n").unwrap();
+        std::fs::write(authored.join("Old.hs"), "module Old where\n").unwrap();
+        assert!(FrozenWorkspace::capture(project.path(), run.path()).is_err());
+        assert!(!run.path().join("workspace/selection.json").exists());
+        std::fs::remove_file(authored.join("Old.hs")).unwrap();
+        std::fs::write(authored.join("Required.hs"), "module Required where\n").unwrap();
+        let captured = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
+        assert!(captured.captured_source_roots()[0]
+            .join("Required.hs")
+            .is_file());
+        assert!(!captured.captured_source_roots()[0].join("Old.hs").exists());
+        assert_eq!(
+            std::fs::read_dir(run.path().join("workspace/sources"))
+                .unwrap()
+                .count(),
+            2
+        );
+        assert_eq!(
+            FrozenWorkspace::reopen(run.path()).unwrap().identity(),
+            captured.identity()
+        );
+    }
+
+    #[test]
     fn reopening_lost_or_invalid_selection_never_captures_editable_source() {
         use std::os::unix::fs::PermissionsExt;
         let project = tempfile::tempdir().unwrap();

@@ -2994,6 +2994,7 @@ pub(crate) fn spec_effect_preflight(
             "selected agent spec entry {entry} is not qualified by a module"
         )));
     };
+    crate::exomonad::source::SourceLayer::new(run_root).ensure_active(workspace)?;
     let DriverSources {
         workbench_preamble: mut preamble,
         include,
@@ -3159,6 +3160,12 @@ pub(crate) fn source_service(
     let Some(inputs) = config.workspace_inputs.as_ref() else {
         return Ok(None);
     };
+    if matches!(
+        &owner,
+        crate::exomonad::source::SourceRootOwner::Temporary(_)
+    ) {
+        crate::exomonad::source::SourceLayer::new(run_root).ensure_active(inputs)?;
+    }
     Ok(Some(Arc::new(
         crate::exomonad::source::ExomonadSourceReload::new_owned(
             inputs.clone(),
@@ -3251,7 +3258,7 @@ fn driver_sources(
             .as_ref()
             .is_none_or(|candidate| !candidate.replaces_run_layer)
         {
-            layer.ensure_active(inputs)?;
+            layer.reopen_active()?;
             include.extend(layer.include_paths(roots));
         }
         // A live revision is the complete selected workspace source. Keeping

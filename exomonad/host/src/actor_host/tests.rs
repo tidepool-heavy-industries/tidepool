@@ -3541,3 +3541,32 @@ fn legacy_run_status_fences_only_its_workspace() {
         None
     );
 }
+
+#[test]
+fn driver_source_loading_refuses_lost_accepted_source_without_recapturing() {
+    let project = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let authored = project.path().join(".exomonad");
+    std::fs::create_dir(&authored).unwrap();
+    std::fs::write(
+        authored.join("config.toml"),
+        "[defaults]\nmodel = 'gpt-6-sol'\n[haskell]\nsource_roots = ['.']\n",
+    )
+    .unwrap();
+    let frozen =
+        crate::exomonad::workspace::FrozenWorkspace::capture(project.path(), run.path()).unwrap();
+    let layer = crate::exomonad::source::SourceLayer::new(run.path());
+    layer.ensure_active(&frozen).unwrap();
+    let active = run.path().join("workspace/active");
+    std::fs::remove_file(&active).unwrap();
+    let before = tidepool_extract_cmd::extract_spawn_count();
+    let error = super::driver_sources(&frozen.runtime_actors(), Some(&frozen), run.path(), None)
+        .err()
+        .expect("the compiler consumer must refuse a lost accepted source publication");
+    assert!(
+        error.to_string().contains("no accepted source publication"),
+        "{error}"
+    );
+    assert!(!active.exists());
+    assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before);
+}
