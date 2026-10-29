@@ -1398,6 +1398,10 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
         "the actual JsonValue prototype has nonempty HOME TYPE dependencies"
     );
     let mut interfaces = Vec::new();
+    let includes = vec![PathBuf::from(
+        std::env::var_os(crate::toolchain::ENV_PRELUDE_DIR)
+            .expect("declared JSON prototype include root"),
+    )];
     for (generation, binding) in [(902, "hostFirst"), (903, "hostSecond")] {
         let (interface, _) = settle(|| {
             issue_host_binding_interface(
@@ -1405,7 +1409,7 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
                 [29; 32],
                 generation,
                 binding,
-                &[],
+                &includes,
                 &mut |_| {},
             )
         });
