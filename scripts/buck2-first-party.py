@@ -1250,7 +1250,11 @@ def test_family_rules(package, directory):
             choices = {name for name, family in contract["families"].items()
                        if all(_contract_owner.family_matches(family, test) for test in settings)}
             if len(choices) != 1:
-                RETIRED_ALIASES["//" + directory + ":" + alias] = sorted(target["target"] for target in targets.values())
+                owners = {name for name, family in contract["families"].items()
+                          if any(_contract_owner.family_matches(family, test) for test in settings)}
+                RETIRED_ALIASES["//" + directory + ":" + alias] = sorted(
+                    targets[name]["target"] for name in owners
+                    if families[name].disposition != FamilyDisposition.SUPPORT)
                 continue
             family_name = next(iter(choices))
             family = families[family_name]
