@@ -1206,7 +1206,6 @@ impl PreparedEngine {
                     })
                 })
                 .collect::<Result<Vec<_>, PreparedRuntimeError>>()?;
-            let target_index = batch.len();
             batch.push(BatchProgram {
                 image: Arc::clone(&plan.target),
                 imports: imports(&instantiation.target_imports)?,
@@ -1285,55 +1284,52 @@ impl PreparedEngine {
                 .iter()
                 .map(|facts| facts.native_sources.clone())
                 .collect::<Vec<_>>();
-            let mut admitted = self.plan_batch_evidence(facts)?;
+            let admitted = self.plan_batch_evidence(facts)?;
             let installed = self
                 .machine
                 .install_shared_batch_with_leases(batch, requests)
                 .map_err(PreparedRuntimeError::Install)?;
             assert_eq!(installed.programs.len(), admitted.len());
             assert_eq!(installed.causal_members.len(), admitted.len());
-            for (facts, members) in admitted.iter_mut().zip(&installed.causal_members) {
+            let mut programs = installed
+                .programs
+                .into_iter()
+                .zip(admitted)
+                .map(|(program, admitted)| AdmittedInstalledProgram { program, admitted })
+                .collect::<Vec<_>>();
+            for (program, members) in programs.iter_mut().zip(&installed.causal_members) {
                 let mut sources = NativeSourceCustody::default();
                 for member in members {
                     sources.merge(&direct[*member]);
                 }
-                facts.facts.native_sources = sources;
+                program.admitted.facts.native_sources = sources;
             }
-            for program in &installed.programs {
+            for program in &programs {
                 self.machine
-                    .pin(*program)
+                    .pin(program.program)
                     .expect("batch returned installed program");
             }
             for ((occurrence, _), permit) in &instantiation.native_permits {
                 let instance = match instantiation.native_anchors.get(occurrence) {
                     Some(witness) => witness.instance(),
-                    None => installed.programs[remapped[occurrence]].into(),
+                    None => programs[remapped[occurrence]].program.into(),
                 };
                 native_slots.push((permit.clone(), instance));
             }
-            let target = installed.programs[target_index];
             let apply_support = if support.is_some() {
-                Some((
-                    installed.programs[target_index + 1],
-                    admitted.pop().expect("support is final"),
-                ))
+                Some(programs.pop().expect("support is final"))
             } else {
                 None
             };
+            let target = programs.pop().expect("target follows dependency groups");
             attachments.extend(installed.source_attachments);
             Ok(CertifiedTurnInstall {
-                native_sources: admitted
-                    .last()
-                    .expect("target is final")
-                    .facts
-                    .native_sources
-                    .clone(),
+                native_sources: target.admitted.facts.native_sources.clone(),
                 target,
-                groups: installed.programs[..target_index].to_vec(),
+                groups: programs,
                 leases: installed.leases,
                 domain_leases: attachments,
                 native_slots,
-                admitted,
                 apply_support,
             })
         })();

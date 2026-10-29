@@ -3,6 +3,226 @@
 use super::*;
 
 #[test]
+fn staged_program_facts_survive_support_race_and_refused_publication() {
+    use super::super::prepared::tests::{
+        assert_isolated_apply_support, assert_no_turn_scaffolds, assert_program_retired,
+        staged_apply_support,
+    };
+    use super::super::prepared::{
+        assert_parked_receive_schema, CertifiedTurnInstall, ClosedInstantiationPlan, ParkPolicy,
+        PreparedSettlement,
+    };
+    use super::super::turn;
+
+    tidepool_testing::eval_harness::require_extract();
+    let surface = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[
+        tidepool_mcp::actor_local_decl(),
+    ])
+    .unwrap();
+    let files = tempfile::tempdir().unwrap();
+    for (name, body) in [
+        (
+            "RetainedReceiveOwner.hs",
+            include_str!("../../tests/fixtures/RetainedReceiveOwner.hs"),
+        ),
+        (
+            "RetainedReceiveSupport.hs",
+            include_str!("../../tests/fixtures/RetainedReceiveSupport.hs"),
+        ),
+    ] {
+        std::fs::write(files.path().join(name), body).unwrap();
+    }
+    let mut source =
+        turn::with_resume_import(include_str!("../../tests/fixtures/PairedProgramFacts.hs"));
+    source.push_str(&turn::prepared_scaffold_binding("result"));
+    let mut include = vec![files.path().to_path_buf()];
+    include.extend(surface.include_path_refs().into_iter().map(PathBuf::from));
+    let targets = tidepool_testing::with_settlement(|settlement| {
+        crate::compile_runtime_targets(
+            &tidepool_toolchain::artifacts::CompileInvocation {
+                source: &source,
+                targets: &[turn::PREPARED_SCAFFOLD_TARGET],
+                include: &include,
+                fallback_module_name: "PairedProgramFacts",
+            },
+            |_, _, _| {},
+            settlement,
+        )
+    })
+    .unwrap();
+    let site = targets.artifacts.targets[turn::PREPARED_SCAFFOLD_TARGET]
+        .asks
+        .sites()
+        .into_iter()
+        .find(|site| site.origin == "RetainedReceiveOwner.result")
+        .expect("the executable dependency owns the receive site")
+        .site;
+    let compiled =
+        turn::CompiledTurn::from_runtime_target(&targets, turn::PREPARED_SCAFFOLD_TARGET).unwrap();
+    let mut session = PersistentSession::new(None, 1024 * 1024);
+    let plan =
+        ClosedInstantiationPlan::prepare(&compiled, &session.certified_image_registry()).unwrap();
+    let origin = super::super::resident::CapturedSourceOrigin::from_runtime_targets(&targets);
+    let scopes =
+        std::array::from_fn::<_, 3, _>(|_| session.mint_detached_scope(ScopeId::ROOT).unwrap());
+    let leases = scopes.map(|scope| session.prepared_lexical_scope_lease(scope).unwrap());
+    let settled = session
+        .with_source_compiler_transaction(
+            targets.source.clone(),
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |session, _| {
+                for lease in &leases {
+                    session.admit_source_lease(lease.clone()).unwrap();
+                }
+                let metadata = session
+                    .stage_install_metadata(
+                        Some(compiled.table()),
+                        plan.native().target_constructors(),
+                        plan.native().dependency_constructors(),
+                    )
+                    .unwrap();
+                let mut bootstrap = PreparedEngine::empty_certified(
+                    session.nursery_size,
+                    session.image_registry.clone(),
+                )
+                .unwrap();
+                struct StagedFixture {
+                    scope: ScopeId,
+                    install: CertifiedTurnInstall,
+                    snapshot: tidepool_codegen::binding_table::BindingScopeSnapshot,
+                }
+                let [first, second, refused] = scopes.map(|scope| {
+                    let resolved = session
+                        .resolve_closed_turn_in(scope, &plan, &origin)
+                        .unwrap();
+                    let install = bootstrap
+                        .install_native_turn(
+                            &resolved.instantiation,
+                            &resolved.sources,
+                            &session.bindings,
+                            &session.scopes,
+                            scope,
+                        )
+                        .unwrap();
+                    StagedFixture {
+                        scope,
+                        install,
+                        snapshot: resolved.snapshot,
+                    }
+                });
+                let first_support = staged_apply_support(&first.install);
+                let second_support = staged_apply_support(&second.install);
+                let refused_support = staged_apply_support(&refused.install);
+                assert_ne!(first_support, second_support);
+                assert_ne!(first_support, refused_support);
+                let first_program = session
+                    .finish_certified_turn_in(
+                        first.scope,
+                        Some(bootstrap),
+                        first.install,
+                        metadata.clone(),
+                        first.snapshot,
+                    )
+                    .unwrap()
+                    .into_parts()
+                    .0;
+                assert_eq!(
+                    assert_isolated_apply_support(session.prepared_mut().unwrap()),
+                    first_support
+                );
+                session.retire_scope(refused.scope);
+                assert!(matches!(
+                    session.finish_certified_turn_in(
+                        refused.scope,
+                        None,
+                        refused.install,
+                        metadata.clone(),
+                        refused.snapshot,
+                    ),
+                    Err(PreparedRuntimeError::SourceScopeAdmission)
+                ));
+                assert_program_retired(session.prepared_mut().unwrap(), refused_support);
+                let second_program = session
+                    .finish_certified_turn_in(
+                        second.scope,
+                        None,
+                        second.install,
+                        metadata,
+                        second.snapshot,
+                    )
+                    .unwrap()
+                    .into_parts()
+                    .0;
+                let engine = session.prepared_mut().unwrap();
+                engine.quiesce_and_collect_now().unwrap();
+                assert_program_retired(engine, second_support);
+                assert_eq!(assert_isolated_apply_support(engine), first_support);
+                for program in [first_program, second_program] {
+                    assert!(Arc::ptr_eq(
+                        &engine
+                            .installed_program_sources(program)
+                            .require_unique(site)
+                            .unwrap(),
+                        &targets.source,
+                    ));
+                    let PreparedSettlement::Suspended {
+                        request,
+                        continuation,
+                    } = engine.run_settled(program, RealmId::ROOT).unwrap()
+                    else {
+                        panic!("the real dependency must execute its receive site")
+                    };
+                    let parked = engine
+                        .park_suspension(
+                            program,
+                            RealmId::ROOT,
+                            ParkPolicy {
+                                principal: tidepool_repr::PrincipalId::SYSTEM,
+                                effect_policy: EffectRunPolicy::SuspendAll,
+                                live_payload: LivePayloadPolicy::None,
+                            },
+                            request,
+                            continuation,
+                            compiled.table(),
+                        )
+                        .unwrap();
+                    assert_eq!(engine.parked_site(parked.id), Some(site));
+                    assert_parked_receive_schema(
+                        engine,
+                        &parked,
+                        compiled.table().json_layout().unwrap(),
+                    );
+                    engine.abort_parked(parked.id).unwrap();
+                    assert!(engine.unpin(program));
+                }
+                for scope in [first.scope, second.scope] {
+                    session.retire_scope(scope);
+                }
+                session
+                    .prepared_mut()
+                    .unwrap()
+                    .quiesce_and_collect_now()
+                    .unwrap();
+                assert_eq!(session.persistent_roots_count(), 0);
+                assert_no_turn_scaffolds(session.prepared().unwrap());
+                assert_eq!(
+                    assert_isolated_apply_support(session.prepared_mut().unwrap()),
+                    first_support
+                );
+            },
+        )
+        .unwrap()
+        .into_outcome();
+    assert!(matches!(
+        settled.close,
+        crate::CompilerTransactionClose::Clean | crate::CompilerTransactionClose::NotStarted
+    ));
+}
+
+#[test]
 fn sibling_native_slot_install_refuses_recorded_vacancy_then_reuses_live_group() {
     use tidepool_repr::native_code::NativeCodeBody;
     tidepool_testing::eval_harness::require_extract();

@@ -795,6 +795,12 @@ struct AdmittedProgramFacts {
     plan: EvidencePlan,
 }
 
+/// One installed program paired with the evidence admitted for its exact image.
+struct AdmittedInstalledProgram {
+    program: ProgramId,
+    admitted: AdmittedProgramFacts,
+}
+
 /// Strong custody of native code and its literal storage, with no installed state.
 pub(crate) struct NativeImageBundle {
     plan: Arc<NativeInstantiationPlan>,
@@ -980,16 +986,24 @@ fn target_owners_match(prepared: &PreparedProgram, owners: &[ImportOwner]) -> bo
 
 pub(crate) struct CertifiedTurnInstall {
     pub(super) native_sources: NativeSourceCustody,
-    pub target: ProgramId,
-    pub groups: Vec<ProgramId>,
+    target: AdmittedInstalledProgram,
+    groups: Vec<AdmittedInstalledProgram>,
     pub leases: Vec<NativeInstanceLease>,
     pub domain_leases: Vec<NativeInstanceAttachment>,
     native_slots: Vec<(
         tidepool_codegen::binding_table::WorldNativeSlotPermit,
         tidepool_codegen::prepared_program::GroupInstanceId,
     )>,
-    admitted: Vec<AdmittedProgramFacts>,
-    apply_support: Option<(ProgramId, AdmittedProgramFacts)>,
+    apply_support: Option<AdmittedInstalledProgram>,
+}
+
+impl CertifiedTurnInstall {
+    fn programs(&self) -> impl Iterator<Item = &AdmittedInstalledProgram> {
+        self.groups
+            .iter()
+            .chain(std::iter::once(&self.target))
+            .chain(self.apply_support.iter())
+    }
 }
 
 /// Which installed program's site table is authoritative for one site id.
@@ -3353,40 +3367,36 @@ impl PreparedEngine {
             staged.leases.is_empty(),
             "source leases must enter scope custody"
         );
-        let programs = staged
+        let groups = staged
             .groups
-            .iter()
-            .copied()
-            .chain(std::iter::once(staged.target));
-        assert_eq!(
-            staged.groups.len() + 1,
-            staged.admitted.len(),
-            "staged batch matches admitted definitions"
-        );
-        for (id, admitted) in programs.zip(staged.admitted) {
-            self.publish_admitted_program(id, admitted);
-        }
-        if let Some((program, admitted)) = staged.apply_support {
+            .into_iter()
+            .map(|group| {
+                self.publish_admitted_program(group.program, group.admitted);
+                group.program
+            })
+            .collect::<Vec<_>>();
+        self.publish_admitted_program(staged.target.program, staged.target.admitted);
+        if let Some(support) = staged.apply_support {
             if self.apply_host.is_none() {
-                self.publish_admitted_program(program, admitted);
-                self.apply_host = Some(program);
+                self.publish_admitted_program(support.program, support.admitted);
+                self.apply_host = Some(support.program);
             } else {
                 // Another staged turn may have committed support first. Its
                 // engine pin already owns the capability; this batch's unused
                 // projection can retire without replacing that owner.
                 assert!(
-                    self.unpin(program),
+                    self.unpin(support.program),
                     "unused support retains its install pin"
                 );
             }
             self.installs_since_major += 1;
         }
         self.machine.commit_world_native_slots(native_slots);
-        self.installs_since_major += staged.groups.len() + 1;
-        for group in staged.groups {
+        self.installs_since_major += groups.len() + 1;
+        for group in groups {
             assert!(self.unpin(group), "scoped source root replaces install pin");
         }
-        staged.target
+        staged.target.program
     }
 
     /// Discard an unpublished native batch after scope admission refuses its
@@ -3407,14 +3417,9 @@ impl PreparedEngine {
                 "rejected source token remains rooted"
             );
         }
-        for program in staged
-            .groups
-            .into_iter()
-            .chain(std::iter::once(staged.target))
-            .chain(staged.apply_support.map(|(program, _)| program))
-        {
+        for installed in staged.programs() {
             assert!(
-                self.unpin(program),
+                self.unpin(installed.program),
                 "unpublished program retains its install pin"
             );
         }
@@ -4939,6 +4944,25 @@ pub(super) mod tests {
     use super::*;
     use tidepool_codegen::prepared_program::DemandedImage;
     use tidepool_repr::execution_schema::CertifiedGroup;
+
+    pub(in crate::session) fn staged_apply_support(staged: &CertifiedTurnInstall) -> ProgramId {
+        staged
+            .apply_support
+            .as_ref()
+            .expect("unpublished turn stages its own apply support")
+            .program
+    }
+
+    pub(in crate::session) fn assert_program_retired(
+        engine: &mut PreparedEngine,
+        program: ProgramId,
+    ) {
+        assert!(!engine.programs.contains_key(&program));
+        assert!(matches!(
+            engine.machine.pin(program),
+            Err(ExecutionError::UnknownProgram(missing)) if missing == program
+        ));
+    }
 
     /// Inspect the real installed owner, without issuing a substitute program.
     pub(in crate::session) fn assert_isolated_apply_support(
