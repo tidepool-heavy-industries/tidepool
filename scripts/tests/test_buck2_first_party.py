@@ -430,6 +430,24 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         command, _ = runner.delegated_command([sys.executable], 10, "app.slice", {}, environment=environment)
         self.assertIn("--setenv=TIDEPOOL_EXTRACT_NO_DAEMON=1", command)
 
+    def test_path_bound_diagnostics_test_source_has_one_execution_family(self):
+        self.write("tidepool/extract-cmd/src/lib.rs", "pub mod diagnostics;\n")
+        self.write("tidepool/extract-cmd/src/diagnostics.rs",
+                   '#[cfg(test)] #[path = "diagnostics_tests.rs"] mod tests;\n')
+        self.write("tidepool/extract-cmd/src/diagnostics_tests.rs",
+                   '#[test] fn machine_stderr_prefixes_match_the_emitters() {}\n')
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        unit = self.groups("tidepool/extract-cmd")[1]["tidepool_extract_cmd_unit_tests_sources"]
+        self.assertIn("src/diagnostics_tests.rs", unit)
+        contract = self.family_contract("tidepool/extract-cmd", "tidepool_extract_cmd_unit_tests_binary")
+        spec = importlib.util.spec_from_file_location("diagnostics_family_control", GENERATOR.parent.parent / "build/rust/execution-contract.py")
+        owner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(owner)
+        name = "diagnostics::tests::machine_stderr_prefixes_match_the_emitters"
+        self.assertEqual([family for family, requirement in contract["families"].items()
+                          if owner.family_matches(requirement, name)], ["ordinary"])
+
     def test_runtime_haskell_reads_are_resources_outside_rust_source_groups(self):
         paths = ["exomonad/host/src/actor_host/runtime.hs",
                  "exomonad/examples/workspace/.exomonad/Runtime.hs",

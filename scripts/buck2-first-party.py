@@ -1168,7 +1168,7 @@ def unit_families(package, target):
         }
     if package == "tidepool-extract-cmd":
         helper = "process::tests::process_helpers"
-        modules = ["daemon", "endpoint", "frontend", "native_demand", "package_source", "process", "request", "resources", "service", "tests"]
+        modules = ["daemon", "diagnostics", "endpoint", "frontend", "native_demand", "package_source", "process", "request", "resources", "service", "tests"]
         return {
             "ordinary": TestFamily(CompilerOwnership.NONE, base, {"modules": modules, "exclude_modules": [helper]}),
             "process_helpers": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": [helper]}, FamilyDisposition.SUPPORT),
