@@ -259,7 +259,16 @@ impl From<owned_input_arena::ArenaError> for CompileError {
         match error {
             owned_input_arena::ArenaError::Io(error)
             | owned_input_arena::ArenaError::EndpointUnavailable(error) => Self::Io(error),
-            error => Self::ExtractFailed(format!("immutable compiler inputs: {error}")),
+            error @ (owned_input_arena::ArenaError::UnsupportedPlatform
+            | owned_input_arena::ArenaError::InvalidLimit
+            | owned_input_arena::ArenaError::EmptyPart
+            | owned_input_arena::ArenaError::RangeOverflow
+            | owned_input_arena::ArenaError::RangeOutsideArena
+            | owned_input_arena::ArenaError::WrongGeneration
+            | owned_input_arena::ArenaError::ExtentChanged
+            | owned_input_arena::ArenaError::IncompleteWrite) => {
+                Self::ExtractFailed(format!("immutable compiler inputs: {error}"))
+            }
         }
     }
 }
