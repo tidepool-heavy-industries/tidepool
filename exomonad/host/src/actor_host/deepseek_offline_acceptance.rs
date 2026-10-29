@@ -492,16 +492,11 @@ fn bash(round: Round, call: &str, cmd: String) {
     );
 }
 
-fn configured_workspace(
-    config: &mut ActorHostConfig,
-    auth: DeepSeekAuth,
-) -> super::test_campaign::WorkspacePreparation {
+fn configure_provider_catalog(config: &mut ActorHostConfig, auth: &DeepSeekAuth) {
     config.model = exomonad_actor::Model::DeepSeekFlash;
     config.reasoning = exomonad_actor::Reasoning::DeepSeekReasoning(
         exomonad_actor::DeepSeekReasoning::DeepSeekHigh,
     );
-    super::scaffold_admission_tests::prepared_scaffold(config);
-    configure_command_path(config);
     let contract = auth.admission().unwrap().contract().clone();
     let (credential_file, credential_env) = match &contract.credential {
         CredentialReference::File { path } => (Some(path.clone()), None),
@@ -558,10 +553,208 @@ fn configured_workspace(
             )]),
         });
     });
-    config.inference_auth = Some(RunAuth::DeepSeek(auth));
+    config.inference_auth = Some(RunAuth::DeepSeek(auth.clone()));
     config.jev = Some(Arc::new(super::test_campaign::FixtureJev));
+}
+
+fn configured_workspace(
+    config: &mut ActorHostConfig,
+    auth: DeepSeekAuth,
+) -> super::test_campaign::WorkspacePreparation {
+    super::scaffold_admission_tests::prepared_scaffold(config);
+    configure_command_path(config);
+    configure_provider_catalog(config, &auth);
     std::fs::write(config.workspace.join("score.rs"), INITIAL).unwrap();
     super::test_campaign::WorkspacePreparation::Authored
+}
+
+/// A completed function result may retain domain work. Its eventual completion
+/// is an ordinary notification and read, never a second result for the launch.
+#[tokio::test]
+#[ignore = "requires production hosted compiler and delegated command resources"]
+async fn hosted_persona_handles_progress_while_commands_and_requests_are_pending() {
+    for name in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        assert!(
+            std::env::var_os(name).is_none(),
+            "loopback fixture requires absent proxy variable {name}"
+        );
+    }
+    let files = tempfile::tempdir().unwrap();
+    let http = LocalHttp::start().await;
+    let key_path = files.path().join("synthetic-deepseek-key");
+    let mut key = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&key_path)
+        .unwrap();
+    writeln!(key, "{KEY}").unwrap();
+    let auth = DeepSeekAuth::from_admission(
+        NativeTransportAdmission::rehydrate(NativeTransportContract {
+            route: ResponsesRoute::DeepSeek,
+            protocol: ResponsesProtocol::Standard,
+            endpoint: http.endpoint.clone(),
+            credential: CredentialReference::File {
+                path: key_path.clone(),
+            },
+            limits: InferenceLimits::deepseek_default(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let expected_contract = auth.admission().unwrap().contract().clone();
+    let mut settings = hosted_test_settings(&files, 2);
+    settings.provider = exomonad_actor::Backend::DeepSeek;
+    settings.credential_file = key_path;
+    let (issued, received) = mpsc::unbounded_channel();
+    let host = HostedTestRuntime::start_with_factory(
+        &settings,
+        Some(exomonad_node::command_resources::CommandResourcePolicy {
+            general_bytes: 2 * exomonad_node::command_resources::GIB,
+            protected_bytes: 0,
+            swap_max_bytes: 0,
+            ..Default::default()
+        }),
+        |config| {
+            super::test_campaign::scaffold_workspace(&config.workspace);
+            super::startup_persona_acceptance_tests::configure_persona(
+                config,
+                "Persona.Spec.runtimeSpec",
+                |_, project| {
+                    project.haskell.source_roots = vec![".".into(), "workspace".into()];
+                },
+            );
+            configure_command_path(config);
+            configure_provider_catalog(config, &auth);
+            super::test_campaign::WorkspacePreparation::Authored
+        },
+        move |runtime, _| {
+            assert_eq!(
+                runtime.inference_auth().admission().unwrap().contract(),
+                &expected_contract
+            );
+            Arc::new(ObservedClient {
+                client: ResponsesClient::new(runtime.inference_auth().clone()),
+                issued,
+            })
+        },
+    )
+    .await
+    .expect("production Persona binds the admitted loopback provider");
+    let mut driver = Driver {
+        http,
+        issued: received,
+        pending_http: vec![],
+        pending_rounds: VecDeque::new(),
+        observed_bodies: HashMap::new(),
+        observed_requests: HashSet::new(),
+        captured_bodies: HashSet::new(),
+    };
+    host.run_scenario(|host| Box::pin(async move {
+        let actor = host.context.actor.identity();
+        let started = host.context.config.workspace.join("command-started");
+        let release = host.context.config.workspace.join("command-release");
+        let effects = host.context.config.workspace.join("command-effects");
+        let marker = "provider-handle-command-complete";
+        host.http_input("Exercise completed calls with retained domain work.").await.unwrap();
+        let root = driver.next(host, actor).await;
+        let launch = issued_call(&root, "handle-command-launch");
+        let command = format!("printf started > {}; while ! test -f {}; do sleep 0.05; done; printf '%s\\n' {} >> {}; printf '%s\\n' {}",
+            shell_word(&started.to_string_lossy()), shell_word(&release.to_string_lossy()),
+            shell_word(marker), shell_word(&effects.to_string_lossy()), shell_word(marker));
+        root.call("handle-command-launch", "bash", json!({
+            "cmd":command, "workdir":null, "environment":null, "memory_mib":128,
+            "tty":false, "stdin":false, "yield_time_ms":null, "max_output_bytes":null,
+            "focus":null, "background":true, "intent":"prove domain progress after a completed launch call"
+        }));
+        let root = driver.next(host, actor).await;
+        let launched = canonical(host, &launch.0, &launch.1, &root);
+        let job = launched["items"][0]["value"]["session_id"].as_str().unwrap().to_owned();
+        assert_ne!(launched["items"][0]["value"]["state"], "Finished", "{launched}");
+        let launch_output = root.output("handle-command-launch");
+        host.while_host_running(tokio::time::timeout(Duration::from_secs(30), async {
+            while !started.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        })).await.unwrap().expect("the gated command actually starts");
+        assert!(!release.exists());
+        assert!(!effects.exists(), "launch receipt must precede the command effect");
+
+        let spawn = issued_call(&root, "handle-review-admit");
+        root.call("handle-review-admit", "haskell", json!({"source":include_str!("fixtures/provider_handle_helper_request.hs")}));
+        let root = driver.next(host, actor).await;
+        display_true(host, &spawn, &root);
+        assert!(!effects.exists(), "a second call and typed helper admission complete before the command");
+        assert_eq!(root.output("handle-command-launch"), launch_output);
+        let graph = host.context.forest.inspect_host_graph().await.unwrap();
+        let reviewers = graph.iter().filter(|node| node.label == "provider-handle-review").collect::<Vec<_>>();
+        assert_eq!(reviewers.len(), 1);
+        let reviewer = reviewers[0].actor;
+        let child = driver.next(host, reviewer).await;
+        assert!(!child.body["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "bash"),
+            "the Persona helper must retain its Commands grant cut");
+        let pending = issued_call(&root, "handle-review-pending");
+        root.call("handle-review-pending", "haskell", json!({"source":"reviewState <- pollResponse handleReview\ndisplay (case reviewState of { Right (ResponsePending _) -> True; _ -> False })"}));
+        let root = driver.next(host, actor).await;
+        display_true(host, &pending, &root);
+        assert!(!effects.exists());
+        let reply = issued_call(&child, "handle-review-reply");
+        child.call("handle-review-reply", "haskell", json!({"source":"respond (\"review-ready\" :: Text)"}));
+        let child = driver.next(host, reviewer).await;
+        let answered = canonical(host, &reply.0, &reply.1, &child);
+        assert_eq!(answered["status"], "replied");
+        child.finish("reviewer-finished");
+        let join = issued_call(&root, "handle-review-join");
+        root.call("handle-review-join", "haskell", json!({"source":include_str!("fixtures/provider_handle_helper_join.hs")}));
+        let root = driver.next(host, actor).await;
+        display_true(host, &join, &root);
+        assert!(!effects.exists(), "typed reply observation does not release the command gate");
+        root.finish("continued-before-command-completion");
+        std::fs::write(&release, "release").unwrap();
+
+        let root = driver.next(host, actor).await;
+        let notices = root.body["input"].as_array().unwrap().iter()
+            .filter(|item| item["type"] == "message")
+            .filter(|item| { let text = item.to_string(); text.contains(&job) && text.contains(marker) })
+            .collect::<Vec<_>>();
+        assert_eq!(notices.len(), 1, "completion is a separate notice, not a duplicate call output: {}", root.body);
+        assert_eq!(root.output("handle-command-launch"), launch_output);
+        root.call("handle-command-read", "read_output", json!({
+            "session_id":job, "stream":"Stdout", "offset":0, "max_output_bytes":4096
+        }));
+        let root = driver.next(host, actor).await;
+        assert!(root.output("handle-command-read").to_string().contains(marker));
+        assert_eq!(std::fs::read_to_string(&effects).unwrap(), format!("{marker}\n"));
+        let bad = issued_call(&root, "handle-invalid-arguments");
+        root.respond("handle-invalid-arguments", vec![json!({
+            "type":"function_call", "id":"invalid-arguments", "status":"completed",
+            "call_id":"handle-invalid-arguments", "name":"bash", "arguments":"[]"
+        })]);
+        let root = driver.next(host, actor).await;
+        root.output("handle-invalid-arguments");
+        let refused = host.runtime.store().inspect_embedded_result(&bad.0, &bad.1).unwrap().unwrap();
+        assert!(matches!(refused.terminal, harness::store::TerminalOutcome::Failure(_)), "{refused:?}");
+        assert_eq!(root.output("handle-command-launch"), launch_output);
+        assert_eq!(std::fs::read_to_string(&effects).unwrap(), format!("{marker}\n"));
+        let good = issued_call(&root, "handle-good-after-refusal");
+        root.call("handle-good-after-refusal", "haskell", json!({"source":"display (41 + 1 == (42 :: Int))"}));
+        let root = driver.next(host, actor).await;
+        display_true(host, &good, &root);
+        assert_eq!(host.context.actor.identity(), actor);
+        assert!(host.context.actor.terminal().get().is_none());
+        root.call("handle-review-retire", "haskell", json!({"source":"retiredReviewer <- stopAgent handleReviewer\ndisplay retiredReviewer"}));
+        let root = driver.next(host, actor).await;
+        root.finish("handle-history-finished");
+        assert!(driver.pending_http.is_empty());
+        assert!(driver.pending_rounds.is_empty());
+        assert_eq!(driver.observed_bodies.len(), driver.captured_bodies.len());
+        driver.http.finish().await;
+    })).await;
 }
 
 #[tokio::test]

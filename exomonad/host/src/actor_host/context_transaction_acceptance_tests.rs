@@ -4,7 +4,7 @@ use super::*;
 use async_trait::async_trait;
 use harness::{
     engine::ResponsesTransport,
-    item::{Item, ToolExecution},
+    item::Item,
     model::AgentPath,
     transport::{ResponsesRequest, ResponsesTurn, TransportError},
 };
@@ -27,20 +27,18 @@ impl RequestedRound {
     }
 
     fn cell(self, call_id: &str, source: &str) {
-        self.cell_named("haskell_sync", call_id, source, ToolExecution::Synchronous);
+        self.cell_named("haskell_sync", call_id, source);
     }
 
-    fn async_cell(self, call_id: &str, source: &str) {
-        self.cell_named("haskell", call_id, source, ToolExecution::Asynchronous);
+    fn concurrent_cell(self, call_id: &str, source: &str) {
+        self.cell_named("haskell", call_id, source);
     }
 
-    fn cell_named(self, name: &str, call_id: &str, source: &str, execution: ToolExecution) {
+    fn cell_named(self, name: &str, call_id: &str, source: &str) {
         let call = Item(json!({
-            "type": "custom_tool_call", "call_id": call_id,
-            "name": name, "input": source,
-            "async": execution == ToolExecution::Asynchronous,
+            "type": "function_call", "call_id": call_id,
+            "name": name, "arguments": {"source": source},
         }));
-        assert_eq!(call.tool_call().unwrap().unwrap().execution, execution);
         self.reply
             .send(ResponsesTurn {
                 response_id: format!("response-{call_id}"),
@@ -54,8 +52,8 @@ impl RequestedRound {
         self.respond_with_reasoning(
             call_id,
             Item(json!({
-                "type": "custom_tool_call", "call_id": call_id,
-                "name": "haskell_sync", "input": source,
+                "type": "function_call", "call_id": call_id,
+                "name": "haskell_sync", "arguments": {"source": source},
             })),
         );
     }
@@ -65,7 +63,7 @@ impl RequestedRound {
             call_id,
             Item(json!({
                 "type": "function_call", "call_id": call_id,
-                "name": name, "arguments": arguments.to_string(),
+                "name": name, "arguments": arguments,
             })),
         );
     }
@@ -661,7 +659,7 @@ async fn start_with_spec_and_model(
 }
 
 #[tokio::test]
-async fn native_notebook_scheduling_preserves_effects_and_published_bindings() {
+async fn native_notebook_endpoints_publish_effects_and_bindings_before_inference() {
     let (_files, fixture, mut rounds) = start_with_spec(None).await;
     let actor = fixture.context.actor.identity();
     let first = next_round(&mut rounds, &fixture.context).await;
@@ -675,7 +673,7 @@ async fn native_notebook_scheduling_preserves_effects_and_published_bindings() {
     let following = next_round(&mut rounds, &fixture.context).await;
     let output = successful_output(&following.request, "first-sync-publication");
     assert_eq!(test_campaign::explicit_display_text(&output), "41");
-    following.async_cell(
+    following.concurrent_cell(
         "async-publication",
         "let asyncValue = sum notebookSamples - 5 :: Int\n\
          let asyncAction = (do { value <- notebookAction; pure (value + asyncValue) } :: Eff effects Int)\n\
@@ -693,7 +691,7 @@ async fn native_notebook_scheduling_preserves_effects_and_published_bindings() {
     let following = next_round(&mut rounds, &fixture.context).await;
     let output = successful_output(&following.request, "sync-publication");
     assert_eq!(test_campaign::explicit_display_text(&output), "43");
-    following.async_cell(
+    following.concurrent_cell(
         "async-reuse",
         "syncAction >>= \\value -> display (value + 1)",
     );
@@ -1435,11 +1433,11 @@ async fn resident_sync_context_failure_rolls_back_edits_and_keeps_activated_chil
 }
 
 #[tokio::test]
-async fn resident_async_failure_keeps_bindings_and_activated_child() {
+async fn resident_handler_failure_keeps_bindings_and_activated_child() {
     let (_files, mut fixture, mut rounds) = start().await;
     let actor = fixture.context.actor.identity();
     let setup = next_round(&mut rounds, &fixture.context).await;
-    setup.async_cell(
+    setup.concurrent_cell(
         "async-failure-setup",
         &tidepool_testing::fixture_source(
             "exomonad/host/src/actor_host/fixtures/context_acceptance_setup.hs",
@@ -1450,7 +1448,7 @@ async fn resident_async_failure_keeps_bindings_and_activated_child() {
     successful_output(&parent.request, "async-failure-setup");
     let original_setup = retained_output_item(&parent.request.input, "async-failure-setup").clone();
     let session = parent.request.session_id.clone();
-    parent.async_cell(
+    parent.concurrent_cell(
         "async-parent-failure",
         &tidepool_testing::fixture_source(
             "exomonad/host/src/actor_host/fixtures/context_acceptance_async_failure.hs",
@@ -1511,7 +1509,7 @@ async fn resident_async_failure_keeps_bindings_and_activated_child() {
         &original_setup,
     )
     .await;
-    failed.async_cell(
+    failed.concurrent_cell(
         "async-failure-reuse",
         &tidepool_testing::fixture_source(
             "exomonad/host/src/actor_host/fixtures/context_acceptance_after_failure.hs",
