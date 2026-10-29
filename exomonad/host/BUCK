@@ -1252,6 +1252,60 @@ tidepool_rust_test_cases(
 )
 
 tidepool_rust_test_cases(
+    name = "facade_after_tool_projection_tests",
+    binary = ":exomonad_host_unit_tests",
+    exact_tests = [
+        "actor_host::agent_spec_tests::provider_inference_waits_for_after_tool_presentation",
+        "actor_host::agent_spec_tests::async_acknowledgement_precedes_hook_and_final_delivery_waits",
+        "actor_host::agent_spec_tests::hosted_pruning_preserves_the_canonical_result_for_inspection_without_replay",
+        "actor_host::agent_spec_tests::hosted_foreign_pruning_handle_preserves_tool_success_and_original_output",
+        "actor_host::agent_spec_tests::an_unbound_result_runs_the_hook_without_issuing_a_hidden_binding",
+        "actor_host::agent_spec_tests::a_slot_that_fails_preserves_tool_success_and_logs_only",
+    ],
+    expected_count = 6,
+    case_compiler_modes = {"actor_host::agent_spec_tests::provider_inference_waits_for_after_tool_presentation": "owned-resident", "actor_host::agent_spec_tests::async_acknowledgement_precedes_hook_and_final_delivery_waits": "owned-resident", "actor_host::agent_spec_tests::hosted_pruning_preserves_the_canonical_result_for_inspection_without_replay": "owned-resident", "actor_host::agent_spec_tests::hosted_foreign_pruning_handle_preserves_tool_success_and_original_output": "owned-resident", "actor_host::agent_spec_tests::an_unbound_result_runs_the_hook_without_issuing_a_hidden_binding": "owned-resident", "actor_host::agent_spec_tests::a_slot_that_fails_preserves_tool_success_and_logs_only": "owned-resident"},
+    delegated_service = True,
+    service_slice = "tidepool-completion-build.slice",
+    ignored = False,
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 3660000,
+    env = {
+        "EXOMONAD_NIX_OFFLINE": "1",
+        "TIDEPOOL_KEEP_TEST_LOGS": "1",
+    },
+    resources = [
+        "toolchains//:test_tools_closure",
+        "//build/rust:workspace_gitlink",
+        "//build/rust:workspace_git_bundle",
+        "toolchains//:ghc",
+        "//bridge/testing:haskell_test_fixtures",
+        "toolchains//:exomonad_runtime_tools",
+        "//web:dist",
+        "//bridge/haskell:facade_embedded_sources",
+        "//build/package:compiler_service_deployment",
+    ],
+    resource_env = {
+        "EXOMONAD_EMBEDDED_ASSET_ROOT": "$(location //web:dist)/web",
+        "EXOMONAD_NIX_BIN": "$(location toolchains//:exomonad_runtime_tools)/bin/nix",
+        "EXOMONAD_WORKSPACE_GITLINK": "$(location //build/rust:workspace_gitlink)",
+        "EXOMONAD_WORKSPACE_GIT_BUNDLE": "$(location //build/rust:workspace_git_bundle)",
+        "PATH": "$(location toolchains//:exomonad_runtime_tools)/bin",
+        "TIDEPOOL_COMPILER_DEPLOYMENT": "$(location //build/package:compiler_service_deployment)/compiler-deployment.json",
+        "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin",
+        "TIDEPOOL_EXTRACT": "$(exe //tidepool/extract-cmd:tidepool-extract)",
+        "TIDEPOOL_EXTRACT_WORKER": "$(exe //bridge/haskell:tidepool_extract_bin)",
+        "TIDEPOOL_GHC": "$(exe toolchains//:ghc)",
+        "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
+        "TIDEPOOL_TEST_BASH": "$(exe toolchains//:bash)",
+        "TIDEPOOL_TEST_FIXTURE_ROOT": "$(location //bridge/testing:haskell_test_fixtures)",
+        "TIDEPOOL_TEST_SLEEP": "$(exe toolchains//:sleep)",
+    },
+    haskell_worker = True,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
     name = "facade_owned_compiler_admission_tests",
     binary = ":exomonad_host_unit_tests",
     exact_tests = [

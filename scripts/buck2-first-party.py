@@ -1725,6 +1725,14 @@ def facade_test_cases(binary):
         ("facade_compiler_owner_environment_test", [
             "exomonad::tests::fresh_compiler_owner_clears_poisoned_tmux_coordinates_and_keeps_strict_refusal",
         ], host_env, service_host_paths, service_host_resources, True, True, 180),
+        ("facade_after_tool_projection_tests", [
+            "actor_host::agent_spec_tests::provider_inference_waits_for_after_tool_presentation",
+            "actor_host::agent_spec_tests::async_acknowledgement_precedes_hook_and_final_delivery_waits",
+            "actor_host::agent_spec_tests::hosted_pruning_preserves_the_canonical_result_for_inspection_without_replay",
+            "actor_host::agent_spec_tests::hosted_foreign_pruning_handle_preserves_tool_success_and_original_output",
+            "actor_host::agent_spec_tests::an_unbound_result_runs_the_hook_without_issuing_a_hidden_binding",
+            "actor_host::agent_spec_tests::a_slot_that_fails_preserves_tool_success_and_logs_only",
+        ], host_env, service_host_paths, service_host_resources, True, False, 600),
         ("facade_owned_compiler_admission_tests", owned_check_admission,
          host_env, service_host_paths, service_host_resources, True, True, 600),
         ("facade_stateful_lifecycle_tests", [
@@ -1925,6 +1933,7 @@ def facade_test_cases(binary):
             lines.extend(["    exact_tests = [", render_strings(tests, 8), "    ],",
                           f"    expected_count = {len(tests)},"])
         if name in (
+            "facade_after_tool_projection_tests",
             "facade_owned_compiler_admission_tests",
             "facade_stateful_lifecycle_tests",
             "facade_failure_prefix_test",
@@ -1943,6 +1952,8 @@ def facade_test_cases(binary):
             lines.append('    case_compiler_modes = {' + ", ".join(
                 json.dumps(test) + ': "owned-resident"' for test in tests
             ) + "},")
+        if name == "facade_after_tool_projection_tests":
+            lines.extend(["    delegated_service = True,", '    service_slice = "tidepool-completion-build.slice",'])
         if name in ("facade_outer_restart_test", "facade_outer_restart_positive_test"):
             lines.extend(["    delegated_service = True,", '    service_slice = "tidepool-completion-build.slice",',
                           '    companion_executables = {"exomonad-view-helper": "//exomonad/node:view_helper_fixture"},'])
