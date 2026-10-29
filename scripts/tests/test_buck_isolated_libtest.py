@@ -2949,7 +2949,8 @@ class IsolatedLibtestTests(unittest.TestCase):
         for members, expected in (({'exact': ['suite::works']}, 'exactly one family'),
                                   ({'modules': ['suite'], 'exact': ['suite::absent']}, 'stale members.exact'),
                                   ({'modules': ['suite'], 'exclude_exact': ['suite::absent']}, 'stale members.exclude_exact'),
-                                  ({'modules': ['suite'], 'exclude_modules': ['other']}, 'unused members.exclude_modules')):
+                                  ({'modules': ['suite'], 'exclude_modules': ['suite::absent']}, 'unused members.exclude_modules'),
+                                  ({'modules': ['suite'], 'exclude_modules': ['other']}, 'exclusion module cannot intersect positive membership')):
             arguments = self.contract_arguments(families={'chosen': {**self.requirement(), 'members': members}})
             with patch.object(runner, 'run_one') as execute:
                 result, _, errors = self.invoke(arguments + ['--exact', 'suite::works', '--expected-count', '1'],
