@@ -1388,18 +1388,27 @@ mod tests {
 
     #[test]
     fn counted_check_preserves_zero_coverage_and_cleanup_causes() {
+        use super::*;
         let failure = counted_check_outcome::<()>(
             "Project.Checks.empty",
             Ok(()),
             0,
-            Err(runtime_error("cleanup sentinel")),
+            Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cleanup sentinel",
+            ))),
         )
         .unwrap_err();
         assert!(matches!(
             failure.primary,
             Some(CheckFailure::NoAssertions { .. })
         ));
-        assert_eq!(failure.cleanup.unwrap().to_string(), "cleanup sentinel");
+        let cleanup = failure.cleanup.unwrap();
+        assert_eq!(cleanup.to_string(), "cleanup sentinel");
+        assert_eq!(
+            cleanup.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         assert_eq!(
             counted_check_outcome("counted", Ok(()), 2, Ok(())).unwrap(),
             2
@@ -1408,6 +1417,7 @@ mod tests {
 
     #[test]
     fn counted_check_keeps_failed_execution_primary_before_cleanup() {
+        use super::*;
         let original = RecipeCompilationFailure {
             error: tidepool_runtime::RuntimeError::Jit(EffectError::Handler(
                 "assertion sentinel".into(),
@@ -1418,7 +1428,10 @@ mod tests {
             "failed",
             Err(original),
             0,
-            Err(runtime_error("cleanup sentinel")),
+            Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cleanup sentinel",
+            ))),
         )
         .unwrap_err();
         let Some(CheckFailure::Execution(original)) = &failure.primary else {
@@ -1426,9 +1439,11 @@ mod tests {
         };
         assert!(matches!(&original.error,
             tidepool_runtime::RuntimeError::Jit(EffectError::Handler(detail)) if detail == "assertion sentinel"));
+        let cleanup = failure.cleanup.as_ref().unwrap();
+        assert_eq!(cleanup.to_string(), "cleanup sentinel");
         assert_eq!(
-            failure.cleanup.as_ref().unwrap().to_string(),
-            "cleanup sentinel"
+            cleanup.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
         );
         assert_eq!(
             std::error::Error::source(&failure).unwrap().to_string(),
@@ -1439,6 +1454,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn configured_checks_require_counted_assertions_after_confirmed_cleanup() {
+        use super::*;
         let workspace = tempfile::tempdir().unwrap();
         crate::exomonad::workspace::copy_authored(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../exomonad/examples/workspace"),
