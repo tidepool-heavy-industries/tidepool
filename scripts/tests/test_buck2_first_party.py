@@ -56,6 +56,14 @@ class FirstPartySources(unittest.TestCase):
         shutil.copyfile(FEATURES, self.root / "scripts/buck2_cargo_features.py")
         shutil.copyfile(PROFILE, self.root / "scripts/native-profile.toml")
         shutil.copyfile(TEST_OWNERSHIP, self.root / "scripts/test_source_ownership.py")
+        # The synthetic graph carries the real ownership registry, including
+        # declared files that a selected case does not otherwise populate.
+        spec = importlib.util.spec_from_file_location("fixture_test_ownership", TEST_OWNERSHIP)
+        ownership = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ownership)
+        for sources in ownership.TEST_ONLY_SOURCES.values():
+            for source in sources:
+                self.write(source, "")
         self.bin = self.base / "bin"
         self.bin.mkdir()
         cargo = self.bin / "cargo"
@@ -1148,10 +1156,25 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
             name: 'owned-resident'
             for name in [
                 'resident_actor::child_launch::tests::child_factory_requires_clean_uncancelled_preparation_before_runtime_adoption',
+                'request::sources::tests::route_registration_keeps_original_activation_authority',
+                'request::sources::tests::dynamic_request_connection_receives_settlement_and_detaches_on_drop',
+                'resident_actor::retirement_controls_tests::late_workspace_install_observes_retained_exact_terminal',
+                'resident_actor::retirement_controls_tests::cancellation_cleanup_refusal_rolls_back_claim_and_retirement_keeps_uncertainty',
+                'resident_actor::source_slots_tests::source_registration_slots_preserve_independent_callbacks_and_deferred_input',
+                'resident_workbench::request_tests::explicit_replacement_fence_refuses_changed_dispatch_and_retired_actor',
+                'resident_workbench::request_tests::explicit_installer_keeps_capture_and_replacement_leases_without_recompiling',
                 'resident_workbench::request_tests::durable_sleep_binding_observes_real_retraction_request_and_clean_end',
                 'resident_workbench::request_tests::tool_installation_preserves_durable_child_private_admission',
                 'resident_workbench::request_tests::fused_checked_start_keeps_one_checkout_across_adoption_and_native_start',
                 'resident_workbench::request_tests::planned_cell_defers_declaration_until_its_admitted_item',
+                'resident_workbench::request_tests::actual_publisher_checkout_loss_reaches_reload_as_unconfirmed',
+                'resident_workbench::request_tests::dropping_the_task_that_holds_an_armed_parked_hole_guard_aborts_the_hole',
+                'resident_workbench::request_tests::private_input_retirement_refusal_retains_original_cleanup_owner',
+                'resident_workbench::request_tests::public_host_input_acceptance_and_abandonment_preserve_owned_bindings',
+                'resident_workbench::request_tests::reconstructed_parked_abort_observes_existing_child_teardown',
+                'resident_workbench::request_tests::reconstructed_public_host_cleanup_observes_existing_child_teardown',
+                'resident_workbench::request_tests::retired_source_private_inputs_retire_through_cleanup_checkout',
+                'resident_workbench::request_tests::retiring_a_child_session_defers_then_completes_once_custody_clears',
                 'request::activation::phase_properties::generated_run_fences_preserve_publication_receipts',
                 'request::activation::phase_properties::request_activation_phase_support_covers_contract_partitions',
                 'resident_actor::activation_publication_tests::durable_cancellation_before_native_claim_preserves_public_owner_and_second_activation',

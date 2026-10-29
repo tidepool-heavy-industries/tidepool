@@ -1207,10 +1207,9 @@ def actor_observation_test_cases(binary):
             'termination::tests::shutdown_batch_holds_every_fence_before_admission_wake',
             'termination::tests::overlapping_shutdown_batches_preserve_one_intent_in_opposite_input_orders',
             'termination::tests::shutdown_batch_preserves_completed_exit_prior_intent_and_unsettled_work',
-            'local_actor::tests::startup_ownership_precedes_live_link_and_survives_reparenting',
+            'local_actor::tests::startup_ownership_precedes_live_link',
             'local_actor::tests::admitted_pre_start_is_included_in_sealed_retirement_snapshot',
             'local_actor::tests::owned_child_teardown_fences_siblings_before_resource_cleanup',
-            'local_actor::tests::cancelled_prepared_replacement_accepts_custody_without_running_backlog',
             'resident_actor::forest_shutdown_tests::forest_cancels_linked_members_before_staging_and_drains_only_roots',
             'resident_actor::forest_shutdown_tests::sealed_forest_refuses_provisioned_workbench_with_actual_startup_cleanup',
             'resident_actor::child_launch::tests::closed_parent_refusal_retires_prepared_shared_scope',
@@ -1219,10 +1218,8 @@ def actor_observation_test_cases(binary):
             'resident_actor::child_launch::tests::unavailable_refusal_cleanup_remains_unconfirmed',
             'resident_actor::request_wait::tests::issued_sibling_retirement_beats_ready_watch_in_both_cleanup_orders',
             'resident_actor::forest_shutdown_tests::provider_abort_refuses_nested_only_before_releasing_source_or_settlement',
-            'local_actor::tests::prepared_replacement_defers_shutdown_until_activation',
-            'local_actor::tests::replacement_activation_preserves_backlog_order_and_drain_intent',
-            'local_actor::tests::prepared_replacement_abort_cleans_only_an_unactivated_actor',
-            'local_actor::tests::replacement_fence_publishes_through_finish_actor',
+            'local_actor::tests::handler_failure_retires_without_replay',
+            'local_actor::tests::handler_failure_while_draining_publishes_failed_exit',
             'local_actor::tests::forest_shutdown_preserves_confirmed_and_unconfirmed_component_evidence',
             'local_actor::tests::forest_shutdown_timeout_remains_unconfirmed_after_forced_actor_exit',
             'local_actor::tests::unconfirmed_cleanup_preserves_requested_exit_kind',
@@ -1263,11 +1260,8 @@ def actor_terminal_retirement_test_cases(binary):
     tests = (
         "resident_actor::forest_shutdown_tests::resident_root_serial_owner_panic_retires_requests_without_shutdown",
         "resident_actor::provider_owner_tests::published_exit_is_visible_before_resident_metadata_retirement",
-        "resident_actor::replacement::tests::replacement_workspace_terminal_reaches_successor_after_stopped_loss",
-        "resident_actor::replacement::tests::successor_terminal_before_activation_observes_transferred_workspace",
-        "resident_actor::replacement::tests::late_workspace_install_observes_retained_exact_terminal",
-        "resident_actor::replacement::tests::refused_workspace_transfer_retains_predecessor_terminal_owner",
-        "resident_actor::replacement::tests::lost_successor_receiver_restores_transferred_workspace_without_predecessor_terminal",
+        "resident_actor::retirement_controls_tests::late_workspace_install_observes_retained_exact_terminal",
+        "resident_actor::retirement_controls_tests::cancellation_cleanup_refusal_rolls_back_claim_and_retirement_keeps_uncertainty",
     )
     inputs = compiler_service_test_inputs("exomonad-actor", "actor_terminal_retirement_tests")
     inputs.env["TIDEPOOL_KEEP_TEST_LOGS"] = "1"
@@ -2191,6 +2185,13 @@ tidepool_buildscript_run(
                     json.dumps(name) + ": \"owned-resident\""
                     for name in [
                         "resident_actor::child_launch::tests::child_factory_requires_clean_uncancelled_preparation_before_runtime_adoption",
+                        "request::sources::tests::route_registration_keeps_original_activation_authority",
+                        "request::sources::tests::dynamic_request_connection_receives_settlement_and_detaches_on_drop",
+                        "resident_actor::retirement_controls_tests::late_workspace_install_observes_retained_exact_terminal",
+                        "resident_actor::retirement_controls_tests::cancellation_cleanup_refusal_rolls_back_claim_and_retirement_keeps_uncertainty",
+                        "resident_actor::source_slots_tests::source_registration_slots_preserve_independent_callbacks_and_deferred_input",
+                        "resident_workbench::request_tests::explicit_replacement_fence_refuses_changed_dispatch_and_retired_actor",
+                        "resident_workbench::request_tests::explicit_installer_keeps_capture_and_replacement_leases_without_recompiling",
                         "resident_workbench::request_tests::durable_sleep_binding_observes_real_retraction_request_and_clean_end",
                         "resident_workbench::request_tests::tool_installation_preserves_durable_child_private_admission",
                         "resident_workbench::request_tests::actual_publisher_checkout_loss_reaches_reload_as_unconfirmed",
@@ -2527,7 +2528,7 @@ tidepool_buildscript_run(
                     runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))
-                source_registration_control = "resident_actor::replacement::tests::source_registration_slots_preserve_independent_callbacks_and_deferred_input"
+                source_registration_control = "resident_actor::source_slots_tests::source_registration_slots_preserve_independent_callbacks_and_deferred_input"
                 rules.append("\n".join([
                     "tidepool_rust_test_cases(",
                     '    name = "actor_source_registration_tests",',

@@ -3480,6 +3480,19 @@ async fn recipe_check_compile_failure_reports_the_ghc_diagnostic_text() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stateful_recipe_controls_keep_sources_and_use_explicit_fresh_starts() {
+    let repository = recipe_workspace(Some(&[
+        "Project.RoutingChecks.notificationRetention",
+        "Project.RoutingChecks.forwardingFailure",
+        "Project.RoutingChecks.observerIsolation",
+        "Project.ReviewFlowChecks.reviewerProgress",
+    ]));
+    crate::exomonad::check(Some(repository.path().to_path_buf()), true)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn candidate_routing_recipes_exercise_failure_and_attention() {
     let repository = recipe_workspace(Some(&["Project.RoutingChecks.routing"]));
     crate::exomonad::check(Some(repository.path().to_path_buf()), true)
