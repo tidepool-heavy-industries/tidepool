@@ -30,6 +30,7 @@ pub enum CommandsReq {
     CommandAwaitAndNotifyWith(String, i64),
     CommandWaitWith(String),
     CommandPresentWith(String, tidepool_bridge_effects::CommandPresentation),
+    CommandRenderWith(String, tidepool_bridge_effects::CommandRenderRequest),
     CommandOutputWith(String, i64),
     CommandReadWith(
         String,

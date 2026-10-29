@@ -45,11 +45,9 @@ module Tidepool.Command
     milliseconds,
     seconds,
     minutes,
-    PresentedObservation (..),
     observe,
     tryObserve,
     observeCompletion,
-    observeWith,
     quiet,
     job,
     status,
@@ -145,18 +143,6 @@ data Wait = For Duration | UntilFinished
 -- | Observation policy, independent of the lifetime of the process.
 -- A zero output budget is valid when metadata has consumed the allowance.
 data Observation = Observation {observationWait :: Wait, outputBytes :: Int}
-  deriving (Eq, Show)
-
--- | One immutable view taken after an observation wait.  A custom command
--- presenter can inspect the endpoints in 'presentedOutput' and read exactly
--- those retained ranges before anything is shown.  Output refusal stays data:
--- a command may have a useful status even while its streams are unavailable.
-data PresentedObservation = PresentedObservation
-  { presentedJob :: Job,
-    presentedStatus :: CommandStatus,
-    presentedOutput :: Either CommandError CommandOutput,
-    presentedByteBudget :: Int
-  }
   deriving (Eq, Show)
 
 data OutputIssue
@@ -342,35 +328,6 @@ presentStatus key bytes completionNotice current = do
           | otherwise -> "\nnext: observe the same job with write_stdin; read_output for retained output"
   send (CommandPresentWith key (CommandVisible ("session_id: " <> key <> "\n" <> heading <> next) bytes))
   pure current
-
--- | Observe once, then let ordinary Haskell prepare the tool's returned value.
--- The callback receives stream endpoints frozen immediately after the wait.
--- This helper has no implicit presentation side effect; a named tool's
--- returned presenter owns the model-visible text and retention binding.
-observeWith ::
-  (Member Commands effects) =>
-  Observation ->
-  Job ->
-  (PresentedObservation -> Eff effects a) ->
-  Eff effects (CommandStatus, a)
-observeWith options@Observation {observationWait = wait} retained prepare = do
-  current <- tryObserve wait retained >>= checked
-  presentObserved options retained prepare current
-
-presentObserved ::
-  (Member Commands effects) =>
-  Observation ->
-  Job ->
-  (PresentedObservation -> Eff effects a) ->
-  CommandStatus ->
-  Eff effects (CommandStatus, a)
-presentObserved options retained@(Job key) prepare current = do
-  -- Bound the first materialized pages by the caller's display budget.  Each
-  -- page still carries the frozen stream endpoints, so a presenter can make
-  -- an explicit, independently bounded page request when it needs more.
-  output <- send (CommandOutputWith key (max 0 (min (16 * 1024) (outputBytes options))))
-  prepared <- prepare (PresentedObservation retained current output (outputBytes options))
-  pure (current, prepared)
 
 -- | Suppress routine command output within this computation, without changing
 -- command execution, retained results, or necessary background-handoff receipts.

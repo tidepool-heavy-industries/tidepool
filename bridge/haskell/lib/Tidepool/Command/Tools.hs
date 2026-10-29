@@ -28,13 +28,9 @@ module Tidepool.Command.Tools
     CommandOutcomeFact (..),
     CommandCleanupFact (..),
     observedResult,
-    ObservationPresenter,
     tools,
-    toolsWith,
     execute,
-    executeWith,
     writeInput,
-    writeInputWith,
     readRetained,
     cancelRetained,
   )
@@ -48,13 +44,13 @@ import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Generics (Generic)
-import Tidepool.Aeson.FromJSON (FromJSON)
+import Tidepool.Aeson.FromJSON (FromJSON, Result(..), fromJSON)
 import Tidepool.Agent.Contract
 import Tidepool.Aeson.Value (ToJSON (..))
 import qualified Tidepool.Command as Cmd
 import Tidepool.Command.Types (Job (..))
 import qualified Tidepool.Duration as Duration
-import Tidepool.Effects.Core (Commands (..))
+import Tidepool.Effects.Core (Commands (..), CommandRenderRequest(..), RenderedCommand(..))
 import Tidepool.Inspection (Display (..), DisplayTree (..), WorkbenchDisplay (..))
 
 data Execute = Execute
@@ -236,25 +232,19 @@ data ShellTools mode = ShellTools
   }
   deriving (Generic)
 
--- | A composable policy for one command observation.  The shared shell owns
--- validation, process/input handling and retained jobs; a workspace may only
--- replace how a successful observation is prepared for display.
-type ObservationPresenter effects = Maybe Text -> Maybe Text -> Maybe Text -> Cmd.Observation -> Cmd.Job -> Eff effects CommandToolResult
-
+-- | Command output is bounded and rendered by the native job owner. Optional
+-- semantic selection belongs to the installed after-tool hook.
 tools :: (Member Cmd.Commands effects) => ShellTools (AsServerT (Eff effects))
-tools = toolsWith defaultPresenter
-
-toolsWith :: (Member Cmd.Commands effects) => ObservationPresenter effects -> ShellTools (AsServerT (Eff effects))
-toolsWith presenter =
+tools =
   ShellTools
     { bash =
         presentWith presentation $ tool
-          "Run Bash once; no shell profiles. Default: wait for terminal completion under invocation ownership. yield_time_ms (0..300000) observes for that long, then retains a running job under actor ownership with no completion notice; use write_stdin to observe it. background:true returns immediately and wakes you on completion with status, output tail and starting commit; ignores focus/yield_time_ms/max_output_bytes. Receipts identify session_id. Use Cmd.lookupJob to bind that ID explicitly in Haskell. Inspect that job after uncertainty; rerunning starts new work. With a selecting presenter, focus names the evidence wanted, e.g. \"failing test and assertion\"; intent supplies purpose to the presenter. read_output pages retained bytes. Options: workdir; environment:[{name,value}] (last duplicate wins); memory_mib positive, default 1024; tty:true or stdin:true for input, mutually exclusive. max_output_bytes: positive, clamped 1024..32768, default 32768. Presented excerpts can omit evidence; page the relevant stream before drawing conclusions."
-          (executeWith presenter),
+          "Run Bash once; no shell profiles. Default: wait for terminal completion under invocation ownership. yield_time_ms (0..300000) observes for that long, then retains a running job under actor ownership with no completion notice; use write_stdin to observe it. background:true returns immediately and wakes you on completion with status, output tail and starting commit; ignores focus/yield_time_ms/max_output_bytes. Receipts identify session_id. Use Cmd.lookupJob to bind that ID explicitly in Haskell. Inspect that job after uncertainty; rerunning starts new work. An installed after-tool hook can use focus and intent to select relevant evidence. read_output pages retained bytes. Options: workdir; environment:[{name,value}] (last duplicate wins); memory_mib positive, default 1024; tty:true or stdin:true for input, mutually exclusive. max_output_bytes: positive, clamped 1024..32768, default 32768. Presented excerpts can omit evidence; page the relevant stream before drawing conclusions."
+          execute,
       writeStdin =
         presentWith presentation $ tool
           "Continue an existing session_id. With empty/omitted chars and no close_stdin, observe its state and output for yield_time_ms (0..300000, default 250); no new command starts. With chars or close_stdin:true, send input and return only its write/EOF receipt: acknowledgment proves acceptance, not child consumption. Do not replay uncertain input; accepted bytes and confirmed EOF are separate facts. close_stdin sends final bytes then EOF for pipes; PTYs use control characters and reject close_stdin. Input requires a job started with stdin:true or tty:true. Use a later observation to inspect progress. max_output_bytes is positive and clamps to 1024..32768 bytes (default 32768)."
-          (writeInputWith presenter),
+          writeInput,
       readOutput =
         presentWith presentation $ tool
           "Recover output omitted from a command result or inspect a retained stream by session_id without rerunning, waiting or consuming it. Defaults: stream \"Stdout\", byte offset 0, max_output_bytes 8192; use \"Stderr\" for diagnostics. Offset and next_offset are original-stream byte positions; do not derive them from decoded text. If response-budget clipping omits decoded text, next_offset stays at the page start so you can reread it with a larger budget before advancing. Positive byte budgets clamp to 1024..32768 including metadata. A page reports its captured range, retained start and available end, plus decoded text bytes shown or omitted by this response budget. More available, current end while running, EOF, retention loss and lossy UTF-8 are distinct. EOF describes this stream, not command success or cleanup. Use write_stdin with no input to observe job state."
@@ -262,7 +252,7 @@ toolsWith presenter =
       cancelCommand =
         presentWith presentation $ tool
           "Stop work identified by session_id: request cancellation, then observe that same job for yield_time_ms (0..300000, default 250). Works for queued jobs, pipes and PTYs. Acceptance of cancellation, terminal outcome and cleanup are separate facts; inspect the receipt and use write_stdin with no input if the outcome is still unresolved. Cancellation does not undo completed effects. Repeated cancellation preserves the recorded outcome; output remains available through read_output. max_output_bytes is positive and clamps to 1024..32768 bytes (default 32768)."
-          (cancelRetainedWith presenter)
+          cancelRetained
     }
 
 -- Validate observation options before starting or observing; committed stdin
@@ -315,10 +305,7 @@ renderOptionError issue = "nothing started or sent · " <> detail
       InvalidOutputOffset _ -> "offset must be nonnegative"
 
 execute :: (Member Cmd.Commands effects) => Execute -> Eff effects CommandToolResult
-execute = executeWith defaultPresenter
-
-executeWith :: (Member Cmd.Commands effects) => ObservationPresenter effects -> Execute -> Eff effects CommandToolResult
-executeWith presenter
+execute
   Execute
     { cmd = script,
       workdir = directory,
@@ -328,8 +315,8 @@ executeWith presenter
       stdin = pipe,
       yield_time_ms = wait,
       max_output_bytes = limit,
-      intent = purpose,
-      focus = focus,
+      intent = _purpose,
+      focus = _focus,
       background = detached
     } =
     let inBackground = fromMaybe False detached
@@ -365,24 +352,21 @@ executeWith presenter
             | otherwise -> case wait of
                 Nothing -> do
                   let blockingOptions = options {Cmd.observationWait = Cmd.UntilFinished}
-                  boundedResult (Cmd.outputBytes options) <$> presenter (Just script) purpose focus blockingOptions retained
+                  nativeObservation blockingOptions retained
                 Just _ -> do
-                  shown <- boundedResult (Cmd.outputBytes options) <$> presenter (Just script) purpose focus options retained
+                  shown <- nativeObservation options retained
                   current <- Cmd.status retained
                   case current of
                     Cmd.CommandFinished _ -> pure shown
                     _ -> Cmd.detach retained >> pure shown
 
 writeInput :: (Member Cmd.Commands effects) => WriteInput -> Eff effects CommandToolResult
-writeInput = writeInputWith defaultPresenter
-
-writeInputWith :: (Member Cmd.Commands effects) => ObservationPresenter effects -> WriteInput -> Eff effects CommandToolResult
-writeInputWith presenter WriteInput {session_id = key, chars = input, close_stdin = close, yield_time_ms = wait, max_output_bytes = limit} =
+writeInput WriteInput {session_id = key, chars = input, close_stdin = close, yield_time_ms = wait, max_output_bytes = limit} =
   let text = fromMaybe "" input
       eof = fromMaybe False close
       observe = case observation 250 wait limit of
         Left rejection -> pure (rejected OpWriteStdin (renderOptionError rejection) NoSideEffect)
-        Right options -> boundedResult (Cmd.outputBytes options) <$> presenter Nothing Nothing Nothing options (Job key)
+        Right options -> nativeObservation options (Job key)
       submit = do
         receipt <- case (T.null text, eof) of
           (True, False) -> pure (Right ())
@@ -413,10 +397,7 @@ writeInputWith presenter WriteInput {session_id = key, chars = input, close_stdi
    in if T.null text && not eof then observe else submit
 
 cancelRetained :: (Member Cmd.Commands effects) => CancelCommand -> Eff effects CommandToolResult
-cancelRetained = cancelRetainedWith defaultPresenter
-
-cancelRetainedWith :: (Member Cmd.Commands effects) => ObservationPresenter effects -> CancelCommand -> Eff effects CommandToolResult
-cancelRetainedWith _presenter CancelCommand {session_id = key, yield_time_ms = wait, max_output_bytes = limit} =
+cancelRetained CancelCommand {session_id = key, yield_time_ms = wait, max_output_bytes = limit} =
   case observation 250 wait limit of
     Left rejection -> pure (rejected OpCancelCommand (renderOptionError rejection) NoSideEffect)
     Right options@Cmd.Observation {outputBytes = budget} -> do
@@ -452,131 +433,36 @@ readRetained ReadOutput {session_id = key, stream = selected, offset = position,
       let selectedStream = case selected of
             Just Stderr -> Cmd.Stderr
             _ -> Cmd.Stdout
-          contentBudget = budget - 512
-          read bytes = send (CommandReadWith key selectedStream (Cmd.OutputSlice offset bytes))
-      first <- read contentBudget
-      -- Replacement characters can expand invalid UTF-8. Ask the byte owner for
-      -- a smaller page rather than inventing offsets from decoded text.
-      pageResult <- case first of
-        Right page | utf8Bytes (Cmd.outputText page) > contentBudget -> read (max 1 (contentBudget `div` 3))
-        _ -> pure first
-      case pageResult of
+      rendered <- send (CommandRenderWith key (RenderCommandPage selectedStream offset budget))
+      case rendered of
+        Right view -> pure (nativeResult view)
         Left Cmd.CommandOutputPending -> pure $ boundedResult budget (result (OutputPending key (outputStreamFact selectedStream) offset) "No output page is available yet; streams are starting. The same job remains pending, and no output cursor advanced.")
         Left Cmd.CommandJobNotFound ->
           let message = jobNotFoundGuidance key
            in pure $ boundedResult budget (result (Rejected OpReadOutput (Just key) message NoSideEffect) message)
         Left issue ->
-          let detail = T.pack (show issue)
+          let detail = Cmd.renderCommandError issue
               recovery = readRecovery key selectedStream offset
-              prefix = "Output unavailable: "
-              detailBudget = max 0 (budget - utf8Bytes (prefix <> recovery))
-              shownDetail = boundedErrorDetail detailBudget detail
-           in pure $ boundedResult budget (result (Rejected OpReadOutput (Just key) detail NoSideEffect) (prefix <> shownDetail <> recovery))
-        Right details -> do
-          let finished = Cmd.outputFinished details
-              stream = outputStreamFact selectedStream
-              payload = Cmd.outputText details
-              start = Cmd.outputStart details
-              end = Cmd.outputEnd details
-              availableEnd = Cmd.outputAvailableEnd details
-              retainedStart = Cmd.outputRetainedStart details
-              lost = Cmd.outputLostBytes details
-              lossy = Cmd.outputLossy details
-              header = streamName selectedStream <> " · captured bytes " <> number start <> ".." <> number end <> " · retained from " <> number retainedStart <> " through " <> number availableEnd <> (if end < availableEnd then " · more available" else if finished then " · EOF" else " · current end · running") <> (if lost > 0 then " · lost " <> number lost <> " bytes" else "") <> (if lossy then " · lossy UTF-8" else "") <> "\n"
-              clipped = "\n[payload clipped by max_output_bytes]"
-              payloadBudget = max 0 (budget - 512)
-              didClip = utf8Bytes payload > payloadBudget
-              shownPayload = utf8Prefix (if didClip then max 0 (payloadBudget - utf8Bytes clipped) else payloadBudget) payload
-              omittedPayloadBytes = utf8Bytes payload - utf8Bytes shownPayload
-              budgetLine = "decoded payload text: " <> number (utf8Bytes shownPayload) <> " UTF-8 bytes shown" <> (if omittedPayloadBytes > 0 then "; " <> number omittedPayloadBytes <> " UTF-8 bytes omitted by response budget" else "") <> "\n"
-              shownPayloadWithMarker = shownPayload <> if didClip then clipped else ""
-              nextOffset = if didClip then start else end
-              pageTail = if finished && end == availableEnd && not didClip then "" else "\nnext_offset: " <> number nextOffset
-              text = header <> budgetLine <> shownPayloadWithMarker <> pageTail
-              complete = start == 0 && retainedStart == 0 && finished && end == availableEnd && not lossy && lost == 0 && not didClip
-              page = OutputPage key stream start end nextOffset retainedStart availableEnd (utf8Bytes shownPayload) omittedPayloadBytes finished lost lossy (lineCount shownPayload) complete
-          pure (result page text)
+           in pure $ boundedResult budget (result (Rejected OpReadOutput (Just key) detail NoSideEffect)
+                (boundedErrorPresentation budget "Output unavailable: " detail recovery))
 
-defaultPresenter :: (Member Cmd.Commands effects) => ObservationPresenter effects
-defaultPresenter command _ _ options retained = do
-  (_, shown) <- Cmd.observeWith options retained render
-  pure shown
-  where
-    render observed = case Cmd.presentedOutput observed of
-      Left Cmd.CommandJobNotFound ->
-        pure
-          ( observedResult retained (Cmd.presentedStatus observed) Nothing Nothing 0 False
-              (boundedErrorPresentation (Cmd.presentedByteBudget observed) (heading observed <> "\n") (jobNotFoundGuidance (jobKey retained)) "")
-          )
-      Left issue ->
-        pure
-          ( observedResult retained (Cmd.presentedStatus observed) Nothing Nothing 0 False
-              (boundedErrorPresentation (Cmd.presentedByteBudget observed) (heading observed <> "\nOutput unavailable: ") (Cmd.renderCommandError issue) (readRecovery (jobKey retained) Cmd.Stdout 0))
-          )
-      Right output -> do
-        let out = Cmd.commandStdout output
-            err = Cmd.commandStderr output
-            pages = [(Cmd.Stdout, out), (Cmd.Stderr, err)]
-            included = filter (showPage . snd) pages
-            headingText = heading observed <> "\n"
-            metadataBytes = sum [utf8Bytes (pageHeader stream page <> "\n") + if T.null (Cmd.outputText page) then 0 else 1 | (stream, page) <- included]
-            incomplete = filter (not . pageComplete . snd) pages
-            outputBytes = sum [utf8Bytes (Cmd.outputText page) | (_, page) <- included]
-            maximumRecovery = recoveryText True included
-            availableWithMaximumRecovery = max 0 (Cmd.presentedByteBudget observed - utf8Bytes headingText - metadataBytes - utf8Bytes maximumRecovery)
-            clipNeeded = outputBytes > availableWithMaximumRecovery
-            recoveryPages = if clipNeeded then included else incomplete
-            recovery = recoveryText clipNeeded recoveryPages
-            availableForPayload = max 0 (Cmd.presentedByteBudget observed - utf8Bytes headingText - metadataBytes - utf8Bytes recovery)
-            willClip = outputBytes > availableForPayload
-            clippingMarker = "\n[payload clipped by max_output_bytes]"
-            payloadBudget = max 0 (availableForPayload - if willClip then utf8Bytes clippingMarker else 0)
-            shownPages = allocatePayload payloadBudget included
-            payload = T.concat [pageHeader stream page <> "\n" <> shown <> (if T.null shown then "" else "\n") | ((stream, page), shown) <- zip included shownPages]
-            text = headingText <> payload <> (if willClip then clippingMarker else "") <> recovery
-            linesShown = sum (map lineCount shownPages)
-            complete = null incomplete && not willClip
-         in pure (observedResult retained (Cmd.presentedStatus observed) (Just (Cmd.outputAvailableEnd out)) (Just (Cmd.outputAvailableEnd err)) linesShown complete text)
-    heading observed =
-      (if maybe False (const True) command then "session_id: " <> jobKey retained <> "\n" else "")
-        <> statusText (Cmd.presentedStatus observed)
+nativeObservation :: Member Cmd.Commands effects => Cmd.Observation -> Cmd.Job -> Eff effects CommandToolResult
+nativeObservation Cmd.Observation {observationWait = wait, outputBytes = budget} (Job key) = do
+  let milliseconds = case wait of
+        Cmd.UntilFinished -> -1
+        Cmd.For duration -> case Duration.toMilliseconds duration of
+          Just value -> value
+          Nothing -> error "validated command observation duration is out of range"
+  rendered <- send (CommandRenderWith key (RenderCommandObservation milliseconds budget))
+  pure $ case rendered of
+    Left issue -> error (T.unpack (Cmd.renderCommandError issue))
+    Right view -> nativeResult view
 
-    showPage page = Cmd.outputAvailableEnd page > 0 || not (T.null (Cmd.outputText page)) || not (Cmd.outputFinished page)
-
-    pageComplete page =
-      Cmd.outputFinished page
-        && Cmd.outputStart page == 0
-        && Cmd.outputRetainedStart page == 0
-        && Cmd.outputEnd page == Cmd.outputAvailableEnd page
-        && Cmd.outputLostBytes page == 0
-        && not (Cmd.outputLossy page)
-
-    pageHeader stream page =
-      streamName stream
-        <> " · bytes " <> number (Cmd.outputStart page) <> ".." <> number (Cmd.outputEnd page) <> " of " <> number (Cmd.outputAvailableEnd page)
-        <> (if Cmd.outputFinished page && Cmd.outputEnd page == Cmd.outputAvailableEnd page then " · EOF" else if Cmd.outputEnd page < Cmd.outputAvailableEnd page then " · more available" else " · current end")
-        <> (if Cmd.outputRetainedStart page > 0 then " · retained from " <> number (Cmd.outputRetainedStart page) else "")
-        <> (if Cmd.outputLostBytes page > 0 then " · lost " <> number (Cmd.outputLostBytes page) <> " bytes" else "")
-        <> (if Cmd.outputLossy page then " · lossy UTF-8" else "")
-
-    recoveryText clipped pages =
-      T.concat
-        [ "\nContinue with read_output(session_id=\"" <> jobKey retained <> "\", stream=\"" <> streamArgument stream <> "\", offset=" <> number offset <> ")."
-        | (stream, page) <- pages,
-          let offset = if clipped || pageComplete page then Cmd.outputStart page else Cmd.outputEnd page
-        ]
-
-    streamArgument Cmd.Stdout = "Stdout"
-    streamArgument Cmd.Stderr = "Stderr"
-
-    allocatePayload budget pages = allocate budget (sum [utf8Bytes (Cmd.outputText page) | (_, page) <- pages]) pages
-    allocate _ _ [] = []
-    allocate budget _ [(_, page)] = [utf8Prefix budget (Cmd.outputText page)]
-    allocate budget total ((_, page) : rest) =
-      let pageBytes = utf8Bytes (Cmd.outputText page)
-          share = if total <= 0 then 0 else fromInteger (toInteger budget * toInteger pageBytes `div` toInteger total)
-          shown = utf8Prefix share (Cmd.outputText page)
-       in shown : allocate (max 0 (budget - utf8Bytes shown)) (max 0 (total - pageBytes)) rest
+nativeResult :: RenderedCommand -> CommandToolResult
+nativeResult RenderedCommand {renderedCommandFacts = semantic, renderedCommandText = text} =
+  case fromJSON semantic of
+    Success facts -> CommandToolResult facts text
+    Error detail -> error ("native command facts: " ++ detail)
 
 readRecovery :: Text -> Cmd.CommandStream -> Int -> Text
 readRecovery key selectedStream offset =
@@ -658,21 +544,12 @@ statusText Cmd.CommandRunning = "terminal: no · running"
 statusText Cmd.CommandStopping = "terminal: no · stopping; cancellation not confirmed"
 statusText current@(Cmd.CommandFinished _) = "terminal: yes · " <> maybe "unknown" (T.pack . show) (statusOutcome current) <> " · cleanup: " <> maybe "unknown" (T.pack . show) (statusCleanup current)
 
-streamName :: Cmd.CommandStream -> Text
-streamName Cmd.Stdout = "stdout"
-streamName Cmd.Stderr = "stderr"
-
 outputStreamFact :: Cmd.CommandStream -> OutputStreamFact
 outputStreamFact Cmd.Stdout = OutputStdout
 outputStreamFact Cmd.Stderr = OutputStderr
 
 number :: Int -> Text
 number = T.pack . show
-
-lineCount :: Text -> Int
-lineCount text
-  | T.null text = 0
-  | otherwise = length (T.lines text)
 
 utf8Bytes :: Text -> Int
 utf8Bytes = T.foldl' (\n c -> n + if ord c < 0x80 then 1 else if ord c < 0x800 then 2 else if ord c < 0x10000 then 3 else 4) 0

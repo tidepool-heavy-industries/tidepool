@@ -222,6 +222,23 @@ pub fn commands() -> Effect {
                     ),
                 ],
             ),
+            sum(
+                "CommandRenderRequest",
+                vec![
+                    ("RenderCommandObservation", vec![HsType::Int, HsType::Int]),
+                    (
+                        "RenderCommandPage",
+                        vec![named("CommandStream"), HsType::Int, HsType::Int],
+                    ),
+                ],
+            ),
+            record(
+                "RenderedCommand",
+                vec![
+                    ("renderedCommandFacts", "facts", HsType::Value),
+                    ("renderedCommandText", "text", HsType::Text),
+                ],
+            ),
             record(
                 "CommandSource",
                 vec![
@@ -265,7 +282,9 @@ pub fn commands() -> Effect {
             ),
         ],
         external_types: &[crate::schema::ExternalType {
-            haskell_name: "WorkerLifetime", rust_wire: "crate::WorkerLifetime", core_module: None,
+            haskell_name: "WorkerLifetime",
+            rust_wire: "crate::WorkerLifetime",
+            core_module: None,
         }],
         errors: None,
         verbs: vec![
@@ -280,16 +299,25 @@ pub fn commands() -> Effect {
                 HsType::either(named("CommandError"), HsType::Text),
             ),
             verb(
-                "CommandStartOwnedWith", "command_start_owned_with",
+                "CommandStartOwnedWith",
+                "command_start_owned_with",
                 vec![
-                    ("spec", named("CommandSpec"), "tidepool_bridge_effects::CommandSpec"),
+                    (
+                        "spec",
+                        named("CommandSpec"),
+                        "tidepool_bridge_effects::CommandSpec",
+                    ),
                     ("lifetime", named("WorkerLifetime"), "crate::WorkerLifetime"),
                 ],
                 HsType::either(named("CommandError"), HsType::Text),
             ),
             verb(
-                "CommandRetainWith", "command_retain_with",
-                vec![("job", HsType::Text, "String"), ("lifetime", named("WorkerLifetime"), "crate::WorkerLifetime")],
+                "CommandRetainWith",
+                "command_retain_with",
+                vec![
+                    ("job", HsType::Text, "String"),
+                    ("lifetime", named("WorkerLifetime"), "crate::WorkerLifetime"),
+                ],
                 HsType::either(named("CommandError"), HsType::Unit),
             ),
             verb(
@@ -344,6 +372,19 @@ pub fn commands() -> Effect {
                     ),
                 ],
                 HsType::Unit,
+            ),
+            verb(
+                "CommandRenderWith",
+                "command_render_with",
+                vec![
+                    ("job", HsType::Text, "String"),
+                    (
+                        "request",
+                        named("CommandRenderRequest"),
+                        "tidepool_bridge_effects::CommandRenderRequest",
+                    ),
+                ],
+                HsType::either(named("CommandError"), named("RenderedCommand")),
             ),
             verb(
                 "CommandOutputWith",

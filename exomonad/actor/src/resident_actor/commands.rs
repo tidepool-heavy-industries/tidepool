@@ -4,6 +4,8 @@ use crate::generated::commands::CommandsReq;
 use crate::request::ResourceCleanupOwner;
 use tidepool_bridge_effects::CommandError;
 
+mod render;
+
 /// Effects retain owner settlement separately from their Haskell continuation.
 pub(super) struct CommandResolution {
     pub supersession: Option<Arc<crate::local_actor::run_control::CommittedGenerationSupersession>>,
@@ -206,7 +208,7 @@ where
                             return environment
                                 .runner
                                 .resume_value(context, continuation, Err::<String, _>(error))
-                                .await
+                                .await;
                         }
                     };
                     if lifetime == crate::WorkerLifetime::RunOwned {
@@ -460,6 +462,9 @@ where
                     Err(error) => Err(error),
                 }
             }),
+            CommandsReq::CommandRenderWith(id, request) => {
+                answer!(observe!(render::render(&jobs, owner, &id, request)))
+            }
             CommandsReq::CommandPresentWith(id, _) => {
                 if !permitted {
                     settled = WorkbenchOperationDisposition::Rejected;

@@ -154,6 +154,25 @@ pub struct CommandObservation {
 #[derive(
     ToHaskell, FromHaskell, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
 )]
+pub enum CommandRenderRequest {
+    #[haskell(module = "Tidepool.Effects.Core")]
+    RenderCommandObservation(i64, i64),
+    #[haskell(module = "Tidepool.Effects.Core")]
+    RenderCommandPage(CommandStream, i64, i64),
+}
+
+#[derive(
+    ToHaskell, FromHaskell, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+#[haskell(module = "Tidepool.Effects.Core")]
+pub struct RenderedCommand {
+    pub facts: serde_json::Value,
+    pub text: String,
+}
+
+#[derive(
+    ToHaskell, FromHaskell, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 #[haskell(module = "Tidepool.Effects.Core")]
 pub struct CommandSource {
     pub directory: String,
