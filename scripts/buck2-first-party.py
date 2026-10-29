@@ -1242,7 +1242,7 @@ def test_family_rules(package, directory):
                     "tidepool_rust_test_cases(", "    name = " + json.dumps(target) + ",",
                     "    binary = " + json.dumps(binary) + ",", execution_family_arguments(binary, family_name, family),
                     "    jobs = 1,", "    timeout = " + str(family.timeout) + ",",
-                    "    test_rule_timeout_ms = 14_400_000,", '    visibility = ["PUBLIC"],', ")", "",
+                    f"    test_rule_timeout_ms = {14_400_000},", '    visibility = ["PUBLIC"],', ")", "",
                 ]))
             targets[family_name] = {"target": "//" + directory + ":" + target, "disposition": family.disposition.value}
         aliases = {}

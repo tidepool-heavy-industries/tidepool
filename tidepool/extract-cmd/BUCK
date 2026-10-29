@@ -634,7 +634,7 @@ tidepool_rust_test_cases(
     haskell_worker = True,
     jobs = 1,
     timeout = 600,
-    test_rule_timeout_ms = 14_400_000,
+    test_rule_timeout_ms = 14400000,
     visibility = ["PUBLIC"],
 )
 
@@ -659,7 +659,7 @@ tidepool_rust_test_cases(
     haskell_worker = True,
     jobs = 1,
     timeout = 600,
-    test_rule_timeout_ms = 14_400_000,
+    test_rule_timeout_ms = 14400000,
     visibility = ["PUBLIC"],
 )
 
@@ -684,7 +684,7 @@ tidepool_rust_test_cases(
     haskell_worker = True,
     jobs = 1,
     timeout = 600,
-    test_rule_timeout_ms = 14_400_000,
+    test_rule_timeout_ms = 14400000,
     visibility = ["PUBLIC"],
 )
 
