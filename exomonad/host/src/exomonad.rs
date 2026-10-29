@@ -28,6 +28,7 @@ mod launch_preflight;
 pub(crate) mod model_catalog;
 pub use inference_selection::AgentInferenceDefaults as ExomonadAgentDefaults;
 pub mod resources;
+mod runtime_inputs;
 mod scaffold;
 pub(crate) mod source;
 pub mod workspace;
@@ -1365,33 +1366,17 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
             compiler_socket.display()
         ))
     })?;
-    let executable = retain_run_executable(&run_root, "exomonad", &std::env::current_exe()?)?;
-    let view_helper = exomonad_node::view_command::helper_path()?;
-    retain_run_executable(&run_root, "exomonad-view-helper", &view_helper)?;
+    let inputs = runtime_inputs::RunRuntimeInputs::retain(&run_root)
+        .await
+        .map_err(HostCommandError::other)?;
+    let executable = inputs.programs.host.clone();
+    let compiler_bin = inputs.programs.frontend.clone();
+    let authority = inputs
+        .compiler_authority()
+        .map_err(HostCommandError::other)?;
     let compiler_deployment =
-        tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::from_env()
-            .map_err(HostCommandError::other)?;
-    let tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::Configured(authority) =
-        &compiler_deployment
-    else {
-        return Err(HostCommandError::other(
-            tidepool_toolchain::toolchain::DeploymentAdmissionError::Unknown,
-        ));
-    };
-    // Retain the configured artifacts, not a launcher wrapper that can replace
-    // the worker selection. Readiness checks the copied bytes against this same
-    // authority before the host is allowed to start.
-    let compiler_bin =
-        retain_run_executable(&run_root, "tidepool-extract", &authority.frontend_path)?;
-    let worker =
-        retain_run_executable(&run_root, "tidepool-extract-worker", &authority.worker_path)?;
-    let deployment_path = run_root.join("compiler-deployment.json");
-    tidepool_atomic_write::write_durable(
-        &deployment_path,
-        &serde_json::to_vec_pretty(authority).map_err(HostCommandError::other)?,
-    )
-    .map_err(HostCommandError::other)?;
-    let selected_environment = compiler_environment(&run_root, authority, &compiler_bin, &worker);
+        tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::Configured(authority);
+    let selected_environment = inputs.environment();
     let coordinates = RunLaunchCoordinates {
         version: RUN_LAUNCH_VERSION,
         run_id: run_id.clone(),
@@ -1566,16 +1551,7 @@ async fn admit_run_launch(
     coordinates: &RunLaunchCoordinates,
     prepared: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for name in [
-        "exomonad",
-        "exomonad-view-helper",
-        "tidepool-extract",
-        "tidepool-extract-worker",
-    ] {
-        verify_retained_executable(root, name)?;
-    }
-    let _: tidepool_toolchain::toolchain::CompilerDeploymentAuthority =
-        serde_json::from_slice(&std::fs::read(root.join("compiler-deployment.json"))?)?;
+    runtime_inputs::RunRuntimeInputs::reopen(root).await?;
     let frozen =
         workspace::FrozenWorkspace::select_prepared(&coordinates.workspace, root, prepared)?;
     frozen.config()?;
@@ -1603,16 +1579,13 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
         .reopen_active()
         .map_err(boot_refusal)?;
     let configuration = frozen.config().map_err(boot_refusal)?;
-    let executable = verify_retained_executable(&run_root, "exomonad").map_err(boot_refusal)?;
-    verify_retained_executable(&run_root, "exomonad-view-helper").map_err(boot_refusal)?;
-    let compiler =
-        verify_retained_executable(&run_root, "tidepool-extract").map_err(boot_refusal)?;
-    let worker =
-        verify_retained_executable(&run_root, "tidepool-extract-worker").map_err(boot_refusal)?;
-    let authority: tidepool_toolchain::toolchain::CompilerDeploymentAuthority =
-        serde_json::from_slice(&std::fs::read(run_root.join("compiler-deployment.json"))?)
-            .map_err(boot_refusal)?;
-    let selected_environment = compiler_environment(&run_root, &authority, &compiler, &worker);
+    let inputs = runtime_inputs::RunRuntimeInputs::reopen(&run_root)
+        .await
+        .map_err(boot_refusal)?;
+    let executable = inputs.programs.host.clone();
+    let compiler = inputs.programs.frontend.clone();
+    let authority = inputs.compiler_authority().map_err(boot_refusal)?;
+    let selected_environment = inputs.environment();
     let slice = &configuration.launch.systemd_slice;
     enter_workspace_budget(slice).await?;
     crate::actor_host::HostIncarnationLease::last_issued(&run_root).map_err(boot_refusal)?;
@@ -1692,32 +1665,6 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
     Ok(())
 }
 
-fn compiler_environment(
-    run_root: &Path,
-    authority: &tidepool_toolchain::toolchain::CompilerDeploymentAuthority,
-    compiler: &Path,
-    worker: &Path,
-) -> std::collections::BTreeMap<String, String> {
-    std::collections::BTreeMap::from([
-        ("TIDEPOOL_EXTRACT".into(), compiler.display().to_string()),
-        (
-            "TIDEPOOL_EXTRACT_WORKER".into(),
-            worker.display().to_string(),
-        ),
-        (
-            "TIDEPOOL_GHC_LIBDIR".into(),
-            authority.ghc_libdir.display().to_string(),
-        ),
-        (
-            tidepool_toolchain::toolchain::ENV_COMPILER_DEPLOYMENT.into(),
-            run_root
-                .join("compiler-deployment.json")
-                .display()
-                .to_string(),
-        ),
-    ])
-}
-
 async fn launch_host_window(
     coordinates: &RunLaunchCoordinates,
     run_root: &Path,
@@ -1780,26 +1727,6 @@ async fn launch_host_window(
             .map_err(HostCommandError::other)?;
     }
     Ok(())
-}
-
-fn verify_retained_executable(root: &Path, name: &str) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = root.join("bin").join(name);
-    if std::fs::metadata(&path)?.permissions().mode() & 0o111 == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "retained product is not executable",
-        ));
-    }
-    let bytes = std::fs::read(&path)?;
-    let expected = std::fs::read_to_string(root.join("bin").join(format!("{name}.blake3")))?;
-    if blake3::hash(&bytes).to_hex().as_str() != expected.trim() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "retained executable hash mismatch",
-        ));
-    }
-    Ok(path)
 }
 
 pub fn init_run_host_tracing(
@@ -2091,6 +2018,11 @@ async fn read_bounded_diagnostics(
 }
 
 pub async fn host(options: HostOptions) -> Result<(), HostCommandError> {
+    runtime_inputs::RunRuntimeInputs::reopen(&options.run_root)
+        .await
+        .map_err(boot_refusal)?
+        .validate_host_environment()
+        .map_err(boot_refusal)?;
     host_owned(
         options,
         #[cfg(test)]
@@ -3030,35 +2962,6 @@ fn default_session_name(workspace: &Path) -> String {
     format!("exomonad-{slug}")
 }
 
-fn retain_run_executable(run_root: &Path, name: &str, source: &Path) -> std::io::Result<PathBuf> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    let directory = run_root.join("bin");
-    std::fs::create_dir_all(&directory)?;
-    let bytes = std::fs::read(source)?;
-    let destination = directory.join(name);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&destination)?;
-    file.write_all(&bytes)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-    file.sync_all()?;
-    tidepool_atomic_write::write_durable(
-        &directory.join(format!("{name}.blake3")),
-        blake3::hash(&bytes).to_hex().as_bytes(),
-    )?;
-    Ok(destination)
-}
-
-const DEPLOYMENT_ENV_NAMES: &[&str] = &[
-    "EXOMONAD_EMBEDDED_ASSET_ROOT",
-    "TIDEPOOL_PREPARED_ROOT_ENTRY",
-    "TIDEPOOL_PREPARED_BUILTIN_ENTRIES",
-    tidepool_toolchain::toolchain::ENV_COMPILER_DEPLOYMENT,
-    tidepool_toolchain::toolchain::ENV_COMPILER_MODULES,
-];
-
 /// Variables whose current values must override a possibly older tmux server
 /// environment. Tmux supplies fresh `TMUX`/`TMUX_PANE` identities itself.
 pub(crate) fn pane_environment() -> std::collections::BTreeMap<String, String> {
@@ -3070,7 +2973,6 @@ fn pane_environment_from(
 ) -> std::collections::BTreeMap<String, String> {
     FORWARDED_ENV_NAMES
         .iter()
-        .chain(DEPLOYMENT_ENV_NAMES)
         .filter_map(|name| read(name).map(|value| ((*name).into(), value)))
         .collect()
 }
@@ -3089,19 +2991,12 @@ const FORWARDED_ENV_NAMES: &[&str] = &[
     "XDG_CACHE_HOME",
     "XDG_STATE_HOME",
     "XDG_CONFIG_HOME",
-    "TIDEPOOL_EXTRACT",
-    "TIDEPOOL_EXTRACT_WORKER",
-    "TIDEPOOL_PRELUDE_DIR",
-    "TIDEPOOL_GHC_LIBDIR",
     "TIDEPOOL_COMPILE_CACHE_DIR",
     "TIDEPOOL_BUILD_PRODUCTS_DIR",
     "TIDEPOOL_CONFIG_DIR",
-    "TIDEPOOL_TOOLCHAIN_STAMP",
-    "TIDEPOOL_TOOLCHAIN_HANDSHAKE",
     "EXOMONAD_INTERACTIVE_CODEX_BIN",
     "EXOMONAD_CODEX_CLOSURE",
     "EXOMONAD_NIX_STORE_BIN",
-    "EXOMONAD_NIX_BIN",
     "EXOMONAD_NIX_OFFLINE",
     "CODEX_HOME",
     "CODEX_ROLLOUT_TRACE_ROOT",
@@ -3129,9 +3024,10 @@ fn deployment_environment_unsets(
 ) -> std::collections::BTreeSet<String> {
     FORWARDED_ENV_NAMES
         .iter()
-        .chain(DEPLOYMENT_ENV_NAMES)
-        .filter(|name| !environment.contains_key(**name))
-        .map(|name| (*name).to_owned())
+        .copied()
+        .chain(runtime_inputs::environment_names())
+        .filter(|name| !environment.contains_key(*name))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -3335,22 +3231,6 @@ mod tests {
         let error = super::reopen_run_directory(&missing).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert!(!missing.exists());
-    }
-    #[test]
-    fn selected_runner_survives_disposable_target_removal() {
-        let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("target");
-        std::fs::create_dir(&target).unwrap();
-        let source = target.join("runner");
-        std::fs::write(&source, b"#!/bin/sh\nexit 0\n").unwrap();
-        let run = directory.path().join("run");
-        let selected = super::retain_run_executable(&run, "runner", &source).unwrap();
-        std::fs::remove_dir_all(target).unwrap();
-        assert!(std::process::Command::new(selected)
-            .status()
-            .unwrap()
-            .success());
-        assert!(run.join("bin/runner.blake3").is_file());
     }
 
     use super::*;
@@ -5038,58 +4918,38 @@ mod tests {
     }
 
     #[test]
-    fn deployment_environment_preserves_present_and_clears_absent() {
-        let deployment = tidepool_toolchain::toolchain::ENV_COMPILER_DEPLOYMENT;
-        let modules = tidepool_toolchain::toolchain::ENV_COMPILER_MODULES;
-        let assets = "EXOMONAD_EMBEDDED_ASSET_ROOT";
-        let entry = "TIDEPOOL_PREPARED_ROOT_ENTRY";
-        let builtins = "TIDEPOOL_PREPARED_BUILTIN_ENTRIES";
-        for selected in [
-            std::collections::BTreeMap::new(),
-            std::collections::BTreeMap::from([(
-                "TAVILY_API_KEY".to_owned(),
-                "test-only-value".to_owned(),
-            )]),
-            std::collections::BTreeMap::from([(deployment.to_owned(), "compiler.json".to_owned())]),
-            std::collections::BTreeMap::from([(modules.to_owned(), "catalog.json".to_owned())]),
-            std::collections::BTreeMap::from([(entry.to_owned(), "/bundle/root-entry".to_owned())]),
-            std::collections::BTreeMap::from([(
-                builtins.to_owned(),
-                "/bundle/builtin-entries".to_owned(),
-            )]),
-            std::collections::BTreeMap::from([(
-                assets.to_owned(),
-                "/nix/store/matched-web".to_owned(),
-            )]),
-            std::collections::BTreeMap::from([
-                (deployment.to_owned(), "compiler.json".to_owned()),
-                (modules.to_owned(), "catalog.json".to_owned()),
-                (assets.to_owned(), "/nix/store/matched-web".to_owned()),
-                (entry.to_owned(), "/bundle/root-entry".to_owned()),
-                (builtins.to_owned(), "/bundle/builtin-entries".to_owned()),
-            ]),
-        ] {
-            let environment = pane_environment_from(|name| selected.get(name).cloned());
-            assert_eq!(environment, selected);
-            let unset = deployment_environment_unsets(&environment);
-            for name in FORWARDED_ENV_NAMES
-                .iter()
-                .copied()
-                .chain([deployment, modules, assets, entry, builtins])
-            {
-                assert_eq!(unset.contains(name), !selected.contains_key(name));
-            }
-            assert!(unset.iter().all(|name| !environment.contains_key(name)));
-            let mut stale = std::collections::BTreeMap::from([(
-                entry.to_owned(),
-                "/previous-bundle/root-entry".to_owned(),
-            )]);
-            for name in unset {
-                stale.remove(&name);
-            }
-            stale.extend(environment);
-            assert_eq!(stale.get(entry), selected.get(entry));
-        }
+    fn runtime_environment_comes_from_retained_selection_and_clears_absent_tmux_values() {
+        let ambient = std::collections::BTreeMap::from([
+            ("TIDEPOOL_EXTRACT".to_owned(), "/caller/compiler".to_owned()),
+            (
+                "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG".to_owned(),
+                "/caller/source".to_owned(),
+            ),
+            (
+                "EXOMONAD_EMBEDDED_ASSET_ROOT".to_owned(),
+                "/caller/assets".to_owned(),
+            ),
+        ]);
+        let mut environment = pane_environment_from(|name| ambient.get(name).cloned());
+        assert!(environment.is_empty());
+        let selected = std::collections::BTreeMap::from([
+            (
+                "TIDEPOOL_EXTRACT".to_owned(),
+                "/run/bin/compiler".to_owned(),
+            ),
+            (
+                "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG".to_owned(),
+                "/run/compiler-service/source".to_owned(),
+            ),
+        ]);
+        environment.extend(selected.clone());
+        let unset = deployment_environment_unsets(&environment);
+        assert!(unset.contains("EXOMONAD_EMBEDDED_ASSET_ROOT"));
+        assert!(!unset.contains("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"));
+        let mut tmux = ambient;
+        tmux.retain(|key, _| !unset.contains(key));
+        tmux.extend(environment);
+        assert_eq!(tmux, selected);
     }
 
     #[test]
@@ -5357,20 +5217,6 @@ mod tests {
             .await
             .is_err());
         assert!(!root.path().join("launch.json").exists());
-    }
-
-    #[test]
-    fn retained_executable_validation_rejects_changed_bytes() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        std::fs::write(&source, "first").unwrap();
-        let retained = retain_run_executable(root.path(), "exomonad", &source).unwrap();
-        assert_eq!(
-            verify_retained_executable(root.path(), "exomonad").unwrap(),
-            retained
-        );
-        std::fs::write(retained, "changed").unwrap();
-        assert!(verify_retained_executable(root.path(), "exomonad").is_err());
     }
 
     #[cfg(unix)]

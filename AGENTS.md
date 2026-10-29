@@ -26,20 +26,21 @@ providers, scheduling, resources, persistence, and argument parsing.
    do not run it as a routine spot check.
 4. To run it, follow `exomonad/docs/getting-started.md`: `exomonad new` creates a
    project workspace with a pinned shared-source submodule, while `exomonad init`
-   starts a run. In this repository `just exomonad-init DESCRIPTOR REPORT`
-   uses the descriptor's frozen native bundle and records the operation. Build,
-   freeze and qualify it through `build/package/README.md` before delivery.
+   captures source and starts a run. In this repository
+   `just --set native_profile production exomonad-init --workspace PATH`
+   selects the declared local runtime. See `build/package/README.md` for its
+   retained compiler, source, assets and Nix closure contract.
    To see the system from the model's side, read `exomonad/prompts/base.md`
    and the skills under `exomonad/examples/workspace/.exomonad/skills/`, and
    drive a session from a
    terminal with `exomonad proxy` (`exomonad/docs/operator-http.md`).
 
-`just exomonad-build` builds the native runtime bundle without starting a run.
-Freeze and qualify that exact bundle through `build/package/qualification.py`;
-see `build/package/README.md`. Run with an explicit frozen descriptor and report
-path. The descriptor selects the bundle that owns the host, libtest, compiler,
-stdlib, assets and build source/profile contract. Independently supplied
-compiler or libtest paths do not establish matched release evidence.
+`just exomonad-build` builds the local runtime without starting a run. Fresh
+admission retains its inputs before compiling workspace source. Restart reopens
+those exact run-owned inputs and committed products; missing state is a refusal,
+never permission to recapture or replay. Local delivery requires an actual
+Persona workflow through that runtime, separately from component test results.
+Portable distribution is a separate, deferred qualification target.
 
 Most changes touch one of three layers, and it helps to know which:
 
