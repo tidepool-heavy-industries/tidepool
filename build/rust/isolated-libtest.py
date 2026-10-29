@@ -1,6 +1,7 @@
 """Run selected Buck-built libtest cases in fresh, bounded processes."""
 import argparse
 import concurrent.futures
+import contextlib
 import errno
 from enum import Enum
 from concurrent.futures import FIRST_COMPLETED, wait
@@ -1881,15 +1882,10 @@ def family_discovery_summary(contract, assignment, family_name, selected_count):
                          for name, family in contract['families'].items()}}
 
 
-def main(argv=None):
+@contextlib.contextmanager
+def child_process_signals():
+    """One cancellation owner for public suites and concrete parent issuers."""
     global INTERRUPT_SIGNAL
-    options = parse_args(sys.argv[1:] if argv is None else argv)
-    mutation_modes = sorted(name for name in (
-        'TIDEPOOL_REGEN_BRIDGED', 'TIDEPOOL_REGEN_PROTOCOL_GOLDENS',
-    ) if name in os.environ)
-    if mutation_modes:
-        print('libtest acceptance refuses fixture regeneration: ' + ', '.join(mutation_modes), file=sys.stderr)
-        return 2
     with ACTIVE_PROCESSES_LOCK:
         if ACTIVE_PROCESSES:
             raise RuntimeError('libtest runner already has active child processes')
@@ -1898,6 +1894,49 @@ def main(argv=None):
     for signum in (signal.SIGINT, signal.SIGTERM):
         old_handlers[signum] = signal.signal(signum, _signal_active_processes)
     try:
+        yield
+    finally:
+        for signum, handler in old_handlers.items():
+            signal.signal(signum, handler)
+
+
+def fixture_regeneration_modes():
+    return sorted(name for name in (
+        'TIDEPOOL_REGEN_BRIDGED', 'TIDEPOOL_REGEN_PROTOCOL_GOLDENS',
+    ) if name in os.environ)
+
+
+def parent_issued_case(binary, name, requirement, output_dir, *, timeout=600):
+    """Run one concrete parent's child, without public family admission."""
+    mutation_modes = fixture_regeneration_modes()
+    if mutation_modes:
+        raise ValueError('libtest acceptance refuses fixture regeneration: ' + ', '.join(mutation_modes))
+    requirement = execution_contract.validate_requirement(requirement)
+    validate_family_resources(requirement, requirement['resource_env'])
+    resolve_resource_environment(requirement['resource_env'])
+    output_dir = Path(output_dir).absolute()
+    claim_output_directory(output_dir)
+    record = {'execution_origin': 'parent_issued'}
+    artifact_root = output_dir / hashlib.sha256(name.encode()).hexdigest() / 'artifacts'
+    with child_process_signals():
+        passed, stdout, stderr = run_one(binary, name, True, timeout, record, requirement,
+            artifact_root, requirement['resource_env'], retain_artifacts=True)
+        passed, stderr = retain_case_result(output_dir, name, passed, stdout, stderr, record)
+        if stdout:
+            print(stdout, end='' if stdout.endswith('\n') else '\n', flush=True)
+        if stderr:
+            print(stderr, end='' if stderr.endswith('\n') else '\n', file=sys.stderr, flush=True)
+        return 128 + INTERRUPT_SIGNAL if INTERRUPT_SIGNAL is not None else int(not passed)
+
+
+def main(argv=None):
+    global INTERRUPT_SIGNAL
+    options = parse_args(sys.argv[1:] if argv is None else argv)
+    mutation_modes = fixture_regeneration_modes()
+    if mutation_modes:
+        print('libtest acceptance refuses fixture regeneration: ' + ', '.join(mutation_modes), file=sys.stderr)
+        return 2
+    with child_process_signals():
         try:
             contract = execution_contract.load_contract(options.execution_contract)
             family = execution_contract.resolve_family(contract, options.execution_family, public_execution=True)
@@ -2077,9 +2116,6 @@ def main(argv=None):
             flush=True,
         )
         return int(failures != 0)
-    finally:
-        for signum, handler in old_handlers.items():
-            signal.signal(signum, handler)
 
 
 if __name__ == '__main__':

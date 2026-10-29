@@ -16,11 +16,11 @@ import Data.ByteString.Lazy qualified as BSL
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import System.Directory (canonicalizePath, createDirectory, doesPathExist, removeFile, removePathForcibly)
-import System.Environment (getEnvironment, lookupEnv, setEnv, unsetEnv)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>), isAbsolute, isRelative, makeRelative, splitDirectories)
 import System.IO (IOMode(ReadMode), hClose, openTempFile, withBinaryFile)
-import System.Process (CreateProcess(env), proc, readCreateProcessWithExitCode, readProcessWithExitCode)
+import System.Process (readProcessWithExitCode)
 
 newPacketDirectory :: FilePath -> String -> IO FilePath
 newPacketDirectory work name = bracketOnError (openTempFile work name)
@@ -56,11 +56,12 @@ producerLabel producer = case producer of
 
 packetProducerTest :: PacketProducer -> String
 packetProducerTest producer = "module_candidates::fixture_packets::" ++ case producer of
-  OriginalProductsProducer -> "source_boot_candidate_packet_producer"
-  PublishedOriginalProductsProducer -> "source_boot_candidate_packet_producer"
-  AuthoredDeclarationProducer -> "source_boot_authored_declaration_packet_producer"
-  WorldValueTypeProducer -> "source_boot_world_value_type_packet_producer"
+  OriginalProductsProducer -> "process_helpers::source_boot_candidate_packet_producer"
+  PublishedOriginalProductsProducer -> "packet_helpers::source_boot_published_candidate_packet_producer"
+  AuthoredDeclarationProducer -> "packet_helpers::source_boot_authored_declaration_packet_producer"
+  WorldValueTypeProducer -> "packet_helpers::source_boot_world_value_type_packet_producer"
   CodecProducer -> "codec::source_boot_codec_packet_producer"
+
 
 -- Only successful request-bound issuance constructs this captured result. A
 -- caller consumes these exact bytes instead of reopening a shared output path.
@@ -93,24 +94,11 @@ runPacketProducer producer packet = do
       setEnv "TIDEPOOL_CANDIDATE_FIXTURE_PACKET" packet
       (status, output, errors) <- case producer of
         producer | producer `elem` [PublishedOriginalProductsProducer,AuthoredDeclarationProducer,WorldValueTypeProducer] -> do
-          runner <- lookupEnv "TIDEPOOL_AUTHORED_FIXTURE_RUNNER" >>= maybe
-            (fail "authored fixture requires the declared owned libtest runner") pure
+          parent <- lookupEnv "TIDEPOOL_AUTHORED_FIXTURE_PARENT" >>= maybe
+            (fail "authored fixture requires its declared packet parent") pure
           python <- lookupEnv "TIDEPOOL_TEST_PYTHON" >>= maybe
             (fail "authored fixture requires the declared Python interpreter") pure
-          inherited <- getEnvironment
-          let resources = ["TIDEPOOL_EXTRACT", "TIDEPOOL_EXTRACT_WORKER"
-                , "TIDEPOOL_COMPILER_DEPLOYMENT", "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT"
-                , "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"]
-              arguments = [issuer, "--exact", packetProducerTest producer
-                , "--ignored", "--expected-count", "1", "--compiler-mode", "owned-resident"
-                , "--output-dir", packet </> "authored-producer-run", "--timeout", "600"]
-                ++ concatMap (\name -> ["--resource-env", name]) resources
-              -- The outer suite owns direct GHC inputs. The nested owned runner
-              -- admits only its declared service profile, never generic loaders.
-              childEnvironment = filter ((`notElem`
-                ["LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT", "TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES"])
-                . fst) inherited
-          readCreateProcessWithExitCode ((proc python (runner : arguments)) {env = Just childEnvironment}) ""
+          readProcessWithExitCode python [parent, packetProducerTest producer] ""
         _ -> readProcessWithExitCode issuer
           ["--exact", packetProducerTest producer, "--ignored", "--nocapture"] ""
       unless (status == ExitSuccess) $

@@ -218,14 +218,17 @@ class ComponentProjectionTests(unittest.TestCase):
         self.assertNotIn("TIDEPOOL_AUTHORED_FIXTURE_RUNNER", rendered)
         self.assertNotIn("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG", rendered)
 
-    def test_source_boot_authored_packets_declare_the_owned_runner_and_service(self):
+    def test_source_boot_authored_packets_declare_the_packet_parent_and_canonical_support(self):
         child = component("source-boot-child", "executable", "production", ("app",), ())
         suite = component("source-boot-product-reuse-test", "test-suite", "tests", ("test",), (),
                           tools=[dict(package="example", component="source-boot-child",
                                       version_range="-any")])
         rendered = G.render(self.metadata(production=[child], tests=[suite]))
         for name, expression, role in (
-            ("TIDEPOOL_AUTHORED_FIXTURE_RUNNER", "$(location //build/rust:isolated_libtest_source)", "file"),
+            ("TIDEPOOL_AUTHORED_FIXTURE_PARENT", "$(location //build/rust:fixture_packet_parent)", "file"),
+            ("TIDEPOOL_AUTHORED_FIXTURE_CONTRACT", "$(location //tidepool/toolchain:tidepool_toolchain_unit_tests_binary_execution_contract)", "file"),
+            ("TIDEPOOL_TEST_SYSTEMD_RUN", "$(location toolchains//:exomonad_runtime_tools)/bin/systemd-run", "executable"),
+            ("TIDEPOOL_TEST_SYSTEMCTL", "$(location toolchains//:exomonad_runtime_tools)/bin/systemctl", "executable"),
             ("TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
              "$(location //build/package:compiler_service_deployment)/compiler-deployment.json", "file"),
             ("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
@@ -234,7 +237,10 @@ class ComponentProjectionTests(unittest.TestCase):
             with self.subTest(resource=name):
                 self.assertIn(f'"{name}": "{expression}"', rendered)
                 self.assertIn(f"{name}:{role}", rendered)
-        self.assertIn('"//build/rust:isolated_libtest_source"', rendered)
+        self.assertIn('"//build/rust:fixture_packet_parent"', rendered)
+        self.assertIn('"//tidepool/toolchain:tidepool_toolchain_unit_tests_binary_execution_contract"', rendered)
+        self.assertNotIn('TIDEPOOL_AUTHORED_FIXTURE_RUNNER', rendered)
+        self.assertNotIn('isolated_libtest_source', rendered)
         self.assertNotIn('$(exe //build/rust:isolated_libtest)', rendered)
         self.assertIn('"//build/package:compiler_service_deployment"', rendered)
         # The outer suite still owns direct compiler inputs for its other leaves.
@@ -300,9 +306,12 @@ class ComponentProjectionTests(unittest.TestCase):
         with patch.object(G, "workspace_source_paths", return_value=("Examples/ModelCallWorkflow.hs",)):
             self.assertEqual(G.source("Examples.ModelCallWorkflow", [str(G.WORKSPACE)])[1],
                              "toolchains//:workspace_git_resource[source_Examples_ModelCallWorkflow_hs]")
-        with self.assertRaisesRegex(ValueError, "owning native source export"):
-            G.source("Examples.ModelCallWorkflow",
-                     [str(SCRIPT.parents[1] / "exomonad/examples/workspace/.exomonad")])
+        with tempfile.TemporaryDirectory() as directory:
+            unsupported = Path(directory)
+            (unsupported / "Examples").mkdir()
+            (unsupported / "Examples/ModelCallWorkflow.hs").write_text("module Examples.ModelCallWorkflow where\n")
+            with self.assertRaisesRegex(ValueError, "owning native source export"):
+                G.source("Examples.ModelCallWorkflow", [str(unsupported)])
         self.assertEqual(G.source("Jev.Core.Schema", ["generated/jev/core"])[1],
                          "toolchains//:jev_sources[core_Jev_Core_Schema_hs]")
         with tempfile.TemporaryDirectory() as directory:

@@ -67,41 +67,46 @@ python_bootstrap_binary(
     main = "configured-service-refusal.py",
 )
 
-test_execution_contract(
-    name = "configured_service_refusal_execution_contract",
-    requirements_json = json.encode({
-        "schema": 1,
-        "binary": "//tidepool/extract-cmd:build_products_frontend_binary",
-        "families": {"refusal": {
-            "compiler": "none", "isolation": "process",
-            "resource_env": ["TIDEPOOL_TEST_BASH", "TIDEPOOL_TEST_PYTHON", "TIDEPOOL_TEST_WORKER_FIXTURE"],
-            "env": {}, "disposition": "ordinary", "members": {"all": True},
-        }},
-    }),
-)
-
 sh_test(
     name = "configured_service_refusal_tests",
     test = ":configured_service_refusal_control",
     args = [
         "--binary", "$(location //tidepool/extract-cmd:build_products_frontend_binary)",
         "--runner", "$(location :isolated_libtest_source)",
-        "--execution-contract", "$(location :configured_service_refusal_execution_contract)",
+        "--execution-contract", "$(location //tidepool/extract-cmd:build_products_frontend_binary_execution_contract)",
     ],
     env = {
         "TIDEPOOL_TEST_BASH": "$(exe toolchains//:bash)",
         "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
         "TIDEPOOL_TEST_WORKER_FIXTURE": "$(exe //tidepool/extract-cmd:build_products_worker_fixture)",
+        "TIDEPOOL_TEST_SYSTEMD_RUN": "$(location toolchains//:exomonad_runtime_tools)/bin/systemd-run",
+        "TIDEPOOL_TEST_SYSTEMCTL": "$(location toolchains//:exomonad_runtime_tools)/bin/systemctl",
     },
     resources = [
         "//tidepool/extract-cmd:build_products_frontend_binary",
         "//tidepool/extract-cmd:tidepool-extract",
         "//tidepool/extract-cmd:build_products_worker_fixture",
         ":isolated_libtest_source",
-        ":configured_service_refusal_execution_contract",
+        "//tidepool/extract-cmd:build_products_frontend_binary_execution_contract",
         "toolchains//:bash",
         "toolchains//:python",
+        "toolchains//:exomonad_runtime_tools",
     ],
+    visibility = ["PUBLIC"],
+)
+
+python_bootstrap_library(
+    name = "isolated_libtest_runtime",
+    srcs = ["isolated-libtest.py"],
+    deps = ["//build/package:owned_service_report", ":execution_contract"],
+    visibility = ["PUBLIC"],
+)
+
+python_bootstrap_binary(
+    name = "fixture_packet_parent",
+    main = "fixture-packet-parent.py",
+    deps = [":isolated_libtest_runtime"],
+    copy_deps = True,
     visibility = ["PUBLIC"],
 )
 

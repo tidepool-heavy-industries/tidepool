@@ -5,7 +5,7 @@ mod codec;
 
 use super::*;
 use crate::certified_products::{
-    certify_products, decode_receipt_in, CapturedProducts, CertifiedProducts, ParsedModuleProducts,
+    CapturedProducts, CertifiedProducts, ParsedModuleProducts, certify_products, decode_receipt_in,
 };
 use crate::declaration_context::ExactDeclarationContext;
 use crate::declaration_join::ExactModuleIdentity;
@@ -141,14 +141,20 @@ fn fixture_intent(fields: &[Value]) -> FixtureIntent {
         Some("TPSOURCEBOOTPUBLISHED2") => {
             assert_eq!(fields.len(), 13, "published fixture request tuple");
             assert!(
-                fields[1].as_text().is_some_and(|path| Path::new(path).is_absolute())
-                    && names(&fields[2]).iter().all(|path| Path::new(path).is_absolute())
+                fields[1]
+                    .as_text()
+                    .is_some_and(|path| Path::new(path).is_absolute())
+                    && names(&fields[2])
+                        .iter()
+                        .all(|path| Path::new(path).is_absolute())
                     && matches!(fields[9], Value::Null)
                     && fields[6].as_bool() == Some(true),
                 "published fixture requires original source inputs and scope delivery without a capture"
             );
             assert!(
-                [3, 4, 5, 8].into_iter().all(|index| names(&fields[index]).is_empty()),
+                [3, 4, 5, 8]
+                    .into_iter()
+                    .all(|index| names(&fields[index]).is_empty()),
                 "published fixture cannot combine candidate, interface, native or lexical selections"
             );
             let target = text_field(&fields[10]);
@@ -512,9 +518,27 @@ fn fresh_fixture_request_root(packet: &Path) -> PathBuf {
         .keep()
 }
 
-#[test]
-#[ignore = "requires a live matched source-boot finalization packet"]
-fn source_boot_candidate_packet_producer() {
+#[derive(Clone, Copy)]
+enum FixtureProducerContext {
+    Finite,
+    Published,
+}
+
+fn require_fixture_context(intent: &FixtureIntent, context: FixtureProducerContext) {
+    assert!(
+        matches!(
+            (intent, context),
+            (FixtureIntent::Ordinary, FixtureProducerContext::Finite)
+                | (
+                    FixtureIntent::Published { .. },
+                    FixtureProducerContext::Published
+                )
+        ),
+        "fixture request differs from its parent-owned compiler context"
+    );
+}
+
+fn source_boot_candidate_packet_producer(context: FixtureProducerContext) {
     let packet = PathBuf::from(
         std::env::var_os("TIDEPOOL_CANDIDATE_FIXTURE_PACKET").expect("source-boot packet"),
     );
@@ -526,6 +550,7 @@ fn source_boot_candidate_packet_producer() {
     let request: Value = ciborium::de::from_reader(request.as_slice()).unwrap();
     let fields = request.as_array().expect("fixture request tuple");
     let intent = fixture_intent(fields);
+    require_fixture_context(&intent, context);
     let (endpoint, _) = crate::toolchain::bind_extract_endpoint().unwrap();
     let producer = endpoint.identity().producer_bytes();
     assert_eq!(text_field(&fields[7]), endpoint.identity().producer_hex());
@@ -612,12 +637,14 @@ fn source_boot_candidate_packet_producer() {
         let receipt_bytes = fs::read(capture.join("certified-products.cbor")).unwrap();
         let receipt = decode_receipt_in(&receipt_bytes, Some(&capture)).unwrap();
         assert!(
-            receipt.modules.iter().all(|module| {
-                module.origin == crate::certified_products::ProductOrigin::Fresh
-            }) && matches!(
-                &receipt.source_recipe,
-                crate::certified_products::WorkerExecutionSource::Ordinary
-            ),
+            receipt
+                .modules
+                .iter()
+                .all(|module| { module.origin == crate::certified_products::ProductOrigin::Fresh })
+                && matches!(
+                    &receipt.source_recipe,
+                    crate::certified_products::WorkerExecutionSource::Ordinary
+                ),
             "fixture delivery selections cannot replace an inherited compiler request context; capture a cold original"
         );
         let product_bytes = fs::read(capture.join("module-products.cbor")).unwrap();
@@ -722,148 +749,173 @@ fn source_boot_candidate_packet_producer() {
     );
 }
 
-#[test]
-#[ignore = "requires a live matched authored-declaration fixture"]
-fn source_boot_authored_declaration_packet_producer() {
-    let packet = PathBuf::from(
-        std::env::var_os("TIDEPOOL_CANDIDATE_FIXTURE_PACKET").expect("authored fixture packet"),
-    );
-    assert!(packet.is_absolute());
-    let request = fs::read(packet.join("request.cbor")).unwrap();
-    assert!(request.len() <= MANIFEST_LIMIT);
-    let completion = PacketCompletion::new(&packet, PacketProducer::AuthoredDeclaration, &request);
-    let request: Value = ciborium::de::from_reader(request.as_slice()).unwrap();
-    let fields = request.as_array().expect("authored fixture request tuple");
-    assert_eq!(fields.len(), 5);
-    assert_eq!(text_field(&fields[0]), "TPSOURCEBOOTAUTHORED2");
-    let generation: u64 = fields[1]
-        .as_integer()
-        .expect("reserved generation")
-        .try_into()
-        .unwrap();
-    assert!(generation > 0);
-    let include = names(&fields[2])
-        .into_iter()
-        .map(PathBuf::from)
-        .collect::<Vec<_>>();
-    assert!(!include.is_empty() && include.iter().all(|path| path.is_absolute()));
-    let source_path = PathBuf::from(text_field(&fields[3]));
-    let delivery_root = PathBuf::from(text_field(&fields[4]));
-    assert!(source_path.is_absolute() && delivery_root.is_absolute());
-    assert_eq!(packet.parent().unwrap(), delivery_root);
-    let source = fs::read_to_string(&source_path).unwrap();
-    let module = tidepool_repr::SessionModule::lib(tidepool_repr::Generation(generation));
-    let (endpoint, _) = crate::toolchain::bind_extract_endpoint().unwrap();
-    assert_eq!(
-        std::env::var("TIDEPOOL_COMPILER_PRODUCER").expect("protected matched fixture producer"),
-        endpoint.identity().producer_hex()
-    );
-    let certificate = crate::artifacts::test_support::certify_authored_declaration(
-        module,
-        &source_path,
-        &source,
-        &include,
-        &include[0],
-    )
-    .expect("actual reserved original declaration certification");
-    let context = ExactDeclarationContext::new(&[Arc::new(certificate)], &[], vec![]).unwrap();
-    let owner = ExactModuleIdentity {
-        unit: "main".into(),
-        module: module.module_name(),
-    };
-    let expected_interface = context
-        .compiler_source_support()
-        .selected_interfaces()
-        .unwrap()
-        .get(&owner)
-        .expect("issued authored canonical interface")
-        .descriptor
-        .id;
-    let projected = context
-        .compiler_source_support()
-        .selected_interfaces()
-        .unwrap()
-        .support_for_owners(vec![owner.clone()])
-        .unwrap();
-    let type_context = ExactDeclarationContext::new(&[], &[], vec![])
-        .unwrap()
-        .extend_issued_compiler_support(&projected)
-        .unwrap();
-    let type_support = type_context.compiler_source_support();
-    let roles = type_support.projection().snapshot_roles();
-    assert_eq!(
-        roles.get(&owner),
-        Some(
-            &crate::artifact_inventory::CompilerInputRole::InterfaceOnly {
-                interface: expected_interface,
-            }
-        ),
-    );
-    assert!(roles.values().all(|role| matches!(
-        role,
-        crate::artifact_inventory::CompilerInputRole::InterfaceOnly { .. }
-    )));
-    assert!(type_support.native_offers().is_empty());
-    assert!(type_support.artifacts().selected_native_groups().is_empty());
-    assert!(type_context
-        .module_interfaces()
-        .iter()
-        .any(|interface| interface.unit() == owner.unit
-            && interface.module() == owner.module
-            && interface.origin()
-                == crate::certified_products::CanonicalOrigin::NativeAuthoredDeclaration {
-                    generation
-                }));
-    let request_root = fresh_fixture_request_root(&packet);
-    let scope = Arc::new(context)
-        .prepare_fixture_compilation(&request_root, endpoint.identity().producer_bytes())
-        .expect("production authored scope delivery with original carrier association");
-    write_fixture_scope_output(&packet, &scope.manifest);
-    completion.publish(&[scope.manifest.clone(), packet.join("delivery.cbor")]);
-    println!("genuine authored fixture: reserved declaration certification, origin-preserving type-only projection and production scope delivery passed");
+mod process_helpers {
+    #[test]
+    #[ignore = "requires a live matched finite source-boot packet"]
+    fn source_boot_candidate_packet_producer() {
+        super::source_boot_candidate_packet_producer(super::FixtureProducerContext::Finite);
+    }
 }
 
-#[test]
-#[ignore = "requires the declared matched World value compiler fixture"]
-fn source_boot_world_value_type_packet_producer() {
-    let packet = PathBuf::from(
-        std::env::var_os("TIDEPOOL_CANDIDATE_FIXTURE_PACKET").expect("World value fixture packet"),
-    );
-    assert!(packet.is_absolute());
-    let request = fs::read(packet.join("request.cbor")).unwrap();
-    let completion = PacketCompletion::new(&packet, PacketProducer::WorldValueType, &request);
-    let fields: Value = ciborium::de::from_reader(request.as_slice()).unwrap();
-    let fields = fields
-        .as_array()
-        .expect("World value fixture request tuple");
-    assert_eq!(fields.len(), 1);
-    enum WorldValueFixture {
-        Nominal,
-        Captured,
-        Historical,
+mod packet_helpers {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a live matched published source-boot packet"]
+    fn source_boot_published_candidate_packet_producer() {
+        super::source_boot_candidate_packet_producer(FixtureProducerContext::Published);
     }
-    let fixture = match text_field(&fields[0]) {
-        "TPSOURCEBOOTVALUETYPE1" => WorldValueFixture::Nominal,
-        "TPSOURCEBOOTCAPTUREDVALUETYPE1" => WorldValueFixture::Captured,
-        "TPSOURCEBOOTHISTORICALVALUETYPE1" => WorldValueFixture::Historical,
-        _ => panic!("unsupported World value fixture request"),
-    };
-    let directory = packet.join("world-values");
-    let bytes = match fixture {
-        WorldValueFixture::Nominal => {
-            crate::compiler_world::world_value_transport_fixture(&directory)
-        }
-        WorldValueFixture::Captured => {
-            crate::compiler_world::world_captured_value_transport_fixture(&directory)
-        }
-        WorldValueFixture::Historical => {
-            crate::compiler_world::world_historical_value_transport_fixture(&directory)
-        }
+
+    #[test]
+    #[ignore = "requires a live matched authored-declaration fixture"]
+    fn source_boot_authored_declaration_packet_producer() {
+        let packet = PathBuf::from(
+            std::env::var_os("TIDEPOOL_CANDIDATE_FIXTURE_PACKET").expect("authored fixture packet"),
+        );
+        assert!(packet.is_absolute());
+        let request = fs::read(packet.join("request.cbor")).unwrap();
+        assert!(request.len() <= MANIFEST_LIMIT);
+        let completion =
+            PacketCompletion::new(&packet, PacketProducer::AuthoredDeclaration, &request);
+        let request: Value = ciborium::de::from_reader(request.as_slice()).unwrap();
+        let fields = request.as_array().expect("authored fixture request tuple");
+        assert_eq!(fields.len(), 5);
+        assert_eq!(text_field(&fields[0]), "TPSOURCEBOOTAUTHORED2");
+        let generation: u64 = fields[1]
+            .as_integer()
+            .expect("reserved generation")
+            .try_into()
+            .unwrap();
+        assert!(generation > 0);
+        let include = names(&fields[2])
+            .into_iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        assert!(!include.is_empty() && include.iter().all(|path| path.is_absolute()));
+        let source_path = PathBuf::from(text_field(&fields[3]));
+        let delivery_root = PathBuf::from(text_field(&fields[4]));
+        assert!(source_path.is_absolute() && delivery_root.is_absolute());
+        assert_eq!(packet.parent().unwrap(), delivery_root);
+        let source = fs::read_to_string(&source_path).unwrap();
+        let module = tidepool_repr::SessionModule::lib(tidepool_repr::Generation(generation));
+        let (endpoint, _) = crate::toolchain::bind_extract_endpoint().unwrap();
+        assert_eq!(
+            std::env::var("TIDEPOOL_COMPILER_PRODUCER")
+                .expect("protected matched fixture producer"),
+            endpoint.identity().producer_hex()
+        );
+        let certificate = crate::artifacts::test_support::certify_authored_declaration(
+            module,
+            &source_path,
+            &source,
+            &include,
+            &include[0],
+        )
+        .expect("actual reserved original declaration certification");
+        let context = ExactDeclarationContext::new(&[Arc::new(certificate)], &[], vec![]).unwrap();
+        let owner = ExactModuleIdentity {
+            unit: "main".into(),
+            module: module.module_name(),
+        };
+        let expected_interface = context
+            .compiler_source_support()
+            .selected_interfaces()
+            .unwrap()
+            .get(&owner)
+            .expect("issued authored canonical interface")
+            .descriptor
+            .id;
+        let projected = context
+            .compiler_source_support()
+            .selected_interfaces()
+            .unwrap()
+            .support_for_owners(vec![owner.clone()])
+            .unwrap();
+        let type_context = ExactDeclarationContext::new(&[], &[], vec![])
+            .unwrap()
+            .extend_issued_compiler_support(&projected)
+            .unwrap();
+        let type_support = type_context.compiler_source_support();
+        let roles = type_support.projection().snapshot_roles();
+        assert_eq!(
+            roles.get(&owner),
+            Some(
+                &crate::artifact_inventory::CompilerInputRole::InterfaceOnly {
+                    interface: expected_interface,
+                }
+            ),
+        );
+        assert!(roles.values().all(|role| matches!(
+            role,
+            crate::artifact_inventory::CompilerInputRole::InterfaceOnly { .. }
+        )));
+        assert!(type_support.native_offers().is_empty());
+        assert!(type_support.artifacts().selected_native_groups().is_empty());
+        assert!(
+            type_context
+                .module_interfaces()
+                .iter()
+                .any(|interface| interface.unit() == owner.unit
+                    && interface.module() == owner.module
+                    && interface.origin()
+                        == crate::certified_products::CanonicalOrigin::NativeAuthoredDeclaration {
+                            generation
+                        })
+        );
+        let request_root = fresh_fixture_request_root(&packet);
+        let scope = Arc::new(context)
+            .prepare_fixture_compilation(&request_root, endpoint.identity().producer_bytes())
+            .expect("production authored scope delivery with original carrier association");
+        write_fixture_scope_output(&packet, &scope.manifest);
+        completion.publish(&[scope.manifest.clone(), packet.join("delivery.cbor")]);
+        println!(
+            "genuine authored fixture: reserved declaration certification, origin-preserving type-only projection and production scope delivery passed"
+        );
     }
-    .expect("production checked-value issuance and World transport");
-    let output = packet.join("world-value-types.cbor");
-    tidepool_atomic_write::write_best_effort(&output, &bytes).unwrap();
-    completion.publish(&[output]);
+
+    #[test]
+    #[ignore = "requires the declared matched World value compiler fixture"]
+    fn source_boot_world_value_type_packet_producer() {
+        let packet = PathBuf::from(
+            std::env::var_os("TIDEPOOL_CANDIDATE_FIXTURE_PACKET")
+                .expect("World value fixture packet"),
+        );
+        assert!(packet.is_absolute());
+        let request = fs::read(packet.join("request.cbor")).unwrap();
+        let completion = PacketCompletion::new(&packet, PacketProducer::WorldValueType, &request);
+        let fields: Value = ciborium::de::from_reader(request.as_slice()).unwrap();
+        let fields = fields
+            .as_array()
+            .expect("World value fixture request tuple");
+        assert_eq!(fields.len(), 1);
+        enum WorldValueFixture {
+            Nominal,
+            Captured,
+            Historical,
+        }
+        let fixture = match text_field(&fields[0]) {
+            "TPSOURCEBOOTVALUETYPE1" => WorldValueFixture::Nominal,
+            "TPSOURCEBOOTCAPTUREDVALUETYPE1" => WorldValueFixture::Captured,
+            "TPSOURCEBOOTHISTORICALVALUETYPE1" => WorldValueFixture::Historical,
+            _ => panic!("unsupported World value fixture request"),
+        };
+        let directory = packet.join("world-values");
+        let bytes = match fixture {
+            WorldValueFixture::Nominal => {
+                crate::compiler_world::world_value_transport_fixture(&directory)
+            }
+            WorldValueFixture::Captured => {
+                crate::compiler_world::world_captured_value_transport_fixture(&directory)
+            }
+            WorldValueFixture::Historical => {
+                crate::compiler_world::world_historical_value_transport_fixture(&directory)
+            }
+        }
+        .expect("production checked-value issuance and World transport");
+        let output = packet.join("world-value-types.cbor");
+        tidepool_atomic_write::write_best_effort(&output, &bytes).unwrap();
+        completion.publish(&[output]);
+    }
 }
 
 #[test]
@@ -896,6 +948,25 @@ fn published_fixture_intent_refuses_malformed_or_combined_selections() {
         if target == (ExactModuleIdentity { unit: "main".into(), module: "CompletedTarget".into() })
         && binding == "__prepared"
         && roots == vec![ExactModuleIdentity { unit: "main".into(), module: "PublishedRoot".into() }])
+    );
+    require_fixture_context(&fixture_intent(&ordinary), FixtureProducerContext::Finite);
+    require_fixture_context(
+        &fixture_intent(&published),
+        FixtureProducerContext::Published,
+    );
+    assert!(
+        std::panic::catch_unwind(|| require_fixture_context(
+            &fixture_intent(&ordinary),
+            FixtureProducerContext::Published
+        ))
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(|| require_fixture_context(
+            &fixture_intent(&published),
+            FixtureProducerContext::Finite
+        ))
+        .is_err()
     );
     let mut mutations = Vec::new();
     let mut unknown = ordinary.clone();

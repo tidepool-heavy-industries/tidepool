@@ -5,16 +5,18 @@ refusal detection; the retained native case remains unqualified evidence.
 """
 import argparse
 import hashlib
+import contextlib
+import importlib.util
+import io
 import json
 import os
-import signal
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
 
-CASE = "configured_source_release_refusal_is_retained"
+CASE = "process_helpers::configured_source_release_refusal_is_retained"
 PROFILE_REFUSAL = "unsupported immutable service profile version"
 SOURCE_REFUSAL = "service package source release failed: exit status: 9"
 
@@ -90,31 +92,25 @@ def check_refusal(output, result):
             "real_nix_gc_registration": False}
 
 
-def run_refusal_case(command, output):
-    process=subprocess.Popen(command,env=os.environ.copy(),text=True,
-                             stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-    primary=None
-    stdout=stderr=""
+def run_refusal_case(runner, binary, family, output):
+    stdout, stderr = io.StringIO(), io.StringIO()
+    status = None
+    primary = None
     try:
-        stdout,stderr=process.communicate(timeout=120)
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = runner.parent_issued_case(str(binary), CASE,
+                runner.execution_contract.family_requirement(family), output / 'expected-refusal', timeout=60)
     except BaseException as error:
-        primary=error
-        # The production runner owns the native case's process group. Ask that
-        # owner to cancel and settle before a last bounded direct-child stop.
-        process.send_signal(signal.SIGTERM)
-        try:
-            stdout,stderr=process.communicate(timeout=15)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            stdout,stderr=process.communicate(timeout=5)
+        primary = error
     finally:
-        (output / "runner.stdout").write_text(stdout)
-        (output / "runner.stderr").write_text(stderr)
-        (output / "invocation.json").write_text(json.dumps({"command":command,
-            "exit_status":process.returncode,"failure":None if primary is None else type(primary).__name__+": "+str(primary)},indent=2)+"\n")
+        (output / 'runner.stdout').write_text(stdout.getvalue())
+        (output / 'runner.stderr').write_text(stderr.getvalue())
+        (output / 'invocation.json').write_text(json.dumps({'execution_origin': 'parent_issued',
+            'binary': str(binary), 'test': CASE, 'family': family['name'], 'exit_status': status,
+            'failure': None if primary is None else type(primary).__name__ + ': ' + str(primary)}, indent=2) + '\n')
     if primary is not None:
         raise primary
-    return subprocess.CompletedProcess(command,process.returncode,stdout,stderr)
+    return subprocess.CompletedProcess([str(binary), '--exact', CASE], status, stdout.getvalue(), stderr.getvalue())
 
 
 def main():
@@ -133,14 +129,15 @@ def main():
         parser.error("output directory must be fresh and empty")
     (output / ".configured-service-refusal-run").mkdir(mode=0o700)
     case_output = output / "expected-refusal"
-    command = [sys.executable, str(options.runner.resolve(strict=True)),
-               str(options.binary.resolve(strict=True)), "--exact", CASE,
-               "--expected-count", "1", "--ignored",
-               "--execution-contract", str(options.execution_contract.resolve(strict=True)),
-               "--timeout", "60", "--output-dir", str(case_output), "--retain-artifacts",
-               "--resource-env", "TIDEPOOL_TEST_BASH", "--resource-env", "TIDEPOOL_TEST_PYTHON",
-               "--resource-env", "TIDEPOOL_TEST_WORKER_FIXTURE"]
-    result = run_refusal_case(command, output)
+    spec = importlib.util.spec_from_file_location('refusal_parent_runtime', options.runner.resolve(strict=True))
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    contract = runner.execution_contract.load_contract(options.execution_contract.resolve(strict=True))
+    family = runner.execution_contract.resolve_family(contract, 'process_helpers')
+    if (family['disposition'] != 'support_process' or family['compiler'] != 'none'
+            or not runner.execution_contract.family_matches(family, CASE)):
+        raise ValueError('refusal child differs from its canonical support family')
+    result = run_refusal_case(runner, options.binary.resolve(strict=True), family, output)
     observation = check_refusal(case_output, result)
     (output / "observations.json").write_text(json.dumps(observation, indent=2) + "\n")
     print(json.dumps(observation, sort_keys=True))

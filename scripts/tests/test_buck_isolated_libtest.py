@@ -3002,6 +3002,90 @@ class IsolatedLibtestTests(unittest.TestCase):
         for name, matches in expected.items():
             self.assertEqual(runner.execution_contract.family_matches(family, name), matches)
 
+    def test_packet_parent_uses_canonical_owned_profile_and_requires_fresh_packet(self):
+        spec = importlib.util.spec_from_file_location('fixture_packet_parent', SCRIPT.with_name('fixture-packet-parent.py'))
+        parent = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(parent)
+        packet = Path(self.tmp.name) / 'packet'
+        packet.mkdir()
+        (packet / 'request.cbor').write_bytes(b'opaque request; the Rust issuer owns its admission')
+        requirement = self.requirement('owned-rooted', resources=sorted(runner.ROOTED_COMPILER_RESOURCES))
+        contract_args = self.contract_arguments(families={'packet_helpers': {**requirement,
+            'disposition': 'support_process', 'members': {'modules': ['module_candidates::fixture_packets::packet_helpers']}}})
+        environment = {'TIDEPOOL_CANDIDATE_FIXTURE_PACKET': str(packet),
+                       'TIDEPOOL_CANDIDATE_FIXTURE_ISSUER': str(self.binary),
+                       'TIDEPOOL_AUTHORED_FIXTURE_CONTRACT': contract_args[1],
+                       'LD_PRELOAD': '/unselected-loader'}
+        test = 'module_candidates::fixture_packets::packet_helpers::authored'
+        with patch.dict(os.environ, environment), patch.object(parent.runner, 'parent_issued_case', return_value=0) as execute:
+            self.assertEqual(parent.main([test]), 0)
+            self.assertNotIn('LD_PRELOAD', os.environ)
+        self.assertEqual(execute.call_args.args, (str(self.binary), test,
+            runner.execution_contract.validate_requirement(requirement), packet / 'authored-producer-run'))
+        (packet / 'completion.cbor').write_bytes(b'old completion')
+        with patch.dict(os.environ, environment), patch.object(parent.runner, 'parent_issued_case') as execute, \
+             self.assertRaisesRegex(ValueError, 'fresh request-bearing packet'):
+            parent.main([test])
+        execute.assert_not_called()
+
+    def test_parent_issued_cancellation_oracle_detects_disabled_process_group_cleanup(self):
+        def gone(pid):
+            try:
+                os.kill(pid, 0)
+                return False
+            except ProcessLookupError:
+                return True
+        outcomes = []
+        for mutate in (False, True):
+            root = Path(self.tmp.name) / ('physical-parent-' + str(mutate))
+            root.mkdir()
+            descendant = root / 'descendant.pid'
+            leader = root / 'leader.pid'
+            binary = root / 'local-support-child'
+            binary.write_text('#!' + sys.executable + '\n' +
+                'import os,pathlib,subprocess,sys,time\n' +
+                f'pathlib.Path({str(leader)!r}).write_text(str(os.getpid()))\n' +
+                'child=subprocess.Popen([sys.executable,"-c","import time;time.sleep(60)"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n' +
+                f'pathlib.Path({str(descendant)!r}).write_text(str(child.pid))\n' +
+                'time.sleep(60)\n')
+            binary.chmod(0o700)
+            launch = ('import importlib.util,sys\n' +
+                f'spec=importlib.util.spec_from_file_location("issued_runtime",{str(SCRIPT)!r})\n' +
+                'runtime=importlib.util.module_from_spec(spec);spec.loader.exec_module(runtime)\n' +
+                ('runtime._kill_group=lambda _pid:None\n' if mutate else '') +
+                f'sys.exit(runtime.parent_issued_case({str(binary)!r},"support_child",{self.requirement()!r},{str(root / "results")!r}))\n')
+            process = subprocess.Popen([sys.executable, '-c', launch], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            child_pid = group_pid = None
+            try:
+                deadline = time.monotonic() + 3
+                while not descendant.exists():
+                    self.assertIsNone(process.poll(), 'issued parent exited before child context')
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.005)
+                child_pid = int(descendant.read_text())
+                group_pid = int(leader.read_text())
+                process.send_signal(signal.SIGTERM)
+                deadline = time.monotonic() + .75
+                while not gone(child_pid) and time.monotonic() < deadline:
+                    time.sleep(.005)
+                outcomes.append(gone(child_pid))
+                if not mutate:
+                    stdout, stderr = process.communicate(timeout=3)
+                    self.assertEqual(process.returncode, 128 + signal.SIGTERM, (stdout, stderr))
+            finally:
+                if group_pid is not None:
+                    try:
+                        os.killpg(group_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if process.poll() is None:
+                    try:
+                        process.communicate(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                process.communicate(timeout=3)
+        self.assertEqual(outcomes, [True, False], 'the cancellation oracle must reject disabled cleanup')
+
     def test_public_support_and_implicit_manual_families_refuse_before_any_child(self):
         for disposition, selected_family in (('support_process', None), ('support_process', 'explicit'),
                                               ('manual_measurement', None)):
