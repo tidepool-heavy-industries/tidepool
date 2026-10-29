@@ -225,6 +225,7 @@ fn binding_id(resident: &PublicationSession, scope: ScopeId, name: &str) -> Sess
 
 #[test]
 fn first_authored_projection_and_public_join_retain_initial_source_families() {
+    use crate::session::{assemble_expression_module, ExpressionLift, TemplateSelector};
     use tidepool_toolchain::declaration_join::ExactModuleIdentity;
 
     assert!(ExactDeclarationContext::empty()
@@ -338,7 +339,7 @@ fn first_authored_projection_and_public_join_retain_initial_source_families() {
         .unwrap();
     resident.state.publish_source_originals(pending).unwrap();
     assert!(
-        super::paired_publication::tip(resident.state.lib(), Generation(0))
+        crate::session::paired_publication::tip(resident.state.lib(), Generation(0))
             .unwrap()
             .is_none()
     );
@@ -364,7 +365,7 @@ fn first_authored_projection_and_public_join_retain_initial_source_families() {
             .all(|family| family.module != "InitialFamilySupport"),
         "the new declaration does not import the retained initial module"
     );
-    let private = super::paired_publication::tip(resident.state.lib(), original)
+    let private = crate::session::paired_publication::tip(resident.state.lib(), original)
         .unwrap()
         .unwrap();
     let retained = private
@@ -406,7 +407,7 @@ fn first_authored_projection_and_public_join_retain_initial_source_families() {
                 .state
                 .restage_declaration_publication(owner.clone(), intent)
                 .unwrap();
-            super::paired_publication::tests::reject_omitted_family(base, family, report)
+            crate::session::paired_publication::tests::reject_omitted_family(base, family, report)
         },
     );
     assert!(matches!(
