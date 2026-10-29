@@ -22,6 +22,7 @@ fn origin() -> OperationId {
 
 fn receipt(index: usize, output: String, dispositions: &[Disposition]) -> WorkbenchItemReceipt {
     WorkbenchItemReceipt {
+        after_tool: None,
         presentation: None,
         index,
         kind: None,

@@ -2649,6 +2649,7 @@ fn current_unit_failure_receipt(
         None => {
             let failure_layer = failure.source.failure_facts().layer;
             failure.receipts.push(WorkbenchItemReceipt {
+                after_tool: None,
                 presentation: None,
                 diagnostics: Vec::new(),
                 index: failed_index,
@@ -11090,6 +11091,7 @@ where
                     workbench_response(
                         WorkbenchRunStatus::Committed,
                         vec![WorkbenchItemReceipt {
+                            after_tool: None,
                             presentation: None,
                             diagnostics: Vec::new(),
                             index: 0,
@@ -11508,6 +11510,7 @@ where
                         };
                         let call = hosted_call.or(cell_call);
                         let mut receipt = WorkbenchItemReceipt {
+                            after_tool: None,
                             presentation: None,
                             diagnostics,
                             index: cursor.index,
@@ -11537,10 +11540,15 @@ where
                                     let frame = after_tool_wait::capture(
                                         handler,
                                         call,
-                                        std::mem::take(&mut receipt.output),
+                                        receipt.output.clone(),
                                         receipt.value.clone(),
                                         self.after_tool.begin(),
                                         cursor.unit.display_budget.explicit,
+                                        after_tool_wait::ResultTarget::capture(
+                                            invocation.as_ref(),
+                                            request.checkpoint_boundary(),
+                                            cursor.index,
+                                        ),
                                     );
                                     let span = tracing::info_span!("after_tool_slot",
                                         slot = %crate::after_tool::AFTER_TOOL_SLOT,
@@ -11599,6 +11607,7 @@ where
                         );
 
                         let mut failure_receipt = WorkbenchItemReceipt {
+                            after_tool: None,
                             presentation: None,
                             diagnostics,
                             index: cursor.index,
@@ -11670,6 +11679,7 @@ where
                             )
                         })?;
                         let mut receipt = WorkbenchItemReceipt {
+                            after_tool: None,
                             presentation: None,
                             diagnostics: Vec::new(),
                             index: cursor.index,
@@ -11799,6 +11809,7 @@ where
                             AcceptedTerminalKind::Cancellation,
                         );
                         let mut receipt = WorkbenchItemReceipt {
+                            after_tool: None,
                             presentation: None,
                             diagnostics: Vec::new(),
                             index: cursor.index,
@@ -11868,6 +11879,7 @@ where
                 .any(|receipt| receipt.index == index)
             {
                 failure.receipts.push(WorkbenchItemReceipt {
+                    after_tool: None,
                     presentation: None,
                     index,
                     kind: None,
@@ -13298,6 +13310,7 @@ where
             Ok(KernelStep::Continue(workbench_response(
                 WorkbenchRunStatus::Committed,
                 vec![WorkbenchItemReceipt {
+                    after_tool: None,
                     presentation: None,
                     index: 0,
                     kind: None,
@@ -15517,6 +15530,7 @@ fn cell_check_rejection(
     let total = checked.map_or(1, |analysis| analysis.len().max(1));
     let mut items = (0..total)
         .map(|index| WorkbenchItemReceipt {
+            after_tool: None,
             presentation: None,
             diagnostics: Vec::new(),
             index,
@@ -15700,6 +15714,7 @@ fn workbench_response(
     let recorded_through = items.last().map_or(0, |item| item.index + 1);
     items.extend((first_not_run.max(recorded_through)..total).map(|index| {
         WorkbenchItemReceipt {
+            after_tool: None,
             presentation: None,
             diagnostics: Vec::new(),
             index,
@@ -16088,6 +16103,7 @@ mod tests {
                 message: "authored error λ".into(),
             };
             let original: Vec<_> = (0..copies).map(|position| WorkbenchItemReceipt {
+                after_tool: None,
                 presentation: None,
                 diagnostics: vec![diagnostic.clone()],
                 index: 1 + position * 3,
@@ -16260,6 +16276,7 @@ mod tests {
     #[test]
     fn failed_checkpoint_cleanup_keeps_original_receipts_and_cancellation() {
         let receipt = WorkbenchItemReceipt {
+            after_tool: None,
             presentation: None,
             diagnostics: Vec::new(),
             index: 2,
@@ -16781,6 +16798,7 @@ mod tests {
             workbench_response(
                 WorkbenchRunStatus::Committed,
                 vec![WorkbenchItemReceipt {
+                    after_tool: None,
                     presentation: None,
                     diagnostics: Vec::new(),
                     failure_layer: None,
@@ -17002,6 +17020,7 @@ mod tests {
         }
         .into();
         let committed = WorkbenchItemReceipt {
+            after_tool: None,
             presentation: None,
             diagnostics: Vec::new(),
             index: 0,
@@ -17022,6 +17041,7 @@ mod tests {
             vec![
                 committed.clone(),
                 WorkbenchItemReceipt {
+                    after_tool: None,
                     presentation: None,
                     diagnostics: Vec::new(),
                     index: 1,
@@ -17120,6 +17140,7 @@ mod tests {
         let response = workbench_response(
             WorkbenchRunStatus::Committed,
             vec![WorkbenchItemReceipt {
+                after_tool: None,
                 presentation: None,
                 diagnostics,
                 index: 0,

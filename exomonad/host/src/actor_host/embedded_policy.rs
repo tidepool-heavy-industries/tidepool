@@ -299,7 +299,11 @@ impl EmbeddedPolicySnapshot {
 
 /// Ordinary model output follows the authored presentation. The exact operation
 /// keeps canonical semantic JSON in Store, independently of this projection.
-fn compact_workbench(mut projected: Value, operation: Value) -> Value {
+fn compact_workbench(
+    mut projected: Value,
+    operation: Value,
+    original: Option<&exomonad_tool::OriginalOperation>,
+) -> Value {
     let successful =
         projected["status"] == "committed" && projected["publication"]["status"] == "published";
     if let Some(fields) = projected.as_object_mut() {
@@ -308,28 +312,60 @@ fn compact_workbench(mut projected: Value, operation: Value) -> Value {
     if let Some(failure) = projected.get_mut("failure").and_then(Value::as_object_mut) {
         failure.insert("retainedEvidence".into(), json!({"owner":"canonical operation output", "inspection":"inspectResult resultRef", "modelTool":true}));
     }
-    if let Some(items) = projected
-        .get_mut("failure")
-        .and_then(|failure| failure.get_mut("items"))
-        .and_then(Value::as_array_mut)
-    {
-        for item in items {
-            if let Some(fields) = item.as_object_mut() {
-                fields.remove("value");
-            }
-        }
+    if let Some(items) = projected.get_mut("items").and_then(Value::as_array_mut) {
+        project_workbench_items(items, "/items", original, successful);
     }
-    for (position, item) in projected
-        .get_mut("items")
+    if let Some(items) = projected
+        .pointer_mut("/failure/items")
         .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .enumerate()
     {
+        project_workbench_items(items, "/failure/items", original, false);
+    }
+    projected["resultRef"] = if operation.get("origin").is_some() {
+        json!({"resultRun":operation["origin"]["run"],"resultActor":operation["origin"]["actor"],
+            "resultIncarnation":operation["origin"]["incarnation"],"resultRequest":operation["request"],"resultCall":operation["call"]})
+    } else {
+        operation
+    };
+    projected
+}
+
+/// Consume derived metadata on the projected copy. Canonical Store receipts keep
+/// their original output, semantic values, effects and hook provenance intact.
+fn project_workbench_items(
+    items: &mut [Value],
+    path: &str,
+    operation: Option<&exomonad_tool::OriginalOperation>,
+    successful: bool,
+) {
+    use tidepool_runtime::session::workbench::{WorkbenchAfterTool, WorkbenchAfterToolAnnotation};
+    for (position, item) in items.iter_mut().enumerate() {
         let Some(fields) = item.as_object_mut() else {
             continue;
         };
         fields.remove("value");
+        if let Some(metadata) = fields.remove("afterTool") {
+            if let Ok(metadata) = serde_json::from_value::<WorkbenchAfterTool>(metadata) {
+                let output = fields.get("output").and_then(Value::as_str).unwrap_or("");
+                let rendered = match metadata.annotation {
+                    WorkbenchAfterToolAnnotation::Annotated { text } => Some(format!(
+                        "{output}\n\n[after-tool] Derived context, not part of the tool's output (spec revision {}):\n{text}", metadata.revision
+                    )),
+                    WorkbenchAfterToolAnnotation::Pruned { text, handle } => {
+                        // The actor authenticated the exact echo. Recheck the locator
+                        // against the canonical envelope before provider presentation.
+                        let expected = json!({"operation": operation, "item": fields.get("index")});
+                        if operation.is_some() && handle == expected.to_string() {
+                            Some(format!("[after-tool] A selection of this result, not the whole of it (spec revision {}). The complete result is retained; use inspectResult with resultRef and item {}.\n{text}", metadata.revision, fields.get("index").unwrap_or(&Value::Null)))
+                        } else { None }
+                    }
+                    WorkbenchAfterToolAnnotation::Abstained { .. } | WorkbenchAfterToolAnnotation::Failed { .. } => None,
+                };
+                if let Some(rendered) = rendered {
+                    fields.insert("output".into(), Value::String(rendered));
+                }
+            }
+        }
         let output = fields
             .get("output")
             .and_then(Value::as_str)
@@ -347,7 +383,7 @@ fn compact_workbench(mut projected: Value, operation: Value) -> Value {
                         if successful && published && in_output {
                             display.insert(
                                 "textSource".into(),
-                                json!(format!("/items/{position}/output")),
+                                json!(format!("{path}/{position}/output")),
                             );
                         } else {
                             display.insert("textOmitted".into(), json!(true));
@@ -357,13 +393,6 @@ fn compact_workbench(mut projected: Value, operation: Value) -> Value {
             }
         }
     }
-    projected["resultRef"] = if operation.get("origin").is_some() {
-        json!({"resultRun":operation["origin"]["run"],"resultActor":operation["origin"]["actor"],
-            "resultIncarnation":operation["origin"]["incarnation"],"resultRequest":operation["request"],"resultCall":operation["call"]})
-    } else {
-        operation
-    };
-    projected
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -498,7 +527,7 @@ pub(super) fn project_retained_result(
     let projected = match native.result {
         NativeBody::Value(body) => body,
         NativeBody::Workbench(body) | NativeBody::Failure(body) => {
-            compact_workbench(body, original.clone())
+            compact_workbench(body, original.clone(), Some(&native.operation))
         }
     };
     if path.is_empty() {
@@ -511,13 +540,13 @@ pub(super) fn project_retained_result(
     // available through inspectResult rather than repeated in their summary.
     match &recorded.terminal {
         TerminalOutcome::Failure(_) | TerminalOutcome::CancellationUnconfirmed(_) => {
-            output = compact_workbench(output, original)
+            output = compact_workbench(output, original, Some(&native.operation))
         }
         TerminalOutcome::CancelledWithReceipt(Err(_)) => {
             let receipt = output
                 .get_mut("receipt")
                 .ok_or("cancelled receipt is missing")?;
-            *receipt = compact_workbench(receipt.take(), original);
+            *receipt = compact_workbench(receipt.take(), original, Some(&native.operation));
         }
         _ => {}
     }
@@ -529,7 +558,11 @@ pub(super) fn project_workbench_model_output(
     response: Value,
     context: &ToolInvocationContext,
 ) -> Result<Value, serde_json::Error> {
-    Ok(compact_workbench(response, serde_json::to_value(context)?))
+    Ok(compact_workbench(
+        response,
+        serde_json::to_value(context)?,
+        context.model_operation(),
+    ))
 }
 
 #[cfg(test)]
@@ -735,6 +768,159 @@ mod tests {
     }
 
     #[test]
+    fn after_tool_projection_keeps_canonical_items_and_consumes_metadata_once() {
+        use harness::{provider::OutputFormat, store::TerminalOutcome};
+        use tidepool_runtime::session::workbench::{
+            WorkbenchAfterTool, WorkbenchAfterToolAnnotation as Annotation,
+        };
+        let operation = native_operation();
+        let original = native_original(&operation).unwrap();
+        let mut response = display_response();
+        let first = response.items[0].clone();
+        response.items.push(first);
+        for (index, receipt) in response.items.iter_mut().enumerate() {
+            receipt.index = index;
+            receipt.value = Some(json!({"canonical": index}));
+            receipt.output = format!("complete original output {index}");
+            receipt.after_tool = Some(WorkbenchAfterTool {
+                ordinal: (index + 70) as u64,
+                revision: "selected-source".into(),
+                provenance: "installation=3".into(),
+                annotation: Annotation::Pruned {
+                    text: format!("selection {index}"),
+                    handle: json!({"operation": original, "item": index}).to_string(),
+                },
+            });
+        }
+        let canonical_body = serde_json::to_value(&response).unwrap();
+        for (terminal, path, failed) in [
+            (TerminalOutcome::Success, "", false),
+            (
+                TerminalOutcome::Failure("failed later".into()),
+                "/result",
+                true,
+            ),
+            (
+                TerminalOutcome::CancellationUnconfirmed("cleanup uncertain".into()),
+                "/result",
+                true,
+            ),
+            (
+                TerminalOutcome::CancelledWithValueReceipt,
+                "/receipt",
+                false,
+            ),
+            (
+                TerminalOutcome::CancelledWithReceipt(Ok(json!({}))),
+                "/receipt",
+                false,
+            ),
+            (
+                TerminalOutcome::CancelledWithReceipt(Err("failed".into())),
+                "/receipt/result",
+                true,
+            ),
+        ] {
+            let mut body = canonical_body.clone();
+            body["failure"] = json!({"items": body["items"]});
+            let encoded = if failed {
+                encode_native_failure(body.clone(), original.clone())
+            } else {
+                encode_native_result(
+                    exomonad_actor::ResidentToolResponse::Workbench(response.clone()),
+                    original.clone(),
+                )
+                .unwrap()
+            };
+            let mut envelope = if path.is_empty() {
+                encoded.clone()
+            } else {
+                json!({})
+            };
+            if path == "/result" {
+                envelope = body.clone();
+                envelope["result"] = encoded;
+            }
+            if path == "/receipt" {
+                envelope["receipt"] = encoded;
+            }
+            if path == "/receipt/result" {
+                envelope["receipt"] = body.clone();
+                envelope["receipt"]["result"] = encoded;
+            }
+            let mut record = native_record(envelope, OutputFormat::NativeReceiptV1);
+            record.terminal = terminal;
+            let canonical = record.item.clone();
+            let projected = project_retained_result(&record, &operation)
+                .unwrap()
+                .unwrap();
+            let projected_path = if path == "/result" {
+                ""
+            } else if path == "/receipt/result" {
+                "/receipt"
+            } else {
+                path
+            };
+            let compact = projected.pointer(projected_path).unwrap();
+            for index in 0..2 {
+                let item = &compact["items"][index];
+                let text = item["output"].as_str().unwrap();
+                assert!(text.contains(&format!("selection {index}")), "{projected}");
+                assert!(!text.contains("complete original"), "{projected}");
+                assert!(item.get("afterTool").is_none());
+                assert!(item.get("value").is_none());
+                assert_eq!(
+                    item["operations"][0]["disposition"],
+                    canonical_body["items"][index]["operations"][0]["disposition"]
+                );
+                if failed {
+                    assert_eq!(compact["failure"]["items"][index]["output"], item["output"]);
+                }
+            }
+            assert_eq!(
+                &compact_workbench(compact.clone(), json!(operation), Some(&original)),
+                compact
+            );
+            assert_eq!(
+                record.item, canonical,
+                "projection must never replace canonical bytes"
+            );
+        }
+        for annotation in [
+            Annotation::Failed {
+                reason: "hook failed".into(),
+            },
+            Annotation::Abstained {
+                reason: "unavailable".into(),
+            },
+            Annotation::Pruned {
+                text: "foreign selection".into(),
+                handle: json!({"operation": original, "item": 999}).to_string(),
+            },
+        ] {
+            let mut response = response.clone();
+            response.items[0].after_tool.as_mut().unwrap().annotation = annotation;
+            let projected = project_retained_result(
+                &native_record(
+                    encode_native_result(
+                        exomonad_actor::ResidentToolResponse::Workbench(response),
+                        original.clone(),
+                    )
+                    .unwrap(),
+                    OutputFormat::NativeReceiptV1,
+                ),
+                &operation,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                projected["items"][0]["output"],
+                "complete original output 0"
+            );
+        }
+    }
+
+    #[test]
     fn marked_depth_refusal_keeps_complete_canonical_bytes() {
         use harness::provider::OutputFormat;
         let operation = native_operation();
@@ -773,6 +959,7 @@ mod tests {
                 bindings: vec!["observed".into()],
             }),
             items: vec![WorkbenchItemReceipt {
+                after_tool: None,
                 presentation: None,
                 index: 0,
                 kind: None,

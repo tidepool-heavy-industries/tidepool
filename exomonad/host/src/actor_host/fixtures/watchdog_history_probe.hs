@@ -6,5 +6,5 @@ import Tidepool.Aeson.Value (Value (Null))
 replicateM_ 7 $ do
   _ <- Watchdog.watchWith Watchdog.coreHeuristics
     (ToolCall "probe" Null)
-    (ToolResult "probe" "toolResult1" 1 Null "current result")
+    (ToolResult "probe" (Just "toolResult1") 1 Null "current result")
   pure ()

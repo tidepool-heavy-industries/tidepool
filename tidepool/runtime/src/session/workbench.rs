@@ -275,9 +275,31 @@ pub enum WorkbenchPresentationOutcome {
     Interrupted,
 }
 
+/// Derived presentation retained beside the canonical tool result. Frontends
+/// consume this metadata only when projecting an already committed receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkbenchAfterTool {
+    pub ordinal: u64,
+    pub revision: String,
+    pub provenance: String,
+    pub annotation: WorkbenchAfterToolAnnotation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum WorkbenchAfterToolAnnotation {
+    Annotated { text: String },
+    Pruned { text: String, handle: String },
+    Abstained { reason: String },
+    Failed { reason: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkbenchItemReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_tool: Option<WorkbenchAfterTool>,
     /// Presentation cannot change the handler's retained semantic settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<WorkbenchPresentationOutcome>,
@@ -1746,6 +1768,7 @@ mod tests {
             status: WorkbenchRunStatus::Replied,
             summary: None,
             items: vec![WorkbenchItemReceipt {
+                after_tool: None,
                 presentation: None,
                 index: 0,
                 kind: None,

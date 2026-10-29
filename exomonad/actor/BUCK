@@ -45,7 +45,6 @@ rust_filegroup(
         "src/fixtures/compiler-world-question.hs": "exomonad/actor/src/fixtures/compiler-world-question.hs",
         "src/fixtures/green-child-parent-return.hs": "exomonad/actor/src/fixtures/green-child-parent-return.hs",
         "src/fixtures/host-json-nested.hs": "exomonad/actor/src/fixtures/host-json-nested.hs",
-        "src/fixtures/host-text-display-reopened.hs": "exomonad/actor/src/fixtures/host-text-display-reopened.hs",
         "src/fixtures/scope-live-result.hs": "exomonad/actor/src/fixtures/scope-live-result.hs",
         "src/fixtures/world-declaration-captured-input.hs": "exomonad/actor/src/fixtures/world-declaration-captured-input.hs",
         "src/fixtures/world-declaration-invoke-after-failure.hs": "exomonad/actor/src/fixtures/world-declaration-invoke-after-failure.hs",
@@ -303,7 +302,6 @@ rust_filegroup(
         "src/fixtures/compiler-world-question.hs": "exomonad/actor/src/fixtures/compiler-world-question.hs",
         "src/fixtures/green-child-parent-return.hs": "exomonad/actor/src/fixtures/green-child-parent-return.hs",
         "src/fixtures/host-json-nested.hs": "exomonad/actor/src/fixtures/host-json-nested.hs",
-        "src/fixtures/host-text-display-reopened.hs": "exomonad/actor/src/fixtures/host-text-display-reopened.hs",
         "src/fixtures/scope-live-result.hs": "exomonad/actor/src/fixtures/scope-live-result.hs",
         "src/fixtures/world-declaration-captured-input.hs": "exomonad/actor/src/fixtures/world-declaration-captured-input.hs",
         "src/fixtures/world-declaration-invoke-after-failure.hs": "exomonad/actor/src/fixtures/world-declaration-invoke-after-failure.hs",
@@ -1069,15 +1067,15 @@ tidepool_rust_test_cases(
     name = "actor_host_mount_controls",
     binary = ":exomonad_actor_unit_tests",
     exact_tests = [
-        "resident_workbench::request_tests::typed_host_mount_carriers_compile_and_bind",
-        "resident_workbench::request_tests::text_carrier_split_compile_then_install_publishes_the_binding",
+        "resident_workbench::request_tests::json_host_input_preserves_nested_payload",
+        "resident_workbench::request_tests::json_carrier_split_compile_then_install_publishes_the_binding",
     ],
     expected_count = 2,
     ignored = False,
     jobs = 1,
     timeout = 600,
     test_rule_timeout_ms = 1260000,
-    case_compiler_modes = {"resident_workbench::request_tests::typed_host_mount_carriers_compile_and_bind": "owned-resident", "resident_workbench::request_tests::text_carrier_split_compile_then_install_publishes_the_binding": "owned-resident"},
+    case_compiler_modes = {"resident_workbench::request_tests::json_host_input_preserves_nested_payload": "owned-resident", "resident_workbench::request_tests::json_carrier_split_compile_then_install_publishes_the_binding": "owned-resident"},
     env = {
         "TIDEPOOL_KEEP_TEST_LOGS": "1",
     },
@@ -1744,9 +1742,9 @@ tidepool_rust_test_cases(
     exact_tests = [
         "resident_workbench::request_tests::abandoned_visible_host_mount_repairs_private_world_and_allows_publication",
         "resident_workbench::request_tests::hidden_private_input_retires_then_allows_publication",
-        "resident_workbench::request_tests::host_only_private_execution_publishes_its_exact_retained_text",
+        "resident_workbench::request_tests::host_only_private_execution_publishes_its_exact_retained_json",
         "resident_workbench::request_tests::successful_private_cell_publishes_declarations_and_accepted_host_writes_only",
-        "resident_workbench::request_tests::tool_result_mounts_retain_original_checked_interfaces",
+        "resident_workbench::request_tests::json_carrier_split_compile_then_install_publishes_the_binding",
         "resident_workbench::request_tests::two_abandoned_visible_host_mounts_retire_before_publication",
         "resident_workbench::request_tests::two_abandoned_visible_host_mounts_retire_in_reverse_order",
         "resident_workbench::request_tests::declaration_only_history_publishes_real_progress_for_a_fresh_cell",
@@ -1761,7 +1759,7 @@ tidepool_rust_test_cases(
     jobs = 1,
     timeout = 600,
     test_rule_timeout_ms = 8460000,
-    case_compiler_modes = {"resident_workbench::request_tests::abandoned_visible_host_mount_repairs_private_world_and_allows_publication": "owned-resident", "resident_workbench::request_tests::hidden_private_input_retires_then_allows_publication": "owned-resident", "resident_workbench::request_tests::host_only_private_execution_publishes_its_exact_retained_text": "owned-resident", "resident_workbench::request_tests::successful_private_cell_publishes_declarations_and_accepted_host_writes_only": "owned-resident", "resident_workbench::request_tests::tool_result_mounts_retain_original_checked_interfaces": "owned-resident", "resident_workbench::request_tests::two_abandoned_visible_host_mounts_retire_before_publication": "owned-resident", "resident_workbench::request_tests::two_abandoned_visible_host_mounts_retire_in_reverse_order": "owned-resident", "resident_workbench::request_tests::declaration_only_history_publishes_real_progress_for_a_fresh_cell": "owned-resident", "resident_workbench::request_tests::empty_import_only_history_has_an_explicit_terminal_transition": "owned-resident", "resident_workbench::request_tests::failed_later_item_keeps_its_private_progress_unpublished": "owned-resident", "resident_workbench::request_tests::distinct_private_programs_compose_before_publication_and_real_readmission": "owned-resident", "resident_workbench::request_tests::private_freeze_between_items_refuses_without_sealing_the_running_program": "owned-resident", "resident_workbench::request_tests::unchanged_private_world_preserves_later_public_source_selection": "owned-resident", "resident_workbench::request_tests::disjoint_private_world_edit_preserves_later_public_source_selection": "owned-resident"},
+    case_compiler_modes = {"resident_workbench::request_tests::abandoned_visible_host_mount_repairs_private_world_and_allows_publication": "owned-resident", "resident_workbench::request_tests::hidden_private_input_retires_then_allows_publication": "owned-resident", "resident_workbench::request_tests::host_only_private_execution_publishes_its_exact_retained_json": "owned-resident", "resident_workbench::request_tests::successful_private_cell_publishes_declarations_and_accepted_host_writes_only": "owned-resident", "resident_workbench::request_tests::json_carrier_split_compile_then_install_publishes_the_binding": "owned-resident", "resident_workbench::request_tests::two_abandoned_visible_host_mounts_retire_before_publication": "owned-resident", "resident_workbench::request_tests::two_abandoned_visible_host_mounts_retire_in_reverse_order": "owned-resident", "resident_workbench::request_tests::declaration_only_history_publishes_real_progress_for_a_fresh_cell": "owned-resident", "resident_workbench::request_tests::empty_import_only_history_has_an_explicit_terminal_transition": "owned-resident", "resident_workbench::request_tests::failed_later_item_keeps_its_private_progress_unpublished": "owned-resident", "resident_workbench::request_tests::distinct_private_programs_compose_before_publication_and_real_readmission": "owned-resident", "resident_workbench::request_tests::private_freeze_between_items_refuses_without_sealing_the_running_program": "owned-resident", "resident_workbench::request_tests::unchanged_private_world_preserves_later_public_source_selection": "owned-resident", "resident_workbench::request_tests::disjoint_private_world_edit_preserves_later_public_source_selection": "owned-resident"},
     env = {
         "TIDEPOOL_KEEP_TEST_LOGS": "1",
     },
@@ -2123,7 +2121,6 @@ filegroup(
         "exomonad/actor/src/fixtures/compiler-world-question.hs": "src/fixtures/compiler-world-question.hs",
         "exomonad/actor/src/fixtures/green-child-parent-return.hs": "src/fixtures/green-child-parent-return.hs",
         "exomonad/actor/src/fixtures/host-json-nested.hs": "src/fixtures/host-json-nested.hs",
-        "exomonad/actor/src/fixtures/host-text-display-reopened.hs": "src/fixtures/host-text-display-reopened.hs",
         "exomonad/actor/src/fixtures/scope-live-result.hs": "src/fixtures/scope-live-result.hs",
         "exomonad/actor/src/fixtures/world-declaration-captured-input.hs": "src/fixtures/world-declaration-captured-input.hs",
         "exomonad/actor/src/fixtures/world-declaration-invoke-after-failure.hs": "src/fixtures/world-declaration-invoke-after-failure.hs",
@@ -2447,27 +2444,6 @@ export_file(
     name = "haskell_test_fixture_7372632f66697874757265732f686f73742d6a736f6e2d72657461696e65642e6873",
     src = "src/fixtures/host-json-retained.hs",
     out = "host-json-retained.hs",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "haskell_test_fixture_7372632f66697874757265732f686f73742d746578742d646973706c61792d72656f70656e65642e6873",
-    src = "src/fixtures/host-text-display-reopened.hs",
-    out = "host-text-display-reopened.hs",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "haskell_test_fixture_7372632f66697874757265732f686f73742d746578742d66697273742e6873",
-    src = "src/fixtures/host-text-first.hs",
-    out = "host-text-first.hs",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "haskell_test_fixture_7372632f66697874757265732f686f73742d746578742d72657461696e65642e6873",
-    src = "src/fixtures/host-text-retained.hs",
-    out = "host-text-retained.hs",
     visibility = ["PUBLIC"],
 )
 

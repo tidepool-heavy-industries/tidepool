@@ -5554,35 +5554,30 @@ impl ResidentMachineMeasurement {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum HostCarrierKind {
     Json,
-    Text,
 }
 
 impl HostCarrierKind {
     fn host_binding_type(self) -> HostBindingType {
         match self {
             HostCarrierKind::Json => HostBindingType::JSON_VALUE,
-            HostCarrierKind::Text => HostBindingType::TEXT,
         }
     }
 
     fn type_name(self) -> &'static str {
         match self {
             HostCarrierKind::Json => JSON_INPUT_TYPE_NAME,
-            HostCarrierKind::Text => TEXT_BINDING_TYPE_NAME,
         }
     }
 
     fn anchor(self) -> &'static str {
         match self {
             HostCarrierKind::Json => JSON_INPUT_ANCHOR,
-            HostCarrierKind::Text => TEXT_BINDING_ANCHOR,
         }
     }
 
     fn imports(self) -> SourceImports {
         match self {
             HostCarrierKind::Json => json_input_carrier_imports(),
-            HostCarrierKind::Text => text_binding_carrier_imports(),
         }
     }
 }
@@ -6432,7 +6427,6 @@ pub struct ResidentActorWorkbench<H, O> {
 
 enum OwnedHostPayload {
     Json(serde_json::Value),
-    Text(String),
 }
 
 /// Live execution state for one workbench item that suspended on an actor
@@ -10700,32 +10694,6 @@ where
             .await
     }
 
-    /// Bind one tool result under the handle the slot was shown, so a pruned
-    /// view keeps the whole of what it selected from addressable.
-    ///
-    /// A value the model may want back belongs in the lexical environment it
-    /// already computes in. The handle is chosen before the slot runs, and
-    /// defined only when the slot actually prunes.
-    pub(crate) async fn bind_tool_result(
-        &self,
-        context: crate::ActorSessionContext,
-        binding: String,
-        result: String,
-    ) -> Result<RetainedHostBinding, ResidentActorWorkbenchError> {
-        let (carrier, dependencies) = self
-            .prepare_host_input(context.clone(), HostCarrierKind::Text, Some(binding))
-            .await?;
-        let mounted = self
-            .mount_prepared_host_input(context, carrier, OwnedHostPayload::Text(result), false)
-            .await?;
-        let name = mounted.mounted_input().name.clone();
-        drop(dependencies);
-        Ok(RetainedHostBinding {
-            name,
-            mounted: Some(mounted),
-        })
-    }
-
     /// Commit the original input through a fresh thin interface, then prepare
     /// its pure display against the original executable owners.
     #[tracing::instrument(target = "exomonad_actor::workbench_phase", name = "activation_input_prepare", skip_all, fields(actor = %context.actor, source_request = tracing::field::Empty, parent_actor = tracing::field::Empty, parent_execution = tracing::field::Empty, parent_attempt = tracing::field::Empty))]
@@ -11282,7 +11250,6 @@ where
                     .to_path_buf();
                 let host_payload = match &payload {
                     OwnedHostPayload::Json(value) => HostPayload::Json(value),
-                    OwnedHostPayload::Text(value) => HostPayload::Text(value),
                 };
                 let mount = match private.as_ref() {
                     Some(execution) if hidden => {
@@ -17678,19 +17645,6 @@ fn json_input_carrier_imports() -> SourceImports {
 const JSON_INPUT_TYPE_NAME: &str = "TidepoolHostJson.Value";
 const JSON_INPUT_ANCHOR: &str = "object [\"anchor\" .= toJSON [TidepoolHostJson.String \"\", TidepoolHostJson.Number (TidepoolHostJson.scientific 0 0), TidepoolHostJson.Bool True, TidepoolHostJson.Null]]";
 
-/// Fixed Text imports and nominal anchor used by the checked host issuer.
-fn text_binding_carrier_imports() -> SourceImports {
-    SourceImports::from_specs([
-        "qualified Data.Text as TidepoolHostText",
-        "qualified Data.Text.Internal as TidepoolHostTextInternal",
-        "qualified GHC.Exts as TidepoolHostExts",
-        "qualified Tidepool.Aeson as TidepoolHostJson",
-    ])
-}
-
-const TEXT_BINDING_TYPE_NAME: &str = "TidepoolHostText.Text";
-const TEXT_BINDING_ANCHOR: &str = "case TidepoolHostExts.noinline (TidepoolHostText.pack \"\") of TidepoolHostTextInternal.Text bytes offset length -> TidepoolHostTextInternal.Text bytes offset length";
-
 /// The verdict for a generated pattern bind.  The compiler owns each name's
 /// stable identity and type; Rust supplies only the fixed tuple shape that it
 /// just generated.
@@ -18707,7 +18661,7 @@ pub(crate) mod request_tests {
                     let (workbench, context, _workbench_cleanup) = residency_frontend(&fixture,
                         !matches!(branch, HostResidencyBranch::ColdOrdinary)).await;
                     if matches!(branch, HostResidencyBranch::Reused) {
-                        drop(workbench.prepare_host_input(context.clone(), HostCarrierKind::Text,
+                        drop(workbench.prepare_host_input(context.clone(), HostCarrierKind::Json,
                             Some("residencyWarmup".into())).await.unwrap());
                     }
                     let baseline = observed_external_work(&fixture, &context);
@@ -18718,7 +18672,7 @@ pub(crate) mod request_tests {
                     let operation_probe = probe.clone();
                     let operation = tokio::spawn(async move {
                         scope.scope(PROBE.scope(operation_probe, async move {
-                            workbench.prepare_host_input(operation_context, HostCarrierKind::Text,
+                            workbench.prepare_host_input(operation_context, HostCarrierKind::Json,
                                 Some("residencyCarrier".into())).await
                         })).await
                     });
@@ -18843,7 +18797,7 @@ pub(crate) mod request_tests {
                                     workbench.compilation_authority.clone().unwrap(),
                                     workbench.private_execution.clone().unwrap(), None).await
                                     .map(|(check, prepared)| ResidencyPrepared::Private(check, prepared)),
-                                None => workbench.prepare_host_input(operation_context, HostCarrierKind::Text,
+                                None => workbench.prepare_host_input(operation_context, HostCarrierKind::Json,
                                     Some("gapCarrier".into())).await
                                     .map(|(carrier, dependencies)| ResidencyPrepared::Host(carrier, dependencies)),
                             }
@@ -18878,29 +18832,20 @@ pub(crate) mod request_tests {
     }
 
     #[tokio::test]
-    async fn typed_host_mount_carriers_compile_and_bind() {
+    async fn json_host_input_preserves_nested_payload() {
         with_test_compiler_owner(|preparation_client| async move {
-            let fixture = RootedWorldInputTest::with_source_files(
-                preparation_client,
-                0,
-                &[],
-                &["qualified Data.Text as TidepoolHostText"],
-            ).await;
+            let fixture = RootedWorldInputTest::new(preparation_client, 0).await;
             let (workbench, context, _workbench_cleanup) = fixture
                 .private_with_input(Some(serde_json::json!({
                     "nested": [true, null, {"long": "x".repeat(16 * 1024)}]
                 })))
                 .await;
-            workbench.execute_cell_for_test(context.clone(),
-                include_str!("fixtures/host-json-nested.hs"))
-                .await.expect("whole-cell execution sees the original nested JSON request input");
-            workbench.bind_tool_result(context.clone(), "tool_result".into(), "tool output".into())
-                .await.expect("Text carrier mounts after JSON execution")
-                .accept().unwrap();
-            workbench.execute_cell_for_test(context,
-                "textSeen <- pure (if tool_result == TidepoolHostText.pack \"tool output\" then () else error \"unexpected mounted text\")")
-                .await.expect("whole-cell execution reads the accepted Text carrier");
-        }).await
+            workbench
+                .execute_cell_for_test(context, include_str!("fixtures/host-json-nested.hs"))
+                .await
+                .expect("whole-cell execution reads the original nested JSON payload");
+        })
+        .await
     }
 
     #[tokio::test]
@@ -18921,10 +18866,10 @@ pub(crate) mod request_tests {
                 .with_compilation_authority(authority);
             assert!(workbench.private_execution().is_none());
             let mut accepted = workbench
-                .bind_tool_result(
+                .bind_json_for_test(
                     context.clone(),
-                    "acceptedPublicHost".into(),
-                    "retained text".into(),
+                    Some("acceptedPublicHost".into()),
+                    serde_json::json!("retained text"),
                 )
                 .await
                 .expect("the production public mount issues its original custody");
@@ -18958,10 +18903,10 @@ pub(crate) mod request_tests {
                 .await;
 
             let abandoned = workbench
-                .bind_tool_result(
+                .bind_json_for_test(
                     context.clone(),
-                    "abandonedPublicHost".into(),
-                    "unused text".into(),
+                    Some("abandonedPublicHost".into()),
+                    serde_json::json!("unused text"),
                 )
                 .await
                 .expect("a second public mount retains independent abandonment custody");
@@ -18988,7 +18933,7 @@ pub(crate) mod request_tests {
     /// Preparing a checked carrier off-checkout preserves the captured view
     /// until its actual private owner installs the payload.
     #[tokio::test]
-    async fn text_carrier_split_compile_then_install_publishes_the_binding() {
+    async fn json_carrier_split_compile_then_install_publishes_the_binding() {
         with_test_compiler_owner(|preparation| async move {
             let (machines, public, source, _root) = actor_registry_fixture();
             let workbench =
@@ -19005,11 +18950,11 @@ pub(crate) mod request_tests {
             let (carrier, dependencies) = workbench
                 .prepare_host_input(
                     context.clone(),
-                    HostCarrierKind::Text,
+                    HostCarrierKind::Json,
                     Some("text_binding".into()),
                 )
                 .await
-                .expect("checked Text carrier compiles off-checkout");
+                .expect("checked JSON carrier compiles off-checkout");
             let fresh_view = workbench
                 .access
                 .with_machine(context.clone(), |session, context, source| {
@@ -19025,11 +18970,11 @@ pub(crate) mod request_tests {
                 .mount_prepared_host_input(
                     context.clone(),
                     carrier,
-                    OwnedHostPayload::Text("text payload".into()),
+                    OwnedHostPayload::Json(serde_json::json!("text payload")),
                     false,
                 )
                 .await
-                .expect("checked Text carrier installs after revalidation");
+                .expect("checked JSON carrier installs after revalidation");
             mounted.keep_binding().unwrap();
             drop(dependencies);
             workbench
@@ -19066,16 +19011,16 @@ pub(crate) mod request_tests {
             let (carrier, dependencies) = workbench
                 .prepare_host_input(
                     context.clone(),
-                    HostCarrierKind::Text,
+                    HostCarrierKind::Json,
                     Some("text_binding".into()),
                 )
                 .await
-                .expect("checked Text carrier compiles off-checkout");
+                .expect("checked JSON carrier compiles off-checkout");
             workbench
-                .bind_tool_result(
+                .bind_json_for_test(
                     context.clone(),
-                    "interloper".into(),
-                    "interloper text".into(),
+                    Some("interloper".into()),
+                    serde_json::json!("interloper text"),
                 )
                 .await
                 .expect("interloping checked carrier mounts")
@@ -19100,7 +19045,7 @@ pub(crate) mod request_tests {
             let (retry, dependencies) = workbench
                 .prepare_host_input(
                     context.clone(),
-                    HostCarrierKind::Text,
+                    HostCarrierKind::Json,
                     Some("text_binding2".into()),
                 )
                 .await
@@ -19109,7 +19054,7 @@ pub(crate) mod request_tests {
                 .mount_prepared_host_input(
                     context.clone(),
                     retry,
-                    OwnedHostPayload::Text("retry text payload".into()),
+                    OwnedHostPayload::Json(serde_json::json!("retry text payload")),
                     false,
                 )
                 .await
@@ -19694,152 +19639,6 @@ pub(crate) mod request_tests {
     }
 
     #[tokio::test]
-    async fn tool_result_mounts_retain_original_checked_interfaces() {
-        with_test_compiler_owner(
-            tool_result_mounts_retain_original_checked_interfaces_with_preparation_client,
-        )
-        .await
-    }
-
-    async fn tool_result_mounts_retain_original_checked_interfaces_with_preparation_client(
-        preparation_client: crate::CompilerPreparationClient,
-    ) {
-        with_test_compiler_owner(|_| {
-            tool_result_mounts_retain_original_checked_interfaces_with_compiler_owner(
-                preparation_client.clone(),
-            )
-        })
-        .await;
-    }
-
-    async fn tool_result_mounts_retain_original_checked_interfaces_with_compiler_owner(
-        preparation_client: crate::CompilerPreparationClient,
-    ) {
-        use tidepool_runtime::session::turn::HostBindingAuthority;
-        let (machines, mut public, mut source, _root) = actor_registry_fixture();
-        source
-            .workbench_imports
-            .extend_text("qualified Tidepool.Inspection.Display as PriorDisplay");
-        let (captured, source_owner) =
-            world_query_test_source_files_with_support(&[], &source.base_include);
-        public.source_layer = crate::ActorSourceRoots::Complete(captured.clone());
-        let workbench = ResidentActorWorkbench::new(
-            machines,
-            (source).bind_preparation(preparation_client.clone()),
-            None,
-        );
-        let (workbench, context, _workbench_cleanup) = workbench
-            .admit_private_cell_with_source_for_test(
-                public.clone(),
-                captured.clone(),
-                source_owner.clone(),
-            )
-            .await;
-        workbench
-            .bind_tool_result(context.clone(), "tool_one".into(), "output one".into())
-            .await
-            .expect("first checked Text binding")
-            .accept()
-            .unwrap();
-        let original = workbench
-            .host_binding_identity_for_test(context.clone(), "tool_one")
-            .await;
-        workbench
-            .execute_cell_for_test(
-                context.clone(),
-                &tidepool_testing::fixture_source("exomonad/actor/src/fixtures/host-text-first.hs"),
-            )
-            .await
-            .unwrap();
-        workbench
-            .execute_cell_for_test(context.clone(), "data Text = SourceText Bool")
-            .await
-            .unwrap();
-        let before_second_text = tidepool_extract_cmd::extract_spawn_count();
-        let before_second_interface =
-            tidepool_toolchain::artifacts::host_binding_interface_request_count();
-        let (carrier, dependencies) = workbench
-            .prepare_host_input(
-                context.clone(),
-                HostCarrierKind::Text,
-                Some("tool_two".into()),
-            )
-            .await
-            .expect("retained context still admits the original checked Text type");
-        assert_eq!(
-            tidepool_extract_cmd::extract_spawn_count(),
-            before_second_text + 1
-        );
-        assert_eq!(
-            tidepool_toolchain::artifacts::host_binding_interface_request_count(),
-            before_second_interface + 1
-        );
-        let binder = carrier.binding().unwrap();
-        assert_eq!(binder.host_authority, Some(HostBindingAuthority::Text));
-        assert_ne!(
-            tidepool_repr::SessionVarId::from_extract(binder.var_id),
-            original.0
-        );
-        let carrier = workbench
-            .refuse_host_payload_for_test(context.clone(), carrier)
-            .await;
-        let mounted = workbench
-            .mount_prepared_host_input(
-                context.clone(),
-                carrier,
-                OwnedHostPayload::Text("output two".into()),
-                false,
-            )
-            .await
-            .unwrap();
-        RetainedHostBinding {
-            name: mounted.mounted_input().name.clone(),
-            mounted: Some(mounted),
-        }
-        .accept()
-        .unwrap();
-        drop(dependencies);
-        workbench
-            .execute_cell_for_test(
-                context.clone(),
-                &tidepool_testing::fixture_source(
-                    "exomonad/actor/src/fixtures/host-text-retained.hs",
-                ),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            workbench
-                .host_binding_identity_for_test(context.clone(), "tool_one")
-                .await,
-            original
-        );
-        workbench
-            .publish_completed_cell_for_test(context)
-            .await
-            .unwrap();
-        assert_eq!(
-            workbench
-                .host_binding_identity_for_test(public.clone(), "tool_one")
-                .await,
-            original
-        );
-        let (workbench, fresh, _workbench_cleanup) = workbench
-            .admit_private_cell_with_source_for_test(public, captured, source_owner)
-            .await;
-        workbench
-            .execute_cell_for_test(
-                fresh,
-                &format!(
-                    "freshText <- pure tool_two\nfreshMatch <- pure (tool_one == \"output one\")\n{}",
-                    include_str!("fixtures/host-text-display-reopened.hs"),
-                ),
-            )
-            .await
-            .expect("fresh private execution reads both published retained Text values");
-    }
-
-    #[tokio::test]
     async fn successful_private_cell_publishes_declarations_and_accepted_host_writes_only() {
         with_test_compiler_owner(|preparation_client| successful_private_cell_publishes_declarations_and_accepted_host_writes_only_with_compiler_owner(preparation_client.clone(), )).await
     }
@@ -20017,7 +19816,7 @@ pub(crate) mod request_tests {
     }
 
     #[tokio::test]
-    async fn host_only_private_execution_publishes_its_exact_retained_text() {
+    async fn host_only_private_execution_publishes_its_exact_retained_json() {
         with_test_compiler_owner(|preparation_client| async move {
             let (machines, mut public, source, _root) = actor_registry_fixture();
             let (captured, source_owner) =
@@ -20036,9 +19835,13 @@ pub(crate) mod request_tests {
                 )
                 .await;
             let retained = workbench
-                .bind_tool_result(private.clone(), "hostOnly".into(), "host only".into())
+                .bind_json_for_test(
+                    private.clone(),
+                    Some("hostOnly".into()),
+                    serde_json::json!("host only"),
+                )
                 .await
-                .expect("mount the retained Text through its production carrier")
+                .expect("mount the retained JSON through its production carrier")
                 .accept()
                 .unwrap();
             let execution = workbench.private_execution.as_ref().unwrap().clone();
@@ -20063,7 +19866,7 @@ pub(crate) mod request_tests {
             workbench
                 .execute_cell_for_test(fresh, &format!("freshHost <- pure {retained}"))
                 .await
-                .expect("fresh World reads the published host-only Text binding");
+                .expect("fresh World reads the published host-only JSON binding");
             assert_eq!(
                 workbench
                     .host_binding_identity_for_test(public_for_read, &retained,)
@@ -20090,7 +19893,11 @@ pub(crate) mod request_tests {
                 .admit_private_cell_with_source_for_test(public.clone(), captured, source_owner)
                 .await;
             let abandoned = workbench
-                .bind_tool_result(private.clone(), "abandonedHost".into(), "unused".into())
+                .bind_json_for_test(
+                    private.clone(),
+                    Some("abandonedHost".into()),
+                    serde_json::json!("unused"),
+                )
                 .await
                 .unwrap();
             let abandoned_name = abandoned.name().to_owned();
@@ -20297,11 +20104,19 @@ pub(crate) mod request_tests {
             .admit_private_cell_with_source_for_test(public.clone(), captured, source_owner)
             .await;
         let first = workbench
-            .bind_tool_result(private.clone(), "abandonOne".into(), "one".into())
+            .bind_json_for_test(
+                private.clone(),
+                Some("abandonOne".into()),
+                serde_json::json!("one"),
+            )
             .await
             .unwrap();
         let second = workbench
-            .bind_tool_result(private.clone(), "abandonTwo".into(), "two".into())
+            .bind_json_for_test(
+                private.clone(),
+                Some("abandonTwo".into()),
+                serde_json::json!("two"),
+            )
             .await
             .unwrap();
         let names = [first.name().to_owned(), second.name().to_owned()];
@@ -21007,10 +20822,10 @@ pub(crate) mod request_tests {
                 "stale control starts with genuine native preparation"
             );
             workbench
-                .bind_tool_result(
+                .bind_json_for_test(
                     context.clone(),
-                    "interloper".into(),
-                    "interloper text".into(),
+                    Some("interloper".into()),
+                    serde_json::json!("interloper text"),
                 )
                 .await
                 .unwrap()
@@ -33043,7 +32858,11 @@ let execution = Arc::new(execution);
             .await
             .unwrap();
         workbench
-            .bind_tool_result(private.clone(), "outstanding".into(), "still here".into())
+            .bind_json_for_test(
+                private.clone(),
+                Some("outstanding".into()),
+                serde_json::json!("still here"),
+            )
             .await
             .unwrap()
             .accept()
@@ -33245,7 +33064,11 @@ let execution = Arc::new(execution);
             let runner = workbench_runner_for_test(&workbench);
             let id = context.placement.session;
             let first = workbench
-                .bind_tool_result(context.clone(), "beforeRetirement".into(), "first".into())
+                .bind_json_for_test(
+                    context.clone(),
+                    Some("beforeRetirement".into()),
+                    serde_json::json!("first"),
+                )
                 .await
                 .unwrap();
             let first_name = first.name().to_owned();
@@ -33272,7 +33095,11 @@ let execution = Arc::new(execution);
             );
 
             let input = workbench
-                .bind_tool_result(context.clone(), "duringRetirement".into(), "second".into())
+                .bind_json_for_test(
+                    context.clone(),
+                    Some("duringRetirement".into()),
+                    serde_json::json!("second"),
+                )
                 .await
                 .unwrap();
             assert!(matches!(

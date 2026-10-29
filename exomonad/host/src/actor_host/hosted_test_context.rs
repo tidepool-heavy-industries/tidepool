@@ -2263,6 +2263,7 @@ pub(super) fn committed_display_response_fixture(text: &str) -> serde_json::Valu
         total: 1,
         publication: None,
         items: vec![WorkbenchItemReceipt {
+            after_tool: None,
             presentation: None,
             index: 0,
             kind: None,

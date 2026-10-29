@@ -350,6 +350,7 @@ mod tests {
 
     fn receipt(operation: &WorkbenchExecutionId) -> WorkbenchItemReceipt {
         WorkbenchItemReceipt {
+            after_tool: None,
             presentation: None,
             index: 0,
             kind: None,

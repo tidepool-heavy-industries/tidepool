@@ -128,7 +128,7 @@ noted call result
 const ANNOTATES: &str = "pure (Annotated (T.pack \"asked about this topic twice before\"))";
 
 /// A selection, and the handle the whole of it stays addressable under.
-const PRUNES: &str = "pure (Pruned (T.pack \"the line that mattered\") (toolResultHandle result))";
+const PRUNES: &str = "pure (maybe (Abstained (T.pack \"result is unavailable\")) (Pruned (T.pack \"the line that mattered\")) (toolResultHandle result))";
 
 /// A deliberate non-decision. Silent to the model.
 const ABSTAINS: &str = "pure (Abstained (T.pack \"the result is already minimal\"))";
@@ -959,11 +959,10 @@ async fn a_child_checkout_spec_edit_cannot_replace_the_run_spec() {
 // The after-tool slot, applied at the tool-result boundary.
 // ---------------------------------------------------------------------------
 
-/// Derived context reaches the model beside the tool's own output, said to be
-/// derived and naming the revision the slot was compiled from. The tool's
-/// answer is still there in full: the slot annotated, it did not rewrite.
+/// A direct call retains derived metadata separately from its original output.
+/// Hosted provider delivery applies that metadata after canonical settlement.
 #[tokio::test]
-async fn an_annotation_reaches_the_model_as_derived_context_beside_the_output() {
+async fn an_annotation_is_retained_beside_the_canonical_output() {
     let campaign = start_with_slot("keptwhole", ANNOTATES).await;
     campaign
         .run_scenario(|campaign| {
@@ -973,59 +972,43 @@ async fn an_annotation_reaches_the_model_as_derived_context_beside_the_output() 
 
                 let result = probe(policy).await;
                 assert!(result.contains("keptwhole"), "{result}");
-                assert!(
-                    result.contains("Derived context, not part of the tool's output"),
-                    "{result}"
+                let receipt: serde_json::Value = serde_json::from_str(&result).unwrap();
+                assert_eq!(receipt["items"][0]["output"], "keptwhole");
+                assert_eq!(
+                    receipt["items"][0]["afterTool"]["annotation"]["kind"],
+                    "annotated"
                 );
                 assert!(
                     result.contains("asked about this topic twice before"),
                     "{result}"
                 );
-                assert!(result.contains("spec revision"), "{result}");
+                assert!(!receipt["items"][0]["afterTool"]["revision"]
+                    .as_str()
+                    .unwrap()
+                    .is_empty());
             })
         })
         .await;
 }
 
-/// A pruned view says it is a selection, and the whole result stays
-/// addressable: the handle the slot was shown is an ordinary binding a later
-/// cell evaluates.
+/// A direct call has no canonical hosted operation and cannot issue a locator.
 #[tokio::test]
-async fn a_pruned_result_says_it_is_a_selection_and_its_handle_answers_the_whole() {
+async fn an_unbound_result_runs_the_hook_without_issuing_a_hidden_binding() {
     let campaign = start_with_slot("keptwhole", PRUNES).await;
     campaign
         .run_scenario(|campaign| {
             Box::pin(async move {
-                let policy = campaign.root_installation.policy.clone();
-                let policy = policy.as_ref();
-
-                let result = probe(policy).await;
-                assert!(
-                    result.contains("A selection of this result, not the whole of it"),
-                    "{result}"
-                );
-                assert!(result.contains("the line that mattered"), "{result}");
-                assert!(result.contains("toolResult1"), "{result}");
-
-                // The handle is a binding in the same lexical scope the model's own cells
-                // run in, so the whole result is one cell away.
-                let store =
-                    super::display_output::open_run_store(campaign.session_root.path()).unwrap();
-                let policy = campaign.root_installation.policy.clone();
-                let cell = campaign
-                    .drive_actor_output(
-                        &store,
-                        dispatch_haskell_script(
-                            policy.as_ref(),
-                            "display (toolResult1 == \"keptwhole\")",
-                        ),
-                    )
-                    .await;
+                let result = probe(campaign.root_installation.policy.as_ref()).await;
+                let response: serde_json::Value = serde_json::from_str(&result).unwrap();
+                assert_eq!(response["items"][0]["output"], "keptwhole");
                 assert_eq!(
-                    super::test_campaign::committed_display_text(&cell),
-                    "True",
-                    "{cell}"
+                    response["items"][0]["afterTool"]["annotation"]["kind"],
+                    "abstained"
                 );
+                assert!(!result.contains("toolResult1"), "{result}");
+                assert!(response.get("resultRef").is_none());
+                let status = status(campaign.root_installation.policy.as_ref()).await;
+                assert!(status.contains("result is unavailable"), "{status}");
             })
         })
         .await;
@@ -1046,7 +1029,11 @@ async fn an_abstention_delivers_the_original_and_appears_only_in_the_receipt() {
                 let result = probe(policy).await;
                 assert!(result.contains("keptwhole"), "{result}");
                 assert!(!result.contains("[after-tool]"), "{result}");
-                assert!(!result.contains("already minimal"), "{result}");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&result).unwrap()["items"][0]
+                        ["afterTool"]["annotation"]["kind"],
+                    "abstained"
+                );
 
                 let status = status(policy).await;
                 assert!(status.contains("after-tool#1"), "{status}");
@@ -1190,17 +1177,39 @@ async fn the_root_finds_its_spec_by_convention_with_no_key_naming_it() {
 /// The real provider sees a synchronous final result only after presentation.
 #[tokio::test]
 async fn provider_inference_waits_for_after_tool_presentation() {
-    provider_delivery_after_presentation(false).await;
+    provider_delivery_after_presentation(false, DeliveryPresentation::Annotation).await;
 }
 
 /// Asynchronous acknowledgement is independent of presentation; the eventual
 /// completed output carries the hook result, exactly once.
 #[tokio::test]
 async fn async_acknowledgement_precedes_hook_and_final_delivery_waits() {
-    provider_delivery_after_presentation(true).await;
+    provider_delivery_after_presentation(true, DeliveryPresentation::Annotation).await;
 }
 
-async fn provider_delivery_after_presentation(asynchronous: bool) {
+#[tokio::test]
+async fn hosted_pruning_preserves_the_canonical_result_for_inspection_without_replay() {
+    provider_delivery_after_presentation(false, DeliveryPresentation::Selection).await;
+}
+
+#[derive(Clone, Copy)]
+enum DeliveryPresentation {
+    Annotation,
+    Selection,
+    ForeignHandle,
+}
+
+#[tokio::test]
+async fn hosted_foreign_pruning_handle_preserves_tool_success_and_original_output() {
+    provider_delivery_after_presentation(false, DeliveryPresentation::ForeignHandle).await;
+}
+
+async fn provider_delivery_after_presentation(
+    asynchronous: bool,
+    presentation: DeliveryPresentation,
+) {
+    let pruning = matches!(presentation, DeliveryPresentation::Selection);
+    let foreign_handle = matches!(presentation, DeliveryPresentation::ForeignHandle);
     use super::hosted_test_context::HostedTestRuntime;
     use super::test_campaign::{
         hosted_script_provider, hosted_test_settings, next_hosted_script_round,
@@ -1229,6 +1238,14 @@ async fn provider_delivery_after_presentation(asynchronous: bool) {
                 config.workspace.join(".exomonad/AgentSpec.hs"),
                 tidepool_testing::fixture_source(
                     "exomonad/host/src/actor_host/after_tool_delivery_spec.hs",
+                ).replace("afterDelivery call _", "afterDelivery call result").replace(
+                    "pure (Annotated \"presentation-finished\")",
+                    if foreign_handle { "pure (Pruned \"presentation-finished\" \"foreign-result-handle\")" }
+                    else if pruning { "pure (maybe (Abstained \"unavailable\") (Pruned \"presentation-finished\") (toolResultHandle result))" }
+                    else { "pure (Annotated \"presentation-finished\")" },
+                ).replace(
+                    " || toolCallName call == \"haskell\"",
+                    if pruning { "" } else { " || toolCallName call == \"haskell\"" },
                 ),
             )
             .unwrap();
@@ -1342,26 +1359,90 @@ async fn provider_delivery_after_presentation(asynchronous: bool) {
             let retained = store
                 .replay_output_operation(&operation)
                 .unwrap()
-                .expect("the original operation retains its model output");
-            assert_eq!(
-                round
-                    .request
-                    .input
-                    .iter()
-                    .filter(|item| *item == &retained)
-                    .count(),
-                1,
-                "the next request contains the exact original output once"
-            );
-            let response: serde_json::Value =
+                .expect("canonical operation remains in Store");
+            let canonical: serde_json::Value =
                 serde_json::from_str(retained.0["output"].as_str().unwrap()).unwrap();
+            let canonical_receipt = &canonical["nativeResult"]["body"]["items"][0];
+            assert!(
+                canonical_receipt["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("keptwhole"),
+                "{canonical}"
+            );
+            assert!(
+                !canonical_receipt["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("presentation-finished"),
+                "{canonical}"
+            );
+            if !asynchronous {
+                assert_eq!(canonical_receipt["value"], "keptwhole");
+            }
+            assert!(canonical_receipt.get("afterTool").is_some());
+            let response = super::embedded_policy::project_retained_result(&outcome, &operation)
+                .unwrap()
+                .unwrap();
+            let delivered = round.settled_text(&operation.call.0);
+            let delivered: serde_json::Value = serde_json::from_str(&delivered).unwrap();
+            assert_eq!(
+                delivered, response,
+                "provider receives the projection of the retained canonical receipt"
+            );
             let presented = response["items"][0]["output"].as_str().unwrap();
-            assert!(presented.contains("keptwhole"), "{response}");
+            assert_eq!(presented.contains("keptwhole"), !pruning, "{response}");
             assert_eq!(
                 presented.matches("presentation-finished").count(),
-                1,
+                if foreign_handle { 0 } else { 1 },
                 "{response}"
             );
+            if foreign_handle {
+                assert_eq!(
+                    canonical_receipt["afterTool"]["annotation"]["kind"],
+                    "failed"
+                );
+            }
+            if pruning {
+                assert!(presented.contains("inspectResult"));
+                assert!(response["items"][0].get("afterTool").is_none());
+                assert!(response["items"][0].get("value").is_none());
+                let reference = &response["resultRef"];
+                let quoted =
+                    |key: &str| serde_json::to_string(reference[key].as_str().unwrap()).unwrap();
+                let reference = format!(
+                    "ResultReference {} {} {} {} {}",
+                    quoted("resultRun"),
+                    quoted("resultActor"),
+                    quoted("resultIncarnation"),
+                    quoted("resultRequest"),
+                    quoted("resultCall")
+                );
+                let source = include_str!("fixtures/inspect_selected_result.hs")
+                    .replace("__RESULT_REFERENCE__", &reference);
+                round.call("inspect-selected-result", &source);
+                let inspection = next_hosted_script_round(&mut requests, &mut pending, &root).await;
+                let text = inspection.settled_text("inspect-selected-result");
+                assert!(
+                    text.contains("keptwhole") && text.contains("afterTool"),
+                    "{text}"
+                );
+                assert_eq!(
+                    store.replay_output_operation(&operation).unwrap().unwrap(),
+                    retained,
+                    "inspection does not replay or replace the original operation"
+                );
+                inspection.function(
+                    "delivery-status",
+                    "status",
+                    serde_json::json!({"view":"detailed"}),
+                );
+                let round = next_hosted_script_round(&mut requests, &mut pending, &root).await;
+                let status = round.settled_text("delivery-status");
+                assert!(status.contains("pruned"), "{status}");
+                round.finish();
+                return;
+            }
             round.function(
                 "delivery-status",
                 "status",
@@ -1442,9 +1523,12 @@ async fn a_haskell_cells_receipt_reaches_the_after_tool_slot_as_haskell() {
                 let cell = dispatch_haskell_script(policy, "1 + 1 :: Int").await;
                 let output = cell["items"][0]["output"].as_str().unwrap_or_default();
                 assert!(output.contains('2'), "{cell}");
-                assert!(output.contains("[after-tool]"), "{cell}");
+                assert!(!output.contains("[after-tool]"), "{cell}");
                 assert!(
-                    output.contains("asked about this topic twice before"),
+                    cell["items"][0]["afterTool"]["annotation"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("asked about this topic twice before"),
                     "{cell}"
                 );
 
@@ -1500,8 +1584,9 @@ async fn a_slots_own_tool_use_does_not_bring_it_back_round_on_itself() {
                     "{result}"
                 );
                 assert_eq!(
-                    result.matches("[after-tool]").count(),
-                    1,
+                    serde_json::from_str::<serde_json::Value>(&result).unwrap()["items"][0]
+                        ["afterTool"]["annotation"]["kind"],
+                    "annotated",
                     "one boundary, one annotation: {result}"
                 );
 

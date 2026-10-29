@@ -168,7 +168,7 @@ invokeModel turn input = case compileTools (specTools (turnSpec turn)) of
       Success (ModelHook token operation name args handle ordinal semantic output) -> do
         annotation <- case afterTool (turnSpec turn) of
           Nothing -> pure NoAnnotation
-          Just hook -> hook (ToolCall name args) (ToolResult name handle ordinal semantic output)
+          Just hook -> hook (ToolCall name args) (ToolResult name (Just handle) ordinal semantic output)
         next <- send @(ModelCall modelFamily) (ModelAnnotateWith (familyWitness @modelFamily) token operation (toJSON (controlAnnotation annotation)))
         drive compiled (Just token) next
 

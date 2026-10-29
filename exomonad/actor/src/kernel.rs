@@ -1501,6 +1501,7 @@ mod tests {
             execution_failure_kind: None,
             actor: ActorRef::first(crate::ActorId(7)),
             receipts: vec![tidepool_runtime::session::WorkbenchItemReceipt {
+                after_tool: None,
                 presentation: None,
                 diagnostics: Vec::new(),
                 index: 0,
@@ -1538,6 +1539,7 @@ mod tests {
         };
         let receipts = (0..3)
             .map(|index| WorkbenchItemReceipt {
+                after_tool: None,
                 presentation: None,
                 index,
                 kind: None,

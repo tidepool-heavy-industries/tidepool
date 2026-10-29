@@ -4,7 +4,7 @@
 //! The slot annotates or prunes; it never rewrites. An annotation is attached
 //! beside the tool's own output and attributed as derived, so an observation is
 //! never read as the tool's own judgement. A pruned view states that it is a
-//! selection and names the binding the whole result stays addressable under.
+//! selection and names the reference the whole result stays addressable under.
 //! An abstention is silent: the original result is delivered untouched and the
 //! reason is recorded here, in the actor's own inspectable log, because the
 //! model never asked for a judgement on that result.
@@ -87,7 +87,7 @@ impl Disposition {
             Self::Silent => "silent".to_owned(),
             Self::Abstained(reason) => format!("abstained: {reason}"),
             Self::Annotated => "annotated".to_owned(),
-            Self::Pruned(handle) => format!("pruned, whole result bound as {handle}"),
+            Self::Pruned(handle) => format!("pruned, whole result retained at {handle}"),
             Self::Failed(reason) => format!("failed: {reason}"),
         }
     }
@@ -154,23 +154,6 @@ pub(crate) fn compact_reason(reason: &str) -> String {
         Some((cut, _)) => format!("{}…", &line[..cut]),
         None => line.to_owned(),
     }
-}
-
-/// Derived context, attached beside the tool's own output and said to be
-/// derived. Never mixed into the output itself: an observation the slot made
-/// is not something the tool answered.
-pub(crate) fn annotated(output: &str, text: &str, revision: &str) -> String {
-    format!(
-        "{output}\n\n[after-tool] Derived context, not part of the tool's output (spec revision {revision}):\n{text}"
-    )
-}
-
-/// A selection, which says so, and names the binding the whole result is still
-/// addressable under in a later Haskell cell.
-pub(crate) fn pruned(text: &str, handle: &str, revision: &str) -> String {
-    format!(
-        "[after-tool] A selection of this result, not the whole of it (spec revision {revision}). The complete result stays addressable as `{handle} :: Text` in a Haskell cell.\n{text}"
-    )
 }
 
 #[cfg(test)]

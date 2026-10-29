@@ -2869,6 +2869,7 @@ pub(crate) fn tool_control_reply(
             status: tidepool_runtime::session::WorkbenchRunStatus::Committed,
             summary: None,
             items: vec![tidepool_runtime::session::WorkbenchItemReceipt {
+                after_tool: None,
                 presentation: None,
                 index: 0,
                 kind: None,

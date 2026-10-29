@@ -441,9 +441,10 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
                 assert!(authored.starts_with('λ') && authored.contains('ω'),
                     "explicit output and independently bounded return presentation must both survive: {presentation}");
             } else if name == "pruned" {
-                assert!(presentation.contains("pruned selection"), "{presentation}");
-                assert!(!presentation.contains("explicit handler output") && !presentation.contains("returned value selected"),
-                    "afterTool pruning must replace the combined explicit and returned output: {presentation}");
+                assert!(presentation.contains("explicit handler output") && presentation.contains("returned value selected"),
+                    "canonical receipt retains explicit and returned output before projection: {presentation}");
+                assert_eq!(response["items"][0]["afterTool"]["annotation"]["kind"], "abstained",
+                    "an external call without an embedded canonical output has no pruning handle");
             } else if name == "late" {
                 let projected = super::embedded_policy::project_workbench_model_output(
                     response.clone(), retry.context.as_ref().unwrap()).unwrap();

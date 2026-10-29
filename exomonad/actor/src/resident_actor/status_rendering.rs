@@ -603,6 +603,7 @@ mod tests {
             status: WorkbenchRunStatus::Committed,
             summary: None,
             items: vec![WorkbenchItemReceipt {
+                after_tool: None,
                 presentation: None,
                 diagnostics: Vec::new(),
                 index: 0,

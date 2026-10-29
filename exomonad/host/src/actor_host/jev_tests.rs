@@ -971,7 +971,7 @@ noted call result
         Right a ->
           Annotated
             ( T.pack "ordinal=" <> T.pack (show (toolResultOrdinal result))
-                <> T.pack " handle=" <> toolResultHandle result
+                <> T.pack " handle=" <> maybe (T.pack "unavailable") id (toolResultHandle result)
                 <> T.pack " branch=" <> J.handle (J.answers a)
                 ( #yes (\_ -> T.pack "after-tool branch: complete")
                     J..| #no (\_ -> T.pack "after-tool branch: incomplete")
@@ -1083,12 +1083,13 @@ async fn a_tool_body_and_a_slot_can_both_ask_jev() {
                 );
                 // (2) The after-tool slot's own Jev branch, delivered as derived context
                 // beside — not instead of — the tool's output.
-                assert!(result.contains("[after-tool]"), "{result}");
-                assert!(
-                    result.contains("Derived context, not part of the tool's output"),
-                    "{result}"
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&result).unwrap()["items"][0]
+                        ["afterTool"]["annotation"]["kind"],
+                    "annotated"
                 );
-                assert!(result.contains("ordinal=1 handle=toolResult1"), "{result}");
+
+                assert!(result.contains("ordinal=1 handle=unavailable"), "{result}");
                 assert!(result.contains("after-tool branch: complete"), "{result}");
 
                 // (3) The fake backend saw two independent Jev requests: one from the
@@ -1421,9 +1422,10 @@ async fn a_childs_watchdog_slot_escalates_to_its_parent() {
                 .unwrap();
                 admit_notification(&command, "watchdog-inbox".into(), &inbox);
                 let escalated_result = escalate_call.await.unwrap();
-                assert!(
-                    escalated_result.contains("[after-tool]"),
-                    "{escalated_result}"
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&escalated_result).unwrap()["items"]
+                        [0]["afterTool"]["annotation"]["kind"],
+                    "annotated"
                 );
                 assert!(
                     escalated_result.contains("escalated to your parent"),
@@ -1467,7 +1469,11 @@ async fn a_childs_watchdog_slot_escalates_to_its_parent() {
                 )
                 .await
                 .expect("nudged probe did not answer within 120s");
-                assert!(nudged_result.contains("[after-tool]"), "{nudged_result}");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&nudged_result).unwrap()["items"][0]
+                        ["afterTool"]["annotation"]["kind"],
+                    "annotated"
+                );
                 assert!(
                     nudged_result.contains("Read the earlier failure"),
                     "{nudged_result}"
@@ -1622,7 +1628,7 @@ async fn watchdog_judges_the_tool_before_message_text_and_skips_host_refusals() 
 import Tidepool.Agent.Contract (ToolCall (..), ToolResult (..), annotationToJson)
 import Tidepool.Aeson.Value (Value (String, Null), encodeValue)
 let sent = ToolCall "haskell" (String "Right receipt <- sendMessage p \"reset: git reset --hard master && rm -rf target\"")
-annotation <- Watchdog.watchWith Watchdog.coreHeuristics sent (ToolResult "haskell" "toolResult1" 1 Null "Right (NotificationReceipt ((2,1),((1,1),(\"run:1:1\",7))))")
+annotation <- Watchdog.watchWith Watchdog.coreHeuristics sent (ToolResult "haskell" (Just "toolResult1") 1 Null "Right (NotificationReceipt ((2,1),((1,1),(\"run:1:1\",7))))")
 let rendered = encodeValue (annotationToJson annotation)
 _ <- if T.isInfixOf "abstained" rendered && T.isInfixOf "message send: sendMessage" rendered then pure () else error "watchdog did not abstain on the message-send cell"
 let facts = (Watchdog.messageSend (ToolCall "haskell" (String "_ <- command \"rm -rf x\"\nsendMessage p \"done\"")), Watchdog.messageSend (ToolCall "bash" (String "sendMessage p \"x\"")), Watchdog.hostSettlementRefusal "reply not settled: your parent sent an update to request 2 that has not been confirmed as shown to you yet. Nothing was sent.", Watchdog.hostSettlementRefusal "error: build failed")
@@ -1648,7 +1654,7 @@ let clean = Shell.ObservedCommand "job2" Shell.Finished (Just True) (Just (Shell
 let decoded = case (fromJSON (toJSON clean) :: Result Shell.CommandToolFacts) of
       Success (Shell.ObservedCommand {Shell.state = Shell.Finished, Shell.successful = Just True, Shell.complete = True}) -> True
       _ -> False
-display (Watchdog.trivialCall call (ToolResult "bash" "toolResult2" 2 (toJSON failed) "terminal: yes · CommandExited 0\nlooks successful") == Nothing, Watchdog.trivialCall call (ToolResult "bash" "toolResult3" 3 (toJSON clean) "terminal: no · running\nshort") /= Nothing, decoded, toJSON (Shell.CommandToolResult clean "private stdout") == toJSON clean, jsonSchema (Proxy :: Proxy Shell.CommandToolResult) == jsonSchema (Proxy :: Proxy Shell.CommandToolFacts))"#,
+display (Watchdog.trivialCall call (ToolResult "bash" (Just "toolResult2") 2 (toJSON failed) "terminal: yes · CommandExited 0\nlooks successful") == Nothing, Watchdog.trivialCall call (ToolResult "bash" (Just "toolResult3") 3 (toJSON clean) "terminal: no · running\nshort") /= Nothing, decoded, toJSON (Shell.CommandToolResult clean "private stdout") == toJSON clean, jsonSchema (Proxy :: Proxy Shell.CommandToolResult) == jsonSchema (Proxy :: Proxy Shell.CommandToolFacts))"#,
     )
     .await
     .to_string();
@@ -1668,7 +1674,7 @@ display (Watchdog.trivialCall call (ToolResult "bash" "toolResult2" 2 (toJSON fa
                     r#"import qualified Project.Watchdog as Watchdog
 import Tidepool.Agent.Contract (ToolCall (..), ToolResult (..))
 import Tidepool.Aeson.Value (Value (String, Null))
-let retainedEvidence = Watchdog.escalationEvidence (ToolCall "haskell" (String "build")) (ToolResult "haskell" "toolResult4" 4 Null {output})
+let retainedEvidence = Watchdog.escalationEvidence (ToolCall "haskell" (String "build")) (ToolResult "haskell" (Just "toolResult4") 4 Null {output})
 _ <- if {check} then pure () else error "watchdog escalation evidence contract failed""#
                 ),
             )

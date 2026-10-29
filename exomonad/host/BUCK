@@ -862,6 +862,7 @@ rust_filegroup(
         "src/actor_host/fixtures/harness_usecase_persona_readback.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_persona_readback.hs",
         "src/actor_host/fixtures/harness_usecase_persona_setup.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_persona_setup.hs",
         "src/actor_host/fixtures/harness_usecase_publish.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_publish.hs",
+        "src/actor_host/fixtures/inspect_selected_result.hs": "exomonad/host/src/actor_host/fixtures/inspect_selected_result.hs",
         "src/actor_host/fixtures/m3_fresh_default_cleanup.hs": "exomonad/host/src/actor_host/fixtures/m3_fresh_default_cleanup.hs",
         "src/actor_host/fixtures/m3_fresh_default_request.hs": "exomonad/host/src/actor_host/fixtures/m3_fresh_default_request.hs",
         "src/actor_host/fixtures/m3_recursive_child.hs": "exomonad/host/src/actor_host/fixtures/m3_recursive_child.hs",
@@ -3502,6 +3503,7 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/harness_usecase_persona_readback.hs": "src/actor_host/fixtures/harness_usecase_persona_readback.hs",
         "exomonad/host/src/actor_host/fixtures/harness_usecase_persona_setup.hs": "src/actor_host/fixtures/harness_usecase_persona_setup.hs",
         "exomonad/host/src/actor_host/fixtures/harness_usecase_publish.hs": "src/actor_host/fixtures/harness_usecase_publish.hs",
+        "exomonad/host/src/actor_host/fixtures/inspect_selected_result.hs": "src/actor_host/fixtures/inspect_selected_result.hs",
         "exomonad/host/src/actor_host/fixtures/m3_fresh_default_cleanup.hs": "src/actor_host/fixtures/m3_fresh_default_cleanup.hs",
         "exomonad/host/src/actor_host/fixtures/m3_fresh_default_request.hs": "src/actor_host/fixtures/m3_fresh_default_request.hs",
         "exomonad/host/src/actor_host/fixtures/m3_recursive_child.hs": "src/actor_host/fixtures/m3_recursive_child.hs",
@@ -4620,6 +4622,13 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f696e646570656e64656e745f776f726b65725f73657475702e6873",
     src = "src/actor_host/fixtures/independent_worker_setup.hs",
     out = "independent_worker_setup.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f696e73706563745f73656c65637465645f726573756c742e6873",
+    src = "src/actor_host/fixtures/inspect_selected_result.hs",
+    out = "inspect_selected_result.hs",
     visibility = ["PUBLIC"],
 )
 

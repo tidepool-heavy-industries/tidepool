@@ -1285,9 +1285,9 @@ def actor_private_publication_test_cases(binary):
     tests = ["resident_workbench::request_tests::" + name for name in (
         "abandoned_visible_host_mount_repairs_private_world_and_allows_publication",
         "hidden_private_input_retires_then_allows_publication",
-        "host_only_private_execution_publishes_its_exact_retained_text",
+        "host_only_private_execution_publishes_its_exact_retained_json",
         "successful_private_cell_publishes_declarations_and_accepted_host_writes_only",
-        "tool_result_mounts_retain_original_checked_interfaces",
+        "json_carrier_split_compile_then_install_publishes_the_binding",
         "two_abandoned_visible_host_mounts_retire_before_publication",
         "two_abandoned_visible_host_mounts_retire_in_reverse_order",
         "declaration_only_history_publishes_real_progress_for_a_fresh_cell",
@@ -2446,8 +2446,8 @@ tidepool_buildscript_run(
                         '    visibility = ["PUBLIC"],', ")", "",
                     ]))
                 host_mount_tests = [
-                    "resident_workbench::request_tests::typed_host_mount_carriers_compile_and_bind",
-                    "resident_workbench::request_tests::text_carrier_split_compile_then_install_publishes_the_binding",
+                    "resident_workbench::request_tests::json_host_input_preserves_nested_payload",
+                    "resident_workbench::request_tests::json_carrier_split_compile_then_install_publishes_the_binding",
                 ]
                 host_mount_inputs = compiler_service_test_inputs(package_name, "actor_host_mount_controls")
                 rules.append("\n".join([

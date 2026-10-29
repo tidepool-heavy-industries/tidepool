@@ -52,5 +52,5 @@ agentSpec = defaultSpec { specTools = RetentionTools
   , oversized = presentWith (\_ -> T.replicate 400000 "λ") (tool "Read once, then exceed presentation allowance." answer)
   }
   , afterTool = Just (\call result -> pure (if toolCallName call == "pruned"
-      then Pruned "pruned selection" (toolResultHandle result) else NoAnnotation))
+      then maybe (Abstained "result is unavailable") (Pruned "pruned selection") (toolResultHandle result) else NoAnnotation))
   }

@@ -55,7 +55,7 @@ data Reply = Reply { count :: Int, optional :: Maybe Text }
 program :: Eff '[ModelCall DeepSeek, State [Text]] (ModelResult Reply)
 program = invokeModel (typedTurn @Reply flashChoice (defaultSpec
   { specTools = Tools (presentWith (const "model-visible") (tool "Echo with a caller effect" (\text -> modify (<> [text]) >> pure text)))
-  , afterTool = Just (\_ result -> modify (<> [toolResultHandle result, if toolResultValue result == String "called" then "semantic" else "missing"]) >> pure (Annotated "checked"))
+  , afterTool = Just (\_ result -> modify (<> [maybe "unavailable" id (toolResultHandle result), if toolResultValue result == String "called" then "semantic" else "missing"]) >> pure (Annotated "checked"))
   }) "Return a typed result after echoing") "hello"
 
 handleModel :: ModelCall DeepSeek a -> Eff '[State [Text]] a
@@ -79,7 +79,8 @@ main = runTests tests
 
 tests :: TestTree
 tests = testGroup "test-model-turn"
-  [testCase "model permissions carry exact operation catalog key and effort" permissionExample
+  [testCase "afterTool handles preserve availability" resultAvailability
+  , testCase "model permissions carry exact operation catalog key and effort" permissionExample
   , testCase "NoTools model examples preserve selectors limits and receipts" noToolsExample
   , testCase "synchronous model helpers compose in the Persona notebook with Console and display" personaNotebookExample
   , testGroup "model invocation cleanup"
@@ -88,6 +89,17 @@ tests = testGroup "test-model-turn"
       , testCase "malformed continuation returns typed failure and closes once" (cleanupExample MalformedResume)
       ]
   , testCase "source status and write outcomes expose useful details" sourceInspection, jevPreparedTests, jevRecordingTests, personaSeedTests, personaMemoryTests, personaFileTests, researcherSpecTests, replyToolTests, formJevDialogueTests, formLifecycleTests, testCase "typed model callbacks hooks receipts and nullable schemas" scenario]
+
+resultAvailability :: IO ()
+resultAvailability = do
+  let base = ["name" .= ("probe" :: Text), "ordinal" .= (1 :: Int), "output" .= ("complete" :: Text)]
+      check fields expected = case fromJSON (object fields) of
+        Error problem -> error problem
+        Success result -> unless (toolResultHandle result == expected && toolResultOutput result == "complete")
+          (error "tool result availability or original output changed")
+  check base Nothing
+  check (base <> ["handle" .= Null]) Nothing
+  check (base <> ["handle" .= ("opaque canonical locator" :: Text)]) (Just "opaque canonical locator")
 
 permissionExample :: IO ()
 permissionExample = do

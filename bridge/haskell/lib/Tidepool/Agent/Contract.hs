@@ -939,11 +939,11 @@ data ToolCall = ToolCall
   }
 
 -- | What the tool answered, the runtime-issued one-based result ordinal, and
--- the handle the whole answer stays addressable under. The ordinal and the
--- decimal suffix of the handle identify the same result.
+-- an optional opaque reference to its retained canonical result. The ordinal
+-- counts hook invocations; it is independent of the retained item index.
 data ToolResult = ToolResult
   { toolResultName :: Text
-  , toolResultHandle :: ResultHandle
+  , toolResultHandle :: Maybe ResultHandle
   , toolResultOrdinal :: Int
   , toolResultValue :: Value
   , toolResultOutput :: Text
@@ -957,7 +957,7 @@ instance FromJSON ToolResult where
   parseJSON = withObject "ToolResult" $ \o ->
     ToolResult
       <$> (o .: T.pack "name")
-      <*> ((o .:? T.pack "handle") .!= T.empty)
+      <*> (o .:? T.pack "handle")
       <*> (o .: T.pack "ordinal")
       <*> ((o .:? T.pack "value") .!= Null)
       <*> ((o .:? T.pack "output") .!= T.empty)

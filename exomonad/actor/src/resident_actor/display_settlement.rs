@@ -171,6 +171,7 @@ fn merge_display_receipt(
     let index = snapshot.id.input_unit_index;
     if !receipts.iter().any(|item| item.index == index) {
         receipts.push(WorkbenchItemReceipt {
+            after_tool: None,
             presentation: None,
             index,
             status: WorkbenchItemStatus::Stopped,
@@ -575,6 +576,7 @@ mod tests {
                 sequence: 7,
             };
             let cancelled_receipts = vec![WorkbenchItemReceipt {
+                after_tool: None,
                 presentation: None,
                 index: 0,
                 status: WorkbenchItemStatus::Stopped,

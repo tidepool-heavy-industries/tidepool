@@ -1353,6 +1353,7 @@ mod artifact_tests {
             actor: ActorRef::first(ActorId(9)),
             receipts: (0..3)
                 .map(|index| WorkbenchItemReceipt {
+                    after_tool: None,
                     presentation: None,
                     index,
                     kind: None,

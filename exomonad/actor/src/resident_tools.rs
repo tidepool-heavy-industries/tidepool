@@ -177,6 +177,7 @@ fn retain_committed_generation_receipt(
         return;
     }
     receipts.push(WorkbenchItemReceipt {
+        after_tool: None,
         index: operation.id.input_unit_index,
         status: WorkbenchItemStatus::Stopped,
         output: "Reload committed; the original continuation's completion is unconfirmed.".into(),

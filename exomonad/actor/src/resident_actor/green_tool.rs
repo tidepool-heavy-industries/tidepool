@@ -535,6 +535,7 @@ mod cancellation_receipt_tests {
                 );
 
                 let prior = WorkbenchItemReceipt {
+                    after_tool: None,
                     presentation: None,
                     diagnostics: Vec::new(),
                     index: 0,

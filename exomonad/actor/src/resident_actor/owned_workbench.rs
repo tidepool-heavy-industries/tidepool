@@ -1392,6 +1392,7 @@ where
                         KernelStep::Continue(workbench_response(
                             WorkbenchRunStatus::Committed,
                             vec![WorkbenchItemReceipt {
+                                after_tool: None,
                                 presentation: None,
                                 diagnostics: Vec::new(),
                                 index: 0,
@@ -1585,13 +1586,6 @@ where
                     .workbench
                     .as_ref()
                     .expect("original admitted workbench");
-                let frame = &owned
-                    .state
-                    .cursor
-                    .after_tool
-                    .as_ref()
-                    .expect("same after-tool frame")
-                    .frame;
                 Box::pin(async move {
                     if matches!(&answer, Err(_)) {
                         let aborted = tokio::select! {
@@ -1604,38 +1598,10 @@ where
                             return (answer, Err(error));
                         }
                     }
-                    let binding = match &answer {
-                        Ok(crate::after_tool::Annotation::Pruned { .. }) => workbench
-                            .bind_tool_result(
-                                context,
-                                frame.handle().to_owned(),
-                                frame.output().to_owned(),
-                            )
-                            .await
-                            .map(Some),
-                        _ => Ok(None),
-                    };
-                    (answer, binding)
+                    (answer, Ok(()))
                 })
             },
-            |behavior, _kernel, mut owned, (answer, binding)| {
-                let binding = binding.and_then(|binding| {
-                    if let Some(mut binding) = binding {
-                        if owned
-                            .state
-                            .effects
-                            .control
-                            .as_ref()
-                            .is_some_and(|control| control.cancellation_requested())
-                        {
-                            return Err(ResidentActorWorkbenchError::ActorProtocol(
-                                "tool-result retention cancelled before acceptance".into(),
-                            ));
-                        }
-                        binding.accept()?;
-                    }
-                    Ok(())
-                });
+            |behavior, _kernel, mut owned, (answer, cleanup)| {
                 let mut slot = owned
                     .state
                     .cursor
@@ -1644,11 +1610,11 @@ where
                     .expect("same after-tool invocation");
                 owned.state.effects.after_tool_active = false;
                 owned.state.cursor.running = None;
-                if let Err(error) = &binding {
+                if let Err(error) = &cleanup {
                     tracing::warn!(actor = %slot.frame.actor(), ordinal = slot.frame.ordinal(),
-                        %error, "after-tool presentation cleanup or retention failed");
+                        %error, "after-tool presentation cleanup failed");
                 }
-                slot.receipt.output = behavior.render_after_tool(&slot.frame, answer, binding);
+                slot.receipt.after_tool = behavior.retain_after_tool(&slot.frame, answer, cleanup);
                 super::merge_retained_bindings(
                     &mut slot.receipt,
                     &owned.state.cursor.unit.recovered_bindings,
@@ -1659,62 +1625,64 @@ where
         )
     }
 
-    pub(super) fn render_after_tool(
+    pub(super) fn retain_after_tool(
         &mut self,
         frame: &after_tool_wait::AfterToolFrame,
         answer: WorkbenchAfterToolAnswer,
-        binding: Result<(), ResidentActorWorkbenchError>,
-    ) -> String {
+        cleanup: Result<(), ResidentActorWorkbenchError>,
+    ) -> Option<tidepool_runtime::session::workbench::WorkbenchAfterTool> {
         use crate::after_tool::{Annotation, Disposition, Invocation};
-        let output = frame.output();
-        let revision = frame.revision();
-        let (delivered, disposition, detail) = match answer {
-            Err(error) if error.failure_facts().fallback().is_observation_budget() => (
-                output.to_owned(),
-                Disposition::Abstained(
-                    "tool result too large for the slot to relay through its own effects".into(),
-                ),
-                String::new(),
-            ),
-            Err(error) => {
-                let reason = crate::after_tool::compact_reason(&error.to_string());
+        use tidepool_runtime::session::workbench::{
+            WorkbenchAfterTool, WorkbenchAfterToolAnnotation as Retained,
+        };
+        let failed = |reason: String| {
+            (
+                Some(Retained::Failed {
+                    reason: reason.clone(),
+                }),
+                Disposition::Failed(reason),
+            )
+        };
+        let (annotation, disposition) = match answer {
+            Err(error) if error.failure_facts().fallback().is_observation_budget() => {
+                let reason = "tool result too large for the slot to relay through its own effects"
+                    .to_owned();
                 (
-                    output.to_owned(),
-                    Disposition::Failed(reason.clone()),
-                    reason,
+                    Some(Retained::Abstained {
+                        reason: reason.clone(),
+                    }),
+                    Disposition::Abstained(reason),
                 )
             }
-            Ok(Annotation::Nothing) => (output.to_owned(), Disposition::Silent, String::new()),
+            Err(error) => failed(crate::after_tool::compact_reason(&error.to_string())),
+            Ok(_) if cleanup.is_err() => failed(crate::after_tool::compact_reason(
+                &cleanup.unwrap_err().to_string(),
+            )),
+            Ok(Annotation::Nothing) => (None, Disposition::Silent),
             Ok(Annotation::Abstained(reason)) => (
-                output.to_owned(),
-                Disposition::Abstained(reason.clone()),
-                reason,
+                Some(Retained::Abstained {
+                    reason: reason.clone(),
+                }),
+                Disposition::Abstained(reason),
             ),
-            Ok(Annotation::Annotated(text)) => (
-                crate::after_tool::annotated(output, &text, revision),
-                Disposition::Annotated,
-                crate::after_tool::compact_reason(&text),
+            Ok(Annotation::Annotated(text)) => {
+                (Some(Retained::Annotated { text }), Disposition::Annotated)
+            }
+            Ok(Annotation::Pruned { text, handle }) if frame.accepts_handle(&handle) => (
+                Some(Retained::Pruned {
+                    text,
+                    handle: handle.clone(),
+                }),
+                Disposition::Pruned(handle),
             ),
-            Ok(Annotation::Pruned { text, .. }) => match binding {
-                Ok(()) => (
-                    crate::after_tool::pruned(&text, frame.handle(), revision),
-                    Disposition::Pruned(frame.handle().into()),
-                    crate::after_tool::compact_reason(&text),
-                ),
-                Err(error) => {
-                    let reason = crate::after_tool::compact_reason(&error.to_string());
-                    (
-                        output.to_owned(),
-                        Disposition::Failed(reason.clone()),
-                        reason,
-                    )
-                }
-            },
+            Ok(Annotation::Pruned { .. }) => {
+                failed("pruning requires the exact available result handle".into())
+            }
         };
         let elapsed = frame.entered().elapsed();
         tracing::info!(actor = %frame.actor(), tool = %frame.call().name,
             ordinal = frame.ordinal(), elapsed_ms = elapsed.as_millis(),
-            disposition = ?disposition, detail = %detail, "after-tool slot invoked");
+            disposition = ?disposition, "after-tool slot invoked");
         self.after_tool.record(Invocation {
             ordinal: frame.ordinal(),
             tool: frame.call().name.clone(),
@@ -1722,7 +1690,12 @@ where
             provenance: frame.provenance(),
             disposition,
         });
-        delivered
+        annotation.map(|annotation| WorkbenchAfterTool {
+            ordinal: frame.ordinal(),
+            revision: frame.revision().into(),
+            provenance: frame.provenance(),
+            annotation,
+        })
     }
 
     fn owned_fragment_task(&self, mut owned: OwnedExecution<H, O>) -> OwnedWorkbenchTask<Self> {

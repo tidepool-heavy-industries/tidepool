@@ -2576,6 +2576,7 @@ mod round_control_tests {
                             execution_failure_kind: None,
                             actor: ActorRef::first(exomonad_actor::ActorId(1)),
                             receipts: vec![WorkbenchItemReceipt {
+                                after_tool: None,
                                 presentation: None,
                                 index: 0,
                                 kind: None,
@@ -2676,6 +2677,7 @@ mod round_control_tests {
                         execution_failure_kind: None,
                         actor: ActorRef::first(exomonad_actor::ActorId(7)),
                         receipts: vec![tidepool_runtime::session::WorkbenchItemReceipt {
+                            after_tool: None,
                             presentation: None,
                             index: 0,
                             kind: None,
