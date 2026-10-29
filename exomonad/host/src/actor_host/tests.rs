@@ -126,6 +126,185 @@ async fn application_handoff_keeps_both_typed_failures_and_primary_source() {
 }
 
 #[tokio::test]
+async fn normal_shutdown_keeps_forest_observations_and_original_errors() {
+    let owners = Arc::new(Mutex::new(HashMap::new()));
+    let actor = ActorRef::first(exomonad_actor::ActorId(42));
+    let unconfirmed = vec![
+        exomonad_actor::ForestRootShutdown::TimedOut { actor },
+        exomonad_actor::ForestRootShutdown::RunResources(
+            exomonad_actor::CleanupComponentOutcome::Unconfirmed("run resources detail".into()),
+        ),
+        exomonad_actor::ForestRootShutdown::Failed {
+            actor,
+            cause: exomonad_actor::KernelInvocationFailure::Cancelled { actor },
+        },
+    ];
+    let forest = std::iter::once(exomonad_actor::ForestRootShutdown::RunResources(
+        exomonad_actor::CleanupComponentOutcome::Confirmed,
+    ))
+    .chain(unconfirmed.clone())
+    .collect();
+    let run = Box::new(HandoffTestError("run detail"));
+    let run_address = std::ptr::from_ref(run.as_ref());
+    let applications = Box::new(HandoffTestError("application cleanup detail"));
+    let applications_address = std::ptr::from_ref(applications.as_ref());
+    let error = finish_normal_shutdown(
+        owners,
+        finished_application_task().await,
+        forest,
+        Err(applications),
+        Err(run),
+    )
+    .expect_err("normal shutdown retains every failure");
+    let pair = error
+        .downcast::<ApplicationRunCleanupError>()
+        .expect("primary run and cleanup failures retain their owning pair");
+    assert!(std::ptr::eq(
+        pair.run.downcast_ref::<HandoffTestError>().unwrap(),
+        run_address,
+    ));
+    assert!(std::ptr::eq(
+        pair.source()
+            .unwrap()
+            .downcast_ref::<HandoffTestError>()
+            .unwrap(),
+        run_address,
+    ));
+    let cleanup = pair
+        .cleanup
+        .downcast_ref::<ForestShutdownError>()
+        .expect("forest observations remain typed");
+    assert_eq!(cleanup.unconfirmed, unconfirmed);
+    assert!(std::ptr::eq(
+        cleanup
+            .applications
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<HandoffTestError>()
+            .unwrap(),
+        applications_address,
+    ));
+    assert!(std::ptr::eq(
+        cleanup
+            .source()
+            .unwrap()
+            .downcast_ref::<HandoffTestError>()
+            .unwrap(),
+        applications_address,
+    ));
+    assert_eq!(
+        cleanup.to_string(),
+        format!("application cleanup detail; resident forest cleanup unconfirmed: {unconfirmed:?}"),
+    );
+}
+
+#[tokio::test]
+async fn normal_shutdown_retains_unfinished_application_owners() {
+    let owners = Arc::new(Mutex::new(HashMap::new()));
+    let actor = ActorRef::first(exomonad_actor::ActorId(42));
+    let (settle, pending) = oneshot::channel();
+    let unfinished = tokio::spawn(async move {
+        pending.await.expect("test controls application completion");
+        Ok::<(), String>(())
+    });
+    let task_id = unfinished.id();
+    let error = finish_normal_shutdown(
+        owners.clone(),
+        unfinished,
+        vec![exomonad_actor::ForestRootShutdown::TimedOut { actor }],
+        Err(Box::new(HandoffTestError("application cleanup detail"))),
+        Err(Box::new(HandoffTestError("run detail"))),
+    )
+    .expect_err("unfinished applications retain their owners and observations");
+    let retained = error
+        .downcast::<RetainedInteractiveFleet>()
+        .expect("forest reporting preserves the unfinished fleet carrier");
+    assert!(Arc::ptr_eq(&retained.owners, &owners));
+    assert_eq!(retained.task.id(), task_id);
+    assert!(!retained.task.is_finished());
+    assert_eq!(retained.failures.len(), 1);
+    let pair = retained.failures[0]
+        .downcast_ref::<ApplicationRunCleanupError>()
+        .expect("the original error pair remains inside the owning fleet");
+    assert_eq!(
+        pair.source().unwrap().downcast_ref::<HandoffTestError>(),
+        Some(&HandoffTestError("run detail")),
+    );
+    let cleanup = pair
+        .cleanup
+        .downcast_ref::<ForestShutdownError>()
+        .expect("unfinished applications retain typed forest observations");
+    assert_eq!(
+        cleanup.unconfirmed,
+        vec![exomonad_actor::ForestRootShutdown::TimedOut { actor }],
+    );
+    assert_eq!(
+        cleanup
+            .applications
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<HandoffTestError>(),
+        Some(&HandoffTestError("application cleanup detail")),
+    );
+    let RetainedInteractiveFleet {
+        owners,
+        task,
+        failures,
+    } = *retained;
+    settle.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    drop((owners, failures));
+}
+
+#[tokio::test]
+async fn normal_shutdown_preserves_clean_and_finished_application_results() {
+    let owners = Arc::new(Mutex::new(HashMap::new()));
+    let confirmed = vec![exomonad_actor::ForestRootShutdown::RunResources(
+        exomonad_actor::CleanupComponentOutcome::Confirmed,
+    )];
+    assert!(finish_normal_shutdown(
+        owners.clone(),
+        finished_application_task().await,
+        confirmed.clone(),
+        Ok(()),
+        Ok(()),
+    )
+    .is_ok());
+    let application = Box::new(HandoffTestError("application cleanup only"));
+    let application_address = std::ptr::from_ref(application.as_ref());
+    let error = finish_normal_shutdown(
+        owners.clone(),
+        finished_application_task().await,
+        confirmed,
+        Err(application),
+        Ok(()),
+    )
+    .expect_err("confirmed forest does not replace the original application error");
+    assert!(std::ptr::eq(
+        error.downcast_ref::<HandoffTestError>().unwrap(),
+        application_address,
+    ));
+    let actor = ActorRef::first(exomonad_actor::ActorId(42));
+    let error = finish_normal_shutdown(
+        owners,
+        finished_application_task().await,
+        vec![exomonad_actor::ForestRootShutdown::TimedOut { actor }],
+        Ok(()),
+        Ok(()),
+    )
+    .expect_err("finished applications do not confirm the forest");
+    let forest = error
+        .downcast::<ForestShutdownError>()
+        .expect("forest-only uncertainty keeps its concrete observation");
+    assert_eq!(
+        forest.unconfirmed,
+        vec![exomonad_actor::ForestRootShutdown::TimedOut { actor }],
+    );
+    assert!(forest.applications.is_none());
+    assert!(forest.source().is_none());
+}
+
+#[tokio::test]
 async fn unbounded_repository_event_await_joins_before_actor_retirement() {
     let campaign = test_campaign::TestCampaign::start().await;
     campaign

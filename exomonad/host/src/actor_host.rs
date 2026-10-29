@@ -1579,6 +1579,53 @@ fn handoff_application_owners(
     application_run_cleanup_error(cleanup, run_result)
 }
 
+#[derive(Debug)]
+struct ForestShutdownError {
+    unconfirmed: Vec<exomonad_actor::ForestRootShutdown>,
+    applications: Option<Box<dyn std::error::Error>>,
+}
+
+impl fmt::Display for ForestShutdownError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(error) = &self.applications {
+            write!(f, "{error}; ")?;
+        }
+        write!(
+            f,
+            "resident forest cleanup unconfirmed: {:?}",
+            self.unconfirmed
+        )
+    }
+}
+
+impl std::error::Error for ForestShutdownError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.applications.as_deref()
+    }
+}
+
+fn finish_normal_shutdown(
+    owners: InteractiveOwners,
+    task: tokio::task::JoinHandle<Result<(), String>>,
+    forest: Vec<exomonad_actor::ForestRootShutdown>,
+    cleanup: Result<(), Box<dyn std::error::Error>>,
+    run: Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let unconfirmed = forest
+        .into_iter()
+        .filter(|outcome| !outcome.is_confirmed())
+        .collect::<Vec<_>>();
+    let cleanup = if unconfirmed.is_empty() {
+        cleanup
+    } else {
+        Err(Box::new(ForestShutdownError {
+            unconfirmed,
+            applications: cleanup.err(),
+        }) as Box<dyn std::error::Error>)
+    };
+    handoff_application_owners(owners, task, cleanup, run)
+}
+
 async fn apply_application_failure(
     actor: LocalActorRef,
     failure: ExternalApplicationFailure,
@@ -2543,21 +2590,14 @@ async fn run_owned(
     } else {
         Ok(())
     };
-    let unconfirmed = forest_shutdown
-        .into_iter()
-        .filter(|outcome| !outcome.is_confirmed())
-        .collect::<Vec<_>>();
-    let cleanup = match (cleanup, unconfirmed.is_empty()) {
-        (cleanup, true) => cleanup,
-        (Ok(()), false) => Err(runtime_error(format!(
-            "resident forest cleanup unconfirmed: {unconfirmed:?}"
-        ))),
-        (Err(error), false) => Err(runtime_error(format!(
-            "{error}; resident forest cleanup unconfirmed: {unconfirmed:?}"
-        ))),
-    };
-    handoff_application_owners(application_owners, applications_task, cleanup, result)
-        .map_err(crate::exomonad::HostCommandError::other)
+    finish_normal_shutdown(
+        application_owners,
+        applications_task,
+        forest_shutdown,
+        cleanup,
+        result,
+    )
+    .map_err(crate::exomonad::HostCommandError::other)
 }
 
 /// An embedded application has no independently running native process.
