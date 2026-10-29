@@ -81,7 +81,7 @@ def validate_contract(data):
         requirement = validate_requirement({key: value for key, value in family.items() if key in _REQUIREMENT_KEYS})
         members = family.get('members')
         if not isinstance(members, dict) or not members or set(members) - {
-                'all', 'modules', 'exact', 'exclude_modules', 'exclude_exact'}:
+                'all', 'root_module', 'modules', 'exact', 'exclude_modules', 'exclude_exact'}:
             raise ValueError(f'{name}: invalid family members')
         if 'all' in members:
             if members != {'all': True} or type(members['all']) is not bool or len(families) != 1:
@@ -90,7 +90,11 @@ def validate_contract(data):
         else:
             normalized_members = {kind: _names(members.get(kind, []), f'{name} members.{kind}')
                                   for kind in ('modules', 'exact', 'exclude_modules', 'exclude_exact')}
-            if not normalized_members['modules'] and not normalized_members['exact']:
+            if 'root_module' in members:
+                if type(members['root_module']) is not bool or members['root_module'] is not True:
+                    raise ValueError(f'{name}: members.root_module must be true')
+                normalized_members['root_module'] = True
+            if not (normalized_members.get('root_module') or normalized_members['modules'] or normalized_members['exact']):
                 raise ValueError(f'{name}: family needs positive membership')
         result['families'][name] = {**requirement, 'disposition': disposition, 'members': normalized_members}
     return result
@@ -130,7 +134,8 @@ def _module_matches(prefix, name):
 
 
 def _positive_match(members, name):
-    return (members.get('all', False) or name in members.get('exact', [])
+    return (members.get('all', False) or (members.get('root_module', False) and '::' not in name)
+            or name in members.get('exact', [])
             or any(_module_matches(prefix, name) for prefix in members.get('modules', [])))
 
 

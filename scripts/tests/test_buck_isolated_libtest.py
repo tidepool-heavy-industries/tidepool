@@ -3002,6 +3002,38 @@ class IsolatedLibtestTests(unittest.TestCase):
         for name, matches in expected.items():
             self.assertEqual(runner.execution_contract.family_matches(family, name), matches)
 
+    def test_root_module_selector_matches_only_unqualified_rust_tests(self):
+        family = {'members': {'root_module': True}}
+        for name, expected in (('finite_control', True), ('rooted_controls::service', False),
+                               ('rooted_controls::process_helpers::child', False)):
+            with self.subTest(name=name):
+                self.assertEqual(runner.execution_contract.family_matches(family, name), expected)
+
+    def test_root_module_selector_requires_literal_true(self):
+        for value in (False, 0, 1, 'true', None):
+            with self.subTest(value=value):
+                arguments = self.contract_arguments(families={
+                    'finite': {**self.requirement(), 'members': {'root_module': value}}})
+                with self.assertRaisesRegex(ValueError, 'members.root_module must be true'):
+                    runner.execution_contract.load_contract(arguments[1])
+
+    def test_root_and_child_modules_have_exclusive_raw_family_coverage(self):
+        families = {
+            'finite': {**self.requirement('portable'), 'members': {'root_module': True}},
+            'rooted': {**self.requirement('rooted'), 'members': {
+                'modules': ['rooted_controls'], 'exclude_modules': ['rooted_controls::process_helpers']}},
+            'helper': {**self.requirement(), 'disposition': 'support_process',
+                       'members': {'modules': ['rooted_controls::process_helpers']}}}
+        arguments = self.contract_arguments(families=families)
+        contract = runner.execution_contract.load_contract(arguments[1])
+        names = ['finite_control', 'rooted_controls::service', 'rooted_controls::process_helpers::child']
+        self.assertEqual(runner.execution_contract.validate_discovery(contract, names), {
+            'finite_control': 'finite', 'rooted_controls::service': 'rooted',
+            'rooted_controls::process_helpers::child': 'helper'})
+        contract['families']['rooted']['members']['exclude_modules'] = []
+        with self.assertRaisesRegex(ValueError, 'exactly one family'):
+            runner.execution_contract.validate_discovery(contract, names)
+
     def test_mixed_launch_requires_named_family_and_does_not_validate_unselected_bindings(self):
         families = {
             'normal': {**self.requirement(), 'members': {'exact': ['suite::works', 'suite::ignored']}},
