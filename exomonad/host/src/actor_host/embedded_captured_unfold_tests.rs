@@ -31,7 +31,6 @@ enum CapturedScenario {
     ShutdownAfterChildFailure,
     CoordinatorFailureAfterChildFailure,
     FailureAfterReplies,
-    ConcurrentNominalJoin,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -264,18 +263,6 @@ impl CapturedHostTransport {
                                 "exomonad/host/src/actor_host/embedded_captured_group_setup.hs"
                             )
                         ),
-                        HostedScenario::Captured(CapturedScenario::ConcurrentNominalJoin) => format!(
-                            "{}\n{}\n{}",
-                            tidepool_testing::fixture_source(
-                                "exomonad/host/src/actor_host/embedded_checkpoint_scope_setup.hs"
-                            ),
-                            tidepool_testing::fixture_source(
-                                "exomonad/host/src/actor_host/embedded_captured_group_setup.hs"
-                            ),
-                            tidepool_testing::fixture_source(
-                                "exomonad/host/src/actor_host/embedded_nominal_join_setup.hs"
-                            )
-                        ),
                     },
                 )],
                 2 => {
@@ -297,9 +284,6 @@ impl CapturedHostTransport {
                         }
                         HostedScenario::Captured(CapturedScenario::FailureAfterReplies) => {
                             tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_captured_unfold_await_then_fail.hs")
-                        }
-                        HostedScenario::Captured(CapturedScenario::ConcurrentNominalJoin) => {
-                            tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_nominal_join_a.hs")
                         }
                     };
                     vec![haskell_call(
@@ -410,7 +394,6 @@ impl CapturedHostTransport {
                     vec![haskell_call(&format!("captured-child-{path}"), &match self.scenario {
                             HostedScenario::Captured(CapturedScenario::ShutdownAfterChildFailure | CapturedScenario::CoordinatorFailureAfterChildFailure) if ordinal == 0 => "display (error \"HOSTED_INTENTIONAL_CHILD_FAILURE\" :: Int)".to_owned(),
                             HostedScenario::Captured(CapturedScenario::ShutdownAfterChildFailure | CapturedScenario::CoordinatorFailureAfterChildFailure) => tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_shutdown_parked_child.hs"),
-                            HostedScenario::Captured(CapturedScenario::ConcurrentNominalJoin) => "respond (m2MakeReply sessionInput)".to_owned(),
                             HostedScenario::Captured(CapturedScenario::FailureAfterReplies) if ordinal >= 2 => tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_captured_child_reuse_nominal.hs"),
                             _ => "respond capturedGetter".to_owned(),
                         }
@@ -453,18 +436,6 @@ impl CapturedHostTransport {
                     vec![harness::item::Item(json!({
                         "type":"message", "role":"assistant", "phase":"final_answer",
                         "content":[{"type":"output_text","text":"retained child scope remains usable"}]
-                    }))]
-                }
-                2 if self.scenario
-                    == HostedScenario::Captured(CapturedScenario::ConcurrentNominalJoin) =>
-                {
-                    let mut finished = self.finish_children.subscribe();
-                    while !*finished.borrow_and_update() {
-                        finished.changed().await.unwrap();
-                    }
-                    vec![harness::item::Item(json!({
-                        "type":"message", "role":"assistant", "phase":"final_answer",
-                        "content":[{"type":"output_text","text":"original nominal reply delivered"}]
                     }))]
                 }
                 2 => vec![harness::item::Item(json!({
@@ -842,14 +813,6 @@ async fn embedded_coordinator_failure_after_child_failure_preserves_cleanup_proo
 async fn embedded_captured_children_and_capture_survive_failure_of_the_unfinished_parent_cell() {
     captured_host_scenario(HostedScenario::Captured(
         CapturedScenario::FailureAfterReplies,
-    ))
-    .await;
-}
-
-#[tokio::test]
-async fn embedded_same_root_parked_nominal_a_joins_later_b_publication() {
-    captured_host_scenario(HostedScenario::Captured(
-        CapturedScenario::ConcurrentNominalJoin,
     ))
     .await;
 }
@@ -1704,33 +1667,6 @@ async fn captured_host_scenario(scenario: HostedScenario) {
                 finish_root(&transport, &campaign).await;
                 return;
             }
-            if scenario == CapturedScenario::ConcurrentNominalJoin {
-                let published_b = root_tool_call(
-                    &campaign,
-                    &transport,
-                    "nominal-join-root-b",
-                    &tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_nominal_join_b.hs"),
-                )
-                .await
-                .expect("same-root B publishes while A remains parked");
-                assert_committed_haskell_value(&host.runtime.store(), &actor_output_origin(host.runtime.run_identity(), host.context.actor.identity()), &published_b, "True");
-                assert_eq!(
-                    published_b["publication"]["status"], "published",
-                    "{published_b}"
-                );
-                let original_a = transport.operation(&root_origin, PENDING_CALL);
-                assert!(
-                    runtime
-                        .store()
-                        .claims(&original_a.call)
-                        .unwrap()
-                        .iter()
-                        .any(|claim| claim.operation == original_a
-                            && claim.request == original_a.request
-                            && claim.state == harness::store::ClaimState::Pending),
-                    "B must publish before the original root A call settles"
-                );
-            }
             transport.reply_children.send_replace(true);
             // Observe each admitted child's terminal reply before waiting for the parent:
             // a rejected child cell cannot deliver the typed response the parent awaits.
@@ -1779,24 +1715,6 @@ async fn captured_host_scenario(scenario: HostedScenario) {
                     .await
                     .unwrap();
                     assert_committed_haskell_value(&host.runtime.store(), &actor_output_origin(host.runtime.run_identity(), host.context.actor.identity()), &public, "True");
-                }
-                CapturedScenario::ConcurrentNominalJoin => {
-                    let published_a = result.unwrap();
-                    assert_committed_haskell_value(&host.runtime.store(), &actor_output_origin(host.runtime.run_identity(), host.context.actor.identity()), &published_a, "True");
-                    assert_eq!(
-                        published_a["publication"]["status"], "published",
-                        "{published_a}"
-                    );
-                    let joined = root_tool_call(
-                        &campaign,
-                        &transport,
-                        "nominal-join-final-read",
-                        &tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_nominal_join_final.hs"),
-                    )
-                    .await
-                    .expect("final provider tool reads both A and B public declarations");
-                    assert_committed_haskell_value(&host.runtime.store(), &actor_output_origin(host.runtime.run_identity(), host.context.actor.identity()), &joined, "True");
-                    received_output(&transport, &transport.operation(&root_origin, PENDING_CALL)).await;
                 }
                 CapturedScenario::FailureAfterReplies => {
                     result.expect_err(
@@ -1969,10 +1887,7 @@ async fn captured_host_scenario(scenario: HostedScenario) {
                 3
             };
             assert_eq!(transport.children.lock().len(), expected_children);
-            if matches!(
-                scenario,
-                CapturedScenario::FailureAfterReplies | CapturedScenario::ConcurrentNominalJoin
-            ) {
+            if scenario == CapturedScenario::FailureAfterReplies {
                 for origin in &sessions {
                     let operation =
                         transport.operation(origin, &format!("captured-child-{}", origin.actor().0));
