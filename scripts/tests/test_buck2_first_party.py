@@ -395,6 +395,9 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         families = self.family_contract("tidepool/runtime", "tidepool_runtime_unit_tests")["families"]
         self.assertEqual(families["direct_measurements"]["compiler"], "portable")
         self.assertEqual(families["durable_measurements"]["compiler"], "owned-rooted")
+        self.assertIn("TIDEPOOL_PERFORMANCE_WORKSPACE_ROOT", families["durable_measurements"]["resource_env"])
+        target = self.rule("tidepool/runtime", "tidepool_runtime_durable_measurements_tests", "tidepool_rust_test_cases")
+        self.assertIsNone(target["resource_env"]["TIDEPOOL_PERFORMANCE_WORKSPACE_ROOT"])
         self.assertEqual(families["packet_replay"]["disposition"], "manual_measurement")
         active = families["active_only"]
         self.assertEqual(active["env"]["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"], "0")

@@ -745,7 +745,7 @@ PREPARED_FIXTURE_RESOURCES = {
 @dataclass
 class RuntimeInputs:
     env: dict[str, str] = field(default_factory=dict)
-    resource_env: dict[str, str] = field(default_factory=dict)
+    resource_env: dict[str, str | None] = field(default_factory=dict)
     resources: list[str] = field(default_factory=list)
     haskell_worker: bool = False
     companion_executables: dict[str, str] = field(default_factory=dict)
@@ -924,7 +924,7 @@ def runtime_arguments(inputs: RuntimeInputs):
         lines.extend(["    resources = [", render_strings(inputs.resources, 8), "    ],"])
     if inputs.resource_env:
         lines.append("    resource_env = {")
-        lines.extend(f"        {json.dumps(key)}: {json.dumps(value)}," for key, value in sorted(inputs.resource_env.items()))
+        lines.extend(f"        {json.dumps(key)}: {'None' if value is None else json.dumps(value)}," for key, value in sorted(inputs.resource_env.items()))
         lines.append("    },")
     if inputs.haskell_worker:
         lines.append("    haskell_worker = True,")
@@ -956,6 +956,10 @@ class TestFamily:
     timeout: int = 600
 
     def requirement(self):
+        caller_paths = {key for key, value in self.inputs.resource_env.items() if value is None}
+        if caller_paths and (caller_paths != {"TIDEPOOL_PERFORMANCE_WORKSPACE_ROOT"}
+                             or self.disposition != FamilyDisposition.MANUAL):
+            raise ValueError("caller workspace paths require their named manual family")
         keys = set(self.inputs.resource_env) | {"TIDEPOOL_TEST_SYSTEMD_RUN", "TIDEPOOL_TEST_SYSTEMCTL"}
         result = {
             "compiler": self.compiler.value,
@@ -1143,12 +1147,14 @@ def unit_families(package, target):
         direct_measurements = "session::turn::scaling_tests::direct_measurements"
         durable_measurements = "session::turn::scaling_tests::durable_measurements"
         packet_replay = "session::turn::compiler_packet_replay"
+        durable_inputs = rooted_runtime_inputs(base)
+        durable_inputs.resource_env["TIDEPOOL_PERFORMANCE_WORKSPACE_ROOT"] = None
         return {
             "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure}),
             "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_modules": ["session::render", "session::binding_table", fresh, active_only, direct_measurements, durable_measurements, packet_replay]}, delegated=True),
             "active_only": TestFamily(CompilerOwnership.OWNED_ROOTED, active_inputs, {"modules": [active_only]}, delegated=True),
             "direct_measurements": TestFamily(CompilerOwnership.PORTABLE, base, {"modules": [direct_measurements]}, FamilyDisposition.MANUAL),
-            "durable_measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": [durable_measurements]}, FamilyDisposition.MANUAL, True),
+            "durable_measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, durable_inputs, {"modules": [durable_measurements]}, FamilyDisposition.MANUAL, True),
             "packet_replay": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": [packet_replay]}, FamilyDisposition.MANUAL),
             "fresh_process": TestFamily(CompilerOwnership.ROOTED, rooted_runtime_inputs(base), {"modules": [fresh], "exclude_modules": [child]}),
             "process_helpers": TestFamily(CompilerOwnership.ROOTED, rooted_runtime_inputs(base), {"modules": [child]}, FamilyDisposition.SUPPORT),

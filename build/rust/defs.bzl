@@ -129,7 +129,10 @@ def tidepool_rust_test_cases(
     for key, path in resource_env.items():
         if key in runtime_env:
             fail("resource_env must not duplicate ordinary env: " + key)
-        runtime_env[key] = path
+        # A required caller path is bound by the runner's explicit input option.
+        # Omitting the value never turns the declared resource into an optional input.
+        if path != None:
+            runtime_env[key] = path
         args.extend(["--resource-env", key])
     if jobs != None:
         args.extend(["--jobs", str(jobs)])

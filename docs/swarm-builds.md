@@ -308,6 +308,13 @@ swarm-build just test-native //exomonad/host:exomonad_host_hosted_tests \
   --expected-count 1
 ```
 
+The runtime `durable_measurements` family requires an explicit existing absolute
+parent through `--retained-workspace /absolute/evidence/parent`. The frontend
+validates it before Buck starts, and the runner binds only that declared path
+into the delegated child. An ambient workspace variable does not satisfy the
+requirement. Each case creates and retains its own `durable-workspace-*` child;
+the runner does not invent a retained evidence destination.
+
 Actual libtest discovery requires every case to belong to exactly one family,
 rejects stale selectors and refuses empty selections. Ordinary families run all
 members, including resource-dependent ignored tests. Suite and verify enumerate

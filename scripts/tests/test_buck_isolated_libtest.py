@@ -2041,6 +2041,84 @@ class IsolatedLibtestTests(unittest.TestCase):
         self.assertEqual(len([args for args in observed if '--list' in args]), 2)
         self.assertEqual(len([args for args in observed if '--exact' in args]), 1)
 
+    def test_explicit_retained_workspace_crosses_declared_delegated_transport(self):
+        key = 'TIDEPOOL_PERFORMANCE_WORKSPACE_ROOT'
+        workspace = Path(self.tmp.name) / 'caller retained workspace'
+        workspace.mkdir()
+        launcher = Path(self.tmp.name) / 'service-launcher'
+        launcher.write_text('#!' + sys.executable + '\n' +
+            'import os,sys\n' +
+            'arguments=sys.argv[1:]; environment={}\n' +
+            'for argument in arguments[:arguments.index("--")]:\n' +
+            ' if argument.startswith("--setenv="):\n' +
+            '  name,value=argument[len("--setenv="):].split("=",1); environment[name]=value\n' +
+            'child=arguments[arguments.index("--")+1:]\n' +
+            'os.execve(child[0],child,environment)\n')
+        launcher.chmod(0o700)
+        self.binary.write_text('#!' + sys.executable + '\n' +
+            'import os,pathlib,tempfile\n' +
+            'root=pathlib.Path(os.environ["' + key + '"])\n' +
+            'kept=pathlib.Path(tempfile.mkdtemp(prefix="durable-workspace-",dir=root))\n' +
+            '(kept/"child-receipt").write_text(str(root))\n' +
+            'print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 filtered out")\n')
+        self.binary.chmod(0o700)
+        calls = []
+        namespace = {'sh_test': lambda **kwargs: calls.append(kwargs)}
+        exec('\n'.join(line for line in SCRIPT.with_name('defs.bzl').read_text().splitlines()
+                       if not line.startswith('load(')), namespace)
+        namespace['tidepool_rust_test_cases'](name='retained_input', binary=':binary',
+            execution_contract=':contract', execution_family='fixture',
+            exact_tests=['suite::works'], expected_count=1, resource_env={key: None})
+        rule = calls.pop()
+        self.assertNotIn(key, rule['env'])
+        resources = [key, 'TIDEPOOL_TEST_SYSTEMD_RUN', 'TIDEPOOL_TEST_SYSTEMCTL']
+        contract = self.contract_arguments(default=self.requirement(isolation='delegated', resources=resources))
+        rule['args'][rule['args'].index('$(location :contract)')] = contract[1]
+        rule['env'].update(TIDEPOOL_TEST_SYSTEMD_RUN=str(launcher), TIDEPOOL_TEST_SYSTEMCTL=sys.executable)
+        def run(args, timeout, service_slice=None, service_record=None, environment=None, declared_resources=()):
+            discovered = self.discover(args)
+            if discovered is not None:
+                return discovered
+            command, _ = runner.delegated_command(args, timeout, service_slice, service_record,
+                                                   environment, declared_resources)
+            result = subprocess.run(command, env={}, capture_output=True, text=True, timeout=5)
+            result.cleanup_confirmed = True
+            service_record['cleanup_confirmed'] = True
+            return result
+        with patch.dict(os.environ, {**rule['env'], key: '/ambient/value/must/not/win'}):
+            result, _, errors = self.invoke(rule['args'][1:] + ['--retained-workspace', str(workspace)], run)
+        self.assertEqual(result, 0, errors)
+        receipts = list(workspace.glob('durable-workspace-*/child-receipt'))
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0].read_text(), str(workspace))
+
+    def test_retained_workspace_refuses_missing_invalid_and_unselected_inputs_before_launch(self):
+        key = 'TIDEPOOL_PERFORMANCE_WORKSPACE_ROOT'
+        root = Path(self.tmp.name)
+        file = root / 'regular-file'
+        file.write_text('not a directory')
+        resources = [key]
+        arguments = self.contract_arguments(default=self.requirement(resources=resources))
+        cases = [([], 'requires --retained-workspace'),
+                 (['--retained-workspace', 'relative'], 'absolute directory'),
+                 (['--retained-workspace', str(file)], 'must name a directory'),
+                 (['--retained-workspace', str(root / 'missing')], 'No such file')]
+        for extra, expected in cases:
+            with self.subTest(extra=extra), patch.dict(os.environ, {key: str(root)}), \
+                 patch.object(runner, 'execute') as execute, patch.object(runner.tempfile, 'mkdtemp') as allocate, \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
+                result = self.run_main([str(self.binary), *arguments, '--resource-env', key, *extra])
+            self.assertEqual(result, 1)
+            self.assertIn(expected, errors.getvalue())
+            execute.assert_not_called()
+            allocate.assert_not_called()
+        with patch.object(runner, 'execute') as execute, \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
+            result = self.run_main([str(self.binary), '--retained-workspace', str(root)])
+        self.assertEqual(result, 1)
+        self.assertIn('does not accept --retained-workspace', errors.getvalue())
+        execute.assert_not_called()
+
     def test_declared_command_path_survives_haskell_setup_and_both_execution_modes(self):
         tools = Path(self.tmp.name) / 'declared-command-tools'
         tools.mkdir()

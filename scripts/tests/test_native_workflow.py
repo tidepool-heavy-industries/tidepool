@@ -90,6 +90,27 @@ class NativeWorkflowTests(unittest.TestCase):
                                            'suite::not_discovered_yet', '--expected-count', '1']), 0)
         buck.assert_called_once()
 
+    def test_retained_workspace_admission_precedes_buck_and_is_family_owned(self):
+        data = self.mixed_metadata()
+        key = 'TIDEPOOL_PERFORMANCE_WORKSPACE_ROOT'
+        data['execution_families']['//pkg:unit']['contract']['families']['live']['resource_env'] = [key]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for arguments in ([], ['--retained-workspace', 'relative'],
+                              ['--retained-workspace', str(root / 'missing')]):
+                with self.subTest(arguments=arguments), patch.object(workflow, 'roster', return_value=data), \
+                     patch.object(workflow, 'buck') as buck, self.assertRaises((ValueError, OSError)):
+                    workflow.main(['test-native', '//pkg:unit_live', *arguments])
+                buck.assert_not_called()
+            arguments = ['--retained-workspace', str(root)]
+            with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck', return_value=0) as buck:
+                self.assertEqual(workflow.main(['test-native', '//pkg:unit_live', *arguments]), 0)
+            self.assertEqual(buck.call_args.args, ('run', ['//pkg:unit_live'], arguments))
+            with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck') as buck, \
+                 self.assertRaisesRegex(ValueError, 'does not accept'):
+                workflow.main(['test-native', '//pkg:unit_ordinary', *arguments])
+            buck.assert_not_called()
+
     def test_known_native_family_validates_args_and_refuses_ownership_overrides(self):
         data = self.mixed_metadata()
         invalid = [(['--exact', 'suite::first', '--expected-count', '2'], ValueError),

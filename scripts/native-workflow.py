@@ -218,6 +218,7 @@ def validate_libtest_arguments(arguments, family, alias=None):
     runner.validate_family_resources(family, family["resource_env"],
         foreground_jobs=options.foreground_jobs, preparation_jobs=options.preparation_jobs,
         compiler_workers=options.compiler_workers)
+    runner.retained_workspace_binding(family, options.retained_workspace)
     for name in options.exact_names or []:
         if not execution_contract.family_matches(family, name) or (alias is not None and name not in alias):
             raise ValueError(f"exact test {name!r} is outside selected family or alias")

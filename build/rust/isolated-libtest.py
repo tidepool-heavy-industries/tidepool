@@ -558,6 +558,8 @@ def parse_args(argv, *, require_binary=True):
                             help='positive per-request compiler allowance; owned-resident only')
     parser.add_argument('--compiler-workers', type=int,
                         help='resident compiler worker processes; owned-resident only (default: 1)')
+    parser.add_argument('--retained-workspace', type=Path, action=SingleSelection,
+                        help='existing absolute parent for a family requiring retained workspace evidence')
     parser.add_argument('--output-dir', type=Path,
                          help='retain bounded stdout/stderr and outcomes in a fresh or empty directory')
     parser.add_argument('--retain-artifacts', action='store_true',
@@ -665,6 +667,22 @@ def validate_family_resources(family, declared_resources, *,
             ) and requirement['compiler'] != 'owned-rooted':
         raise ValueError('compiler allowances and workers require owned-rooted execution')
     return requirement
+
+
+def retained_workspace_binding(requirement, path):
+    name = 'TIDEPOOL_PERFORMANCE_WORKSPACE_ROOT'
+    if name not in requirement['resource_env']:
+        if path is not None:
+            raise ValueError('selected family does not accept --retained-workspace')
+        return {}
+    if path is None:
+        raise ValueError('selected family requires --retained-workspace with an existing absolute directory')
+    path = Path(path)
+    if not path.is_absolute():
+        raise ValueError('--retained-workspace must be an absolute directory')
+    if not stat.S_ISDIR(path.stat().st_mode):
+        raise ValueError('--retained-workspace must name a directory')
+    return {name: str(path)}
 
 
 class LibtestSummary(NamedTuple):
@@ -1945,6 +1963,7 @@ def main(argv=None):
             requirement = validate_family_resources(family, options.resource_env,
                 foreground_jobs=options.foreground_jobs, preparation_jobs=options.preparation_jobs,
                 compiler_workers=options.compiler_workers)
+            os.environ.update(retained_workspace_binding(requirement, options.retained_workspace))
             resolve_resource_environment(options.resource_env)
             selected_environment = project_family_environment(requirement, options.resource_env,
                 execution_contract.declared_environment_names(contract))
