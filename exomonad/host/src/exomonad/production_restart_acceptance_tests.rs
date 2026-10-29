@@ -18,7 +18,8 @@ use std::{
     },
 };
 
-const HELPER: &str = "exomonad::production_restart_acceptance_tests::outer_host_process";
+const HELPER: &str =
+    "exomonad::production_restart_acceptance_tests::process_helpers::outer_host_process";
 const ROOT: &str = "TIDEPOOL_OUTER_RESTART_ROOT";
 const PHASE: &str = "TIDEPOOL_OUTER_RESTART_PHASE";
 const SLICE: &str = "tidepool-completion-build.slice";
@@ -198,58 +199,63 @@ impl ResponsesTransport for Provider {
     }
 }
 
-#[test]
-#[ignore = "subprocess entry; parent owns its inputs, lifetime and observations"]
-fn outer_host_process() {
-    let root = PathBuf::from(std::env::var_os(ROOT).expect("parent supplies exact fixture root"));
-    let phase = std::env::var(PHASE).expect("parent supplies exact fixture phase");
-    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
-        if phase == "resources" {
-            resources::serve(root.join("resources/resources.sock"), root.join("resources/policy.toml")).await.unwrap();
-            return;
-        }
-        let selected_root = run_root(&root);
-        let run_id = selected_root.file_name().unwrap().to_str().unwrap().to_owned();
-        let provider = Arc::new(Provider { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) });
-        let (hooks, _stop, assembly) = HostTestHooks::external_provider(provider);
-        let host = host_with_test_hooks(HostOptions { run_id, run_root: selected_root }, hooks, root.join("resources/resources.sock"));
-        tokio::pin!(host);
-        tokio::select! {
-            result = &mut host => {
-                if phase.starts_with("refusal-") {
-                    let error = result.expect_err("missing evidence must refuse startup");
-                    let permanent = matches!(error, HostCommandError::BootRefusal(_));
-                    write_json(&evidence(&root, &phase, "refusal.json"), &json!({"permanent":permanent,"error":error.to_string()}));
-                    assert!(permanent, "startup refusal lost its permanent typed classification: {error}");
-                    return;
-                }
-                panic!("outer host exited before assembly: {result:?}");
-            },
-            context = assembly => {
-                assert!(!phase.starts_with("refusal-"), "host assembled despite missing admitted evidence");
-                let context = context.expect("production assembly must issue observations");
-                let identity = loop {
-                    if let Ok(identity) = context.conversation_identity() {
-                        break identity;
-                    }
-                    tokio::select! {
-                        result = &mut host => panic!("production host exited before conversation binding: {result:?}"),
-                        terminal = context.actor.terminal().wait() => panic!("original actor terminated before conversation binding: {terminal:?}"),
-                        _ = tokio::time::sleep(Duration::from_millis(10)) => {},
-                    }
-                };
-                write_json(&evidence(&root, &phase, "assembled.json"), &json!({
-                    "identity":identity, "actor":context.actor.identity(), "address":context.service_address,
-                    "selected_account":context.store().run_account(&identity.run).unwrap(),
-                }));
-                // Assembly handles carry authority; release them before the
-                // production host's physical lease acknowledgement can complete.
-                drop(context);
+mod process_helpers {
+    use super::*;
+
+    #[test]
+    #[ignore = "subprocess entry; parent owns its inputs, lifetime and observations"]
+    fn outer_host_process() {
+        let root =
+            PathBuf::from(std::env::var_os(ROOT).expect("parent supplies exact fixture root"));
+        let phase = std::env::var(PHASE).expect("parent supplies exact fixture phase");
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
+            if phase == "resources" {
+                resources::serve(root.join("resources/resources.sock"), root.join("resources/policy.toml")).await.unwrap();
+                return;
             }
-        }
-        host.await.unwrap();
-        write_json(&evidence(&root, &phase, "released.json"), &json!({"host_returned":true}));
-    });
+            let selected_root = run_root(&root);
+            let run_id = selected_root.file_name().unwrap().to_str().unwrap().to_owned();
+            let provider = Arc::new(Provider { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) });
+            let (hooks, _stop, assembly) = HostTestHooks::external_provider(provider);
+            let host = host_with_test_hooks(HostOptions { run_id, run_root: selected_root }, hooks, root.join("resources/resources.sock"));
+            tokio::pin!(host);
+            tokio::select! {
+                result = &mut host => {
+                    if phase.starts_with("refusal-") {
+                        let error = result.expect_err("missing evidence must refuse startup");
+                        let permanent = matches!(error, HostCommandError::BootRefusal(_));
+                        write_json(&evidence(&root, &phase, "refusal.json"), &json!({"permanent":permanent,"error":error.to_string()}));
+                        assert!(permanent, "startup refusal lost its permanent typed classification: {error}");
+                        return;
+                    }
+                    panic!("outer host exited before assembly: {result:?}");
+                },
+                context = assembly => {
+                    assert!(!phase.starts_with("refusal-"), "host assembled despite missing admitted evidence");
+                    let context = context.expect("production assembly must issue observations");
+                    let identity = loop {
+                        if let Ok(identity) = context.conversation_identity() {
+                            break identity;
+                        }
+                        tokio::select! {
+                            result = &mut host => panic!("production host exited before conversation binding: {result:?}"),
+                            terminal = context.actor.terminal().wait() => panic!("original actor terminated before conversation binding: {terminal:?}"),
+                            _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+                        }
+                    };
+                    write_json(&evidence(&root, &phase, "assembled.json"), &json!({
+                        "identity":identity, "actor":context.actor.identity(), "address":context.service_address,
+                        "selected_account":context.store().run_account(&identity.run).unwrap(),
+                    }));
+                    // Assembly handles carry authority; release them before the
+                    // production host's physical lease acknowledgement can complete.
+                    drop(context);
+                }
+            }
+            host.await.unwrap();
+            write_json(&evidence(&root, &phase, "released.json"), &json!({"host_returned":true}));
+        });
+    }
 }
 
 struct Process(Child);

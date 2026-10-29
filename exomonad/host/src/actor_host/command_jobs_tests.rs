@@ -2068,30 +2068,213 @@ async fn command_skill_examples_execute_in_the_resident_workbench() {
         .await;
 }
 
-#[tokio::test]
-#[ignore = "manual resident declaration latency probe; no subprocess execution"]
-async fn command_description_latency_probe() {
-    let campaign = TestCampaign::start().await;
-    campaign
-        .run_scenario(|campaign| {
-            Box::pin(async move {
-                for (label, source) in [
-                    ("argv-first", "let a = Cmd.argv [\"printf\", \"one\"]"),
-                    ("quote-first", "let b = [bash|printf two|]"),
-                    ("quote-second", "let c = [bash|printf three|]"),
-                    ("argv-second", "let d = Cmd.argv [\"printf\", \"four\"]"),
-                    ("reuse", "Cmd.describe b"),
-                ] {
-                    let start = std::time::Instant::now();
-                    committed(campaign, source).await;
-                    eprintln!(
-                        "command-description {label} elapsed_ms={}",
-                        start.elapsed().as_millis()
-                    );
-                }
+mod measurements {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "manual resident declaration latency probe; no subprocess execution"]
+    async fn command_description_latency_probe() {
+        let campaign = TestCampaign::start().await;
+        campaign
+            .run_scenario(|campaign| {
+                Box::pin(async move {
+                    for (label, source) in [
+                        ("argv-first", "let a = Cmd.argv [\"printf\", \"one\"]"),
+                        ("quote-first", "let b = [bash|printf two|]"),
+                        ("quote-second", "let c = [bash|printf three|]"),
+                        ("argv-second", "let d = Cmd.argv [\"printf\", \"four\"]"),
+                        ("reuse", "Cmd.describe b"),
+                    ] {
+                        let start = std::time::Instant::now();
+                        committed(campaign, source).await;
+                        eprintln!(
+                            "command-description {label} elapsed_ms={}",
+                            start.elapsed().as_millis()
+                        );
+                    }
+                })
             })
-        })
-        .await;
+            .await;
+    }
+
+    /// Provider replies are scripted; named dispatch, JSON inputs, commands, hooks
+    /// and canonical result publication use the production owners.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the owned compiler and delegated production command resources"]
+    async fn source_named_bash_soak_retains_one_hundred_command_receipts() {
+        use super::super::hosted_test_context::HostedTestRuntime;
+        use super::super::test_campaign::{
+            hosted_script_provider_with_envelopes, hosted_test_settings, next_hosted_script_round,
+            prepare_performance_traces, record_phase,
+        };
+        use harness::model::AgentPath;
+        use std::collections::{BTreeSet, VecDeque};
+
+        let (host_trace, _compiler_trace, phases, compiler, capture) = prepare_performance_traces();
+        assert_eq!(
+            capture["status"], "installed",
+            "the measurement owns its trace"
+        );
+        assert_eq!(
+            capture["profile"], "full",
+            "materialization events are declared inputs"
+        );
+        let compiler_pid = u32::try_from(compiler["daemon_pid"].as_u64().unwrap()).unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let settings = hosted_test_settings(&files, 1);
+        let (provider, mut requests) = hosted_script_provider_with_envelopes();
+        let host = HostedTestRuntime::start_configured_with_command_resources(
+            &settings,
+            &provider,
+            exomonad_node::command_resources::CommandResourcePolicy {
+                general_bytes: 2 * exomonad_node::command_resources::GIB,
+                protected_bytes: 0,
+                swap_max_bytes: 0,
+                ..Default::default()
+            },
+            |config| {
+                super::super::scaffold_admission_tests::prepared_scaffold(config);
+                super::super::test_campaign::configure_command_path(config);
+                config.jev = Some(Arc::new(super::super::test_campaign::FixtureJev));
+                let authored = config.workspace.join(".exomonad");
+                std::fs::write(
+                    authored.join("AgentSpec.hs"),
+                    tidepool_testing::fixture_source(
+                        "exomonad/host/src/actor_host/command_soak_spec.hs",
+                    ),
+                )
+                .unwrap();
+                std::fs::create_dir_all(authored.join("state")).unwrap();
+                std::fs::write(authored.join("state/command-soak-ledger"), b"").unwrap();
+            },
+        )
+        .await
+        .expect("source-only AgentSpec prepares through the actual host");
+        let shutdown_trace = host_trace.clone();
+        let shutdown_phases = phases.clone();
+        host.run_scenario(|host| Box::pin(async move {
+            host.assert_source_workspace_original_handoff().await;
+            let root = AgentPath("/root".into());
+            let actor = host.context.actor.identity();
+            let mut pending = VecDeque::new();
+            let mut jobs = BTreeSet::new();
+            let mut retained = Vec::new();
+            record_phase(&phases, named_bash_soak_sample(&host_trace, compiler_pid, 0));
+            host.http_input("Run the deterministic named Bash receipt soak.")
+                .await.unwrap();
+            let mut round = host.while_host_running(next_hosted_script_round(
+                &mut requests, &mut pending, &root,
+            )).await.expect("the actual root requests its first provider response");
+            let mut completed = 0usize;
+            // A separate warm call and increasing settled batches expose retained
+            // growth without introducing one hundred Haskell declarations.
+            for width in [1, 9, 15, 25, 25, 25] {
+                let issuer = round.host_identity();
+                let calls = (completed..completed + width).map(|index| {
+                    let call = format!("named-bash-soak-{index:03}");
+                    let command = format!(
+                        "printf '{index}\\n' >> .exomonad/state/command-soak-ledger; printf 'soak-{index}\\n'"
+                    );
+                    (call, serde_json::json!({
+                        "cmd": command, "yield_time_ms": 30000, "max_output_bytes": 2048,
+                    }))
+                }).collect::<Vec<_>>();
+                let operations = calls.iter().map(|(call, _)| round.operation(call)).collect::<Vec<_>>();
+                let submitted = calls.iter().map(|(call, arguments)| {
+                    (call.as_str(), "bash", arguments.clone())
+                }).collect::<Vec<_>>();
+                round.functions(&submitted);
+                let scheduler = host.runtime.scheduler();
+                for operation in &operations {
+                    let terminal = host.while_host_running(scheduler.wait(operation)).await
+                        .expect("host remains live while the exact command settles")
+                        .expect("the scheduled named operation remains available");
+                    assert!(matches!(terminal, harness::turn::JobOutput::Completed(Ok(_))),
+                        "{operation:?}: {terminal:?}");
+                }
+                round = host.while_operation_succeeds(
+                    operations.last().unwrap(),
+                    next_hosted_script_round(&mut requests, &mut pending, &root),
+                ).await.expect("the next provider request follows exact operation success");
+                let store = host.runtime.store();
+                for (offset, operation) in operations.iter().enumerate() {
+                    let index = completed + offset;
+                    let stored = store.inspect_embedded_result(&issuer, operation).unwrap()
+                        .expect("the issuing operation retains its canonical receipt");
+                    assert_eq!(stored.terminal, harness::store::TerminalOutcome::Success);
+                    assert_eq!(stored.output_format, harness::provider::OutputFormat::NativeReceiptV1);
+                    let envelope: serde_json::Value = serde_json::from_str(
+                        stored.item.0["output"].as_str().unwrap(),
+                    ).unwrap();
+                    let receipt = &envelope["nativeResult"]["body"];
+                    assert_eq!(envelope["nativeResult"]["kind"], "workbench", "{envelope}");
+                    require_committed(receipt);
+                    assert_eq!(receipt["publication"]["status"], "published", "{receipt}");
+                    assert_eq!(receipt["publication"]["bindings"], serde_json::json!([]));
+                    let items = receipt["items"].as_array().unwrap();
+                    assert_eq!(items.len(), 1, "one named call owns one completed item");
+                    let item = &items[0];
+                    assert_eq!(item["installedBindings"], serde_json::json!([]));
+                    assert_eq!(item["afterTool"]["annotation"]["kind"], "annotated");
+                    assert_eq!(item["afterTool"]["annotation"]["text"], "command-soak-after-tool");
+                    let value = &item["value"];
+                    assert_eq!(value["state"], "Finished", "{value}");
+                    assert_eq!(value["successful"], true, "{value}");
+                    assert_eq!(value["outcome"], serde_json::json!({"tag":"OutcomeExited","contents":0}));
+                    assert_eq!(value["cleanup"], "CleanupClean", "{value}");
+                    let job = value["session_id"].as_str().unwrap().to_owned();
+                    assert!(jobs.insert(job.clone()), "each command owns a distinct job");
+                    let output = item["output"].as_str().unwrap();
+                    let (session_line, body) = output.split_once('\n').expect("rendered command session header");
+                    assert_eq!(session_line, format!("session_id: {job}"), "{item}");
+                    let expected_stdout = format!("soak-{index}\n");
+                let (_, page) = body.split_once('\n').expect("rendered terminal header precedes stream page");
+                let expected_header = format!("stdout · bytes 0..{} of {} · EOF\n", expected_stdout.len(), expected_stdout.len());
+                let stdout = page.strip_prefix(&expected_header).expect("native stdout page names the original byte range");
+                assert_eq!(stdout, format!("{expected_stdout}\n"), "the exact operation retains its own complete stdout: {item}");
+                    assert_eq!(value["complete"], true, "{item}");
+                    assert_eq!(value["stdout_end"], expected_stdout.len(), "{item}");
+                    assert_eq!(value["stderr_end"], 0, "{item}");
+                    let projected = super::super::embedded_policy::project_retained_result(&stored, operation)
+                        .unwrap().expect("the owner accepts its native result format");
+                    assert_eq!(round.settled_output(&operation.call.0), projected,
+                        "provider output comes from the after-tool canonical Store result");
+                    retained.push((issuer.clone(), operation.clone(), receipt.clone(), job, index));
+                }
+                completed += width;
+                record_phase(&phases, named_bash_soak_sample(&host_trace, compiler_pid, completed));
+            }
+            assert_eq!(completed, 100);
+            assert_eq!(jobs.len(), 100);
+            let ledger = host.context.config.workspace.join(".exomonad/state/command-soak-ledger");
+            let original_ledger = std::fs::read_to_string(&ledger).unwrap();
+            let mut executed = original_ledger.lines().map(|line| line.parse::<usize>().unwrap()).collect::<Vec<_>>();
+            executed.sort_unstable();
+            assert_eq!(executed, (0..100).collect::<Vec<_>>(),
+                "the real shell side effects prove each named invocation executed once");
+            let store = host.runtime.store();
+            for (issuer, operation, original, _, _) in &retained {
+                let recorded = store.inspect_embedded_result(issuer, operation).unwrap().unwrap();
+                let envelope: serde_json::Value = serde_json::from_str(recorded.item.0["output"].as_str().unwrap()).unwrap();
+                assert_eq!(&envelope["nativeResult"]["body"], original);
+            }
+            assert_eq!(std::fs::read_to_string(ledger).unwrap(), original_ledger,
+                "looking up the same retained operations does not replay commands");
+            let artifact = std::path::PathBuf::from(std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT").unwrap());
+            let receipts = retained.into_iter().map(|(issuer, operation, canonical, job, index)| {
+                serde_json::json!({"index":index,"operation":operation,"issuer":issuer,"session_id":job,"canonical":canonical})
+            }).collect::<Vec<_>>();
+            std::fs::write(artifact.join("named-bash-soak-receipts.json"), serde_json::to_vec_pretty(&receipts).unwrap()).unwrap();
+            host.context.config.command_resources.as_ref().unwrap().seal_producer(
+                &exomonad_node::command_resources::CommandActorIdentity::new(actor.id.0, actor.incarnation.0),
+            ).await.expect("all real command allocations and work settled before host shutdown");
+            record_phase(&phases, serde_json::json!({"schema":1,"phase":"named-bash-soak-command-cleanup","completed_calls":100,"producer_sealed":true}));
+            round.finish();
+        })).await;
+        let mut settled = named_bash_soak_sample(&shutdown_trace, compiler_pid, 100);
+        settled["phase"] = serde_json::json!("named-bash-soak-after-host-shutdown");
+        record_phase(&shutdown_phases, settled);
+    }
 }
 
 #[tokio::test]
@@ -3282,183 +3465,6 @@ async fn a_job_finished_before_its_watch_registers_wakes_exactly_once() {
         matches!(event, LocalResidentDeployment::SettlementChanged { .. })
     });
 })).await;
-}
-
-/// Provider replies are scripted; named dispatch, JSON inputs, commands, hooks
-/// and canonical result publication use the production owners.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the owned compiler and delegated production command resources"]
-async fn source_named_bash_soak_retains_one_hundred_command_receipts() {
-    use super::hosted_test_context::HostedTestRuntime;
-    use super::test_campaign::{
-        hosted_script_provider_with_envelopes, hosted_test_settings, next_hosted_script_round,
-        prepare_performance_traces, record_phase,
-    };
-    use harness::model::AgentPath;
-    use std::collections::{BTreeSet, VecDeque};
-
-    let (host_trace, _compiler_trace, phases, compiler, capture) = prepare_performance_traces();
-    assert_eq!(
-        capture["status"], "installed",
-        "the measurement owns its trace"
-    );
-    assert_eq!(
-        capture["profile"], "full",
-        "materialization events are declared inputs"
-    );
-    let compiler_pid = u32::try_from(compiler["daemon_pid"].as_u64().unwrap()).unwrap();
-    let files = tempfile::tempdir().unwrap();
-    let settings = hosted_test_settings(&files, 1);
-    let (provider, mut requests) = hosted_script_provider_with_envelopes();
-    let host = HostedTestRuntime::start_configured_with_command_resources(
-        &settings,
-        &provider,
-        exomonad_node::command_resources::CommandResourcePolicy {
-            general_bytes: 2 * exomonad_node::command_resources::GIB,
-            protected_bytes: 0,
-            swap_max_bytes: 0,
-            ..Default::default()
-        },
-        |config| {
-            super::scaffold_admission_tests::prepared_scaffold(config);
-            super::test_campaign::configure_command_path(config);
-            config.jev = Some(Arc::new(super::test_campaign::FixtureJev));
-            let authored = config.workspace.join(".exomonad");
-            std::fs::write(
-                authored.join("AgentSpec.hs"),
-                tidepool_testing::fixture_source(
-                    "exomonad/host/src/actor_host/command_soak_spec.hs",
-                ),
-            )
-            .unwrap();
-            std::fs::create_dir_all(authored.join("state")).unwrap();
-            std::fs::write(authored.join("state/command-soak-ledger"), b"").unwrap();
-        },
-    )
-    .await
-    .expect("source-only AgentSpec prepares through the actual host");
-    let shutdown_trace = host_trace.clone();
-    let shutdown_phases = phases.clone();
-    host.run_scenario(|host| Box::pin(async move {
-        host.assert_source_workspace_original_handoff().await;
-        let root = AgentPath("/root".into());
-        let actor = host.context.actor.identity();
-        let mut pending = VecDeque::new();
-        let mut jobs = BTreeSet::new();
-        let mut retained = Vec::new();
-        record_phase(&phases, named_bash_soak_sample(&host_trace, compiler_pid, 0));
-        host.http_input("Run the deterministic named Bash receipt soak.")
-            .await.unwrap();
-        let mut round = host.while_host_running(next_hosted_script_round(
-            &mut requests, &mut pending, &root,
-        )).await.expect("the actual root requests its first provider response");
-        let mut completed = 0usize;
-        // A separate warm call and increasing settled batches expose retained
-        // growth without introducing one hundred Haskell declarations.
-        for width in [1, 9, 15, 25, 25, 25] {
-            let issuer = round.host_identity();
-            let calls = (completed..completed + width).map(|index| {
-                let call = format!("named-bash-soak-{index:03}");
-                let command = format!(
-                    "printf '{index}\\n' >> .exomonad/state/command-soak-ledger; printf 'soak-{index}\\n'"
-                );
-                (call, serde_json::json!({
-                    "cmd": command, "yield_time_ms": 30000, "max_output_bytes": 2048,
-                }))
-            }).collect::<Vec<_>>();
-            let operations = calls.iter().map(|(call, _)| round.operation(call)).collect::<Vec<_>>();
-            let submitted = calls.iter().map(|(call, arguments)| {
-                (call.as_str(), "bash", arguments.clone())
-            }).collect::<Vec<_>>();
-            round.functions(&submitted);
-            let scheduler = host.runtime.scheduler();
-            for operation in &operations {
-                let terminal = host.while_host_running(scheduler.wait(operation)).await
-                    .expect("host remains live while the exact command settles")
-                    .expect("the scheduled named operation remains available");
-                assert!(matches!(terminal, harness::turn::JobOutput::Completed(Ok(_))),
-                    "{operation:?}: {terminal:?}");
-            }
-            round = host.while_operation_succeeds(
-                operations.last().unwrap(),
-                next_hosted_script_round(&mut requests, &mut pending, &root),
-            ).await.expect("the next provider request follows exact operation success");
-            let store = host.runtime.store();
-            for (offset, operation) in operations.iter().enumerate() {
-                let index = completed + offset;
-                let stored = store.inspect_embedded_result(&issuer, operation).unwrap()
-                    .expect("the issuing operation retains its canonical receipt");
-                assert_eq!(stored.terminal, harness::store::TerminalOutcome::Success);
-                assert_eq!(stored.output_format, harness::provider::OutputFormat::NativeReceiptV1);
-                let envelope: serde_json::Value = serde_json::from_str(
-                    stored.item.0["output"].as_str().unwrap(),
-                ).unwrap();
-                let receipt = &envelope["nativeResult"]["body"];
-                assert_eq!(envelope["nativeResult"]["kind"], "workbench", "{envelope}");
-                require_committed(receipt);
-                assert_eq!(receipt["publication"]["status"], "published", "{receipt}");
-                assert_eq!(receipt["publication"]["bindings"], serde_json::json!([]));
-                let items = receipt["items"].as_array().unwrap();
-                assert_eq!(items.len(), 1, "one named call owns one completed item");
-                let item = &items[0];
-                assert_eq!(item["installedBindings"], serde_json::json!([]));
-                assert_eq!(item["afterTool"]["annotation"]["kind"], "annotated");
-                assert_eq!(item["afterTool"]["annotation"]["text"], "command-soak-after-tool");
-                let value = &item["value"];
-                assert_eq!(value["state"], "Finished", "{value}");
-                assert_eq!(value["successful"], true, "{value}");
-                assert_eq!(value["outcome"], serde_json::json!({"tag":"OutcomeExited","contents":0}));
-                assert_eq!(value["cleanup"], "CleanupClean", "{value}");
-                let job = value["session_id"].as_str().unwrap().to_owned();
-                assert!(jobs.insert(job.clone()), "each command owns a distinct job");
-                let output = item["output"].as_str().unwrap();
-                let (session_line, body) = output.split_once('\n').expect("rendered command session header");
-                assert_eq!(session_line, format!("session_id: {job}"), "{item}");
-                let (_, stdout) = body.split_once('\n').expect("rendered terminal header precedes complete output");
-                let expected_stdout = format!("soak-{index}\n");
-                assert_eq!(stdout, expected_stdout, "the exact operation retains its own stdout: {item}");
-                assert_eq!(value["complete"], true, "{item}");
-                assert_eq!(value["stdout_end"], expected_stdout.len(), "{item}");
-                assert_eq!(value["stderr_end"], 0, "{item}");
-                let projected = super::embedded_policy::project_retained_result(&stored, operation)
-                    .unwrap().expect("the owner accepts its native result format");
-                assert_eq!(round.settled_output(&operation.call.0), projected,
-                    "provider output comes from the after-tool canonical Store result");
-                retained.push((issuer.clone(), operation.clone(), receipt.clone(), job, index));
-            }
-            completed += width;
-            record_phase(&phases, named_bash_soak_sample(&host_trace, compiler_pid, completed));
-        }
-        assert_eq!(completed, 100);
-        assert_eq!(jobs.len(), 100);
-        let ledger = host.context.config.workspace.join(".exomonad/state/command-soak-ledger");
-        let original_ledger = std::fs::read_to_string(&ledger).unwrap();
-        let mut executed = original_ledger.lines().map(|line| line.parse::<usize>().unwrap()).collect::<Vec<_>>();
-        executed.sort_unstable();
-        assert_eq!(executed, (0..100).collect::<Vec<_>>(),
-            "the real shell side effects prove each named invocation executed once");
-        let store = host.runtime.store();
-        for (issuer, operation, original, _, _) in &retained {
-            let recorded = store.inspect_embedded_result(issuer, operation).unwrap().unwrap();
-            let envelope: serde_json::Value = serde_json::from_str(recorded.item.0["output"].as_str().unwrap()).unwrap();
-            assert_eq!(&envelope["nativeResult"]["body"], original);
-        }
-        assert_eq!(std::fs::read_to_string(ledger).unwrap(), original_ledger,
-            "looking up the same retained operations does not replay commands");
-        let artifact = std::path::PathBuf::from(std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT").unwrap());
-        let receipts = retained.into_iter().map(|(issuer, operation, canonical, job, index)| {
-            serde_json::json!({"index":index,"operation":operation,"issuer":issuer,"session_id":job,"canonical":canonical})
-        }).collect::<Vec<_>>();
-        std::fs::write(artifact.join("named-bash-soak-receipts.json"), serde_json::to_vec_pretty(&receipts).unwrap()).unwrap();
-        host.context.config.command_resources.as_ref().unwrap().seal_producer(
-            &exomonad_node::command_resources::CommandActorIdentity::new(actor.id.0, actor.incarnation.0),
-        ).await.expect("all real command allocations and work settled before host shutdown");
-        record_phase(&phases, serde_json::json!({"schema":1,"phase":"named-bash-soak-command-cleanup","completed_calls":100,"producer_sealed":true}));
-        round.finish();
-    })).await;
-    let mut settled = named_bash_soak_sample(&shutdown_trace, compiler_pid, 100);
-    settled["phase"] = serde_json::json!("named-bash-soak-after-host-shutdown");
-    record_phase(&shutdown_phases, settled);
 }
 
 fn named_bash_soak_sample(

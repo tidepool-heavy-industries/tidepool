@@ -754,36 +754,40 @@ _ <- case answer of
 })).await;
 }
 
-/// Haskell cell -> host effect -> live TypeSafe API -> typed answer. Opt-in:
-/// `TYPESAFE_API_KEY` must be set; run with `--ignored`.
-#[tokio::test]
-#[ignore = "calls the live TypeSafe API; needs TYPESAFE_API_KEY"]
-async fn live_jev_from_a_haskell_cell() {
-    assert!(
-        std::env::var("TYPESAFE_API_KEY").is_ok_and(|key| !key.is_empty()),
-        "TYPESAFE_API_KEY is not set"
-    );
-    let campaign = TestCampaign::start_with_config(
-        |admission| admission,
-        |config| {
-            config.jev = None;
-            pinned_jev_workspace(config);
-        },
-    )
-    .await;
-    campaign.run_scenario(|campaign| Box::pin(async move {
-    let result = dispatch_haskell_script(
-        campaign.root_installation.policy.as_ref(),
-        r#"answer <- J.ask1 (J.rawState (String "A cat is sitting on a warm windowsill in the sun."))
-  (J.choice "Where is the cat?"
-     (J.alt #windowsill "On a windowsill" (1 :: Int)
-        J..| J.alt #roof "On a roof" 2
-        J..| J.alt #bed "In a bed" 3))
-_ <- if either (const 0) (\response -> J.handle (J.answers response) (#windowsill id J..| #roof id J..| #bed id)) answer == 1 then pure () else error "live Jev did not select the windowsill""#,
-    )
-    .await;
-    assert_eq!(result["status"], "committed", "{result}");
-})).await;
+mod live_tests {
+    use super::*;
+
+    /// Haskell cell -> host effect -> live TypeSafe API -> typed answer. Opt-in:
+    /// `TYPESAFE_API_KEY` must be set; run with `--ignored`.
+    #[tokio::test]
+    #[ignore = "calls the live TypeSafe API; needs TYPESAFE_API_KEY"]
+    async fn live_jev_from_a_haskell_cell() {
+        assert!(
+            std::env::var("TYPESAFE_API_KEY").is_ok_and(|key| !key.is_empty()),
+            "TYPESAFE_API_KEY is not set"
+        );
+        let campaign = TestCampaign::start_with_config(
+            |admission| admission,
+            |config| {
+                config.jev = None;
+                pinned_jev_workspace(config);
+            },
+        )
+        .await;
+        campaign.run_scenario(|campaign| Box::pin(async move {
+        let result = dispatch_haskell_script(
+            campaign.root_installation.policy.as_ref(),
+            r#"answer <- J.ask1 (J.rawState (String "A cat is sitting on a warm windowsill in the sun."))
+      (J.choice "Where is the cat?"
+         (J.alt #windowsill "On a windowsill" (1 :: Int)
+            J..| J.alt #roof "On a roof" 2
+            J..| J.alt #bed "In a bed" 3))
+    _ <- if either (const 0) (\response -> J.handle (J.answers response) (#windowsill id J..| #roof id J..| #bed id)) answer == 1 then pure () else error "live Jev did not select the windowsill""#,
+        )
+        .await;
+        assert_eq!(result["status"], "committed", "{result}");
+    })).await;
+    }
 }
 
 // ---------------------------------------------------------------------------

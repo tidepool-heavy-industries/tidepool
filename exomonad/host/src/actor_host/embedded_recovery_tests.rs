@@ -29,7 +29,8 @@ impl exomonad_actor::JevBackend for RecoveryPersonaJev {
     }
 }
 
-const PROCESS_TEST: &str = "actor_host::embedded_recovery_tests::production_recovery_process";
+const PROCESS_TEST: &str =
+    "actor_host::embedded_recovery_tests::process_helpers::production_recovery_process";
 const SECRET: &str = "offline-production-recovery-secret-is-long-enough";
 
 struct RecoveryTransport {
@@ -362,84 +363,88 @@ fn configuration(root: &Path) -> ActorHostConfig {
     }
 }
 
-#[test]
-#[ignore = "private subprocess entry for the owning production recovery test"]
-fn production_recovery_process() {
-    let root = PathBuf::from(
-        std::env::var_os("TIDEPOOL_RECOVERY_TEST_ROOT")
-            .expect("production recovery parent must supply TIDEPOOL_RECOVERY_TEST_ROOT"),
-    );
-    let phase = std::env::var("TIDEPOOL_RECOVERY_TEST_PHASE")
-        .expect("production recovery parent must supply TIDEPOOL_RECOVERY_TEST_PHASE");
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let mut config = configuration(&root);
-        if matches!(phase.as_str(), "persona-original" | "persona-recovered") {
-            if phase == "persona-original" {
-                super::startup_persona_acceptance_tests::configure_persona(&mut config, "Persona.Spec.agentSpec", |_, _| {});
-            } else {
-                config.workspace_inputs = Some(crate::exomonad::workspace::FrozenWorkspace::reopen(config.run_directory.path()).unwrap());
-            }
-            config.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
-        }
-        if phase.starts_with("coherent-") {
-            if phase == "coherent-original" {
-                super::startup_persona_acceptance_tests::configure_persona(&mut config, "Persona.Spec.agentSpec", |workspace, project| {
-                    let authored = workspace.join(".exomonad");
-                    std::fs::create_dir_all(authored.join("Project")).unwrap();
-                    std::fs::create_dir_all(authored.join("Recovery")).unwrap();
-                    std::fs::create_dir_all(workspace.join("reload-inputs")).unwrap();
-                    for (path, body) in [
-                        (".exomonad/Project/Work.hs", include_str!("fixtures/coherent_reload_work_a.hs")),
-                        (".exomonad/Recovery/Initializer.hs", include_str!("fixtures/coherent_recovery_initializer.hs")),
-                        ("reload-inputs/work-b.txt", include_str!("fixtures/coherent_reload_work_b.hs")),
-                        ("reload-inputs/prompt-b.txt", include_str!("fixtures/coherent_reload_prompt_b.md")),
-                        ("reload-inputs/extra-b.txt", include_str!("fixtures/coherent_recovery_extra_b.hs")),
-                        ("initializer-count.txt", ""),
-                    ] { std::fs::write(workspace.join(path), body).unwrap(); }
-                    let spec = std::fs::read_to_string(authored.join("Persona/Spec.hs")).unwrap()
-                        .replace("import qualified Persona.Orientation as Orientation", "import qualified Recovery.Initializer as Orientation");
-                    std::fs::write(authored.join("Persona/Spec.hs"), spec).unwrap();
-                    project.haskell.modules.extend(["Project.Work".into(), "Recovery.Initializer".into()]);
-                });
-            } else {
-                config.workspace_inputs = Some(crate::exomonad::workspace::FrozenWorkspace::reopen(config.run_directory.path()).unwrap());
-            }
-            config.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
-        }
-        if matches!(phase.as_str(), "persona-original" | "coherent-original") {
-            super::test_campaign::finalize_fixture_workspace(
-                &mut config, super::test_campaign::WorkspacePreparation::FreshScripted,
-            ).unwrap();
-            crate::exomonad::source::SourceLayer::new(config.run_directory.path())
-                .ensure_active(config.workspace_inputs.as_ref().unwrap()).unwrap();
-        }
-        let lease = HostIncarnationLease::claim(&config.run_directory).unwrap();
-        let (ready, mut incoming) = mpsc::unbounded_channel();
-        let transport: Arc<dyn harness::engine::ResponsesTransport> = Arc::new(RecoveryTransport {
-            root:root.clone(), phase:phase.clone(), calls:AtomicUsize::new(0),
-        });
-        let observed = async {
-            loop {
-                match incoming.recv().await.unwrap() {
-                    ActorHostReadiness::EmbeddedReady {root:actor, address} => {
-                        std::fs::write(root.join(format!("{phase}.ready")), serde_json::to_vec(&json!({
-                            "actor":actor, "address":address.to_string(), "pid":std::process::id()
-                        })).unwrap()).unwrap();
-                    }
-                    ActorHostReadiness::CoordinationFailed {error,..} => panic!("production startup failed: {error}"),
-                    _ => {},
+mod process_helpers {
+    use super::*;
+
+    #[test]
+    #[ignore = "private subprocess entry for the owning production recovery test"]
+    fn production_recovery_process() {
+        let root = PathBuf::from(
+            std::env::var_os("TIDEPOOL_RECOVERY_TEST_ROOT")
+                .expect("production recovery parent must supply TIDEPOOL_RECOVERY_TEST_ROOT"),
+        );
+        let phase = std::env::var("TIDEPOOL_RECOVERY_TEST_PHASE")
+            .expect("production recovery parent must supply TIDEPOOL_RECOVERY_TEST_PHASE");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut config = configuration(&root);
+            if matches!(phase.as_str(), "persona-original" | "persona-recovered") {
+                if phase == "persona-original" {
+                    super::super::startup_persona_acceptance_tests::configure_persona(&mut config, "Persona.Spec.agentSpec", |_, _| {});
+                } else {
+                    config.workspace_inputs = Some(crate::exomonad::workspace::FrozenWorkspace::reopen(config.run_directory.path()).unwrap());
                 }
+                config.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
             }
-        };
-        tokio::select! {
-            result = run_with_test_transport(config, ready, lease, transport) => panic!("production host exited: {result:?}"),
-            _ = observed => unreachable!(),
-        }
-    });
+            if phase.starts_with("coherent-") {
+                if phase == "coherent-original" {
+                    super::super::startup_persona_acceptance_tests::configure_persona(&mut config, "Persona.Spec.agentSpec", |workspace, project| {
+                        let authored = workspace.join(".exomonad");
+                        std::fs::create_dir_all(authored.join("Project")).unwrap();
+                        std::fs::create_dir_all(authored.join("Recovery")).unwrap();
+                        std::fs::create_dir_all(workspace.join("reload-inputs")).unwrap();
+                        for (path, body) in [
+                            (".exomonad/Project/Work.hs", include_str!("fixtures/coherent_reload_work_a.hs")),
+                            (".exomonad/Recovery/Initializer.hs", include_str!("fixtures/coherent_recovery_initializer.hs")),
+                            ("reload-inputs/work-b.txt", include_str!("fixtures/coherent_reload_work_b.hs")),
+                            ("reload-inputs/prompt-b.txt", include_str!("fixtures/coherent_reload_prompt_b.md")),
+                            ("reload-inputs/extra-b.txt", include_str!("fixtures/coherent_recovery_extra_b.hs")),
+                            ("initializer-count.txt", ""),
+                        ] { std::fs::write(workspace.join(path), body).unwrap(); }
+                        let spec = std::fs::read_to_string(authored.join("Persona/Spec.hs")).unwrap()
+                            .replace("import qualified Persona.Orientation as Orientation", "import qualified Recovery.Initializer as Orientation");
+                        std::fs::write(authored.join("Persona/Spec.hs"), spec).unwrap();
+                        project.haskell.modules.extend(["Project.Work".into(), "Recovery.Initializer".into()]);
+                    });
+                } else {
+                    config.workspace_inputs = Some(crate::exomonad::workspace::FrozenWorkspace::reopen(config.run_directory.path()).unwrap());
+                }
+                config.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
+            }
+            if matches!(phase.as_str(), "persona-original" | "coherent-original") {
+                super::super::test_campaign::finalize_fixture_workspace(
+                    &mut config, super::super::test_campaign::WorkspacePreparation::FreshScripted,
+                ).unwrap();
+                crate::exomonad::source::SourceLayer::new(config.run_directory.path())
+                    .ensure_active(config.workspace_inputs.as_ref().unwrap()).unwrap();
+            }
+            let lease = HostIncarnationLease::claim(&config.run_directory).unwrap();
+            let (ready, mut incoming) = mpsc::unbounded_channel();
+            let transport: Arc<dyn harness::engine::ResponsesTransport> = Arc::new(RecoveryTransport {
+                root:root.clone(), phase:phase.clone(), calls:AtomicUsize::new(0),
+            });
+            let observed = async {
+                loop {
+                    match incoming.recv().await.unwrap() {
+                        ActorHostReadiness::EmbeddedReady {root:actor, address} => {
+                            std::fs::write(root.join(format!("{phase}.ready")), serde_json::to_vec(&json!({
+                                "actor":actor, "address":address.to_string(), "pid":std::process::id()
+                            })).unwrap()).unwrap();
+                        }
+                        ActorHostReadiness::CoordinationFailed {error,..} => panic!("production startup failed: {error}"),
+                        _ => {},
+                    }
+                }
+            };
+            tokio::select! {
+                result = run_with_test_transport(config, ready, lease, transport) => panic!("production host exited: {result:?}"),
+                _ = observed => unreachable!(),
+            }
+        });
+    }
 }
 
 #[test]

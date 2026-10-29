@@ -971,7 +971,10 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            concat!(module_path!(), "::exact_recovery_fresh_process_child"),
+            concat!(
+                module_path!(),
+                "::process_helpers::exact_recovery_fresh_process_child"
+            ),
             "--ignored",
             "--nocapture",
         ])
@@ -1039,12 +1042,16 @@ struct RecoveryChildSpec {
     result_file: PathBuf,
 }
 
-#[test]
-#[ignore = "invoked by the exact fresh-process parent with owned fixture paths"]
-fn exact_recovery_fresh_process_child() {
-    let spec = std::env::var("TIDEPOOL_EXACT_RECOVERY_CHILD")
-        .expect("fresh-process parent must supply fixture expectations");
-    execute_recovery_child(serde_json::from_str(&spec).unwrap());
+mod process_helpers {
+    use super::*;
+
+    #[test]
+    #[ignore = "invoked by the exact fresh-process parent with owned fixture paths"]
+    fn exact_recovery_fresh_process_child() {
+        let spec = std::env::var("TIDEPOOL_EXACT_RECOVERY_CHILD")
+            .expect("fresh-process parent must supply fixture expectations");
+        execute_recovery_child(serde_json::from_str(&spec).unwrap());
+    }
 }
 
 fn execute_recovery_child(spec: RecoveryChildSpec) {
