@@ -516,6 +516,7 @@ fn driver_sources_keep_policy_private_and_preserve_explicit_public_modules() {
 }
 
 #[test]
+#[ignore = "requires the dedicated rooted compiler service execution target"]
 fn runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec() {
     let project = tempfile::tempdir().unwrap();
     let valid_run = tempfile::tempdir().unwrap();

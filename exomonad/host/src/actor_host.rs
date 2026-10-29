@@ -205,7 +205,7 @@ use tracing::Instrument;
 
 use self::application_supervisor::run_interactive_applications;
 use self::embedded_projection::LifecyclePublisher;
-pub(crate) use self::host_incarnation::HostIncarnationLease;
+pub(crate) use self::host_incarnation::{HostIncarnationLease, HostRunLock};
 
 use self::overlay_resource::{
     ArtifactInspection, OverlayResourceLease, OverlaySnapshot, SharedOverlayResource,

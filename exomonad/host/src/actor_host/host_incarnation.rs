@@ -39,26 +39,47 @@ pub(crate) enum HostLeaseRelease {
     Unconfirmed(String),
 }
 
-/// Shared host/maintenance exclusion; maintenance never allocates an incarnation.
+/// File-lock owner shared by host lifetime, maintenance and run administration.
+/// Separate inodes keep administrative launch ownership independent of the host.
 #[derive(Debug)]
-pub(super) struct HostRunLock(Option<File>);
+pub(crate) struct HostRunLock(Option<File>);
 impl HostRunLock {
     pub(super) fn existing(run_root: &Path) -> io::Result<Self> {
         Self::claim(run_root, false)
     }
 
+    /// Serialize operator mutations without preventing the launched host from
+    /// claiming its separate lifetime lease. Contention is a refusal, not a wait.
+    pub(crate) fn administrative(run_root: &Path) -> io::Result<Self> {
+        Self::claim_file(
+            run_root,
+            "run-administration.owner.lock",
+            true,
+            "administrative operation",
+        )
+    }
+
     fn claim(run_root: &Path, create: bool) -> io::Result<Self> {
+        Self::claim_file(
+            run_root,
+            "host-incarnation.owner.lock",
+            create,
+            "host or maintenance operation",
+        )
+    }
+
+    fn claim_file(run_root: &Path, name: &str, create: bool, owner: &str) -> io::Result<Self> {
         let file = OpenOptions::new()
             .create(create)
             .truncate(false)
             .write(true)
-            .open(run_root.join("host-incarnation.owner.lock"))?;
+            .open(run_root.join(name))?;
         match file.try_lock() {
             Ok(()) => Ok(Self(Some(file))),
             Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!(
-                    "another Exomonad host or maintenance operation already owns {}",
+                    "another Exomonad {owner} already owns {}",
                     run_root.display()
                 ),
             )),
@@ -230,6 +251,42 @@ fn invalid_state(path: &Path, detail: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn administrative_owner_refuses_overlap_and_drop_releases_independent_opens() {
+        let runtime = tempfile::tempdir().unwrap();
+        let owner = HostRunLock::administrative(runtime.path()).unwrap();
+        let selected = runtime.path().join("compiler-owner.json");
+        fs::write(&selected, "selected-A").unwrap();
+        let contender = HostRunLock::administrative(runtime.path()).unwrap_err();
+        assert_eq!(contender.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read_to_string(&selected).unwrap(), "selected-A");
+        let separately_opened = OpenOptions::new()
+            .write(true)
+            .open(runtime.path().join("run-administration.owner.lock"))
+            .unwrap();
+        assert!(matches!(
+            separately_opened.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let anchor = tidepool_atomic_write::DirectoryAnchor::open_existing(runtime.path()).unwrap();
+        let host = HostIncarnationLease::claim(&anchor).unwrap();
+        assert_eq!(host.incarnation(), Incarnation(1));
+        drop(owner);
+        separately_opened.try_lock().unwrap();
+        separately_opened.unlock().unwrap();
+        let successor = HostRunLock::administrative(runtime.path()).unwrap();
+        assert_eq!(fs::read_to_string(&selected).unwrap(), "selected-A");
+        assert_eq!(
+            HostIncarnationLease::verify_released(runtime.path())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(host);
+        HostIncarnationLease::verify_released(runtime.path()).unwrap();
+        drop(successor);
+    }
 
     #[test]
     fn release_receipt_waits_for_last_real_owner_and_closed_file() {

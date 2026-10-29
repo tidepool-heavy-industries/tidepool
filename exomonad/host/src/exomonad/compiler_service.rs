@@ -277,6 +277,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires the dedicated rooted compiler service execution target"]
     fn issued_check_endpoint_requires_exact_rooted_identity() {
         admit_check_endpoint()
             .expect("actual workload endpoint admits through rooted service authority");

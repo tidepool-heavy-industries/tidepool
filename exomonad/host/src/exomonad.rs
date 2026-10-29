@@ -1284,6 +1284,8 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
         .child(Path::new("exomonad/runs").join(&run_id))
         .map_err(HostCommandError::other)?;
     let run_root = run_directory.path().to_path_buf();
+    let administration = crate::actor_host::HostRunLock::administrative(&run_root)
+        .map_err(HostCommandError::other)?;
     ensure_private_run_root(&run_directory)?;
     let compiler_socket = run_root.join("compiler.sock");
     std::os::unix::net::SocketAddr::from_pathname(&compiler_socket).map_err(|error| {
@@ -1455,6 +1457,7 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
     );
     println!("agent:  model={} effort={}", agent.model, agent.reasoning);
     println!("config: {}", workspace.join(EXOMONAD_CONFIG).display());
+    drop(administration);
     if options.no_attach {
         println!("attach: tmux attach -t {session_name}");
         println!("stop:   exomonad stop --run-id {run_id}");
@@ -1506,6 +1509,8 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
     let selected_environment = inputs.environment();
     let slice = &configuration.launch.systemd_slice;
     enter_workspace_budget(slice).await?;
+    let _administration = crate::actor_host::HostRunLock::administrative(&run_root)
+        .map_err(HostCommandError::other)?;
     crate::actor_host::HostIncarnationLease::last_issued(&run_root).map_err(boot_refusal)?;
     let compiler_socket = run_root.join("compiler.sock");
     let deployment =
@@ -1692,6 +1697,7 @@ async fn stop_admitted_run(
     root: &Path,
     coordinates: &RunLaunchCoordinates,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let _administration = crate::actor_host::HostRunLock::administrative(root)?;
     let compiler = compiler_service::CompilerService::read(root)?;
     stop_run_resources(root, coordinates, &compiler).await
 }

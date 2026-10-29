@@ -1713,16 +1713,17 @@ def facade_test_cases(binary):
     all_paths = {**browser_paths, **prepared_recipe_inputs.resource_env, **capture_recipe_inputs.resource_env,
                  "EXOMONAD_OFFLINE_RUSTC": "$(exe toolchains//:rustc)",
                  "EXOMONAD_OFFLINE_CC": "$(exe toolchains//:cc)",
-                 "TIDEPOOL_DIRECTORY_FAULT_LIBRARY": "$(location //bridge/atomic-write:directory_fault_shared)",
-                 "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT": "$(location " + service_deployment + ")/compiler-deployment.json",
-                 "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": "$(location " + service_deployment + ")/compiler-service-source.bin"}
+                 "TIDEPOOL_DIRECTORY_FAULT_LIBRARY": "$(location //bridge/atomic-write:directory_fault_shared)"}
     all_resources = sorted(set(browser_resources + prepared_recipe_inputs.resources + capture_recipe_inputs.resources
-                               + ["//bridge/atomic-write:directory_fault_shared", "toolchains//:rustc", "toolchains//:cc", service_deployment]))
+                               + ["//bridge/atomic-write:directory_fault_shared", "toolchains//:rustc", "toolchains//:cc"]))
     prefix = "actor_host::m1_host_tests::"
-    owned_check_admission = "exomonad::compiler_service::tests::issued_check_endpoint_requires_exact_rooted_identity"
+    owned_check_admission = [
+        "exomonad::compiler_service::tests::issued_check_endpoint_requires_exact_rooted_identity",
+        "actor_host::tests::runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec",
+    ]
     groups = [
-        ("facade_owned_compiler_admission_test", [owned_check_admission],
-         host_env, service_host_paths, service_host_resources, True, False, 600),
+        ("facade_owned_compiler_admission_tests", owned_check_admission,
+         host_env, service_host_paths, service_host_resources, True, True, 600),
         ("facade_stateful_lifecycle_tests", [
             "actor_host::tests::record_actor_dispatches_typed_routes_and_commits_state",
             "actor_host::tests::record_actor_sleep_keeps_mailbox_handlers_sequential",
@@ -1920,10 +1921,8 @@ def facade_test_cases(binary):
         if tests:
             lines.extend(["    exact_tests = [", render_strings(tests, 8), "    ],",
                           f"    expected_count = {len(tests)},"])
-        if name == "exomonad_host_unit_tests_all":
-            lines.append('    case_compiler_modes = {' + json.dumps(owned_check_admission) + ': "owned-resident"},')
         if name in (
-            "facade_owned_compiler_admission_test",
+            "facade_owned_compiler_admission_tests",
             "facade_stateful_lifecycle_tests",
             "facade_failure_prefix_test",
             "facade_terminal_transfer_test",

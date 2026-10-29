@@ -271,6 +271,7 @@ Additional focused execution targets include:
 | `//tidepool/codegen:codegen_publication_preparation_tests` | Six counted promotion, exact visibility, custody and mutation-witness tests; no compiler worker |
 | `//tidepool/runtime:runtime_admission_tests` | Six counted admission and native-root tests; no compiler worker |
 | `//exomonad/host:facade_source_revision_tests` | Five counted source publication/recovery tests; no compiler or browser resources |
+| `//exomonad/host:facade_owned_compiler_admission_tests` | Two counted rooted-service controls: actual issued check endpoint and native runtime-driver compilation |
 | `//exomonad/host:facade_process_tests` | Six counted framing and process cleanup tests |
 | `//exomonad/host:facade_host_tests` | Three real host tests; compiler and browser assets |
 | `//exomonad/host:facade_late_output_test` | One retained-output/compaction test |
@@ -281,6 +282,15 @@ Additional focused execution targets include:
 Bundle process checks and executed acceptance belong to the central native
 qualification owner; see `build/package/README.md` for its frozen descriptor and
 report commands.
+
+The owned compiler admission cohort explicitly selects its two ignored leaves and supplies their rooted service resources. Run the named target without additional selectors:
+
+```sh
+swarm-build bash scripts/buck2-run.sh test --local-only -c remote.enabled=false \
+  //exomonad/host:facade_owned_compiler_admission_tests
+```
+
+The generic direct-compiler fixture runners exclude these leaves; their absence there is not executed acceptance of the cohort.
 
 Target availability is not a passing acceptance result. In particular, the
 real host/browser gates remain subject to the evidence ledger. Runtime and

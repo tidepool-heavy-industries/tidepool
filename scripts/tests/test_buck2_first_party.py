@@ -756,19 +756,27 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
             self.assertNotIn(generic_loader, service["resource_env"])
             self.assertNotIn(generic_loader, service["env"])
 
-    def test_owned_check_admission_case_uses_rooted_service_in_both_runners(self):
+    def test_owned_check_admission_is_isolated_from_direct_fixture_runners(self):
         result = self.generate("--package", "exomonad-host")
         self.assertEqual(result.returncode, 0, result.stderr)
-        case = "exomonad::compiler_service::tests::issued_check_endpoint_requires_exact_rooted_identity"
-        focused = self.rule("exomonad/host", "facade_owned_compiler_admission_test", "tidepool_rust_test_cases")
-        all_cases = self.rule("exomonad/host", "exomonad_host_unit_tests_all", "tidepool_rust_test_cases")
-        self.assertEqual(focused["exact_tests"], [case])
-        self.assertEqual(focused["expected_count"], 1)
-        for runner in (focused, all_cases):
-            self.assertEqual(runner["case_compiler_modes"][case], "owned-resident")
-            self.assertEqual(runner["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
-                             "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
-            self.assertIn("//build/package:compiler_service_deployment", runner["resources"])
+        cases = [
+            "exomonad::compiler_service::tests::issued_check_endpoint_requires_exact_rooted_identity",
+            "actor_host::tests::runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec",
+        ]
+        focused = self.rule("exomonad/host", "facade_owned_compiler_admission_tests", "tidepool_rust_test_cases")
+        self.assertEqual(focused["exact_tests"], cases)
+        self.assertEqual(focused["expected_count"], 2)
+        self.assertTrue(focused["ignored"])
+        self.assertEqual(focused["case_compiler_modes"], {case: "owned-resident" for case in cases})
+        self.assertEqual(focused["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
+                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
+        self.assertIn("//build/package:compiler_service_deployment", focused["resources"])
+        for name in ("exomonad_host_unit_tests_all", "facade_outer_restart_test", "facade_outer_restart_positive_test"):
+            direct = self.rule("exomonad/host", name, "tidepool_rust_test_cases")
+            for case in cases:
+                self.assertNotIn(case, direct.get("case_compiler_modes", {}))
+            for resource in ("TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG", "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT"):
+                self.assertNotIn(resource, direct["resource_env"])
 
     def test_host_binding_controls_use_the_declared_compiler_service(self):
         result = self.generate()
