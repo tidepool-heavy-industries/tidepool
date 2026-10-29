@@ -59,6 +59,7 @@ fn configure_supplied_spec(config: &mut super::ActorHostConfig) {
         project.haskell.source_roots = vec![".".into()];
         project.haskell.modules = vec!["Project.Supplied".into(), "AgentSpec".into()];
         project.haskell.spec = Some("AgentSpec.agentSpec".into());
+        project.launch.embedded = config.embedded.clone();
     });
     commit_workspace(&config.workspace);
     config.workspace_inputs = Some(

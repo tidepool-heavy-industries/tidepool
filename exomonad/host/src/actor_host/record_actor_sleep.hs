@@ -7,4 +7,4 @@ let endpoints = R.client server
 R.send (waitAndRecord endpoints) 1
 R.send (waitAndRecord endpoints) 2
 finished <- R.finish server
-finished == Actor.Completed [1, 11, 2, 12]
+display (finished == Actor.Completed [1, 11, 2, 12])

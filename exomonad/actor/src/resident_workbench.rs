@@ -29655,7 +29655,15 @@ pub(crate) mod request_tests {
     #[tokio::test]
     async fn explicit_replacement_fence_refuses_changed_dispatch_and_retired_actor() {
         with_test_compiler_owner(|preparation_client| async move {
-            let (session, context, source, _root) = host_mount_fixture();
+            let (session, context, source, root) = host_mount_fixture();
+            let (captured, layers) = generation_source_fixture(&source, Arc::new(root));
+            let (context, authority) = crate::resident_actor::WorkbenchCompilationAuthority::admit(
+                context,
+                captured,
+                None,
+                Some(&layers),
+            )
+            .unwrap();
             let machines = Arc::new(ActorMachineRegistry::new());
             machines.insert_idle(context.placement.session, Box::new(session));
             let workbench = ResidentActorWorkbench::new(
@@ -29663,9 +29671,11 @@ pub(crate) mod request_tests {
                 (source).bind_preparation(preparation_client.clone()),
                 None,
             )
-            .with_compilation_authority(
-                crate::resident_actor::WorkbenchCompilationAuthority::for_test(context.clone()),
-            );
+            .with_compilation_authority(authority);
+            workbench_runner_for_test(&workbench)
+                .adopt_final_source_scope(context.clone())
+                .await
+                .unwrap();
             let first = Arc::new(
                 workbench
                     .prepare_tools(context.clone(), 1, vec![])

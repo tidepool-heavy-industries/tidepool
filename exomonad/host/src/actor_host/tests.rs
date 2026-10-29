@@ -2283,18 +2283,29 @@ async fn record_actor_dispatches_typed_routes_and_commits_state() {
     campaign
         .run_scenario(|campaign| {
             Box::pin(async move {
-                let result = dispatch_haskell_script(
-                    campaign.root_installation.policy.as_ref(),
-                    &tidepool_testing::fixture_source(
-                        "exomonad/host/src/actor_host/record_actor.hs",
-                    ),
-                )
-                .await;
+                let store =
+                    super::display_output::open_run_store(campaign.session_root.path()).unwrap();
+                let policy = campaign.root_installation.policy.clone();
+                let result = campaign
+                    .drive_actor_output(
+                        &store,
+                        dispatch_haskell_script(
+                            policy.as_ref(),
+                            &tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/record_actor.hs",
+                            ),
+                        ),
+                    )
+                    .await;
                 assert_eq!(result["status"], "committed", "{result:?}");
                 for item in result["items"].as_array().unwrap() {
                     assert_eq!(item["status"], "committed", "{result:?}");
                 }
-                assert!(result.to_string().contains("True"), "{result:?}");
+                assert_eq!(
+                    test_campaign::committed_display_text(&result),
+                    "True",
+                    "{result:?}"
+                );
             })
         })
         .await;
@@ -2334,18 +2345,29 @@ async fn record_actor_sleep_keeps_mailbox_handlers_sequential() {
     campaign
         .run_scenario(|campaign| {
             Box::pin(async move {
-                let result = dispatch_haskell_script(
-                    campaign.root_installation.policy.as_ref(),
-                    &tidepool_testing::fixture_source(
-                        "exomonad/host/src/actor_host/record_actor_sleep.hs",
-                    ),
-                )
-                .await;
+                let store =
+                    super::display_output::open_run_store(campaign.session_root.path()).unwrap();
+                let policy = campaign.root_installation.policy.clone();
+                let result = campaign
+                    .drive_actor_output(
+                        &store,
+                        dispatch_haskell_script(
+                            policy.as_ref(),
+                            &tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/record_actor_sleep.hs",
+                            ),
+                        ),
+                    )
+                    .await;
                 assert_eq!(result["status"], "committed", "{result:?}");
                 for item in result["items"].as_array().unwrap() {
                     assert_eq!(item["status"], "committed", "{result:?}");
                 }
-                assert!(result.to_string().contains("True"), "{result:?}");
+                assert_eq!(
+                    test_campaign::committed_display_text(&result),
+                    "True",
+                    "{result:?}"
+                );
             })
         })
         .await;

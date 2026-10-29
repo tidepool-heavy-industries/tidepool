@@ -16,4 +16,4 @@ again <- R.finish server
 sourceOrigins <- R.call (savedOrigins (R.client originWatcher)) ()
 originsFinished <- R.finish originWatcher
 let address = read (drop (length "ActorHandle ") (show server)) :: (Int, Int)
-show server == "ActorHandle " ++ show address && observed == 224 && finished == Actor.Completed 224 && again == finished && (case from of { ActorMessageFrom sender -> sender /= address; _ -> False }) && sourceOrigins == [ActorLifecycleFrom address, ActorLifecycleFrom address] && originsFinished == Actor.Completed sourceOrigins
+display (show server == "ActorHandle " ++ show address && observed == 224 && finished == Actor.Completed 224 && again == finished && (case from of { ActorMessageFrom sender -> sender /= address; _ -> False }) && sourceOrigins == [ActorLifecycleFrom address, ActorLifecycleFrom address] && originsFinished == Actor.Completed sourceOrigins)
