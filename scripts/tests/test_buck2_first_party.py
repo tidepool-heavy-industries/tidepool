@@ -1850,6 +1850,13 @@ source = "git+https://example.invalid/tokio-tungstenite?rev=aaaaaaaaaaaaaaaaaaaa
                 self.assertEqual(generic["case_compiler_modes"].get(name),
                                  cohort["case_compiler_modes"][name])
         self.assertEqual(generic["binary"], cohort["binary"])
+        self.assertEqual(generic["case_compiler_modes"].get(
+            "session::persistent::package_runtime_tests::staged_program_facts_survive_support_race_and_refused_publication"
+        ), "owned-resident")
+        self.assertNotIn(
+            "session::persistent::package_runtime_tests::refused_install_retains_primary_and_uncertain_abort_separately",
+            generic["case_compiler_modes"],
+        )
         for rule in (generic, cohort):
             self.assertIs(rule["haskell_worker"], True)
             self.assertEqual(rule["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],

@@ -4953,6 +4953,53 @@ pub(super) mod tests {
             .program
     }
 
+    pub(in crate::session) fn staged_program_ids(staged: &CertifiedTurnInstall) -> Vec<ProgramId> {
+        staged
+            .programs()
+            .map(|installed| installed.program)
+            .collect()
+    }
+
+    pub(in crate::session) fn staged_source_program_ids(
+        staged: &CertifiedTurnInstall,
+    ) -> Vec<ProgramId> {
+        staged
+            .programs()
+            .filter(|installed| match &installed.admitted.facts.code_owner {
+                Some(NativeProgramCode::Invocation { .. }) => true,
+                Some(NativeProgramCode::Dependency { code }) => matches!(
+                    code.code().body(),
+                    tidepool_repr::native_code::NativeCodeBody::Home(_)
+                ),
+                None => false,
+            })
+            .map(|installed| installed.program)
+            .collect()
+    }
+
+    pub(in crate::session) fn assert_only_engine_support_remains(engine: &mut PreparedEngine) {
+        assert_eq!(engine.residency().programs, engine.programs.len());
+        let programs = engine.programs.keys().copied().collect::<Vec<_>>();
+        for program in programs {
+            let facts = &engine.programs[&program];
+            if Some(program) != engine.apply_host {
+                assert!(
+                    matches!(&facts.code_owner,
+                    Some(NativeProgramCode::Dependency { code })
+                        if matches!(code.code().body(), tidepool_repr::native_code::NativeCodeBody::Package(_))),
+                    "a surviving dependency must belong to the engine support's package closure"
+                );
+            }
+            assert!(facts
+                .native_sources
+                .same_selected_acquisitions(&NativeSourceCustody::default()));
+            assert!(
+                !engine.unpin(program),
+                "only the engine-owned support pin may survive publication"
+            );
+        }
+    }
+
     pub(in crate::session) fn assert_program_retired(
         engine: &mut PreparedEngine,
         program: ProgramId,

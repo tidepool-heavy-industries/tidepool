@@ -2203,6 +2203,7 @@ tidepool_buildscript_run(
                     json.dumps(name) + ': "owned-resident"'
                     for name in [
                         "session::turn::tests::cell_program_primary_failure_keeps_its_outer_close_observation",
+                        "session::persistent::package_runtime_tests::staged_program_facts_survive_support_race_and_refused_publication",
                         "session::admission::checked_start_tests::completion_error_and_unwind_fail_reserved_with_another_prefix_holder",
                         "session::admission::checked_start_tests::callback_error_and_unwind_fail_only_the_original_reserved_item",
                         "session::admission::checked_start_tests::cancelled_native_start_fails_reserved_and_next_cell_remains_usable",

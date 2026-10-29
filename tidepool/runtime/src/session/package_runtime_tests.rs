@@ -5,14 +5,15 @@ use super::*;
 #[test]
 fn staged_program_facts_survive_support_race_and_refused_publication() {
     use super::super::prepared::tests::{
-        assert_isolated_apply_support, assert_no_turn_scaffolds, assert_program_retired,
-        staged_apply_support,
+        assert_isolated_apply_support, assert_only_engine_support_remains, assert_program_retired,
+        staged_apply_support, staged_program_ids, staged_source_program_ids,
     };
     use super::super::prepared::{
         assert_parked_receive_schema, CertifiedTurnInstall, ClosedInstantiationPlan, ParkPolicy,
         PreparedSettlement,
     };
     use super::super::turn;
+    use tidepool_codegen::prepared_program::ExecutionError;
 
     tidepool_testing::eval_harness::require_extract();
     let surface = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[
@@ -59,6 +60,34 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
         .site;
     let compiled =
         turn::CompiledTurn::from_runtime_target(&targets, turn::PREPARED_SCAFFOLD_TARGET).unwrap();
+    let code = compiled.code();
+    let payload_layout = code
+        .certification()
+        .unwrap()
+        .linked_target
+        .as_ref()
+        .unwrap()
+        .acquired()
+        .find_map(|acquired| {
+            let definitions = acquired.code().body().definitions();
+            if !definitions.sites().iter().any(|row| row.site == site) {
+                return None;
+            }
+            Some(
+                definitions
+                    .json_layout()
+                    .expect("the defining receive group owns its Value layout")
+                    .try_map(|id| {
+                        definitions
+                            .constructors()
+                            .get(id.0 as usize)
+                            .map(|constructor| constructor.host_id)
+                            .ok_or(())
+                    })
+                    .expect("compiler-issued canonical JSON constructors"),
+            )
+        })
+        .expect("the selected native dependency owns the receive site");
     let mut session = PersistentSession::new(None, 1024 * 1024);
     let plan =
         ClosedInstantiationPlan::prepare(&compiled, &session.certified_image_registry()).unwrap();
@@ -116,6 +145,15 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                 let first_support = staged_apply_support(&first.install);
                 let second_support = staged_apply_support(&second.install);
                 let refused_support = staged_apply_support(&refused.install);
+                let refused_programs = staged_program_ids(&refused.install);
+                let source_programs = staged_source_program_ids(&first.install)
+                    .into_iter()
+                    .chain(staged_source_program_ids(&second.install))
+                    .collect::<Vec<_>>();
+                assert!(
+                    source_programs.len() > 2,
+                    "both targets install executable HOME dependencies"
+                );
                 assert_ne!(first_support, second_support);
                 assert_ne!(first_support, refused_support);
                 let first_program = session
@@ -134,17 +172,39 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                     first_support
                 );
                 session.retire_scope(refused.scope);
-                assert!(matches!(
-                    session.finish_certified_turn_in(
-                        refused.scope,
-                        None,
-                        refused.install,
-                        metadata.clone(),
-                        refused.snapshot,
+                let before_metadata = session.session_table().clone();
+                let before_first = session
+                    .bindings
+                    .scope_snapshot(&session.scopes, first.scope)
+                    .unwrap();
+                let refusal = match session.finish_certified_turn_in(
+                    refused.scope,
+                    None,
+                    refused.install,
+                    metadata.clone(),
+                    refused.snapshot,
+                ) {
+                    Err(error) => error,
+                    Ok(_) => panic!("retired scope accepted its staged native batch"),
+                };
+                assert!(
+                    matches!(
+                        refusal,
+                        PreparedRuntimeError::Install(ExecutionError::BatchSourceContract(_))
                     ),
-                    Err(PreparedRuntimeError::SourceScopeAdmission)
-                ));
-                assert_program_retired(session.prepared_mut().unwrap(), refused_support);
+                    "retired scope refused at another gate: {refusal:?}"
+                );
+                assert_eq!(session.session_table(), &before_metadata);
+                assert_eq!(
+                    session
+                        .bindings
+                        .scope_snapshot(&session.scopes, first.scope)
+                        .unwrap(),
+                    before_first
+                );
+                for program in refused_programs {
+                    assert_program_retired(session.prepared_mut().unwrap(), program);
+                }
                 let second_program = session
                     .finish_certified_turn_in(
                         second.scope,
@@ -190,14 +250,16 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                         )
                         .unwrap();
                     assert_eq!(engine.parked_site(parked.id), Some(site));
-                    assert_parked_receive_schema(
-                        engine,
-                        &parked,
-                        compiled.table().json_layout().unwrap(),
-                    );
+                    assert_parked_receive_schema(engine, &parked, &payload_layout);
                     engine.abort_parked(parked.id).unwrap();
                     assert!(engine.unpin(program));
                 }
+                let source_handles = [first.scope, second.scope]
+                    .into_iter()
+                    .flat_map(|scope| session.bindings.source_instances_in(&session.scopes, scope))
+                    .map(|lease| lease.handle())
+                    .collect::<Vec<_>>();
+                assert!(!source_handles.is_empty());
                 for scope in [first.scope, second.scope] {
                     session.retire_scope(scope);
                 }
@@ -206,12 +268,17 @@ fn staged_program_facts_survive_support_race_and_refused_publication() {
                     .unwrap()
                     .quiesce_and_collect_now()
                     .unwrap();
-                assert_eq!(session.persistent_roots_count(), 0);
-                assert_no_turn_scaffolds(session.prepared().unwrap());
-                assert_eq!(
-                    assert_isolated_apply_support(session.prepared_mut().unwrap()),
-                    first_support
-                );
+                let engine = session.prepared_mut().unwrap();
+                for handle in source_handles {
+                    assert_eq!(engine.prepared_handle_of(handle.raw()), None);
+                }
+                for program in source_programs {
+                    assert_program_retired(engine, program);
+                }
+                assert_eq!(engine.handle_count(), 0);
+                assert_eq!(engine.parked_count(), 0);
+                assert_only_engine_support_remains(engine);
+                assert_eq!(assert_isolated_apply_support(engine), first_support);
             },
         )
         .unwrap()
