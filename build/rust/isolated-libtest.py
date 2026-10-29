@@ -40,24 +40,12 @@ TRANSACTION_CAPTURE_LIMIT = 256
 # Diagnostic request/cwd observations use the compiler's 16 MiB request frame
 # ceiling. Hash incrementally; oversized or unstable evidence stays incomplete.
 TRANSACTION_REQUEST_BYTE_LIMIT = 16 << 20
-COMPILER_SELECTION_RESOURCES = (
-    'TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT',
-    'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG',
-    'TIDEPOOL_COMPILER_MODULES',
-    'TIDEPOOL_PREPARED_ROOT_ENTRY',
-    'TIDEPOOL_PREPARED_BUILTIN_ENTRIES',
-    'TIDEPOOL_EXTRACT_DAEMON_SOCKET',
-    'TIDEPOOL_RECIPE_WORKSPACE',
-)
-COMPILER_SELECTION_FLAGS = (
-    'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256',
-    'TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT',
-    'TIDEPOOL_EXTRACT_NO_DAEMON',
-)
-OWNED_COMPILER_RESOURCES = (
-    'TIDEPOOL_EXTRACT', 'TIDEPOOL_EXTRACT_WORKER', 'TIDEPOOL_COMPILER_DEPLOYMENT',
-    'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG',
-)
+_CONTRACT_SPEC = importlib.util.spec_from_file_location(
+    'libtest_execution_contract', Path(__file__).with_name('execution-contract.py'))
+execution_contract = importlib.util.module_from_spec(_CONTRACT_SPEC)
+_CONTRACT_SPEC.loader.exec_module(execution_contract)
+
+ROOTED_COMPILER_RESOURCES = execution_contract.ROOTED_RESOURCES
 EXECUTION_RESULT = re.compile(
     r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;.*$",
     re.MULTILINE,
@@ -234,6 +222,9 @@ def delegated_command(args, timeout, service_slice, record, environment=None, de
             'script': launch_file_identity(Path(__file__).resolve()),
             'report': record['child_scope_report'],
         }
+    excluded = record.get('excluded_environment_names', [])
+    if excluded:
+        command.append('--property=UnsetEnvironment=' + ' '.join(excluded))
     command.extend('--setenv=' + key + '=' + child_environment[key] for key in environment_names)
     command.extend(['--', *args])
     record.update(unit=unit, service_slice=service_slice,
@@ -501,24 +492,40 @@ def resolve_resource_environment(names):
     # Source-backed libtests may inherit caller variables even when Buck did
     # not declare them. Clear these selectors before either direct or delegated
     # execution, then restore only paths explicitly bound as runner resources.
-    for name in (*COMPILER_SELECTION_RESOURCES, *COMPILER_SELECTION_FLAGS):
+    for name in execution_contract.COMPILER_ENV:
         os.environ.pop(name, None)
     os.environ.update(selected)
 
 
-def validate_owned_compiler_resources(declared_resources):
-    missing = sorted(set(OWNED_COMPILER_RESOURCES) - set(declared_resources))
+def validate_rooted_compiler_resources(declared_resources):
+    missing = sorted(set(ROOTED_COMPILER_RESOURCES) - set(declared_resources))
     if missing:
-        raise RuntimeError('owned-resident requires declared service resources: ' + ', '.join(missing))
+        raise RuntimeError('rooted compiler requires declared service resources: ' + ', '.join(missing))
     for name in ('LD_LIBRARY_PATH', 'TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES'):
-        if os.environ.get(name):
-            raise RuntimeError('owned-resident refuses generic loader resource: ' + name)
+        if name in declared_resources:
+            raise RuntimeError('rooted compiler refuses generic loader resource: ' + name)
+
+
+class SingleSelection(argparse.Action):
+    """Target-owned selections cannot be replaced by appended argv."""
+    def __call__(self, parser, namespace, value, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f'{option_string} may be supplied only once')
+        setattr(namespace, self.dest, value)
 
 
 def parse_args(argv, *, require_binary=True):
     parser = argparse.ArgumentParser(description=__doc__)
     if require_binary:
         parser.add_argument('binary', type=lambda value: str(Path(value).resolve(strict=True)))
+    parser.add_argument('--execution-contract', type=Path, action=SingleSelection, required=require_binary,
+                        help='owner-issued canonical test family contract')
+    parser.add_argument('--execution-family', action=SingleSelection,
+                        help='select one canonical execution family')
+    parser.add_argument('--declared-exact', action='append', default=[], metavar='TEST_NAME',
+                        help='target-declared alias member; public --exact can only narrow these')
+    parser.add_argument('--declared-count', type=int, action=SingleSelection,
+                        help='target-declared alias count, checked before public selection')
     parser.add_argument('--resource-env', action='append', default=[], metavar='NAME',
                         help='resolve this declared single-path environment input before any test process')
     parser.add_argument(
@@ -530,8 +537,8 @@ def parse_args(argv, *, require_binary=True):
         help='require exactly this many selected tests before execution',
     )
     parser.add_argument(
-        '--ignored', action='store_true',
-        help='select ignored tests (exact names must all be ignored)',
+        '--ignored', action='store_true', default=None,
+        help='narrow selected family or alias to ignored tests',
     )
     parser.add_argument(
         '--timeout', type=float, default=DEFAULT_TIMEOUT,
@@ -550,35 +557,22 @@ def parse_args(argv, *, require_binary=True):
                             help='positive per-request compiler allowance; owned-resident only')
     parser.add_argument('--compiler-workers', type=int,
                         help='resident compiler worker processes; owned-resident only (default: 1)')
-    parser.add_argument('--delegated-service', action='store_true',
-                        help='run each test alone in a fresh delegated user service')
-    parser.add_argument('--service-slice',
-                        help='delegated user service slice (default: app.slice)')
     parser.add_argument('--output-dir', type=Path,
                          help='retain bounded stdout/stderr and outcomes in a fresh or empty directory')
     parser.add_argument('--retain-artifacts', action='store_true',
                         help='preserve per-case artifact roots after passing tests')
-    parser.add_argument('--case-compiler-mode', action='append', default=[], metavar='NAME=MODE',
-                        help='declared per-case compiler default; explicit --compiler-mode takes precedence')
-    parser.add_argument('--compiler-mode', choices=('direct', 'owned-resident'), default=None,
-                        help='select an explicitly owned compiler for each isolated test')
     parser.add_argument('--trace-profile', choices=('full', 'minimal'),
                         help='compiler/campaign trace detail profile for a retained case')
     parser.add_argument('--compiler-diagnostics', choices=('capture', 'off'), default='capture',
                         help='compiler output/source retention, independent of trace detail (default: capture)')
     options = parser.parse_args(argv)
-    if options.compiler_mode == 'owned-resident' and options.output_dir is None:
-        parser.error('--compiler-mode owned-resident requires --output-dir')
-    if options.compiler_workers is not None:
-        if options.compiler_mode != 'owned-resident' or options.compiler_workers <= 0:
-            parser.error('--compiler-workers requires owned-resident and a positive count')
+    if options.compiler_workers is not None and options.compiler_workers <= 0:
+        parser.error('--compiler-workers must be positive')
     for flag in ('foreground_jobs', 'preparation_jobs'):
         value = getattr(options, flag)
         if value is not None:
             if value <= 0 or value > (1 << 32) - 1:
                 parser.error('--' + flag.replace('_', '-') + ' must be a positive u32')
-            if options.compiler_mode != 'owned-resident':
-                parser.error('compiler job allowances require --compiler-mode owned-resident')
     if options.retain_artifacts and options.output_dir is None:
         parser.error('--retain-artifacts requires --output-dir')
     if options.trace_profile is not None and options.output_dir is None:
@@ -591,12 +585,6 @@ def parse_args(argv, *, require_binary=True):
             or any(not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name)
                    for name in options.resource_env)):
         parser.error('--resource-env names must be valid and unique')
-    if options.service_slice is not None and not options.delegated_service:
-        parser.error('--service-slice requires --delegated-service')
-    if options.delegated_service:
-        options.service_slice = options.service_slice or 'app.slice'
-        if not re.fullmatch(r'[A-Za-z0-9_.@:-]+\.slice', options.service_slice):
-            parser.error('--service-slice must name one systemd slice')
     if not math.isfinite(options.timeout) or options.timeout <= 0:
         parser.error('--timeout must be positive and finite')
     case_timeouts = {}
@@ -612,16 +600,13 @@ def parse_args(argv, *, require_binary=True):
             parser.error('--case-timeout names must be unique')
         case_timeouts[name] = seconds
     options.case_timeouts = case_timeouts
-    options.case_compiler_modes = {}
-    for override in options.case_compiler_mode:
-        name, separator, mode = override.partition('=')
-        if not name or not separator or mode not in ('direct', 'owned-resident'):
-            parser.error('--case-compiler-mode must be NAME=direct or NAME=owned-resident')
-        if name in options.case_compiler_modes:
-            parser.error('--case-compiler-mode names must be unique')
-        options.case_compiler_modes[name] = mode
     if options.jobs is not None and options.jobs <= 0:
         parser.error('--jobs must be positive')
+    if options.declared_count is not None:
+        if options.declared_count <= 0 or not options.declared_exact:
+            parser.error('--declared-count requires --declared-exact and a positive count')
+    if len(options.declared_exact) != len(set(options.declared_exact)):
+        parser.error('--declared-exact names must be unique')
     if options.expected_count is not None and options.expected_count <= 0:
         parser.error('--expected-count must be positive')
     if options.exact_names and options.expected_count is None:
@@ -631,43 +616,54 @@ def parse_args(argv, *, require_binary=True):
     return options
 
 
-def compiler_mode_for(options, name):
-    return options.compiler_mode or options.case_compiler_modes.get(name, 'direct')
-
-
-def select_tests(all_names, ignored_names, options):
+def select_tests(all_names, ignored_names, options, assignment, family_name):
     if not ignored_names.issubset(all_names):
         raise RuntimeError('ignored tests missing from discovery')
+    candidates = [name for name in all_names if assignment[name] == family_name]
+    if options.declared_exact:
+        outsiders = sorted(set(options.declared_exact) - set(candidates))
+        if outsiders:
+            raise RuntimeError(f'declared alias names are outside selected family: {outsiders!r}')
+        candidates = list(options.declared_exact)
+        if options.declared_count is not None and len(candidates) != options.declared_count:
+            raise RuntimeError(f'expected {options.declared_count} declared alias tests, discovered {len(candidates)}')
     if options.exact_names is not None:
         missing = [name for name in options.exact_names if name not in all_names]
         if missing:
             raise RuntimeError(f'exact test names not discovered: {missing!r}')
+        outsiders = [name for name in options.exact_names if name not in candidates]
+        if outsiders:
+            raise RuntimeError(f'exact test names are outside selected family or alias: {outsiders!r}')
         selected = list(options.exact_names)
-    elif options.ignored:
-        selected = [name for name in all_names if name in ignored_names]
     else:
-        selected = [name for name in all_names if name not in ignored_names]
-
-    wrong_ignored_mode = [
-        name for name in selected
-        if (name in ignored_names) != options.ignored
-    ]
+        selected = [name for name in candidates if options.ignored is None or name in ignored_names]
+    wrong_ignored_mode = [name for name in selected if options.ignored is True and name not in ignored_names]
     if wrong_ignored_mode:
-        mode = 'ignored' if options.ignored else 'nonignored'
-        raise RuntimeError(f'exact test names are not all {mode}: {wrong_ignored_mode!r}')
+        raise RuntimeError(f'exact test names are not all ignored: {wrong_ignored_mode!r}')
     if not selected:
         raise RuntimeError('no tests selected')
     if options.expected_count is not None and len(selected) != options.expected_count:
-        raise RuntimeError(
-            f'expected {options.expected_count} selected tests, discovered {len(selected)}'
-        )
+        raise RuntimeError(f'expected {options.expected_count} selected tests, discovered {len(selected)}')
     unknown_timeouts = sorted(set(options.case_timeouts) - set(selected))
     if unknown_timeouts:
         raise RuntimeError(f'case timeout names are not selected: {unknown_timeouts!r}')
-    unknown_modes = sorted(set(options.case_compiler_modes) - set(all_names))
-    if unknown_modes:
-        raise RuntimeError(f'case compiler mode names are not discovered: {unknown_modes!r}')
     return selected
+
+
+def validate_family_resources(family, declared_resources, *,
+                              foreground_jobs=None, preparation_jobs=None, compiler_workers=None):
+    requirement = execution_contract.family_requirement(family)
+    required = set(requirement['resource_env'])
+    declared = set(declared_resources)
+    if required != declared:
+        raise ValueError('execution family resource bindings differ: missing ' + repr(sorted(required - declared))
+                         + ', unexpected ' + repr(sorted(declared - required)))
+    if requirement['compiler'] in ('rooted', 'owned-rooted'):
+        validate_rooted_compiler_resources(requirement['resource_env'])
+    if (foreground_jobs is not None or preparation_jobs is not None or compiler_workers is not None
+            ) and requirement['compiler'] != 'owned-rooted':
+        raise ValueError('compiler allowances and workers require owned-rooted execution')
+    return requirement
 
 
 class LibtestSummary(NamedTuple):
@@ -1443,10 +1439,34 @@ def case_artifact_evidence(artifact_root, compiler_mode, record):
     return cleanup_complete, hosted_runtime_not_started, evidence_complete, stderr
 
 
-def run_one(binary, name, ignored, timeout, record=None, service_slice=None,
-            artifact_root=None, compiler_mode='direct', declared_resources=(),
+def project_family_environment(requirement, declared_resources, declared_environment=()):
+    environment = dict(os.environ)
+    selected_resources = set(requirement['resource_env'])
+    for key in declared_environment:
+        if key not in selected_resources:
+            environment.pop(key, None)
+    environment.update(requirement['env'])
+    for key in set(declared_resources) | execution_contract.COMPILER_ENV:
+        if key not in selected_resources:
+            environment.pop(key, None)
+    if 'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG' in selected_resources:
+        # The digest was validated against this declared path before discovery.
+        environment['TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256'] = os.environ[
+            'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256']
+    if requirement['compiler'] in ('rooted', 'owned-rooted'):
+        environment['TIDEPOOL_COMPILER_DEPLOYMENT'] = environment['TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT']
+    return environment
+
+
+def run_one(binary, name, ignored, timeout, record=None, execution_requirement=None,
+            artifact_root=None, declared_resources=(),
             retain_artifacts=False, foreground_jobs=None, preparation_jobs=None,
-            trace_profile=None, compiler_workers=None, compiler_diagnostics='capture'):
+            trace_profile=None, compiler_workers=None, compiler_diagnostics='capture',
+            declared_environment=()):
+    requirement = execution_contract.validate_requirement(execution_requirement)
+    compiler_mode = 'owned-resident' if requirement['compiler'] == 'owned-rooted' else 'direct'
+    service_slice = (requirement.get('service_slice', 'app.slice')
+                     if requirement['isolation'] == 'delegated' else None)
     if record is None:
         record = {}
     for key in ('artifact_disposition', 'artifacts_removed_after_success',
@@ -1459,6 +1479,7 @@ def run_one(binary, name, ignored, timeout, record=None, service_slice=None,
         raise ValueError('unsupported compiler diagnostic capture mode')
     if compiler_diagnostics == 'off' and artifact_root is None:
         raise ValueError('compiler diagnostics off requires a retained case root')
+    record['execution_requirement'] = requirement
     record['compiler_diagnostics'] = compiler_diagnostics if artifact_root is not None else 'not_requested'
     record['compiler_allowances'] = {
         'requested_foreground_jobs': foreground_jobs,
@@ -1477,21 +1498,20 @@ def run_one(binary, name, ignored, timeout, record=None, service_slice=None,
     args = [binary, '--exact', name, '--nocapture']
     if ignored:
         args.append('--ignored')
-    environment = None
-    startup_diagnostic_seconds = os.environ.get('TIDEPOOL_HOSTED_STARTUP_DIAGNOSTIC_SECONDS')
+    environment = project_family_environment(requirement, declared_resources, declared_environment)
+    startup_diagnostic_seconds = environment.get('TIDEPOOL_HOSTED_STARTUP_DIAGNOSTIC_SECONDS')
     if startup_diagnostic_seconds is not None:
         record['startup_diagnostic_seconds'] = startup_diagnostic_seconds
     if artifact_root is not None:
         artifact_root = Path(artifact_root).absolute()
         if trace_profile is None:
-            trace_profile = os.environ.get('TIDEPOOL_TEST_TRACE_PROFILE') or (
-                'full' if os.environ.get('TIDEPOOL_TIMING') == '1' else 'minimal')
+            trace_profile = environment.get('TIDEPOOL_TEST_TRACE_PROFILE') or (
+                'full' if environment.get('TIDEPOOL_TIMING') == '1' else 'minimal')
         if trace_profile not in ('minimal', 'full'):
             raise ValueError('unsupported trace profile')
         artifact_root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         artifact_root.mkdir(exist_ok=False, mode=0o700)
         record['artifact_custody'] = disposable_tree_custody(artifact_root, private_parent=True)
-        environment = dict(os.environ)
         environment.update(TIDEPOOL_TEST_ARTIFACT_ROOT=str(artifact_root),
                            TIDEPOOL_TEST_DIAGNOSTIC_SCOPE='1',
                            TIDEPOOL_TEST_COMPILER_DIAGNOSTICS=compiler_diagnostics)
@@ -1502,16 +1522,12 @@ def run_one(binary, name, ignored, timeout, record=None, service_slice=None,
         (artifact_root / 'case.json').write_text(json.dumps({
             'schema': 1, 'test': name, 'scenario': 'running', 'process_cleanup_status': 'not_started',
             'hosted_cleanup_status': 'not_observed', 'compiler_cleanup_status': 'not_observed',
-            'compiler_mode': compiler_mode, 'compiler_allowances': record['compiler_allowances'],
+            'compiler_mode': compiler_mode, 'execution_requirement': requirement,
+            'compiler_allowances': record['compiler_allowances'],
             'trace_profile': trace_profile,
             'compiler_diagnostics': compiler_diagnostics,
         }, indent=2) + '\n')
-    environment = dict(os.environ) if environment is None else environment
     if compiler_mode == 'owned-resident':
-        if 'TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT' in declared_resources:
-            # Mixed harnesses declare both real manifests. Only this owned edge
-            # selects the service expectation; direct Portable cases keep theirs.
-            environment['TIDEPOOL_COMPILER_DEPLOYMENT'] = environment['TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT']
         frontend = (environment or os.environ).get('TIDEPOOL_EXTRACT')
         if artifact_root is None or not frontend:
             raise RuntimeError('owned-resident requires a declared compiler and per-case artifact root')
@@ -1541,11 +1557,13 @@ def run_one(binary, name, ignored, timeout, record=None, service_slice=None,
                   compiler_mode=compiler_mode, trace_profile=trace_profile)
     service_record = {} if service_slice is not None else None
     if service_record is not None:
-        service_record.update(compiler_mode=compiler_mode)
+        service_record.update(compiler_mode=compiler_mode,
+            excluded_environment_names=sorted((set(declared_environment) | execution_contract.COMPILER_ENV)
+                                              - set(environment)))
         if compiler_mode == 'owned-resident':
             service_record['child_scope_report'] = str(artifact_root / 'delegated-child-cgroup.json')
         record['delegated_service'] = service_record
-    launch_inputs = capture_launch_inputs(binary, environment or os.environ, declared_resources)
+    launch_inputs = capture_launch_inputs(binary, environment or os.environ, requirement['resource_env'])
     record['launch_inputs'] = launch_inputs
     if artifact_root is not None:
         (artifact_root / 'launch-inputs.json').write_text(json.dumps(launch_inputs, indent=2) + '\n')
@@ -1578,8 +1596,8 @@ def run_one(binary, name, ignored, timeout, record=None, service_slice=None,
         record['process_cleanup_status'] = 'unknown'
         record['execution_started_ns'] = time.monotonic_ns()
         execution_kwargs = {'environment': environment} if environment is not None else {}
-        if service_slice is not None and declared_resources:
-            execution_kwargs['declared_resources'] = declared_resources
+        if service_slice is not None and (requirement['resource_env'] or requirement['env']):
+            execution_kwargs['declared_resources'] = [*requirement['resource_env'], *requirement['env']]
         result = (execute(args, timeout, service_slice, service_record, **execution_kwargs)
                   if service_slice is not None else execute(args, timeout, **execution_kwargs))
     except subprocess.TimeoutExpired as error:
@@ -1871,16 +1889,24 @@ def main(argv=None):
         old_handlers[signum] = signal.signal(signum, _signal_active_processes)
     try:
         try:
+            contract = execution_contract.load_contract(options.execution_contract)
+            family = execution_contract.resolve_family(contract, options.execution_family)
+            requirement = validate_family_resources(family, options.resource_env,
+                foreground_jobs=options.foreground_jobs, preparation_jobs=options.preparation_jobs,
+                compiler_workers=options.compiler_workers)
             resolve_resource_environment(options.resource_env)
+            selected_environment = project_family_environment(requirement, options.resource_env,
+                execution_contract.declared_environment_names(contract))
+            os.environ.clear()
+            os.environ.update(selected_environment)
             all_names = names(options.binary)
             ignored_names = set(names(options.binary, '--ignored'))
-            selected = select_tests(all_names, ignored_names, options)
-            if any(compiler_mode_for(options, name) == 'owned-resident' for name in selected):
-                validate_owned_compiler_resources(options.resource_env)
+            assignment = execution_contract.validate_discovery(contract, all_names)
+            selected = select_tests(all_names, ignored_names, options, assignment, family['name'])
         except RunnerInterrupted as error:
             print(f'libtest runner interrupted by signal {error.signum}', file=sys.stderr)
             return 128 + error.signum
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
             if INTERRUPT_SIGNAL is not None:
                 print(f'libtest runner interrupted by signal {INTERRUPT_SIGNAL}', file=sys.stderr)
                 return 128 + INTERRUPT_SIGNAL
@@ -1911,7 +1937,8 @@ def main(argv=None):
             if INTERRUPT_SIGNAL is not None:
                 raise RunnerInterrupted(INTERRUPT_SIGNAL)
             record = {}
-            compiler_mode = compiler_mode_for(options, name)
+            record.update(execution_family=family['name'], family_disposition=family['disposition'],
+                          binary_contract=contract['binary'])
             # Caller TMPDIR may be removed by the enclosing Buck/dev shell.
             # The runner retains failed-case evidence outside that lifetime.
             temporary_output = (Path(tempfile.mkdtemp(prefix='tidepool-libtest-case-', dir='/tmp'))
@@ -1919,16 +1946,16 @@ def main(argv=None):
             output_dir = options.output_dir or temporary_output
             record['temporary_output_dir'] = str(temporary_output) if temporary_output else None
             artifact_root = (output_dir / hashlib.sha256(name.encode()).hexdigest() / 'artifacts'
-                             if options.output_dir is not None or compiler_mode == 'owned-resident' else None)
+                             if options.output_dir is not None or requirement['compiler'] == 'owned-rooted' else None)
             try:
                 outcome = run_one(
                     options.binary, name, name in ignored_names,
                     options.case_timeouts.get(name, options.timeout), record,
-                    options.service_slice if options.delegated_service else None,
-                    artifact_root, compiler_mode, options.resource_env,
+                    requirement, artifact_root, options.resource_env,
                     options.retain_artifacts, options.foreground_jobs, options.preparation_jobs,
                     options.trace_profile, options.compiler_workers,
                     options.compiler_diagnostics,
+                    declared_environment=execution_contract.declared_environment_names(contract),
                 )
             except RunnerInterrupted:
                 raise

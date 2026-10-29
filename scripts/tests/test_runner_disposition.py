@@ -77,6 +77,10 @@ else:
 '''.replace('EXTERNAL', repr(str(self.external))).replace('SENTINEL', repr(str(self.sentinel)))
             .replace('SHARED', repr(str(self.root))))
         self.binary.chmod(0o700)
+        self.requirement = {'compiler': 'none', 'isolation': 'process', 'resource_env': [], 'env': {}}
+        self.contract = self.root / 'execution-contract.json'
+        self.contract.write_text(json.dumps({'schema': 1, 'binary': '//test:disposition', 'families': {
+            'local': {**self.requirement, 'disposition': 'ordinary', 'members': {'all': True}}}}))
         self.addCleanup(self.restore_private_directories)
 
     def restore_private_directories(self):
@@ -91,7 +95,7 @@ else:
                           stat.S_IMODE(self.external.stat().st_mode)), self.baseline)
 
     def run_history(self, count=2, jobs=1, retain_artifacts=False, **environment):
-        arguments = [str(self.binary), '--expected-count', str(count), '--jobs', str(jobs),
+        arguments = [str(self.binary), '--execution-contract', str(self.contract), '--expected-count', str(count), '--jobs', str(jobs),
                      '--output-dir', str(self.output)]
         for name in ('first', 'second', 'third')[:count]:
             arguments.extend(['--exact', 'suite::' + name])
@@ -136,6 +140,7 @@ else:
 
     def test_concurrent_runner_refuses_claimed_root_before_first_report(self):
         command = [sys.executable, str(Path(runner.__file__)), str(self.binary),
+                   '--execution-contract', str(self.contract),
                    '--exact', 'suite::first', '--expected-count', '1',
                    '--output-dir', str(self.output)]
         environment = {**os.environ, 'TEST_WAIT_FOR_RELEASE': '1'}
@@ -169,6 +174,7 @@ else:
         source.write_text('// local wrapper control; no Rust property execution\n')
         output = self.root / 'persistence-results'
         command = [str(script), '--binary', str(self.binary), '--runner', str(Path(runner.__file__)),
+                   '--execution-contract', str(self.contract),
                    '--output-dir', str(output)]
         phase = wrapper.PersistenceTests()
         suite = unittest.TestSuite([unittest.FunctionTestCase(
@@ -208,6 +214,7 @@ else:
         output = self.root / 'persistence-results'
         phase_output = output / 'suite::first' / 'fresh'
         command = [str(script), '--binary', str(self.binary), '--runner', str(Path(runner.__file__)),
+                   '--execution-contract', str(self.contract),
                    '--output-dir', str(output)]
         phase = wrapper.PersistenceTests()
         suite = unittest.TestSuite([unittest.FunctionTestCase(
@@ -476,7 +483,7 @@ else:
     def test_uncertain_settlement_refuses_disposal_with_count_intact(self):
         # Actual local execution issues custody; then challenge its release facts.
         record = {}
-        outcome = runner.run_one(str(self.binary), 'suite::first', False, 5, record,
+        outcome = runner.run_one(str(self.binary), 'suite::first', False, 5, record, self.requirement,
                                  artifact_root=self.root / 'artifacts')
         record['process_cleanup_status'] = 'unknown'
         passed, _ = runner.retain_case_result(self.output, 'suite::first', *outcome, record)
@@ -500,7 +507,7 @@ else:
             os.environ.pop('TIDEPOOL_TEST_ARTIFACT_ROOT', None)
             with patch.object(runner, 'execute', side_effect=check), \
                     contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                code = runner.main([str(self.binary), '--exact', 'suite::first', '--expected-count', '1'])
+                code = runner.main([str(self.binary), '--execution-contract', str(self.contract), '--exact', 'suite::first', '--expected-count', '1'])
         self.assertEqual(code, 0, stderr.getvalue())
         self.assertEqual(len(observed), 1)
         line = next(line for line in stdout.getvalue().splitlines() if line.startswith('Case evidence '))
@@ -515,7 +522,7 @@ else:
 
     def test_no_artifact_cache_uses_same_disposition_owner(self):
         record = {}
-        outcome = runner.run_one(str(self.binary), 'suite::first', False, 5, record)
+        outcome = runner.run_one(str(self.binary), 'suite::first', False, 5, record, self.requirement)
         self.assertEqual(record['disposal']['kind'], 'compile_cache')
         passed, _ = runner.retain_case_result(self.output, 'suite::first', *outcome, record)
         self.assertTrue(passed)

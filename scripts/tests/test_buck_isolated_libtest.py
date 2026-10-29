@@ -63,16 +63,59 @@ class IsolatedLibtestTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def contract_arguments(self, *, default=None, families=None, family=None):
+        path = Path(self.tmp.name) / ('execution-' + str(len(list(Path(self.tmp.name).glob('execution-*.json')))) + '.json')
+        if families is None:
+            families = {'fixture': {**(default or self.requirement()), 'members': {'all': True}}}
+        families = {name: {'disposition': 'ordinary', **family} for name, family in families.items()}
+        path.write_text(json.dumps({'schema': 1, 'binary': '//test:fixture', 'families': families}))
+        return ['--execution-contract', str(path), *(['--execution-family', family] if family else [])]
+
+    def requirement(self, compiler='none', isolation='process', resources=(), **extra):
+        return {'compiler': compiler, 'isolation': isolation, 'resource_env': list(resources), **extra}
+
+    def execution_arguments(self, arguments):
+        arguments = list(arguments)
+        if '--execution-contract' not in arguments:
+            resources = [arguments[index + 1] for index, word in enumerate(arguments) if word == '--resource-env']
+            arguments += self.contract_arguments(default=self.requirement(resources=resources))
+        return arguments
+
+    def parse_arguments(self, arguments, **kwargs):
+        return runner.parse_args(self.execution_arguments(arguments), **kwargs)
+
+    def run_main(self, arguments):
+        return runner.main(self.execution_arguments(arguments))
+
+    def run_case(self, binary, name, ignored, timeout, record=None, service_slice=None,
+                 artifact_root=None, compiler='none', declared_resources=(), **kwargs):
+        resources = list(declared_resources)
+        fixture = {}
+        if compiler in ('rooted', 'owned-rooted'):
+            fixture = self.owned_service_resources()
+            fixture.update({key: os.environ[key] for key in fixture if key in os.environ})
+            resources = list(set(resources) | set(fixture))
+        requirement = self.requirement(compiler, 'delegated' if service_slice else 'process', resources)
+        if service_slice:
+            requirement['service_slice'] = service_slice
+        if compiler == 'portable':
+            requirement['resource_env'] = [key for key in resources if key not in ('TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT', 'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG')]
+        with patch.dict(os.environ, fixture):
+            if fixture:
+                runner.resolve_resource_environment(resources)
+            return runner.run_one(binary, name, ignored, timeout, record, requirement,
+                                  artifact_root, declared_resources, **kwargs)
+
     def owned_service_resources(self):
         config = Path(self.tmp.name) / 'compiler-service-source.bin'
         config.write_bytes(b'declared launch data; no compiler authority')
         config.with_suffix('.sha256').write_text(hashlib.sha256(config.read_bytes()).hexdigest() + '\n')
         return {name: str(config if name == 'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG' else self.binary)
-                for name in runner.OWNED_COMPILER_RESOURCES}
+                for name in runner.ROOTED_COMPILER_RESOURCES}
 
     def test_argument_preflight_uses_the_runner_contract_without_binary_resolution(self):
         with patch.object(runner.Path, 'resolve') as resolve:
-            options = runner.parse_args([
+            options = self.parse_arguments([
                 '--exact', 'suite::first', '--exact', 'suite::second',
                 '--expected-count', '2'], require_binary=False)
         resolve.assert_not_called()
@@ -81,9 +124,9 @@ class IsolatedLibtestTests(unittest.TestCase):
 
     def test_execution_parser_still_requires_and_resolves_the_binary(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused:
-            runner.parse_args(['--exact', 'suite::works', '--expected-count', '1'])
+            self.parse_arguments(['--exact', 'suite::works', '--expected-count', '1'])
         self.assertEqual(refused.exception.code, 2)
-        options = runner.parse_args([str(self.binary), '--exact', 'suite::works',
+        options = self.parse_arguments([str(self.binary), '--exact', 'suite::works',
                                      '--expected-count', '1'])
         self.assertEqual(options.binary, str(self.binary.resolve(strict=True)))
 
@@ -125,7 +168,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 records = [{}, {}]
                 def run(index):
                     root = rendezvous / f'artifacts-{index}' if diagnostic else None
-                    return runner.run_one(str(self.binary), ('suite::first', 'suite::second')[index],
+                    return self.run_case(str(self.binary), ('suite::first', 'suite::second')[index],
                         False, 5, records[index], artifact_root=root, retain_artifacts=diagnostic)
                 with patch.dict(os.environ, {'TIDEPOOL_COMPILE_CACHE_DIR': str(ambient)}), \
                      runner.concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -235,7 +278,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             return completed_process(args, 101,
                 'test result: FAILED. 0 passed; 1 failed; 0 ignored;\n', '')
         with patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::failure', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::failure', False,
                 5, record, artifact_root=root)
         self.assertFalse(passed)
         self.assertTrue(root.is_dir())
@@ -256,7 +299,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                      'print("test result: FAILED. 0 passed; 1 failed; 0 ignored;")\nraise SystemExit(101)\n'))
                 self.binary.chmod(0o700)
                 record = {}
-                passed, _, _ = runner.run_one(str(self.binary), 'suite::runtime_failure',
+                passed, _, _ = self.run_case(str(self.binary), 'suite::runtime_failure',
                     False, 0.5 if timed_out else 10, record, artifact_root=root)
                 self.assertFalse(passed)
                 self.assertTrue((root / 'case.json').is_file())
@@ -296,7 +339,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                         return completed_process(args, 0,
                             'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
                     with patch.object(runner, 'execute', side_effect=run):
-                        passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+                        passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                             10, record, artifact_root=root)
                     self.assertTrue(passed)
                     self.assertTrue(root.exists())
@@ -328,7 +371,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                         os.environ['TIDEPOOL_HOSTED_STARTUP_DIAGNOSTIC_SECONDS'] = '1'
                     else:
                         os.environ.pop('TIDEPOOL_HOSTED_STARTUP_DIAGNOSTIC_SECONDS', None)
-                    passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+                    passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                         10, record, artifact_root=root, retain_artifacts=retain)
                 passed, _ = runner.retain_case_result(Path(self.tmp.name) / 'results',
                     'suite::works', passed, '', '', record)
@@ -351,7 +394,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             return completed_process(args, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
         record = {}
         with patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                 10, record, artifact_root=root, retain_artifacts=True)
         self.assertTrue(passed)
         self.assertEqual(record['artifact_disposition'], 'missing')
@@ -432,7 +475,7 @@ class IsolatedLibtestTests(unittest.TestCase):
 
     def test_transaction_capture_requires_case_daemon_evidence_only_for_owned_mode(self):
         for mode, observed in itertools.product(('direct', 'owned-resident'), (False, True)):
-            with self.subTest(compiler_mode=mode, compiler_directory_observed=observed):
+            with self.subTest(compiler=('owned-rooted' if mode == 'owned-resident' else 'portable'), compiler_directory_observed=observed):
                 root = Path(self.tmp.name) / f'case-daemon-{mode}-{observed}'
                 self.write_transaction_capture(root, 'completed', 'compiler_completed')
                 if observed:
@@ -540,7 +583,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                         'scenario': {'status': 'failed'}, 'cleanup': {'status': 'unknown'}}))
                     raise error
                 with patch.object(runner, 'execute', side_effect=run):
-                    passed, _, errors = runner.run_one(str(self.binary), 'suite::works', False,
+                    passed, _, errors = self.run_case(str(self.binary), 'suite::works', False,
                         10, record, artifact_root=root)
                 self.assertFalse(passed)
                 self.assertTrue(root.exists())
@@ -564,7 +607,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                     return completed_process(args, 0,
                         'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
                 with patch.object(runner, 'execute', side_effect=run):
-                    passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+                    passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                         10, record, artifact_root=root)
                 self.assertFalse(passed)
                 self.assertTrue(root.exists())
@@ -574,7 +617,7 @@ class IsolatedLibtestTests(unittest.TestCase):
     def test_failed_process_creation_and_prelaunch_interruption_are_not_teardown_receipts(self):
         with patch.object(runner.subprocess, 'Popen', side_effect=OSError('creation refused')):
             record = {}
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False, 10, record)
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, record)
         self.assertFalse(passed)
         self.assertEqual(record['process_cleanup_status'], 'not_started')
         self.assertEqual(record['hosted_cleanup_status'], 'not_observed')
@@ -582,7 +625,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         with patch.object(runner, 'INTERRUPT_SIGNAL', signal.SIGTERM), \
              patch.object(runner.subprocess, 'Popen') as launch:
             record = {}
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False, 10, record)
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, record)
         self.assertFalse(passed)
         launch.assert_not_called()
         self.assertEqual(record['process_cleanup_status'], 'not_started')
@@ -598,7 +641,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             return completed_process(args, 0,
                 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
         with patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                 10, record, artifact_root=root)
         self.assertFalse(passed)
         self.assertTrue(root.exists())
@@ -618,7 +661,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                     return completed_process(args, 0,
                         'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
                 with patch.object(runner, 'execute', side_effect=run):
-                    passed, _, errors = runner.run_one(str(self.binary), 'suite::works', False,
+                    passed, _, errors = self.run_case(str(self.binary), 'suite::works', False,
                         10, record, artifact_root=root)
                 self.assertEqual(passed, status == 'confirmed')
                 self.assertTrue(root.exists(), 'missing timing retains diagnostics even after confirmed cleanup')
@@ -646,7 +689,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                         return completed_process(args, 0,
                             'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
                     with patch.object(runner, 'execute', side_effect=run):
-                        passed, _, errors = runner.run_one(str(self.binary), 'suite::works', False,
+                        passed, _, errors = self.run_case(str(self.binary), 'suite::works', False,
                             10, record, artifact_root=root)
                     self.assertFalse(passed)
                     self.assertTrue(root.exists())
@@ -693,7 +736,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                     return completed_process(args, 0,
                         'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
                 with patch.object(runner, 'execute', side_effect=run):
-                    passed, _, errors = runner.run_one(str(self.binary), 'suite::works', False,
+                    passed, _, errors = self.run_case(str(self.binary), 'suite::works', False,
                         10, record, artifact_root=root)
                 self.assertEqual(passed, kind == 'complete')
                 self.assertTrue(root.exists())
@@ -722,7 +765,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             'os.write(2, b"\\xfe\\n")\n')
         self.binary.chmod(0o700)
         record = {}
-        passed, stdout, stderr = runner.run_one(str(self.binary), 'suite::works', False,
+        passed, stdout, stderr = self.run_case(str(self.binary), 'suite::works', False,
             10, record, artifact_root=root)
         self.assertFalse(passed)
         self.assertTrue(root.exists())
@@ -736,7 +779,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         root = Path(self.tmp.name) / 'unexpected-observation'
         record = {}
         with patch.object(runner, 'execute', side_effect=ValueError('observation failed')):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                 10, record, artifact_root=root)
         self.assertFalse(passed)
         self.assertTrue(root.exists())
@@ -747,7 +790,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             with self.subTest(exception=type(error).__name__), \
                  patch.object(runner, 'execute', side_effect=error):
                 with self.assertRaises(type(error)):
-                    runner.run_one(str(self.binary), 'suite::works', False, 10, {})
+                    self.run_case(str(self.binary), 'suite::works', False, 10, {})
 
     def test_case_environment_isolated_and_success_removes_diagnostics(self):
         root = Path(self.tmp.name) / 'successful-artifacts'
@@ -761,7 +804,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
         record = {}
         with patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                 10, record, artifact_root=root)
         self.assertTrue(passed)
         self.assertTrue(root.exists())
@@ -825,7 +868,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 with patch.dict(os.environ):
                     os.environ.pop('TIDEPOOL_HOSTED_STARTUP_DIAGNOSTIC_SECONDS', None)
                     with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-                        result = runner.main(arguments)
+                        result = self.run_main(arguments)
 
                 key = hashlib.sha256(b'suite::works').hexdigest()
                 artifact_root = output_dir / key / 'artifacts'
@@ -843,7 +886,7 @@ class IsolatedLibtestTests(unittest.TestCase):
     def test_retain_artifacts_option_requires_output_directory(self):
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
-            runner.parse_args([str(self.binary), '--retain-artifacts'])
+            self.parse_arguments([str(self.binary), '--retain-artifacts'])
 
         self.assertEqual(raised.exception.code, 2)
         self.assertIn('--retain-artifacts requires --output-dir', errors.getvalue())
@@ -862,8 +905,8 @@ class IsolatedLibtestTests(unittest.TestCase):
                 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
         with patch.dict(os.environ, {'TIDEPOOL_EXTRACT': str(frontend)}), \
              patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
-                10, artifact_root=root, compiler_mode='owned-resident')
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
+                10, artifact_root=root, compiler='owned-rooted')
         self.assertTrue(passed)
 
     def test_owned_service_report_requires_matching_action_and_independent_retirement(self):
@@ -902,8 +945,8 @@ class IsolatedLibtestTests(unittest.TestCase):
                         'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
                 with patch.dict(os.environ, {'TIDEPOOL_EXTRACT': str(frontend)}), \
                      patch.object(runner, 'execute', side_effect=run):
-                    passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
-                        10, record, artifact_root=root, compiler_mode='owned-resident')
+                    passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
+                        10, record, artifact_root=root, compiler='owned-rooted')
                 self.assertEqual(passed, kind == 'valid')
                 self.assertTrue(root.exists())
                 self.assertEqual(record['executed_test_count'], 1)
@@ -929,6 +972,8 @@ class IsolatedLibtestTests(unittest.TestCase):
                 exported.mkdir()
                 entrypoint = exported / source.name
                 shutil.copy2(source, entrypoint)
+                if source == SCRIPT:
+                    shutil.copy2(SCRIPT.with_name('execution-contract.py'), exported / 'execution-contract.py')
                 codec = exported / 'owned_service_report.py'
                 shutil.copy2(SCRIPT.parent.parent / 'package/owned_service_report.py', codec)
                 spec = importlib.util.spec_from_file_location('exported_report_consumer', entrypoint)
@@ -943,6 +988,7 @@ class IsolatedLibtestTests(unittest.TestCase):
 
     def test_mixed_harness_selects_only_its_declared_mode_manifest(self):
         resources = self.owned_service_resources()
+        resources['TIDEPOOL_COMPILER_DEPLOYMENT'] = str(self.binary)
         rooted = Path(self.tmp.name) / 'rooted-deployment.json'
         rooted.write_text('independently declared rooted manifest')
         resources['TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT'] = str(rooted)
@@ -959,8 +1005,8 @@ class IsolatedLibtestTests(unittest.TestCase):
             with self.subTest(mode=mode), patch.dict(os.environ, resources, clear=True), \
                  patch.object(runner, 'execute', side_effect=execute):
                 runner.resolve_resource_environment(tuple(resources))
-                passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
-                    10, artifact_root=root, compiler_mode=mode, declared_resources=tuple(resources))
+                passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
+                    10, artifact_root=root, compiler=('owned-rooted' if mode == 'owned-resident' else 'portable'), declared_resources=tuple(resources))
             self.assertTrue(passed)
 
     def test_missing_mixed_service_manifest_cannot_fall_back_to_direct_manifest(self):
@@ -969,7 +1015,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         with patch.dict(os.environ, resources), patch.object(runner, 'run_one') as execute:
             result, _, errors = self.invoke([
                 '--exact', 'suite::works', '--expected-count', '1',
-                '--case-compiler-mode', 'suite::works=owned-resident',
+                *self.contract_arguments(default=self.requirement('owned-rooted', resources=resources)),
                 *[word for name in resources for word in ('--resource-env', name)]],
                 lambda argv, *args, **kwargs: self.discover(argv))
         self.assertEqual(result, 1)
@@ -993,8 +1039,8 @@ class IsolatedLibtestTests(unittest.TestCase):
                 return completed_process(args, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
             with patch.dict(os.environ, {'TIDEPOOL_EXTRACT': str(frontend)}), \
                  patch.object(runner, 'execute', side_effect=run):
-                passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False, 10, record,
-                    artifact_root=root, compiler_mode='owned-resident', foreground_jobs=width, preparation_jobs=width + 1)
+                passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, record,
+                    artifact_root=root, compiler='owned-rooted', foreground_jobs=width, preparation_jobs=width + 1)
             self.assertTrue(passed)
             self.assertEqual(record['compiler_allowances'], {'requested_foreground_jobs': width,
                 'requested_preparation_jobs': width + 1, 'worker_processes': 1})
@@ -1012,39 +1058,34 @@ class IsolatedLibtestTests(unittest.TestCase):
             return completed_process(args, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
         with patch.dict(os.environ, {'TIDEPOOL_EXTRACT': str(frontend)}), \
              patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False, 10, record,
-                artifact_root=root, compiler_mode='owned-resident', compiler_workers=2,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, record,
+                artifact_root=root, compiler='owned-rooted', compiler_workers=2,
                 foreground_jobs=2, preparation_jobs=16)
         self.assertTrue(passed)
         self.assertEqual(record['compiler_allowances'], {'requested_foreground_jobs': 2,
             'requested_preparation_jobs': 16, 'worker_processes': 2})
 
-    def test_worker_topology_refuses_invalid_counts_and_direct_mode_before_start(self):
+    def test_worker_topology_refuses_invalid_counts_and_direct_requirement_before_start(self):
         for value in (0, -1, True):
             with self.subTest(value=value), patch.object(runner, 'execute') as execute:
                 with self.assertRaises(ValueError):
-                    runner.run_one(str(self.binary), 'suite::works', False, 10,
-                        compiler_mode='owned-resident', compiler_workers=value)
+                    self.run_case(str(self.binary), 'suite::works', False, 10,
+                                  compiler='owned-rooted', compiler_workers=value)
                 execute.assert_not_called()
-        for arguments in (['--compiler-workers', '2'],
-                ['--compiler-mode', 'owned-resident', '--output-dir', self.tmp.name, '--compiler-workers', '0']):
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                runner.parse_args([str(self.binary), *arguments])
+        with self.assertRaises(ValueError):
+            self.run_case(str(self.binary), 'suite::works', False, 10, compiler_workers=2)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.parse_arguments([str(self.binary), '--compiler-workers', '0'])
 
-    def test_compiler_allowance_parser_refuses_invalid_values_and_direct_mode(self):
+    def test_compiler_allowance_parser_validates_values_independent_of_case_requirement(self):
         for flag in ('--foreground-jobs', '--preparation-jobs'):
             for value in ('0', '-1', 'invalid', str(1 << 32), str(1 << 64)):
                 with self.subTest(flag=flag, value=value), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    runner.parse_args([str(self.binary), '--compiler-mode', 'owned-resident',
-                                       '--output-dir', self.tmp.name, flag, value])
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                runner.parse_args([str(self.binary), flag, '2'])
-            options = runner.parse_args([str(self.binary), '--compiler-mode', 'owned-resident',
-                                         '--output-dir', self.tmp.name, flag, '16', '--jobs', '3'])
+                    self.parse_arguments([str(self.binary), flag, value])
+            options = self.parse_arguments([str(self.binary), flag, '16', '--jobs', '3'])
             self.assertEqual(options.jobs, 3)
             self.assertEqual(getattr(options, flag[2:].replace('-', '_')), 16)
-            options = runner.parse_args([str(self.binary), '--compiler-mode', 'owned-resident',
-                                         '--output-dir', self.tmp.name, flag, str((1 << 32) - 1)])
+            options = self.parse_arguments([str(self.binary), flag, str((1 << 32) - 1)])
             self.assertEqual(getattr(options, flag[2:].replace('-', '_')), (1 << 32) - 1)
 
     def test_trace_profile_reaches_child_and_is_recorded(self):
@@ -1056,7 +1097,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             return completed_process(args, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
 
         with patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False, 10, {},
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, {},
                 artifact_root=root, retain_artifacts=True, trace_profile='minimal')
         self.assertTrue(passed)
         self.assertEqual(observed['TIDEPOOL_TEST_TRACE_PROFILE'], 'minimal')
@@ -1079,7 +1120,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 with patch.dict(os.environ, {'TIDEPOOL_TEST_DIAGNOSTIC_SCOPE': '0',
                                              'TIDEPOOL_TEST_COMPILER_DIAGNOSTICS': 'ambient-invalid'}), \
                      patch.object(runner, 'execute', side_effect=run):
-                    result = runner.run_one(str(self.binary), 'suite::works', False, 10, record,
+                    result = self.run_case(str(self.binary), 'suite::works', False, 10, record,
                         artifact_root=root, retain_artifacts=True, trace_profile='full',
                         compiler_diagnostics=mode)
                 self.assertTrue(result[0])
@@ -1096,16 +1137,16 @@ class IsolatedLibtestTests(unittest.TestCase):
         with patch.object(runner, 'execute') as execute:
             for mode in ('invalid', 'off'):
                 with self.subTest(mode=mode), self.assertRaises(ValueError):
-                    runner.run_one(str(self.binary), 'suite::works', False, 10,
+                    self.run_case(str(self.binary), 'suite::works', False, 10,
                                    compiler_diagnostics=mode)
             execute.assert_not_called()
         with self.assertRaises(SystemExit):
-            runner.parse_args([str(self.binary), '--compiler-diagnostics', 'off'])
+            self.parse_arguments([str(self.binary), '--compiler-diagnostics', 'off'])
         with self.assertRaises(SystemExit):
-            runner.parse_args([str(self.binary), '--compiler-diagnostics', 'invalid'])
-        default = runner.parse_args([str(self.binary)])
+            self.parse_arguments([str(self.binary), '--compiler-diagnostics', 'invalid'])
+        default = self.parse_arguments([str(self.binary)])
         self.assertEqual(default.compiler_diagnostics, 'capture')
-        options = runner.parse_args([str(self.binary), '--trace-profile', 'full',
+        options = self.parse_arguments([str(self.binary), '--trace-profile', 'full',
             '--retain-artifacts', '--output-dir', str(Path(self.tmp.name) / 'pair'),
             '--compiler-diagnostics', 'off'])
         self.assertEqual(options.trace_profile, 'full')
@@ -1143,7 +1184,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 with patch.dict(os.environ, {'TIDEPOOL_TIMING': timing}), \
                      patch.object(runner, 'execute', side_effect=execute):
                     os.environ.pop('TIDEPOOL_TEST_TRACE_PROFILE', None)
-                    result = runner.run_one(str(self.binary), 'suite::works', False, 10, {},
+                    result = self.run_case(str(self.binary), 'suite::works', False, 10, {},
                         artifact_root=root, retain_artifacts=True)
                 self.assertTrue(result[0])
                 self.assertEqual(observed['TIDEPOOL_TEST_TRACE_PROFILE'], expected)
@@ -1153,16 +1194,16 @@ class IsolatedLibtestTests(unittest.TestCase):
 
     def test_summary_capture_keeps_existing_artifact_retention_choice(self):
         with tempfile.TemporaryDirectory() as directory:
-            options = runner.parse_args([str(self.binary), '--trace-profile', 'minimal',
+            options = self.parse_arguments([str(self.binary), '--trace-profile', 'minimal',
                                          '--output-dir', directory])
             self.assertFalse(options.retain_artifacts)
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                runner.parse_args([str(self.binary), '--trace-profile', 'full', '--output-dir', directory])
+                self.parse_arguments([str(self.binary), '--trace-profile', 'full', '--output-dir', directory])
 
     def test_trace_profile_parser_requires_retained_case_artifacts(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            runner.parse_args([str(self.binary), '--trace-profile', 'minimal'])
-        options = runner.parse_args([str(self.binary), '--trace-profile', 'full',
+            self.parse_arguments([str(self.binary), '--trace-profile', 'minimal'])
+        options = self.parse_arguments([str(self.binary), '--trace-profile', 'full',
             '--output-dir', self.tmp.name, '--retain-artifacts'])
         self.assertEqual(options.trace_profile, 'full')
 
@@ -1171,8 +1212,8 @@ class IsolatedLibtestTests(unittest.TestCase):
             root = Path(self.tmp.name) / flag
             with self.subTest(flag=flag), patch.object(runner, 'capture_launch_inputs') as identity, \
                  patch.object(runner, 'execute') as execute, self.assertRaisesRegex(ValueError, 'positive u32'):
-                runner.run_one(str(self.binary), 'suite::works', False, 10, {},
-                    artifact_root=root, compiler_mode='owned-resident', **{flag: 1 << 32})
+                self.run_case(str(self.binary), 'suite::works', False, 10, {},
+                    artifact_root=root, compiler='owned-rooted', **{flag: 1 << 32})
             self.assertFalse(root.exists())
             identity.assert_not_called()
             execute.assert_not_called()
@@ -1219,7 +1260,8 @@ class IsolatedLibtestTests(unittest.TestCase):
         launch_hash = hashlib.sha256(self.binary.read_bytes()).hexdigest()
         with patch.dict(os.environ, {'TIDEPOOL_EXTRACT': str(frontend), 'TIDEPOOL_EXTRACT_WORKER': str(worker)}), \
              patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False, 10, record)
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, record,
+                compiler='portable', declared_resources=('TIDEPOOL_EXTRACT', 'TIDEPOOL_EXTRACT_WORKER'))
         self.assertTrue(passed)
         self.assertEqual(record['launch_inputs']['executable']['sha256'], launch_hash)
         self.assertTrue(record['launch_inputs']['resource_hashes_complete'])
@@ -1238,7 +1280,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                     return result
                 with patch.object(runner.hashlib, 'file_digest', side_effect=change), \
                      patch.object(runner, 'execute') as execute:
-                    passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False, 10, record)
+                    passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, record)
                 self.assertFalse(passed)
                 execute.assert_not_called()
                 self.assertEqual(record['status'], 'launch_identity_failed')
@@ -1251,12 +1293,12 @@ class IsolatedLibtestTests(unittest.TestCase):
         record = {}
         with patch.dict(os.environ, {'DECLARED': str(directory)}), patch.object(runner, 'execute',
                 return_value=completed_process([], 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False, 10, record, declared_resources=('DECLARED',))
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, record, declared_resources=('DECLARED',))
         self.assertTrue(passed)
         self.assertEqual(record['launch_inputs']['resources']['DECLARED']['status'], 'UNKNOWN')
         self.assertFalse(record['launch_inputs']['resource_hashes_complete'])
         with patch.dict(os.environ, {'DECLARED': str(directory / 'missing')}), patch.object(runner, 'execute') as execute:
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False, 10, {}, declared_resources=('DECLARED',))
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, {}, declared_resources=('DECLARED',))
         self.assertFalse(passed)
         execute.assert_not_called()
 
@@ -1271,7 +1313,8 @@ class IsolatedLibtestTests(unittest.TestCase):
             return result
         with patch.dict(os.environ, {'TIDEPOOL_EXTRACT_WORKER': str(worker)}), \
              patch.object(runner.hashlib, 'file_digest', side_effect=change), patch.object(runner, 'execute') as execute:
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False, 10, {})
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, {},
+                compiler='portable', declared_resources=('TIDEPOOL_EXTRACT_WORKER',))
         self.assertFalse(passed)
         execute.assert_not_called()
 
@@ -1292,7 +1335,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         record = {}
         with patch.dict(os.environ, {'TIDEPOOL_HOSTED_STARTUP_DIAGNOSTIC_SECONDS': '600'}), \
              patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                                          900, record, artifact_root=root)
         self.assertTrue(passed)
         self.assertTrue(root.exists())
@@ -1311,7 +1354,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
         record = {}
         with patch.object(runner, 'execute', side_effect=run):
-            passed, _, errors = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, errors = self.run_case(str(self.binary), 'suite::works', False,
                 10, record, artifact_root=root)
         self.assertFalse(passed)
         self.assertEqual(record['executed_test_count'], 1)
@@ -1352,7 +1395,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                     return result
                 record = {}
                 with patch.object(runner, 'execute', side_effect=run):
-                    passed, _, _ = runner.run_one(str(self.binary), 'suite::refusal', False,
+                    passed, _, _ = self.run_case(str(self.binary), 'suite::refusal', False,
                         10, record, artifact_root=root)
                 self.assertEqual(passed, expected)
                 self.assertTrue(root.exists())
@@ -1381,7 +1424,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                         'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
                 record = {}
                 with patch.object(runner, 'execute', side_effect=run):
-                    passed, _, errors = runner.run_one(str(self.binary), 'suite::refusal',
+                    passed, _, errors = self.run_case(str(self.binary), 'suite::refusal',
                         False, 10, record, artifact_root=root)
                 self.assertFalse(passed)
                 self.assertFalse(record['cleanup_reports'][0]['host_runtime_not_started'])
@@ -1454,7 +1497,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
         record = {}
         with patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                 10, record, artifact_root=root)
         self.assertTrue(passed)
         self.assertTrue(root.exists())
@@ -1778,7 +1821,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
         record = {}
         with patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                 10, record, artifact_root=root)
         self.assertTrue(passed)
         self.assertTrue(root.exists())
@@ -1814,7 +1857,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
         record = {}
         with patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                 10, record, artifact_root=root)
         self.assertTrue(passed)
         self.assertTrue(root.exists())
@@ -1878,7 +1921,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                         'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
                 record = {}
                 with patch.object(runner, 'execute', side_effect=run):
-                    passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+                    passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                         10, record, artifact_root=root)
                 self.assertTrue(passed)
                 self.assertTrue(root.exists())
@@ -1891,7 +1934,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             with self.subTest(name=name), patch.dict(os.environ, {name: '1'}), \
                  patch.object(runner, 'execute') as execute, \
                  contextlib.redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(runner.main([str(self.binary)]), 2)
+                self.assertEqual(self.run_main([str(self.binary)]), 2)
                 execute.assert_not_called()
                 self.assertIn(name, errors.getvalue())
 
@@ -1912,7 +1955,8 @@ class IsolatedLibtestTests(unittest.TestCase):
             'crate_root': declared_source,
         }
         namespace['tidepool_rust_test'](**arguments)
-        namespace['tidepool_rust_isolated_test'](**arguments)
+        namespace['tidepool_rust_isolated_test'](execution_contract=':property_case_contract',
+                                                  execution_family='default', **arguments)
         self.assertEqual([kind for kind, _ in calls], ['test', 'binary', 'runner'])
         for _, rule in calls[:2]:
             self.assertEqual(rule['env']['TIDEPOOL_PROPTEST_REGRESSIONS'],
@@ -1958,11 +2002,17 @@ class IsolatedLibtestTests(unittest.TestCase):
                        if not line.startswith('load(')), namespace)
         namespace['tidepool_rust_test_cases'](
             name='resource_control', binary=':libtest',
+            execution_contract=':resource_control_contract', execution_family='fixture',
             exact_tests=['suite::works'], expected_count=1,
             env={'ORDINARY_FLAG': 'relative command or flag'},
             resource_env={'EXOMONAD_EMBEDDED_ASSET_ROOT': relative},
         )
         rule = calls.pop()
+        contract_args = self.contract_arguments(default=self.requirement(resources=[
+            'EXOMONAD_EMBEDDED_ASSET_ROOT', 'TIDEPOOL_TEST_SYSTEMD_RUN', 'TIDEPOOL_TEST_SYSTEMCTL'],
+            env={'ORDINARY_FLAG': 'relative command or flag'}))
+        self.assertIn('$(location :resource_control_contract)', rule['args'])
+        rule['args'][rule['args'].index('$(location :resource_control_contract)')] = contract_args[1]
         self.assertIn('toolchains//:exomonad_runtime_tools', rule['resources'])
         for key in ('TIDEPOOL_TEST_SYSTEMD_RUN', 'TIDEPOOL_TEST_SYSTEMCTL'):
             self.assertIn(key, rule['args'])
@@ -2011,6 +2061,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                        if not line.startswith('load(')), namespace)
         namespace['tidepool_rust_test_cases'](
             name='command_control', binary=':libtest',
+            execution_contract=':command_control_contract', execution_family='fixture',
             exact_tests=['suite::works'], expected_count=1,
             resource_env={'PATH': os.path.relpath(tools)}, haskell_worker=True,
         )
@@ -2077,7 +2128,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                  patch.dict(os.environ, {'EXOMONAD_EMBEDDED_ASSET_ROOT': value}), \
                  patch.object(runner, 'execute') as execute, \
                  contextlib.redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(runner.main([str(self.binary), '--resource-env',
+                self.assertEqual(self.run_main([str(self.binary), '--resource-env',
                     'EXOMONAD_EMBEDDED_ASSET_ROOT']), 1)
                 execute.assert_not_called()
                 self.assertIn('declared resource', errors.getvalue())
@@ -2090,6 +2141,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         daemon = Path(self.tmp.name) / 'declared-daemon.sock'
         daemon.touch()
         declared = {
+            **self.owned_service_resources(),
             'TIDEPOOL_COMPILER_MODULES': str(catalog),
             'TIDEPOOL_PREPARED_ROOT_ENTRY': str(root_entry),
             'TIDEPOOL_EXTRACT_DAEMON_SOCKET': str(daemon),
@@ -2146,8 +2198,9 @@ class IsolatedLibtestTests(unittest.TestCase):
                     selected_resources = declared if bind_resources else {}
                     for name in selected_resources:
                         arguments.extend(['--resource-env', name])
-                    if delegated:
-                        arguments.append('--delegated-service')
+                    arguments += self.contract_arguments(default=self.requirement(
+                        'rooted' if bind_resources else 'none',
+                        'delegated' if delegated else 'process', resources=selected_resources))
                     stdout, stderr = io.StringIO(), io.StringIO()
                     with patch.dict(os.environ, clear=True):
                         os.environ.update({'PATH': os.environ.get('PATH', ''),
@@ -2155,7 +2208,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                         with patch.object(runner, 'execute', side_effect=execute), \
                              contextlib.redirect_stdout(stdout), \
                              contextlib.redirect_stderr(stderr):
-                            result = runner.main(arguments)
+                            result = self.run_main(arguments)
                     self.assertEqual(result, 0, stderr.getvalue() + stdout.getvalue())
                     key = hashlib.sha256(b'suite::works').hexdigest()
                     captured = output / key / 'artifacts/compiler-selection.json'
@@ -2164,7 +2217,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         self.assertEqual(outputs[(False, False)], outputs[(False, True)])
         self.assertEqual(outputs[(False, False)], {name: None for name in poisoned})
         self.assertEqual(outputs[(True, False)], outputs[(True, True)])
-        self.assertEqual(outputs[(True, False)], declared | {
+        self.assertEqual(outputs[(True, False)], {name: declared[name] for name in poisoned if name in declared} | {
             'TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT': None,
             'TIDEPOOL_EXTRACT_NO_DAEMON': None,
         })
@@ -2225,7 +2278,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
         record = {}
         with patch.object(runner, 'execute', side_effect=result):
-            passed, _, errors = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, errors = self.run_case(str(self.binary), 'suite::works', False,
                                                12, record, 'app.slice')
         self.assertFalse(passed)
         self.assertEqual(record['exit_code'], 0)
@@ -2285,7 +2338,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             return completed_process(args, 1, '', 'service admission refused')
         record = {}
         with patch.object(runner, 'execute', side_effect=refused):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                                           12, record, 'app.slice')
         self.assertFalse(passed)
         self.assertIsNone(record['executed_test_count'])
@@ -2377,7 +2430,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         error.cleanup_confirmed = False
         record = {}
         with patch.object(runner, 'execute', side_effect=error):
-            passed, output, stderr = runner.run_one(str(self.binary), 'suite::works',
+            passed, output, stderr = self.run_case(str(self.binary), 'suite::works',
                                                     False, 600, record, 'app.slice')
         self.assertFalse(passed)
         self.assertEqual(record['status'], 'interrupted')
@@ -2450,14 +2503,14 @@ class IsolatedLibtestTests(unittest.TestCase):
             return completed_process(args, 0,
                 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
         result, _, _ = self.invoke(['--exact', 'suite::works', '--expected-count', '1',
-                                  '--delegated-service'], run)
+                                  *self.contract_arguments(default=self.requirement(isolation='delegated'))], run)
         self.assertEqual(result, 0)
         self.assertTrue(all(service is None for args, service in calls if '--list' in args))
         self.assertEqual([service for args, service in calls if '--list' not in args], ['app.slice'])
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            runner.parse_args([str(self.binary), '--service-slice', 'app.slice'])
+            self.parse_arguments([str(self.binary), '--service-slice', 'app.slice'])
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            runner.parse_args([str(self.binary), '--delegated-service', '--service-slice', '../unsafe'])
+            self.parse_arguments([str(self.binary), *self.contract_arguments(default=self.requirement(isolation='delegated')), '--service-slice', '../unsafe'])
 
     def test_absent_unknown_launch_cannot_confirm_before_late_manager_registration(self):
         unit = 'tidepool-libtest-late.service'
@@ -2665,7 +2718,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             runner._signal_active_processes(signal.SIGTERM, None)
             raise runner.RunnerInterrupted(signal.SIGTERM)
         result, _, _ = self.invoke(['--exact', 'suite::works', '--exact', 'suite::also_works',
-            '--expected-count', '2', '--jobs', '1', '--delegated-service',
+            '--expected-count', '2', '--jobs', '1', *self.contract_arguments(default=self.requirement(isolation='delegated')),
             '--output-dir', str(retained)], run)
         self.assertEqual(result, 128 + signal.SIGTERM)
         self.assertEqual(starts, ['suite::works'])
@@ -2683,7 +2736,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         record = {}
         with patch.object(runner, 'execute', side_effect=subprocess.TimeoutExpired(
                 ['fake-libtest'], 2, output='test result: ok. 1 passed; 0 failed; 0 ignored;\n')):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                                           2, record, 'app.slice')
         self.assertFalse(passed)
         self.assertEqual(record['status'], 'timeout')
@@ -2703,7 +2756,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 output=b'test result: ok. 1 passed; 0 failed; 0 ignored;\n',
                 stderr=b'inherited pipe stalled\xff')
         result, _, _ = self.invoke(['--exact', 'suite::works', '--expected-count', '1',
-            '--delegated-service', '--output-dir', str(retained)], run)
+            *self.contract_arguments(default=self.requirement(isolation='delegated')), '--output-dir', str(retained)], run)
         self.assertEqual(result, 1)
         records = [json.loads(path.read_text()) for path in retained.glob('*.json')]
         self.assertEqual(len(records), 1)
@@ -2724,7 +2777,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         result = completed_process([], 101,
             'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n', '')
         with patch.object(runner, 'execute', return_value=result):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::fails', False, 2, record)
+            passed, _, _ = self.run_case(str(self.binary), 'suite::fails', False, 2, record)
         self.assertFalse(passed)
         self.assertEqual(record['exit_code'], 101)
         self.assertEqual(record['executed_test_count'], 1)
@@ -2736,11 +2789,11 @@ class IsolatedLibtestTests(unittest.TestCase):
         result = completed_process([], 0,
             'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n', '')
         with patch.object(runner, 'execute', return_value=result):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::absent', False, 2, record)
+            passed, _, _ = self.run_case(str(self.binary), 'suite::absent', False, 2, record)
         self.assertFalse(passed)
         self.assertEqual(record['executed_test_count'], 0)
         with patch.object(runner, 'execute', side_effect=subprocess.TimeoutExpired([], 2)):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::hung', False, 2, record)
+            passed, _, _ = self.run_case(str(self.binary), 'suite::hung', False, 2, record)
         self.assertFalse(passed)
         self.assertIsNone(record['exit_code'])
         self.assertIsNone(record['executed_test_count'])
@@ -2751,7 +2804,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         errors = io.StringIO()
         with patch.object(runner, 'execute', side_effect=run), \
              contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-            result = runner.main([str(self.binary), *arguments])
+            result = self.run_main([str(self.binary), *arguments])
         return result, output.getvalue(), errors.getvalue()
 
     def discover(self, argv):
@@ -2878,150 +2931,282 @@ class IsolatedLibtestTests(unittest.TestCase):
         self.assertEqual(result, 0, errors)
         self.assertCountEqual(launched, ['suite::works', 'suite::also_works'])
 
-    def test_declared_case_compiler_modes_preserve_explicit_global_precedence(self):
-        resources = self.owned_service_resources()
-        for global_mode, expected in ((None, 'owned-resident'), ('direct', 'direct')):
-            with self.subTest(global_mode=global_mode):
-                arguments = ['--exact', 'suite::works', '--expected-count', '1',
-                             '--case-compiler-mode', 'suite::works=owned-resident',
-                             '--output-dir', str(Path(self.tmp.name) / f'modes-{global_mode}')]
-                arguments += [word for name in resources for word in ('--resource-env', name)]
-                if global_mode:
-                    arguments += ['--compiler-mode', global_mode]
-                records = []
+    def test_execution_contract_requires_exclusive_raw_family_membership(self):
+        families = {
+            'normal': {**self.requirement(), 'members': {'modules': ['suite'], 'exclude_exact': ['suite::fault']}},
+            'fault': {**self.requirement('portable'), 'members': {'exact': ['suite::fault']}}}
+        families = {name: {'disposition': 'ordinary', **family} for name, family in families.items()}
+        contract = runner.execution_contract.validate_contract({'schema': 1, 'binary': '//test:binary', 'families': families})
+        self.assertEqual(runner.execution_contract.validate_discovery(contract, ['suite::works', 'suite::fault']),
+                         {'suite::works': 'normal', 'suite::fault': 'fault'})
+        families['normal']['members'].pop('exclude_exact')
+        families = {name: {'disposition': 'ordinary', **family} for name, family in families.items()}
+        contract = runner.execution_contract.validate_contract({'schema': 1, 'binary': '//test:binary', 'families': families})
+        with self.assertRaisesRegex(ValueError, 'exactly one family'):
+            runner.execution_contract.validate_discovery(contract, ['suite::works', 'suite::fault'])
 
-                def case(binary, name, ignored, timeout, record, service_slice,
-                         artifact_root, compiler_mode, *rest):
-                    records.append(compiler_mode)
-                    record.update(artifact_root=str(artifact_root), status='completed')
-                    return True, '', ''
-
-                with patch.object(runner, 'run_one', side_effect=case), \
-                     patch.dict(os.environ, resources):
-                    result, _, errors = self.invoke(arguments, lambda argv, *args, **kwargs: self.discover(argv))
-                self.assertEqual(result, 0, errors)
-                self.assertEqual(records, [expected])
-
-    def test_unselected_declared_case_mode_does_not_change_focused_case(self):
-        modes = []
-
-        def case(binary, name, ignored, timeout, record, service_slice,
-                 artifact_root, compiler_mode, *rest):
-            modes.append(compiler_mode)
-            return True, '', ''
-
-        with patch.object(runner, 'run_one', side_effect=case):
-            result, _, errors = self.invoke(
-                ['--exact', 'suite::also_works', '--expected-count', '1',
-                 '--case-compiler-mode', 'suite::works=owned-resident'],
-                lambda argv, *args, **kwargs: self.discover(argv))
-        self.assertEqual(result, 0, errors)
-        self.assertEqual(modes, ['direct'])
-
-    def test_invalid_case_compiler_modes_refuse_before_discovery(self):
-        for arguments in (
-            ['--case-compiler-mode', 'suite::works=unknown'],
-            ['--case-compiler-mode', '=owned-resident'],
-            ['--case-compiler-mode', 'suite::works'],
-            ['--case-compiler-mode', 'suite::works=direct',
-             '--case-compiler-mode', 'suite::works=owned-resident'],
-        ):
-            with self.subTest(arguments=arguments), patch.object(runner, 'execute') as execute, \
-                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                runner.main([str(self.binary), *arguments])
-            execute.assert_not_called()
-
-    def test_declared_case_compiler_modes_refuse_unknown_names(self):
-        for name in ('suite::absent',):
-            with self.subTest(name=name), patch.object(runner, 'run_one') as execute:
-                result, _, errors = self.invoke(
-                    ['--exact', 'suite::works', '--expected-count', '1',
-                     '--case-compiler-mode', name + '=owned-resident'], lambda argv, *args, **kwargs: self.discover(argv))
-            self.assertEqual(result, 1)
-            self.assertIn('case compiler mode names are not discovered', errors)
-            execute.assert_not_called()
-
-    def test_selected_owned_case_refuses_missing_declared_frontend_before_allocation(self):
-        with patch.object(runner, 'run_one') as execute, \
-             patch.object(runner.tempfile, 'mkdtemp') as allocate:
-            result, _, errors = self.invoke(
-                ['--exact', 'suite::works', '--expected-count', '1',
-                 '--case-compiler-mode', 'suite::works=owned-resident'],
-                lambda argv, *args, **kwargs: self.discover(argv))
-        self.assertEqual(result, 1)
-        self.assertIn('requires declared service resources', errors)
-        execute.assert_not_called()
-        allocate.assert_not_called()
-
-    def test_declared_owned_resident_case_retains_temporary_failure_evidence(self):
-        resources = self.owned_service_resources()
-        retained = Path(self.tmp.name) / 'temporary-case'
-        retained.mkdir()
-
-        def case(binary, name, ignored, timeout, record, service_slice,
-                 artifact_root, compiler_mode, *rest):
-            self.assertEqual(compiler_mode, 'owned-resident')
-            artifact_root.mkdir(parents=True)
-            record.update(artifact_root=str(artifact_root), status='cleanup_failed',
-                          process_cleanup_status='unconfirmed')
-            return False, '', 'cleanup unconfirmed'
-
-        with patch.object(runner.tempfile, 'mkdtemp', return_value=str(retained)) as allocate, \
-             patch.object(runner, 'run_one', side_effect=case), \
-             patch.dict(os.environ, resources):
-            result, output, errors = self.invoke(
-                ['--exact', 'suite::works', '--expected-count', '1',
-                 '--case-compiler-mode', 'suite::works=owned-resident',
-                 *[word for name in resources for word in ('--resource-env', name)]],
-                lambda argv, *args, **kwargs: self.discover(argv))
-        self.assertEqual(result, 1)
-        allocate.assert_called_once_with(prefix='tidepool-libtest-case-', dir='/tmp')
-        self.assertIn(str(retained), output)
-        report = json.loads(next(retained.glob('*.json')).read_text())
-        self.assertFalse(report['passed'])
-        self.assertEqual(report['execution']['process_cleanup_status'], 'unconfirmed')
-        self.assertTrue(Path(report['execution']['artifact_root']).is_dir())
-
-    def test_owned_service_resources_refuse_partial_declarations_before_case_allocation(self):
-        resources = self.owned_service_resources()
-        for missing in resources:
-            declared = set(resources) - {missing}
-            with self.subTest(missing=missing), patch.dict(os.environ, resources), \
-                 patch.object(runner, 'run_one') as execute, \
-                 patch.object(runner.tempfile, 'mkdtemp') as allocate:
-                result, _, errors = self.invoke([
-                    '--exact', 'suite::works', '--expected-count', '1',
-                    '--case-compiler-mode', 'suite::works=owned-resident',
-                    *[word for name in sorted(declared) for word in ('--resource-env', name)]],
+    def test_execution_contract_requires_coverage_and_refuses_stale_members(self):
+        for members, expected in (({'exact': ['suite::works']}, 'exactly one family'),
+                                  ({'modules': ['suite'], 'exact': ['suite::absent']}, 'stale members.exact'),
+                                  ({'modules': ['suite'], 'exclude_exact': ['suite::absent']}, 'stale members.exclude_exact'),
+                                  ({'modules': ['suite'], 'exclude_modules': ['other']}, 'unused members.exclude_modules')):
+            arguments = self.contract_arguments(families={'chosen': {**self.requirement(), 'members': members}})
+            with patch.object(runner, 'run_one') as execute:
+                result, _, errors = self.invoke(arguments + ['--exact', 'suite::works', '--expected-count', '1'],
                     lambda argv, *args, **kwargs: self.discover(argv))
             self.assertEqual(result, 1)
-            self.assertIn(missing, errors)
+            self.assertIn(expected, errors)
             execute.assert_not_called()
-            allocate.assert_not_called()
 
-    def test_owned_service_resource_macro_refuses_missing_inputs_and_loader_injection(self):
-        calls = []
-        def fail(message):
-            raise ValueError(message)
-        namespace = {'sh_test': lambda **kwargs: calls.append(kwargs), 'fail': fail}
-        definitions = SCRIPT.with_name('defs.bzl').read_text()
-        exec('\n'.join(line for line in definitions.splitlines() if not line.startswith('load(')), namespace)
+    def test_contract_parser_refuses_invalid_and_duplicate_contract_facts(self):
+        baseline = {'schema': 1, 'binary': '//test:binary', 'families': {
+            'normal': {**self.requirement(), 'disposition': 'ordinary', 'members': {'all': True}}}}
+        mutations = [
+            lambda data: data.update(schema=True),
+            lambda data: data.update(default={}),
+            lambda data: data.update(families={}),
+            lambda data: data['families']['normal'].update(compiler={}),
+            lambda data: data['families']['normal'].update(compiler='direct'),
+            lambda data: data['families']['normal'].update(disposition='ignored'),
+            lambda data: data['families']['normal'].pop('disposition'),
+            lambda data: data['families']['normal'].update(isolation='shared'),
+            lambda data: data['families']['normal'].update(service_slice='app.slice'),
+            lambda data: data['families']['normal'].update(resource_env=['INPUT', 'INPUT']),
+            lambda data: data['families']['normal'].update(resource_env=['bad=input']),
+            lambda data: data['families']['normal'].update(env={'PATH': '/ambient'}),
+            lambda data: data['families']['normal'].update(env={'TIDEPOOL_COMPILER_DEPLOYMENT': '/ambient'}),
+            lambda data: data['families']['normal'].update(env={'BAD': 7}),
+            lambda data: data['families']['normal'].update(env={'BAD': '\0'}),
+            lambda data: data['families']['normal'].update(members={'all': 1}),
+            lambda data: data['families']['normal'].update(members={'exact': ['suite::one', 'suite::one']}),
+            lambda data: data['families']['normal'].update(members={'modules': ['suite::']}),
+            lambda data: data['families'].update(other={**self.requirement(), 'members': {'all': True}}),
+        ]
+        for index, mutation in enumerate(mutations):
+            with self.subTest(index=index):
+                data = json.loads(json.dumps(baseline))
+                mutation(data)
+                with self.assertRaises(ValueError):
+                    runner.execution_contract.validate_contract(data)
+        duplicate = Path(self.tmp.name) / 'duplicate.json'
+        duplicate.write_text('{"schema":1,"schema":1,"binary":"//test:binary","families":{}}')
+        with self.assertRaisesRegex(ValueError, 'duplicate execution contract key'):
+            runner.execution_contract.load_contract(duplicate)
+
+    def test_family_matches_respects_module_boundaries_and_explicit_exclusions(self):
+        family = {'members': {'modules': ['suite'], 'exact': ['outside::one'],
+                             'exclude_modules': ['suite::fault'], 'exclude_exact': ['suite::excluded']}}
+        expected = {'suite::works': True, 'suitex::works': False, 'suite': False,
+                    'suite::fault::works': False, 'suite::faulty::works': True,
+                    'suite::excluded': False, 'outside::one': True}
+        for name, matches in expected.items():
+            self.assertEqual(runner.execution_contract.family_matches(family, name), matches)
+
+    def test_mixed_launch_requires_named_family_and_does_not_validate_unselected_bindings(self):
+        families = {
+            'normal': {**self.requirement(), 'members': {'exact': ['suite::works', 'suite::ignored']}},
+            'other': {**self.requirement('rooted', resources=['UNBOUND_OTHER_INPUT']),
+                      'members': {'exact': ['suite::also_works']}}}
+        with patch.object(runner, 'execute') as execute:
+            result, _, errors = self.invoke(self.contract_arguments(families=families), self.discover)
+        self.assertEqual(result, 1)
+        self.assertIn('--execution-family normal', errors)
+        self.assertIn('--execution-family other', errors)
+        execute.assert_not_called()
+        launched = []
+        def run(argv, timeout, **kwargs):
+            discovered = self.discover(argv)
+            if discovered is not None:
+                return discovered
+            launched.append(argv[2])
+            return completed_process(argv, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+        result, _, errors = self.invoke(self.contract_arguments(families=families, family='normal'), run)
+        self.assertEqual(result, 0, errors)
+        self.assertCountEqual(launched, ['suite::works', 'suite::ignored'])
+
+    def test_owner_selections_cannot_be_overridden_by_appended_argv(self):
+        arguments = self.contract_arguments(default=self.requirement())
+        for extra in (arguments, ['--execution-family', 'fixture', '--execution-family', 'fixture'],
+                      ['--declared-exact', 'suite::works', '--declared-count', '1', '--declared-count', '2']):
+            with self.subTest(extra=extra), patch.object(runner, 'execute') as execute, \
+                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.run_main([str(self.binary), *arguments, *extra])
+            execute.assert_not_called()
+
+    def test_alias_cardinality_is_checked_before_public_subset_filter(self):
+        launched = []
+        def run(argv, timeout, **kwargs):
+            discovered = self.discover(argv)
+            if discovered is not None:
+                return discovered
+            launched.append(argv[2])
+            return completed_process(argv, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+        alias = ['--declared-exact', 'suite::works', '--declared-exact', 'suite::also_works']
+        for count, expected in (('2', 0), ('3', 1)):
+            launched.clear()
+            result, _, errors = self.invoke([*alias, '--declared-count', count,
+                '--exact', 'suite::works', '--expected-count', '1'], run)
+            self.assertEqual(result, expected, errors)
+            self.assertEqual(launched, ['suite::works'] if expected == 0 else [])
+        result, _, errors = self.invoke(['--declared-exact', 'suite::works', '--declared-count', '1',
+            '--exact', 'suite::also_works', '--expected-count', '1'], run)
+        self.assertEqual(result, 1)
+        self.assertIn('outside selected family or alias', errors)
+
+    def test_public_exact_and_declared_alias_refuse_other_family(self):
+        families = {
+            'normal': {**self.requirement(), 'members': {'exact': ['suite::works', 'suite::ignored']}},
+            'other': {**self.requirement(), 'members': {'exact': ['suite::also_works']}}}
+        for selection in (['--exact', 'suite::also_works', '--expected-count', '1'],
+                          ['--declared-exact', 'suite::also_works', '--declared-count', '1']):
+            with patch.object(runner, 'run_one') as execute:
+                result, _, errors = self.invoke([*self.contract_arguments(families=families, family='normal'),
+                                                *selection], lambda argv, *args, **kwargs: self.discover(argv))
+            self.assertEqual(result, 1)
+            self.assertIn('outside selected family', errors)
+            execute.assert_not_called()
+
+    def test_family_rejects_unexpected_resource_bindings(self):
+        with patch.object(runner, 'execute') as execute:
+            result, _, errors = self.invoke([*self.contract_arguments(default=self.requirement()),
+                                             '--resource-env', 'UNEXPECTED'], self.discover)
+        self.assertEqual(result, 1)
+        self.assertIn("unexpected ['UNEXPECTED']", errors)
+        execute.assert_not_called()
+
+    def test_real_selected_family_executes_only_its_alias_subset_with_exact_environment(self):
+        result_file = Path(self.tmp.name) / 'selected-environment.json'
+        selected_input = Path(self.tmp.name) / 'selected-input'
+        selected_input.write_text('selected')
+        self.binary.write_text('#!' + sys.executable + '\n' +
+            'import json, os, pathlib, sys\n' +
+            'if "--list" in sys.argv:\n' +
+            '    assert os.environ["FLAVOR"] == "chosen"\n' +
+            '    print("suite::ignored: test" if "--ignored" in sys.argv else "suite::works: test\\nsuite::also_works: test\\nsuite::ignored: test")\n' +
+            'else:\n' +
+            '    pathlib.Path(os.environ["RESULT_FILE"]).write_text(json.dumps({key: os.environ.get(key) for key in ["FLAVOR", "SELECTED_INPUT", "UNBOUND_OTHER_INPUT", "OTHER_CONTROL"]}))\n' +
+            '    print("test result: ok. 1 passed; 0 failed; 0 ignored;")\n')
+        self.binary.chmod(0o700)
+        families = {
+            'chosen': {**self.requirement(resources=['SELECTED_INPUT'], env={
+                'RESULT_FILE': str(result_file), 'FLAVOR': 'chosen'}),
+                'members': {'exact': ['suite::works', 'suite::ignored']}},
+            'other': {**self.requirement(resources=['UNBOUND_OTHER_INPUT'], env={'OTHER_CONTROL': 'other'}),
+                      'members': {'exact': ['suite::also_works']}}}
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {'SELECTED_INPUT': str(selected_input),
+                                    'UNBOUND_OTHER_INPUT': '/ambient/missing', 'OTHER_CONTROL': 'ambient'}), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            result = self.run_main([str(self.binary), *self.contract_arguments(families=families, family='chosen'),
+                '--resource-env', 'SELECTED_INPUT', '--declared-exact', 'suite::works', '--declared-count', '1',
+                '--exact', 'suite::works', '--expected-count', '1'])
+        self.assertEqual(result, 0, errors.getvalue())
+        self.assertEqual(json.loads(result_file.read_text()), {'FLAVOR': 'chosen', 'SELECTED_INPUT': str(selected_input),
+                                                              'UNBOUND_OTHER_INPUT': None, 'OTHER_CONTROL': None})
+        self.assertIn('1 passed; 0 failed', output.getvalue())
+
+    def test_contract_trace_settings_are_applied_before_profile_selection(self):
+        root = Path(self.tmp.name) / 'family-trace'
+        record = {}
+        family = self.requirement(env={'TIDEPOOL_TEST_TRACE_PROFILE': 'full'})
+        with patch.object(runner, 'execute', return_value=completed_process([], 0,
+                'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')) as execute:
+            passed, _, _ = runner.run_one(str(self.binary), 'suite::works', False, 2, record, family,
+                                         artifact_root=root, retain_artifacts=True)
+        self.assertTrue(passed)
+        self.assertEqual(record['trace_profile'], 'full')
+        self.assertEqual(execute.call_args.kwargs['environment']['TIDEPOOL_TIMING'], '1')
+        self.assertEqual(json.loads((root / 'case.json').read_text())['trace_profile'], 'full')
+
+    def test_rooted_outer_libtest_does_not_start_a_second_owned_daemon(self):
         resources = self.owned_service_resources()
-        for mutation in [*resources, 'LD_LIBRARY_PATH', 'TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES']:
-            selected = dict(resources)
-            if mutation in selected:
-                selected.pop(mutation)
-            else:
-                selected[mutation] = '/generic/loader'
-            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, mutation):
-                namespace['tidepool_rust_test_cases'](name='owned', binary=':libtest',
-                    exact_tests=['suite::works'], expected_count=1,
-                    case_compiler_modes={'suite::works': 'owned-resident'}, resource_env=selected)
-        self.assertEqual(calls, [])
-        namespace['tidepool_rust_test_cases'](name='owned', binary=':libtest',
-            exact_tests=['suite::works'], expected_count=1,
-            case_compiler_modes={'suite::works': 'owned-resident'}, resource_env=resources)
-        self.assertEqual(len(calls), 1)
+        for compiler in ('rooted', 'owned-rooted'):
+            root = Path(self.tmp.name) / ('outer-' + compiler)
+            def run(argv, timeout, **kwargs):
+                self.assertEqual('--owned-daemon-run' in argv, compiler == 'owned-rooted')
+                if compiler == 'owned-rooted':
+                    (root / 'compiler').mkdir()
+                    write_owned_service_report(root / 'compiler')
+                return completed_process(argv, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+            with patch.dict(os.environ, resources), patch.object(runner, 'execute', side_effect=run):
+                passed, _, errors = self.run_case(str(self.binary), 'suite::works', False, 2,
+                    artifact_root=root, compiler=compiler, declared_resources=resources)
+            self.assertTrue(passed, errors)
+
+    def test_rooted_family_refuses_selected_loader_bindings_but_not_unused_portable_family(self):
+        resources = self.owned_service_resources()
+        family = {**self.requirement('rooted', resources=resources), 'members': {'all': True}}
+        runner.validate_family_resources(family, list(resources))
+        for loader in ('LD_LIBRARY_PATH', 'TIDEPOOL_EXTRACT_RUNTIME_LIBRARIES'):
+            selected = [*resources, loader]
+            family['resource_env'] = selected
+            with self.assertRaisesRegex(RuntimeError, 'refuses generic loader'):
+                runner.validate_family_resources(family, selected)
+
+    def test_delegated_family_explicitly_unsets_unselected_manager_coordinates(self):
+        requirement = self.requirement(isolation='delegated', env={'CUSTOM_CONTROL': 'chosen'})
+        record = {}
+        def run(args, timeout, service_slice, service_record, environment=None, declared_resources=()):
+            command, _ = runner.delegated_command(args, timeout, service_slice, service_record,
+                                                   environment, declared_resources)
+            self.assertIn('--setenv=CUSTOM_CONTROL=chosen', command)
+            unsets = next(word for word in command if word.startswith('--property=UnsetEnvironment='))
+            self.assertIn('OTHER_INPUT', unsets)
+            self.assertIn('TIDEPOOL_EXTRACT_DAEMON_SOCKET', unsets)
+            service_record['cleanup_confirmed'] = True
+            return completed_process(args, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+        with patch.object(runner, 'execute', side_effect=run):
+            passed, _, errors = runner.run_one(str(self.binary), 'suite::works', False, 2, record, requirement,
+                                               declared_environment=['OTHER_INPUT'])
+        self.assertTrue(passed, errors)
+
+    def test_compiler_and_isolation_overrides_are_not_cli_authority(self):
+        for arguments in (['--compiler-mode', 'direct'],
+                          ['--case-compiler-mode', 'suite::works=owned-resident'],
+                          ['--delegated-service'], ['--service-slice', 'app.slice']):
+            with self.subTest(arguments=arguments), patch.object(runner, 'execute') as execute, \
+                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.run_main([str(self.binary), *arguments])
+            execute.assert_not_called()
+
+    def test_execution_entrypoint_refuses_missing_contract(self):
+        with patch.object(runner, 'execute') as execute, contextlib.redirect_stderr(io.StringIO()), \
+             self.assertRaises(SystemExit):
+            runner.main([str(self.binary)])
+        execute.assert_not_called()
+
+    def test_selected_rooted_cases_require_exact_resources_before_allocation(self):
+        resources = self.owned_service_resources()
+        for compiler in ('rooted', 'owned-rooted'):
+            for missing in resources:
+                declared = set(resources) - {missing}
+                arguments = self.contract_arguments(default=self.requirement(compiler, resources=declared))
+                with self.subTest(compiler=compiler, missing=missing), patch.dict(os.environ, resources), \
+                     patch.object(runner, 'run_one') as execute, \
+                     patch.object(runner.tempfile, 'mkdtemp') as allocate:
+                    result, _, errors = self.invoke([
+                        '--exact', 'suite::works', '--expected-count', '1', *arguments,
+                        *[word for name in sorted(declared) for word in ('--resource-env', name)]],
+                        lambda argv, *args, **kwargs: self.discover(argv))
+                self.assertEqual(result, 1)
+                self.assertIn(missing, errors)
+                execute.assert_not_called()
+                allocate.assert_not_called()
+
+    def test_allowances_refuse_nonowned_selected_plan_before_allocation(self):
+        for compiler in ('none', 'portable', 'rooted'):
+            resources = self.owned_service_resources() if compiler == 'rooted' else {}
+            arguments = self.contract_arguments(default=self.requirement(compiler, resources=resources))
+            with self.subTest(compiler=compiler), patch.dict(os.environ, resources), \
+                 patch.object(runner, 'run_one') as execute:
+                result, _, errors = self.invoke([
+                    '--exact', 'suite::works', '--expected-count', '1', *arguments,
+                    '--foreground-jobs', '2',
+                    *[word for name in resources for word in ('--resource-env', name)]],
+                    lambda argv, *args, **kwargs: self.discover(argv))
+            self.assertEqual(result, 1)
+            self.assertIn('require owned-rooted', errors)
+            execute.assert_not_called()
 
     def test_case_timeouts_apply_to_process_and_delegated_watchdog_and_receipt(self):
         retained = Path(self.tmp.name) / 'case-timeouts'
@@ -3041,7 +3226,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         result, _, errors = self.invoke(
             ['--exact', 'suite::works', '--exact', 'suite::also_works',
              '--expected-count', '2', '--timeout', '600',
-             '--case-timeout', 'suite::works=900', '--delegated-service',
+             '--case-timeout', 'suite::works=900', *self.contract_arguments(default=self.requirement(isolation='delegated')),
              '--output-dir', str(retained)], run)
         self.assertEqual(result, 0, errors)
         self.assertEqual(limits, {'suite::works': 900, 'suite::also_works': 600})
@@ -3061,7 +3246,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         for arguments in invalid:
             with self.subTest(arguments=arguments), patch.object(runner, 'execute') as execute, \
                  contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                runner.main([str(self.binary), *arguments])
+                self.run_main([str(self.binary), *arguments])
             execute.assert_not_called()
 
     def test_case_timeout_requires_selected_exact_name_before_execution(self):
@@ -3125,7 +3310,7 @@ class IsolatedLibtestTests(unittest.TestCase):
 
     def test_zero_expected_count_is_rejected(self):
         with patch.object(sys, 'stderr', io.StringIO()), self.assertRaises(SystemExit):
-            runner.parse_args([
+            self.parse_arguments([
                 str(self.binary), '--exact', 'suite::works', '--expected-count', '0'
             ])
 
@@ -3150,20 +3335,57 @@ class IsolatedLibtestTests(unittest.TestCase):
         self.assertIn('--ignored', test_calls[0])
         self.assertIn('PASS suite::ignored', output)
 
-    def test_ignored_test_cannot_be_selected_without_ignored_mode(self):
-        launched = []
+    def test_family_default_and_exact_selection_run_ignored_members_using_actual_bit(self):
+        for selection, expected in (([], ['suite::works', 'suite::also_works', 'suite::ignored']),
+                                    (['--exact', 'suite::ignored', '--expected-count', '1'], ['suite::ignored']),
+                                    (['--ignored'], ['suite::ignored'])):
+            launched = []
+            def run(argv, timeout, environment=None):
+                discovered = self.discover(argv)
+                if discovered is not None:
+                    return discovered
+                launched.append(argv[2])
+                self.assertEqual('--ignored' in argv, argv[2] == 'suite::ignored')
+                return completed_process(argv, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+            result, _, errors = self.invoke(selection, run)
+            self.assertEqual(result, 0, errors)
+            self.assertCountEqual(launched, expected)
 
-        def run(argv, timeout, environment=None):
-            if '--list' not in argv:
-                launched.append(argv)
-            return self.discover(argv)
+    def test_nonroutine_dispositions_are_explicit_and_independent_of_ignored_bit(self):
+        for disposition in ('manual_measurement', 'support_process'):
+            families = {
+                'ordinary': {**self.requirement(), 'members': {'exact': ['suite::works', 'suite::ignored']}},
+                'explicit': {**self.requirement(), 'disposition': disposition,
+                             'members': {'exact': ['suite::also_works']}}}
+            arguments = self.contract_arguments(families=families, family='explicit')
+            contract = runner.execution_contract.load_contract(arguments[1])
+            self.assertEqual(runner.execution_contract.resolve_family(contract, 'explicit')['disposition'], disposition)
+            launched = []
+            def run(argv, timeout, environment=None):
+                discovered = self.discover(argv)
+                if discovered is not None:
+                    return discovered
+                launched.append(argv[2])
+                return completed_process(argv, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+            result, _, errors = self.invoke(arguments, run)
+            self.assertEqual(result, 0, errors)
+            self.assertEqual(launched, ['suite::also_works'])
 
-        result, _, errors = self.invoke(
-            ['--exact', 'suite::ignored', '--expected-count', '1'], run
-        )
-        self.assertEqual(result, 1)
-        self.assertIn('not all nonignored', errors)
-        self.assertEqual(launched, [])
+    def test_none_and_portable_preserve_explicit_tools_loaders_and_negative_config_inputs(self):
+        config = Path(self.tmp.name) / 'negative-service-config.bin'
+        config.write_bytes(b'explicit negative configuration input')
+        digest = hashlib.sha256(config.read_bytes()).hexdigest()
+        config.with_suffix('.sha256').write_text(digest + '\n')
+        for compiler in ('none', 'portable'):
+            resources = {'TIDEPOOL_EXTRACT': str(self.binary), 'LD_LIBRARY_PATH': self.tmp.name,
+                         'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG': str(config)}
+            with patch.dict(os.environ, resources):
+                runner.resolve_resource_environment(resources)
+                requirement = runner.execution_contract.validate_requirement(self.requirement(compiler, resources=resources))
+                environment = runner.project_family_environment(requirement, resources)
+            self.assertEqual({key: environment[key] for key in resources}, resources)
+            self.assertEqual(environment['TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256'], digest)
+            self.assertNotIn('TIDEPOOL_EXTRACT_DAEMON_SOCKET', environment)
 
     def test_wrong_libtest_summary_fails_even_with_success_exit(self):
         def run(argv, timeout, environment=None):
@@ -3222,7 +3444,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 'test result: ok. 1 passed; 0 failed; 0 ignored;\n'
                 'test result: FAILED. 0 passed; 1 failed; 0 ignored;\n', '')
         with patch.object(runner, 'execute', side_effect=run):
-            passed, _, _ = runner.run_one(str(self.binary), 'suite::contradiction', False,
+            passed, _, _ = self.run_case(str(self.binary), 'suite::contradiction', False,
                 5, record, artifact_root=Path(self.tmp.name) / 'contradictory-summary')
         self.assertFalse(passed)
         self.assertEqual(reached, ['suite::contradiction'])
@@ -3269,7 +3491,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                         return result
                     root = Path(self.tmp.name) / f'summary-{index}-{exit_code}-{cleanup}'
                     with patch.object(runner, 'execute', side_effect=run):
-                        passed, _, _ = runner.run_one(str(self.binary), 'suite::summary', False,
+                        passed, _, _ = self.run_case(str(self.binary), 'suite::summary', False,
                             5, record, artifact_root=root)
                     self.assertEqual(reached, ['suite::summary'])
                     self.assertEqual(record['status'], 'finished')
@@ -3364,7 +3586,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         )
         binary.chmod(0o755)
         helper = subprocess.Popen(
-            [sys.executable, str(SCRIPT), str(binary)],
+            [sys.executable, str(SCRIPT), str(binary), *self.contract_arguments(default=self.requirement())],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -3410,6 +3632,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 sys.executable,
                 str(SCRIPT),
                 str(binary),
+                *self.contract_arguments(default=self.requirement()),
                 '--exact',
                 'suite::first',
                 '--exact',
@@ -3455,7 +3678,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s')\n"
         )
         binary.chmod(0o755)
-        passed, output, errors = runner.run_one(str(binary), 'suite::pass', False, 2)
+        passed, output, errors = self.run_case(str(binary), 'suite::pass', False, 2)
         self.assertTrue(passed, (output, errors))
         self.assert_process_gone(int(child_pid_file.read_text()))
 
@@ -3489,7 +3712,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         errors = io.StringIO()
         with patch.object(runner, 'DISCOVERY_TIMEOUT', 0.5), \
              contextlib.redirect_stderr(errors):
-            result = runner.main([str(self.binary)])
+            result = self.run_main([str(self.binary)])
         self.assertEqual(result, 1)
         with self.assertRaises(ProcessLookupError):
             os.kill(int(pid_file.read_text()), 0)
