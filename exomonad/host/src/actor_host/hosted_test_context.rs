@@ -111,8 +111,6 @@ impl std::error::Error for HostedStartupError {
     }
 }
 
-impl std::error::Error for HostedStartupError {}
-
 impl HostedStartupError {
     pub(super) fn root_terminal(&self) -> Option<(ActorRef, &exomonad_actor::ActorTerminal)> {
         match self {
