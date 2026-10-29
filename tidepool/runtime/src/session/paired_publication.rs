@@ -85,8 +85,50 @@ enum FrozenDeclarations {
 }
 
 enum FrozenDeclarationProjection {
-    Retained(Arc<super::CertifiedDeclarationProjection>),
-    NeedsCertification,
+    Retained {
+        projection: Arc<super::CertifiedDeclarationProjection>,
+    },
+    NeedsCertification {
+        reason: ProjectionRecompileReason,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectionRecompileReason {
+    PrivateProjectionMissing {
+        generation: Generation,
+    },
+    PrivateContextMissing {
+        scope: ScopeId,
+    },
+    PrivateContextChanged {
+        scope: ScopeId,
+    },
+    PublicVisibilityChanged,
+    PublicContextChanged,
+    NoAuthoredDeclarations,
+    FinalDeclarationChanged {
+        projected: Generation,
+        current: Generation,
+    },
+    ExportsChanged,
+    SelectedInstancesChanged,
+    FamilyClosureChanged,
+    SourceSurfaceChanged,
+    OriginalImplementationMissing {
+        owner: ExactModuleIdentity,
+    },
+    #[cfg(test)]
+    IndependentOracle,
+}
+
+enum ProjectionReuseDecision {
+    Reuse {
+        projection: Arc<super::CertifiedDeclarationProjection>,
+    },
+    Recompile {
+        reason: ProjectionRecompileReason,
+    },
 }
 
 /// The exact published World association and admitted source facts a final
@@ -167,7 +209,10 @@ pub struct AcceptedDeclarationPublication {
 /// compiler request or a renamed interface.
 #[derive(Clone, Debug)]
 pub(crate) enum PublicationEvidence {
-    NewJoin(PublicationComposition),
+    NewJoin {
+        composition: PublicationComposition,
+        reason: ProjectionRecompileReason,
+    },
     ReusedProjection {
         generation: Generation,
         projection: Arc<super::CertifiedDeclarationProjection>,
@@ -177,21 +222,21 @@ pub(crate) enum PublicationEvidence {
 impl PublicationEvidence {
     pub(super) fn composition(&self) -> &PublicationComposition {
         match self {
-            Self::NewJoin(composition) => composition,
+            Self::NewJoin { composition, .. } => composition,
             Self::ReusedProjection { projection, .. } => projection.composition(),
         }
     }
 
     pub(super) fn receipt(&self) -> &Arc<AcceptedJoin> {
         match self {
-            Self::NewJoin(composition) => composition.join(),
+            Self::NewJoin { composition, .. } => composition.join(),
             Self::ReusedProjection { projection, .. } => projection.receipt(),
         }
     }
 
     pub(super) fn matches_generation(&self, generation: Generation) -> bool {
         match self {
-            Self::NewJoin(composition) => {
+            Self::NewJoin { composition, .. } => {
                 composition.join().reserved().module == SessionModule::lib(generation).module_name()
             }
             Self::ReusedProjection {
@@ -204,7 +249,14 @@ impl PublicationEvidence {
     pub(super) fn projection(&self) -> Option<&Arc<super::CertifiedDeclarationProjection>> {
         match self {
             Self::ReusedProjection { projection, .. } => Some(projection),
-            Self::NewJoin(_) => None,
+            Self::NewJoin { .. } => None,
+        }
+    }
+
+    pub(super) fn recompilation_reason(&self) -> Option<&ProjectionRecompileReason> {
+        match self {
+            Self::NewJoin { reason, .. } => Some(reason),
+            Self::ReusedProjection { .. } => None,
         }
     }
 }
@@ -760,15 +812,30 @@ impl PersistentSession {
         write_ids.sort_by_key(|id| id.raw());
         write_ids.dedup();
         let final_declarations = tip(lib, private.declaration_tip)?;
-        let final_projection = lib
-            .log
-            .projection_at(private.declaration_tip)
-            .filter(|projection| {
-                lib.current_exact_context_in(private_scope)
-                    .as_ref()
-                    .is_some_and(|current| current.same_authenticated_context(projection.context()))
-            })
-            .cloned();
+        let final_projection = match lib.log.projection_at(private.declaration_tip) {
+            None => FrozenDeclarationProjection::NeedsCertification {
+                reason: ProjectionRecompileReason::PrivateProjectionMissing {
+                    generation: private.declaration_tip,
+                },
+            },
+            Some(projection) => match lib.current_exact_context_in(private_scope) {
+                None => FrozenDeclarationProjection::NeedsCertification {
+                    reason: ProjectionRecompileReason::PrivateContextMissing {
+                        scope: private_scope,
+                    },
+                },
+                Some(current) if !current.same_authenticated_context(projection.context()) => {
+                    FrozenDeclarationProjection::NeedsCertification {
+                        reason: ProjectionRecompileReason::PrivateContextChanged {
+                            scope: private_scope,
+                        },
+                    }
+                }
+                Some(_) => FrozenDeclarationProjection::Retained {
+                    projection: projection.clone(),
+                },
+            },
+        };
         if write_ids.iter().any(|id| {
             self.bindings().get(*id).is_some_and(|entry| {
                 final_declarations.as_ref().is_some_and(|tip| {
@@ -836,10 +903,7 @@ impl PersistentSession {
             } else {
                 FrozenDeclarations::Declarations {
                     writes,
-                    projection: final_projection.map_or(
-                        FrozenDeclarationProjection::NeedsCertification,
-                        FrozenDeclarationProjection::Retained,
-                    ),
+                    projection: final_projection,
                     surface: final_declarations
                         .ok_or(SessionError::StaleStagedDeclaration)?
                         .surface,
@@ -1110,47 +1174,72 @@ impl DeclarationPublicationBase {
         })
     }
 
-    fn reusable_projection(
+    fn projection_reuse_decision(
         &self,
         selection: &PublicationSelection,
-    ) -> Option<Arc<super::CertifiedDeclarationProjection>> {
-        if self.public.semantic.expected_public != self.intent.admitted
-            || !match (&self.public_context, &self.intent.admitted_context) {
-                (Some(current), Some(admitted)) => current.same_authenticated_context(admitted),
-                (None, None) => true,
-                _ => false,
-            }
-        {
-            return None;
+    ) -> ProjectionReuseDecision {
+        use ProjectionRecompileReason as Reason;
+        let recompile = |reason| ProjectionReuseDecision::Recompile { reason };
+        if self.public.semantic.expected_public != self.intent.admitted {
+            return recompile(Reason::PublicVisibilityChanged);
         }
-        let FrozenDeclarations::Declarations {
-            projection: FrozenDeclarationProjection::Retained(projection),
-            surface,
-            ..
-        } = &self.intent.declarations
-        else {
-            return None;
+        if !match (&self.public_context, &self.intent.admitted_context) {
+            (Some(current), Some(admitted)) => current.same_authenticated_context(admitted),
+            (None, None) => true,
+            _ => false,
+        } {
+            return recompile(Reason::PublicContextChanged);
+        }
+        let (projection, surface) = match &self.intent.declarations {
+            FrozenDeclarations::Bindings => return recompile(Reason::NoAuthoredDeclarations),
+            FrozenDeclarations::Declarations {
+                projection: FrozenDeclarationProjection::NeedsCertification { reason },
+                ..
+            } => return recompile(reason.clone()),
+            FrozenDeclarations::Declarations {
+                projection: FrozenDeclarationProjection::Retained { projection },
+                surface,
+                ..
+            } => (projection, surface),
         };
         let receipt = projection.receipt();
-        let final_write = self.intent.writes().last()?;
-        if final_write.generation != self.intent.private.declaration_tip
-            || selection.exports != canonical_exports(receipt.exports())
-            || selection.instances != *receipt.instances()
-            || selection.families != receipt.family_closure()
-            || surface != &self.surface
-        {
-            return None;
+        let Some(final_write) = self.intent.writes().last() else {
+            return recompile(Reason::NoAuthoredDeclarations);
+        };
+        if final_write.generation != self.intent.private.declaration_tip {
+            return recompile(Reason::FinalDeclarationChanged {
+                projected: final_write.generation,
+                current: self.intent.private.declaration_tip,
+            });
+        }
+        if selection.exports != canonical_exports(receipt.exports()) {
+            return recompile(Reason::ExportsChanged);
+        }
+        if selection.instances != *receipt.instances() {
+            return recompile(Reason::SelectedInstancesChanged);
+        }
+        if selection.families != receipt.family_closure() {
+            return recompile(Reason::FamilyClosureChanged);
+        }
+        if surface != &self.surface {
+            return recompile(Reason::SourceSurfaceChanged);
         }
         let products = projection.context().recovery_products();
-        if self.intent.writes().iter().any(|write| {
-            !products
+        for write in self.intent.writes() {
+            if !products
                 .iter()
                 .any(|product| product.owner() == write.evidence.product().owner())
-        }) {
-            return None;
+            {
+                return recompile(Reason::OriginalImplementationMissing {
+                    owner: module_owner(&write.evidence),
+                });
+            }
         }
-        Some(projection.clone())
+        ProjectionReuseDecision::Reuse {
+            projection: projection.clone(),
+        }
     }
+
     pub fn reserved_generation(&self) -> Generation {
         self.reservation.generation
     }
@@ -1163,26 +1252,33 @@ impl DeclarationPublicationBase {
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<CertifiedDeclarationPublication, SessionError> {
         let selection = self.selected_facts(settlement)?;
-        if let Some(projection) = self.reusable_projection(&selection) {
-            let generation = self.reservation.generation;
-            return Ok(CertifiedDeclarationPublication::Accepted(
-                AcceptedDeclarationPublication {
-                    base: self,
-                    receipt: PublicationEvidence::ReusedProjection {
-                        generation,
-                        projection,
+        match self.projection_reuse_decision(&selection) {
+            ProjectionReuseDecision::Reuse { projection } => {
+                let generation = self.reservation.generation;
+                Ok(CertifiedDeclarationPublication::Accepted(
+                    AcceptedDeclarationPublication {
+                        base: self,
+                        receipt: PublicationEvidence::ReusedProjection {
+                            generation,
+                            projection,
+                        },
                     },
-                },
-            ));
+                ))
+            }
+            ProjectionReuseDecision::Recompile { reason } => {
+                self.certify_new_join(selection, reason, settlement)
+            }
         }
-        self.certify_new_join(selection, settlement)
     }
 
     fn certify_new_join(
         self,
         selection: PublicationSelection,
+        reason: ProjectionRecompileReason,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<CertifiedDeclarationPublication, SessionError> {
+        tracing::debug!(target: "exomonad_harness::timing", ?reason,
+            "certify new declaration join");
         let authored = self
             .intent
             .writes()
@@ -1276,7 +1372,7 @@ impl DeclarationPublicationBase {
             CertifiedPublicationJoin::Accepted(composition) => Ok(
                 CertifiedDeclarationPublication::Accepted(AcceptedDeclarationPublication {
                     base: self,
-                    receipt: PublicationEvidence::NewJoin(composition),
+                    receipt: PublicationEvidence::NewJoin { composition, reason },
                 }),
             ),
             CertifiedPublicationJoin::Rejected(receipt) => Ok(
@@ -1290,6 +1386,11 @@ impl DeclarationPublicationBase {
 }
 
 impl AcceptedDeclarationPublication {
+    #[cfg(test)]
+    pub(crate) fn recompilation_reason_for_test(&self) -> Option<&ProjectionRecompileReason> {
+        self.receipt.recompilation_reason()
+    }
+
     #[cfg(test)]
     pub(crate) fn accepted_join_for_test(&self) -> &Arc<AcceptedJoin> {
         self.receipt.receipt()
@@ -1306,6 +1407,9 @@ impl AcceptedDeclarationPublication {
     pub(super) fn stage_materialized(&self) -> Result<StagedPublicManifest, SessionError> {
         let base = &self.base;
         let receipt = self.receipt.clone();
+        tracing::debug!(target: "exomonad_harness::timing",
+            recompilation_reason = ?receipt.recompilation_reason(),
+            "stage declaration publication");
         let mut public = base.public.clone();
         let context = receipt.composition().context().clone();
         let binding_custody = receipt.native_binding_custody_requirements()?;
@@ -1580,8 +1684,13 @@ pub(in crate::session) mod tests {
         let complete = selection.families.len();
         selection.families.retain(|selected| selected != family);
         assert_eq!(selection.families.len() + 1, complete);
-        let CertifiedDeclarationPublication::Rejected(rejected) =
-            base.certify_new_join(selection, report).unwrap()
+        let CertifiedDeclarationPublication::Rejected(rejected) = base
+            .certify_new_join(
+                selection,
+                ProjectionRecompileReason::IndependentOracle,
+                report,
+            )
+            .unwrap()
         else {
             panic!("omitting an initial-context family must refuse the actual join");
         };
@@ -1679,7 +1788,7 @@ pub(in crate::session) mod tests {
     ) -> &Arc<super::super::CertifiedDeclarationProjection> {
         match &publication.receipt {
             PublicationEvidence::ReusedProjection { projection, .. } => projection,
-            PublicationEvidence::NewJoin(_) => {
+            PublicationEvidence::NewJoin { .. } => {
                 panic!("publication must reuse its exact projection")
             }
         }
@@ -1734,7 +1843,14 @@ pub(in crate::session) mod tests {
         report: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> AcceptedDeclarationPublication {
         let selection = base.selected_facts(report).unwrap();
-        match base.certify_new_join(selection, report).unwrap() {
+        match base
+            .certify_new_join(
+                selection,
+                ProjectionRecompileReason::IndependentOracle,
+                report,
+            )
+            .unwrap()
+        {
             CertifiedDeclarationPublication::Accepted(accepted) => accepted,
             CertifiedDeclarationPublication::Rejected(_) => panic!("independent GHC join refused"),
         }

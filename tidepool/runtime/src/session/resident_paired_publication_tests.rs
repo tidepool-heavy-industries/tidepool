@@ -388,6 +388,10 @@ fn first_authored_projection_and_public_join_retain_initial_source_families() {
     let intent = resident.freeze_private_execution(&execution).unwrap();
     let publication =
         certify_declarations(&mut resident, &public_source, owner.clone(), intent.clone());
+    eprintln!(
+        "initial-source publication recompilation decision: {:?}",
+        publication.recompilation_reason_for_test()
+    );
     assert!(projection_is_reused(&publication));
     assert!(publication
         .accepted_join_for_test()
