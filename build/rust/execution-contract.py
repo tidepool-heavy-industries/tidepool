@@ -97,6 +97,18 @@ def validate_contract(data):
                 normalized_members['root_module'] = True
             if not (normalized_members.get('root_module') or normalized_members['modules'] or normalized_members['exact']):
                 raise ValueError(f'{name}: family needs positive membership')
+        if 'all' not in normalized_members:
+            modules = normalized_members['modules']
+            exact = normalized_members['exact']
+            for excluded in normalized_members['exclude_modules']:
+                if not (any(excluded == module or excluded.startswith(module + '::')
+                            or module.startswith(excluded + '::') for module in modules)
+                        or any(test.startswith(excluded + '::') for test in exact)):
+                    raise ValueError(f'{name}: exclusion module cannot intersect positive membership: {excluded}')
+            for excluded in normalized_members['exclude_exact']:
+                if not (excluded in exact or any(excluded.startswith(module + '::') for module in modules)
+                        or (normalized_members.get('root_module') and '::' not in excluded)):
+                    raise ValueError(f'{name}: exclusion case cannot intersect positive membership: {excluded}')
         result['families'][name] = {**requirement, 'disposition': disposition, 'members': normalized_members}
     return result
 

@@ -403,6 +403,30 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
             for module in families[name]["members"]["modules"]:
                 self.assertIn(module, families["owned"]["members"]["exclude_modules"])
 
+    def test_impossible_exclusions_refuse_before_graph_publication(self):
+        generator = self.root / "scripts/buck2-first-party.py"
+        source = generator.read_text()
+        needle = '"exclude_modules": [*measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", *browser]'
+        self.assertIn(needle, source)
+        generator.write_text(source.replace(needle,
+            '"exclude_modules": ["actor_host::embedded_policy::tests", *measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", *browser]'))
+        self.write("exomonad/host/BUCK", "retained graph")
+        result = self.generate("--package", "exomonad-host")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exclusion module cannot intersect positive membership", result.stderr)
+        self.assertEqual((self.root / "exomonad/host/BUCK").read_text(), "retained graph")
+
+    def test_portable_direct_marker_crosses_delegated_environment(self):
+        spec = importlib.util.spec_from_file_location("portable_delegation_control", GENERATOR.parent.parent / "build/rust/isolated-libtest.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        requirement = {"compiler": "portable", "isolation": "delegated", "resource_env": [], "env": {}}
+        environment = runner.project_family_environment(requirement, [])
+        environment.update({"TIDEPOOL_TEST_SYSTEMD_RUN": sys.executable,
+                            "TIDEPOOL_TEST_SYSTEMCTL": sys.executable})
+        command, _ = runner.delegated_command([sys.executable], 10, "app.slice", {}, environment=environment)
+        self.assertIn("--setenv=TIDEPOOL_EXTRACT_NO_DAEMON=1", command)
+
     def test_runtime_haskell_reads_are_resources_outside_rust_source_groups(self):
         paths = ["exomonad/host/src/actor_host/runtime.hs",
                  "exomonad/examples/workspace/.exomonad/Runtime.hs",
