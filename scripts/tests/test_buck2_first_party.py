@@ -1660,6 +1660,17 @@ const REVIEW_PROMPT: &str = include_str!("../../../exomonad/examples/workspace/.
                          "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
         self.assertIn("//build/package:compiler_service_deployment", prefix["resources"])
         self.assertNotIn("//build/package:compiler_deployment", prefix["resources"])
+        terminal = self.rule("exomonad/host", "facade_terminal_transfer_test", "tidepool_rust_test_cases")
+        terminal_selector = "actor_host::terminal_transfer_tests::request_local_reply_helper_settles_exact_request_and_keeps_actor_live"
+        self.assertEqual(terminal["exact_tests"], [terminal_selector])
+        self.assertEqual(terminal["expected_count"], 1)
+        self.assertEqual(terminal["case_compiler_modes"], {terminal_selector: "owned-resident"})
+        self.assertEqual(terminal["resource_env"]["TIDEPOOL_COMPILER_DEPLOYMENT"],
+                         "$(location //build/package:compiler_service_deployment)/compiler-deployment.json")
+        self.assertEqual(terminal["resource_env"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"],
+                         "$(location //build/package:compiler_service_deployment)/compiler-service-source.bin")
+        self.assertIn("//build/package:compiler_service_deployment", terminal["resources"])
+        self.assertNotIn("//build/package:compiler_deployment", terminal["resources"])
         startup = cases["facade_root_startup_source_test"]
         self.assertEqual(startup["exact_tests"], [
             "actor_host::startup_context_acceptance_tests::released_root_startup_already_owns_its_source_generation",

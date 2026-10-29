@@ -1858,7 +1858,7 @@ def facade_test_cases(binary):
         ], host_env, host_paths, host_resources, True, False, 600),
         ("facade_terminal_transfer_test", [
             "actor_host::terminal_transfer_tests::request_local_reply_helper_settles_exact_request_and_keeps_actor_live",
-        ], host_env, host_paths, host_resources, True, False, 600),
+        ], host_env, service_host_paths, service_host_resources, True, False, 600),
         ("facade_selected_parent_spawn_test", [
             "actor_host::terminal_transfer_tests::selected_parent_launches_exact_subset_and_refuses_wider_or_duplicate_rows",
         ], host_env, host_paths, host_resources, True, False, 600),
@@ -1918,6 +1918,7 @@ def facade_test_cases(binary):
         if name in (
             "facade_stateful_lifecycle_tests",
             "facade_failure_prefix_test",
+            "facade_terminal_transfer_test",
             "facade_root_startup_source_test",
             "facade_root_declaration_recovery_test",
             "facade_introspection_service_test",
