@@ -7,5 +7,5 @@ import Tidepool.Actors.Workbench
 workbench :: Eff BuiltinDispatcherEffects ()
 workbench = installDefaultWorkbench
 
-asyncWorkbench :: Eff BuiltinDispatcherEffects ()
-asyncWorkbench = installDefaultAsyncWorkbench
+concurrentWorkbench :: Eff BuiltinDispatcherEffects ()
+concurrentWorkbench = installDefaultConcurrentWorkbench

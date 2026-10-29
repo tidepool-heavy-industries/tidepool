@@ -3076,8 +3076,8 @@ mod tests {
     fn before_call_exclusion_preserves_preceding_provider_item_ids() {
         let call_id = "recursive-child-await";
         let call = harness::item::Item(serde_json::json!({
-            "type": "custom_tool_call", "name": "haskell", "call_id": call_id,
-            "input": "display True", "async": true,
+            "type": "function_call", "name": "haskell", "call_id": call_id,
+            "arguments": "{\"source\":\"display True\"}",
         }));
         let turn = provider_envelope(
             "gpt-6-luna",
@@ -3159,8 +3159,8 @@ mod tests {
     #[test]
     fn native_provider_envelope_sse_preserves_source_metadata_and_tool_execution() {
         let source = harness::item::Item(serde_json::json!({
-            "type": "custom_tool_call", "name": "haskell", "call_id": "native-envelope",
-            "input": "display True", "async": true,
+            "type": "function_call", "name": "haskell", "call_id": "native-envelope",
+            "arguments": "{\"source\":\"display True\"}",
         }));
         let mut second = source.clone();
         second.0["call_id"] = serde_json::json!("native-envelope-second");
@@ -3201,7 +3201,7 @@ mod tests {
         assert_eq!(turn.items[3].0["call_id"], "native-envelope-second");
         assert_eq!(
             turn.items[2].tool_call().unwrap().unwrap().execution,
-            harness::item::ToolExecution::Asynchronous
+            harness::item::ToolExecution::Synchronous
         );
         assert!(turn.usage.has_reported_totals());
     }

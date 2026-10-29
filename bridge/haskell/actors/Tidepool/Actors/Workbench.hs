@@ -6,7 +6,7 @@
 module Tidepool.Actors.Workbench
   ( BuiltinDispatcherEffects
   , installDefaultWorkbench
-  , installDefaultAsyncWorkbench
+  , installDefaultConcurrentWorkbench
   ) where
 
 import Control.Monad.Freer (Eff)
@@ -24,5 +24,5 @@ type BuiltinDispatcherEffects = AgentTools ': ContextOrderedEffects ActorEffects
 installDefaultWorkbench :: Eff BuiltinDispatcherEffects ()
 installDefaultWorkbench = installSpec @ActorEffects defaultWorkbenchSpec
 
-installDefaultAsyncWorkbench :: Eff BuiltinDispatcherEffects ()
-installDefaultAsyncWorkbench = installSpec @ActorEffects defaultConcurrentWorkbenchSpec
+installDefaultConcurrentWorkbench :: Eff BuiltinDispatcherEffects ()
+installDefaultConcurrentWorkbench = installSpec @ActorEffects defaultConcurrentWorkbenchSpec
