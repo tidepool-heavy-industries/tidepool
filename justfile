@@ -91,18 +91,7 @@ exomonad-init *args:
     bash scripts/buck2-run.sh run -c {{quote("tidepool.profile=" + native_profile)}} //build/package:local_runtime -- init "$@"
 
 
-[positional-arguments]
-daemon-start descriptor:
-    bash -c 'source scripts/lib-extract.sh; select_native_bundle "$1"; daemon_start_persistent' native-daemon "$@"
-
-daemon-stop:
-    bash -c 'source scripts/lib-extract.sh; daemon_stop_persistent'
-
 # Only the actual test child enters the delegated service; Buck stays outside it.
 [positional-arguments]
 test-command-resources-delegated output:
     bash exomonad/scripts/test-command-resources-delegated.sh "$1"
-
-[positional-arguments]
-test-embedded-command-delegated descriptor output:
-    bash exomonad/scripts/test-embedded-command-delegated.sh "$@"

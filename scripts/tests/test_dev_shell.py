@@ -7,7 +7,7 @@ EXIT trap that shell installed to remove that directory never runs and every
 invocation leaked a directory under /tmp. dev-shell.sh now points nix's own
 mktemp at a private TMPDIR it creates and removes itself once the command
 exits (skipping removal only while a live process still has that TMPDIR, for
-a detached command such as `just daemon-start`'s persistent daemon keeper).
+a detached compiler command).
 This test scopes TMPDIR to an isolated directory before running dev-shell.sh
 with a command that exits immediately, then asserts nothing was left behind.
 """
