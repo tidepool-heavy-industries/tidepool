@@ -191,6 +191,8 @@ pub enum HostCommandError {
     #[error("{0}")]
     BootRefusal(#[from] HostBootRefusal),
     #[error("{0}")]
+    StartupSettlement(#[source] Box<StartupSettlementFailure>),
+    #[error("{0}")]
     Other(#[from] Box<dyn std::error::Error>),
 }
 
@@ -198,12 +200,73 @@ impl HostCommandError {
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::BootRefusal(_) => HOST_BOOT_REFUSAL_EXIT,
+            Self::StartupSettlement(failure) => failure.primary.exit_code(),
             Self::Other(_) => 1,
         }
     }
 
     pub fn other(error: impl Into<Box<dyn std::error::Error>>) -> Self {
         Self::Other(error.into())
+    }
+}
+
+/// The first unconfirmed step in the existing ordered run shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunCleanupStage {
+    HostStop,
+    HostRelease,
+    CompilerRetirement,
+    TmuxRemoval,
+}
+
+impl std::fmt::Display for RunCleanupStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::HostStop => "host stop",
+            Self::HostRelease => "physical host release",
+            Self::CompilerRetirement => "compiler retirement",
+            Self::TmuxRemoval => "tmux removal",
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{stage}: {source}")]
+pub struct RunCleanupFailure {
+    pub stage: RunCleanupStage,
+    #[source]
+    pub source: Box<dyn std::error::Error>,
+}
+
+/// Startup policy and settlement evidence remain independent until reporting.
+#[derive(Debug)]
+pub struct StartupSettlementFailure {
+    pub primary: HostCommandError,
+    pub cleanup: Result<(), RunCleanupFailure>,
+    pub status_publication: Option<Box<dyn std::error::Error>>,
+    pub compiler_owner: PathBuf,
+}
+
+impl std::fmt::Display for StartupSettlementFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.primary)?;
+        match &self.cleanup {
+            Ok(()) => write!(f, "; startup resources settled; compiler owner evidence: {}", self.compiler_owner.display())?,
+            Err(cleanup) => write!(f, "; additionally startup cleanup failed during {cleanup}; remaining processes and compiler owner evidence retained at {}", self.compiler_owner.display())?,
+        }
+        if let Some(publication) = &self.status_publication {
+            write!(
+                f,
+                "; additionally could not publish startup failure: {publication}"
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for StartupSettlementFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.primary)
     }
 }
 
@@ -1379,16 +1442,20 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
     compiler_launch.program = scoped_compiler.program;
     compiler_launch.args = scoped_compiler.args;
     if let Err(error) = tmux.create(&compiler_launch).await {
-        return Err(
-            settle_startup_failure(&run_root, &coordinates, &compiler_service, &error).await,
-        );
+        return Err(settle_startup_failure(
+            &run_root,
+            &coordinates,
+            &compiler_service,
+            HostCommandError::other(error),
+        )
+        .await);
     }
     if let Err(error) = compiler_service.wait_ready(&compiler_deployment).await {
         return Err(settle_startup_failure(
             &run_root,
             &coordinates,
             &compiler_service,
-            error.as_ref(),
+            HostCommandError::other(error),
         )
         .await);
     }
@@ -1405,7 +1472,7 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
     .await
     {
         return Err(
-            settle_startup_failure(&run_root, &coordinates, &compiler_service, &error).await,
+            settle_startup_failure(&run_root, &coordinates, &compiler_service, error).await,
         );
     }
     println!("log:    {}", log_path.display());
@@ -1421,7 +1488,7 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
                 &run_root,
                 &coordinates,
                 &compiler_service,
-                &failure,
+                HostCommandError::other(failure),
             )
             .await);
         }
@@ -1561,16 +1628,20 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
             tmux.create(&launch).await
         };
         if let Err(error) = launched {
-            return Err(
-                settle_startup_failure(&run_root, &coordinates, &compiler_service, &error).await,
-            );
+            return Err(settle_startup_failure(
+                &run_root,
+                &coordinates,
+                &compiler_service,
+                HostCommandError::other(error),
+            )
+            .await);
         }
         if let Err(error) = compiler_service.wait_ready(&deployment).await {
             return Err(settle_startup_failure(
                 &run_root,
                 &coordinates,
                 &compiler_service,
-                error.as_ref(),
+                HostCommandError::other(error),
             )
             .await);
         }
@@ -1588,7 +1659,7 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
     .await
     {
         return Err(
-            settle_startup_failure(&run_root, &coordinates, &compiler_service, &error).await,
+            settle_startup_failure(&run_root, &coordinates, &compiler_service, error).await,
         );
     }
     if let Err(error) = wait_until_interactive_generation(
@@ -1603,7 +1674,7 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
             &run_root,
             &coordinates,
             &compiler_service,
-            error.as_ref(),
+            HostCommandError::other(error),
         )
         .await);
     }
@@ -1699,24 +1770,41 @@ async fn stop_admitted_run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _administration = crate::actor_host::HostRunLock::administrative(root)?;
     let compiler = compiler_service::CompilerService::read(root)?;
-    stop_run_resources(root, coordinates, &compiler).await
+    stop_run_resources(root, coordinates, &compiler).await?;
+    Ok(())
 }
 
 async fn stop_run_resources(
     root: &Path,
     coordinates: &RunLaunchCoordinates,
     compiler: &compiler_service::CompilerService,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), RunCleanupFailure> {
     stop_host_unit(
         Path::new("systemctl"),
         &format!("exomonad-host-{}.service", coordinates.run_id),
     )
-    .await?;
-    wait_for_host_release(root).await?;
-    compiler.stop().await?;
-    let tmux = TmuxSession::new(coordinates.session.clone())?;
-    if tmux.exists().await? {
-        tmux.kill().await?;
+    .await
+    .map_err(|source| RunCleanupFailure {
+        stage: RunCleanupStage::HostStop,
+        source,
+    })?;
+    wait_for_host_release(root)
+        .await
+        .map_err(|source| RunCleanupFailure {
+            stage: RunCleanupStage::HostRelease,
+            source,
+        })?;
+    compiler.stop().await.map_err(|source| RunCleanupFailure {
+        stage: RunCleanupStage::CompilerRetirement,
+        source,
+    })?;
+    let tmux_failure = |source: exomonad_node::TmuxNodeError| RunCleanupFailure {
+        stage: RunCleanupStage::TmuxRemoval,
+        source: source.into(),
+    };
+    let tmux = TmuxSession::new(coordinates.session.clone()).map_err(tmux_failure)?;
+    if tmux.exists().await.map_err(tmux_failure)? {
+        tmux.kill().await.map_err(tmux_failure)?;
     }
     Ok(())
 }
@@ -1874,23 +1962,33 @@ async fn settle_startup_failure(
     run_root: &Path,
     coordinates: &RunLaunchCoordinates,
     compiler: &compiler_service::CompilerService,
-    cause: &dyn std::fmt::Display,
+    primary: HostCommandError,
 ) -> HostCommandError {
     let cleanup = stop_run_resources(run_root, coordinates, compiler).await;
-    let failure = match cleanup {
-        Ok(()) => runtime_error(format!("{cause}; startup resources settled; compiler owner evidence: {}", compiler.owner().display())),
-        Err(cleanup) => runtime_error(format!("{cause}; additionally startup cleanup failed: {cleanup}; remaining processes and compiler owner evidence retained at {}", compiler.owner().display())),
-    };
-    match write_startup_failure(
+    publish_startup_settlement_failure(
         &run_root.join("status.json"),
         &coordinates.run_id,
-        failure.as_ref(),
-    ) {
-        Ok(()) => HostCommandError::other(failure),
-        Err(publication) => HostCommandError::other(runtime_error(format!(
-            "{failure}; additionally could not publish startup failure: {publication}"
-        ))),
-    }
+        primary,
+        cleanup,
+        compiler.owner().to_path_buf(),
+    )
+}
+
+fn publish_startup_settlement_failure(
+    status_path: &Path,
+    run_id: &str,
+    primary: HostCommandError,
+    cleanup: Result<(), RunCleanupFailure>,
+    compiler_owner: PathBuf,
+) -> HostCommandError {
+    let mut failure = StartupSettlementFailure {
+        primary,
+        cleanup,
+        status_publication: None,
+        compiler_owner,
+    };
+    failure.status_publication = write_startup_failure(status_path, run_id, &failure).err();
+    HostCommandError::StartupSettlement(Box::new(failure))
 }
 
 fn write_startup_failure(
@@ -4572,6 +4670,176 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), retained);
     }
 
+    #[tokio::test]
+    async fn startup_settlement_preserves_primary_policy_with_successful_cleanup() {
+        for permanent in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("status.json");
+            write_status(
+                &path,
+                &RunStatus::new(
+                    "run-1",
+                    directory.path(),
+                    "session",
+                    test_agent_defaults(),
+                    RunPhase::Starting,
+                ),
+            )
+            .unwrap();
+            let primary = if permanent {
+                let coordinates = RunLaunchCoordinates {
+                    version: RUN_LAUNCH_VERSION,
+                    run_id: "run-1".into(),
+                    workspace: directory.path().to_path_buf(),
+                    session: "session".into(),
+                    agent: test_agent_defaults(),
+                };
+                // Missing retained workspace inputs refuse before any launcher runs.
+                launch_host_window(
+                    &coordinates,
+                    directory.path(),
+                    Path::new("not-launched"),
+                    &directory.path().join("compiler.sock"),
+                    Default::default(),
+                    &Default::default(),
+                    &Default::default(),
+                    &TmuxSession::new("session").unwrap(),
+                )
+                .await
+                .unwrap_err()
+            } else {
+                HostCommandError::other(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "selected primary",
+                ))
+            };
+            let owner = directory.path().join("compiler-owners/selected");
+            let failure =
+                publish_startup_settlement_failure(&path, "run-1", primary, Ok(()), owner.clone());
+            assert_eq!(
+                failure.exit_code(),
+                if permanent { HOST_BOOT_REFUSAL_EXIT } else { 1 }
+            );
+            let HostCommandError::StartupSettlement(settlement) = &failure else {
+                panic!("startup failure did not retain its settlement fields: {failure:?}");
+            };
+            assert_eq!(
+                matches!(settlement.primary, HostCommandError::BootRefusal(_)),
+                permanent
+            );
+            assert!(settlement.cleanup.is_ok());
+            assert!(settlement.status_publication.is_none());
+            assert_eq!(settlement.compiler_owner, owner);
+            let published = decode_run_status(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                published.phase,
+                RunPhase::Failed {
+                    error: failure.to_string()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn startup_settlement_retains_cleanup_and_publication_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        #[derive(Debug, Clone, Copy)]
+        enum PublicationFault {
+            Read,
+            Decode,
+            Write,
+        }
+        for fault in [
+            PublicationFault::Read,
+            PublicationFault::Decode,
+            PublicationFault::Write,
+        ] {
+            for permanent in [false, true] {
+                for cleanup_failed in [false, true] {
+                    let directory = tempfile::tempdir().unwrap();
+                    let path = directory.path().join("status.json");
+                    match fault {
+                        PublicationFault::Read => {}
+                        PublicationFault::Decode => std::fs::write(&path, b"{}").unwrap(),
+                        PublicationFault::Write => {
+                            write_status(
+                                &path,
+                                &RunStatus::new(
+                                    "run-1",
+                                    directory.path(),
+                                    "session",
+                                    test_agent_defaults(),
+                                    RunPhase::Starting,
+                                ),
+                            )
+                            .unwrap();
+                            std::fs::set_permissions(
+                                directory.path(),
+                                std::fs::Permissions::from_mode(0o500),
+                            )
+                            .unwrap();
+                        }
+                    }
+                    let cause =
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, "selected primary");
+                    let primary = if permanent {
+                        HostCommandError::BootRefusal(boot_stage_refusal("runtime", cause))
+                    } else {
+                        HostCommandError::other(cause)
+                    };
+                    let cleanup = if cleanup_failed {
+                        Err(RunCleanupFailure {
+                            stage: RunCleanupStage::CompilerRetirement,
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "selected cleanup",
+                            )
+                            .into(),
+                        })
+                    } else {
+                        Ok(())
+                    };
+                    let owner = directory.path().join("compiler-owners/selected");
+                    let failure = publish_startup_settlement_failure(
+                        &path,
+                        "run-1",
+                        primary,
+                        cleanup,
+                        owner.clone(),
+                    );
+                    std::fs::set_permissions(
+                        directory.path(),
+                        std::fs::Permissions::from_mode(0o700),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        failure.exit_code(),
+                        if permanent { HOST_BOOT_REFUSAL_EXIT } else { 1 }
+                    );
+                    let HostCommandError::StartupSettlement(settlement) = &failure else {
+                        panic!("startup failure did not retain its settlement fields: {failure:?}");
+                    };
+                    assert_eq!(
+                        matches!(settlement.primary, HostCommandError::BootRefusal(_)),
+                        permanent
+                    );
+                    assert!(
+                        settlement.status_publication.is_some(),
+                        "missing {fault:?} failure"
+                    );
+                    assert_eq!(settlement.compiler_owner, owner);
+                    match &settlement.cleanup {
+                        Ok(()) => assert!(!cleanup_failed),
+                        Err(cleanup) => {
+                            assert!(cleanup_failed);
+                            assert_eq!(cleanup.stage, RunCleanupStage::CompilerRetirement);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn startup_failure_preserves_recovered_generation_and_observations() {
         let directory = tempfile::tempdir().unwrap();
@@ -4607,10 +4875,20 @@ mod tests {
         status.run_storage.bytes = 42;
         write_status(&path, &status).unwrap();
         let mut expected = decode_run_status(&std::fs::read(&path).unwrap()).unwrap();
-        let failure = "host launch failed; additionally startup cleanup failed: retained owner";
-        write_startup_failure(&path, "run-1", &failure).unwrap();
+        let failure = publish_startup_settlement_failure(
+            &path,
+            "run-1",
+            HostCommandError::BootRefusal(boot_refusal("selected primary")),
+            Err(RunCleanupFailure {
+                stage: RunCleanupStage::HostRelease,
+                source: std::io::Error::new(std::io::ErrorKind::WouldBlock, "retained owner")
+                    .into(),
+            }),
+            directory.path().join("compiler-owners/selected"),
+        );
+        assert_eq!(failure.exit_code(), HOST_BOOT_REFUSAL_EXIT);
         expected.phase = RunPhase::Failed {
-            error: failure.into(),
+            error: failure.to_string(),
         };
         let observed = decode_run_status(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
