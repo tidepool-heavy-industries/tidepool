@@ -1295,8 +1295,6 @@
               "exact": [],
               "exclude_exact": [],
               "exclude_modules": [
-                "actor_host::embedded_policy::tests",
-                "actor_host::scripted_three_actor_performance::roster_tests",
                 "actor_host::agent_spec_tests::measurements",
                 "actor_host::command_jobs_tests::measurements",
                 "actor_host::cell_compile_cost_tests",
