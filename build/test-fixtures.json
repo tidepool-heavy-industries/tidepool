@@ -137,6 +137,7 @@
     "exomonad/host/src/actor_host/command_presentation_values.hs",
     "exomonad/host/src/actor_host/command_receipt_continuation.hs",
     "exomonad/host/src/actor_host/command_receipt_rejected.hs",
+    "exomonad/host/src/actor_host/command_soak_spec.hs",
     "exomonad/host/src/actor_host/command_tool_facts_gate.hs",
     "exomonad/host/src/actor_host/command_wait_continuation.hs",
     "exomonad/host/src/actor_host/custody_boot_failure.hs",

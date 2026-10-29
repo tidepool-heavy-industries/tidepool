@@ -1820,6 +1820,9 @@ def facade_test_cases(binary):
         ("facade_introspection_service_test", [
             "actor_host::documentation_tests::published_introspection_example_returns_structured_declaration",
         ], host_env, service_host_paths, service_host_resources, True, False, 600),
+        ("facade_named_bash_soak_test", [
+            "actor_host::command_jobs_tests::source_named_bash_soak_retains_one_hundred_command_receipts",
+        ], {**host_env, "TIDEPOOL_TEST_TRACE_PROFILE": "full"}, service_host_paths, service_host_resources, True, True, 1800),
         ("facade_ordinary_demand_history_test", [
             "actor_host::ordinary_demand_history_tests::prepared_actor_entry_late_binding_and_warm_repeat_observe_actual_work",
         ], host_env, service_host_paths, service_host_resources, True, True, 1800),
@@ -1984,6 +1987,7 @@ def facade_test_cases(binary):
             "facade_root_declaration_recovery_test",
             "facade_introspection_service_test",
             "facade_ordinary_demand_history_test",
+            "facade_named_bash_soak_test",
             "facade_reload_default_publication_test",
             "facade_reload_supersession_test",
             "facade_reload_frozen_source_test",
@@ -1994,7 +1998,7 @@ def facade_test_cases(binary):
             lines.append('    case_compiler_modes = {' + ", ".join(
                 json.dumps(test) + ': "owned-resident"' for test in tests
             ) + "},")
-        if name in ("facade_after_tool_projection_tests", "facade_command_id_tests", "facade_command_id_backend_test"):
+        if name in ("facade_after_tool_projection_tests", "facade_command_id_tests", "facade_command_id_backend_test", "facade_named_bash_soak_test"):
             lines.extend(["    delegated_service = True,", '    service_slice = "tidepool-completion-build.slice",'])
         if name in ("facade_outer_restart_test", "facade_outer_restart_positive_test"):
             lines.extend(["    delegated_service = True,", '    service_slice = "tidepool-completion-build.slice",',
