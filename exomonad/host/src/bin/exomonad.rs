@@ -1,3 +1,6 @@
+// Match the host library's trait-solver budget for retained compiler-world facts.
+#![recursion_limit = "256"]
+
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
