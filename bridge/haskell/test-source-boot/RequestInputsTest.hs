@@ -2322,21 +2322,19 @@ ownedScopeInputReuse = withTiming $ withScratch $ \work ->
         (fail "zero inactive allowance retained content or decoded facts")
     -- Permit either genuine image alone, but not both. The receiving scope owns
     -- both images even while the inactive pool evicts one of them.
-    term <- readCodecTerm thirdPath
-    imageSizes <- case term of
-      TList fields -> case last fields of
-        TList [TString "continue-originals",_,TList images] -> forM images $ \image -> case image of
-          TList [_,_,_,_,TList parts] -> do
-            sizes <- forM parts $ \part -> case part of
-              TList [_,_,TString sha,size,_,_] -> case size of
-                TInt amount -> pure ((sha,toInteger amount),toInteger amount)
-                TInteger amount -> pure ((sha,amount),amount)
-                _ -> fail "owned image has another byte-count representation"
-              _ -> fail "owned image has another part representation"
-            pure (sum (Map.elems (Map.fromList sizes)))
-          _ -> fail "owned image has another envelope"
-        _ -> fail "genuine scope lacks continued original images"
-      _ -> fail "genuine scope has another envelope"
+    (_,imageCodec) <- readScopeCodecFixture thirdPath
+    imageSizes <- case scopeCodecAcquisition imageCodec of
+      Just (ContinueCodecOriginals _ (TList images)) -> forM images $ \image -> case image of
+        TList [_,_,_,_,TList parts] -> do
+          sizes <- forM parts $ \part -> case part of
+            TList [_,_,TString sha,size,_,_] -> case size of
+              TInt amount -> pure ((sha,toInteger amount),toInteger amount)
+              TInteger amount -> pure ((sha,amount),amount)
+              _ -> fail "owned image has another byte-count representation"
+            _ -> fail "owned image has another part representation"
+          pure (sum (Map.elems (Map.fromList sizes)))
+        _ -> fail "owned image has another envelope"
+      _ -> fail "genuine scope lacks continued original images"
     unless (length imageSizes == 2 && all (> 0) imageSizes)
       (fail "positive eviction fixture lacks two separately retainable images")
 
