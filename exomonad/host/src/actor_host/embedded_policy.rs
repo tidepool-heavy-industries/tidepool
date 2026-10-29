@@ -832,22 +832,21 @@ mod tests {
                 )
                 .unwrap()
             };
-            let mut envelope = if path.is_empty() {
-                encoded.clone()
-            } else {
-                json!({})
+            let envelope = match path {
+                "" => encoded,
+                "/result" => {
+                    let mut envelope = body.clone();
+                    envelope["result"] = encoded;
+                    envelope
+                }
+                "/receipt" => json!({"receipt": encoded}),
+                "/receipt/result" => {
+                    let mut receipt = body.clone();
+                    receipt["result"] = encoded;
+                    json!({"receipt": receipt})
+                }
+                _ => unreachable!(),
             };
-            if path == "/result" {
-                envelope = body.clone();
-                envelope["result"] = encoded;
-            }
-            if path == "/receipt" {
-                envelope["receipt"] = encoded;
-            }
-            if path == "/receipt/result" {
-                envelope["receipt"] = body.clone();
-                envelope["receipt"]["result"] = encoded;
-            }
             let mut record = native_record(envelope, OutputFormat::NativeReceiptV1);
             record.terminal = terminal;
             let canonical = record.item.clone();
