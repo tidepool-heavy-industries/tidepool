@@ -78,29 +78,18 @@ test-toolchain-scripts:
 test-workflow-scripts:
     bash scripts/buck2-run.sh test --local-only -c remote.enabled=false -c {{quote("tidepool.profile=" + native_profile)}} //scripts:native_workflow_tests //scripts:buck_cache_gate_tests //build/rust:proptest_persistence_tests //build/rust:configured_service_refusal_tests
 
-# A raw build is frozen/qualified explicitly before it can own a run.
+# Local runtime inputs and the run-owned compiler source share one package owner.
 exomonad-build:
-    bash scripts/buck2-run.sh build --local-only -c remote.enabled=false -c {{quote("tidepool.profile=" + native_profile)}} //build/package:native_runtime_bundle
+    bash scripts/buck2-run.sh build -c {{quote("tidepool.profile=" + native_profile)}} //build/package:local_runtime
 
 [positional-arguments]
-exomonad-freeze *args:
-    python3 build/package/qualification.py freeze "$@"
+exomonad-run *args:
+    bash scripts/buck2-run.sh run -c {{quote("tidepool.profile=" + native_profile)}} //build/package:local_runtime -- "$@"
 
 [positional-arguments]
-exomonad-run descriptor report *args:
-    python3 "$(dirname -- "$1")/qualification.py" exec --report "$2" "$1" -- "${@:3}"
+exomonad-init *args:
+    bash scripts/buck2-run.sh run -c {{quote("tidepool.profile=" + native_profile)}} //build/package:local_runtime -- init "$@"
 
-[positional-arguments]
-exomonad-init descriptor report *args:
-    python3 "$(dirname -- "$1")/qualification.py" exec --report "$2" "$1" -- init "${@:3}"
-
-[positional-arguments]
-exomonad-check-recipes descriptor reports workspace parallelism="1":
-    bash exomonad/scripts/exomonad-check-recipes.sh "$@"
-
-[positional-arguments]
-doctor descriptor:
-    bash scripts/toolchain-doctor.sh "$@"
 
 [positional-arguments]
 daemon-start descriptor:
@@ -117,7 +106,3 @@ test-command-resources-delegated output:
 [positional-arguments]
 test-embedded-command-delegated descriptor output:
     bash exomonad/scripts/test-embedded-command-delegated.sh "$@"
-
-[positional-arguments]
-test-m1 descriptor output:
-    bash build/testing/run-m1-acceptance.sh "$@"

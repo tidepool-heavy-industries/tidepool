@@ -242,17 +242,28 @@ native_source_snapshot(
 )
 
 sh_test(
-    name = "native_bundle_qualification_tests",
+    name = "local_runtime_tests",
     test = "run-unittests.sh",
-    args = ["scripts.tests.test_native_bundle_qualification", "scripts.tests.test_buck_isolated_libtest", "scripts.tests.test_runner_disposition", "scripts.tests.test_harness_usecase_perf_report", "scripts.tests.test_compiler_reuse_report", "scripts.tests.test_resident_performance_report", "scripts.tests.test_qualification_signal_lifetime", "scripts.tests.test_package_provider_lifetime"],
+    args = ["scripts.tests.test_local_runtime", "scripts.tests.test_compiler_package_source", "scripts.tests.test_package_provider_lifetime"],
     env = {
         "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
         "TIDEPOOL_SCRIPT_TEST_ROOT": "$(location :script_test_resources)",
-        "TIDEPOOL_SCRIPT_RECIPE_PACKAGE": "$(location //exomonad/examples/workspace:facade_test_sources)",
-        "TIDEPOOL_SCRIPT_RESOURCE_ENV": "TIDEPOOL_SCRIPT_RECIPE_PACKAGE",
         "PATH": read_root_config("nix", "action_path"),
     },
-    resources = [":script_test_resources", "//exomonad/examples/workspace:facade_test_sources", "toolchains//:python", "toolchains//:test_tools_closure"],
+    resources = [":script_test_resources", "toolchains//:python", "toolchains//:test_tools_closure"],
+    visibility = ["PUBLIC"],
+)
+
+sh_test(
+    name = "native_runner_tests",
+    test = "run-unittests.sh",
+    args = ["scripts.tests.test_buck_isolated_libtest", "scripts.tests.test_runner_disposition", "scripts.tests.test_harness_usecase_perf_report", "scripts.tests.test_compiler_reuse_report", "scripts.tests.test_resident_performance_report", "scripts.tests.test_qualification_signal_lifetime"],
+    env = {
+        "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
+        "TIDEPOOL_SCRIPT_TEST_ROOT": "$(location :script_test_resources)",
+        "PATH": read_root_config("nix", "action_path"),
+    },
+    resources = [":script_test_resources", "toolchains//:python", "toolchains//:test_tools_closure"],
     visibility = ["PUBLIC"],
 )
 

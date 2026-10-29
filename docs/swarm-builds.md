@@ -111,11 +111,12 @@ Use provisioned checkouts and stable profiles to preserve Buck reuse. Do not
 bypass admission or change host limits to obtain capacity.
 
 For an edit/check loop, select the smallest affected test targets; building a
-production library alone does not compile its test callers. Avoid adding
-`native_runtime_bundle` to ordinary focused checks: it also assembles browser,
-catalog and deployment inputs. Build and freeze the complete matched bundle
-for release qualification. Record a concrete constraint when deferring a check;
-an idle coordinator or an inherited single-build convention is not a constraint.
+production library alone does not compile its test callers. The local runtime
+is a separate production consumer: build `//build/package:local_runtime` when its
+host/compiler/source/assets contract changes, with an explicit native profile.
+It has no libtest, automation-browser, fixture or prepared-catalog dependency.
+Record a concrete constraint when deferring a check; an idle coordinator or an
+inherited single-build convention is not a constraint.
 
 The existing system `build.slice` admits all 32 CPUs for the Buck daemon and its
 descendants, with 80 GiB memory high, 96 GiB maximum and 2 GiB maximum swap. The existing user
@@ -340,12 +341,11 @@ edits. Resource admission remains with `swarm-build`, and the launcher preserves
 that process's cgroup and exit status.
 
 Optional host Haskell test outputs require `--tests`. Browser driver and Chromium
-outputs require `--browser`, independently of `--tests`; native runtime bundles
-also require it through their browser driver dependency. Select both for release
-qualification or the explicit broad facade test group. Ordinary configuration leaves these optional
-resources empty, and targets requiring them refuse the missing selection. The
-embedded web asset tools remain ordinary inputs for native bundle assembly.
-Catalog products retain their independent qualification owner.
+outputs require `--browser`, independently of `--tests`; select it for native
+browser tests or the explicit broad host test group. Local runtime assembly uses
+web application assets and does not require the browser automation closure.
+Ordinary configuration leaves optional resources empty, and targets requiring
+them refuse a missing selection.
 
 The default development shell selects the production Haskell package environment.
 `bash scripts/dev-shell.sh --tests COMMAND...` selects the additional Tasty providers and
@@ -368,45 +368,36 @@ its standalone profile. The fixup marker is build-policy metadata consumed
 before compiler environment construction; it does not change package identity.
 Compiler toolchains supply no optimization flags.
 
-For a native production runtime, build
-`//build/package:native_runtime_bundle`. It owns the same-profile host/libtest,
-frontend, worker, source stdlib, actors, assets and pinned runtime commands.
-The build action records artifact hashes and a source contract from declared
-package-owned inputs. `//build/rust:native_qualification_sources` materializes
-those raw inputs at full repository-relative paths; generated products retain
-their own producer relation. It does not claim a caller-supplied source OID.
+For the local source-backed runtime, build `//build/package:local_runtime` in
+one selected native profile. It owns the matching host/view helper, frontend,
+worker, stdlib/actor sources, web assets, runtime tools and pinned starter Git
+resource. `just --set native_profile production exomonad-init FLAGS...` uses
+that same action's entrypoint. `just exomonad-run COMMAND...` routes other CLI
+operations through the same input owner. No operator freeze or workspace prepare
+step is required. Portable shipping is deferred.
 
-Freeze through `build/package/qualification.py` after copying to the final
-absolute path. The owner verifies the declared source contract against clean
-tracked Git and recorded submodules, checks the derived workspace Gitlink,
-and creates final-path compiler deployment authority. Its explicit descriptor
-supplies all acceptance/run inputs; no arbitrary libtest/compiler paths or
-independent Nix catalog substitution are accepted. See
-`build/package/README.md` for exact freeze/run/exec commands.
+The existing `build/package/qualification.py` filename now owns local runtime
+input verification and the compiler package-source lifecycle. At run admission
+it retains programs at final run paths before issuing the matched compiler
+source configuration, copies source/assets/issuer inputs and pins complete Nix
+runtime roots. It publishes one run-owned input record only after retention.
+Service epochs retain their separate acquisition/release receipts. Same-run
+restart verifies the original run record and source; it does not follow newer
+Buck products or ambient compiler selections. See `build/package/README.md` for
+the record and ownership contract.
 
-`just exomonad-run DESCRIPTOR REPORT COMMAND...` and
-`just exomonad-init DESCRIPTOR REPORT FLAGS...` select the frozen owner beside
-that descriptor, which preserves intentional replay of historical bundles.
-An unqualified raw bundle build, `--help`, or a catalog self-consistency check
-does not establish the six production M2 gates or M1 browser acceptance.
-Source declarations and their actual executed qualification remain separate
-in the delivery evidence ledger.
+Production uses O3 Rust and O2 GHC; fast-dev host/libtest use O0 and can have larger
+poll frames. Use production and ordinary CLI thread policy for the real
+DeepSeek-primary trial. Profile changes select different action keys; warm
+fast-dev output does not establish production build cost or startup safety.
+A test with an explicitly larger stack is separate evidence.
 
-Nix supplies pinned tools, source bytes and third-party browser assets. Native
-project actions build the frontend, worker, module packager, host and catalog.
-Configuration prepares and roots `.#buck-exomonad-runtime-tools`, including the
-Python required by the native entrypoint, before bundle actions. Stock Codex and
-its credentials retain their separately installed owner.
-
-Catalog source retention, production and bundle qualification use the central
-owner in `build/package/qualification.py`. Its native catalog source selection
-contains the ordered effects, stdlib, actor and Jev roots plus the declared probe.
-The producer admits original products from the matched compiler action; the
-qualifier independently checks retained Nix source provenance and the frozen
-bundle contract. Original source paths remain fixed while the complete product
-container can move unchanged. See `build/package/README.md` for the exact source
-retention, production, freeze and qualification commands. Compilation, diagnostic
-inventory and self-consistency checks do not establish executed acceptance.
+Nix supplies the pinned tools and third-party assets; native actions build the
+runtime and web application. Configuration retains `.#buck-exomonad-runtime-tools`,
+including the Python used by the existing entrypoint. Stock Codex and its
+credentials retain their separate owner. Built inputs and verified records do
+not establish executed hosted behavior or the live coding trial; retain actual
+source/profile, nonzero test counts, terminal outcomes and cleanup evidence.
 
 `buck-out` must be a bind mount of a per-checkout directory on `/srv/build`; a
 symlink is not supported. Check `findmnt --mountpoint "$PWD/buck-out"` before

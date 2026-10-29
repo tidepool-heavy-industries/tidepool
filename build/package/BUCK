@@ -1,7 +1,7 @@
 load("@prelude//:rules.bzl", "export_file", "filegroup", "genrule", "python_bootstrap_binary", "python_bootstrap_library")
 load(":runtime_shared_libraries.bzl", "tidepool_runtime_shared_libraries")
-load(":native_catalog.bzl", "native_catalog", "native_catalog_sources", "native_prepared_products", "native_runtime_bundle")
-load("//bridge/haskell:components.bzl", "NATIVE_CATALOG_COHORT")
+load(":native_runtime.bzl", "local_runtime")
+load("//build:native_profile.bzl", "selected_native_profile")
 
 export_file(name = "owned_service_report_source", src = "owned_service_report.py", visibility = ["PUBLIC"])
 
@@ -19,32 +19,6 @@ python_bootstrap_binary(
     visibility = ["PUBLIC"],
 )
 export_file(name = "native_entrypoint", src = "native-entrypoint.sh", visibility = ["PUBLIC"])
-
-native_catalog_sources(
-    name = "native_catalog_sources",
-    cohort = NATIVE_CATALOG_COHORT,
-    sources = "//bridge/haskell:facade_embedded_sources",
-    effects = "//bridge/mcp:effects_generated",
-    jev_sources = "toolchains//:jev_sources",
-    visibility = ["PUBLIC"],
-)
-
-native_prepared_products(
-    snapshot = ":native_catalog_sources",
-    source_root = read_root_config("nix", "native_catalog_source_root", ""),
-    declared_source_root = "toolchains//:native_catalog_source_root",
-    retention_record = "toolchains//:native_catalog_retention_record",
-    retention_record_origin = read_root_config("nix", "native_catalog_retention_record", ""),
-    runtime_tools = "toolchains//:exomonad_runtime_tools",
-    runtime_tools_root = read_root_config("nix", "exomonad_runtime_tools", ""),
-    producer = "//tidepool/toolchain:tidepool-module-package",
-    frontend = "//tidepool/extract-cmd:tidepool-extract",
-    worker = "//bridge/haskell:tidepool_extract_bin",
-    compiler_service = ":compiler_service_deployment",
-    ghc_libdir = read_root_config("nix", "ghc_libdir"),
-    declared_ghc_libdir = "toolchains//:native_catalog_ghc_libdir",
-    visibility = ["PUBLIC"],
-)
 
 filegroup(
     name = "qualification_inputs",
@@ -94,7 +68,7 @@ genrule(
         "//tidepool/extract-cmd:tidepool-extract",
         "//bridge/haskell:tidepool_extract_bin",
         "toolchains//:exomonad_runtime_tools",
-        "toolchains//:native_catalog_ghc_libdir",
+        "toolchains//:ghc_libdir",
     ],
     out = "compiler-service-deployment",
     bash = """set -euo pipefail
@@ -137,11 +111,18 @@ cp "$PWD/$(location root//:embedded_web_provenance_script)" "$SOURCE/scripts/emb
     visibility = ["PUBLIC"],
 )
 
-# Native compiler bytes travel with the host; the selected final bundle path
-# supplies deployment provenance when its frontend generates the manifest.
-
-native_runtime_bundle(name = "native_runtime_bundle", catalog_backed = True)
-
-native_runtime_bundle(name = "source_backed_developer_bundle", catalog_backed = False)
-
-native_runtime_bundle(name = "native_catalog_runtime_bundle", catalog_backed = True)
+local_runtime(
+    name = "local_runtime",
+    host = "//exomonad/host:exomonad",
+    view_helper = "//exomonad/host:exomonad-view-helper",
+    frontend = "//tidepool/extract-cmd:tidepool-extract",
+    worker = "//bridge/haskell:tidepool_extract_bin",
+    sources = "//bridge/haskell:facade_embedded_sources",
+    assets = "//web:dist",
+    workspace_gitlink = "//build/rust:workspace_gitlink",
+    workspace_git_bundle = "//build/rust:workspace_git_bundle",
+    runtime_tools = "toolchains//:exomonad_runtime_tools",
+    ghc_libdir = "toolchains//:ghc_libdir",
+    profile = selected_native_profile(),
+    visibility = ["PUBLIC"],
+)

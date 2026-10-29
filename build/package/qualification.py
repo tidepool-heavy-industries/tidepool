@@ -1,171 +1,85 @@
 #!/usr/bin/env python3
-"""Freeze and qualify one native Exomonad deployment at its final path."""
+"""Local runtime inputs and the owned compiler package-source lifecycle."""
 from __future__ import annotations
 
+
 import argparse
+
+
 import atexit
+
+
 import ctypes
+
+
 import errno
+
+
 from contextlib import contextmanager
+
+
 from enum import Enum
+
+
 import hashlib
+
+
 import importlib.util
+
+
 import json
+
+
 import os
+
+
 from pathlib import Path
+
+
 from pathlib import PurePosixPath
+
+
 import re
+
+
 import shutil
+
+
 import shlex
+
+
 import signal
+
+
 import stat
+
+
 import struct
+
+
 import subprocess
+
+
 import sys
+
+
 import tempfile
+
+
 import time
+
+
 import tomllib
+
+
 from typing import NamedTuple
 
-M2_SURVIVAL_TEST = "actor_host::embedded_captured_unfold_tests::embedded_captured_children_and_capture_survive_failure_of_the_unfinished_parent_cell"
-M2_NOMINAL_JOIN_TEST = "actor_host::embedded_captured_unfold_tests::embedded_same_root_parked_nominal_a_joins_later_b_publication"
-M2_CHECKPOINT_RELEASE_TEST = "actor_host::embedded_checkpoint_release_tests::released_checkpoint_keeps_an_admitted_childs_hosted_context"
-M2_SELECTED_CODING_TEST = "actor_host::fresh_child_tests::scaffolded_selected_coding_child_preserves_workspace_input_and_effect_row"
-M2_SHUTDOWN_TEST = "actor_host::embedded_captured_unfold_tests::embedded_host_shutdown_after_child_failure_settles_active_calls"
-M2_COORDINATOR_TEST = "actor_host::embedded_captured_unfold_tests::embedded_coordinator_failure_after_child_failure_preserves_cleanup_proof"
-M2_TESTS = [
-    "actor_host::embedded_captured_unfold_tests::admitted_cell_late_type_error_has_no_effect_or_publication_on_retry",
-    "actor_host::embedded_captured_unfold_tests::embedded_captured_unfold_awaits_two_child_replies_before_parent_call_returns",
-    M2_SURVIVAL_TEST,
-    M2_NOMINAL_JOIN_TEST,
-    "actor_host::embedded_captured_unfold_tests::embedded_parked_captured_pipeline_cancellation_settles_invocation_owned_children",
-    M2_CHECKPOINT_RELEASE_TEST,
-    M2_SELECTED_CODING_TEST,
-    M2_SHUTDOWN_TEST,
-    M2_COORDINATOR_TEST,
-]
-UNIFIED_REGRESSION_TESTS = [
-    "actor_host::documentation_tests::published_reflect_example_preserves_boundary_results",
-    "actor_host::documentation_tests::published_human_form_example_handles_unbound_host",
-    "actor_host::embedded_policy::operation_settlement_tests::schema_argument_and_selected_tool_refusals_acknowledge_only_issued_operations",
-    "actor_host::embedded_policy::operation_settlement_tests::sealed_and_retired_mailboxes_keep_no_admission_acknowledgement",
-    "actor_host::embedded_policy::operation_settlement_tests::acknowledged_schema_refusal_then_native_close_cancels_only_the_successor_request",
-]
-SPECIALIST_ACCEPTANCE_TESTS = [
-    "actor_host::researcher_acceptance_tests::source_backed_web_researcher_settles_two_typed_requests",
-    "actor_host::researcher_acceptance_tests::dedicated_web_researcher_uses_the_same_injected_transport",
-    "actor_host::researcher_acceptance_tests::source_backed_reply_refuses_invalid_and_queued_domain_then_settles_once",
-    "actor_host::persona_file_tools_acceptance_tests::installed_file_tools_repair_a_draft_after_notebook_refusal_without_compilation",
-]
-M1_TESTS = ["actor_host::m1_host_tests::production_browser_executes_resident_haskell_retries_and_controls_root"]
-MODEL_CALL_POLICY_TESTS = [
-    "actor_host::cell_model::tests::typed_cell_model_selection_checks_actor_grants_before_provider_work",
-]
-PERSONA_RELEASE_CONTRACT_TESTS = [
-    "actor_host::operation_observation::tests::native_status_and_authenticated_gui_observe_the_same_operation_while_notebook_is_busy",
-    "actor_host::source_reload_tests::reloaded_choice_retains_a_file_read_continuation_across_cells",
-]
-RESPONSE_CONTINUATION_TESTS = [
-    "actor_host::embedded_service::restart_tests::driver_reopens_retained_final_without_provider_then_waits_for_explicit_input",
-    "actor_host::embedded_service::restart_tests::driver_retains_actor_after_eof_and_explicit_recovery_never_redispatches_admitted_call",
-    "actor_host::embedded_service::restart_tests::blocked_actor_can_be_retired_through_its_browser_owner_without_inference",
-]
-OUTER_RESTART_TESTS = [
-    "exomonad::production_restart_acceptance_tests::outer_host_stop_and_crash_restore_accepted_source_and_selected_account_without_replay",
-    "exomonad::production_restart_acceptance_tests::outer_host_rolls_split_binding_admission_forward_and_refuses_missing_issued_evidence",
-    "exomonad::production_restart_acceptance_tests::outer_host_before_launch_admission_is_nonrunnable_without_allocating_an_epoch",
-    "exomonad::production_restart_acceptance_tests::outer_host_uncertain_initializer_refuses_before_successor_without_replaying_effects",
-    "exomonad::production_restart_acceptance_tests::outer_host_pending_effect_after_crash_remains_blocked_without_replay",
-]
-PERSONA_STARTUP_TESTS = [
-    "actor_host::startup_persona_acceptance_tests::actual_persona_arrives_refreshes_and_retires_without_judgment",
-    "actor_host::startup_persona_acceptance_tests::persona_web_selection_retains_native_judgment_and_empty_control",
-    "actor_host::startup_persona_acceptance_tests::persona_with_shared_workspace_keeps_effects_and_later_cells_usable",
-    "actor_host::embedded_recovery_tests::production_persona_crash_preserves_edited_context_without_reinitialization",
-    "actor_host::coherent_reload_acceptance_tests::coherent_reload_replaces_the_notebook_and_prompts_without_rewriting_issued_work",
-    "actor_host::embedded_recovery_tests::production_coherent_reload_recovers_published_configuration_without_recapturing_draft",
-    "actor_host::embedded_recovery_tests::production_coherent_reload_recovery_refuses_corrupt_selected_installer",
-    "actor_host::coherent_reload_acceptance_tests::standard_reload_retains_complete_large_source_receipts_after_publication",
-    "actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_binding_without_trailing_units",
-    "actor_host::coherent_reload_acceptance_tests::reload_rejects_staged_declaration_without_trailing_units",
-    "actor_host::coherent_reload_acceptance_tests::reload_rejects_bound_result_without_trailing_units",
-    "actor_host::coherent_reload_acceptance_tests::bindingless_reload_rejects_trailing_effects_without_replaying_reload",
-    "actor_host::startup_context_acceptance_tests::released_root_startup_already_owns_its_source_generation",
-]
-HARNESS_PERFORMANCE_TESTS = [
-    "actor_host::context_transaction_acceptance_tests::harness_usecase_performance::production_harness_notebook_usecase_phases",
-]
-HARNESS_THREE_ACTOR_PERFORMANCE_TESTS = [
-    "actor_host::scripted_three_actor_performance::production_harness_three_actor_capture_phases",
-]
-M3_RECURSIVE_TESTS = [
-    "actor_host::scripted_recursive_acceptance::production_harness_recursive_captured_helper_and_typed_replies",
-    "actor_host::scripted_recursive_acceptance::production_harness_fresh_default_workspace_shell_and_typed_text_reply",
-    "actor_host::embedded_agent_spec_tests::accepted_reply_resumes_after_parked_notebook_and_provider_completion",
-]
-RESULT_DELIVERY_CASES = {
-    "actor_host::fresh_child_tests::fresh_context_child_owns_and_retires_its_machine": {
-        "placement": "distinct child and issuer sessions",
-        "input_path": "FreshCtx request with parent-declared nominal input",
-        "force_after_child_gone": [42],
-    },
-    "actor_host::fresh_child_tests::fresh_context_callable_reply_survives_retirement_and_request_forget": {
-        "placement": "distinct child and issuer sessions",
-        "input_path": "FreshCtx typed request with integer input 41",
-        "force_after_child_gone": [42, 42, 51, 42, 39],
-        "repeated_read": "await response followed by pollResponse",
-        "receipt_equality": ["execution", "worktree"],
-        "watch_after_request_and_watch_forget": [42, 141, 42, 31],
-        "stale_request_refused": True,
-    },
-    "actor_host::fresh_child_tests::fresh_context_inherited_response_preserves_value_and_watch_custody": {
-        "placement": "issuer, producer and observer have distinct sessions",
-        "input_path": "pending Request supplied as genuine FreshCtx observer input",
-        "force_after_child_gone": "saved scalar and callable projections after producer retirement",
-        "cleanup_owner_transfer": True,
-        "returned_pending_handle": True,
-        "watch_forget": True,
-        "receipt_equality": ["execution", "worktree"],
-    },
-    "actor_host::custody_tests::inherited_response_late_fill_and_release_preserve_extracted_value": {
-        "placement": "issuer, producer and captured observer share one actual session",
-        "input_path": "captured pending Request; same custody history as dedicated control",
-        "force_after_child_retirement": "saved scalar and callable projections",
-        "cleanup_owner_transfer": True,
-        "returned_pending_handle": True,
-        "watch_forget": True,
-        "receipt_equality": ["execution", "worktree"],
-    },
-    "actor_host::fresh_child_tests::fresh_context_typed_exit_retains_callable_value": {
-        "placement": "issuer and typed actor have distinct sessions",
-        "input_path": "Selected empty effect row typed actor with scalar and callable state",
-        "actor_completed": True,
-        "force_after_child_gone": [41, 42, 51, 41, 39],
-        "repeated_read": "awaitExit followed by pollExit",
-    },
-    "actor_host::fresh_child_tests::fresh_context_source_reads_actual_progress_and_result_before_typed_exit": {
-        "placement": "captured producer shares issuer session; collector has a distinct session",
-        "input_path": "real progressSource and settlementSource publications",
-        "forced_source_values": [13, 30, -7, -1, 42],
-        "force_after_child_gone": "collector typed exit state",
-    },
-}
+
 HARNESS_PERFORMANCE_REPORTER = "scripts/harness-usecase-perf-report.py"
-PREPARED_CHILD_TESTS = [
-    "actor_host::prepared_runtime_acceptance::production_prepared_toolset_twenty_children_execute_original_native_probe",
-    "actor_host::scaffold_admission_tests::prepared_scaffolded_agent_spec_and_context_fork_execute_originals",
-]
-DESCRIPTOR = "share/exomonad/qualification.json"
-QUALIFICATION_SCHEMA = 5
-PRODUCTION_ENTRY_SCHEMA = 4
-BROWSER_DRIVER_ROOT = "share/exomonad/browser-driver"
-BROWSER_DRIVER_TARGET = "//build/testing/browser:driver_bundle"
-BROWSER_DRIVER_SOURCES = {
-    "driver.mjs": "build/testing/browser/driver.mjs",
-    "package.json": "nix/browser-test/package.json",
-    "package-lock.json": "nix/browser-test/package-lock.json",
-}
+
+
 UNSET_ENVIRONMENT = (
+    "TIDEPOOL_TOOLCHAIN_STAMP", "TIDEPOOL_TOOLCHAIN_HANDSHAKE", "TIDEPOOL_CONFIG_DIR",
     "TIDEPOOL_CACHE_DIR", "TIDEPOOL_COMPILE_CACHE_DIR", "TIDEPOOL_BUILD_PRODUCTS_DIR",
     "TIDEPOOL_EXTRACT_DAEMON_SOCKET", "TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT", "TIDEPOOL_COMPILER_MODULES",
     "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PID", "TIDEPOOL_EXTRACT_MEASUREMENT_DAEMON_PRODUCER",
@@ -181,191 +95,16 @@ UNSET_ENVIRONMENT = (
     "EXOMONAD_OFFLINE_RUSTC", "EXOMONAD_OFFLINE_CC",
     "EXOMONAD_EMBEDDED_ASSET_ROOT", "EXOMONAD_WORKSPACE_GITLINK", "EXOMONAD_WORKSPACE_GIT_BUNDLE", "EXOMONAD_NIX_BIN", "EXOMONAD_NIX_OFFLINE", "LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT", "TIDEPOOL_EXTRACT_NO_DAEMON",
 )
-ARTIFACT_TARGETS = {
-    "bin/exomonad-unwrapped": "//exomonad/host:exomonad",
-    "bin/exomonad-view-helper": "//exomonad/host:exomonad-view-helper",
-    "bin/tidepool-extract": "//tidepool/extract-cmd:tidepool-extract",
-    "bin/tidepool-extract-bin": "//bridge/haskell:tidepool_extract_bin",
-    "bin/tidepool-tests": "//exomonad/host:exomonad_host_unit_tests",
-}
+
+
 OFFLINE_COMPILERS = ("EXOMONAD_OFFLINE_RUSTC", "EXOMONAD_OFFLINE_CC")
-EXTERNAL_INPUTS = {*OFFLINE_COMPILERS, "TIDEPOOL_GHC_LIBDIR", "TIDEPOOL_BROWSER_NODE", "PLAYWRIGHT_BROWSERS_PATH", "runtime_tools"}
-BUILD_CONTRACT_FIELDS = ("profile", "feature_profile", "stdlib_mode", "startup_mode", "source_inputs", "source_inputs_sha256", "artifacts", "browser_driver", "recipe_workspace", "offline_compilers")
-CATALOG_SOURCE_METADATA = "catalog-sources.json"
-CATALOG_SOURCE_ROOTS = {"effects": "effects", "stdlib": "lib", "actors": "actors", "jev": "jev/core"}
-RETAINED_CATALOG_SOURCES = "share/exomonad/retained-catalog-sources.json"
-NATIVE_CATALOG_BUILD = "native-catalog-build.json"
-NATIVE_ROOT_ENTRY_BUILD = "native-root-entry-build.json"
-NATIVE_SOURCE_ROLES = ["stable_effects", "stdlib", "actors", "jev"]
-ROOT_ENTRY_SOURCE = "TidepoolPreparedDriver.hs"
-ROOT_ENTRY_SOURCE_OWNER = "//tidepool/runtime:tidepool-entry-source"
-ROOT_ENTRY_GENERATOR_SOURCE = "tidepool/runtime/src/bin/tidepool-entry-source.rs"
-BUILTIN_ENTRY_SOURCES = {
-    "workbench": ("TidepoolPreparedWorkbench.hs", "installDefaultWorkbench"),
-    "async_workbench": ("TidepoolPreparedAsyncWorkbench.hs", "installDefaultAsyncWorkbench"),
-}
-CATALOG_TEST = "actor_host::packaged_catalog_tests::packaged_cohort_executes_and_displays_without_build_inputs"
+
+
 REQUIRED_RUNTIME_EXECUTABLES = (
     "bash", "python3", "dirname", "git", "bwrap", "tmux", "systemd-run", "systemctl", "nix", "nix-store",
     "rg", "find", "sed",
 )
 
-def programs(root: Path) -> dict:
-    return {"libtest": str(root / "bin/tidepool-tests"),
-            "runner": str(root / "share/exomonad/isolated-libtest.py"),
-            "harness_perf_reporter": str(root / "share/exomonad/harness-usecase-perf-report.py"),
-            "host": str(root / "bin/exomonad"), "host_elf": str(root / "bin/exomonad-unwrapped")}
-
-def cohorts() -> dict:
-    return {"m2": {"tests": M2_TESTS, "expected_count": len(M2_TESTS), "ignored": False, "timeout": 600,
-                   "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
-                   "case_timeouts": {M2_SURVIVAL_TEST: 900, M2_NOMINAL_JOIN_TEST: 900,
-                                     M2_CHECKPOINT_RELEASE_TEST: 900,
-                                     M2_SELECTED_CODING_TEST: 900}},
-            "persona-specialists": {
-                "tests": SPECIALIST_ACCEPTANCE_TESTS, "expected_count": len(SPECIALIST_ACCEPTANCE_TESTS),
-                "ignored": False, "timeout": 900, "compiler_mode": "owned-resident",
-                "max_jobs": 1, "retain_artifacts": True, "require_confirmed_cleanup": True,
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY",
-                                         "EXOMONAD_EMBEDDED_ASSET_ROOT", "TIDEPOOL_TEST_FIXTURE_ROOT"]},
-            "unified-regressions": {"tests": UNIFIED_REGRESSION_TESTS,
-                                    "expected_count": len(UNIFIED_REGRESSION_TESTS),
-                                    "ignored": False, "timeout": 600,
-                                    "compiler_mode": "owned-resident", "require_confirmed_cleanup": True},
-            "m1": {"tests": M1_TESTS, "expected_count": 1, "ignored": True, "timeout": 900,
-                   "compiler_mode": "owned-resident", "require_confirmed_cleanup": True},
-            "response-continuation": {
-                "tests": RESPONSE_CONTINUATION_TESTS, "expected_count": len(RESPONSE_CONTINUATION_TESTS),
-                "ignored": False, "timeout": 900, "compiler_mode": "owned-resident",
-                "max_jobs": 2, "retain_artifacts": True, "require_confirmed_cleanup": True,
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY",
-                                         "EXOMONAD_EMBEDDED_ASSET_ROOT", "TIDEPOOL_TEST_FIXTURE_ROOT"]},
-            "outer-restart": {
-                "tests": OUTER_RESTART_TESTS, "expected_count": len(OUTER_RESTART_TESTS),
-                "ignored": True, "timeout": 1200, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
-                "max_jobs": 2, "retain_artifacts": True,
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY",
-                                         "EXOMONAD_EMBEDDED_ASSET_ROOT", "TIDEPOOL_TEST_FIXTURE_ROOT"]},
-            "result-delivery": {
-                "tests": list(RESULT_DELIVERY_CASES), "expected_count": len(RESULT_DELIVERY_CASES),
-                "ignored": False, "timeout": 1200, "compiler_mode": "owned-resident",
-                "max_jobs": 2, "retain_artifacts": True, "require_confirmed_cleanup": True,
-                "mode": "model_free_resident_cluster", "case_premises": RESULT_DELIVERY_CASES},
-            "prepared-child": {"tests": PREPARED_CHILD_TESTS, "expected_count": len(PREPARED_CHILD_TESTS),
-                               "ignored": True, "timeout": 1800,
-                               "compiler_mode": "owned-resident", "require_confirmed_cleanup": True, "max_jobs": 1},
-            "prepared-child-smoke": {
-                "tests": ["actor_host::prepared_runtime_acceptance::production_prepared_toolset_one_child_executes_original_native_probe"],
-                "expected_count": 1, "ignored": True, "timeout": 1800,
-                "compiler_mode": "owned-resident", "require_confirmed_cleanup": True, "max_jobs": 1,
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY"]},
-            "builtin-startup": {
-                "tests": ["actor_host::prepared_runtime_acceptance::production_builtin_toolset_immediate_and_durable_launches_are_fresh"],
-                "expected_count": 1, "ignored": True, "timeout": 1800,
-                "compiler_mode": "owned-resident", "require_confirmed_cleanup": True, "max_jobs": 1,
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY", "TIDEPOOL_PREPARED_BUILTIN_ENTRIES"]},
-            "persona-startup": {
-                "tests": PERSONA_STARTUP_TESTS, "expected_count": len(PERSONA_STARTUP_TESTS),
-                "ignored": False, "timeout": 1800, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
-                "max_jobs": 1, "retain_artifacts": True,
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY",
-                                         "EXOMONAD_EMBEDDED_ASSET_ROOT", "TIDEPOOL_TEST_FIXTURE_ROOT"]},
-            "model-call-policy": {
-                "tests": MODEL_CALL_POLICY_TESTS,
-                "expected_count": len(MODEL_CALL_POLICY_TESTS),
-                "ignored": False, "timeout": 900, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
-                "max_jobs": 1, "retain_artifacts": True},
-            "persona-release-contracts": {
-                "tests": PERSONA_RELEASE_CONTRACT_TESTS,
-                "expected_count": len(PERSONA_RELEASE_CONTRACT_TESTS),
-                "ignored": False, "timeout": 900, "compiler_mode": "owned-resident",
-                "max_jobs": 1, "retain_artifacts": True, "require_confirmed_cleanup": True,
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY",
-                                         "EXOMONAD_EMBEDDED_ASSET_ROOT", "TIDEPOOL_TEST_FIXTURE_ROOT"]},
-            "harness-performance": {"tests": HARNESS_PERFORMANCE_TESTS, "expected_count": 1,
-                                    "ignored": True, "timeout": 1800,
-                                    "compiler_mode": "owned-resident", "require_confirmed_cleanup": True, "max_jobs": 1,
-                                    "retain_artifacts": True,
-                                    "measurement_reporter": HARNESS_PERFORMANCE_REPORTER,
-                                    "workload_cohort": "harness-eight-phase",
-                                    "required_stdlib_mode": "catalog-backed",
-                                    "required_startup_mode": "prepared",
-                                    "required_environment": ["TIDEPOOL_COMPILER_MODULES",
-                                                             "TIDEPOOL_PREPARED_ROOT_ENTRY"]},
-            "harness-performance-three-actor": {
-                "tests": HARNESS_THREE_ACTOR_PERFORMANCE_TESTS, "expected_count": 1,
-                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
-                "max_jobs": 1, "retain_artifacts": True,
-                "measurement_reporter": HARNESS_PERFORMANCE_REPORTER,
-                "workload_cohort": "three-actor-capture",
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY"]},
-            "harness-performance-repeat-launch": {
-                "tests": ["actor_host::context_transaction_acceptance_tests::harness_usecase_performance::production_harness_prepare_once_repeated_launch"], "expected_count": 1,
-                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
-                "max_jobs": 1, "retain_artifacts": True,
-                "measurement_reporter": HARNESS_PERFORMANCE_REPORTER, "workload_cohort": "prepare-once-repeated-launch",
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY", "TIDEPOOL_PREPARED_BUILTIN_ENTRIES"]},
-            "harness-performance-notebook-reuse": {
-                "tests": ["actor_host::context_transaction_acceptance_tests::harness_usecase_performance::production_harness_notebook_a_a_b_a"], "expected_count": 1,
-                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
-                "max_jobs": 1, "retain_artifacts": True,
-                "measurement_reporter": HARNESS_PERFORMANCE_REPORTER, "workload_cohort": "notebook-a-a-b-a",
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_workspace_route": "prepared-workspace",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY", "TIDEPOOL_PREPARED_BUILTIN_ENTRIES"]},
-            "harness-performance-persona": {
-                "tests": ["actor_host::context_transaction_acceptance_tests::harness_usecase_performance::production_harness_persona_workbench_history"], "expected_count": 1,
-                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
-                "max_jobs": 1, "retain_artifacts": True,
-                "measurement_reporter": HARNESS_PERFORMANCE_REPORTER, "workload_cohort": "persona-workbench",
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_workspace_route": "prepared-workspace",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY", "TIDEPOOL_PREPARED_BUILTIN_ENTRIES"]},
-            "harness-performance-concurrent-children": {
-                "tests": ["actor_host::scripted_three_actor_performance::production_harness_two_children_execute_concurrently"], "expected_count": 1,
-                "ignored": True, "timeout": 2400, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
-                "max_jobs": 1, "retain_artifacts": True,
-                "measurement_reporter": HARNESS_PERFORMANCE_REPORTER, "workload_cohort": "two-children-concurrent",
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY", "TIDEPOOL_PREPARED_BUILTIN_ENTRIES"]},
-            "deepseek-offline-hosted": {
-                "tests": ["actor_host::deepseek_offline_acceptance::hosted_deepseek_edits_tests_and_joins_two_workers"],
-                "expected_count": 1, "ignored": True, "timeout": 1800,
-                "compiler_mode": "owned-resident", "max_jobs": 1,
-                "minimum_compiler_workers": 2,
-                "required_foreground_jobs": 1, "required_preparation_jobs": 1,
-                "retain_artifacts": True, "require_confirmed_cleanup": True,
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY",
-                                         "EXOMONAD_EMBEDDED_ASSET_ROOT", "TIDEPOOL_TEST_FIXTURE_ROOT",
-                                         *OFFLINE_COMPILERS]},
-            "m3-recursive": {
-                "tests": M3_RECURSIVE_TESTS, "expected_count": len(M3_RECURSIVE_TESTS),
-                "ignored": True, "timeout": 1800, "compiler_mode": "owned-resident", "require_confirmed_cleanup": True,
-                "max_jobs": 1, "retain_artifacts": True,
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY"]},
-            "skill-workflow": {
-                "tests": [
-                    "actor_host::documentation_tests::actor_reuse_skill_recipe_retains_typed_request_history",
-                    "actor_host::documentation_tests::routing_skill_recipe_executes_the_published_record_join",
-                    "actor_host::documentation_tests::notebook_forms_skill_recipe_executes_published_authoring_forms",
-                    "actor_host::documentation_tests::jev_skill_recipe_executes_the_published_packets",
-                ],
-                "expected_count": 4, "ignored": False, "timeout": 1800,
-                "compiler_mode": "owned-resident", "require_confirmed_cleanup": True, "max_jobs": 1,
-                "retain_artifacts": True,
-                "required_stdlib_mode": "catalog-backed", "required_startup_mode": "prepared",
-                "required_environment": ["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY"]}}
 
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -374,9 +113,11 @@ def sha256(path: Path) -> str:
             digest.update(block)
     return digest.hexdigest()
 
+
 def write_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
 
 def write_private_json(path: Path, value: dict) -> None:
     """Atomically publish one owner receipt readable only by its Unix owner."""
@@ -428,6 +169,7 @@ def _sync_directory(path: Path) -> None:
     finally:
         os.close(descriptor)
 
+
 def process_start_identity(pid: int) -> dict:
     """Bind a local PID to this boot and its kernel start-time tick."""
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -437,6 +179,7 @@ def process_start_identity(pid: int) -> dict:
         "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
         "start_time_ticks": int(fields[19]),
     }
+
 
 def cancel_qualification(receipt_path: Path) -> str:
     """Signal only the qualification owner bound by this private receipt."""
@@ -490,6 +233,7 @@ def cancel_qualification(receipt_path: Path) -> str:
         return "signal_sent"
     finally:
         os.close(pidfd)
+
 
 def _forward_runner_signal(process, identity: dict | None, signum: int) -> str:
     if process.poll() is not None:
@@ -600,6 +344,7 @@ def qualification_signal_owner():
         yield owner
     finally:
         _release_qualification_signal_owner(owner)
+
 
 def run_owned_qualification_runner(command: list[str], environment: dict, stdout, stderr,
                                    receipt_path: Path, descriptor_path: Path,
@@ -759,6 +504,7 @@ def _run_owned_qualification_runner(command: list[str], environment: dict, stdou
             raise error from BaseExceptionGroup("qualification receipt secondary failures", secondary)
         raise
 
+
 def inventory(root: Path, excluded=()) -> dict:
     """Bind copied bytes and declared immutable closure references, including modes."""
     entries = {}
@@ -783,37 +529,16 @@ def inventory(root: Path, excluded=()) -> dict:
         entries[relative] = item
     return entries
 
+
 def digest_inventory(entries: dict) -> str:
     return hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
 
 def nix_path(path: Path) -> Path:
     resolved = path.resolve(strict=True)
     if not str(resolved).startswith("/nix/store/"):
         raise ValueError(f"toolchain inputs must be declared immutable Nix paths: {path}")
     return resolved
-
-
-def offline_compilers(selection: dict) -> dict:
-    """Exact declared executables; NAR identity and retention belong to the closure owner."""
-    if not isinstance(selection, dict) or set(selection) != set(OFFLINE_COMPILERS):
-        raise ValueError("offline qualification requires both declared compiler executables")
-    result = {}
-    for name, value in selection.items():
-        if not isinstance(value, str) or not Path(value).is_absolute():
-            raise ValueError(f"offline compiler must be an absolute executable: {name}")
-        selected = nix_path(Path(value))
-        if not selected.is_file() or not os.access(selected, os.X_OK):
-            raise ValueError(f"offline compiler is not executable: {name}")
-        result[name] = str(selected)
-    return result
-
-
-def browser_node_executable(path: Path) -> Path:
-    """The browser process executes Node; its driver script is a data argument."""
-    selected = nix_path(path)
-    if not selected.is_file() or not os.access(selected, os.X_OK):
-        raise ValueError(f"browser Node is not an executable file: {selected}")
-    return selected
 
 
 def native_runtime_tools(path: Path) -> Path:
@@ -826,8 +551,10 @@ def native_runtime_tools(path: Path) -> Path:
         nix_path(executable)
     return tools
 
+
 def store_root(path: Path) -> Path:
     return Path(*nix_path(path).parts[:4])
+
 
 _package_child_libc = None
 
@@ -898,9 +625,15 @@ def nix_metadata(tools: Path, roots: list[str]) -> dict:
         raise ValueError("declared Nix closure lacks complete SHA-256 NAR evidence")
     return {"roots": roots, "closure": closure, "nar_hashes": dict(zip(closure, hashes))}
 
+
 def pin_nix_closure(root: Path, tools: Path, selected: list[Path]) -> tuple[dict, list[dict]]:
     roots = sorted({str(owner) for path in selected for owner in _package_nix_roots(path)})
     pinned = []
+    plan = root / "share/exomonad/closure-retention.json"
+    retention = {"schema": 1, "kind": "native-runtime-root-retention", "status": "acquiring",
+                 "roots": [{"path": str(root / "share/exomonad/gc-roots" / hashlib.sha256(value.encode()).hexdigest()),
+                            "store_path": value, "status": "planned"} for value in roots]}
+    write_private_json(plan, retention)
     for selected_root in roots:
         target = root / "share/exomonad/gc-roots" / hashlib.sha256(selected_root.encode()).hexdigest()
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -909,14 +642,23 @@ def pin_nix_closure(root: Path, tools: Path, selected: list[Path]) -> tuple[dict
         if not _package_root_present({"path": str(target), "store_path": selected_root}):
             raise ValueError(f"Nix did not retain the requested deployment root: {target}")
         pinned.append({"path": str(target), "store_path": selected_root, "command": command, "exit_code": 0})
+        next(item for item in retention["roots"] if item["store_path"] == selected_root)["status"] = "registered"
+        write_private_json(plan, retention)
     verify_registered_gc_roots(tools, pinned)
+    retention["status"] = "retained"
+    write_private_json(plan, retention)
     return nix_metadata(tools, roots), pinned
 
 
-# These are bounded service-control messages, not a package database format.
 PACKAGE_PROFILE_LIMIT = 16 * 1024 * 1024
+
+
 PACKAGE_PROFILE_DOMAIN = b"Tidepool GHC supported package profile v2\0"
+
+
 PACKAGE_SOURCE_DOMAIN = b"Tidepool compiler service package source v1\0"
+
+
 PACKAGE_ROOTED_ENVIRONMENT = (
     "TIDEPOOL_COMPILER_PACKAGE_PROFILE", "TIDEPOOL_COMPILER_PACKAGE_PROFILE_SHA256",
     "TIDEPOOL_COMPILER_SERVICE_EPOCH", "TIDEPOOL_COMPILER_PACKAGE_SOURCE_ID",
@@ -1148,14 +890,11 @@ def declare_compiler_service_source(args) -> Path:
         "nix_closure": closure, "acquisition_roots": sorted({*roots, provider_guard, profile_store}),
         "nar_serialized_bytes": _package_nar_bytes(tools, closure["closure"]),
     }
-    frozen_descriptor = getattr(args, "frozen_descriptor", None)
-    record["declaration"] = ({"kind": "frozen-native-bundle", "descriptor": str(frozen_descriptor),
-                              "source_oid": args.source_oid, "build_contract_sha256": args.build_contract_sha256}
-                             if frozen_descriptor is not None else {"kind": "declared-native-configuration"})
+    record["declaration"] = {"kind": "declared-native-configuration"}
     record["source_id"] = _package_source_id(record)
     record_path = output / "compiler-service-source.json"
     write_json(record_path, record)
-    configuration = (b"TPSCF002" + bytes([int(frozen_descriptor is not None)]) + _package_frame(record["python_path"])
+    configuration = (b"TPSCF002" + bytes([0]) + _package_frame(record["python_path"])
                      + bytes.fromhex(record["python_sha256"])
                      + _package_frame(str(provider)) + bytes.fromhex(record["provider_sha256"])
                      + _package_frame(str(record_path))
@@ -1206,19 +945,7 @@ def _verify_package_source_record(args) -> tuple[dict, Path]:
             or _package_source_id(record) != args.source_id):
         raise ValueError("compiler package source association mismatch")
     declaration = record.get("declaration")
-    if declaration == {"kind": "declared-native-configuration"}:
-        pass
-    elif isinstance(declaration, dict) and declaration.get("kind") == "frozen-native-bundle":
-        descriptor_path = Path(declaration["descriptor"])
-        descriptor = verify(descriptor_path)
-        if (descriptor.get("compiler_service_source") != {
-                "record_path": str(record_path), "record_sha256": args.record_sha256,
-                "source_id": args.source_id, "profile_id": args.profile_id,
-                "launch_configuration_sha256": descriptor["environment"]["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256"]}
-                or descriptor["source_oid"] != declaration["source_oid"]
-                or sha256(Path(descriptor["bundle_root"]) / "share/exomonad/native-build-contract.json") != declaration["build_contract_sha256"]):
-            raise ValueError("frozen descriptor does not own the configured compiler package source")
-    else:
+    if declaration != {"kind": "declared-native-configuration"}:
         raise ValueError("unsupported compiler package source declaration")
     for path_key, seal_key in (("frontend_path", "frontend_sha256"), ("worker_path", "worker_sha256"),
                                ("provider_path", "provider_sha256"), ("profile_path", "profile_sha256")):
@@ -1598,175 +1325,6 @@ def release_compiler_service_source(args) -> Path:
         raise
     return settlement
 
-def catalog_source_inventory(root: Path) -> dict:
-    """Retained source names are original evidence, so aliases are forbidden."""
-    if root != root.resolve(strict=True):
-        raise ValueError("catalog sources require their canonical original path")
-    entries = inventory(root)
-    if any(item["kind"] == "symlink" for item in entries.values()):
-        raise ValueError("catalog sources must be regular files without aliases")
-    return entries
-
-def catalog_source_metadata(root: Path) -> dict:
-    metadata = json.loads((root / CATALOG_SOURCE_METADATA).read_text())
-    if (not isinstance(metadata, dict)
-            or set(metadata) != {"schema", "kind", "components", "modules", "roots", "probe", "targets", "root_entry", "builtin_entries"}
-            or metadata["schema"] != 2 or metadata["kind"] != "native-catalog-source-snapshot"
-            or metadata["roots"] != CATALOG_SOURCE_ROOTS
-            or metadata["probe"] != "TidepoolCatalog.hs" or metadata["targets"] != ["catalogSentinel"]
-            or not isinstance(metadata["components"], list) or not metadata["components"]
-            or any(not isinstance(component, str) or not component for component in metadata["components"])
-            or metadata["components"] != sorted(set(metadata["components"]))
-            or not isinstance(metadata["modules"], dict) or not metadata["modules"]):
-        raise ValueError("invalid native catalog source metadata")
-    for module, relative in metadata["modules"].items():
-        if not isinstance(module, str) or re.fullmatch(r"[A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*", module) is None:
-            raise ValueError("invalid catalog module name")
-        if not isinstance(relative, str):
-            raise ValueError("invalid catalog module path")
-        path = Path(relative)
-        owners = [Path(relative_root) for relative_root in CATALOG_SOURCE_ROOTS.values()
-                  if path.is_relative_to(relative_root)]
-        module_path = Path(*module.split(".")).with_suffix(".hs")
-        if (path.is_absolute() or len(owners) != 1
-                or path.relative_to(owners[0]) != module_path
-                or not (root / path).is_file()):
-            raise ValueError(f"catalog module lacks its declared original source: {module}")
-    for relative in CATALOG_SOURCE_ROOTS.values():
-        if not (root / relative).is_dir():
-            raise ValueError(f"missing catalog source role: {relative}")
-    if (root / metadata["probe"]).read_text() != catalog_probe(metadata["modules"]):
-        raise ValueError("catalog probe differs from its declared module cohort")
-    if metadata["root_entry"] != root_entry_source_record(root):
-        raise ValueError("root entry differs from its declared generated source bytes")
-    if metadata["builtin_entries"] != builtin_entry_source_records(root):
-        raise ValueError("built-in entries differ from their declared named source bytes")
-    return metadata
-
-
-def root_entry_source_record(root: Path) -> dict:
-    return {"path": ROOT_ENTRY_SOURCE, "producer_target": ROOT_ENTRY_SOURCE_OWNER,
-            "generator_source": ROOT_ENTRY_GENERATOR_SOURCE,
-            "module": "TidepoolPreparedDriver",
-            "entry": "Tidepool.Actors.Internal.ExomonadDriver.rootDriver",
-            "effects": "Tidepool.Actors.Internal.ExomonadDriver.RootEffects",
-            "sha256": sha256(root / ROOT_ENTRY_SOURCE)}
-
-def builtin_entry_source_records(root: Path) -> dict:
-    return {name: {"path": path, "producer_target": ROOT_ENTRY_SOURCE_OWNER,
-                   "generator_source": ROOT_ENTRY_GENERATOR_SOURCE,
-                   "module": Path(path).stem, "entry": "Tidepool.Actors.Workbench." + entry,
-                   "effects": "Tidepool.Actors.Workbench.BuiltinDispatcherEffects",
-                   "sha256": sha256(root / path)}
-            for name, (path, entry) in BUILTIN_ENTRY_SOURCES.items()}
-
-def catalog_probe(modules: dict) -> str:
-    return ("module TidepoolCatalog where\n"
-            + "".join(f"import {module} ()\n" for module in sorted(modules))
-            + "catalogSentinel :: Int\ncatalogSentinel = 0\n")
-
-def snapshot_catalog_sources(args) -> None:
-    """Buck owns the source projection and generators; qualification owns bytes."""
-    cohort = json.loads(args.cohort.read_text())
-    if (not isinstance(cohort, dict) or set(cohort) != {"components", "modules"}
-            or not isinstance(cohort["modules"], dict)):
-        raise ValueError("invalid metadata-derived catalog cohort")
-    root = args.output.absolute()
-    root.mkdir(parents=True, exist_ok=False)
-    for relative in ("lib", "actors"):
-        shutil.copytree(args.sources / relative, root / relative, symlinks=False)
-    shutil.copytree(args.jev_sources / "core", root / "jev/core", symlinks=False)
-    (root / "effects").mkdir()
-    for relative in cohort["modules"].values():
-        if not isinstance(relative, str):
-            raise ValueError("invalid catalog module source path")
-        path = Path(relative)
-        if path.is_absolute() or not path.parts or any(part in (".", "..") for part in path.parts):
-            raise ValueError("invalid catalog module source path")
-        if path.parts[0] == "effects":
-            destination = root / path
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(args.effects.joinpath(*path.parts[1:]), destination)
-    (root / "TidepoolCatalog.hs").write_text(catalog_probe(cohort["modules"]))
-    shutil.copyfile(args.root_entry_source, root / ROOT_ENTRY_SOURCE)
-    for name, (path, _) in BUILTIN_ENTRY_SOURCES.items():
-        shutil.copyfile(getattr(args, name + "_entry_source"), root / path)
-    write_json(root / CATALOG_SOURCE_METADATA, {
-        "schema": 2, "kind": "native-catalog-source-snapshot", **cohort,
-        "roots": CATALOG_SOURCE_ROOTS, "probe": "TidepoolCatalog.hs", "targets": ["catalogSentinel"],
-        "root_entry": root_entry_source_record(root),
-        "builtin_entries": builtin_entry_source_records(root),
-    })
-    # NAR identity ignores timestamps. Fixed names and modes make the original
-    # retained path stable across actions and runs with the same complete bytes.
-    for path in root.rglob("*"):
-        path.chmod(0o755 if path.is_dir() else 0o644)
-    catalog_source_metadata(root)
-    catalog_source_inventory(root)
-
-def retain_catalog_sources(args) -> Path:
-    source = args.snapshot.resolve(strict=True)
-    catalog_source_metadata(source)
-    expected = catalog_source_inventory(source)
-    destination = args.output.absolute()
-    if destination != destination.resolve():
-        raise ValueError("source retention requires a canonical output path")
-    destination.mkdir(parents=True, exist_ok=False)
-    tools = nix_path(args.runtime_tools)
-    # The basename is fixed because it participates in the original store path.
-    with tempfile.TemporaryDirectory(prefix="native-catalog-", dir=destination) as temporary:
-        staged = Path(temporary) / "tidepool-catalog-sources"
-        shutil.copytree(source, staged, symlinks=False)
-        if catalog_source_inventory(staged) != expected:
-            raise ValueError("catalog snapshot changed during retention")
-        retained = Path(subprocess.check_output(
-            [str(tools / "bin/nix-store"), "--add", str(staged)], text=True, timeout=60).strip())
-    if retained != store_root(retained):
-        raise ValueError("source retention did not return one original store root")
-    subprocess.run([str(tools / "bin/nix-store"), "--verify-path", str(retained)],
-                   check=True, capture_output=True, timeout=60)
-    if catalog_source_inventory(retained) != expected:
-        raise ValueError("retained source bytes differ from the declared snapshot")
-    closure, gc_roots = pin_nix_closure(destination, tools, [retained])
-    record = destination / RETAINED_CATALOG_SOURCES
-    write_json(record, {
-        "schema": 1, "kind": "native-catalog-source-retention", "original_root": str(retained),
-        "inventory": expected, "inventory_sha256": digest_inventory(expected),
-        "nix_closure": closure, "gc_roots": gc_roots,
-    })
-    verify_retained_catalog_sources(record, source, tools)
-    return retained
-
-def verify_retained_catalog_sources(record: Path, snapshot: Path, tools: Path, *, record_origin: Path | None = None,
-                                    _registered_roots: _RegisteredGcRoots | None = None) -> Path:
-    """Return the original compiler root only after current retention checks."""
-    value = json.loads(record.read_text())
-    if (not isinstance(value, dict)
-            or set(value) != {"schema", "kind", "original_root", "inventory", "inventory_sha256", "nix_closure", "gc_roots"}
-            or value["schema"] != 1 or value["kind"] != "native-catalog-source-retention"):
-        raise ValueError("unsupported retained catalog sources")
-    original = Path(value["original_root"])
-    if original != store_root(original):
-        raise ValueError("retained catalog root moved or aliases another path")
-    catalog_source_metadata(original)
-    snapshot = snapshot.resolve(strict=True)
-    expected = catalog_source_inventory(snapshot)
-    original_inventory = expected if snapshot == original else catalog_source_inventory(original)
-    if (expected != value["inventory"] or digest_inventory(expected) != value["inventory_sha256"]
-            or original_inventory != expected):
-        raise ValueError("retained catalog sources differ from the declared action snapshot")
-    executable = str(tools / "bin/nix-store")
-    _package_subprocess([executable, "--verify-path", str(original)], check=True, capture_output=True, timeout=60)
-    if value["nix_closure"] != nix_metadata(tools, [str(original)]):
-        raise ValueError("retained catalog NAR registration changed")
-    pins = value["gc_roots"]
-    expected_pin = (record_origin or record).parent / "gc-roots" / hashlib.sha256(str(original).encode()).hexdigest()
-    if (len(pins) != 1 or pins[0]["path"] != str(expected_pin)
-            or pins[0]["store_path"] != str(original) or expected_pin.resolve(strict=True) != original):
-        raise ValueError("retained catalog source GC root is missing or changed")
-    verify_registered_gc_roots(tools, pins, _registered_roots)
-    return original
-
 
 class _RegisteredGcRoots:
     """One current collector observation shared only within a verification."""
@@ -1816,105 +1374,6 @@ def verify_registered_gc_roots(tools: Path, pins: list[dict],
     if not expected <= observation.pairs:
         raise ValueError("deployment Nix GC root is not registered")
 
-def native_catalog_selection(catalog: Path, original: Path) -> dict:
-    value = json.loads(catalog.read_text())
-    schema = value.get("schema") if isinstance(value, dict) else None
-    if type(schema) is not int or schema != 5:
-        raise ValueError(f"unsupported native catalog schema in {catalog}: expected 5, observed {schema!r}")
-    return native_source_selection(value.get("source_selection"), original)
-
-
-def native_source_selection(selection: dict, original: Path) -> dict:
-    if (not isinstance(selection, dict)
-            or set(selection) != {"snapshot_root", "roles", "source_files"}
-            or selection["snapshot_root"] != str(original)
-            or selection["roles"] != NATIVE_SOURCE_ROLES):
-        raise ValueError("native catalog does not select the retained ordered source roles")
-    files = selection["source_files"]
-    expected = [{"path": path, "sha256": item["sha256"]}
-                for path, item in sorted(catalog_source_inventory(original).items())
-                if item["kind"] == "file" and path.endswith((".hs", ".hs-boot", ".lhs", ".lhs-boot"))]
-    if (not isinstance(files, list)
-            or any(not isinstance(item, dict) or set(item) != {"path", "sha256"}
-                   or not isinstance(item["path"], str) or not isinstance(item["sha256"], str)
-                   or re.fullmatch(r"[0-9a-f]{64}", item["sha256"]) is None for item in files)
-            or files != expected):
-        raise ValueError("native catalog source selection lacks the complete source manifest")
-    return selection
-
-
-def native_catalog_products(root: Path, build_record: str = NATIVE_CATALOG_BUILD) -> dict:
-    entries = inventory(root, [build_record, "source-retention.json"])
-    if any(item["kind"] == "symlink" for item in entries.values()):
-        raise ValueError("native catalog products must be regular artifact bytes")
-    return entries
-
-
-def verify_native_catalog(root: Path, tools: Path, *, _registered_roots: _RegisteredGcRoots | None = None) -> dict:
-    shared = root / "share/exomonad"
-    contract = json.loads((shared / "native-build-contract.json").read_text())
-    catalog = shared / "catalog/catalog.json"
-    receipt = json.loads((shared / "catalog" / NATIVE_CATALOG_BUILD).read_text())
-    if (not isinstance(receipt, dict)
-            or set(receipt) != {"schema", "kind", "producer_target", "catalog_sha256", "source_selection", "source_inventory_sha256", "retention_record_origin", "product_inventory", "product_inventory_sha256"}
-            or receipt["schema"] != 1 or receipt["kind"] != "native-catalog-build"
-            or receipt["producer_target"] != "//tidepool/toolchain:tidepool-module-package"):
-        raise ValueError("unsupported native catalog build evidence")
-    record = shared / RETAINED_CATALOG_SOURCES.split("/")[-1]
-    # Before freezing the action's original retention record is selected; after
-    # freezing the bundle owns an independently registered collector root.
-    if record.exists():
-        origin = record
-    else:
-        record = shared / "catalog/source-retention.json"
-        origin = Path(receipt["retention_record_origin"])
-    retained = json.loads(record.read_text())
-    original = Path(retained["original_root"])
-    verify_retained_catalog_sources(record, original, tools, record_origin=origin,
-                                    _registered_roots=_registered_roots)
-    selection = native_catalog_selection(catalog, original)
-    products = native_catalog_products(catalog.parent)
-    products_digest = digest_inventory(products)
-    if receipt["product_inventory"] != products or receipt["product_inventory_sha256"] != products_digest:
-        raise ValueError("native catalog product inventory changed")
-    expected = {"catalog_sha256": sha256(catalog), "source_selection": selection,
-                "source_inventory_sha256": retained["inventory_sha256"],
-                "product_inventory_sha256": products_digest}
-    if contract.get("native_catalog") != expected or any(receipt.get(key) != value for key, value in expected.items()):
-        raise ValueError("native catalog differs from the owning build source selection")
-    return expected
-
-
-def transfer_catalog_retention(root: Path, contract: dict, gc_roots: list[dict], tools: Path) -> None:
-    original = Path(contract["native_catalog"]["source_selection"]["snapshot_root"])
-    retention = json.loads((root / "share/exomonad/catalog/source-retention.json").read_text())
-    retention["gc_roots"] = [item for item in gc_roots if item["store_path"] == str(original)]
-    write_json(root / RETAINED_CATALOG_SOURCES, retention)
-    verify_native_catalog(root, tools)
-
-
-class CatalogProducerOperation(Enum):
-    BUILD = "build"
-    INSPECT = "inspect"
-    ENTRY = "entry"
-
-
-def catalog_compiler_environment(args, tools: Path) -> dict:
-    service = args.compiler_service.resolve(strict=True)
-    configuration = service / "compiler-service-source.bin"
-    configuration_hash = sha256(configuration)
-    if (service / "compiler-service-source.sha256").read_text() != configuration_hash + "\n":
-        raise ValueError("declared compiler service configuration seal changed")
-    return {
-        "TIDEPOOL_EXTRACT": str(args.frontend.resolve(strict=True)),
-        "TIDEPOOL_EXTRACT_WORKER": str(args.worker.resolve(strict=True)),
-        "TIDEPOOL_COMPILER_DEPLOYMENT": str((service / "compiler-deployment.json").resolve(strict=True)),
-        "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": str(configuration),
-        "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256": configuration_hash,
-        "TIDEPOOL_GHC_LIBDIR": str(nix_path(args.ghc_libdir)),
-        "PATH": str(tools / "bin"),
-    }
-
 
 def _owned_service_report_codec():
     # The source runner and frozen runner package this exact companion module.
@@ -1934,537 +1393,6 @@ def read_owned_service_report(owner: Path) -> dict:
     return _owned_service_report_codec().read_owned_service_report(owner)
 
 
-def catalog_compiler_settlement(compiler_root: Path, return_code: int | None) -> dict:
-    """Only the process owner's schema-2 observation can confirm settlement."""
-    try:
-        report = read_owned_service_report(compiler_root)
-    except (OSError, ValueError, KeyError) as error:
-        return {"status": "unconfirmed", "producer_exit_code": None,
-                "invocation_result_consistent": None, "owned_service_error": str(error)}
-    code = report["action"]["exit_code"]
-    return {"status": "confirmed" if report["complete"] else "unconfirmed",
-            "producer_exit_code": code, "invocation_result_consistent": (code == return_code
-                if code is not None and return_code is not None else None), "owned_service": report}
-
-
-def invoke_retained_catalog_producer(args, operation: CatalogProducerOperation) -> Path:
-    """One source/retention/compiler boundary for production and inspection."""
-    if operation is CatalogProducerOperation.INSPECT and not 600 <= args.timeout <= 1800:
-        raise ValueError("inspection timeout must be between 600 and 1800 seconds")
-    tools = nix_path(args.runtime_tools)
-    original = verify_retained_catalog_sources(args.retention_record, args.snapshot, tools,
-                                                record_origin=args.retention_record_origin)
-    if args.source_root != original or catalog_source_inventory(args.declared_source_root.resolve(strict=True)) != catalog_source_inventory(original):
-        raise ValueError("configured catalog root differs from the complete declared source snapshot")
-    output = args.output.absolute()
-    if output != output.resolve() or output.exists():
-        raise ValueError("native catalog requires an absent canonical action output")
-    declared_environment = catalog_compiler_environment(args, tools)
-    environment = execution_environment({"environment": declared_environment})
-    entry_source = BUILTIN_ENTRY_SOURCES[args.entry_name][0] if getattr(args, "entry_name", None) else ROOT_ENTRY_SOURCE
-    probe, target = ((entry_source, "__prepared")
-                     if operation is CatalogProducerOperation.ENTRY else ("TidepoolCatalog.hs", "catalogSentinel"))
-    producer_command = [str(args.producer.resolve(strict=True)), operation.value, "--source", str(original / probe),
-               "--target", target, "--source-root", str(original), "--output-root", str(output)]
-    invocation_root = getattr(args, "invocation_output", None) or output.with_name(output.name + ".invocation")
-    invocation_root = invocation_root.absolute()
-    if (invocation_root != invocation_root.resolve() or invocation_root.exists()
-            or invocation_root == output or invocation_root.is_relative_to(output)
-            or output.is_relative_to(invocation_root)):
-        raise ValueError("native catalog requires separate absent canonical invocation evidence")
-    compiler_root = invocation_root / "compiler"
-    command = [declared_environment["TIDEPOOL_EXTRACT"], "--owned-daemon-run", str(compiler_root),
-               "--workers", "1", "--foreground-jobs", "1", "--preparation-jobs", "1", "--", *producer_command]
-    primary = None
-    secondary = []
-    retention_error = None
-    return_code = None
-    started = time.monotonic_ns()
-    invocation = {
-        "schema": 2, "kind": "native-catalog-producer", "operation": operation.value,
-        "command": command, "declared_environment": declared_environment,
-        "unset_environment": UNSET_ENVIRONMENT, "output_root": str(output),
-        "retention_record": str(args.retention_record),
-        "retention_record_origin": str(args.retention_record_origin),
-        "source_inventory_sha256": json.loads(args.retention_record.read_text())["inventory_sha256"],
-        "catalog_qualified": False, "completed": False,
-        "compiler_settlement": {"status": "unconfirmed"},
-    }
-    timeout = args.timeout if operation is CatalogProducerOperation.INSPECT else None
-    invocation_root.mkdir(parents=True, exist_ok=False, mode=0o700)
-    invocation.update(timeout_seconds=timeout, cwd=str(invocation_root), stdout=str(invocation_root / "stdout.log"),
-                      stderr=str(invocation_root / "stderr.log"))
-    write_json(invocation_root / "invocation.json", invocation)
-    try:
-        # The frontend owns service retirement. A forced stop may leave its
-        # package roots retained; only its complete records confirm settlement.
-        with (invocation_root / "stdout.log").open("wb") as stdout, (invocation_root / "stderr.log").open("wb") as stderr:
-            result = subprocess.run(command, env=environment, check=False,
-                                    stdout=stdout, stderr=stderr, timeout=timeout, cwd=invocation_root)
-        return_code = result.returncode
-        if return_code != 0:
-            primary = subprocess.CalledProcessError(return_code, command)
-    except BaseException as error:
-        primary = error
-    finally:
-        settlement = catalog_compiler_settlement(compiler_root, return_code)
-        if settlement["status"] != "confirmed":
-            secondary.append(ValueError(f"native catalog compiler settlement unconfirmed; retained evidence: {compiler_root}"))
-        if primary is None and settlement["invocation_result_consistent"] is not True:
-            secondary.append(ValueError(f"native catalog producer outcome unavailable or inconsistent; retained evidence: {compiler_root}"))
-        # A refusal or timeout does not waive custody of the consumed originals.
-        try:
-            verify_retained_catalog_sources(args.retention_record, args.snapshot, tools,
-                                           record_origin=args.retention_record_origin)
-        except BaseException as error:
-            retention_error = error
-            error.add_note("catalog source retention recheck failed")
-            secondary.append(error)
-        try:
-            write_json(invocation_root / "outcome.json", {
-                    **invocation, "invocation_exit_code": return_code,
-                    "producer_exit_code": settlement["producer_exit_code"],
-                    "invocation_result_consistent": settlement["invocation_result_consistent"],
-                    "timed_out": isinstance(primary, subprocess.TimeoutExpired),
-                    "invocation_error": str(primary) if primary is not None else None,
-                    "retention_recheck": {"passed": retention_error is None,
-                                          "error": str(retention_error) if retention_error is not None else None},
-                    "compiler_settlement": settlement,
-                    "completed": primary is None and not secondary,
-                    "elapsed_ns": time.monotonic_ns() - started,
-                })
-        except BaseException as error:
-            error.add_note("catalog invocation outcome publication failed")
-            secondary.append(error)
-    if primary is not None:
-        primary.add_note(f"catalog invocation diagnostics: {invocation_root}")
-        if secondary:
-            if primary.__cause__ is not None:
-                secondary.insert(0, primary.__cause__)
-            raise primary from BaseExceptionGroup("catalog invocation secondary failures", secondary)
-        raise primary
-    if secondary:
-        first, *later = secondary
-        if later:
-            if first.__cause__ is not None:
-                later.insert(0, first.__cause__)
-            raise first from BaseExceptionGroup("catalog invocation secondary failures", later)
-        raise first
-    return original
-
-
-def inspect_native_catalog(args) -> Path:
-    invoke_retained_catalog_producer(args, CatalogProducerOperation.INSPECT)
-    return (getattr(args, "invocation_output", None) or args.output.with_name(args.output.name + ".invocation")).absolute()
-
-
-def build_native_catalog(args) -> None:
-    original = invoke_retained_catalog_producer(args, CatalogProducerOperation.BUILD)
-    output = args.output.absolute()
-    selection = native_catalog_selection(output / "catalog.json", original)
-    retained = json.loads(args.retention_record.read_text())
-    shutil.copy2(args.retention_record, output / "source-retention.json")
-    products = native_catalog_products(output)
-    write_json(output / NATIVE_CATALOG_BUILD, {
-        "schema": 1, "kind": "native-catalog-build",
-        "producer_target": "//tidepool/toolchain:tidepool-module-package",
-        "catalog_sha256": sha256(output / "catalog.json"), "source_selection": selection,
-        "source_inventory_sha256": retained["inventory_sha256"],
-        "retention_record_origin": str(args.retention_record_origin),
-        "product_inventory": products, "product_inventory_sha256": digest_inventory(products),
-    })
-
-
-def root_entry_selection(entry: Path, original: Path, source_name: str = ROOT_ENTRY_SOURCE) -> dict:
-    manifest = json.loads(entry.read_text())
-    if (not isinstance(manifest, dict)
-            or manifest.get("schema") != PRODUCTION_ENTRY_SCHEMA or manifest.get("purpose") != "original_source"
-            or manifest.get("target") != "__prepared"
-            or manifest.get("source") != str(original / source_name)):
-        raise ValueError("root entry does not retain the declared original settled driver")
-    if "dependencies" not in manifest or manifest["dependencies"] is not None:
-        raise ValueError("native root entry requires explicit standalone dependency ownership")
-    sources = manifest.get("sources")
-    if not isinstance(sources, dict) or set(sources) != {"kind", "selection"} or sources["kind"] != "native_catalog":
-        raise ValueError("root entry requires the retained native source selection")
-    return native_source_selection(sources["selection"], original)
-
-
-def build_native_root_entry(args) -> None:
-    original = invoke_retained_catalog_producer(args, CatalogProducerOperation.ENTRY)
-    output = args.output.absolute()
-    source_name = BUILTIN_ENTRY_SOURCES[args.entry_name][0] if getattr(args, "entry_name", None) else ROOT_ENTRY_SOURCE
-    selection = root_entry_selection(output / "entry.json", original, source_name)
-    retained = json.loads(args.retention_record.read_text())
-    shutil.copy2(args.retention_record, output / "source-retention.json")
-    products = native_catalog_products(output, NATIVE_ROOT_ENTRY_BUILD)
-    write_json(output / NATIVE_ROOT_ENTRY_BUILD, {
-        "schema": 1, "kind": "native-root-entry-build",
-        "producer_target": "//tidepool/toolchain:tidepool-module-package",
-        "manifest_sha256": sha256(output / "entry.json"), "source_selection": selection,
-        "source_inventory_sha256": retained["inventory_sha256"],
-        "product_inventory": products, "product_inventory_sha256": digest_inventory(products),
-    })
-
-
-def verify_native_root_entry(root: Path, catalog: dict, entry_name: str | None = None) -> dict:
-    directory = root / ("share/exomonad/builtin-entries/" + entry_name if entry_name else "share/exomonad/root-entry")
-    receipt = json.loads((directory / NATIVE_ROOT_ENTRY_BUILD).read_text())
-    source_name = BUILTIN_ENTRY_SOURCES[entry_name][0] if entry_name else ROOT_ENTRY_SOURCE
-    selection = root_entry_selection(directory / "entry.json", Path(catalog["source_selection"]["snapshot_root"]), source_name)
-    products = native_catalog_products(directory, NATIVE_ROOT_ENTRY_BUILD)
-    expected = {"manifest_sha256": sha256(directory / "entry.json"), "source_selection": selection,
-                "source_inventory_sha256": catalog["source_inventory_sha256"],
-                "product_inventory_sha256": digest_inventory(products)}
-    if (not isinstance(receipt, dict)
-            or set(receipt) != {"schema", "kind", "producer_target", "manifest_sha256", "source_selection", "source_inventory_sha256", "product_inventory", "product_inventory_sha256"}
-            or receipt["schema"] != 1 or receipt["kind"] != "native-root-entry-build"
-            or receipt["producer_target"] != "//tidepool/toolchain:tidepool-module-package"
-            or receipt["product_inventory"] != products
-            or any(receipt.get(key) != value for key, value in expected.items())
-            or selection != catalog["source_selection"]):
-        raise ValueError("prepared root entry differs from the complete retained source and artifact selection")
-    contract = json.loads((root / "share/exomonad/native-build-contract.json").read_text())
-    selected = contract.get("native_builtin_entries", {}).get(entry_name) if entry_name else contract.get("native_root_entry")
-    if contract.get("startup_mode") != "prepared" or selected != expected:
-        raise ValueError("prepared root entry differs from the owning build contract")
-    return expected
-
-def verify_native_builtin_entries(root: Path, catalog: dict) -> dict:
-    contract = json.loads((root / "share/exomonad/native-build-contract.json").read_text())
-    if set(contract.get("native_builtin_entries", {})) != set(BUILTIN_ENTRY_SOURCES):
-        raise ValueError("prepared bundle must select both standard built-in installer policies")
-    return {name: verify_native_root_entry(root, catalog, name) for name in BUILTIN_ENTRY_SOURCES}
-
-
-def declared_haskell_sources(source: Path, bundle: Path, original_sources: Path | None = None,
-                             generated_source: dict | None = None) -> dict:
-    tracked = subprocess.check_output([
-        "git", "-C", str(source), "ls-files", "-z", "--",
-        "bridge/haskell/lib", "bridge/haskell/actors",
-    ]).decode().split("\0")
-    evidence = {}
-    if original_sources is not None:
-        declared = catalog_source_metadata(original_sources)["root_entry"]
-        if generated_source != declared:
-            raise ValueError("generated root source is absent from the owning native build contract")
-    for relative, packaged in (("bridge/haskell/lib", "stdlib"), ("bridge/haskell/actors", "actors")):
-        expected = {
-            Path(path).relative_to(relative).as_posix(): sha256(source / path)
-            for path in tracked if path.startswith(relative + "/") and path.endswith(".hs")
-            and "/Prelude_cbor/" not in path
-        }
-        actual_root = (original_sources / Path(relative).name if original_sources is not None
-                       else bundle / "share/exomonad" / packaged)
-        actual = {path.relative_to(actual_root).as_posix(): sha256(path)
-                  for path in actual_root.rglob("*") if path.is_file()}
-        if not expected or actual != expected:
-            raise ValueError(f"bundle {packaged} does not contain exactly the tracked declared Haskell source bytes")
-        evidence[packaged] = expected
-    return evidence
-
-def verify_build_contract(source: Path, bundle: Path, contract: dict, expected_profile: str) -> None:
-    if contract["profile"] != expected_profile:
-        raise ValueError("native bundle profile differs from the requested qualification profile")
-    inputs = contract["source_inputs"]
-    if not inputs or digest_inventory(inputs) != contract["source_inputs_sha256"]:
-        raise ValueError("native build source manifest is missing or has an invalid digest")
-    tracked = set(subprocess.check_output([
-        "git", "-C", str(source), "ls-files", "-z", "--recurse-submodules",
-    ]).decode().split("\0"))
-    for relative, expected in inputs.items():
-        path = Path(relative)
-        if path.is_absolute() or ".." in path.parts or relative not in tracked:
-            raise ValueError(f"native build input is not tracked in the recorded source: {relative}")
-        if sha256(source / relative) != expected:
-            raise ValueError(f"native bundle was built from different source bytes: {relative}")
-    generated = contract.get("generated_root_source")
-    if contract["startup_mode"] == "prepared":
-        if (not isinstance(generated, dict) or generated.get("producer_target") != ROOT_ENTRY_SOURCE_OWNER
-                or generated.get("generator_source") != ROOT_ENTRY_GENERATOR_SOURCE
-                or ROOT_ENTRY_GENERATOR_SOURCE not in inputs):
-            raise ValueError("prepared root source lacks its declared generator build input")
-        original = Path(contract["native_catalog"]["source_selection"]["snapshot_root"])
-        if contract.get("generated_builtin_sources") != catalog_source_metadata(original)["builtin_entries"]:
-            raise ValueError("prepared built-in sources differ from their declared named snapshot")
-    elif generated is not None:
-        raise ValueError("unprepared bundle cannot declare a generated prepared root source")
-    verify_artifact_contract(bundle, contract)
-
-def verify_artifact_contract(bundle: Path, contract: dict, observed_inventory: dict | None = None) -> None:
-    if set(contract["artifacts"]) != set(ARTIFACT_TARGETS):
-        raise ValueError("native build contract does not own every qualified executable")
-    for relative, target in ARTIFACT_TARGETS.items():
-        artifact = contract["artifacts"][relative]
-        actual = (sha256(bundle / relative) if observed_inventory is None
-                  else observed_inventory.get(relative, {}).get("sha256"))
-        if artifact["target"] != target or artifact["sha256"] != actual:
-            raise ValueError(f"mixed native build artifact: {relative}")
-    driver_inventory = None
-    if observed_inventory is not None:
-        prefix = BROWSER_DRIVER_ROOT + "/"
-        driver_inventory = {path[len(prefix):]: item for path, item in observed_inventory.items()
-                            if path.startswith(prefix)}
-    verify_browser_driver(bundle / BROWSER_DRIVER_ROOT, contract, driver_inventory)
-    verify_harness_performance_roster(bundle, contract, observed_inventory)
-    verify_recipe_workspace(bundle, contract, observed_inventory)
-
-
-HARNESS_PERFORMANCE_ROSTER_SOURCE = "exomonad/host/src/actor_host/fixtures/three_actor_workload_roster.json"
-HARNESS_PERFORMANCE_ROSTER_RESOURCE = "share/exomonad/three-actor-workload-roster.json"
-
-
-def copy_harness_performance_roster(source_inputs: Path, bundle: Path) -> None:
-    """Retain the reporter's exact declared source asset, outside Haskell fixtures."""
-    source = source_inputs / HARNESS_PERFORMANCE_ROSTER_SOURCE
-    if not source.is_file():
-        raise ValueError("native source snapshot lacks the Harness performance roster")
-    expected = sha256(source)
-    destination = bundle / HARNESS_PERFORMANCE_ROSTER_RESOURCE
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, destination)
-    if sha256(destination) != expected:
-        raise ValueError("Harness performance roster changed during assembly")
-
-
-def verify_harness_performance_roster(bundle: Path, contract: dict, observed_inventory: dict | None = None) -> None:
-    expected = contract["source_inputs"].get(HARNESS_PERFORMANCE_ROSTER_SOURCE)
-    path = bundle / HARNESS_PERFORMANCE_ROSTER_RESOURCE
-    if observed_inventory is None:
-        actual = {"kind": "file", "sha256": sha256(path)} if path.is_file() and not path.is_symlink() else {}
-    else:
-        actual = observed_inventory.get(HARNESS_PERFORMANCE_ROSTER_RESOURCE, {})
-    if expected is None or actual.get("kind") != "file" or actual.get("sha256") != expected:
-        raise ValueError("Harness performance roster differs from its declared source")
-
-
-def browser_driver_record(driver: Path, source_inputs: dict, files: dict | None = None) -> dict:
-    """Bind the declared driver action to its authored and locked npm inputs."""
-    files = inventory(driver) if files is None else files
-    for relative, source in BROWSER_DRIVER_SOURCES.items():
-        expected = source_inputs.get(source)
-        if expected is None or files.get(relative, {}).get("sha256") != expected:
-            raise ValueError(f"browser driver differs from its declared source: {source}")
-    if files.get("node_modules", {}).get("kind") != "directory":
-        raise ValueError("browser driver lacks its declared npm dependencies")
-    return {"target": BROWSER_DRIVER_TARGET,
-            "inventory_sha256": digest_inventory(files)}
-
-
-def verify_browser_driver(driver: Path, contract: dict, files: dict | None = None) -> None:
-    expected = contract.get("browser_driver")
-    if not isinstance(expected, dict) or expected.get("target") != BROWSER_DRIVER_TARGET:
-        raise ValueError("native build contract lacks its declared browser driver")
-    if browser_driver_record(driver, contract["source_inputs"], files) != expected:
-        raise ValueError("browser driver differs from its owning build artifact")
-
-TEST_FIXTURE_MANIFEST = "build/test-fixtures.json"
-TEST_FIXTURE_ROOT = "share/exomonad/test-fixtures"
-RECIPE_WORKSPACE_SOURCE = "exomonad/examples/workspace"
-RECIPE_WORKSPACE_ROOT = "share/exomonad/recipe-workspace"
-RECIPE_WORKSPACE_TARGET = "//exomonad/examples/workspace:facade_test_sources"
-
-
-def recipe_workspace_files(source_inputs: dict) -> dict:
-    """Select the authored package from the existing native source snapshot."""
-    prefix = RECIPE_WORKSPACE_SOURCE + "/"
-    files = {name[len(prefix):]: digest for name, digest in source_inputs.items()
-             if name.startswith(prefix) and (name[len(prefix):].startswith(".exomonad/")
-                                             or name[len(prefix):] in ("flake.nix", "flake.lock"))}
-    if not {"flake.nix", "flake.lock", ".exomonad/AgentSpec.hs"}.issubset(files):
-        raise ValueError("native source snapshot lacks the complete recipe workspace package")
-    return files
-
-
-def verify_recipe_workspace(bundle: Path, contract: dict, observed_inventory: dict | None = None) -> None:
-    if contract.get("recipe_workspace") != {"target": RECIPE_WORKSPACE_TARGET}:
-        raise ValueError("native build contract lacks its declared recipe workspace")
-    expected = recipe_workspace_files(contract["source_inputs"])
-    workspace = bundle / RECIPE_WORKSPACE_ROOT
-    if workspace.is_symlink() or not workspace.is_dir():
-        raise ValueError("recipe workspace is missing or aliased")
-    if observed_inventory is None:
-        files = inventory(workspace)
-    else:
-        prefix = RECIPE_WORKSPACE_ROOT + "/"
-        files = {name[len(prefix):]: item for name, item in observed_inventory.items()
-                 if name.startswith(prefix)}
-    if (any(item["kind"] not in ("file", "directory") for item in files.values())
-            or {name: item["sha256"] for name, item in files.items() if item["kind"] == "file"} != expected):
-        raise ValueError("recipe workspace differs from the native build source snapshot")
-
-
-def copy_recipe_workspace(source_inputs: dict, resource: Path, bundle: Path) -> dict:
-    # Buck may expose declared source files through symlinks. Dereference them
-    # into the bundle, then require exactly the source owner's package bytes.
-    record = {"target": RECIPE_WORKSPACE_TARGET}
-    recipe_workspace_files(source_inputs)
-    shutil.copytree(resource, bundle / RECIPE_WORKSPACE_ROOT, symlinks=False)
-    verify_recipe_workspace(bundle, {"source_inputs": source_inputs, "recipe_workspace": record})
-    return record
-
-def read_fixture_manifest(path: Path) -> dict:
-    manifest = json.loads(path.read_text())
-    if (not isinstance(manifest, dict) or set(manifest) != {"schema", "kind", "files"}
-            or manifest["schema"] != 1 or manifest["kind"] != "haskell-test-fixtures"
-            or not isinstance(manifest["files"], list) or not manifest["files"]
-            or any(not isinstance(name, str) for name in manifest["files"])
-            or manifest["files"] != sorted(set(manifest["files"]))):
-        raise ValueError("invalid Haskell test fixture manifest")
-    for relative in manifest["files"]:
-        path = PurePosixPath(relative)
-        if (not relative or "\\" in relative or path.is_absolute() or not path.parts
-                or path.as_posix() != relative or any(part in (".", "..") for part in path.parts)
-                or not relative.endswith(".hs")):
-            raise ValueError(f"fixture is not a repository-relative Haskell source: {relative}")
-    return manifest
-
-def fixture_manifest(source: Path) -> tuple[dict, dict[str, str]]:
-    """Validate the tracked source roster and hash its current file bytes."""
-    source = source.resolve(strict=True)
-    if not source.is_dir():
-        raise ValueError("fixture source root must be a directory")
-    manifest_path = source / TEST_FIXTURE_MANIFEST
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        raise ValueError("fixture manifest must be a regular source file")
-    manifest = read_fixture_manifest(manifest_path)
-    tracked = set(subprocess.check_output([
-        "git", "-C", str(source), "ls-files", "-z", "--recurse-submodules",
-    ]).decode().split("\0"))
-    submodules = []
-    for row in subprocess.check_output(["git", "-C", str(source), "submodule", "status", "--recursive"], text=True).splitlines():
-        if row[:1] != " ":
-            continue
-        revision, relative = row[1:].split()[:2]
-        submodules.append((Path(relative), revision))
-    hashes = {}
-    for relative in manifest["files"]:
-        path = PurePosixPath(relative)
-        if (not relative or "\\" in relative or path.is_absolute() or not path.parts
-                or path.as_posix() != relative or any(part in (".", "..") for part in path.parts)
-                or not relative.endswith(".hs")):
-            raise ValueError(f"fixture is not a repository-relative Haskell source: {relative}")
-        selected = source / path
-        is_tracked = relative in tracked
-        if not is_tracked:
-            owners = [(submodule, revision) for submodule, revision in submodules
-                      if path.is_relative_to(submodule)]
-            if owners:
-                submodule, _ = max(owners, key=lambda item: len(item[0].parts))
-                inner = path.relative_to(submodule).as_posix()
-                owner = source / submodule
-                submodule_tracked = set(subprocess.check_output([
-                    "git", "-C", str(owner), "ls-files", "-z",
-                ]).decode().split("\0"))
-                is_tracked = inner in submodule_tracked
-        if not is_tracked:
-            raise ValueError(f"fixture is not tracked by the recorded source or an initialized submodule: {relative}")
-        component = source
-        symlinked = False
-        for part in path.parts:
-            component = component / part
-            symlinked = symlinked or component.is_symlink()
-        if (not selected.is_file() or not selected.resolve(strict=True).is_relative_to(source)
-                or symlinked):
-            raise ValueError(f"fixture source is missing or aliased: {relative}")
-        hashes[relative] = sha256(selected)
-    if TEST_FIXTURE_MANIFEST not in tracked or (source / TEST_FIXTURE_MANIFEST).is_symlink():
-        raise ValueError("fixture manifest must be tracked source")
-    return manifest, hashes
-
-def copy_test_fixtures(source_inputs: Path, manifest_path: Path, fixture_root: Path, shared: Path) -> dict:
-    """Admit declared resource bytes only when they match the native source snapshot."""
-    manifest = read_fixture_manifest(manifest_path)
-    expected_manifest_hash = source_inputs / TEST_FIXTURE_MANIFEST
-    if not expected_manifest_hash.is_file() or sha256(expected_manifest_hash) != sha256(manifest_path):
-        raise ValueError("fixture manifest differs from the declared native source snapshot")
-    fixture_root = fixture_root.resolve(strict=True)
-    if not fixture_root.is_dir():
-        raise ValueError("declared fixture resource is not a directory")
-    files = {}
-    for relative in manifest["files"]:
-        path = PurePosixPath(relative)
-        selected = fixture_root.joinpath(*path.parts)
-        source = source_inputs.joinpath(*path.parts)
-        if not selected.is_file() or not source.is_file():
-            raise ValueError(f"declared fixture is absent from runtime resources or source snapshot: {relative}")
-        files[relative] = sha256(selected)
-        if files[relative] != sha256(source):
-            raise ValueError(f"runtime fixture differs from native source snapshot: {relative}")
-    actual = set()
-    for current, directories, names in os.walk(fixture_root, followlinks=False):
-        current_path = Path(current)
-        if any((current_path / name).is_symlink() for name in directories):
-            raise ValueError("runtime fixture tree contains a directory alias")
-        actual.update((current_path / name).relative_to(fixture_root).as_posix()
-                      for name in names if (current_path / name).is_file())
-    if actual != set(files):
-        raise ValueError("runtime fixture tree differs from its manifest")
-    destination = shared / "test-fixtures"
-    shutil.copytree(fixture_root, destination, symlinks=False)
-    shutil.copyfile(manifest_path, shared / "test-fixtures.json")
-    bundled_files = {path.relative_to(destination).as_posix(): sha256(path)
-                     for path in destination.rglob("*") if path.is_file()}
-    if bundled_files != files:
-        raise ValueError("assembled fixture bytes changed while copying into the native bundle")
-    return {"manifest": manifest, "manifest_sha256": sha256(shared / "test-fixtures.json"),
-            "source_manifest_sha256": sha256(expected_manifest_hash), "files": bundled_files}
-
-def freeze_test_fixtures(source: Path, root: Path) -> dict:
-    """Bind the already assembled resource tree to the clean recorded source."""
-    manifest, source_files = fixture_manifest(source)
-    manifest_path = root / "share/exomonad/test-fixtures.json"
-    if not manifest_path.is_file() or manifest_path.is_symlink():
-        raise ValueError("native bundle lacks its declared fixture manifest")
-    if manifest != read_fixture_manifest(manifest_path) or sha256(manifest_path) != sha256(source / TEST_FIXTURE_MANIFEST):
-        raise ValueError("native bundle fixture manifest differs from recorded source")
-    fixture_root = root / TEST_FIXTURE_ROOT
-    if fixture_root.is_symlink() or not fixture_root.is_dir():
-        raise ValueError("native bundle fixture root is missing or aliased")
-    bundled_files = {path.relative_to(fixture_root).as_posix(): sha256(path)
-                     for path in fixture_root.rglob("*") if path.is_file()}
-    if bundled_files != source_files:
-        raise ValueError("native bundle fixture bytes differ from the clean recorded source")
-    record = {"manifest": manifest, "manifest_sha256": sha256(manifest_path),
-              "source_manifest_sha256": sha256(manifest_path), "files": bundled_files}
-    verify_frozen_test_fixtures(root, record)
-    return record
-
-def verify_frozen_test_fixtures(root: Path, record: dict) -> None:
-    shared = root / "share/exomonad"
-    manifest_path = root / "share/exomonad/test-fixtures.json"
-    fixture_root = root / TEST_FIXTURE_ROOT
-    if (not (root / "share").is_dir() or (root / "share").is_symlink()
-            or not shared.is_dir() or shared.is_symlink()
-            or manifest_path.is_symlink() or not manifest_path.is_file()):
-        raise ValueError("frozen fixture manifest path is missing or aliased")
-    if fixture_root.is_symlink() or not fixture_root.is_dir():
-        raise ValueError("frozen test fixture root is missing or aliased")
-    manifest = json.loads(manifest_path.read_text())
-    if manifest != record.get("manifest") or sha256(manifest_path) != record.get("manifest_sha256"):
-        raise ValueError("frozen fixture manifest changed")
-    if manifest != {"schema": 1, "kind": "haskell-test-fixtures", "files": sorted(record.get("files", {}))}:
-        raise ValueError("frozen fixture inventory differs from its manifest")
-    actual = {path.relative_to(fixture_root).as_posix(): sha256(path)
-              for path in fixture_root.rglob("*") if path.is_file()}
-    if actual != record.get("files"):
-        raise ValueError("frozen test fixture bytes or file inventory changed")
-    if any(path.is_symlink() for path in fixture_root.rglob("*")):
-        raise ValueError("frozen test fixtures cannot contain aliases")
-
-def verify_fixture_source_contract(record: dict, contract: dict) -> None:
-    files = record.get("files")
-    manifest = record.get("manifest")
-    source_inputs = contract.get("source_inputs")
-    if (contract.get("test_fixtures") != record
-            or not isinstance(files, dict) or not isinstance(manifest, dict)
-            or not isinstance(source_inputs, dict)
-            or source_inputs.get(TEST_FIXTURE_MANIFEST) != record.get("source_manifest_sha256")
-            or any(source_inputs.get(relative) != digest for relative, digest in files.items())):
-        raise ValueError("frozen fixture evidence differs from the native build source contract")
-    if manifest.get("files") != sorted(files):
-        raise ValueError("frozen fixture roster differs from its source contract")
-
 def workspace_gitlink(path: Path) -> dict:
     record = json.loads(path.read_text())
     if not isinstance(record, dict):
@@ -2474,15 +1402,6 @@ def workspace_gitlink(path: Path) -> dict:
         raise ValueError("workspace Gitlink input must describe one exact recorded submodule revision")
     return record
 
-def verify_workspace_gitlink(source: Path, path: Path) -> dict:
-    record = workspace_gitlink(path)
-    actual = subprocess.check_output([
-        "git", "-C", str(source), "ls-tree", "HEAD", "--", record["path"],
-    ], text=True)
-    expected = f'{record["mode"]} commit {record["revision"]}\t{record["path"]}\n'
-    if actual != expected:
-        raise ValueError("bundled workspace Gitlink differs from the source HEAD recorded submodule")
-    return record
 
 def verify_workspace_bundle(bundle: Path, record: dict, git: Path) -> None:
     heads = subprocess.check_output([str(git), "bundle", "list-heads", str(bundle)], text=True)
@@ -2501,120 +1420,10 @@ def verify_workspace_bundle(bundle: Path, record: dict, git: Path) -> None:
         subprocess.run([str(git), "-C", str(repository), "fsck", "--no-dangling"], check=True,
                        stdout=subprocess.DEVNULL)
 
-_VERIFIED_CATALOG_ISSUER = object()
-
 
 def _canonical_json(value: dict) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
-
-class _VerifiedNativeCatalog:
-    __slots__ = ("bundle_root", "catalog_contract", "root_entry_contract", "builtin_entries_contract",
-                 "source_selection", "snapshot_root", "_issuer")
-
-    def __init__(self, bundle_root: Path, catalog_contract: bytes, root_entry_contract: bytes, builtin_entries_contract: bytes,
-                 source_selection: bytes, snapshot_root: str, issuer: object):
-        object.__setattr__(self, "bundle_root", bundle_root)
-        object.__setattr__(self, "catalog_contract", catalog_contract)
-        object.__setattr__(self, "root_entry_contract", root_entry_contract)
-        object.__setattr__(self, "builtin_entries_contract", builtin_entries_contract)
-        object.__setattr__(self, "source_selection", source_selection)
-        object.__setattr__(self, "snapshot_root", snapshot_root)
-        object.__setattr__(self, "_issuer", issuer)
-
-    def __setattr__(self, name, value):
-        raise AttributeError("verified native catalog capsules are immutable")
-
-
-def _verify_native_catalog_bundle(root: Path, tools: Path, contract: dict, *,
-                                  _registered_roots: _RegisteredGcRoots | None = None) -> _VerifiedNativeCatalog:
-    root = root.resolve(strict=True)
-    catalog = verify_native_catalog(root, tools, _registered_roots=_registered_roots)
-    root_entry = verify_native_root_entry(root, contract["native_catalog"])
-    builtin_entries = verify_native_builtin_entries(root, contract["native_catalog"])
-    if catalog != contract["native_catalog"]:
-        raise ValueError("native catalog validation differs from the owning build contract")
-    if root_entry != contract["native_root_entry"]:
-        raise ValueError("prepared root entry validation differs from the owning build contract")
-    selection = catalog["source_selection"]
-    return _VerifiedNativeCatalog(
-        root, _canonical_json(contract["native_catalog"]),
-        _canonical_json(contract["native_root_entry"]),
-        _canonical_json(builtin_entries),
-        _canonical_json(selection), selection["snapshot_root"],
-        _VERIFIED_CATALOG_ISSUER)
-
-
-class CompilerPackageScope(Enum):
-    OBSERVATION_ONLY = "observation-only"
-    ROOTED_SERVICE = "rooted-service"
-
-
-def _native_environment(root: Path, verified_catalog: _VerifiedNativeCatalog | None = None,
-                        tools: Path | None = None, *, package_scope: CompilerPackageScope) -> dict:
-    root = root.resolve(strict=True)
-    if tools is None:
-        tools = native_runtime_tools(root / "share/exomonad/runtime-tools")
-    ghc = (root / "share/exomonad/ghc-libdir.txt").read_text().strip()
-    environment = {
-        "TIDEPOOL_EXTRACT": str(root / "bin/tidepool-extract"),
-        "TIDEPOOL_EXTRACT_WORKER": str(root / "bin/tidepool-extract-bin"),
-        "TIDEPOOL_COMPILER_DEPLOYMENT": str(root / "share/exomonad/compiler-deployment.json"),
-        "TIDEPOOL_PRELUDE_DIR": str(root / "share/exomonad/stdlib"),
-        "TIDEPOOL_GHC_LIBDIR": ghc,
-        "EXOMONAD_EMBEDDED_ASSET_ROOT": str(root / "share/exomonad/web"),
-        "EXOMONAD_WORKSPACE_GITLINK": str(root / "share/exomonad/workspace-gitlink.json"),
-        "EXOMONAD_WORKSPACE_GIT_BUNDLE": str(root / "share/exomonad/workspace.bundle"),
-        "TIDEPOOL_TEST_FIXTURE_ROOT": str(root / TEST_FIXTURE_ROOT),
-        "TIDEPOOL_RECIPE_WORKSPACE": str(root / RECIPE_WORKSPACE_ROOT / ".exomonad"),
-        "EXOMONAD_NIX_BIN": str(root / "share/exomonad/runtime-tools/bin/nix"),
-        "LD_LIBRARY_PATH": str(root / "lib/tidepool"),
-        "PATH": str(tools / "bin") + ":" + str(root / "bin"),
-        "TIDEPOOL_KEEP_TEST_LOGS": "1",
-    }
-    service_config = root / "share/exomonad/compiler-service/compiler-service-source.bin"
-    if package_scope is CompilerPackageScope.ROOTED_SERVICE:
-        environment.pop("LD_LIBRARY_PATH")
-        configuration_hash = sha256(service_config)
-        if (service_config.parent / "compiler-service-source.sha256").read_text() != configuration_hash + "\n":
-            raise ValueError("frozen compiler service configuration seal changed")
-        environment["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"] = str(service_config)
-        environment["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256"] = configuration_hash
-    elif package_scope is not CompilerPackageScope.OBSERVATION_ONLY:
-        raise ValueError("unsupported compiler package scope")
-
-    contract = json.loads((root / "share/exomonad/native-build-contract.json").read_text())
-    environment.update(offline_compilers(contract.get("offline_compilers")))
-    if contract["stdlib_mode"] == "catalog-backed":
-        if (not isinstance(verified_catalog, _VerifiedNativeCatalog)
-                or verified_catalog._issuer is not _VERIFIED_CATALOG_ISSUER
-                or verified_catalog.bundle_root != root
-                or verified_catalog.catalog_contract != _canonical_json(contract["native_catalog"])
-                or verified_catalog.root_entry_contract != _canonical_json(contract["native_root_entry"])
-                or verified_catalog.builtin_entries_contract != _canonical_json(contract["native_builtin_entries"])):
-            raise ValueError("catalog-backed environment requires this bundle's verified catalog and root entry")
-        selection = json.loads(verified_catalog.source_selection)
-        if selection.get("snapshot_root") != verified_catalog.snapshot_root:
-            raise ValueError("verified native catalog selection was altered")
-        environment["TIDEPOOL_COMPILER_MODULES"] = str(root / "share/exomonad/catalog/catalog.json")
-        environment["TIDEPOOL_PREPARED_ROOT_ENTRY"] = str(root / "share/exomonad/root-entry")
-        environment["TIDEPOOL_PREPARED_BUILTIN_ENTRIES"] = str(root / "share/exomonad/builtin-entries")
-        environment["TIDEPOOL_PRELUDE_DIR"] = str(Path(selection["snapshot_root"]) / "lib")
-    elif contract["stdlib_mode"] != "source-backed":
-        raise ValueError("unsupported native stdlib mode")
-    elif verified_catalog is not None:
-        raise ValueError("source-backed environment cannot consume a catalog validation")
-    return environment
-
-
-def native_environment(root: Path, *, package_scope: CompilerPackageScope) -> dict:
-    root = root.resolve(strict=True)
-    tools = native_runtime_tools(root / "share/exomonad/runtime-tools")
-    contract = json.loads((root / "share/exomonad/native-build-contract.json").read_text())
-    verified_catalog = None
-    if contract["stdlib_mode"] == "catalog-backed":
-        verified_catalog = _verify_native_catalog_bundle(root, tools, contract)
-    return _native_environment(root, verified_catalog, tools, package_scope=package_scope)
 
 def execution_environment(descriptor: dict) -> dict:
     environment = dict(os.environ)
@@ -2655,6 +1464,7 @@ class NativeRunnerResources(NamedTuple):
     def arguments(self) -> list[str]:
         return [argument for name in self.names for argument in ("--resource-env", name)]
 
+
 def elf_interpreter(path: Path) -> str | None:
     with path.open("rb") as source:
         header = source.read(64)
@@ -2672,343 +1482,6 @@ def elf_interpreter(path: Path) -> str | None:
                 return source.read(length).rstrip(b"\0").decode()
     return None
 
-def loader_evidence(root: Path, environment: dict) -> dict:
-    """Inspect the actual ELF loader resolution, not assumed worker link style."""
-    evidence = {}
-    for name in ("exomonad-unwrapped", "exomonad-view-helper", "tidepool-extract", "tidepool-extract-bin", "tidepool-tests"):
-        path = root / "bin" / name
-        interpreter = elf_interpreter(path)
-        if interpreter is None:
-            evidence[name] = {"linkage": "static"}
-            continue
-        loader = nix_path(Path(interpreter))
-        result = _package_subprocess([str(loader), "--list", str(path)], env=environment,
-                                     text=True, capture_output=True, check=True, timeout=30)
-        libraries = {}
-        for match in re.finditer(r"(?:=>\s+)?(/[\S]+)\s+\(0x", result.stdout):
-            selected = Path(match[1]).resolve(strict=True)
-            if not (selected.is_relative_to(root) or str(selected).startswith("/nix/store/")):
-                raise ValueError(f"{name} still loads a non-deployment library: {selected}")
-            libraries[str(selected)] = (
-                {"sha256": sha256(selected)} if selected.is_relative_to(root)
-                else {"store_path": str(store_root(selected))})
-        if "not found" in result.stdout:
-            raise ValueError(f"unresolved native runtime dependency: {name}")
-        evidence[name] = {"linkage": "dynamic", "loader": str(loader), "loader_store_path": str(store_root(loader)),
-                          "libraries": libraries,
-                          "stdout": re.sub(r"0x[0-9a-f]+", "<address>", result.stdout)}
-    return evidence
-
-def assemble(args) -> None:
-    tools, ghc = native_runtime_tools(args.runtime_tools), nix_path(args.ghc_libdir)
-    compilers = offline_compilers(dict(zip(OFFLINE_COMPILERS, (str(args.rustc), str(args.cc)))))
-    root = args.output.resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "bin").mkdir(exist_ok=True)
-    (root / "lib/tidepool").mkdir(parents=True, exist_ok=True)
-    shared = root / "share/exomonad"
-    shared.mkdir(parents=True, exist_ok=True)
-    for name, source in (("exomonad-unwrapped", args.host), ("exomonad-view-helper", args.view_helper),
-                         ("tidepool-extract", args.frontend), ("tidepool-extract-bin", args.worker),
-                         ("tidepool-tests", args.libtest)):
-        shutil.copy2(source.resolve(strict=True), root / "bin" / name)
-    sources = [("web", args.assets / "web"), ("browser-driver", args.browser_driver)]
-    if getattr(args, "catalog", None) is None:
-        sources.extend([("stdlib", args.sources / "lib"), ("actors", args.sources / "actors")])
-    for name, source in sources:
-        shutil.copytree(source, shared / name, symlinks=False)
-    for source in args.libraries.iterdir():
-        shutil.copy2(source.resolve(strict=True), root / "lib/tidepool" / source.name)
-    copy_harness_performance_roster(args.build_sources, root)
-    source_inputs = {path.relative_to(args.build_sources).as_posix(): sha256(path)
-                     for path in sorted(args.build_sources.rglob("*")) if path.is_file()}
-    fixture_record = copy_test_fixtures(args.build_sources, args.fixture_manifest,
-                                        args.test_fixtures, shared)
-    recipe_record = copy_recipe_workspace(source_inputs, args.recipe_workspace, root)
-    shutil.copy2(args.harness_revision, shared / "harness-source-revision.txt")
-    shutil.copy2(args.workspace_gitlink, shared / "workspace-gitlink.json")
-    shutil.copy2(args.workspace_git_bundle, shared / "workspace.bundle")
-    verify_workspace_bundle(shared / "workspace.bundle", workspace_gitlink(shared / "workspace-gitlink.json"), tools / "bin/git")
-    (shared / "runtime-tools").symlink_to(tools)
-    (shared / "ghc-libdir.txt").write_text(str(ghc) + "\n")
-    wrapper = root / "bin/exomonad"
-    wrapper.write_text(f"#!{tools}/bin/bash\n" + args.entrypoint_template.read_text().split("\n", 1)[1])
-    wrapper.chmod(0o755)
-    contract = {
-        "profile": args.profile, "feature_profile": "embedded-native", "stdlib_mode": "source-backed", "startup_mode": "unprepared",
-        "source_inputs": source_inputs, "source_inputs_sha256": digest_inventory(source_inputs),
-        "offline_compilers": compilers,
-        "browser_driver": browser_driver_record(shared / "browser-driver", source_inputs),
-        "test_fixtures": fixture_record,
-        "recipe_workspace": recipe_record,
-        "artifacts": {relative: {"target": target, "sha256": sha256(root / relative)}
-                      for relative, target in ARTIFACT_TARGETS.items()},
-    }
-    if getattr(args, "catalog", None) is not None:
-        if getattr(args, "root_entry", None) is None:
-            raise ValueError("qualified catalog-backed assembly requires a complete prepared root entry")
-        shutil.copytree(args.catalog, shared / "catalog", symlinks=False)
-        shutil.copytree(args.root_entry, shared / "root-entry", symlinks=False)
-        for name in BUILTIN_ENTRY_SOURCES:
-            source = getattr(args, name + "_entry", None)
-            if source is None:
-                raise ValueError("prepared assembly requires both built-in installer entries")
-            shutil.copytree(source, shared / "builtin-entries" / name, symlinks=False)
-        receipt = json.loads((shared / "catalog" / NATIVE_CATALOG_BUILD).read_text())
-        contract["stdlib_mode"] = "catalog-backed"
-        contract["startup_mode"] = "prepared"
-        contract["native_catalog"] = {key: receipt[key] for key in
-            ("catalog_sha256", "source_selection", "source_inventory_sha256", "product_inventory_sha256")}
-        entry_receipt = json.loads((shared / "root-entry" / NATIVE_ROOT_ENTRY_BUILD).read_text())
-        contract["native_root_entry"] = {key: entry_receipt[key] for key in
-            ("manifest_sha256", "source_selection", "source_inventory_sha256", "product_inventory_sha256")}
-        contract["generated_root_source"] = catalog_source_metadata(
-            Path(receipt["source_selection"]["snapshot_root"]))["root_entry"]
-        contract["generated_builtin_sources"] = catalog_source_metadata(
-            Path(receipt["source_selection"]["snapshot_root"]))["builtin_entries"]
-        contract["native_builtin_entries"] = {}
-        for name in BUILTIN_ENTRY_SOURCES:
-            builtin_receipt = json.loads((shared / "builtin-entries" / name / NATIVE_ROOT_ENTRY_BUILD).read_text())
-            contract["native_builtin_entries"][name] = {key: builtin_receipt[key] for key in
-                ("manifest_sha256", "source_selection", "source_inventory_sha256", "product_inventory_sha256")}
-    verify_harness_performance_roster(root, contract)
-    write_json(shared / "native-build-contract.json", contract)
-    if contract["stdlib_mode"] == "catalog-backed":
-        verify_native_catalog(root, tools)
-        verify_native_root_entry(root, contract["native_catalog"])
-        verify_native_builtin_entries(root, contract["native_catalog"])
-
-def freeze(args) -> Path:
-    browser_node = browser_node_executable(args.browser_node)
-    tools = native_runtime_tools(args.bundle / "share/exomonad/runtime-tools")
-    source = args.source_root.resolve(strict=True)
-    oid = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
-    if subprocess.check_output(["git", "-C", str(source), "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=untracked"], text=True).strip():
-        raise ValueError("commit tracked source changes before freezing qualification")
-    submodules = []
-    for row in subprocess.check_output(["git", "-C", str(source), "submodule", "status", "--recursive"], text=True).splitlines():
-        if row[:1] != " ":
-            raise ValueError(f"recorded source submodule must be initialized at its pinned commit: {row}")
-        revision, relative = row[1:].split()[:2]
-        selected = source / relative
-        if subprocess.check_output(["git", "-C", str(selected), "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=untracked"], text=True).strip():
-            raise ValueError(f"recorded source submodule has tracked changes: {relative}")
-        submodules.append({"path": relative, "source_oid": revision})
-    contract = json.loads((args.bundle / "share/exomonad/native-build-contract.json").read_text())
-    if contract["feature_profile"] != "embedded-native" or contract["stdlib_mode"] not in ("source-backed", "catalog-backed"):
-        raise ValueError("qualification requires a supported native bundle")
-    verify_build_contract(source, args.bundle, contract, args.expect_profile)
-    fixture_source_manifest, fixture_source_hashes = fixture_manifest(source)
-    required_fixture_inputs = {TEST_FIXTURE_MANIFEST: sha256(source / TEST_FIXTURE_MANIFEST), **fixture_source_hashes}
-    if any(contract["source_inputs"].get(name) != digest
-           for name, digest in required_fixture_inputs.items()):
-        raise ValueError("native build contract does not retain the exact fixture manifest and source bytes")
-    recorded_workspace = verify_workspace_gitlink(source, args.bundle / "share/exomonad/workspace-gitlink.json")
-    verify_workspace_bundle(args.bundle / "share/exomonad/workspace.bundle", recorded_workspace,
-                            tools / "bin/git")
-    original_sources = None
-    if contract["stdlib_mode"] == "catalog-backed":
-        selection = verify_native_catalog(args.bundle, tools)["source_selection"]
-        verify_native_root_entry(args.bundle, contract["native_catalog"])
-        original_sources = Path(selection["snapshot_root"])
-    haskell_sources = declared_haskell_sources(source, args.bundle, original_sources,
-                                             contract.get("generated_root_source"))
-    lock = tomllib.loads((source / "Cargo.lock").read_text())
-    harness = [row for row in lock["package"] if row["name"] == "harness"]
-    if len(harness) != 1:
-        raise ValueError("expected one exact Harness dependency")
-    matched = re.fullmatch(r"git\+https://github\.com/tidepool-heavy-industries/exomonad-harness\.git\?rev=([0-9a-f]{40})#\1", harness[0]["source"])
-    if matched is None:
-        raise ValueError("Harness Cargo pin must match its exact resolved revision")
-    revision = matched[1]
-    if (args.bundle / "share/exomonad/harness-source-revision.txt").read_text().strip() != revision:
-        raise ValueError("bundle web/host Harness provenance differs from the source pin")
-    commands = json.loads(args.build_commands.read_text())
-    if not isinstance(commands, list) or not commands or any(not isinstance(command, list) or not command or not all(isinstance(word, str) for word in command) for command in commands):
-        raise ValueError("--build-commands must be a JSON array of actual argv arrays")
-    root = args.output.absolute()
-    if root != root.resolve():
-        raise ValueError("freeze requires a canonical final bundle path")
-    root.mkdir(parents=True, exist_ok=False)
-    # Dereference Buck source trees; retain only the declared Nix tool closure.
-    shutil.copytree(args.bundle, root, symlinks=False, dirs_exist_ok=True,
-                    ignore=lambda directory, names: ["runtime-tools"] if Path(directory).name == "exomonad" else [])
-    (root / "share/exomonad/runtime-tools").symlink_to((args.bundle / "share/exomonad/runtime-tools").resolve(strict=True))
-    shutil.copy2(source / "build/rust/isolated-libtest.py", root / "share/exomonad/isolated-libtest.py")
-    shutil.copy2(source / "build/package/qualification.py", root / "share/exomonad/qualification.py")
-    shutil.copy2(source / "build/package/owned_service_report.py", root / "share/exomonad/owned_service_report.py")
-    shutil.copy2(source / "scripts/harness-usecase-perf-report.py",
-                 root / "share/exomonad/harness-usecase-perf-report.py")
-    shutil.copy2(source / "build/package/packaged-catalog-consumer.sh", root / "share/exomonad/packaged-catalog-consumer.sh")
-    fixture_record = freeze_test_fixtures(source, args.bundle)
-    if fixture_record["manifest"] != fixture_source_manifest or fixture_record["files"] != fixture_source_hashes:
-        raise ValueError("assembled fixture resources differ from recorded source")
-    verify_fixture_source_contract(fixture_record, contract)
-    environment = native_environment(root, package_scope=CompilerPackageScope.OBSERVATION_ONLY)
-    environment.update(TIDEPOOL_BROWSER_NODE=str(browser_node),
-                       TIDEPOOL_BROWSER_DRIVER=str(root / "share/exomonad/browser-driver/driver.mjs"),
-                       PLAYWRIGHT_BROWSERS_PATH=str(nix_path(args.playwright_browsers)))
-    compiler = root / "share/exomonad/compiler-deployment.json"
-    subprocess.run([environment["TIDEPOOL_EXTRACT"], "--compiler-deployment-manifest", str(compiler)],
-                   env=execution_environment({"environment": environment}), check=True, timeout=60)
-    authority = json.loads(compiler.read_text())
-    for key, selected in (("frontend_path", environment["TIDEPOOL_EXTRACT"]), ("worker_path", environment["TIDEPOOL_EXTRACT_WORKER"]), ("ghc_libdir", environment["TIDEPOOL_GHC_LIBDIR"])):
-        if authority[key] != selected:
-            raise ValueError(f"compiler manifest does not bind its final deployment path: {key}")
-    declare_compiler_service_source(argparse.Namespace(
-        frontend=Path(environment["TIDEPOOL_EXTRACT"]), worker=Path(environment["TIDEPOOL_EXTRACT_WORKER"]),
-        ghc_libdir=Path(environment["TIDEPOOL_GHC_LIBDIR"]), runtime_tools=tools,
-        output=root / "share/exomonad/compiler-service", profile=args.expect_profile,
-        frozen_descriptor=root / DESCRIPTOR, source_oid=oid,
-        build_contract_sha256=sha256(root / "share/exomonad/native-build-contract.json")))
-    shutil.copyfile(root / "share/exomonad/compiler-service/compiler-deployment.json", compiler)
-    service_record_path = root / "share/exomonad/compiler-service/compiler-service-source.json"
-    service_record = json.loads(service_record_path.read_text())
-    environment.pop("LD_LIBRARY_PATH")
-    environment["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG"] = str(
-        root / "share/exomonad/compiler-service/compiler-service-source.bin")
-    environment["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256"] = sha256(
-        root / "share/exomonad/compiler-service/compiler-service-source.bin")
-    external = {}
-    for key in ("TIDEPOOL_GHC_LIBDIR", "TIDEPOOL_BROWSER_NODE", "PLAYWRIGHT_BROWSERS_PATH", *OFFLINE_COMPILERS):
-        path = nix_path(Path(environment[key]))
-        external[key] = {"path": str(path), "store_path": str(store_root(path))}
-    tools = (root / "share/exomonad/runtime-tools").resolve(strict=True)
-    external["runtime_tools"] = {"path": str(tools), "store_path": str(store_root(tools))}
-    evidence = loader_evidence(root, execution_environment({"environment": environment}))
-    selected = [Path(item["path"]) for item in external.values()]
-    selected += [Path(path) for path in service_record["nix_closure"]["roots"]]
-    for item in evidence.values():
-        if item["linkage"] == "dynamic":
-            selected.append(Path(item["loader"]))
-            selected.extend(Path(path) for path in item["libraries"] if path.startswith("/nix/store/"))
-    if contract["stdlib_mode"] == "catalog-backed":
-        selected.append(Path(contract["native_catalog"]["source_selection"]["snapshot_root"]))
-    closure, gc_roots = pin_nix_closure(root, tools, selected)
-    if contract["stdlib_mode"] == "catalog-backed":
-        transfer_catalog_retention(root, contract, gc_roots, tools)
-    copied_log = root / "share/exomonad/build.log"
-    shutil.copy2(args.build_log, copied_log)
-    descriptor = {
-        "schema": QUALIFICATION_SCHEMA, "kind": "native-runtime-qualification", "bundle_root": str(root),
-        "source_oid": oid, "harness_revision": revision, **contract,
-        "source_submodules": submodules,
-        "workspace_gitlink": recorded_workspace,
-        "test_fixtures": fixture_record,
-        "declared_haskell_sources": haskell_sources,
-        "source_metadata_inputs": {name: sha256(source / name) for name in ("Cargo.toml", "Cargo.lock", "flake.nix", "flake.lock", "scripts/native-profile.toml")},
-        "build": {"commands": commands, "log": str(copied_log), "log_sha256": sha256(copied_log)},
-        "environment": environment, "external_inputs": external, "elf_runtime": evidence,
-        "nix_closure": closure, "gc_roots": gc_roots,
-        "programs": programs(root), "cohorts": cohorts(),
-        "compiler_service_source": {
-            "record_path": str(service_record_path), "record_sha256": sha256(service_record_path),
-            "source_id": service_record["source_id"], "profile_id": service_record["profile_id"],
-            "launch_configuration_sha256": environment["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256"]},
-    }
-    descriptor["inventory"] = inventory(root, [DESCRIPTOR])
-    descriptor["inventory_sha256"] = digest_inventory(descriptor["inventory"])
-    destination = root / DESCRIPTOR
-    write_json(destination, descriptor)
-    verify(destination)
-    for path in root.rglob("*"):
-        if not path.is_symlink():
-            path.chmod(path.stat().st_mode & ~0o222)
-    root.chmod(root.stat().st_mode & ~0o222)
-    return destination
-
-def verify_frozen_inventory(root: Path, descriptor: dict) -> dict:
-    observed = inventory(root, [DESCRIPTOR])
-    if observed != descriptor["inventory"]:
-        raise ValueError("frozen runtime inventory changed")
-    if digest_inventory(descriptor["inventory"]) != descriptor["inventory_sha256"]:
-        raise ValueError("runtime inventory digest mismatch")
-    return observed
-
-def verify(path: Path) -> dict:
-    descriptor = json.loads(path.read_text())
-    root = Path(descriptor["bundle_root"])
-    if not root.is_absolute() or root != root.resolve(strict=True) or path.absolute() != root / DESCRIPTOR or descriptor["schema"] != QUALIFICATION_SCHEMA or descriptor["kind"] != "native-runtime-qualification":
-        raise ValueError("qualification descriptor was relocated or has an unsupported schema")
-    if descriptor["stdlib_mode"] not in ("source-backed", "catalog-backed") or descriptor["feature_profile"] != "embedded-native":
-        raise ValueError("qualification is not the selected native source mode")
-    if descriptor["programs"] != programs(root) or descriptor["cohorts"] != cohorts():
-        raise ValueError("qualification cannot replace its owned programs or mandatory test cohorts")
-    observed_inventory = verify_frozen_inventory(root, descriptor)
-    verify_frozen_test_fixtures(root, descriptor["test_fixtures"])
-    contract = json.loads((root / "share/exomonad/native-build-contract.json").read_text())
-    verify_fixture_source_contract(descriptor["test_fixtures"], contract)
-    if any(descriptor.get(field) != contract.get(field) for field in (*BUILD_CONTRACT_FIELDS, "native_catalog", "native_root_entry", "native_builtin_entries", "generated_root_source", "generated_builtin_sources")):
-        raise ValueError("qualification differs from the owning native build contract")
-    if not contract["source_inputs"] or digest_inventory(contract["source_inputs"]) != contract["source_inputs_sha256"]:
-        raise ValueError("native build source manifest is missing or has an invalid digest")
-    verify_artifact_contract(root, contract, observed_inventory)
-    if workspace_gitlink(root / "share/exomonad/workspace-gitlink.json") != descriptor["workspace_gitlink"]:
-        raise ValueError("qualification differs from its recorded workspace Gitlink")
-    if descriptor["environment"].get("TIDEPOOL_TEST_FIXTURE_ROOT") != str(root / TEST_FIXTURE_ROOT):
-        raise ValueError("qualification does not bind the frozen test fixture tree")
-    if set(descriptor["external_inputs"]) != EXTERNAL_INPUTS:
-        raise ValueError("qualification requires every declared Nix runtime input")
-    for item in descriptor["external_inputs"].values():
-        selected = nix_path(Path(item["path"]))
-        if str(store_root(selected)) != item["store_path"]:
-            raise ValueError(f"declared Nix selection changed: {selected}")
-    browser_node = browser_node_executable(
-        Path(descriptor["external_inputs"]["TIDEPOOL_BROWSER_NODE"]["path"]))
-    selected_compilers = offline_compilers(contract.get("offline_compilers"))
-    if any(descriptor["external_inputs"][name]["path"] != selected_compilers[name]
-           for name in OFFLINE_COMPILERS):
-        raise ValueError("retained offline compiler differs from the assembled compiler contract")
-    tools = native_runtime_tools(Path(descriptor["external_inputs"]["runtime_tools"]["path"]))
-    registered_roots = _RegisteredGcRoots(tools, descriptor["nix_closure"]["roots"])
-    expected_roots = {item["store_path"] for item in descriptor["external_inputs"].values()}
-    if not isinstance(descriptor.get("compiler_service_source"), dict):
-        raise ValueError("current frozen qualification requires its compiler service source")
-    service = descriptor["compiler_service_source"]
-    record_path = root / "share/exomonad/compiler-service/compiler-service-source.json"
-    if service.get("record_path") != str(record_path) or sha256(record_path) != service.get("record_sha256"):
-        raise ValueError("frozen compiler package source record changed")
-    record = json.loads(record_path.read_text())
-    if (record.get("source_id") != service.get("source_id") or _package_source_id(record) != service.get("source_id")
-            or record.get("profile_id") != service.get("profile_id")
-            or record.get("declaration") != {
-                "kind": "frozen-native-bundle", "descriptor": str(path), "source_oid": descriptor["source_oid"],
-                "build_contract_sha256": sha256(root / "share/exomonad/native-build-contract.json")}
-            or service.get("launch_configuration_sha256") != sha256(root / "share/exomonad/compiler-service/compiler-service-source.bin")):
-        raise ValueError("frozen compiler package source association changed")
-    expected_roots.update(record["nix_closure"]["roots"])
-    verified_catalog = None
-    if descriptor["stdlib_mode"] == "catalog-backed":
-        verified_catalog = _verify_native_catalog_bundle(
-            root, tools, contract, _registered_roots=registered_roots)
-        expected_roots.add(verified_catalog.snapshot_root)
-    for item in descriptor["elf_runtime"].values():
-        if item["linkage"] == "dynamic":
-            expected_roots.add(item["loader_store_path"])
-            expected_roots.update(library["store_path"] for library in item["libraries"].values() if "store_path" in library)
-    if descriptor["nix_closure"]["roots"] != sorted(expected_roots):
-        raise ValueError("Nix closure does not retain every selected runtime dependency")
-    if nix_metadata(tools, descriptor["nix_closure"]["roots"]) != descriptor["nix_closure"]:
-        raise ValueError("declared immutable Nix closure identity changed")
-    expected_gc_roots = {str(root / "share/exomonad/gc-roots" / hashlib.sha256(selected.encode()).hexdigest()): selected
-                         for selected in expected_roots}
-    if len(descriptor["gc_roots"]) != len(expected_gc_roots) or {item["path"]: item["store_path"] for item in descriptor["gc_roots"]} != expected_gc_roots:
-        raise ValueError("deployment must pin exactly its declared Nix runtime roots")
-    for pinned in descriptor["gc_roots"]:
-        if not _package_root_present(pinned):
-            raise ValueError("deployment Nix GC root was removed or changed")
-    verify_registered_gc_roots(tools, descriptor["gc_roots"], registered_roots)
-    expected_environment = _native_environment(root, verified_catalog, tools, package_scope=CompilerPackageScope.ROOTED_SERVICE)
-    expected_environment.update(
-        TIDEPOOL_BROWSER_NODE=str(browser_node),
-        TIDEPOOL_BROWSER_DRIVER=str(root / "share/exomonad/browser-driver/driver.mjs"),
-        PLAYWRIGHT_BROWSERS_PATH=descriptor["external_inputs"]["PLAYWRIGHT_BROWSERS_PATH"]["path"],
-    )
-    if descriptor["environment"] != expected_environment:
-        raise ValueError("qualification cannot replace its declared runtime environment")
-    if loader_evidence(root, execution_environment(descriptor)) != descriptor["elf_runtime"]:
-        raise ValueError("native runtime loader dependency resolution changed")
-    return descriptor
 
 def compiler_trace_selection(execution: dict, profile: str) -> bool:
     """An applied compiler writer, not a requested label, owns capture evidence."""
@@ -3444,241 +1917,324 @@ def analyze_harness_performance(descriptor, records, record_paths, cohort, behav
     return report
 
 
-class NativeExecution:
-    """One actual host child selected and recorded by the frozen owner."""
-    def __init__(self, path, descriptor, command, process, started_ns, descriptor_sha256):
-        self.path, self.descriptor, self.command = path, descriptor, command
-        self.process, self.started_ns = process, started_ns
-        self.descriptor_sha256 = descriptor_sha256
+# Runtime records retain exact local inputs; service epochs own their separate roots.
+LOCAL_RUNTIME = "share/exomonad/runtime-inputs.json"
+RUN_RUNTIME = "runtime-inputs.json"
+RUNTIME_PROGRAMS = {"host": "exomonad", "view_helper": "exomonad-view-helper",
+                    "frontend": "tidepool-extract", "worker": "tidepool-extract-worker"}
+RUNTIME_ENVIRONMENT = frozenset((
+    "PATH", "TIDEPOOL_EXTRACT", "TIDEPOOL_EXTRACT_WORKER", "TIDEPOOL_GHC_LIBDIR",
+    "TIDEPOOL_COMPILER_DEPLOYMENT", "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+    "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256", "TIDEPOOL_PRELUDE_DIR",
+    "EXOMONAD_EMBEDDED_ASSET_ROOT", "EXOMONAD_WORKSPACE_GITLINK",
+    "EXOMONAD_WORKSPACE_GIT_BUNDLE", "EXOMONAD_NIX_BIN", "EXOMONAD_RUNTIME_INPUTS",
+))
 
-    def record(self, report: Path) -> None:
-        write_json(report, {
-            "schema": 1, "descriptor_sha256": self.descriptor_sha256, "command": self.command,
-            "source_oid": self.descriptor["source_oid"], "harness_revision": self.descriptor["harness_revision"],
-            "profile": self.descriptor["profile"], "stdlib_mode": self.descriptor["stdlib_mode"],
-            "process_execution_count": 1, "executed_test_count": None,
-            "exit_code": self.process.returncode, "elapsed_ns": time.monotonic_ns() - self.started_ns,
-        })
 
-def launch_execution(path: Path, arguments: list[str], *, stdout=None, stderr=None,
-                     cache_root: Path | None = None) -> NativeExecution:
-    """Expose the same verified operation to CLI and asynchronous observers."""
+def runtime_file(path: Path) -> dict:
+    selected = path.resolve(strict=True)
+    if not selected.is_file():
+        raise ValueError(f"runtime input is not a regular file: {path}")
+    return {"path": str(selected), "sha256": sha256(selected)}
+
+
+def _runtime_inventory(root: Path, scopes: list[str]) -> dict:
+    result = {}
+    for scope in scopes:
+        path = root / scope
+        if path.is_file():
+            result[scope] = {"kind": "file", "sha256": sha256(path),
+                             "bytes": path.stat().st_size,
+                             "executable": bool(path.stat().st_mode & 0o111)}
+        elif path.is_dir():
+            result.update({scope + "/" + name: entry for name, entry in inventory(path).items()})
+        else:
+            raise ValueError(f"missing runtime input scope: {path}")
+    return result
+
+
+def _runtime_environment(root: Path, record_path: Path, tools: Path, ghc: Path,
+                         programs: dict, data: Path, service: Path) -> dict:
+    config = service / "compiler-service-source.bin"
+    return {
+        "PATH": str(tools / "bin") + ":" + str(root / "bin") + ":/run/current-system/sw/bin",
+        "TIDEPOOL_EXTRACT": programs["frontend"]["path"],
+        "TIDEPOOL_EXTRACT_WORKER": programs["worker"]["path"],
+        "TIDEPOOL_GHC_LIBDIR": str(ghc),
+        "TIDEPOOL_COMPILER_DEPLOYMENT": str(root / "compiler-deployment.json"),
+        "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG": str(config),
+        "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256": sha256(config),
+        "TIDEPOOL_PRELUDE_DIR": str(data / "sources/lib"),
+        "EXOMONAD_EMBEDDED_ASSET_ROOT": str(data / "web"),
+        "EXOMONAD_WORKSPACE_GITLINK": str(data / "workspace-gitlink.json"),
+        "EXOMONAD_WORKSPACE_GIT_BUNDLE": str(data / "workspace.bundle"),
+        "EXOMONAD_NIX_BIN": str(tools / "bin/nix"),
+        "EXOMONAD_RUNTIME_INPUTS": str(record_path),
+    }
+
+
+def _declare_runtime_compiler(root: Path, data: Path, programs: dict, tools: Path,
+                              ghc: Path, profile: str) -> dict:
+    service = root / "compiler-service"
+    authority = declare_compiler_service_source(argparse.Namespace(
+        frontend=Path(programs["frontend"]["path"]), worker=Path(programs["worker"]["path"]),
+        ghc_libdir=ghc, runtime_tools=tools, output=service, profile=profile))
+    shutil.copyfile(authority, root / "compiler-deployment.json")
+    source = service / "compiler-service-source.json"
+    value = json.loads(source.read_text())
+    return {"record_path": str(source), "record_sha256": sha256(source),
+            "source_id": value["source_id"], "profile_id": value["profile_id"],
+            "launch_configuration_sha256": sha256(service / "compiler-service-source.bin")}
+
+
+def _runtime_record(root: Path, data: Path, record_path: Path, programs: dict,
+                    tools: Path, ghc: Path, profile: str, kind: str) -> dict:
+    if profile not in ("fast-dev", "debug", "production"):
+        raise ValueError("unsupported native runtime profile")
+    source = _declare_runtime_compiler(root, data, programs, tools, ghc, profile)
+    return {"schema": 1, "kind": kind, "run_root" if kind == "exomonad-run-runtime" else "root": str(root),
+            "profile": profile, "programs": programs, "runtime_tools": str(tools), "ghc_libdir": str(ghc),
+            "issuer": {"python": str(nix_path(tools / "bin/python3")),
+                       "qualification": str(data / "qualification.py")},
+            "compiler_service_source": source,
+            "environment": _runtime_environment(root, record_path, tools, ghc, programs, data, root / "compiler-service")}
+
+
+def assemble_local_runtime(args) -> Path:
+    """One Buck action selects local runtime inputs, independently of test resources."""
+    root = args.output.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    tools, ghc = native_runtime_tools(args.runtime_tools), nix_path(args.ghc_libdir)
+    data = root / "share/exomonad"
+    data.mkdir(parents=True)
+    (root / "bin").mkdir()
+    (data / "runtime-tools").symlink_to(tools)
+    programs = {}
+    for name, source in (("host", args.host), ("view_helper", args.view_helper),
+                         ("frontend", args.frontend), ("worker", args.worker)):
+        destination = root / "bin" / ("exomonad-unwrapped" if name == "host" else RUNTIME_PROGRAMS[name])
+        shutil.copy2(source.resolve(strict=True), destination)
+        programs[name] = runtime_file(destination)
+    shutil.copytree(args.sources.resolve(strict=True), data / "sources", symlinks=False)
+    shutil.copytree((args.assets / "web").resolve(strict=True), data / "web", symlinks=False)
+    for name, source in (("workspace-gitlink.json", args.workspace_gitlink),
+                         ("workspace.bundle", args.workspace_git_bundle),
+                         ("qualification.py", Path(__file__)),
+                         ("owned_service_report.py", Path(__file__).with_name("owned_service_report.py"))):
+        shutil.copy2(source.resolve(strict=True), data / name)
+    verify_workspace_bundle(data / "workspace.bundle", workspace_gitlink(data / "workspace-gitlink.json"), tools / "bin/git")
+    if not (data / "web/index.html").is_file():
+        raise ValueError("local runtime requires the built web assets")
+    wrapper = root / "bin/exomonad"
+    wrapper.write_text(f"#!{tools}/bin/bash\n" + args.entrypoint_template.read_text().split("\n", 1)[1])
+    wrapper.chmod(0o755)
+    path = root / LOCAL_RUNTIME
+    record = _runtime_record(root, data, path, programs, tools, ghc, args.profile, "exomonad-local-runtime")
+    record["scopes"] = ["bin", "share/exomonad", "compiler-service", "compiler-deployment.json"]
+    record["inventory"] = _runtime_inventory(root, record["scopes"])
+    record["inventory"].pop(LOCAL_RUNTIME, None)
+    write_json(path, record)
+    return path
+
+
+def _verify_runtime_record(path: Path, kind: str) -> dict:
     path = path.absolute()
-    descriptor = verify(path)
-    if not arguments or any(flag in arguments for flag in ("--help", "-h", "--version", "-V")):
-        raise ValueError("live execution requires an actual package operation")
-    command = [descriptor["programs"]["host"], *arguments]
-    environment = execution_environment(descriptor)
-    if cache_root is not None:
-        environment["XDG_CACHE_HOME"] = str(cache_root.resolve(strict=True))
-    admitted_digest = sha256(path)
-    started = time.monotonic_ns()
-    process = subprocess.Popen(command, env=environment, stdout=stdout, stderr=stderr)
-    return NativeExecution(path, descriptor, command, process, started, admitted_digest)
+    if path != path.resolve(strict=True):
+        raise ValueError("runtime record must use its canonical path")
+    record = json.loads(path.read_text())
+    if record.get("schema") != 1 or record.get("kind") != kind:
+        raise ValueError("unsupported runtime input record")
+    root = Path(record["run_root" if kind == "exomonad-run-runtime" else "root"])
+    if root != root.resolve(strict=True) or path != root / (RUN_RUNTIME if kind == "exomonad-run-runtime" else LOCAL_RUNTIME):
+        raise ValueError("runtime record moved from its issued location")
+    if record.get("profile") not in ("fast-dev", "debug", "production"):
+        raise ValueError("unsupported native runtime profile")
+    expected_scopes = (["bin", "runtime", "compiler-service", "compiler-deployment.json"] if kind == "exomonad-run-runtime"
+                       else ["bin", "share/exomonad", "compiler-service", "compiler-deployment.json"])
+    if record.get("scopes") != expected_scopes:
+        raise ValueError("runtime inventory scope changed")
+    observed = _runtime_inventory(root, expected_scopes)
+    observed.pop(path.relative_to(root).as_posix(), None)
+    if observed != record["inventory"]:
+        raise ValueError("runtime input inventory changed")
+    tools, ghc = native_runtime_tools(Path(record["runtime_tools"])), nix_path(Path(record["ghc_libdir"]))
+    data = root / ("runtime" if kind == "exomonad-run-runtime" else "share/exomonad")
+    issuer = {"python": str(nix_path(tools / "bin/python3")), "qualification": str(data / "qualification.py")}
+    if record.get("issuer") != issuer:
+        raise ValueError("runtime issuer changed")
+    programs = record.get("programs", {})
+    if set(programs) != set(RUNTIME_PROGRAMS):
+        raise ValueError("runtime program selection changed")
+    for name, item in programs.items():
+        target = root / "bin" / ("exomonad-unwrapped" if name == "host" and kind == "exomonad-local-runtime" else RUNTIME_PROGRAMS[name])
+        if item != runtime_file(target) or not os.access(target, os.X_OK):
+            raise ValueError("runtime program changed: " + name)
+    source = record["compiler_service_source"]
+    if source["record_path"] != str(root / "compiler-service/compiler-service-source.json"):
+        raise ValueError("runtime compiler source moved")
+    service, _ = _verify_package_source_record(argparse.Namespace(
+        record=Path(source["record_path"]), record_sha256=source["record_sha256"],
+        source_id=source["source_id"], profile_id=source["profile_id"]))
+    if service["frontend_path"] != programs["frontend"]["path"] or service["worker_path"] != programs["worker"]["path"]:
+        raise ValueError("runtime compiler source selects other binaries")
+    if service["build_profile"] != record["profile"] or service["ghc_libdir"] != str(ghc) or service["runtime_tools"] != str(tools):
+        raise ValueError("runtime compiler profile differs from its declaration")
+    authority = json.loads((root / "compiler-deployment.json").read_text())
+    if authority != json.loads((root / "compiler-service/compiler-deployment.json").read_text()):
+        raise ValueError("runtime compiler authority differs from its issuer")
+    expected_env = _runtime_environment(root, path, tools, ghc, programs, data, root / "compiler-service")
+    if record.get("environment") != expected_env or set(expected_env) != RUNTIME_ENVIRONMENT:
+        raise ValueError("runtime environment differs from its inputs")
+    if source["launch_configuration_sha256"] != expected_env["TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256"]:
+        raise ValueError("runtime compiler configuration seal changed")
+    if kind == "exomonad-run-runtime":
+        if record["nix_closure"] != nix_metadata(tools, record["nix_closure"]["roots"]):
+            raise ValueError("run runtime Nix closure changed")
+        verify_registered_gc_roots(tools, record["gc_roots"])
+    return record
 
 
-def run_catalog_gate(args) -> int:
-    path = args.descriptor.absolute()
-    descriptor = verify(path)
-    if descriptor["stdlib_mode"] != "catalog-backed":
-        raise ValueError("catalog gate requires the qualified native catalog mode")
-    output = args.output.absolute()
-    if output != output.resolve():
-        raise ValueError("catalog gate requires a canonical evidence directory")
-    output.mkdir(parents=True, exist_ok=False, mode=0o700)
-    root = Path(descriptor["bundle_root"])
-    tools = Path(descriptor["external_inputs"]["runtime_tools"]["path"])
-    command = [str(tools / "bin/bash"), str(root / "share/exomonad/packaged-catalog-consumer.sh"),
-               str(path), str(tools / "bin/bwrap"), str(output), str(tools / "bin/python3")]
-    admitted_digest = sha256(path)
-    started = time.monotonic_ns()
-    result = subprocess.run(command, env=qualification_execution_environment(descriptor), check=False)
-    records = [json.loads(record.read_text()) for record in sorted((output / "tests").glob("*.json"))]
-    completed = (result.returncode == 0 and len(records) == 1 and records[0].get("test") == CATALOG_TEST
-                 and records[0].get("passed") is True
-                 and records[0].get("execution", {}).get("executed_test_count") == 1
-                 and records[0].get("execution", {}).get("exit_code") == 0)
-    counts = [record.get("execution", {}).get("executed_test_count") for record in records]
-    executed_count = sum(counts) if all(type(count) is int and count >= 0 for count in counts) else None
-    write_json(output / "report.json", {
-        "schema": 1, "kind": "native-catalog-gate", "descriptor": str(path),
-        "descriptor_sha256": admitted_digest, "bundle_root": str(root),
-        "source_oid": descriptor["source_oid"], "harness_revision": descriptor["harness_revision"],
-        "profile": descriptor["profile"], "stdlib_mode": descriptor["stdlib_mode"],
-        "native_catalog": descriptor["native_catalog"], "command": command,
-        "selected_test_count": 1,
-        "executed_test_count": executed_count,
-        "exit_code": result.returncode, "completed": completed,
-        "elapsed_ns": time.monotonic_ns() - started, "tests": records,
-    })
-    return 0 if completed else (result.returncode or 1)
+def verify(path: Path) -> dict:
+    return _verify_runtime_record(path, "exomonad-local-runtime")
+
+
+def _verified_launch_view(record: dict) -> dict:
+    return {"schema": 1, "run_root": record["run_root"], "issuer": record["issuer"],
+            "programs": {name: item["path"] for name, item in record["programs"].items()},
+            "environment": record["environment"],
+            "compiler_deployment": record["environment"]["TIDEPOOL_COMPILER_DEPLOYMENT"]}
+
+
+def retain_run_runtime(args) -> dict:
+    """Issue once at permanent run paths; failures retain partial evidence and roots."""
+    selected = verify(args.runtime)
+    if sha256(args.expect_host.resolve(strict=True)) != selected["programs"]["host"]["sha256"]:
+        raise ValueError("running host differs from the selected runtime")
+    root = args.run_root.absolute()
+    _private_package_directory(root)
+    if (root / RUN_RUNTIME).exists():
+        raise FileExistsError("run runtime was already admitted; reopen it with verify-run-runtime")
+    (root / "bin").mkdir()
+    programs = {}
+    for name, item in selected["programs"].items():
+        destination = root / "bin" / RUNTIME_PROGRAMS[name]
+        shutil.copy2(item["path"], destination)
+        programs[name] = runtime_file(destination)
+        if programs[name]["sha256"] != item["sha256"]:
+            raise ValueError("runtime program changed while retaining: " + name)
+    data = root / "runtime"
+    selected_data = Path(selected["root"]) / "share/exomonad"
+    shutil.copytree(selected_data, data, symlinks=False,
+                    ignore=lambda directory, names: ["runtime-inputs.json", "runtime-tools"]
+                    if Path(directory) == selected_data else [])
+    tools, ghc = native_runtime_tools(Path(selected["runtime_tools"])), nix_path(Path(selected["ghc_libdir"]))
+    (data / "runtime-tools").symlink_to(tools)
+    expected_data = {name.removeprefix("share/exomonad/"): item for name, item in selected["inventory"].items()
+                     if name.startswith("share/exomonad/")}
+    if inventory(data) != expected_data:
+        raise ValueError("runtime data changed while retaining")
+    path = root / RUN_RUNTIME
+    record = _runtime_record(root, data, path, programs, tools, ghc, selected["profile"], "exomonad-run-runtime")
+    service = json.loads(Path(record["compiler_service_source"]["record_path"]).read_text())
+    environment = _package_environment(ghc)
+    closure_inputs = [Path(value) for value in service["nix_closure"]["roots"]]
+    closure_inputs += [tools, *_package_loader_roots([Path(item["path"]) for item in programs.values()], environment)]
+    record["nix_closure"], record["gc_roots"] = pin_nix_closure(data, tools, closure_inputs)
+    record["scopes"] = ["bin", "runtime", "compiler-service", "compiler-deployment.json"]
+    record["inventory"] = _runtime_inventory(root, record["scopes"])
+    for scope in record["scopes"]:
+        selected_path = root / scope
+        paths = list(selected_path.rglob("*")) if selected_path.is_dir() else [selected_path]
+        for retained in paths:
+            if retained.is_file() and not retained.is_symlink():
+                with retained.open("rb") as stream:
+                    os.fsync(stream.fileno())
+        for directory in sorted((item for item in paths if item.is_dir() and not item.is_symlink()),
+                                key=lambda item: len(item.parts), reverse=True):
+            _sync_directory(directory)
+        if selected_path.is_dir():
+            _sync_directory(selected_path)
+    write_private_json(path, record)
+    return _verified_launch_view(_verify_runtime_record(path, "exomonad-run-runtime"))
+
+
+def verify_run_runtime(root: Path) -> dict:
+    return _verified_launch_view(_verify_runtime_record(root / RUN_RUNTIME, "exomonad-run-runtime"))
+
+
+def exec_local_runtime(args) -> None:
+    record = verify(args.runtime)
+    arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
+    environment = execution_environment(record)
+    os.execvpe(record["programs"]["host"]["path"], [record["programs"]["host"]["path"], *arguments], environment)
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    package_declaration = commands.add_parser("declare-compiler-service-source")
+    declaration = commands.add_parser("declare-compiler-service-source")
     for key in ("frontend", "worker", "ghc-libdir", "runtime-tools", "output"):
-        package_declaration.add_argument("--" + key, required=True, type=Path)
-    package_declaration.add_argument("--profile", required=True, choices=("fast-dev", "debug", "production"))
-    package_acquire = commands.add_parser("acquire-compiler-service-source")
-    package_acquire.add_argument("--record", required=True, type=Path)
-    package_acquire.add_argument("--owner-directory", required=True, type=Path)
-    package_acquire.add_argument("--attempt", required=True, type=Path)
-    package_acquire.add_argument("--attempt-sha256", required=True)
-    for key in ("record-sha256", "source-id", "profile-id", "service-epoch"):
-        package_acquire.add_argument("--" + key, required=True)
-    package_release = commands.add_parser("release-compiler-service-source")
+        declaration.add_argument("--" + key, required=True, type=Path)
+    declaration.add_argument("--profile", required=True, choices=("fast-dev", "debug", "production"))
+    acquire = commands.add_parser("acquire-compiler-service-source")
+    for key in ("record", "owner-directory", "attempt"):
+        acquire.add_argument("--" + key, required=True, type=Path)
+    for key in ("record-sha256", "source-id", "profile-id", "service-epoch", "attempt-sha256"):
+        acquire.add_argument("--" + key, required=True)
+    release = commands.add_parser("release-compiler-service-source")
     for key in ("receipt", "complete-retirement"):
-        package_release.add_argument("--" + key, required=True, type=Path)
-    package_release.add_argument("--receipt-sha256", required=True)
-    partial_settle = commands.add_parser("settle-compiler-service-attempt")
+        release.add_argument("--" + key, required=True, type=Path)
+    release.add_argument("--receipt-sha256", required=True)
+    settle = commands.add_parser("settle-compiler-service-attempt")
     for key in ("record", "owner-directory", "attempt", "provider-outcome", "complete-retirement"):
-        partial_settle.add_argument("--" + key, required=True, type=Path)
+        settle.add_argument("--" + key, required=True, type=Path)
     for key in ("record-sha256", "source-id", "profile-id", "service-epoch", "attempt-sha256", "provider-outcome-sha256"):
-        partial_settle.add_argument("--" + key, required=True)
-    snapshot = commands.add_parser("snapshot-sources")
-    for key in ("sources", "effects", "jev-sources", "cohort", "root-entry-source", "workbench-entry-source", "async-workbench-entry-source", "output"):
-        snapshot.add_argument("--" + key, required=True, type=Path)
-    retained = commands.add_parser("retain-sources")
-    for key in ("snapshot", "output", "runtime-tools"):
-        retained.add_argument("--" + key, required=True, type=Path)
-    selected = commands.add_parser("select-sources")
-    for key in ("record", "snapshot", "runtime-tools"):
-        selected.add_argument("--" + key, required=True, type=Path)
-    producer_inputs = ("snapshot", "source-root", "declared-source-root", "retention-record", "retention-record-origin", "runtime-tools", "producer", "frontend", "worker", "compiler-service", "ghc-libdir", "output")
-    for name in ("build-catalog", "inspect-catalog", "build-root-entry", "build-builtin-entry"):
-        catalog = commands.add_parser(name)
-        for key in producer_inputs:
-            catalog.add_argument("--" + key, required=True, type=Path)
-        catalog.add_argument("--invocation-output", type=Path,
-                             help="declared invocation evidence output (default: OUTPUT.invocation)")
-        if name == "build-builtin-entry":
-            catalog.add_argument("--entry-name", required=True, choices=tuple(BUILTIN_ENTRY_SOURCES))
-        if name == "inspect-catalog":
-            catalog.add_argument("--timeout", required=True, type=int,
-                                 help="producer wall limit in seconds (600–1800)")
-    gate = commands.add_parser("catalog-gate")
-    gate.add_argument("descriptor", type=Path)
-    gate.add_argument("--output", type=Path, required=True)
-    stage = commands.add_parser("assemble")
-    stage.add_argument("--catalog", type=Path)
-    stage.add_argument("--root-entry", type=Path)
-    stage.add_argument("--workbench-entry", type=Path)
-    stage.add_argument("--async-workbench-entry", type=Path)
-    for key in ("output", "host", "view-helper", "frontend", "worker", "libtest", "rustc", "cc", "build-sources", "workspace-gitlink", "workspace-git-bundle", "sources", "assets", "libraries", "harness-revision", "runtime-tools", "ghc-libdir", "entrypoint-template", "test-fixtures", "fixture-manifest", "recipe-workspace", "browser-driver"):
-        stage.add_argument("--" + key, required=True, type=Path)
-    stage.add_argument("--profile", required=True, choices=("fast-dev", "debug", "production"))
-    frozen = commands.add_parser("freeze")
-    for key in ("bundle", "output", "source-root", "browser-node", "playwright-browsers", "build-log", "build-commands"):
-        frozen.add_argument("--" + key, required=True, type=Path)
-    frozen.add_argument("--expect-profile", required=True, choices=("fast-dev", "debug", "production"))
-    checked = commands.add_parser("verify")
-    checked.add_argument("descriptor", type=Path)
-    environment = commands.add_parser("environment")
-    environment.add_argument("descriptor", type=Path)
-    environment.add_argument("--shell", action="store_true")
-    run = commands.add_parser("run")
-    run.add_argument("descriptor", type=Path)
-    run.add_argument("--cohort", required=True, choices=tuple(cohorts()))
-    run.add_argument("--exact-test", action="append",
-                     help="repeat to select exact members of the sealed cohort (default: all)")
-    run.add_argument("--output", required=True, type=Path)
-    run.add_argument("--jobs", type=int, default=1,
-                     help="maximum concurrent test processes (default: 1)")
-    for flag in ("foreground-jobs", "preparation-jobs"):
-        run.add_argument("--" + flag, type=int,
-                         help="positive per-request compiler allowance; independent of --jobs")
-    run.add_argument("--compiler-workers", type=int,
-                     help="positive resident compiler worker count; independent of --jobs")
-    run.add_argument("--compiler-mode", choices=("direct", "owned-resident"),
-                     help="isolated per-case compiler lifecycle (default: cohort selection)")
-    run.add_argument("--trace-profile", choices=("full", "minimal"),
-                     help="select full attribution or minimal overhead-control capture")
-    run.add_argument("--delegated-service", action="store_true",
-                     help="run each test in the isolated runner's delegated user service")
-    run.add_argument("--service-slice",
-                     help="delegated user service slice (default: app.slice)")
-    live = commands.add_parser("exec")
-    live.add_argument("descriptor", type=Path)
-    live.add_argument("--report", required=True, type=Path)
-    live.add_argument("arguments", nargs=argparse.REMAINDER)
+        settle.add_argument("--" + key, required=True)
+    assemble = commands.add_parser("assemble-local-runtime")
+    for key in ("output", "host", "view-helper", "frontend", "worker", "sources", "assets", "workspace-gitlink", "workspace-git-bundle", "runtime-tools", "ghc-libdir", "entrypoint-template"):
+        assemble.add_argument("--" + key, required=True, type=Path)
+    assemble.add_argument("--profile", required=True, choices=("fast-dev", "debug", "production"))
+    retain = commands.add_parser("retain-run-runtime")
+    for key in ("runtime", "run-root", "expect-host"):
+        retain.add_argument("--" + key, required=True, type=Path)
+    reopen = commands.add_parser("verify-run-runtime")
+    reopen.add_argument("--run-root", required=True, type=Path)
+    execute = commands.add_parser("exec-local-runtime")
+    execute.add_argument("runtime", type=Path)
+    execute.add_argument("arguments", nargs=argparse.REMAINDER)
     cancel = commands.add_parser("cancel")
-    cancel.add_argument("receipt", type=Path,
-                         help="private run-owner.json from the running qualification")
+    cancel.add_argument("receipt", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == "declare-compiler-service-source":
             print(declare_compiler_service_source(args))
         elif args.command == "acquire-compiler-service-source":
             sys.stdout.buffer.write(acquire_compiler_service_source(args))
-        elif args.command == "settle-compiler-service-attempt":
-            print(settle_compiler_service_attempt(args))
         elif args.command == "release-compiler-service-source":
             print(release_compiler_service_source(args))
-        elif args.command == "snapshot-sources":
-            snapshot_catalog_sources(args)
-        elif args.command == "retain-sources":
-            print(retain_catalog_sources(args))
-        elif args.command == "select-sources":
-            print(verify_retained_catalog_sources(args.record, args.snapshot, nix_path(args.runtime_tools)))
-        elif args.command == "build-catalog":
-            build_native_catalog(args)
-        elif args.command in ("build-root-entry", "build-builtin-entry"):
-            build_native_root_entry(args)
-        elif args.command == "inspect-catalog":
-            print(inspect_native_catalog(args))
-        elif args.command == "catalog-gate":
-            return run_catalog_gate(args)
-        elif args.command == "assemble":
-            assemble(args)
-        elif args.command == "freeze":
-            print(freeze(args))
-        elif args.command == "verify":
-            verify(args.descriptor.absolute())
-        elif args.command == "environment":
-            descriptor = verify(args.descriptor.absolute())
-            selected = dict(descriptor["environment"])
-            selected.update(TIDEPOOL_NATIVE_LIBTEST=descriptor["programs"]["libtest"],
-                            TIDEPOOL_NATIVE_DESCRIPTOR=str(args.descriptor.absolute()))
-            if args.shell:
-                print("unset " + " ".join(UNSET_ENVIRONMENT))
-                for key, value in sorted(selected.items()):
-                    print("export " + key + "=" + shlex.quote(value))
-            else:
-                print(json.dumps({"set": selected, "unset": UNSET_ENVIRONMENT}, sort_keys=True))
-        elif args.command == "run":
-            return run_cohort(args)
+        elif args.command == "settle-compiler-service-attempt":
+            print(settle_compiler_service_attempt(args))
+        elif args.command == "assemble-local-runtime":
+            print(assemble_local_runtime(args))
+        elif args.command == "retain-run-runtime":
+            print(json.dumps(retain_run_runtime(args), sort_keys=True))
+        elif args.command == "verify-run-runtime":
+            print(json.dumps(verify_run_runtime(args.run_root), sort_keys=True))
+        elif args.command == "exec-local-runtime":
+            exec_local_runtime(args)
         elif args.command == "cancel":
             print(cancel_qualification(args.receipt))
-            return 0
-        elif args.command == "exec":
-            arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
-            execution = launch_execution(args.descriptor, arguments)
-            try:
-                return execution.process.wait()
-            except BaseException:
-                if execution.process.poll() is None:
-                    execution.process.kill()
-                execution.process.wait(timeout=5)
-                raise
-            finally:
-                execution.record(args.report)
         return 0
-    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
-        print(f"native qualification failed: {error}", file=sys.stderr)
-        for note in getattr(error, "__notes__", ()):
-            print(note, file=sys.stderr)
-        if isinstance(error.__cause__, BaseExceptionGroup):
-            for secondary in error.__cause__.exceptions:
-                notes = "; ".join(getattr(secondary, "__notes__", ()))
-                print(f"secondary failure ({notes or type(secondary).__name__}): {secondary}",
-                      file=sys.stderr)
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        category = ("Command" if isinstance(error, subprocess.SubprocessError)
+                    else "Io" if isinstance(error, OSError) else "InvalidInputs")
+        print(json.dumps({"schema": 1, "kind": "runtime-input-error",
+                          "error": {"kind": category, "message": str(error)}}), file=sys.stderr)
         return 1
 
 
 def cli_entrypoint(argv=None) -> None:
-    """Run the CLI and retain its signal lease through interpreter exit."""
+    """Keep the generic native test owner's signal lease through interpreter exit."""
     cli_args = sys.argv[1:] if argv is None else argv
     if cli_args[:1] == ["run"]:
         owner = _acquire_qualification_signal_owner()
@@ -3687,8 +2243,6 @@ def cli_entrypoint(argv=None) -> None:
         except BaseException:
             _release_qualification_signal_owner(owner)
             raise
-        # The process owns this final lease until interpreter shutdown. Its
-        # installed handler remains inert after reap and catches late TERM.
         atexit.register(owner.persist_dirty)
         raise SystemExit(exit_code)
     raise SystemExit(main(cli_args))
