@@ -12,6 +12,7 @@ ROOTED_RESOURCES = frozenset(('TIDEPOOL_EXTRACT', 'TIDEPOOL_EXTRACT_WORKER',
 # Static fixture settings cannot issue compiler paths or runtime coordinates.
 COMPILER_ENV = frozenset((
     'TIDEPOOL_EXTRACT', 'TIDEPOOL_EXTRACT_WORKER', 'TIDEPOOL_COMPILER_DEPLOYMENT',
+    'TIDEPOOL_PRELUDE_DIR', 'TIDEPOOL_HASKELL_ACTORS_DIR', 'TIDEPOOL_GHC',
     'TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT', 'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG',
     'TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG_SHA256', 'TIDEPOOL_COMPILER_MODULES',
     'TIDEPOOL_PREPARED_ROOT_ENTRY', 'TIDEPOOL_PREPARED_BUILTIN_ENTRIES',
@@ -114,7 +115,8 @@ def load_contract(path):
         return validate_contract(json.load(source, object_pairs_hook=_unique_object))
 
 
-def resolve_family(contract, name=None):
+def resolve_family(contract, name=None, *, public_execution=False):
+    explicit = name is not None
     if name is None:
         if len(contract['families']) != 1:
             choices = ', '.join('--execution-family ' + family for family in sorted(contract['families']))
@@ -122,7 +124,13 @@ def resolve_family(contract, name=None):
         name = next(iter(contract['families']))
     if name not in contract['families']:
         raise ValueError(f'unknown execution family {name!r}; available: ' + ', '.join(sorted(contract['families'])))
-    return {'name': name, **contract['families'][name]}
+    family = contract['families'][name]
+    if public_execution:
+        if family['disposition'] == 'support_process':
+            raise ValueError(f'support_process family {name!r} requires its owning parent process; direct execution refused')
+        if family['disposition'] == 'manual_measurement' and not explicit:
+            raise ValueError(f'manual_measurement family {name!r} requires explicit --execution-family {name}')
+    return {'name': name, **family}
 
 
 def family_requirement(family):
@@ -152,6 +160,11 @@ def validate_discovery(contract, names):
     discovered = set(names)
     for family_name, family in contract['families'].items():
         members = family['members']
+        for prefix in members.get('modules', []):
+            if not any(_module_matches(prefix, name) for name in names):
+                raise ValueError(f'{family_name}: stale members.modules: {prefix!r}')
+        if members.get('root_module') and not any('::' not in name for name in names):
+            raise ValueError(f'{family_name}: stale members.root_module')
         for kind in ('exact', 'exclude_exact'):
             stale = sorted(set(members.get(kind, [])) - discovered)
             if stale:

@@ -91,14 +91,18 @@ def family_registry(data):
 
 
 def family_commands(entry):
-    return ", ".join("just test-native " + target["target"] for target in entry["targets"].values())
+    return ", ".join("just test-native " + target["target"] for target in entry["targets"].values()
+                     if target["disposition"] != "support_process")
 
 
 def selected_family(entry, name=None):
     try:
-        family = execution_contract.resolve_family(entry["contract"], name)
+        family = execution_contract.resolve_family(entry["contract"], name, public_execution=True)
     except ValueError as error:
-        raise ValueError(f"{error}; use {family_commands(entry)}") from error
+        commands = family_commands(entry)
+        if not commands:
+            raise
+        raise ValueError(f"{error}; use {commands}") from error
     return family
 
 
@@ -116,7 +120,9 @@ def ordinary_family_labels(entries):
             if target["disposition"] == "ordinary":
                 labels.add(target["target"])
             else:
-                print(f"{target['disposition']} not executed / not qualified: just test-native {target['target']}; "
+                command = ("just test-native " + target["target"] if target["disposition"] == "manual_measurement"
+                           else target["target"] + " (owning parent process only)")
+                print(f"{target['disposition']} not executed / not qualified: {command}; "
                       "case count requires actual libtest discovery", file=sys.stderr)
     return sorted(labels)
 

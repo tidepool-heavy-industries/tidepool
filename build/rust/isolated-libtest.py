@@ -1900,7 +1900,7 @@ def main(argv=None):
     try:
         try:
             contract = execution_contract.load_contract(options.execution_contract)
-            family = execution_contract.resolve_family(contract, options.execution_family)
+            family = execution_contract.resolve_family(contract, options.execution_family, public_execution=True)
             requirement = validate_family_resources(family, options.resource_env,
                 foreground_jobs=options.foreground_jobs, preparation_jobs=options.preparation_jobs,
                 compiler_workers=options.compiler_workers)

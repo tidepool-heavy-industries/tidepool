@@ -120,6 +120,22 @@ class NativeWorkflowTests(unittest.TestCase):
             workflow.main(['test-native', '//pkg:unit_ordinary'])
         buck.assert_not_called()
 
+    def test_support_family_and_implicit_manual_execution_refuse_before_buck(self):
+        data = self.mixed_metadata()
+        for command in (['test-native', '//pkg:unit_helper'],):
+            with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck') as buck, \
+                 self.assertRaisesRegex(ValueError, 'support_process'):
+                workflow.main(command)
+            buck.assert_not_called()
+        sole = self.metadata(ROSTER)
+        entry = sole['execution_families']['//pkg:unit']
+        entry['contract']['families']['default']['disposition'] = 'manual_measurement'
+        entry['targets']['default']['disposition'] = 'manual_measurement'
+        with patch.object(workflow, 'roster', return_value=sole), patch.object(workflow, 'buck') as buck, \
+             self.assertRaisesRegex(ValueError, 'requires explicit --execution-family'):
+            workflow.main(['test-lib', 'example'])
+        buck.assert_not_called()
+
     def test_retired_alias_refuses_with_owner_issued_replacement_targets(self):
         data = self.mixed_metadata()
         data['retired_aliases']['//pkg:old'] = ['//pkg:unit_ordinary', '//pkg:unit_live']
@@ -143,7 +159,7 @@ class NativeWorkflowTests(unittest.TestCase):
         self.assertEqual(plan.getvalue().splitlines(), expected)
         report = omissions.getvalue()
         self.assertIn('manual_measurement not executed / not qualified: just test-native //pkg:scenario_live', report)
-        self.assertIn('support_process not executed / not qualified: just test-native //pkg:scenario_helper', report)
+        self.assertIn('support_process not executed / not qualified: //pkg:scenario_helper (owning parent process only)', report)
         self.assertIn('case count requires actual libtest discovery', report)
         with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck', return_value=0) as buck, \
              contextlib.redirect_stderr(io.StringIO()):
@@ -186,7 +202,7 @@ class NativeWorkflowTests(unittest.TestCase):
             self.assertEqual(workflow.main(['suite', 'example']), 0)
             self.assertEqual(buck.call_args.args[1], ['//pkg:scenario'])
             self.assertIn('not executed / not qualified: just test-native //pkg:manual', report.getvalue())
-            self.assertEqual(workflow.main(['test-target', 'example', 'manual', '--ignored',
+            self.assertEqual(workflow.main(['test-native', '//pkg:manual', '--ignored',
                                             '--exact', 'case', '--expected-count', '1']), 0)
             self.assertIn('//pkg:manual', buck.call_args.args[1])
 

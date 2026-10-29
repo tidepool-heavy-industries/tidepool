@@ -3002,6 +3002,42 @@ class IsolatedLibtestTests(unittest.TestCase):
         for name, matches in expected.items():
             self.assertEqual(runner.execution_contract.family_matches(family, name), matches)
 
+    def test_public_support_and_implicit_manual_families_refuse_before_any_child(self):
+        for disposition, selected_family in (('support_process', None), ('support_process', 'explicit'),
+                                              ('manual_measurement', None)):
+            arguments = self.contract_arguments(families={'explicit': {
+                **self.requirement(), 'disposition': disposition, 'members': {'all': True}}}, family=selected_family)
+            calls = []
+            def execute(argv, *args, **kwargs):
+                calls.append(argv)
+                return self.discover(argv)
+            with self.subTest(disposition=disposition, selected_family=selected_family):
+                result, _, errors = self.invoke(arguments, execute)
+            self.assertEqual(result, 1)
+            self.assertIn(disposition, errors)
+            self.assertEqual(calls, [], 'public refusal must precede even discovery children')
+
+    def test_stale_positive_modules_and_root_module_refuse_at_actual_discovery(self):
+        for members in ({'modules': ['suite', 'stale']}, {'root_module': True}):
+            arguments = self.contract_arguments(families={'chosen': {**self.requirement(), 'members': members}})
+            with self.subTest(members=members), patch.object(runner, 'run_one') as execute:
+                result, _, errors = self.invoke(arguments, lambda argv, *args, **kwargs: self.discover(argv))
+            self.assertEqual(result, 1)
+            self.assertIn('stale members.', errors)
+            execute.assert_not_called()
+
+    def test_known_compiler_source_environment_is_scrubbed_unless_explicitly_bound(self):
+        keys = ('TIDEPOOL_PRELUDE_DIR', 'TIDEPOOL_HASKELL_ACTORS_DIR', 'TIDEPOOL_GHC')
+        for selected in (False, True):
+            resources = {key: self.tmp.name for key in keys} if selected else {}
+            with self.subTest(selected=selected), patch.dict(os.environ, {key: '/ambient/unknown' for key in keys}):
+                os.environ.update(resources)
+                runner.resolve_resource_environment(resources)
+                environment = runner.project_family_environment(runner.execution_contract.validate_requirement(
+                    self.requirement(resources=resources)), resources)
+            self.assertEqual({key: environment.get(key) for key in keys},
+                             resources if selected else {key: None for key in keys})
+
     def test_root_module_selector_matches_only_unqualified_rust_tests(self):
         family = {'members': {'root_module': True}}
         for name, expected in (('finite_control', True), ('rooted_controls::service', False),
@@ -3408,25 +3444,24 @@ class IsolatedLibtestTests(unittest.TestCase):
             self.assertEqual(result, 0, errors)
             self.assertCountEqual(launched, expected)
 
-    def test_nonroutine_dispositions_are_explicit_and_independent_of_ignored_bit(self):
-        for disposition in ('manual_measurement', 'support_process'):
-            families = {
-                'ordinary': {**self.requirement(), 'members': {'exact': ['suite::works', 'suite::ignored']}},
-                'explicit': {**self.requirement(), 'disposition': disposition,
-                             'members': {'exact': ['suite::also_works']}}}
-            arguments = self.contract_arguments(families=families, family='explicit')
-            contract = runner.execution_contract.load_contract(arguments[1])
-            self.assertEqual(runner.execution_contract.resolve_family(contract, 'explicit')['disposition'], disposition)
-            launched = []
-            def run(argv, timeout, environment=None):
-                discovered = self.discover(argv)
-                if discovered is not None:
-                    return discovered
-                launched.append(argv[2])
-                return completed_process(argv, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
-            result, _, errors = self.invoke(arguments, run)
-            self.assertEqual(result, 0, errors)
-            self.assertEqual(launched, ['suite::also_works'])
+    def test_manual_measurement_explicit_selection_is_independent_of_ignored_bit(self):
+        families = {
+            'ordinary': {**self.requirement(), 'members': {'exact': ['suite::works', 'suite::ignored']}},
+            'explicit': {**self.requirement(), 'disposition': 'manual_measurement',
+                         'members': {'exact': ['suite::also_works']}}}
+        arguments = self.contract_arguments(families=families, family='explicit')
+        contract = runner.execution_contract.load_contract(arguments[1])
+        self.assertEqual(runner.execution_contract.resolve_family(contract, 'explicit')['disposition'], 'manual_measurement')
+        launched = []
+        def run(argv, timeout, environment=None):
+            discovered = self.discover(argv)
+            if discovered is not None:
+                return discovered
+            launched.append(argv[2])
+            return completed_process(argv, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+        result, _, errors = self.invoke(arguments, run)
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(launched, ['suite::also_works'])
 
     def test_none_and_portable_preserve_explicit_tools_loaders_and_negative_config_inputs(self):
         config = Path(self.tmp.name) / 'negative-service-config.bin'
