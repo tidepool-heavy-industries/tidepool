@@ -2956,12 +2956,14 @@ impl fmt::Display for ActorCompilerCheckUnconfirmed {
 }
 impl std::error::Error for ActorCompilerCheckUnconfirmed {}
 
-/// Typecheck the frozen workspace without producing or discarding native code.
+/// Admit the captured source for a workspace check, then typecheck it without
+/// producing or discarding native code. Recovery uses the retained source owner.
 pub(crate) fn validate_workspace_program(
     inputs: &crate::exomonad::workspace::FrozenWorkspace,
     run_root: &Path,
     settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) -> Result<(), Box<dyn std::error::Error>> {
+    crate::exomonad::source::SourceLayer::new(run_root).ensure_active(inputs)?;
     typecheck_candidate_revision(
         inputs,
         run_root,

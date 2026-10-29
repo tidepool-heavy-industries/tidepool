@@ -258,9 +258,6 @@ impl SourceLayer {
             .unwrap_or_default())
     }
 
-    /// Materialize the initial revision from the run's own frozen capture, unless a
-    /// revision is already active. Idempotent, and the only way `active` comes
-    /// into existence: every compile in the run needs it to resolve.
     /// Reopen the source published before durable host launch admission.
     /// Missing publication cannot authorize a new capture during host recovery.
     pub(crate) fn reopen_active(&self) -> Result<SourceRevision> {
@@ -268,6 +265,9 @@ impl SourceLayer {
             .ok_or_else(|| "admitted run has no accepted source publication".into())
     }
 
+    /// Materialize the initial revision from the run's captured source unless a
+    /// revision is already active. Fresh launch and workspace checks own this
+    /// admission; recovery must use `reopen_active`.
     pub(crate) fn ensure_active(&self, frozen: &FrozenWorkspace) -> Result<SourceRevision> {
         self.ensure_active_from(frozen.identity(), frozen.captured_source_roots())
     }
