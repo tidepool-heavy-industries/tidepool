@@ -14300,68 +14300,6 @@ where
     }
 }
 
-pub async fn spawn_resident_root<H, O>(
-    source: ActorWorkbenchSource,
-    root: ResidentActorRoot<H, O>,
-) -> Result<
-    (
-        LocalActorRef,
-        ractor::concurrency::JoinHandle<()>,
-        mpsc::Receiver<LocalResidentDeployment>,
-    ),
-    ractor::SpawnErr,
->
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    spawn_resident_root_with_workspace_admission(source, root, None).await
-}
-
-pub async fn spawn_resident_root_with_workspace_admission<H, O>(
-    source: ActorWorkbenchSource,
-    root: ResidentActorRoot<H, O>,
-    fork_workspaces: Option<crate::fork_workspace::SharedWorkspaceAdmission>,
-) -> Result<
-    (
-        LocalActorRef,
-        ractor::concurrency::JoinHandle<()>,
-        mpsc::Receiver<LocalResidentDeployment>,
-    ),
-    ractor::SpawnErr,
->
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    spawn_resident_root_in_incarnation(source, root, fork_workspaces, crate::Incarnation::FIRST)
-        .await
-}
-
-/// Spawn a resident root under one durable local-host incarnation.
-pub async fn spawn_resident_root_in_incarnation<H, O>(
-    source: ActorWorkbenchSource,
-    root: ResidentActorRoot<H, O>,
-    fork_workspaces: Option<crate::fork_workspace::SharedWorkspaceAdmission>,
-    incarnation: crate::Incarnation,
-) -> Result<
-    (
-        LocalActorRef,
-        ractor::concurrency::JoinHandle<()>,
-        mpsc::Receiver<LocalResidentDeployment>,
-    ),
-    ractor::SpawnErr,
->
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    let (forest, receiver, admission) =
-        ResidentForest::from_prepared_root(source, root, fork_workspaces, incarnation).await?;
-    let (actor, task) = forest.admit_root(admission).await?;
-    Ok((actor, task, receiver))
-}
-
 /// A point-in-time graph projection. Parent links are exact incarnation IDs;
 /// callers can build a forest without parsing Haskell or display text.
 #[derive(Debug, Clone, serde::Serialize)]
