@@ -11138,20 +11138,10 @@ where
         };
         let (carrier, dependencies) = self.prepare_json_input(context.clone(), None).await?;
         let input = self
-            .mount_prepared_json_input(context.clone(), carrier, input.clone())
+            .mount_prepared_json_input(context.clone(), carrier, input.clone(), true)
             .await?;
         drop(dependencies);
         Ok(Some(input))
-    }
-
-    async fn mount_prepared_json_input(
-        &self,
-        context: crate::ActorSessionContext,
-        carrier: HostCarrier,
-        mount_input: serde_json::Value,
-    ) -> Result<HostInputRetirement, ResidentActorWorkbenchError> {
-        self.mount_prepared_json_input(context, carrier, mount_input, true)
-            .await
     }
 
     async fn mount_prepared_json_input(
@@ -19886,6 +19876,7 @@ pub(crate) mod request_tests {
                     private.clone(),
                     carrier,
                     serde_json::json!({"hidden": true}),
+                    true,
                 )
                 .await
                 .expect("mount the hidden private input");
@@ -20055,6 +20046,7 @@ pub(crate) mod request_tests {
                 private.clone(),
                 carrier,
                 serde_json::json!({"hidden": reverse}),
+                true,
             )
             .await
             .expect("mount the hidden operand");
@@ -34011,6 +34003,7 @@ let execution = Arc::new(execution);
                 context.clone(),
                 carrier,
                 serde_json::json!({"greeting": "hi"}),
+                true,
             )
             .await
             .unwrap();
@@ -34186,6 +34179,7 @@ let execution = Arc::new(execution);
                 context.clone(),
                 carrier,
                 serde_json::json!({"greeting": "again", "count": 42}),
+                true,
             )
             .await
             .unwrap();
