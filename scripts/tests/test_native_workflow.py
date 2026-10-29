@@ -22,8 +22,156 @@ ROSTER = {"example": {"libraries": {"example": {"build": "//pkg:example", "test_
 
 
 class NativeWorkflowTests(unittest.TestCase):
+    def metadata(self, packages):
+        packages = copy.deepcopy(packages)
+        families = {}
+        for package in packages.values():
+            for kind in workflow.TARGET_KINDS:
+                for target in package[kind].values():
+                    binary = target.get('test_build')
+                    label = target.get('test')
+                    if not isinstance(binary, str) or not isinstance(label, str):
+                        continue
+                    disposition = target.get('execution_disposition', 'ordinary')
+                    requirement = {'compiler': 'none', 'isolation': 'process', 'resource_env': [],
+                                   'env': {}, 'disposition': disposition, 'members': {'all': True}}
+                    families[binary] = {'contract': {'schema': 1, 'binary': binary,
+                        'families': {'default': requirement}},
+                        'targets': {'default': {'target': label, 'disposition': disposition}}, 'aliases': {}}
+        return {'schema': 1, 'packages': packages, 'execution_families': families, 'retired_aliases': {}}
+
+    def mixed_metadata(self, *, integration=False):
+        data = self.metadata(ROSTER)
+        binary = '//pkg:scenario_binary' if integration else '//pkg:unit'
+        family_specs = {
+            'ordinary': ('ordinary', {'modules': ['suite'], 'exclude_modules': ['suite::live', 'suite::helpers']}),
+            'live': ('manual_measurement', {'modules': ['suite::live']}),
+            'helper': ('support_process', {'modules': ['suite::helpers']})}
+        entry = {'contract': {'schema': 1, 'binary': binary, 'families': {}}, 'targets': {}, 'aliases': {}}
+        for name, (disposition, members) in family_specs.items():
+            entry['contract']['families'][name] = {'compiler': 'none', 'isolation': 'process',
+                'resource_env': [], 'env': {}, 'disposition': disposition, 'members': members}
+            entry['targets'][name] = {'target': '//pkg:' + ('scenario_' if integration else 'unit_') + name,
+                                      'disposition': disposition}
+        entry['aliases']['//pkg:selected_alias'] = {'family': 'ordinary', 'tests': ['suite::first', 'suite::second']}
+        data['execution_families'][binary] = entry
+        return data
+
+    def test_mixed_generic_raw_and_guard_execution_refuses_before_buck(self):
+        data = self.mixed_metadata()
+        commands = [['test-lib', 'example'], ['test-native', '//pkg:unit'],
+                    ['test-native', 'root//pkg:unit'], ['test-native', '//pkg:unit_all']]
+        for command in commands:
+            with self.subTest(command=command), patch.object(workflow, 'roster', return_value=data), \
+                 patch.object(workflow, 'buck') as buck, self.assertRaisesRegex(ValueError, 'just test-native //pkg:unit_ordinary'):
+                workflow.main(command)
+            buck.assert_not_called()
+        with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck', return_value=0) as buck:
+            self.assertEqual(workflow.main(['test-list', 'example', 'libraries']), 0)
+        self.assertEqual(buck.call_args.args, ('run', ['//pkg:unit'], ['--list', '--format', 'terse']))
+
+    def test_named_family_and_alias_apply_shared_filter_contract_before_buck(self):
+        data = self.mixed_metadata()
+        for label in ('//pkg:unit_ordinary', '//pkg:selected_alias'):
+            arguments = ['--exact', 'suite::first', '--expected-count', '1']
+            with self.subTest(label=label), patch.object(workflow, 'roster', return_value=data), \
+                 patch.object(workflow, 'buck', return_value=0) as buck:
+                self.assertEqual(workflow.main(['test-native', label, '--', *arguments]), 0)
+            self.assertEqual(buck.call_args.args, ('run', [label], arguments))
+        for label, name in (('//pkg:unit_ordinary', 'suite::live::case'),
+                            ('//pkg:selected_alias', 'suite::unbuilt_but_not_alias')):
+            with self.subTest(label=label), patch.object(workflow, 'roster', return_value=data), \
+                 patch.object(workflow, 'buck') as buck, self.assertRaisesRegex(ValueError, 'outside selected family or alias'):
+                workflow.main(['test-native', label, '--exact', name, '--expected-count', '1'])
+            buck.assert_not_called()
+        # Module membership is known before Buck; actual test existence is not.
+        with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck', return_value=0) as buck:
+            self.assertEqual(workflow.main(['test-native', '//pkg:unit_ordinary', '--exact',
+                                           'suite::not_discovered_yet', '--expected-count', '1']), 0)
+        buck.assert_called_once()
+
+    def test_known_native_family_validates_args_and_refuses_ownership_overrides(self):
+        data = self.mixed_metadata()
+        invalid = [(['--exact', 'suite::first', '--expected-count', '2'], ValueError),
+                   (['--jobs', '0'], SystemExit), (['--compiler-mode', 'direct'], SystemExit),
+                   (['--execution-contract', '/other.json'], ValueError),
+                   (['--execution-family', 'live'], ValueError),
+                   (['--resource-env', 'FORGED_INPUT'], ValueError),
+                   (['--declared-exact', 'suite::first'], ValueError),
+                   (['--declared-exact', 'suite::first', '--declared-count', '1'], ValueError),
+                   (['--foreground-jobs', '2'], ValueError)]
+        for arguments, error_type in invalid:
+            with self.subTest(arguments=arguments), patch.object(workflow, 'roster', return_value=data), \
+                 patch.object(workflow, 'buck') as buck, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(error_type):
+                workflow.main(['test-native', '//pkg:unit_ordinary', *arguments])
+            buck.assert_not_called()
+
+    def test_alias_counts_timeouts_and_label_collisions_refuse_before_buck(self):
+        data = self.mixed_metadata()
+        for arguments in (['--expected-count', '3'], ['--case-timeout', 'suite::other=10']):
+            with self.subTest(arguments=arguments), patch.object(workflow, 'roster', return_value=data), \
+                 patch.object(workflow, 'buck') as buck, self.assertRaises(ValueError):
+                workflow.main(['test-native', '//pkg:selected_alias', *arguments])
+            buck.assert_not_called()
+        entry = data['execution_families']['//pkg:unit']
+        entry['aliases']['//pkg:unit_ordinary'] = entry['aliases']['//pkg:selected_alias']
+        with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck') as buck, \
+             self.assertRaisesRegex(ValueError, 'duplicate family or alias target'):
+            workflow.main(['test-native', '//pkg:unit_ordinary'])
+        buck.assert_not_called()
+
+    def test_retired_alias_refuses_with_owner_issued_replacement_targets(self):
+        data = self.mixed_metadata()
+        data['retired_aliases']['//pkg:old'] = ['//pkg:unit_ordinary', '//pkg:unit_live']
+        with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck') as buck, \
+             self.assertRaisesRegex(ValueError, 'just test-native //pkg:unit_ordinary'):
+            workflow.main(['test-native', '//pkg:old'])
+        buck.assert_not_called()
+
+    def test_suite_plan_and_execution_cover_complete_ordinary_families_and_report_roles(self):
+        data = self.mixed_metadata(integration=True)
+        entry = data['execution_families']['//pkg:scenario_binary']
+        entry['contract']['families']['additional'] = {
+            'compiler': 'none', 'isolation': 'process', 'resource_env': [], 'env': {},
+            'disposition': 'ordinary', 'members': {'modules': ['other']}}
+        entry['targets']['additional'] = {'target': '//pkg:scenario_additional', 'disposition': 'ordinary'}
+        expected = ['//pkg:scenario_additional', '//pkg:scenario_ordinary']
+        with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck') as buck, \
+             contextlib.redirect_stdout(io.StringIO()) as plan, contextlib.redirect_stderr(io.StringIO()) as omissions:
+            self.assertEqual(workflow.main(['suite-plan', 'example']), 0)
+        buck.assert_not_called()
+        self.assertEqual(plan.getvalue().splitlines(), expected)
+        report = omissions.getvalue()
+        self.assertIn('manual_measurement not executed / not qualified: just test-native //pkg:scenario_live', report)
+        self.assertIn('support_process not executed / not qualified: just test-native //pkg:scenario_helper', report)
+        self.assertIn('case count requires actual libtest discovery', report)
+        with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck', return_value=0) as buck, \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(workflow.main(['suite', 'example']), 0)
+        self.assertEqual(buck.call_args.args, ('test', expected))
+
+    def test_verify_uses_canonical_ordinary_roster_without_generic_mixed_guard_or_alias(self):
+        data = self.mixed_metadata(integration=True)
+        with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck', return_value=0) as buck, \
+             patch.object(workflow.subprocess, 'run', return_value=types.SimpleNamespace(stdout='root//bridge/haskell:control\n')), \
+             contextlib.redirect_stderr(io.StringIO()) as omissions:
+            self.assertEqual(workflow.main(['verify']), 0)
+        targets = buck.call_args.args[1]
+        self.assertIn('//pkg:scenario_ordinary', targets)
+        for excluded in ('//pkg:scenario', '//pkg:scenario_live', '//pkg:scenario_helper', '//pkg:selected_alias'):
+            self.assertNotIn(excluded, targets)
+        self.assertIn('support_process not executed', omissions.getvalue())
+
+    def test_missing_registered_binary_contract_cannot_escape_through_native_raw_target(self):
+        data = self.metadata(ROSTER)
+        del data['execution_families']['//pkg:unit']
+        with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck') as buck, \
+             self.assertRaisesRegex(ValueError, 'missing canonical execution family'):
+            workflow.main(['test-native', '//pkg:unit'])
+        buck.assert_not_called()
+
     def invoke(self, arguments, result=0):
-        with patch.object(workflow, "roster", return_value=ROSTER), patch.object(workflow, "buck", return_value=result) as buck:
+        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), patch.object(workflow, "buck", return_value=result) as buck:
             status = workflow.main(arguments)
             return status, buck.call_args_list
 
@@ -32,12 +180,12 @@ class NativeWorkflowTests(unittest.TestCase):
         packages['example']['integration']['manual'] = {
             'test': '//pkg:manual', 'test_build': '//pkg:manual_binary',
             'execution_disposition': 'manual_measurement'}
-        with patch.object(workflow, 'roster', return_value=packages), \
+        with patch.object(workflow, 'roster', return_value=self.metadata(packages)), \
              patch.object(workflow, 'buck', return_value=0) as buck, \
              contextlib.redirect_stderr(io.StringIO()) as report:
             self.assertEqual(workflow.main(['suite', 'example']), 0)
             self.assertEqual(buck.call_args.args[1], ['//pkg:scenario'])
-            self.assertIn('not executed / not qualified: //pkg:manual', report.getvalue())
+            self.assertIn('not executed / not qualified: just test-native //pkg:manual', report.getvalue())
             self.assertEqual(workflow.main(['test-target', 'example', 'manual', '--ignored',
                                             '--exact', 'case', '--expected-count', '1']), 0)
             self.assertIn('//pkg:manual', buck.call_args.args[1])
@@ -45,7 +193,7 @@ class NativeWorkflowTests(unittest.TestCase):
     def test_manual_only_suite_does_not_report_empty_execution_as_pass(self):
         packages = copy.deepcopy(ROSTER)
         packages['example']['integration']['scenario']['execution_disposition'] = 'manual_measurement'
-        with patch.object(workflow, 'roster', return_value=packages), \
+        with patch.object(workflow, 'roster', return_value=self.metadata(packages)), \
              patch.object(workflow, 'buck') as buck, \
              contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, 'no registered'):
             workflow.main(['suite', 'example'])
@@ -54,8 +202,8 @@ class NativeWorkflowTests(unittest.TestCase):
     def test_unknown_execution_disposition_refuses_broad_suite(self):
         packages = copy.deepcopy(ROSTER)
         packages['example']['integration']['scenario']['execution_disposition'] = 'guess'
-        with patch.object(workflow, 'roster', return_value=packages), \
-             patch.object(workflow, 'buck') as buck, self.assertRaisesRegex(ValueError, 'execution disposition'):
+        with patch.object(workflow, 'roster', return_value=self.metadata(packages)), \
+             patch.object(workflow, 'buck') as buck, self.assertRaisesRegex(ValueError, 'disposition'):
             workflow.main(['suite', 'example'])
         buck.assert_not_called()
 
@@ -64,7 +212,7 @@ class NativeWorkflowTests(unittest.TestCase):
         packages["compile_only"] = {"libraries": {"leaf": {"build": "//leaf:library"}},
                                     "binaries": {}, "integration": {}}
         for build_status in (0, 7):
-            with self.subTest(build_status=build_status), patch.object(workflow, "QUICK_PACKAGES", ("compile_only", "example")), patch.object(workflow, "roster", return_value=packages), patch.object(workflow, "buck", side_effect=[build_status, 0]) as buck, contextlib.redirect_stderr(io.StringIO()) as report:
+            with self.subTest(build_status=build_status), patch.object(workflow, "QUICK_PACKAGES", ("compile_only", "example")), patch.object(workflow, "roster", return_value=self.metadata(packages)), patch.object(workflow, "buck", side_effect=[build_status, 0]) as buck, contextlib.redirect_stderr(io.StringIO()) as report:
                 self.assertEqual(workflow.main(["quick"]), build_status)
                 self.assertEqual([call.args for call in buck.call_args_list],
                                  [("build", ["//leaf:library"]), ("test", ["//pkg:unit_all"])])
@@ -73,7 +221,7 @@ class NativeWorkflowTests(unittest.TestCase):
     def test_quick_refuses_incomplete_harness_metadata_before_launch(self):
         packages = copy.deepcopy(ROSTER)
         del packages["example"]["libraries"]["example"]["test_build"]
-        with patch.object(workflow, "QUICK_PACKAGES", ("example",)), patch.object(workflow, "roster", return_value=packages), patch.object(workflow, "buck") as buck:
+        with patch.object(workflow, "QUICK_PACKAGES", ("example",)), patch.object(workflow, "roster", return_value=self.metadata(packages)), patch.object(workflow, "buck") as buck:
             with self.assertRaisesRegex(ValueError, "missing native target labels"):
                 workflow.main(["quick"])
             buck.assert_not_called()
@@ -111,7 +259,7 @@ class NativeWorkflowTests(unittest.TestCase):
         for command in commands:
             for arguments in malformed:
                 with self.subTest(command=command, arguments=arguments):
-                    with patch.object(workflow, "roster", return_value=packages), \
+                    with patch.object(workflow, "roster", return_value=self.metadata(packages)), \
                          patch.object(workflow, "buck") as buck, \
                          contextlib.redirect_stderr(io.StringIO()):
                         with self.assertRaises(SystemExit) as refused:
@@ -131,14 +279,14 @@ class NativeWorkflowTests(unittest.TestCase):
                      "--expected-count", "2"]
         for command, label in commands:
             with self.subTest(command=command), \
-                 patch.object(workflow, "roster", return_value=packages), \
+                 patch.object(workflow, "roster", return_value=self.metadata(packages)), \
                  patch.object(workflow, "buck", return_value=0) as buck:
                 self.assertEqual(workflow.main([*command, "--", *arguments]), 0)
                 buck.assert_called_once_with("run", [label], arguments, profile="fast-dev")
 
     def test_unknown_target_and_retired_expression_refuse_before_buck(self):
         for arguments in (["test-target", "example", "unknown"], ["test-lib", "example", "test(valid)"]):
-            with self.subTest(arguments=arguments), patch.object(workflow, "roster", return_value=ROSTER), patch.object(workflow, "buck") as buck:
+            with self.subTest(arguments=arguments), patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), patch.object(workflow, "buck") as buck:
                 with self.assertRaises(ValueError):
                     workflow.main(arguments)
                 buck.assert_not_called()
@@ -154,13 +302,13 @@ class NativeWorkflowTests(unittest.TestCase):
         packages["example"]["binaries"]["without_harness"] = {"build": "//pkg:without_harness"}
         packages["unselected"] = {"libraries": {"other": {"build": "//other:other"}}, "binaries": {}, "integration": {}}
         expected = ["//pkg:example", "//pkg:scenario_binary", "//pkg:tool", "//pkg:tool_tests_binary", "//pkg:unit", "//pkg:without_harness"]
-        with patch.object(workflow, "roster", return_value=packages), patch.object(workflow, "buck", return_value=0) as buck, contextlib.redirect_stderr(io.StringIO()) as report:
+        with patch.object(workflow, "roster", return_value=self.metadata(packages)), patch.object(workflow, "buck", return_value=0) as buck, contextlib.redirect_stderr(io.StringIO()) as report:
             self.assertEqual(workflow.main(["check", "example", "example"]), 0)
         self.assertEqual(buck.call_args.args, ("build", expected))
         self.assertEqual(report.getvalue().splitlines()[1:], expected)
 
     def test_compile_plan_prints_the_same_selection_without_launching_buck(self):
-        with patch.object(workflow, "roster", return_value=ROSTER), patch.object(workflow, "buck") as buck, contextlib.redirect_stdout(io.StringIO()) as output:
+        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), patch.object(workflow, "buck") as buck, contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(workflow.main(["check-plan", "example"]), 0)
         buck.assert_not_called()
         self.assertEqual(output.getvalue().splitlines(), workflow.compile_labels(ROSTER, ["example"]))
@@ -169,7 +317,7 @@ class NativeWorkflowTests(unittest.TestCase):
         packages = copy.deepcopy(ROSTER)
         packages["example"]["invented"] = {"hidden_consumer": {"build": "//pkg:hidden"}}
         for roster, arguments in ((ROSTER, ["check", "missing"]), (ROSTER, ["check-plan", "missing"]), (packages, ["check", "example"])):
-            with self.subTest(arguments=arguments), patch.object(workflow, "roster", return_value=roster), patch.object(workflow, "buck") as buck:
+            with self.subTest(arguments=arguments), patch.object(workflow, "roster", return_value=self.metadata(roster)), patch.object(workflow, "buck") as buck:
                 with self.assertRaises(ValueError):
                     workflow.main(arguments)
                 buck.assert_not_called()
@@ -184,39 +332,39 @@ class NativeWorkflowTests(unittest.TestCase):
                     del packages["example"][kind][name][key]
                 else:
                     packages["example"][kind][name][key] = invalid
-                with self.subTest(kind=kind, key=key, invalid=invalid), patch.object(workflow, "roster", return_value=packages), patch.object(workflow, "buck") as buck:
+                with self.subTest(kind=kind, key=key, invalid=invalid), patch.object(workflow, "roster", return_value=self.metadata(packages)), patch.object(workflow, "buck") as buck:
                     with self.assertRaises(ValueError):
                         workflow.main(["check", "example"])
                     buck.assert_not_called()
 
     def test_fixture_action_failure_preserved_and_cohort_still_attempted(self):
-        with patch.object(workflow, "roster", return_value=ROSTER), patch.object(workflow, "buck", side_effect=[7, 0]) as buck:
+        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), patch.object(workflow, "buck", side_effect=[7, 0]) as buck:
             self.assertEqual(workflow.main(["fixtures-check", "containers-contract"]), 7)
             self.assertEqual(buck.call_args_list[1].args, ("test", ["//bridge/haskell:corpus_containers_contract_test"]))
             self.assertTrue(buck.call_args_list[1].kwargs["print_passing_details"])
 
     def test_duplicate_cohorts_and_missing_suite_refuse_without_fallback(self):
         for arguments in (["fixtures-check", "suite", "suite"], ["suite", "missing"]):
-            with self.subTest(arguments=arguments), patch.object(workflow, "roster", return_value=ROSTER), patch.object(workflow, "buck") as buck:
+            with self.subTest(arguments=arguments), patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), patch.object(workflow, "buck") as buck:
                 with self.assertRaises(ValueError):
                     workflow.main(arguments)
                 buck.assert_not_called()
 
     def test_verify_discovers_haskell_suite_targets_from_the_native_graph(self):
         discovery = types.SimpleNamespace(stdout="root//bridge/haskell:control\n")
-        with patch.object(workflow, "roster", return_value=ROSTER), patch.object(workflow, "buck", return_value=0) as buck, patch.object(workflow.subprocess, "run", return_value=discovery) as query:
+        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), patch.object(workflow, "buck", return_value=0) as buck, patch.object(workflow.subprocess, "run", return_value=discovery) as query:
             self.assertEqual(workflow.main(["verify"]), 0)
         self.assertIn("haskell_component_suite", query.call_args.args[0][-1])
         self.assertIn("root//bridge/haskell:control", buck.call_args_list[-1].args[1])
 
     def test_verify_refuses_empty_haskell_graph_selection(self):
-        with patch.object(workflow, "roster", return_value=ROSTER), patch.object(workflow, "buck", return_value=0) as buck, patch.object(workflow.subprocess, "run", return_value=types.SimpleNamespace(stdout="")):
+        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), patch.object(workflow, "buck", return_value=0) as buck, patch.object(workflow.subprocess, "run", return_value=types.SimpleNamespace(stdout="")):
             with self.assertRaisesRegex(ValueError, "no valid owning targets"):
                 workflow.main(["verify"])
             buck.assert_called_once_with("build", ["//bridge/protocol:snapshots_check"], profile="fast-dev")
 
     def test_verify_stops_before_discovery_or_other_work_when_protocol_mirrors_differ(self):
-        with patch.object(workflow, "roster", return_value=ROSTER), \
+        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), \
              patch.object(workflow, "buck", return_value=1) as buck, \
              patch.object(workflow.subprocess, "run") as query:
             self.assertEqual(workflow.main(["verify"]), 1)
@@ -268,7 +416,7 @@ class NativeWorkflowTests(unittest.TestCase):
         self.assertEqual(call.call_args.args[0][-4:], ["//pkg:scenario", "--", "--exact", "scenario::valid"])
 
     def resolved_command(self, arguments):
-        with patch.object(workflow, "roster", return_value=ROSTER), \
+        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), \
              patch.object(workflow.subprocess, "call", return_value=0) as call, \
              contextlib.redirect_stderr(io.StringIO()) as report:
             self.assertEqual(workflow.main(arguments), 0)
@@ -298,14 +446,14 @@ class NativeWorkflowTests(unittest.TestCase):
         self.assertIn("Tidepool native profile: fast-dev", report)
 
     def test_native_target_retains_runner_arguments_without_roster_discovery(self):
-        with patch.object(workflow, "roster") as roster, \
+        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)) as roster, \
              patch.object(workflow.subprocess, "call", return_value=0) as call, \
              contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(workflow.main([
                 "--profile", "production", "test-native", "//native:case",
                 "--", "--pattern", "one leaf",
             ]), 0)
-            roster.assert_not_called()
+            roster.assert_called_once()
         command = call.call_args.args[0]
         self.assertEqual(command[-4:], ["//native:case", "--", "--pattern", "one leaf"])
         self.assertIn("tidepool.profile=production", command)
@@ -323,7 +471,7 @@ class NativeWorkflowTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 command, _ = self.resolved_command(["--profile", "debug", *arguments])
                 self.assertIn("tidepool.profile=debug", command)
-        with patch.object(workflow, "roster", return_value=ROSTER), \
+        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), \
              patch.object(workflow.subprocess, "call", return_value=0) as call, \
              patch.object(workflow.subprocess, "run", return_value=types.SimpleNamespace(
                  stdout="root//bridge/haskell:control\n")) as query, \

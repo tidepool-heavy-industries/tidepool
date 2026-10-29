@@ -1871,6 +1871,16 @@ def claim_output_directory(directory):
     (directory / '.isolated-libtest-run').mkdir(mode=0o700)
 
 
+def family_discovery_summary(contract, assignment, family_name, selected_count):
+    counts = {name: 0 for name in contract['families']}
+    for owner in assignment.values():
+        counts[owner] += 1
+    return {'schema': 1, 'binary': contract['binary'], 'selected_family': family_name,
+            'selected_test_count': selected_count,
+            'families': {name: {'disposition': family['disposition'], 'discovered_count': counts[name]}
+                         for name, family in contract['families'].items()}}
+
+
 def main(argv=None):
     global INTERRUPT_SIGNAL
     options = parse_args(sys.argv[1:] if argv is None else argv)
@@ -1931,6 +1941,16 @@ def main(argv=None):
                 print(f'libtest output admission failed: {error}', file=sys.stderr)
                 return 1
 
+        discovery = family_discovery_summary(contract, assignment, family['name'], len(selected))
+        if options.output_dir is not None:
+            try:
+                discovery_dir = options.output_dir / 'discovery'
+                discovery_dir.mkdir(mode=0o700)
+                (discovery_dir / 'family-discovery.json').write_text(json.dumps(discovery, indent=2) + '\n')
+            except OSError as error:
+                print(f'libtest discovery publication failed: {error}', file=sys.stderr)
+                return 1
+        print('Libtest family discovery: ' + json.dumps(discovery, sort_keys=True), flush=True)
         failures = 0
 
         def run(name):

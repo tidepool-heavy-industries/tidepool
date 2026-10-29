@@ -3034,6 +3034,31 @@ class IsolatedLibtestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'exactly one family'):
             runner.execution_contract.validate_discovery(contract, names)
 
+    def test_family_discovery_receipt_counts_actual_inventory_and_separates_omitted_roles(self):
+        self.all_tests += 'helper_entrypoint: test\n'
+        families = {
+            'ordinary': {**self.requirement(), 'members': {'exact': ['suite::works', 'suite::ignored']}},
+            'manual': {**self.requirement(), 'disposition': 'manual_measurement',
+                       'members': {'exact': ['suite::also_works']}},
+            'helper': {**self.requirement(), 'disposition': 'support_process', 'members': {'root_module': True}}}
+        output_dir = Path(self.tmp.name) / 'discovery-counts'
+        def run(argv, timeout, environment=None):
+            discovered = self.discover(argv)
+            return discovered if discovered is not None else completed_process(
+                argv, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+        result, stdout, errors = self.invoke([*self.contract_arguments(families=families, family='ordinary'),
+            '--output-dir', str(output_dir)], run)
+        self.assertEqual(result, 0, errors)
+        receipt = json.loads((output_dir / 'discovery/family-discovery.json').read_text())
+        self.assertEqual(receipt['selected_test_count'], 2)
+        self.assertEqual(receipt['families'], {
+            'ordinary': {'disposition': 'ordinary', 'discovered_count': 2},
+            'manual': {'disposition': 'manual_measurement', 'discovered_count': 1},
+            'helper': {'disposition': 'support_process', 'discovered_count': 1}})
+        line = next(line for line in stdout.splitlines() if line.startswith('Libtest family discovery: '))
+        self.assertEqual(json.loads(line.removeprefix('Libtest family discovery: ')), receipt)
+        self.assertEqual(len(list(output_dir.glob('*.json'))), 2, 'discovery metadata must not resemble a case result')
+
     def test_mixed_launch_requires_named_family_and_does_not_validate_unselected_bindings(self):
         families = {
             'normal': {**self.requirement(), 'members': {'exact': ['suite::works', 'suite::ignored']}},

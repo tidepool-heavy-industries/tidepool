@@ -23,13 +23,19 @@ QUICK_PACKAGES = (
 )
 PROFILES = ("fast-dev", "debug", "production")
 TARGET_KINDS = ("libraries", "binaries", "integration")
+_CONTRACT_SPEC = importlib.util.spec_from_file_location(
+    "native_execution_contract", ROOT / "build/rust/execution-contract.py")
+execution_contract = importlib.util.module_from_spec(_CONTRACT_SPEC)
+_CONTRACT_SPEC.loader.exec_module(execution_contract)
 
 
 def roster():
     data = json.loads((ROOT / "build/native-targets.json").read_text())
     if data.get("schema") != 1 or not isinstance(data.get("packages"), dict):
         raise ValueError("unsupported native target roster; regenerate the complete graph")
-    return data["packages"]
+    if not isinstance(data.get("execution_families"), dict) or not isinstance(data.get("retired_aliases"), dict):
+        raise ValueError("native execution families are missing; regenerate the complete graph")
+    return data
 
 
 def package_target(packages, package, kind, target=None):
@@ -47,15 +53,98 @@ def package_target(packages, package, kind, target=None):
     return targets[target]
 
 
-def ordinary_test_label(target):
-    disposition = target.get("execution_disposition", "ordinary")
-    if disposition not in ("ordinary", "manual_measurement"):
-        raise ValueError(f"unsupported native execution disposition {disposition!r}")
-    if disposition == "manual_measurement":
-        print(f"Manual measurement not executed / not qualified: {target['test']}; "
-              "use test-target with --ignored --exact NAME --expected-count N", file=sys.stderr)
-        return None
-    return target.get("test")
+def canonical_label(label):
+    if not isinstance(label, str):
+        raise ValueError(f"invalid native target label {label!r}")
+    return label.removeprefix("root") if label.startswith("root//") else label
+
+
+def family_registry(data):
+    """Validate generated projections without inventing test identities."""
+    registry = {}
+    selected_targets = set()
+    alias_targets = set()
+    for binary, entry in data["execution_families"].items():
+        contract = execution_contract.validate_contract(entry["contract"])
+        if contract["binary"] != binary or set(entry["targets"]) != set(contract["families"]):
+            raise ValueError(f"{binary}: incomplete canonical family targets")
+        for name, target in entry["targets"].items():
+            if target["disposition"] != contract["families"][name]["disposition"]:
+                raise ValueError(f"{binary}/{name}: family disposition disagrees with contract")
+            label = canonical_label(target["target"])
+            if label in selected_targets or label in alias_targets:
+                raise ValueError(f"duplicate canonical family target {label!r}")
+            selected_targets.add(label)
+        for label, alias in entry.get("aliases", {}).items():
+            normalized = canonical_label(label)
+            if normalized in selected_targets or normalized in alias_targets:
+                raise ValueError(f"duplicate family or alias target {label!r}")
+            alias_targets.add(normalized)
+            family = execution_contract.resolve_family(contract, alias["family"])
+            tests = alias["tests"]
+            if (not isinstance(tests, list) or not tests
+                    or any(not isinstance(name, str) or not execution_contract.family_matches(family, name)
+                           for name in tests) or len(set(tests)) != len(tests)):
+                raise ValueError(f"{label}: invalid selection-only family alias")
+        registry[binary] = {**entry, "contract": contract}
+    return registry
+
+
+def family_commands(entry):
+    return ", ".join("just test-native " + target["target"] for target in entry["targets"].values())
+
+
+def selected_family(entry, name=None):
+    try:
+        family = execution_contract.resolve_family(entry["contract"], name)
+    except ValueError as error:
+        raise ValueError(f"{error}; use {family_commands(entry)}") from error
+    return family
+
+
+def package_family(registry, target):
+    binary = target.get("test_build")
+    if binary not in registry:
+        raise ValueError(f"{binary}: missing canonical execution family contract")
+    return registry[binary]
+
+
+def ordinary_family_labels(entries):
+    labels = set()
+    for entry in entries:
+        for target in entry["targets"].values():
+            if target["disposition"] == "ordinary":
+                labels.add(target["target"])
+            else:
+                print(f"{target['disposition']} not executed / not qualified: just test-native {target['target']}; "
+                      "case count requires actual libtest discovery", file=sys.stderr)
+    return sorted(labels)
+
+
+def native_family_selection(data, registry, label):
+    label = canonical_label(label)
+    if label in data["retired_aliases"]:
+        commands = data["retired_aliases"][label]
+        raise ValueError(f"retired native target {label}; use " + ", ".join("just test-native " + target for target in commands))
+    for binary, entry in registry.items():
+        for name, target in entry["targets"].items():
+            if label == canonical_label(target["target"]):
+                return entry, selected_family(entry, name), None, target["target"]
+        for alias_label, alias in entry.get("aliases", {}).items():
+            if label == canonical_label(alias_label):
+                return entry, selected_family(entry, alias["family"]), alias["tests"], alias_label
+        if label == canonical_label(binary):
+            family = selected_family(entry)
+            return entry, family, None, entry["targets"][family["name"]]["target"]
+    for package in data["packages"].values():
+        for kind in TARGET_KINDS:
+            for target in package[kind].values():
+                if label in (canonical_label(target.get("test", "")),
+                             canonical_label(target.get("test_build", ""))):
+                    entry = package_family(registry, target)
+                    family = selected_family(entry)
+                    return entry, family, None, entry["targets"][family["name"]]["target"]
+    return None
 
 
 def compile_labels(packages, selected):
@@ -108,13 +197,34 @@ def buck(command, labels, extra=(), *, profile="fast-dev", print_passing_details
     return subprocess.call(args, cwd=ROOT)
 
 
-def validate_libtest_arguments(arguments):
-    """Use the execution owner's option contract before admitting a build."""
+def validate_libtest_arguments(arguments, family, alias=None):
+    """The runner owns option syntax and compiler/isolation requirements."""
+    if any(value.startswith("test(") for value in arguments):
+        raise ValueError("nextest expressions are retired; use --exact FULL_NAME --expected-count N")
     spec = importlib.util.spec_from_file_location(
         "isolated_libtest", ROOT / "build/rust/isolated-libtest.py")
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
-    runner.parse_args(arguments, require_binary=False)
+    options = runner.parse_args(arguments, require_binary=False)
+    if (options.execution_contract is not None or options.execution_family is not None
+            or options.resource_env or options.declared_exact or options.declared_count is not None):
+        raise ValueError("execution contract, family, bindings and declared aliases belong to the target")
+    runner.validate_family_resources(family, family["resource_env"],
+        foreground_jobs=options.foreground_jobs, preparation_jobs=options.preparation_jobs,
+        compiler_workers=options.compiler_workers)
+    for name in options.exact_names or []:
+        if not execution_contract.family_matches(family, name) or (alias is not None and name not in alias):
+            raise ValueError(f"exact test {name!r} is outside selected family or alias")
+    if options.exact_names and options.expected_count != len(options.exact_names):
+        raise ValueError("expected count does not match the explicit exact selection")
+    if (alias is not None and options.exact_names is None and options.ignored is None
+            and options.expected_count is not None and options.expected_count != len(alias)):
+        raise ValueError("expected count does not match the declared alias selection")
+    for name in options.case_timeouts:
+        if (not execution_contract.family_matches(family, name) or (alias is not None and name not in alias)
+                or (options.exact_names is not None and name not in options.exact_names)):
+            raise ValueError(f"case timeout {name!r} is outside selected family or alias")
+    return options
 
 
 def main(argv=None):
@@ -146,15 +256,20 @@ def main(argv=None):
     commands.add_parser("fixtures-check").add_argument("cohorts", nargs="*")
     options = parser.parse_args(argv)
     execute = partial(buck, profile=options.profile)
-    if options.command == "test-native":
-        arguments = options.arguments
-        if arguments[:1] == ["--"]:
-            arguments = arguments[1:]
-        return execute("run", [options.target], arguments)
     if options.command == "g3-contracts":
         # Explicit during migration coexistence; join lint after the deletion gate.
         return execute("build", ["//scripts:g3_contract_check"])
-    packages = roster()
+    data = roster()
+    packages = data["packages"]
+    registry = family_registry(data)
+    if options.command == "test-native":
+        arguments = options.arguments[1:] if options.arguments[:1] == ["--"] else options.arguments
+        selection = native_family_selection(data, registry, options.target)
+        if selection is None:
+            return execute("run", [options.target], arguments)
+        _, family, alias, target = selection
+        validate_libtest_arguments(arguments, family, alias)
+        return execute("run", [target], arguments)
     if options.command in ("check", "check-plan"):
         labels = compile_labels(packages, options.packages)
         if options.command == "check-plan":
@@ -170,15 +285,16 @@ def main(argv=None):
         extra = options.arguments
         if extra[:1] == ["--"]:
             extra = extra[1:]
-        if any(value.startswith("test(") for value in extra):
-            raise ValueError("nextest expressions are retired; use --exact FULL_NAME --expected-count N")
-        validate_libtest_arguments(extra)
-        return execute("run" if extra else "test", [target["test"]], extra)
+        entry = package_family(registry, target)
+        family = selected_family(entry)
+        validate_libtest_arguments(extra, family)
+        label = entry["targets"][family["name"]]["target"]
+        return execute("run" if extra else "test", [label], extra)
     if options.command in ("suite", "suite-plan"):
         if options.package not in packages:
             raise ValueError(f"unsupported native package {options.package!r}")
-        labels = sorted(label for target in packages[options.package]["integration"].values()
-                        if (label := ordinary_test_label(target)) is not None)
+        labels = ordinary_family_labels(package_family(registry, target)
+            for target in packages[options.package]["integration"].values())
         if not labels:
             raise ValueError(f"{options.package}: no registered integration targets")
         if options.command == "suite-plan":
@@ -189,7 +305,7 @@ def main(argv=None):
         compile_labels(packages, QUICK_PACKAGES)
         targets = [package_target(packages, name, "libraries") for name in QUICK_PACKAGES]
         compile_only = sorted(target["build"] for target in targets if "test" not in target)
-        tests = [target["test"] for target in targets if "test" in target]
+        tests = ordinary_family_labels(package_family(registry, target) for target in targets if "test" in target)
         if not tests:
             raise ValueError("quick has no registered executable suites")
         compile_status = 0
@@ -209,12 +325,7 @@ def main(argv=None):
         return probe_status or test_status
     if options.command == "lint":
         return execute("build", ["//build/rust:native_checks"])
-    test_labels = set()
-    for package in packages.values():
-        for kind in TARGET_KINDS:
-            for target in package[kind].values():
-                if "test" in target and (label := ordinary_test_label(target)) is not None:
-                    test_labels.add(label)
+    test_labels = set(ordinary_family_labels(registry.values()))
     if options.command == "verify":
         snapshot_status = execute("build", ["//bridge/protocol:snapshots_check"])
         if snapshot_status:
