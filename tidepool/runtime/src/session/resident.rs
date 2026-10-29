@@ -989,11 +989,6 @@ impl HostBindingType {
         module: "Data.Text.Internal",
         name: "Text",
     };
-    pub const COMMAND_JOB: Self = Self {
-        authority: HostBindingAuthority::CommandJob,
-        module: "Tidepool.Command.Types",
-        name: "Job",
-    };
 }
 
 /// Complete representation evidence needed by one fixed host builder.
@@ -1001,7 +996,6 @@ impl HostBindingType {
 enum HostRepresentation {
     Json(JsonLayout<DataConId>),
     Text { text: DataConId },
-    Job { job: DataConId, text: DataConId },
 }
 
 impl HostRepresentation {
@@ -1009,16 +1003,13 @@ impl HostRepresentation {
         match self {
             Self::Json(_) => HostBindingType::JSON_VALUE,
             Self::Text { .. } => HostBindingType::TEXT,
-            Self::Job { .. } => HostBindingType::COMMAND_JOB,
         }
     }
 
     fn matches_payload(self, payload: &HostPayload<'_>) -> bool {
         matches!(
             (self, payload),
-            (Self::Json(_), HostPayload::Json(_))
-                | (Self::Text { .. }, HostPayload::Text(_))
-                | (Self::Job { .. }, HostPayload::Job(_))
+            (Self::Json(_), HostPayload::Json(_)) | (Self::Text { .. }, HostPayload::Text(_))
         )
     }
 
@@ -1034,9 +1025,6 @@ impl HostRepresentation {
             }
             (Self::Text { text }, HostPayload::Text(value)) => {
                 engine.build_host_text_exact(realm, value, text)
-            }
-            (Self::Job { job, text }, HostPayload::Job(value)) => {
-                engine.build_host_job_exact(realm, value, job, text)
             }
             _ => Err(PreparedRuntimeError::HostMount {
                 detail: "host payload differs from its authenticated carrier".into(),
@@ -1442,12 +1430,10 @@ impl HostCarrier {
     }
 }
 
-/// Fixed host values accepted by a [`HostCarrier`]. A Job payload is its
-/// session ID; the carrier supplies the exact Job and Text constructors.
+/// Fixed host values accepted by a [`HostCarrier`].
 pub enum HostPayload<'a> {
     Json(&'a serde_json::Value),
     Text(&'a str),
-    Job(&'a str),
 }
 
 fn json_runtime_layout_optional(prepared: &PreparedProgram) -> Option<JsonLayout<DataConId>> {
@@ -1517,32 +1503,6 @@ fn exact_host_constructor(
 // compiler verifies Job's field against its selected Text owner before seeding
 // these rows; the wire carries physical fields, not their boxed nominal types.
 // A second same-spelling Text owner makes this bundle ambiguous and is refused.
-fn authenticated_text_constructor(code: &TurnCode<'_>) -> Result<DataConId, ResidentError> {
-    let mut roots = code.prepared().constructors().iter().filter(|row| {
-        !row.identity.family.symbol.unit.is_empty()
-            && row.identity.family.symbol.module == "Data.Text.Internal"
-            && row.identity.family.symbol.namespace == "type"
-            && row.identity.family.symbol.occurrence == "Text"
-            && row.identity.family.symbol.record_parent.is_none()
-    });
-    let row = roots
-        .next()
-        .ok_or_else(|| host_mount_failure("host mount has no authenticated Text representation"))?;
-    if roots.any(|other| other.identity.family != row.identity.family) {
-        return Err(host_mount_failure("host mount has conflicting Text owners"));
-    }
-    exact_host_constructor(
-        code,
-        &row.identity.family,
-        "Text",
-        &[
-            RuntimeRep::UnliftedRef,
-            RuntimeRep::Int(64),
-            RuntimeRep::Int(64),
-        ],
-    )
-}
-
 fn host_representation(
     binder: &BoundBinder,
     code: &TurnCode<'_>,
@@ -1617,10 +1577,6 @@ fn host_representation(
                     RuntimeRep::Int(64),
                 ],
             )?,
-        },
-        HostBindingAuthority::CommandJob => HostRepresentation::Job {
-            job: exact_host_constructor(code, root, "Job", &[RuntimeRep::LiftedRef])?,
-            text: authenticated_text_constructor(code)?,
         },
     };
     Ok((root.clone(), representation))
@@ -4333,7 +4289,6 @@ pub struct ResidentSession<H, O> {
     /// meaningful to a caller (currently retained command jobs). The binding
     /// table remains the owner of reachability and scope retirement; this map
     /// only records a payload identity for deduplication.
-    host_text_bindings: HashMap<SessionVarId, String>,
     /// Private request carriers remain rooted for closures that captured them,
     /// but never become ordinary unqualified workbench vocabulary.
     hidden_host_bindings: HashMap<SessionVarId, HiddenHostBinding>,
@@ -4545,7 +4500,6 @@ where
             parked: Vec::new(),
             continuation_resource_owners: Vec::new(),
             continuation_observer: None,
-            host_text_bindings: HashMap::new(),
             hidden_host_bindings: HashMap::new(),
             host_binding_prototypes: Vec::new(),
             run_context: SessionRunContext::ROOT,
@@ -5770,8 +5724,6 @@ where
 
     fn prune_binding_metadata(&mut self) {
         self.state.prune_binding_provenance();
-        self.host_text_bindings
-            .retain(|id, _| self.state.bindings().get(*id).is_some());
         let mut removed_generic = false;
         self.hidden_host_bindings.retain(|id, kind| {
             let live = self.state.bindings().get(*id).is_some();
@@ -7682,29 +7634,6 @@ where
         }
     }
 
-    /// Reuse only an already accepted private host write. A still-guarded mount
-    /// with the same job text is not evidence that its effect owner accepted it.
-    pub fn accepted_host_text_binding_in(
-        &self,
-        admission: &super::PrivateExecutionAdmission,
-        text: &str,
-    ) -> Option<String> {
-        if !Arc::ptr_eq(&admission.owner, self.state.admission_owner())
-            || admission.owner_epoch != self.state.admission_owner().epoch()
-        {
-            return None;
-        }
-        let scope = admission.private_scope();
-        let name = self.host_text_binding_in(scope, text)?;
-        let entry = self.state.resolve_in(scope, &name)?;
-        admission
-            .completed_values
-            .lock()
-            .get(&entry.id)
-            .is_some_and(|write| write.matches(entry))
-            .then_some(name)
-    }
-
     /// Mount `payload` under a freshly minted `name`/`gen` binder through a
     /// [`HostCarrier`] built once from a real compiled turn, with NO GHC
     /// compile for this mount: the binder's `var_id` is minted directly
@@ -7814,36 +7743,6 @@ where
             let path = session_root.join(SessionModule::val(gen).relative_hs_path());
             std::fs::remove_file(path).ok();
         }
-    }
-
-    /// Record a host `Text` identity after its freshly minted compiler binder
-    /// has been mounted. This supports deduplication without comparing source
-    /// text. The identity disappears when its value binding leaves the live
-    /// table.
-    pub fn tag_host_text_binding_in(
-        &mut self,
-        scope: ScopeId,
-        binder: &BoundBinder,
-        text: String,
-    ) -> Result<(), ResidentError> {
-        let id = SessionVarId::from_extract(binder.var_id);
-        let current = self
-            .state
-            .resolve_in(scope, &binder.name)
-            .filter(|entry| entry.scope == scope && entry.id == id)
-            .ok_or_else(|| {
-                ResidentError::Run(RuntimeError::Jit(EffectError::Handler(format!(
-                    "host text binding `{}` is not current in its lexical scope",
-                    binder.name
-                ))))
-            })?;
-        if current.id != id {
-            return Err(ResidentError::Run(RuntimeError::Jit(EffectError::Handler(
-                "host text binding identity changed before tagging".into(),
-            ))));
-        }
-        self.host_text_bindings.insert(id, text);
-        Ok(())
     }
 
     /// Make a freshly mounted request carrier private to the source preamble
@@ -8104,24 +8003,6 @@ where
             self.state.advance_compiler_input_revision();
         }
         self.prune_binding_metadata();
-    }
-
-    /// The current materialized binding in `scope` carrying this exact host
-    /// text identity. This compares retained host data, never rendered source.
-    #[must_use]
-    pub fn host_text_binding_in(&self, scope: ScopeId, text: &str) -> Option<String> {
-        self.state
-            .bindings()
-            .iter_current_in(self.state.scope_tree(), scope)
-            .into_iter()
-            .find_map(|(name, entry)| {
-                (entry.scope == scope
-                    && self
-                        .host_text_bindings
-                        .get(&entry.id)
-                        .is_some_and(|identity| identity == text))
-                .then(|| name.0.clone())
-            })
     }
 
     fn validate_host_mount_geometry(

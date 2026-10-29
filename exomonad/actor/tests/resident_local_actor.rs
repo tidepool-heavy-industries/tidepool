@@ -378,7 +378,7 @@ async fn resident_structured_tool_command_presentation_retains_job_and_resumes()
 }
 
 #[tokio::test]
-async fn resident_command_retain_binding_returns_reference_without_command_presentation() {
+async fn resident_explicit_command_binding_returns_reference_without_command_presentation() {
     resident_await_watch_case(WatchCase::PrimaryCommandRetainBinding).await;
 }
 
@@ -406,12 +406,10 @@ async fn resident_captured_source_retains_the_parked_job_for_a_later_cell() {
             .last()
             .and_then(serde_json::Value::as_str)
             .expect("the retained Job binding");
-        assert!(
-            installed
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .any(|binding| binding.starts_with("observation")),
-            "the retained Job is distinct from the automatic result observation: {settled:?}"
+        assert_eq!(
+            installed,
+            &[serde_json::json!("retainedCommand")],
+            "explicit binding only: {settled:?}"
         );
         let later = fixture
             .read(
@@ -1729,8 +1727,11 @@ async fn resident_await_watch_case(case: WatchCase) {
                 .receipts
                 .last()
                 .expect("failed unit receipt is retained");
-            assert_eq!(receipt.installed_bindings.len(), 1, "{receipt:?}");
-            let binding = &receipt.installed_bindings[0];
+            assert!(
+                receipt.installed_bindings.is_empty(),
+                "failed expression installs no automatic Job: {receipt:?}"
+            );
+            let binding = "unpublishedCommand";
             assert!(
                 matches!(
                     failure.publication.as_ref(),
@@ -1744,14 +1745,10 @@ async fn resident_await_watch_case(case: WatchCase) {
                 failure.publication
             );
             assert!(!binding.contains("session_id:"), "{receipt:?}");
-            assert!(
-                receipt.output.contains(binding),
-                "the receipt retains private progress: {receipt:?}"
-            );
             assert_eq!(
                 receipt.operations.len(),
-                3,
-                "start, retain binding, and await committed before the later cell failure: {receipt:?}"
+                2,
+                "start and await committed before the later cell failure: {receipt:?}"
             );
             assert_eq!(
                 receipt
@@ -1759,8 +1756,8 @@ async fn resident_await_watch_case(case: WatchCase) {
                     .iter()
                     .map(|operation| operation.effect.as_str())
                     .collect::<Vec<_>>(),
-                ["command start", "command job", "command wait"],
-                "start, retain binding, and await remain distinct Commands operations: {receipt:?}"
+                ["command start", "command wait"],
+                "start and await remain distinct Commands operations: {receipt:?}"
             );
             for (ordinal, operation) in receipt.operations.iter().enumerate() {
                 assert_eq!(operation.id.effect_ordinal, ordinal);
@@ -1774,14 +1771,14 @@ async fn resident_await_watch_case(case: WatchCase) {
                     .operations
                     .iter()
                     .all(|operation| !operation.effect.contains("Present")),
-                "retaining a binding does not implicitly present command output: {receipt:?}"
+                "starting a command does not implicitly present command output: {receipt:?}"
             );
             assert!(
                 receipt
                     .operations
                     .iter()
                     .all(|operation| operation.display.is_none()),
-                "retaining the command job produces no display output: {receipt:?}"
+                "starting the command job produces no display output: {receipt:?}"
             );
             let binding_read =
                 dispatch_unbound_workbench_cell(&actor, &format!("Cmd.await {binding} >> pure ()"))
@@ -1845,34 +1842,23 @@ async fn resident_await_watch_case(case: WatchCase) {
                 let installed_bindings = settled["items"][0]["installedBindings"]
                     .as_array()
                     .expect("host binding references");
-                let observation_binding = installed_bindings
-                    .first()
-                    .and_then(serde_json::Value::as_str)
-                    .expect("ordinary result observation is listed first");
-                assert!(
-                    observation_binding.starts_with("observation"),
-                    "the automatic result binder is distinct from the retained job: {settled:?}"
-                );
-                let binding = installed_bindings
-                    .last()
-                    .and_then(serde_json::Value::as_str)
-                    .expect("the command retain effect returns the retained binding reference");
-                assert!(!binding.contains("session_id:"), "{settled:?}");
-                assert_eq!(installed_bindings.len(), 2, "{settled:?}");
-                assert_ne!(binding, observation_binding, "{settled:?}");
                 assert_eq!(
-                    settled["items"][0]["output"],
-                    format!("[bound {observation_binding}]"),
-                    "only the cell's automatic observation is reported"
+                    installed_bindings,
+                    &[serde_json::json!("retainedCommand")],
+                    "explicit binder only: {settled:?}"
                 );
+                let binding = "retainedCommand";
                 let operations = settled["items"][0]["operations"]
                     .as_array()
                     .expect("retained binding effect receipts");
-                assert_eq!(operations.len(), 3, "{settled:?}");
+                assert_eq!(operations.len(), 2, "{settled:?}");
                 assert_eq!(
-                    operations.iter().map(|operation| operation["effect"].as_str().unwrap()).collect::<Vec<_>>(),
-                    ["command start", "command job", "command wait"],
-                    "start, retain binding, and await do not emit a presentation operation: {settled:?}"
+                    operations
+                        .iter()
+                        .map(|operation| operation["effect"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    ["command start", "command wait"],
+                    "start and await do not emit a presentation operation: {settled:?}"
                 );
                 assert!(
                     operations

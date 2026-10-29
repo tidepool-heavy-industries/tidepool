@@ -53,7 +53,8 @@ module Tidepool.Command
     quiet,
     job,
     status,
-    retainJobBinding,
+    lookupJob,
+    tryLookupJob,
     stdout,
     stderr,
     failure,
@@ -224,7 +225,7 @@ renderCommandError failure = case failure of
   CommandUnavailable detail ->
     "command resource or service unavailable: " <> detail
   CommandJobNotFound ->
-    "no retained command job exists for this identifier; find the session_id in the original command receipt or retained Cmd.Job binding before reading or cancelling. Repeating this operation with the same unknown identifier cannot succeed"
+    "no retained command job exists for this identifier; find the session_id in the original command receipt before reading or cancelling. Repeating this operation with the same unknown identifier cannot succeed"
   CommandInvalid detail -> "the command itself is not runnable: " <> detail
   CommandOutputPending ->
     "the command has not opened its output streams yet; await it, or observe it later"
@@ -504,10 +505,12 @@ asJSON = eitherDecode
 status :: (Member Commands effects) => Job -> Eff effects CommandStatus
 status (Job key) = send (CommandStatusWith key) >>= checked
 
--- | Name an existing command job in this actor's resident Haskell context.
--- The host resolves ownership and returns the binding's source-level name.
-retainJobBinding :: (Member Commands effects) => Job -> Eff effects Text
-retainJobBinding (Job key) = send (CommandRetainJobWith key) >>= checked
+-- | Resolve a retained command ID through its existing observation authority.
+lookupJob :: (Member Commands effects) => Text -> Eff effects Job
+lookupJob key = tryLookupJob key >>= checked
+
+tryLookupJob :: (Member Commands effects) => Text -> Eff effects (Either CommandError Job)
+tryLookupJob key = fmap (fmap (const (Job key))) (send (CommandStatusWith key))
 
 -- | Navigate retained stdout from its beginning; reading never executes again.
 output :: (Member Commands effects) => Job -> Eff effects OutputPage

@@ -3642,16 +3642,6 @@ enum OwnedWorkbenchWait {
     },
     Launch(Box<child_launch::PreparedChildLaunch>),
     Prepared(futures_util::future::BoxFuture<'static, commands::CommandResolution>),
-    RetainCommandBinding {
-        continuation: ResidentHole,
-        operation: futures_util::future::BoxFuture<
-            'static,
-            (
-                Result<String, tidepool_bridge_effects::CommandError>,
-                Option<crate::resident_workbench::RetainedHostBinding>,
-            ),
-        >,
-    },
     Watch(crate::request_effect::WatchPoll),
     Drain {
         continuation: ResidentHole,
@@ -10800,7 +10790,6 @@ where
                                         .execution
                                         .native(&self.environment, context)
                                         .prepare_command_presentation(
-                                            workbench,
                                             command_presentation::CommandPresentationRequest {
                                                 job,
                                                 presentation,
@@ -10847,16 +10836,6 @@ where
                                         crate::call_timing::add_exec_ms(
                                             exec_started.elapsed().as_millis(),
                                         );
-                                        if let Some(job) = resolved.started_job {
-                                            // Record the job id against this
-                                            // item's fragment: on commit, a sole
-                                            // command-job-typed binder installed
-                                            // by this item is discoverable by
-                                            // this exact id, the same as a
-                                            // host-mounted binding. See
-                                            // `resident_workbench::settle_fragment`.
-                                            next_fragment.record_started_job(job);
-                                        }
                                         (resolved.outcome, Some(resolved.disposition))
                                     }
                                     boundary => {

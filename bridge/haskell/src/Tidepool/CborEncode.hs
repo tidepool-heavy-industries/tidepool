@@ -267,7 +267,6 @@ encodeBoundBinder (BoundBinder name varid modul tier tdisp rootHead hostAuthorit
   where
     encodeAuthority JsonValueAuthority = encodeString "JsonValue"
     encodeAuthority TextAuthority = encodeString "Text"
-    encodeAuthority CommandJobAuthority = encodeString "CommandJob"
 
 -- | Presentation and native signatures for compiler-issued typed sites.
 -- The metadata names each exact input witness independently of wire graphs.

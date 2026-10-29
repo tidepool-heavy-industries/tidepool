@@ -1,5 +1,3 @@
-{-# LANGUAGE TemplateHaskell #-}
-
 -- | Closed compiler-issued authority for values a resident host can build.
 -- A host mount is allowed only when GHC resolved the exact root TyCon from one
 -- of these authenticated owners.
@@ -9,7 +7,7 @@ module Tidepool.HostBindingAuthority
   , resolveHostBindingAuthorities, hostBindingOriginsRequired
   , HostBindingRepresentation
   , hostBindingRepresentationForType
-  , HostBindingDecision(..), HostBindingRefusal(..), HostRepresentationRefusal(..)
+  , HostBindingDecision(..), HostRepresentationRefusal(..)
   , classifyHostBinding, renderHostBindingRefusal, observeHostBindingDecision
   , hostBindingRepresentationAuthority
   , hostBindingRepresentationConstructors
@@ -17,13 +15,11 @@ module Tidepool.HostBindingAuthority
   ) where
 
 import Control.Monad (unless)
-import Data.ByteString (ByteString)
-import Data.ByteString qualified as BS
 import Data.Foldable (toList)
 import Data.Map.Strict qualified as Map
 import GHC.Core.DataCon
-  ( DataCon, StrictnessMark(MarkedStrict), dataConName, dataConOrigArgTys, dataConRepStrictness )
-import GHC.Core.TyCo.Rep (Scaled(..), Type(CastTy))
+  ( DataCon, dataConName )
+import GHC.Core.TyCo.Rep (Type(CastTy))
 import GHC.Core.Type (coreView, splitTyConApp_maybe)
 import GHC.Core.TyCon (TyCon, tyConDataCons, tyConName)
 import GHC.Driver.Env (HscEnv)
@@ -39,11 +35,8 @@ import GHC.Unit.Env (ue_units)
 import GHC.Unit.Info (PackageName(..))
 import GHC.Unit.State (lookupPackageName)
 import GHC.Data.FastString (fsLit)
-import Language.Haskell.TH.Syntax (addDependentFile, lift, loc_filename, location, runIO)
-import System.FilePath (takeDirectory, (</>))
 import Tidepool.ExactScope
-  ( CanonicalInterfaceAdmission, resolveShippedHomeModuleWithEvidence
-  , ShippedHomeModuleRefusal, ShippedHomeModuleOrigin )
+  ( CanonicalInterfaceAdmission )
 import Tidepool.Logging (LogLevel(..), LogValue(..), readLogger, logEvent)
 import Tidepool.PreparedJson
   ( JsonAuthority, jsonAuthorityLayout, jsonValueLayoutForType, resolveJsonAuthorityWithCanonicalInterfaces )
@@ -51,43 +44,31 @@ import Tidepool.PreparedJson
 data HostBindingAuthority
   = JsonValueAuthority
   | TextAuthority
-  | CommandJobAuthority
   deriving stock (Eq, Show)
 
 data HostBindingAuthorities = HostBindingAuthorities
   { jsonValueAuthority :: Maybe JsonAuthority
   , textModule :: Either HostRepresentationRefusal Module
-  , commandJobModule :: Maybe (Either ShippedHomeModuleRefusal (Module,ShippedHomeModuleOrigin))
   }
-
-shippedCommandTypesSource :: ByteString
-shippedCommandTypesSource = BS.pack $(do
-  here <- loc_filename <$> location
-  let source = takeDirectory here </> ".." </> ".." </> "lib" </> "Tidepool" </> "Command" </> "Types.hs"
-  addDependentFile source
-  lift . BS.unpack =<< runIO (BS.readFile source))
 
 -- | Resolve only authorities whose spelling occurs at a binding root. The
 -- cheap candidate scan is deliberately before every module-finder and source
 -- read: an ordinary @Int@ notebook bind must do no host-authority I/O.
--- Text is package-owned; only JSON and Job require HOME source origins.
+-- Text is package-owned; only JSON requires HOME source origins.
 -- Test this before obtaining the operation's selected TYPE origin context.
 hostBindingOriginsRequired :: [Type] -> Bool
-hostBindingOriginsRequired = any (\ty -> hasRoot "Tidepool.Aeson.Value" "Value" ty
-  || hasRoot "Tidepool.Command.Types" "Job" ty)
+hostBindingOriginsRequired = any (hasRoot "Tidepool.Aeson.Value" "Value")
 
 resolveHostBindingAuthorities :: [Type] -> HscEnv
   -> Map.Map (String,String) CanonicalInterfaceAdmission -> IO HostBindingAuthorities
 resolveHostBindingAuthorities roots env admitted = do
   let needsJson = any (hasRoot "Tidepool.Aeson.Value" "Value") roots
       needsText = any (hasRoot "Data.Text.Internal" "Text") roots
-      needsJob = any (hasRoot "Tidepool.Command.Types" "Job") roots
   jsonValueAuthority <- if needsJson
     then resolveJsonAuthorityWithCanonicalInterfaces env admitted
     else pure Nothing
-  textModule <- if needsText || needsJob then resolveTextModule env else pure (Left HostTextNotRequested)
-  commandJobModule <- if needsJob then Just <$> resolveCommandJobModule env admitted else pure Nothing
-  pure HostBindingAuthorities { jsonValueAuthority, textModule, commandJobModule }
+  textModule <- if needsText then resolveTextModule env else pure (Left HostTextNotRequested)
+  pure HostBindingAuthorities { jsonValueAuthority, textModule }
 
 resolveTextModule :: HscEnv -> IO (Either HostRepresentationRefusal Module)
 resolveTextModule env = case lookupPackageName
@@ -99,30 +80,21 @@ resolveTextModule env = case lookupPackageName
       Found _ owner -> Right owner
       _ -> Left HostTextModuleUnavailable
 
-resolveCommandJobModule :: HscEnv
-  -> Map.Map (String,String) CanonicalInterfaceAdmission
-  -> IO (Either ShippedHomeModuleRefusal (Module,ShippedHomeModuleOrigin))
-resolveCommandJobModule env admitted =
-  resolveShippedHomeModuleWithEvidence env admitted "Tidepool.Command.Types" shippedCommandTypesSource
-
 -- The representation and authority are issued together. An authority tag
 -- cannot survive native projection without its exact compiler constructors.
 data HostBindingRepresentation
   = JsonValueRepresentation JsonAuthority
   | TextRepresentation DataCon
-  | CommandJobRepresentation DataCon DataCon
 
 hostBindingRepresentationAuthority :: HostBindingRepresentation -> HostBindingAuthority
 hostBindingRepresentationAuthority representation = case representation of
   JsonValueRepresentation _ -> JsonValueAuthority
   TextRepresentation _ -> TextAuthority
-  CommandJobRepresentation _ _ -> CommandJobAuthority
 
 hostBindingRepresentationConstructors :: HostBindingRepresentation -> [DataCon]
 hostBindingRepresentationConstructors representation = case representation of
   JsonValueRepresentation authority -> toList (jsonAuthorityLayout authority)
   TextRepresentation constructor -> [constructor]
-  CommandJobRepresentation job text -> [job, text]
 
 hostBindingRepresentationJsonAuthority :: HostBindingRepresentation -> Maybe JsonAuthority
 hostBindingRepresentationJsonAuthority representation = case representation of
@@ -135,26 +107,18 @@ data HostRepresentationRefusal
   | HostTextModuleUnavailable
   | HostJsonAuthorityUnavailable
   | HostJsonRepresentationMismatch
-  | HostJobOriginUnavailable
   | HostRootOwnerMismatch (String,String) (Maybe (String,String))
   | HostConstructorCount String Int
   | HostConstructorName String String
-  | HostJobStrictness [Bool]
-  | HostJobFieldCount Int
   | HostTypeHasNoRoot
   deriving (Eq, Show)
 
-data HostBindingRefusal
-  = HostOriginRefused ShippedHomeModuleRefusal
-  | HostRepresentationRefused HostRepresentationRefusal
-  deriving (Show)
-
 data HostBindingDecision
   = NotHostBinding
-  | HostBindingRejected HostBindingRefusal
+  | HostBindingRejected HostRepresentationRefusal
   | HostBindingAccepted HostBindingRepresentation
 
-renderHostBindingRefusal :: HostBindingRefusal -> String
+renderHostBindingRefusal :: HostRepresentationRefusal -> String
 -- A refusal message is diagnostic evidence, not a limit on a valid type.
 renderHostBindingRefusal = take 4096 . show
 
@@ -163,24 +127,16 @@ renderHostBindingRefusal = take 4096 . show
 classifyHostBinding :: HostBindingAuthorities -> Type -> HostBindingDecision
 classifyHostBinding authorities ty
   | hasRoot "Tidepool.Aeson.Value" "Value" ty = accepted $ do
-      authority <- maybe (Left (HostRepresentationRefused HostJsonAuthorityUnavailable)) Right
+      authority <- maybe (Left HostJsonAuthorityUnavailable) Right
         (jsonValueAuthority authorities)
-      _ <- maybe (Left (HostRepresentationRefused HostJsonRepresentationMismatch)) Right
+      _ <- maybe (Left HostJsonRepresentationMismatch) Right
         (jsonValueLayoutForType authority ty)
       Right (JsonValueRepresentation authority)
   | hasRoot "Data.Text.Internal" "Text" ty = accepted $ do
-      text <- representation (textModule authorities)
-      TextRepresentation <$> representation (checkedTextConstructor text ty)
-  | hasRoot "Tidepool.Command.Types" "Job" ty = accepted $ do
-      job <- maybe (Left (HostRepresentationRefused HostJobOriginUnavailable))
-        (either (Left . HostOriginRefused) (Right . fst)) (commandJobModule authorities)
-      text <- representation (textModule authorities)
-      (jobConstructor,textConstructor) <- representation (checkedJobConstructors job text ty)
-      Right (CommandJobRepresentation jobConstructor textConstructor)
+      text <- textModule authorities
+      TextRepresentation <$> checkedTextConstructor text ty
   | otherwise = NotHostBinding
   where
-    representation :: Either HostRepresentationRefusal a -> Either HostBindingRefusal a
-    representation = either (Left . HostRepresentationRefused) Right
     accepted = either HostBindingRejected HostBindingAccepted
 
 -- | Admit only the exact outer TyCon and its complete representation.
@@ -206,8 +162,6 @@ observeHostBindingDecision binder authorities ty = case classifyHostBinding auth
     logEvent logger LogDebug "classified" [ ("binder",LogText binder)
       , ("root_owner",LogText (show root))
       , ("text_owner",LogText (show (fmap moduleOwner (textModule authorities))))
-      , ("job_origin",LogText (show (fmap (fmap (\(owner,origin) -> (moduleOwner owner,origin)))
-          (commandJobModule authorities))))
       , ("decision",LogText result) ]
 
 moduleOwner :: Module -> (String,String)
@@ -258,20 +212,3 @@ checkedTextConstructor owner ty = do
       unless (name == "Text") (Left (HostConstructorName "Text" name))
       Right constructor
     constructors -> Left (HostConstructorCount "Text" (length constructors))
-
-checkedJobConstructors :: Module -> Module -> Type
-  -> Either HostRepresentationRefusal (DataCon, DataCon)
-checkedJobConstructors jobModule expectedText ty = do
-  root <- checkedRoot jobModule "Tidepool.Command.Types" "Job" ty
-  case tyConDataCons root of
-    [constructor] -> do
-      let name = occNameString (nameOccName (dataConName constructor))
-          strictness = map (== MarkedStrict) (dataConRepStrictness constructor)
-      unless (name == "Job") (Left (HostConstructorName "Job" name))
-      unless (strictness == [True]) (Left (HostJobStrictness strictness))
-      case dataConOrigArgTys constructor of
-        [Scaled _ field] -> do
-          text <- checkedTextConstructor expectedText field
-          Right (constructor,text)
-        fields -> Left (HostJobFieldCount (length fields))
-    constructors -> Left (HostConstructorCount "Job" (length constructors))

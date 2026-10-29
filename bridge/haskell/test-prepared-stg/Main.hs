@@ -95,8 +95,7 @@ import Tidepool.HostBindingAuthority
   ( HostBindingAuthority(..), resolveHostBindingAuthorities
   , hostBindingRepresentationForType, hostBindingRepresentationAuthority
   , hostBindingRepresentationConstructors
-  , HostBindingDecision(..), HostBindingRefusal(..), classifyHostBinding )
-import Tidepool.ExactScope (ShippedHomeModuleRefusal(..))
+  , HostBindingDecision(..), classifyHostBinding )
 
 assert :: Bool -> String -> IO ()
 assert ok message = unless ok (ioError (userError message))
@@ -237,29 +236,11 @@ verifyJsonDependencyAuthority dir = do
   assert (shadow /= source) "Scientific shadow fixture did not change semantics"
   createDirectoryIfMissing True shadowDirectory
   writeUtf8Source (shadowDirectory </> "Scientific.hs") shadow
-  commandSource <- readUtf8Source "lib/Tidepool/Command/Types.hs"
-  let commandDirectory = shadowRoot </> "Tidepool" </> "Command"
-  createDirectoryIfMissing True commandDirectory
-  writeUtf8Source (commandDirectory </> "Types.hs") (commandSource <> "\n-- distinct source control\n")
   substituted <- runPipelineSelected PreparedStg fixture
     [shadowRoot, "test-prepared-stg", "lib", effects]
   substitutedAuthority <- resolveJsonAuthority (prHscEnv (pprPipelineResult substituted))
   assert (substitutedAuthority == Nothing)
     "JSON authority admitted a same-shaped Scientific dependency with changed semantics"
-  let substitutedPipeline = pprPipelineResult substituted
-      substitutedJobs = [idType binder | prepared <- pprModules substituted
-        , moduleNameString (moduleName (pmModule prepared)) == "JsonAuthorityContract"
-        , (binding,_) <- pmBindings prepared, binder <- Projection.topBinders binding
-        , occNameString (nameOccName (idName binder)) == "hostJob"]
-  substitutedJob <- case substitutedJobs of
-    [ty] -> pure ty
-    _ -> fail "source refusal fixture lacks its unique Job binder"
-  refusedAuthorities <- resolveHostBindingAuthorities [substitutedJob]
-    (prHscEnv substitutedPipeline) (prCanonicalInterfaceAdmissions substitutedPipeline)
-  case classifyHostBinding refusedAuthorities substitutedJob of
-    HostBindingRejected (HostOriginRefused (ShippedSourceMismatch _ _ _)) -> pure ()
-    HostBindingRejected failure -> fail ("wrong Job source refusal: " ++ show failure)
-    _ -> fail "same-shaped Job from altered source acquired host authority"
   let eitherRoot = dir </> "json-either-shadow"
       eitherDirectory = eitherRoot </> "GHC" </> "Internal" </> "Data"
   createDirectoryIfMissing True eitherDirectory
@@ -331,16 +312,14 @@ verifyJsonLayoutDemand authority result = do
     (hostBindingRepresentationForType authorities jsonType)
   textRepresentation <- maybe (ioError (userError "Text lacks a complete host representation")) pure
     (hostBindingRepresentationForType authorities textType)
-  jobRepresentation <- case classifyHostBinding authorities jobType of
-    HostBindingAccepted value -> pure value
-    HostBindingRejected failure -> ioError (userError ("Job host authority refused: " ++ show failure))
-    NotHostBinding -> ioError (userError "Job was not recognized as a host candidate")
+  case classifyHostBinding authorities jobType of
+    NotHostBinding -> pure ()
+    _ -> ioError (userError "ordinary Job acquired a host classification")
   case classifyHostBinding authorities ordinaryType of
     NotHostBinding -> pure ()
     _ -> ioError (userError "ordinary Int acquired a host classification")
   assert (hostBindingRepresentationAuthority jsonRepresentation == JsonValueAuthority
-      && hostBindingRepresentationAuthority textRepresentation == TextAuthority
-      && hostBindingRepresentationAuthority jobRepresentation == CommandJobAuthority)
+      && hostBindingRepresentationAuthority textRepresentation == TextAuthority)
     "host representation lost its authenticated root authority"
   selected <- require "unrelated prepared selection"
     (Projection.prepareProjection plain (pprModules result))

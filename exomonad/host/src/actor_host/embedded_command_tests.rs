@@ -1123,6 +1123,59 @@ use super::test_campaign::TestCampaign;
 
 use exomonad_tool::{ToolArguments, ToolInvocation};
 
+async fn execute_resident_shell(
+    campaign: &mut TestCampaign,
+    resources: std::sync::Arc<exomonad_node::command_resources::CommandResourceClient>,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let backend_count = if arguments["background"] == true {
+        2
+    } else {
+        1
+    };
+    let policy = campaign.root_installation.policy.clone();
+    let execution = tokio::spawn(async move {
+        policy
+            .dispatch_json_boxed(ToolInvocation {
+                context: None,
+                name: "bash".into(),
+                arguments: ToolArguments::Structured(arguments),
+            })
+            .await
+    });
+    for _ in 0..backend_count {
+        let request = campaign
+            .next_deployment(
+                "real command backend",
+                super::test_campaign::COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
+                |event| match event {
+                    LocalResidentDeployment::CommandBackend(request) => Ok(request),
+                    other => Err(other),
+                },
+            )
+            .await;
+        let actor = request.owner;
+        supply_resident_command_backend(
+            request,
+            &campaign.config,
+            &campaign.authority,
+            &campaign.worktrees,
+            actor,
+            Some(resources.clone()),
+        );
+    }
+    let receipt = execution.await.unwrap().unwrap();
+    assert_eq!(receipt["status"], "committed", "{receipt}");
+    assert!(
+        receipt["items"][0]["installedBindings"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{receipt}"
+    );
+    receipt
+}
+
 #[tokio::test]
 #[ignore = "requires delegated cgroups and bubblewrap"]
 async fn embedded_host_hands_out_and_executes_the_resident_command_backend() {
@@ -1167,7 +1220,7 @@ async fn embedded_host_hands_out_and_executes_the_resident_command_backend() {
     .expect("the admitted test service delegates cgroups");
     let resources = exomonad_node::command_resources::CommandResourceClient::local(owner, exomonad_node::command_resources::CommandRunIdentity::new("isolated-test".into(), 1).unwrap()).unwrap();
     let output_store = super::display_output::open_run_store(campaign.session_root.path()).unwrap();
-    let mut bindings = Vec::new();
+    let mut sessions = Vec::new();
     for text in ["embedded-host-command", "second-embedded-command"] {
         let policy = campaign.root_installation.policy.clone();
         let invocation = ToolInvocation {
@@ -1178,7 +1231,7 @@ async fn embedded_host_hands_out_and_executes_the_resident_command_backend() {
                 "memory_mib": 256
             })),
         };
-        let before = tidepool_extract_cmd::extract_spawn_count();
+        let before = tidepool_toolchain::artifacts::host_binding_interface_request_count();
         let execution = tokio::spawn(async move { policy.dispatch_boxed(invocation).await });
         let request = campaign
             .next_deployment(
@@ -1210,22 +1263,21 @@ async fn embedded_host_hands_out_and_executes_the_resident_command_backend() {
         .expect("resident command succeeds")
         .into_json()
         .expect("structured observer receives the typed workbench response");
-        if !bindings.is_empty() {
-            let requests = tidepool_extract_cmd::extract_spawn_count() - before;
+        if !sessions.is_empty() {
+            let requests = tidepool_toolchain::artifacts::host_binding_interface_request_count() - before;
             assert!(
-                requests <= 1,
-                "a new job needs only its fresh binding interface; submitted {requests} compiler requests"
+                requests == 0,
+                "command tools must not compile HOST interfaces; submitted {requests} compiler requests"
             );
         }
         assert_eq!(result["status"], "committed", "{result}");
         let output = result["items"][0]["output"]
             .as_str()
             .expect("command result is presented");
-        let issued_binding = result["items"][0]["installedBindings"][0]
-            .as_str()
-            .expect("retained command binding");
         let policy = campaign.root_installation.policy.clone();
-        let diagnostic = format!("Cmd.await {issued_binding} >>= display");
+        assert!(result["items"][0]["installedBindings"].as_array().unwrap().is_empty(), "{result}");
+        let session = result["items"][0]["value"]["session_id"].as_str().unwrap();
+        let diagnostic = format!("diagnosticJob <- Cmd.lookupJob (pack {session:?})\nCmd.await diagnosticJob >>= display");
         let terminal_evidence = campaign.drive_actor_output(
             &output_store,
             super::tests::dispatch_haskell_script_result(policy.as_ref(), &diagnostic),
@@ -1235,27 +1287,21 @@ async fn embedded_host_hands_out_and_executes_the_resident_command_backend() {
         assert_eq!(facts["successful"], true, "{result}; retained terminal: {terminal_evidence:?}");
         assert_eq!(facts["outcome"], serde_json::json!({"tag": "OutcomeExited", "contents": 0}), "{result}");
         assert_eq!(facts["cleanup"], "CleanupClean", "{result}");
-        assert_eq!(facts["retained_binding"], issued_binding, "{result}");
         assert_eq!(terminal_evidence.expect("retained await succeeds")["status"], "committed");
-        let terminal_source = format!("terminal <- Cmd.await {issued_binding}\ndisplay (Cmd.commandOutcome (Cmd.commandResult terminal) == Cmd.CommandExited 0 && Cmd.commandCleanup (Cmd.commandResult terminal) == Cmd.CommandClean)");
+        let terminal_source = format!("terminalJob <- Cmd.lookupJob (pack {session:?})\nterminal <- Cmd.await terminalJob\ndisplay (Cmd.commandOutcome (Cmd.commandResult terminal) == Cmd.CommandExited 0 && Cmd.commandCleanup (Cmd.commandResult terminal) == Cmd.CommandClean)");
         let terminal = campaign.drive_actor_output(
             &output_store,
             super::tests::dispatch_haskell_script(policy.as_ref(), &terminal_source),
         ).await;
         assert_eq!(super::test_campaign::committed_display_text(&terminal), "True", "{terminal}");
         assert!(output.contains(text), "{output}");
-        bindings.push(
-            result["items"][0]["installedBindings"][0]
-                .as_str()
-                .expect("each command installs a retained job")
-                .to_owned(),
-        );
+        sessions.push(session.to_owned());
     }
-    assert_ne!(bindings[0], bindings[1]);
+    assert_ne!(sessions[0], sessions[1]);
     let policy = campaign.root_installation.policy.clone();
     let recovery_source = format!(
-        "retainedFirst <- Cmd.readStdout {}\nretainedSecond <- Cmd.readStdout {}\ndisplay (retainedFirst == Right \"embedded-host-command\" && retainedSecond == Right \"second-embedded-command\" && {} /= {})",
-        bindings[0], bindings[1], bindings[0], bindings[1],
+        "firstJob <- Cmd.lookupJob (pack {:?})\nsecondJob <- Cmd.lookupJob (pack {:?})\nretainedFirst <- Cmd.readStdout firstJob\nretainedSecond <- Cmd.readStdout secondJob\ndisplay (retainedFirst == Right \"embedded-host-command\" && retainedSecond == Right \"second-embedded-command\" && firstJob /= secondJob)",
+        sessions[0], sessions[1],
     );
     let recovered = campaign.drive_actor_output(
         &output_store,
@@ -1271,6 +1317,52 @@ async fn embedded_host_hands_out_and_executes_the_resident_command_backend() {
         b"xx",
         "recovering the two jobs must not rerun either command"
     );
+    let timed = execute_resident_shell(campaign, resources.clone(), serde_json::json!({
+        "cmd":"cat; printf tail", "stdin":true, "yield_time_ms":0, "memory_mib":256
+    })).await;
+    let timed_id = timed["items"][0]["value"]["session_id"].as_str().unwrap();
+    let input = policy.clone().dispatch_json_boxed(ToolInvocation {
+        context: None, name: "write_stdin".into(), arguments: ToolArguments::Structured(serde_json::json!({
+            "session_id":timed_id, "chars":"input-payload\n", "close_stdin":true
+        })),
+    }).await.unwrap();
+    assert_eq!(input["status"], "committed", "{input}");
+    let source = format!("timedJob <- Cmd.lookupJob (pack {timed_id:?})\n_ <- Cmd.await timedJob\ncaptured <- Cmd.readStdout timedJob\ndisplay (captured == Right \"input-payload\\ntail\")");
+    let output = campaign.drive_actor_output(&output_store,
+        super::tests::dispatch_haskell_script(policy.as_ref(), &source)).await;
+    assert_eq!(super::test_campaign::committed_display_text(&output), "True", "{output}");
+    let page = policy.clone().dispatch_json_boxed(ToolInvocation {
+        context: None, name: "read_output".into(), arguments: ToolArguments::Structured(serde_json::json!({
+            "session_id":timed_id, "offset":6
+        })),
+    }).await.unwrap();
+    assert_eq!(page["items"][0]["value"]["start_offset"], 6, "{page}");
+    assert!(page["items"][0]["output"].as_str().unwrap().contains("payload"), "{page}");
+
+    let cancel = execute_resident_shell(campaign, resources.clone(), serde_json::json!({
+        "cmd":"sleep 60", "yield_time_ms":0, "memory_mib":256
+    })).await;
+    let cancel_id = cancel["items"][0]["value"]["session_id"].as_str().unwrap();
+    let stopped = policy.clone().dispatch_json_boxed(ToolInvocation {
+        context: None, name: "cancel_command".into(), arguments: ToolArguments::Structured(serde_json::json!({
+            "session_id":cancel_id, "yield_time_ms":1000
+        })),
+    }).await.unwrap();
+    assert_eq!(stopped["status"], "committed", "{stopped}");
+    let source = format!("cancelledJob <- Cmd.lookupJob (pack {cancel_id:?})\nterminal <- Cmd.await cancelledJob\ndisplay (Cmd.commandOutcome (Cmd.commandResult terminal) == Cmd.CommandCancelled)");
+    let terminal = campaign.drive_actor_output(&output_store,
+        super::tests::dispatch_haskell_script(policy.as_ref(), &source)).await;
+    assert_eq!(super::test_campaign::committed_display_text(&terminal), "True", "{terminal}");
+
+    let background = execute_resident_shell(campaign, resources, serde_json::json!({
+        "cmd":"printf background-output", "background":true, "memory_mib":256
+    })).await;
+    let background_id = background["items"][0]["value"]["session_id"].as_str().unwrap();
+    let source = format!("backgroundJob <- Cmd.lookupJob (pack {background_id:?})\n_ <- Cmd.await backgroundJob\ntext <- Cmd.readStdout backgroundJob\nmissing <- Cmd.tryLookupJob (pack \"unknown-command-id\")\ndisplay (text == Right \"background-output\" && missing == Left Cmd.CommandJobNotFound)");
+    let result = campaign.drive_actor_output(&output_store,
+        super::tests::dispatch_haskell_script(policy.as_ref(), &source)).await;
+    assert_eq!(super::test_campaign::committed_display_text(&result), "True", "{result}");
+
 })).await;
 }
 

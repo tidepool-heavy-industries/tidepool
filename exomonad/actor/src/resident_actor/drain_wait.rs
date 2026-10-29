@@ -70,8 +70,6 @@ where
                 return commands::CommandResolution {
                     disposition,
                     outcome,
-                    started_job: None,
-                    retained_job_binding: None,
                     supersession: None,
                 };
             }

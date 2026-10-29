@@ -45,7 +45,7 @@ runCommands action =
     handle request = case request of
       CommandStartWith _ -> pure (Right "job-immediate")
       CommandBackgroundWith _ -> pure (Right "job-background")
-      CommandStatusWith _ -> pure (Right Cmd.CommandRunning)
+      CommandStatusWith key -> pure (if key == "unknown-job" then Left Cmd.CommandJobNotFound else Right Cmd.CommandRunning)
       CommandAwaitWith key milliseconds -> do
         record (Awaited key milliseconds)
         pure $ if key == "cancel-job"
@@ -54,7 +54,6 @@ runCommands action =
       CommandAwaitAndNotifyWith _ _ -> pure (Right Cmd.CommandRunning)
       CommandWaitWith key -> record (LegacyWait key) >> pure (Right (Core.CommandObservation (Cmd.CommandResult (Cmd.CommandExited 0) Cmd.CommandClean) (Right largeOutput)))
       CommandPresentWith _ _ -> record Presented
-      CommandRetainJobWith _ -> pure (Right "commandBinding")
       CommandOutputWith key _ -> pure $ if key == "error-observe-job"
         then Left (Cmd.CommandUnavailable (T.replicate 4000 "λ"))
         else Right largeOutput
@@ -116,7 +115,7 @@ tests =
       yieldedKeepsTimedWait = Awaited "job-immediate" 0 `elem` events
       initialReferences =
         "session_id: job-immediate" `T.isInfixOf` Tools.presentation immediate
-          && "retained as commandBinding" `T.isInfixOf` Tools.presentation immediate
+          && not ("retained as" `T.isInfixOf` Tools.presentation immediate)
           && "session_id: job-background" `T.isInfixOf` Tools.presentation background
       repeatedOmitsIntro = not ("session_id:" `T.isInfixOf` Tools.presentation repeated)
       boundedUnicode = all ((<= 1024) . utf8Bytes . Tools.presentation) [immediate, yielded, background, accepted, repeated, output, fullOutput, readError, observeError, cancelled]
@@ -178,8 +177,8 @@ tests =
         check "immediate command blocks through status-only wait without capturing output" immediateUsesStatusOnlyWait
     , testCase "timed observation preserves its requested wait" $
         check "timed observation preserves its requested wait" yieldedKeepsTimedWait
-    , testCase "new command receipts introduce their session and binding" $
-        check "new command receipts introduce their session and binding" initialReferences
+    , testCase "new command receipts introduce their session without an automatic binding" $
+        check "new command receipts introduce their session without an automatic binding" initialReferences
     , testCase "later observation omits repeated session introduction" $
         check "later observation omits repeated session introduction" repeatedOmitsIntro
     , testCase "all returned text fits max_output_bytes in UTF-8 bytes" $
@@ -202,7 +201,7 @@ tests =
         check "fetched prefix within the display budget remains incomplete" uncroppedPrefixIncomplete
     , testCase "yield route detaches a still-running job" $
         check "yield route detaches a still-running job" (Detached "job-immediate" `elem` events)
-    ] ++ observationTests ++ presenterTests
+    ] ++ lookupTests ++ observationTests ++ presenterTests
   where
     isPresentation Presented = True
     isPresentation _ = False
@@ -220,6 +219,21 @@ utf8Bytes = T.foldl' (\bytes character -> bytes + width character) 0
       | ord character < 0x800 = 2
       | ord character < 0x10000 = 3
       | otherwise = 4
+
+lookupTests :: [TestTree]
+lookupTests =
+  [ testCase "lookup resolves a known command ID without starting work" $
+      let (answer, events) = runCommands (Cmd.tryLookupJob "known-job")
+      in check "known command lookup failed" (either (const False) (const True) answer && null events)
+  , testCase "lookup preserves an unknown command refusal" $
+      let (answer, events) = runCommands (Cmd.tryLookupJob "unknown-job")
+      in check "unknown command lookup lost its typed refusal" (answer == Left Cmd.CommandJobNotFound && null events)
+  , testCase "ordinary explicit lookup binding remains usable" $
+      let (answer, events) = runCommands $ do
+            retained <- Cmd.lookupJob "known-job"
+            Cmd.status retained
+      in check "looked-up binding cannot be observed" (answer == Cmd.CommandRunning && null events)
+  ]
 
 observationTests :: [TestTree]
 observationTests =

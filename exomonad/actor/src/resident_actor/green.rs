@@ -336,7 +336,6 @@ where
     }
     pub(super) async fn prepare_command_presentation(
         &mut self,
-        workbench: &crate::ResidentActorWorkbench<H, O>,
         request: command_presentation::CommandPresentationRequest,
         permitted: bool,
     ) -> Result<command_presentation::PreparedCommandPresentation, ResidentActorWorkbenchError>
@@ -345,7 +344,6 @@ where
             .drive(command_presentation::prepare(
                 &self.environment.commands,
                 &self.context,
-                workbench,
                 request,
                 permitted,
             ))

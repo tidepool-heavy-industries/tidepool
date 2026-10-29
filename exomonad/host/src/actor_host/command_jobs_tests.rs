@@ -14,6 +14,12 @@ pub(super) async fn committed(campaign: &TestCampaign, source: &str) -> serde_js
     result
 }
 
+fn command_session(receipt: &serde_json::Value) -> &str {
+    receipt["items"][0]["value"]["session_id"]
+        .as_str()
+        .expect("command receipt session ID")
+}
+
 fn require_committed(result: &serde_json::Value) {
     assert_eq!(result["status"], "committed", "{result}");
     for item in result["items"].as_array().unwrap() {
@@ -177,15 +183,8 @@ async fn structured_bash_uses_compiled_handler_and_shared_command_owner() {
     assert_eq!(receipt["status"], "committed", "{receipt}");
     let output = receipt["items"][0]["output"].as_str().unwrap();
     assert!(output.contains("result"), "{receipt}");
-    // Every direct command tool call retains a Haskell binding, named in the
-    // result text, even when output is small and nothing was truncated.
-    let binding = receipt["items"][0]["installedBindings"][0]
-        .as_str()
-        .expect("a small structured command still installs a retained job binding");
-    assert!(
-        output.contains(&format!("retained as {binding} :: Cmd.Job")),
-        "{receipt}"
-    );
+    let session = command_session(&receipt);
+    assert!(receipt["items"][0]["installedBindings"].as_array().unwrap().is_empty(), "{receipt}");
     assert_eq!(
         policy
             .dispatch_json_boxed(invocation.clone())
@@ -219,24 +218,23 @@ async fn structured_bash_uses_compiled_handler_and_shared_command_owner() {
             None,
         )),
     };
-    let before_second = tidepool_extract_cmd::extract_spawn_count();
+    let before_second = tidepool_toolchain::artifacts::host_binding_interface_request_count();
     let second = tokio::spawn(policy.dispatch_json_boxed(second_invocation.clone()));
     let second_backend = TestCommands::completed("second-result");
     backend_request(campaign)
         .await
         .supply(Ok(second_backend.clone()));
     let second_receipt = second.await.unwrap().unwrap();
-    let second_compiles = tidepool_extract_cmd::extract_spawn_count() - before_second;
+    let second_compiles = tidepool_toolchain::artifacts::host_binding_interface_request_count() - before_second;
     assert!(
-        second_compiles <= 1,
-        "a distinct job may issue its fresh binding interface, but must reuse the checked Job type; submitted {second_compiles} compiler requests"
+        second_compiles == 0,
+        "command tools must not issue HOST interfaces; submitted {second_compiles}"
     );
     assert_eq!(second_receipt["status"], "committed", "{second_receipt}");
-    let second_binding = second_receipt["items"][0]["installedBindings"][0]
-        .as_str()
-        .expect("the second job has its own retained binding");
-    assert_ne!(binding, second_binding);
 
+    let second_session = command_session(&second_receipt);
+    assert!(second_receipt["items"][0]["installedBindings"].as_array().unwrap().is_empty());
+    assert_ne!(session, second_session);
     let before_replays = tidepool_extract_cmd::extract_spawn_count();
     for (call, original) in [(invocation, &receipt), (second_invocation, &second_receipt)] {
         assert_eq!(
@@ -249,7 +247,7 @@ async fn structured_bash_uses_compiled_handler_and_shared_command_owner() {
     let recovered = committed(
         campaign,
         &format!(
-            "retainedFirst <- Cmd.readStdout {binding}\nretainedSecond <- Cmd.readStdout {second_binding}\ndisplay (retainedFirst == Right \"result\" && retainedSecond == Right \"second-result\" && {binding} /= {second_binding})"
+            "firstJob <- Cmd.lookupJob (pack {session:?})\nsecondJob <- Cmd.lookupJob (pack {second_session:?})\nretainedFirst <- Cmd.readStdout firstJob\nretainedSecond <- Cmd.readStdout secondJob\ndisplay (retainedFirst == Right \"result\" && retainedSecond == Right \"second-result\" && firstJob /= secondJob)"
         ),
     )
     .await;
@@ -394,10 +392,6 @@ async fn structured_shell_tools_retain_sessions_and_navigate_without_reexecution
         initial_observations,
         "rejected calls observed output"
     );
-    let binding = receipt["items"][0]["installedBindings"][0]
-        .as_str()
-        .expect("bash names a retained binding even with small output")
-        .to_owned();
     let first = call(
         "write_stdin",
         serde_json::json!({"session_id":session,"yield_time_ms":0}),
@@ -423,17 +417,6 @@ async fn structured_shell_tools_retain_sessions_and_navigate_without_reexecution
         .unwrap();
     let read_output = read["items"][0]["output"].as_str().unwrap();
     assert!(read_output.contains("result"), "{read}");
-    // Each hosted call may name its retained handle in a fresh local binding;
-    // the session identity and returned bytes establish that this is the same job.
-    let read_binding = read["items"][0]["installedBindings"][0].as_str().unwrap();
-    assert!(
-        read_output.contains(&format!("session_id: {session}")),
-        "{read}"
-    );
-    assert!(
-        read_output.contains(&format!("retained as {read_binding} :: Cmd.Job")),
-        "{read}"
-    );
     let observations_before_write = backend.output_budgets().len();
     let controls_before_write = backend.control_count();
     let input = call(
@@ -477,9 +460,7 @@ async fn structured_shell_tools_retain_sessions_and_navigate_without_reexecution
             .contains("CommandExited 0"),
         "{finished}"
     );
-    // The binding named across four separate direct tool calls resolves in a
-    // later cell exactly like a cell-created binding — no rerun, no refetch.
-    let resolved = committed(campaign, &format!("Cmd.status {binding}")).await;
+    let resolved = committed(campaign, &format!("lookedUp <- Cmd.lookupJob (pack {session:?})\nCmd.status lookedUp")).await;
     assert!(
         resolved.to_string().contains("CommandExited 0"),
         "{resolved}"
@@ -581,7 +562,7 @@ async fn structured_bash_oversized_output_retains_a_real_job() {
                 );
                 assert_eq!(second_facts["omitted_text_bytes"], 0, "{next_page}");
                 assert_eq!(second_facts["next_offset"], second_facts["end_offset"], "{next_page}");
-                assert_eq!(response["items"][0]["installedBindings"].as_array().unwrap().len(), 1);
+                assert!(response["items"][0]["installedBindings"].as_array().unwrap().is_empty());
                 assert_eq!(backend.specs.lock().len(), 1);
             })
         })
@@ -614,23 +595,6 @@ async fn structured_bash_timeout_preserves_the_command_for_haskell_continuation(
                     .split_whitespace()
                     .next()
                     .unwrap();
-                // The notice for a backgrounded command carries both the attempt's
-                // identity (session_id) and the retained handle (Haskell binding)
-                // together, so a model can act on it without re-deriving either. Nothing
-                // here supports calling the job superseded — the notice must not guess
-                // that either.
-                let notice_binding = response["items"][0]["installedBindings"][0]
-                    .as_str()
-                    .unwrap();
-                assert!(
-                    output.contains(&format!("session_id: {session}")),
-                    "{output}"
-                );
-                assert!(
-                    output.contains(&format!("{notice_binding} :: Cmd.Job")),
-                    "{output}"
-                );
-                assert!(!output.contains("superseded"), "{output}");
                 let direct = policy
                     .dispatch_json_boxed(ToolInvocation {
                         context: None,
@@ -642,14 +606,11 @@ async fn structured_bash_timeout_preserves_the_command_for_haskell_continuation(
                     .await
                     .unwrap();
                 assert_eq!(direct["status"], "committed", "{direct}");
-                let binding = response["items"][0]["installedBindings"][0]
-                    .as_str()
-                    .unwrap();
                 assert!(!backend.cancelled.load(std::sync::atomic::Ordering::Acquire));
                 backend.finish.send_replace(true);
                 let observed = committed(
                     campaign,
-                    &format!("saved <- Cmd.await {binding}\nCmd.stdout saved"),
+                    &format!("savedJob <- Cmd.lookupJob (pack {session:?})\nsaved <- Cmd.await savedJob\nCmd.stdout saved"),
                 )
                 .await;
                 assert!(observed.to_string().contains("result"), "{observed}");
@@ -683,10 +644,6 @@ async fn later_command_tools_keep_recovery_without_repeating_binding_introductio
                 ));
                 backend_request(campaign).await.supply(Ok(backend.clone()));
                 let started = running.await.unwrap().unwrap();
-                let started_binding = started["items"][0]["installedBindings"][0]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
                 let session = started["items"][0]["output"]
                     .as_str()
                     .unwrap()
@@ -719,11 +676,11 @@ async fn later_command_tools_keep_recovery_without_repeating_binding_introductio
                 let cancel_output = cancel["items"][0]["output"].as_str().unwrap();
                 assert!(!cancel_output.contains("retained as"), "{cancel}");
                 assert!(!cancel_output.contains("session_id:"), "{cancel}");
-                // The original launch binding remains usable after later tool calls.
+                // Explicit lookup observes the original command after later tool calls.
 
                 let resolved = committed(
         campaign,
-        &format!("saved <- Cmd.await {started_binding}\ndisplay =<< Cmd.status {started_binding}"),
+        &format!("savedJob <- Cmd.lookupJob (pack {session:?})\nsaved <- Cmd.await savedJob\ndisplay =<< Cmd.status savedJob"),
     )
     .await;
                 assert!(resolved.to_string().contains("Cancelled"), "{resolved}");
@@ -847,6 +804,8 @@ async fn inherited_command_is_readable_without_transferring_control_or_display_p
         )
         .await;
     let observer = child.policy.as_ref();
+    let looked_up = dispatch_haskell_script(observer, "import qualified Tidepool.Command.Types as InternalCommand\nforeignJob <- case job of InternalCommand.Job key -> Cmd.lookupJob key").await;
+    require_committed(&looked_up);
 
     // The inherited job is the same handle, but presentation state belongs to
     // each caller. The first observer cannot consume the owner's first page.
@@ -886,7 +845,7 @@ async fn inherited_command_is_readable_without_transferring_control_or_display_p
         "{observer_next}"
     );
 
-    let status = dispatch_haskell_script(observer, "Cmd.status job").await;
+    let status = dispatch_haskell_script(observer, "Cmd.status foreignJob").await;
     assert_eq!(status["status"], "committed", "{status}");
     let output = dispatch_haskell_script(
         observer,
@@ -896,11 +855,11 @@ async fn inherited_command_is_readable_without_transferring_control_or_display_p
     require_committed(&output);
 
     for (operation, refusal) in [
-        ("Cmd.sendInput job \"foreign\"", "not authorized"),
-        ("Cmd.closeInput job", "not authorized"),
-        ("Cmd.resize job 40 80", "not authorized"),
-        ("Cmd.cancel job", "not authorized"),
-        ("Cmd.detach job", "not authorized"),
+        ("Cmd.sendInput foreignJob \"foreign\"", "not authorized"),
+        ("Cmd.closeInput foreignJob", "not authorized"),
+        ("Cmd.resize foreignJob 40 80", "not authorized"),
+        ("Cmd.cancel foreignJob", "not authorized"),
+        ("Cmd.detach foreignJob", "not authorized"),
         ("Cmd.start (Cmd.argv [])", "not runnable"),
         ("Cmd.background (Cmd.argv [])", "not runnable"),
     ] {
@@ -2279,7 +2238,7 @@ pub(crate) async fn result_presentation_cases() -> Vec<(
                     "structured bash with unavailable output transport",
                     incomplete,
                     vec![
-                        "retained as",
+                        "session_id:",
                         "read_output session_id=",
                         "Do not rerun",
                         "Output observation unavailable",
@@ -2356,7 +2315,7 @@ pub(crate) async fn result_presentation_cases() -> Vec<(
                     "structured bash with 64000-byte stdout",
                     large,
                     vec![
-                        "retained as",
+                        "session_id:",
                         "read_output session_id=",
                         "Do not rerun",
                         "output bytes not displayed",
@@ -2833,10 +2792,14 @@ async fn structured_bash_explicit_yield_retains_owned_job_without_completion_not
                 backend_request(campaign).await.supply(Ok(backend.clone()));
                 let observed = running.await.unwrap().unwrap();
                 assert_eq!(observed["status"], "committed", "{observed}");
-                let binding = observed["items"][0]["installedBindings"][0]
-                    .as_str()
-                    .unwrap();
-                let status = committed(campaign, &format!("Cmd.status {binding}")).await;
+                let session = command_session(&observed);
+                let status = committed(
+                    campaign,
+                    &format!(
+                        "yieldedJob <- Cmd.lookupJob (pack {session:?})\nCmd.status yieldedJob"
+                    ),
+                )
+                .await;
                 assert!(!status.to_string().contains("CommandFinished"), "{status}");
                 assert!(
                     !backend.cancelled.load(std::sync::atomic::Ordering::Acquire),
@@ -2934,10 +2897,6 @@ async fn structured_bash_default_waits_until_terminal_without_completion_notice(
                     1,
                     "default bash presented output more than once: {observed}"
                 );
-                let binding = observed["items"][0]["installedBindings"][0]
-                    .as_str()
-                    .unwrap();
-                assert_eq!(value["retained_binding"], binding, "{observed}");
                 assert_eq!(backend.executions(), 1);
                 assert!(
                     campaign
@@ -3115,8 +3074,8 @@ async fn background_bash_returns_at_once_and_its_notice_carries_the_source() {
                         .as_array()
                         .unwrap()
                         .len(),
-                    1,
-                    "background bash must retain its job binding: {response}"
+                    0,
+                    "background bash returns its command ID without a HOST binding: {response}"
                 );
                 let job = output
                     .split("session_id: ")

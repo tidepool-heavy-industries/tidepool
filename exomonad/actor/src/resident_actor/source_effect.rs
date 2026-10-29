@@ -561,8 +561,6 @@ mod tests {
                 ),
                 expected
             );
-            assert!(resolution.started_job.is_none());
-            assert!(resolution.retained_job_binding.is_none());
         }
     }
     #[tokio::test]
@@ -578,7 +576,5 @@ mod tests {
             WorkbenchOperationDisposition::Unknown
         );
         assert!(resolution.outcome.is_err());
-        assert!(resolution.started_job.is_none());
-        assert!(resolution.retained_job_binding.is_none());
     }
 }

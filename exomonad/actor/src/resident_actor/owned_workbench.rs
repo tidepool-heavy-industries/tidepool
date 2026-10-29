@@ -2012,18 +2012,12 @@ where
                     .native_cancel();
                 let preparing = crate::resident_workbench::with_invocation_cancellation(
                     cancel,
-                    timing.scope(
-                        cleanup.scope(command_presentation::prepare(
-                            &environment.commands,
-                            &owned.state.effects.context,
-                            owned
-                                .workbench
-                                .as_ref()
-                                .expect("prepared execution has its workbench"),
-                            request,
-                            permitted,
-                        )),
-                    ),
+                    timing.scope(cleanup.scope(command_presentation::prepare(
+                        &environment.commands,
+                        &owned.state.effects.context,
+                        request,
+                        permitted,
+                    ))),
                 );
                 let prepared =
                     join_execution_step(preparing, control.clone(), retirement, model.clone())
@@ -2110,52 +2104,6 @@ where
             .effect_keys()
             .contains(&crate::ActorEffectKey::Commands);
         let context = owned.state.effects.context.clone();
-        let pending = {
-            let ParkedWorkbenchEffect {
-                display,
-                success_disposition,
-                wait,
-                ordinal,
-                effect,
-                started,
-            } = pending;
-            let wait = match wait {
-                OwnedWorkbenchWait::Command {
-                    continuation,
-                    request: crate::generated::commands::CommandsReq::CommandRetainJobWith(job),
-                } => {
-                    let workbench = owned
-                        .workbench
-                        .as_ref()
-                        .expect("prepared execution has its workbench")
-                        .shared_view();
-                    let jobs = environment.commands.clone();
-                    let context = context.clone();
-                    OwnedWorkbenchWait::RetainCommandBinding {
-                        continuation,
-                        operation: Box::pin(async move {
-                            command_presentation::retain_job_binding(
-                                &jobs,
-                                &context,
-                                &workbench,
-                                job,
-                                commands_permitted,
-                            )
-                            .await
-                        }),
-                    }
-                }
-                wait => wait,
-            };
-            ParkedWorkbenchEffect {
-                display,
-                success_disposition,
-                wait,
-                ordinal,
-                effect,
-                started,
-            }
-        };
         let control = owned
             .state
             .effects
@@ -2239,26 +2187,6 @@ where
                         ));
                     }
                 }
-                let retained_binding = match result.retained_job_binding.take() {
-                    Some(mut binding)
-                        if !owned
-                            .state
-                            .effects
-                            .control
-                            .as_ref()
-                            .is_some_and(|control| control.cancellation_requested()) =>
-                    {
-                        match binding.accept() {
-                            Ok(name) => Some(name),
-                            Err(error) => {
-                                result.disposition = WorkbenchOperationDisposition::Unknown;
-                                result.outcome = Err(error);
-                                None
-                            }
-                        }
-                    }
-                    _ => None,
-                };
                 owned
                     .state
                     .cursor
@@ -2276,36 +2204,6 @@ where
                     pending.started.elapsed(),
                     scoped_operation_disposition(pending.success_disposition, result.disposition),
                 );
-                if let Some(job) = result.started_job {
-                    owned
-                        .state
-                        .cursor
-                        .running
-                        .as_mut()
-                        .expect("same command fragment")
-                        .fragment
-                        .as_mut()
-                        .expect("captured command owns its fragment")
-                        .record_started_job(job);
-                }
-                if let Some(binding) = retained_binding {
-                    owned
-                        .state
-                        .cursor
-                        .unit
-                        .recovered_bindings
-                        .push(binding.clone());
-                    owned
-                        .state
-                        .cursor
-                        .running
-                        .as_mut()
-                        .expect("retained command binding belongs to this effect fragment")
-                        .fragment
-                        .as_mut()
-                        .expect("captured command owns its fragment")
-                        .retain_job_binding(binding);
-                }
                 let current = owned
                     .state
                     .cursor
@@ -3030,24 +2928,6 @@ where
             unreachable!("child launch requires fenced actor application")
         }
         OwnedWorkbenchWait::Prepared(operation) => return operation.await,
-        OwnedWorkbenchWait::RetainCommandBinding {
-            continuation,
-            operation,
-        } => {
-            let (answer, retained_job_binding) = operation.await;
-            let disposition = commands::disposition(&answer);
-            let outcome = environment
-                .runner
-                .resume_value(context.clone(), continuation, answer)
-                .await;
-            return commands::CommandResolution {
-                disposition,
-                outcome,
-                started_job: None,
-                retained_job_binding,
-                supersession: None,
-            };
-        }
         OwnedWorkbenchWait::Drain {
             continuation,
             target,

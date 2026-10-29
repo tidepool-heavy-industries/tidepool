@@ -459,9 +459,8 @@ fn command_success(
     assert_eq!(item["status"], "committed");
     assert_eq!(item["presentation"]["status"], "published");
     let bindings = item["installedBindings"].as_array().unwrap();
-    assert_eq!(bindings.len(), 1);
-    let binding = bindings[0].as_str().unwrap();
-    assert_eq!(body["publication"]["bindings"], json!([binding]));
+    assert!(bindings.is_empty());
+    assert_eq!(body["publication"]["bindings"], json!([]));
     let facts = &item["value"];
     assert_eq!(facts["state"], "Finished", "{body}");
     assert_eq!(facts["successful"], true, "{body}");
@@ -471,8 +470,7 @@ fn command_success(
         "{body}"
     );
     assert_eq!(facts["cleanup"], "CleanupClean", "{body}");
-    assert_eq!(facts["retained_binding"], binding);
-    binding.to_owned()
+    facts["session_id"].as_str().unwrap().to_owned()
 }
 
 fn issued_call(round: &Round, call: &str) -> (HostIdentity, OperationId) {
@@ -731,7 +729,7 @@ async fn hosted_deepseek_edits_tests_and_joins_two_workers() {
         let command_binding = command_success(host, &compile, &root);
         let proof = issued_call(&root, "offline-command-proof");
         assert_eq!(COMMAND_PROOF.matches("__OFFLINE_RETAINED_JOB__").count(), 1);
-        root.cell("offline-command-proof", &COMMAND_PROOF.replace("__OFFLINE_RETAINED_JOB__", &command_binding));
+        root.cell("offline-command-proof", &COMMAND_PROOF.replace("__OFFLINE_RETAINED_JOB__", &format!("(pack {command_binding:?})")));
         let root = driver.next(host, root_actor).await;
         display_true(host, &proof, &root);
         let cleanup = issued_call(&root, "offline-workers-stop");

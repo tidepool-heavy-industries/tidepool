@@ -12,7 +12,6 @@ pub(super) struct CommandPresentationRequest {
 pub(super) struct PreparedCommandPresentation {
     job: String,
     presentation: CommandPresentation,
-    binding: Option<crate::resident_workbench::RetainedHostBinding>,
     displayed_pages: Option<Vec<(CommandStream, CommandPage)>>,
 }
 
@@ -27,11 +26,6 @@ impl PreparedCommandPresentation {
         output: &mut Vec<WorkbenchEffectOutput>,
         recovered_bindings: &mut Vec<String>,
     ) -> Result<(), ResidentActorWorkbenchError> {
-        if let Some(mut binding) = self.binding {
-            let binding = binding.accept()?;
-            recovered_bindings.push(binding.clone());
-            fragment.retain_job_binding(binding);
-        }
         let rendered = fragment.present_command(self.job.clone(), self.presentation, remaining);
         if !rendered.is_empty() {
             output.push(WorkbenchEffectOutput::AutomaticCommand(rendered));
@@ -49,17 +43,12 @@ impl PreparedCommandPresentation {
     }
 }
 
-pub(super) async fn prepare<H, O>(
+pub(super) async fn prepare(
     jobs: &crate::command_jobs::CommandJobs,
     context: &ActorSessionContext,
-    workbench: &crate::ResidentActorWorkbench<H, O>,
     request: CommandPresentationRequest,
     permitted: bool,
-) -> Result<PreparedCommandPresentation, ResidentActorWorkbenchError>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
+) -> Result<PreparedCommandPresentation, ResidentActorWorkbenchError> {
     if !permitted {
         return Err(ResidentActorWorkbenchError::ActorProtocol(
             "command presentation is not authorized".into(),
@@ -127,7 +116,6 @@ where
         }
     }
     let mut shortened = false;
-    let mut binding = None;
     if named_tool {
         if let CommandPresentation::CommandVisible(text, _) = &mut presentation {
             let incomplete = pages.as_ref().is_some_and(|pages| match pages {
@@ -139,10 +127,6 @@ where
             });
             let oversized = text.len() > limit || incomplete;
             shortened = oversized;
-            let retained = workbench
-                .bind_command_job(context.clone(), job.clone())
-                .await?;
-            let name = retained.name();
             if oversized {
                 shortened |= text.len() > (8 * 1024).min(limit).saturating_sub(512);
                 *text = crate::workbench_display::bounded_output(
@@ -150,12 +134,11 @@ where
                     (8 * 1024).min(limit).saturating_sub(512),
                 );
                 *text = format!(
-                    "private binding {name} :: Cmd.Job (available if this cell publishes)\nnext: read_output session_id={job}, stream=Stdout (or Stderr), offset=0. Do not rerun.\n{text}"
+                    "session_id: {job}\nnext: read_output session_id={job}, stream=Stdout (or Stderr), offset=0. Do not rerun.\n{text}"
                 );
             } else {
-                *text = format!("private binding {name} :: Cmd.Job (available if this cell publishes)\nrecover: read_output session_id={job}, stream=Stdout (or Stderr), offset=0. Do not rerun.\n{text}");
+                *text = format!("session_id: {job}\nrecover: read_output session_id={job}, stream=Stdout (or Stderr), offset=0. Do not rerun.\n{text}");
             }
-            binding = Some(retained);
         }
     }
     if let CommandPresentation::CommandVisible(text, _) = &mut presentation {
@@ -165,44 +148,8 @@ where
     Ok(PreparedCommandPresentation {
         job,
         presentation,
-        binding,
         displayed_pages: pages.filter(|_| !shortened).and_then(Result::ok),
     })
-}
-
-pub(super) async fn retain_job_binding<H, O>(
-    jobs: &crate::command_jobs::CommandJobs,
-    context: &ActorSessionContext,
-    workbench: &crate::ResidentActorWorkbench<H, O>,
-    job: String,
-    permitted: bool,
-) -> (
-    Result<String, CommandError>,
-    Option<crate::resident_workbench::RetainedHostBinding>,
-)
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    let result = if !permitted {
-        Err(CommandError::CommandUnauthorized)
-    } else {
-        match jobs.owner(&job) {
-            Err(error) => Err(error),
-            Ok(owner) => authorize_job_binding(context.actor, owner),
-        }
-    };
-    let result = match result {
-        Err(error) => Err(error),
-        Ok(()) => workbench
-            .bind_command_job(context.clone(), job)
-            .await
-            .map_err(|error| CommandError::CommandUnavailable(error.to_string())),
-    };
-    match result {
-        Ok(binding) => (Ok(binding.name().to_owned()), Some(binding)),
-        Err(error) => (Err(error), None),
-    }
 }
 
 #[cfg(test)]
@@ -216,7 +163,6 @@ mod tests {
         let prepared = PreparedCommandPresentation {
             job: "fault-injected-missing-job".into(),
             presentation: CommandPresentation::CommandVisible("already executed".into(), 1024),
-            binding: None,
             displayed_pages: Some(Vec::new()),
         };
         let mut recovered_bindings = vec!["retained-by-prior-effect".into()];
@@ -249,33 +195,5 @@ mod tests {
         );
         assert_eq!(retained, ["retained-by-prior-effect"]);
         assert_eq!(recovered_bindings, ["retained-by-prior-effect"]);
-    }
-}
-
-fn authorize_job_binding(caller: ActorRef, owner: ActorRef) -> Result<(), CommandError> {
-    if caller == owner {
-        Ok(())
-    } else {
-        Err(CommandError::CommandUnauthorized)
-    }
-}
-
-#[cfg(test)]
-mod binding_authority_tests {
-    use super::*;
-
-    #[test]
-    fn foreign_job_owner_cannot_retain_the_binding() {
-        let caller = ActorRef::first(crate::ActorId(1));
-        let owner = ActorRef::first(crate::ActorId(2));
-        assert_eq!(
-            authorize_job_binding(caller, owner),
-            Err(CommandError::CommandUnauthorized)
-        );
-        assert_eq!(
-            authorize_job_binding(owner, owner),
-            Ok(()),
-            "the owning actor may retain its command job"
-        );
     }
 }

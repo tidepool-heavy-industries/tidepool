@@ -58,7 +58,6 @@ pub enum ValueTier {
 pub enum HostBindingAuthority {
     JsonValue,
     Text,
-    CommandJob,
 }
 
 /// One binder a BIND turn introduces — the extract's `BoundBinder` record.
@@ -1878,7 +1877,6 @@ pub(super) fn encode_bound_binder_authority(binder: &BoundBinder) -> CborValue {
                 text(match authority {
                     HostBindingAuthority::JsonValue => "JsonValue",
                     HostBindingAuthority::Text => "Text",
-                    HostBindingAuthority::CommandJob => "CommandJob",
                 })
             })
             .unwrap_or(CborValue::Null),
@@ -4007,7 +4005,6 @@ pub(super) fn decode_bound_binder(v: &CborValue) -> Result<BoundBinder, CompileE
         CborValue::Text(authority) => Some(match authority.as_str() {
             "JsonValue" => HostBindingAuthority::JsonValue,
             "Text" => HostBindingAuthority::Text,
-            "CommandJob" => HostBindingAuthority::CommandJob,
             other => {
                 return Err(CompileError::ExtractFailed(format!(
                     "TurnOut CBOR: unknown BoundBinder host authority {other:?}"
@@ -8633,6 +8630,14 @@ mod tests {
             };
             let mut encoded = encode_bound_binder_authority(&binder);
             assert_eq!(decode_bound_binder(&encoded).unwrap().root_head, Some(root));
+            let CborValue::Array(mut removed_authority) = encoded.clone() else {
+                unreachable!()
+            };
+            removed_authority[6] = CborValue::Text("CommandJob".into());
+            assert!(
+                decode_bound_binder(&CborValue::Array(removed_authority)).is_err(),
+                "removed Job HOST authority must refuse"
+            );
             let CborValue::Array(fields) = &mut encoded else {
                 unreachable!()
             };
@@ -8880,9 +8885,7 @@ mod compiler_packet_replay {
     use sha2::{Digest, Sha256};
     use tidepool_toolchain::checked_cell::CellRecipe;
 
-    use super::{
-        run_turn, HostBindingAuthority, TemplateSelector, TurnRequest, TurnResult, TurnTemplate,
-    };
+    use super::{run_turn, TemplateSelector, TurnRequest, TurnResult, TurnTemplate};
 
     #[derive(Deserialize)]
     struct RetainedFile {
@@ -9041,10 +9044,10 @@ mod compiler_packet_replay {
             binding.module,
             tidepool_repr::SessionModule::val(tidepool_repr::Generation(generation)).module_name()
         );
-        assert!(matches!(
-            binding.host_authority,
-            Some(HostBindingAuthority::CommandJob)
-        ));
+        assert_eq!(
+            binding.host_authority, None,
+            "ordinary Job binders need no HOST authority"
+        );
         let products = compiled
             .certification
             .as_ref()

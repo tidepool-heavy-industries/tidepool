@@ -382,7 +382,6 @@ pub(crate) enum WorldItemBinderTier {
 pub(crate) enum WorldItemHostAuthority {
     JsonValue,
     Text,
-    CommandJob,
 }
 
 /// One decoded original binder from a world item's field 10. It retains the
@@ -1390,7 +1389,7 @@ impl ExactHostBindingPrototype {
             string(&fields[0])?,
         );
         if execution.item().kind() != CheckedItemKind::Bind
-            || !matches!(string(&fields[6])?, "JsonValue" | "Text" | "CommandJob")
+            || !matches!(string(&fields[6])?, "JsonValue" | "Text")
             || signature.key() != expected_key
         {
             return Err(failure("host prototype lacks original host type authority"));
@@ -4510,7 +4509,6 @@ pub(crate) fn decode_world_item_binders(
             Value::Text(authority) => Some(match authority.as_str() {
                 "JsonValue" => WorldItemHostAuthority::JsonValue,
                 "Text" => WorldItemHostAuthority::Text,
-                "CommandJob" => WorldItemHostAuthority::CommandJob,
                 _ => return Err(failure("world binder has an unknown host authority")),
             }),
             _ => return Err(failure("world binder has an invalid host authority")),
@@ -7795,6 +7793,21 @@ mod tests {
             Some(WorldItemHostAuthority::Text)
         );
         assert!(decoded[0].root_head().is_some());
+        let Value::Array(mut removed_authority) = world_binder_fixture("x", 7) else {
+            unreachable!()
+        };
+        removed_authority[6] = text("CommandJob");
+        assert!(
+            decode_world_item_binders(
+                &array([
+                    Value::Array(removed_authority),
+                    world_binder_fixture("y", 9)
+                ]),
+                &expected
+            )
+            .is_err(),
+            "removed Job HOST authority must refuse"
+        );
 
         for (wire, message) in [
             (

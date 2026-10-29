@@ -398,7 +398,6 @@ pub(crate) const AUTHORED_HIDDEN_BY_EFFECT: &[(&str, &[&str])] = &[
             "CommandAwaitAndNotifyWith",
             "CommandWaitWith",
             "CommandPresentWith",
-            "CommandRetainJobWith",
             "CommandOutputWith",
             "CommandReadWith",
             "CommandInputWith",
@@ -944,7 +943,6 @@ pub(crate) const AUTHORED_HIDING_IMPORTS: &[&str] = &[
     "CommandAwaitAndNotifyWith",
     "CommandWaitWith",
     "CommandPresentWith",
-    "CommandRetainJobWith",
     "CommandOutputWith",
     "CommandReadWith",
     "CommandInputWith",
@@ -1070,9 +1068,7 @@ pub(crate) const AUTHORED_HIDING_IMPORTS: &[&str] = &[
 /// Capability types reimported without constructors into Authored.
 pub(crate) const AUTHORED_ABSTRACT_TYPES: &[&str] = &["WorkspaceHandle"];
 
-pub(crate) fn operation_documentation(
-    type_name: &str,
-) -> Option<Vec<crate::EffectOperationDocumentation>> {
+pub(crate) fn operation_documentation(type_name: &str) -> Option<Vec<crate::EffectOperationDocumentation>> {
     Some(match type_name {
         "Console" => vec![
             crate::EffectOperationDocumentation { name: "Print".into(), signature: "Print :: Text -> Console ()".into(), contract: vec![], source: None, examples: vec![] },

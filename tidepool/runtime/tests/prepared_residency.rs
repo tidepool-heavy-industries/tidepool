@@ -1198,7 +1198,7 @@ fn resident_turn_carries_worker_certified_import_owners() {
 }
 
 #[test]
-fn host_carrier_mounts_json_text_and_job_payloads_from_one_compile_each() {
+fn host_carrier_mounts_json_and_text_payloads_from_one_compile_each() {
     use tidepool_runtime::session::{HostBindingType, HostPayload};
     let mut notebook = Notebook::new();
     let checked = CheckedExecution::start(
@@ -1209,8 +1209,7 @@ fn host_carrier_mounts_json_text_and_job_payloads_from_one_compile_each() {
     );
     let imports = "qualified Data.Text as TidepoolHostText\n\
         qualified Data.Text.Internal as TidepoolHostTextInternal\n\
-        qualified GHC.Exts as TidepoolHostExts\n\
-        qualified Tidepool.Command.Types as TidepoolHostJob\n";
+        qualified GHC.Exts as TidepoolHostExts\n";
     let json_anchor = "object [\"anchor\" .= toJSON [Aeson.String \"\", Aeson.Number (Aeson.scientific 0 0), Aeson.Bool True, Aeson.Null]]";
     let carrier_a = checked.host_carrier(
         &mut notebook.session,
@@ -1231,7 +1230,7 @@ fn host_carrier_mounts_json_text_and_job_payloads_from_one_compile_each() {
         session.mount_private_visible_host_input(
             &checked.execution,
             &carrier_a,
-            HostPayload::Job("wrong nominal payload"),
+            HostPayload::Text("wrong nominal payload"),
             report,
         )
     });
@@ -1279,37 +1278,28 @@ fn host_carrier_mounts_json_text_and_job_payloads_from_one_compile_each() {
         &text_carrier,
         HostPayload::Text("hello-carrier-text"),
     );
-    let job_carrier = checked.host_carrier(
-        &mut notebook.session,
-        "carriedJob",
-        HostBindingType::COMMAND_JOB,
-        "TidepoolHostJob.Job (TidepoolHostText.pack \"\")",
-        imports,
-    );
-    let binder_job = checked.mount(
-        &mut notebook.session,
-        &job_carrier,
-        HostPayload::Job("job-command"),
-    );
     let visible = notebook
         .session
         .public_visibility_snapshot_in(checked.execution.private_scope())
         .unwrap();
-    for binder in [&binder_a, &binder_b, &binder_text, &binder_job] {
+    for binder in [&binder_a, &binder_b, &binder_text] {
         assert!(visible
             .bindings
             .iter()
             .any(|(name, id)| name == &binder.name
                 && *id == tidepool_repr::SessionVarId::from_extract(binder.var_id)));
     }
-    let outcome = checked.observe(&mut notebook.session, "case (carriedA, carriedB, carriedText, carriedJob) of \
-         { (Aeson.Object a, Aeson.Object b, TidepoolHostTextInternal.Text _ _ _, TidepoolHostJob.Job jobText) -> \
+    let outcome = checked.observe(
+        &mut notebook.session,
+        "case (carriedA, carriedB, carriedText) of \
+         { (Aeson.Object a, Aeson.Object b, TidepoolHostTextInternal.Text _ _ _) -> \
          if Map.lookup \"tag\" a == Just (Aeson.String \"A\") \
             && Map.lookup \"tag\" b == Just (Aeson.String \"B\") \
             && carriedText == TidepoolHostText.pack \"hello-carrier-text\" \
-            && jobText == TidepoolHostText.pack \"job-command\" \
          then () else error \"carrier payload mismatch\"; \
-         _ -> error \"carrier constructor mismatch\" }", imports);
+         _ -> error \"carrier constructor mismatch\" }",
+        imports,
+    );
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
 }
 
@@ -1481,7 +1471,7 @@ fn failed_carrier_mount_leaves_no_stub_source() {
             "unmountable",
             gen,
             &carrier,
-            HostPayload::Job("wrong nominal payload"),
+            HostPayload::Text("wrong nominal payload"),
             settlement,
         )
     })

@@ -122,7 +122,7 @@ async fn bash_call_logs_one_call_timing_summary_line() {
                     assert!(fields.get(field).is_some(), "missing {field}: {fields}");
                 }
                 // The dispatched command's Cmd.start/Cmd.status/Cmd.output round trips
-                // installed and drove a job binding, so this call compiled at least
+                // ran its compiled handler, so this call compiled at least
                 // once and spent time in the command effect handler.
                 let compile_count = fields["compile_count"]
                     .as_u64()

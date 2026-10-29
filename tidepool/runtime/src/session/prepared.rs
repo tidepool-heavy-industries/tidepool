@@ -2806,24 +2806,6 @@ impl PreparedEngine {
         })
     }
 
-    pub(super) fn build_host_job_exact(
-        &mut self,
-        realm: RealmId,
-        text: &str,
-        job_id: DataConId,
-        text_id: DataConId,
-    ) -> Result<PreparedHandle, PreparedRuntimeError> {
-        self.machine.managed_builder(|mut builder| {
-            let text = build_host_text_node(&mut builder, text, text_id)?;
-            let root = builder
-                .constructor(job_id, [ManagedField::Node(text)])
-                .map_err(PreparedRuntimeError::Run)?;
-            builder
-                .finish(realm, root)
-                .map_err(PreparedRuntimeError::Run)
-        })
-    }
-
     /// Share `registry` with this engine's machine: every later install
     /// consults it before compiling (see [`Self::install`] and the
     /// off-checkout split), and the compiling install's image is the one

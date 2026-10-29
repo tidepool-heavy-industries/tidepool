@@ -5,19 +5,10 @@ use crate::request::ResourceCleanupOwner;
 use tidepool_bridge_effects::CommandError;
 
 /// Effects retain owner settlement separately from their Haskell continuation.
-/// Commands additionally carry job and binding facts issued by their owner.
 pub(super) struct CommandResolution {
     pub supersession: Option<Arc<crate::local_actor::run_control::CommittedGenerationSupersession>>,
     pub disposition: WorkbenchOperationDisposition,
     pub outcome: Result<ResidentOutcome, ResidentActorWorkbenchError>,
-    /// The job id `Cmd.start` minted, when this resolution answered a
-    /// `CommandStartWith` request. The caller records it against the item's
-    /// fragment so a sole command-job-typed binder this item installs can be
-    /// tagged with the exact job it names — see
-    /// `resident_workbench::settle_fragment`.
-    pub started_job: Option<String>,
-    /// Binding installed by the host for this exact notebook item.
-    pub retained_job_binding: Option<crate::resident_workbench::RetainedHostBinding>,
 }
 
 impl CommandResolution {
@@ -40,8 +31,6 @@ impl CommandResolution {
         Self {
             disposition,
             outcome,
-            started_job: None,
-            retained_job_binding: None,
             supersession: None,
         }
     }
@@ -364,7 +353,6 @@ where
     let jobs = environment.commands.clone();
     let owner = context.actor;
     let mut settled = WorkbenchOperationDisposition::Unknown;
-    let mut started_job = None;
     // The job remains owned by CommandJobs. Cancelling this read-only wait
     // abandons only the cell's observation, before its native input is used.
     macro_rules! observe {
@@ -433,9 +421,7 @@ where
                             if notify_owner { None } else { invocation },
                         )
                         .await;
-                    if let Ok(id) = &started {
-                        started_job = Some(id.clone());
-                    }
+                    if let Ok(id) = &started {}
                     started
                 })
             }
@@ -492,14 +478,6 @@ where
                     .runner
                     .resume_unit(context.clone(), continuation)
                     .await
-            }
-            // Only the owned workbench can install a command job in its
-            // active notebook scope. The ordinary actor interpreter has no
-            // such notebook binding owner.
-            CommandsReq::CommandRetainJobWith(_) => {
-                answer!(Err::<String, _>(CommandError::CommandUnavailable(
-                    "command job bindings require an owned workbench".into(),
-                ),))
             }
             CommandsReq::CommandOutputWith(id, bytes) => answer!({
                 match usize::try_from(bytes) {
@@ -559,8 +537,6 @@ where
     CommandResolution {
         disposition: settled,
         outcome,
-        started_job,
-        retained_job_binding: None,
         supersession: None,
     }
 }

@@ -15,8 +15,6 @@ pub(super) struct EffectCompletion {
     supersession: Option<Arc<crate::local_actor::run_control::CommittedGenerationSupersession>>,
     receipt: EffectReceipt,
     disposition: WorkbenchOperationDisposition,
-    started_job: Option<String>,
-    retained_job_binding: Option<crate::resident_workbench::RetainedHostBinding>,
 }
 
 impl EffectReceipt {
@@ -50,8 +48,6 @@ impl EffectReceipt {
                 supersession: result.supersession,
                 receipt: self,
                 disposition: result.disposition,
-                started_job: result.started_job,
-                retained_job_binding: result.retained_job_binding,
             },
         )
     }
@@ -140,29 +136,6 @@ where
                     ));
                 }
             }
-            if let Some(mut binding) = attachment.retained_job_binding.take() {
-                if !state
-                    .effects
-                    .control
-                    .as_ref()
-                    .is_some_and(|control| control.cancellation_requested())
-                {
-                    match binding.accept() {
-                        Ok(binding) => {
-                            state.cursor.unit.recovered_bindings.push(binding.clone());
-                            current
-                                .fragment
-                                .as_mut()
-                                .expect("original command fragment")
-                                .retain_job_binding(binding);
-                        }
-                        Err(error) => {
-                            attachment.disposition = WorkbenchOperationDisposition::Unknown;
-                            outcome = Err(error);
-                        }
-                    }
-                }
-            }
             record_workbench_operation(
                 &mut state.cursor.unit.operations,
                 state.request.execution_id(),
@@ -173,13 +146,6 @@ where
                 receipt.started.elapsed(),
                 scoped_operation_disposition(receipt.success_disposition, attachment.disposition),
             );
-            if let Some(job) = attachment.started_job {
-                current
-                    .fragment
-                    .as_mut()
-                    .expect("original command fragment")
-                    .record_started_job(job);
-            }
             if outcome.is_ok() {
                 if let Some(child) = receipt.observed_child {
                     self.record_child_observation(child);

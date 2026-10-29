@@ -5553,7 +5553,6 @@ impl ResidentMachineMeasurement {
 /// The fixed nominal type and compiler recipe for an original host binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum HostCarrierKind {
-    Job,
     Json,
     Text,
 }
@@ -5561,7 +5560,6 @@ enum HostCarrierKind {
 impl HostCarrierKind {
     fn host_binding_type(self) -> HostBindingType {
         match self {
-            HostCarrierKind::Job => HostBindingType::COMMAND_JOB,
             HostCarrierKind::Json => HostBindingType::JSON_VALUE,
             HostCarrierKind::Text => HostBindingType::TEXT,
         }
@@ -5569,7 +5567,6 @@ impl HostCarrierKind {
 
     fn type_name(self) -> &'static str {
         match self {
-            HostCarrierKind::Job => COMMAND_JOB_TYPE_NAME,
             HostCarrierKind::Json => JSON_INPUT_TYPE_NAME,
             HostCarrierKind::Text => TEXT_BINDING_TYPE_NAME,
         }
@@ -5577,7 +5574,6 @@ impl HostCarrierKind {
 
     fn anchor(self) -> &'static str {
         match self {
-            HostCarrierKind::Job => COMMAND_JOB_ANCHOR,
             HostCarrierKind::Json => JSON_INPUT_ANCHOR,
             HostCarrierKind::Text => TEXT_BINDING_ANCHOR,
         }
@@ -5585,7 +5581,6 @@ impl HostCarrierKind {
 
     fn imports(self) -> SourceImports {
         match self {
-            HostCarrierKind::Job => command_job_carrier_imports(),
             HostCarrierKind::Json => json_input_carrier_imports(),
             HostCarrierKind::Text => text_binding_carrier_imports(),
         }
@@ -6438,7 +6433,6 @@ pub struct ResidentActorWorkbench<H, O> {
 enum OwnedHostPayload {
     Json(serde_json::Value),
     Text(String),
-    Job(String),
 }
 
 /// Live execution state for one workbench item that suspended on an actor
@@ -6449,14 +6443,7 @@ pub(crate) struct ResidentWorkbenchFragment {
     display: WorkbenchDisplay,
     output: Vec<String>,
     presented: Vec<String>,
-    recovered_jobs: Vec<String>,
     warnings: Vec<String>,
-    /// Job ids returned by `Cmd.start` effects resolved while this exact
-    /// item's Haskell computation was running. A single unambiguous job here
-    /// against a single command-job-typed binder in `display` identifies
-    /// the authored job binding — see
-    /// `settle_fragment`'s tagging of `host_text_bindings` on completion.
-    started_jobs: Vec<String>,
 }
 
 impl ResidentWorkbenchFragment {
@@ -6466,9 +6453,7 @@ impl ResidentWorkbenchFragment {
             display: WorkbenchDisplay::Discard,
             output: Vec::new(),
             presented: Vec::new(),
-            recovered_jobs: Vec::new(),
             warnings: Vec::new(),
-            started_jobs: Vec::new(),
         }
     }
 
@@ -6480,22 +6465,6 @@ impl ResidentWorkbenchFragment {
                 ..
             }
         )
-    }
-
-    pub(crate) fn retain_job_binding(&mut self, binding: String) {
-        self.recovered_jobs.push(binding);
-    }
-
-    pub(crate) fn recovered_bindings(&self) -> &[String] {
-        &self.recovered_jobs
-    }
-
-    /// Record that a `Cmd.start` effect resolved to this job id while this
-    /// item's computation was running. Only tagged onto a binding at
-    /// completion when it is the item's sole started job and its sole
-    /// command-job-typed binder — see `settle_fragment`.
-    pub(crate) fn record_started_job(&mut self, job: String) {
-        self.started_jobs.push(job);
     }
 
     /// Charge streamed output and explicit display pages to the same
@@ -11314,7 +11283,6 @@ where
                 let host_payload = match &payload {
                     OwnedHostPayload::Json(value) => HostPayload::Json(value),
                     OwnedHostPayload::Text(value) => HostPayload::Text(value),
-                    OwnedHostPayload::Job(value) => HostPayload::Job(value),
                 };
                 let mount = match private.as_ref() {
                     Some(execution) if hidden => {
@@ -11348,14 +11316,10 @@ where
                     ),
                 };
                 let scope = context.placement.lexical_scope;
-                let presentation = match &payload {
-                    OwnedHostPayload::Job(job) => {
-                        session.tag_host_text_binding_in(scope, &binder, job.clone())
-                    }
-                    _ if hidden && private.is_none() => {
-                        session.hide_host_binding_in(scope, &binder)
-                    }
-                    _ => Ok(()),
+                let presentation = if hidden && private.is_none() {
+                    session.hide_host_binding_in(scope, &binder)
+                } else {
+                    Ok(())
                 };
                 if let Err(error) = presentation {
                     if let HostInputMount::Public(_) = &mount {
@@ -11404,10 +11368,7 @@ where
                 self.access
                     .with_machine(context.clone(), move |session, context, _| {
                         let scope = context.placement.lexical_scope;
-                        Ok(match kind {
-                            HostCarrierKind::Job => fresh_job_binding_name(session, scope),
-                            _ => fresh_host_binding_name(session, scope, "Input"),
-                        })
+                        Ok(fresh_host_binding_name(session, scope, "Input"))
                     })
                     .await?
             }
@@ -12194,49 +12155,6 @@ where
             .await
     }
 
-    pub(crate) async fn bind_command_job(
-        &self,
-        context: crate::ActorSessionContext,
-        job: String,
-    ) -> Result<RetainedHostBinding, ResidentActorWorkbenchError> {
-        let original_job = job.clone();
-        let private = self
-            .private_execution
-            .as_ref()
-            .map(|scope| scope.admission.clone());
-        let existing = self
-            .access
-            .with_machine(context.clone(), move |session, context, _| {
-                Ok(match private {
-                    Some(private) => session.accepted_host_text_binding_in(&private, &original_job),
-                    None => {
-                        session.host_text_binding_in(context.placement.lexical_scope, &original_job)
-                    }
-                })
-            })
-            .await?;
-        if let Some(binding) = existing {
-            return Ok(RetainedHostBinding {
-                name: binding,
-                mounted: None,
-            });
-        }
-        let (carrier, dependencies) = self
-            .prepare_host_input(context.clone(), HostCarrierKind::Job, None)
-            .await
-            .map_err(|error| command_job_carrier_failure(&job, error))?;
-        let mounted = self
-            .mount_prepared_host_input(context, carrier, OwnedHostPayload::Job(job.clone()), false)
-            .await
-            .map_err(|error| command_job_carrier_failure(&job, error))?;
-        let binding = mounted.mounted_input().name.clone();
-        drop(dependencies);
-        Ok(RetainedHostBinding {
-            name: binding,
-            mounted: Some(mounted),
-        })
-    }
-
     /// Service structured inspection without holding the resident machine
     /// while the compiler worker runs. The suspended continuation remains the
     /// actor's exclusive turn, and the immutable compile-view fingerprint is
@@ -12472,39 +12390,6 @@ where
     }
 }
 
-fn command_job_carrier_failure(
-    job: &str,
-    error: ResidentActorWorkbenchError,
-) -> ResidentActorWorkbenchError {
-    ResidentActorWorkbenchError::InputMount(format!(
-        "command {job} remains owned; no retained output binding was created because its command-job carrier could not be prepared: {error}. Recover retained output with read_output session_id={job}, stream=Stdout (or Stderr), offset=0. Do not rerun."
-    ))
-}
-
-/// A fresh command output binding name among the scope's workbench bindings.
-fn fresh_job_binding_name<H, O>(
-    session: &ResidentSession<H, O>,
-    scope: tidepool_codegen::scope::ScopeId,
-) -> String
-where
-    H: DispatchEffect<O> + Send,
-    O: OutputSink + Sync,
-{
-    let names: Vec<_> = session
-        .workbench_bindings_in(scope)
-        .into_iter()
-        .map(|binding| binding.name)
-        .collect();
-    let mut index = session.val_gen().0;
-    loop {
-        let name = format!("job{index}");
-        if !names.contains(&name) {
-            return name;
-        }
-        index += 1;
-    }
-}
-
 /// Settle an executed whole-cell binding using its retained binders and warnings.
 fn finish_bind_step<H, O>(
     session: &mut ResidentSession<H, O>,
@@ -12619,9 +12504,7 @@ where
                 display,
                 output: Vec::new(),
                 presented: Vec::new(),
-                recovered_jobs: Vec::new(),
                 warnings,
-                started_jobs: Vec::new(),
             },
             outcome,
         ),
@@ -12716,7 +12599,6 @@ mod superseded_return_projection_tests {
         // generation-retirement proof. Runtime/host tests own those transitions.
         let mut fragment = ResidentWorkbenchFragment::empty_for_test();
         fragment.output.push("prior output".into());
-        fragment.recovered_jobs.push("priorJob".into());
         fragment.warnings.push("retained warning".into());
         let step = settle_superseded_fragment(
             fragment,
@@ -12746,7 +12628,7 @@ mod superseded_return_projection_tests {
 
 fn settle_fragment<H, O>(
     session: &mut ResidentSession<H, O>,
-    context: &crate::ActorSessionContext,
+    _context: &crate::ActorSessionContext,
     mut fragment: ResidentWorkbenchFragment,
     outcome: ResidentOutcome,
 ) -> Result<ResidentWorkbenchStep, ResidentActorWorkbenchError>
@@ -12758,7 +12640,7 @@ where
         ResidentOutcome::Completed { output, result } => {
             fragment.output.extend(output);
             let mut semantic_value = None;
-            let mut installed_bindings: Vec<String> = match &fragment.display {
+            let installed_bindings: Vec<String> = match &fragment.display {
                 WorkbenchDisplay::Binding { binders, .. } => {
                     binders.iter().map(|binder| binder.name.clone()).collect()
                 }
@@ -12766,33 +12648,6 @@ where
                 | WorkbenchDisplay::Tool
                 | WorkbenchDisplay::ToolDispatch => Vec::new(),
             };
-            installed_bindings.append(&mut fragment.recovered_jobs);
-            // One command-job-typed binder resolved against the one
-            // `Cmd.start` effect this item ran identifies the authored job
-            // binding for retained named-tool output navigation. Tag only an
-            // entry that remains live at settlement.
-            if let (
-                WorkbenchDisplay::Binding {
-                    binders,
-                    captured: false,
-                },
-                [job],
-            ) = (&fragment.display, fragment.started_jobs.as_slice())
-            {
-                if let [binder] = binders.as_slice() {
-                    if binder.host_authority == Some(HostBindingAuthority::CommandJob) {
-                        // best-effort: see the comment above — a lost race
-                        // over the exact live entry is tolerated.
-                        session
-                            .tag_host_text_binding_in(
-                                context.placement.lexical_scope,
-                                binder,
-                                job.clone(),
-                            )
-                            .ok();
-                    }
-                }
-            }
             let receipt = match &fragment.display {
                 WorkbenchDisplay::Binding { binders, .. } => format!(
                     "[bound {}]",
@@ -17812,20 +17667,6 @@ where
         .expect("unbounded internal host binding namespace")
 }
 
-/// The Job carrier's fixed imports, nominal type and authenticated anchor.
-fn command_job_carrier_imports() -> SourceImports {
-    SourceImports::from_specs([
-        "qualified Tidepool.Command.Types as TidepoolHostJob",
-        "qualified Data.Text as TidepoolHostText",
-        "qualified Data.Text.Internal as TidepoolHostTextInternal",
-        "qualified GHC.Exts as TidepoolHostExts",
-        "qualified Tidepool.Aeson as TidepoolHostJson",
-    ])
-}
-
-const COMMAND_JOB_TYPE_NAME: &str = "TidepoolHostJob.Job";
-const COMMAND_JOB_ANCHOR: &str = "TidepoolHostJob.Job (case TidepoolHostExts.noinline (TidepoolHostText.pack \"\") of TidepoolHostTextInternal.Text bytes offset length -> TidepoolHostTextInternal.Text bytes offset length)";
-
 /// Fixed JSON imports and nominal anchor used by the checked host issuer.
 fn json_input_carrier_imports() -> SourceImports {
     SourceImports::from_specs([
@@ -19290,27 +19131,6 @@ pub(crate) mod request_tests {
         .await;
     }
 
-    /// Named-tool command output bindings reuse one cached Job carrier.
-    #[test]
-    fn job_carrier_failure_keeps_the_owned_command_recoverable() {
-        let error = command_job_carrier_failure(
-            "job-session-123",
-            ResidentActorWorkbenchError::InputMount("typed completion input is unavailable".into()),
-        );
-        let ResidentActorWorkbenchError::InputMount(detail) = error else {
-            panic!("carrier preparation failure should be reported at the binding mount boundary")
-        };
-
-        assert!(detail.contains("command job-session-123 remains owned"));
-        assert!(detail.contains("no retained output binding was created"));
-        assert!(detail.contains("typed completion input is unavailable"));
-        assert!(detail.contains(
-            "read_output session_id=job-session-123, stream=Stdout (or Stderr), offset=0"
-        ));
-        assert!(detail.contains("Do not rerun"));
-        assert!(!detail.contains("retained as"));
-    }
-
     #[tokio::test]
     async fn cleanup_scope_captures_compiler_owner_when_polled() {
         with_test_compiler_owner(cleanup_scope_captures_compiler_owner_when_polled_with_client)
@@ -19721,11 +19541,16 @@ pub(crate) mod request_tests {
     }
 
     #[tokio::test]
-    async fn command_job_mounts_retain_original_checked_interfaces_and_reuse_exact_job() {
-        with_test_compiler_owner(|preparation_client| command_job_mounts_retain_original_checked_interfaces_and_reuse_exact_job_with_compiler_owner(preparation_client.clone(), )).await
+    async fn json_mounts_retain_original_checked_interfaces() {
+        with_test_compiler_owner(|preparation_client| {
+            json_mounts_retain_original_checked_interfaces_with_compiler_owner(
+                preparation_client.clone(),
+            )
+        })
+        .await
     }
 
-    async fn command_job_mounts_retain_original_checked_interfaces_and_reuse_exact_job_with_compiler_owner(
+    async fn json_mounts_retain_original_checked_interfaces_with_compiler_owner(
         preparation_client: crate::CompilerPreparationClient,
     ) {
         use tidepool_runtime::session::turn::HostBindingAuthority;
@@ -19751,23 +19576,18 @@ pub(crate) mod request_tests {
             .preamble
             .contains("import qualified Tidepool.Effects.Core"));
         let first = workbench
-            .bind_command_job(dispatcher_context.clone(), "job one".into())
+            .bind_json_for_test(
+                dispatcher_context.clone(),
+                None,
+                serde_json::json!("job one"),
+            )
             .await
-            .expect("first checked Job binding")
+            .expect("first checked JSON binding")
             .accept()
             .unwrap();
         let original = workbench
             .host_binding_identity_for_test(context.clone(), &first)
             .await;
-        let before_repeat = tidepool_extract_cmd::extract_spawn_count();
-        let repeated = workbench
-            .bind_command_job(dispatcher_context.clone(), "job one".into())
-            .await
-            .expect("unchanged Job reuses its accepted original binder")
-            .accept()
-            .unwrap();
-        assert_eq!(repeated, first);
-        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before_repeat);
         let first_fixture =
             tidepool_testing::fixture_source("exomonad/actor/src/fixtures/host-job-first.hs");
         workbench
@@ -19789,7 +19609,7 @@ pub(crate) mod request_tests {
             original
         );
         workbench
-            .execute_cell_for_test(context.clone(), "data Job = SourceJob Bool")
+            .execute_cell_for_test(context.clone(), "data Value = SourceValue Bool")
             .await
             .unwrap();
         let before_second_job = tidepool_extract_cmd::extract_spawn_count();
@@ -19801,11 +19621,11 @@ pub(crate) mod request_tests {
                     haskell_effects_alias: dispatcher_context.haskell_effects_alias.clone(),
                     ..context.clone()
                 },
-                HostCarrierKind::Job,
+                HostCarrierKind::Json,
                 None,
             )
             .await
-            .expect("retained context still admits the original checked Job type");
+            .expect("retained context still admits the original checked JSON type");
         assert_eq!(
             tidepool_extract_cmd::extract_spawn_count(),
             before_second_job + 1
@@ -19819,10 +19639,7 @@ pub(crate) mod request_tests {
             "fresh interface has no authored checked execution reservation"
         );
         let binder = carrier.binding().unwrap();
-        assert_eq!(
-            binder.host_authority,
-            Some(HostBindingAuthority::CommandJob)
-        );
+        assert_eq!(binder.host_authority, Some(HostBindingAuthority::JsonValue));
         assert_ne!(
             tidepool_repr::SessionVarId::from_extract(binder.var_id),
             original.0
@@ -19834,7 +19651,7 @@ pub(crate) mod request_tests {
             .mount_prepared_host_input(
                 context.clone(),
                 carrier,
-                OwnedHostPayload::Job("job two".into()),
+                OwnedHostPayload::Json(serde_json::json!("job two")),
                 false,
             )
             .await
@@ -19864,17 +19681,6 @@ pub(crate) mod request_tests {
                 .await,
             original
         );
-        let before_repeat = tidepool_extract_cmd::extract_spawn_count();
-        assert_eq!(
-            workbench
-                .bind_command_job(context.clone(), "job two".into())
-                .await
-                .unwrap()
-                .accept()
-                .unwrap(),
-            second
-        );
-        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before_repeat);
         workbench
             .publish_completed_cell_for_test(context)
             .await
@@ -20065,20 +19871,13 @@ pub(crate) mod request_tests {
             .await
             .unwrap();
         let accepted = workbench
-            .bind_command_job(private.clone(), "accepted job".into())
+            .bind_json_for_test(private.clone(), None, serde_json::json!("accepted job"))
             .await
             .unwrap()
             .accept()
             .unwrap();
-        let repeated = workbench
-            .bind_command_job(private.clone(), "accepted job".into())
-            .await
-            .unwrap()
-            .accept()
-            .unwrap();
-        assert_eq!(accepted, repeated, "same accepted write is reused");
         let mut unaccepted = workbench
-            .bind_command_job(private.clone(), "unaccepted job".into())
+            .bind_json_for_test(private.clone(), None, serde_json::json!("unaccepted job"))
             .await
             .unwrap();
         let unaccepted_name = unaccepted.name().to_owned();
@@ -20206,7 +20005,7 @@ pub(crate) mod request_tests {
             .execute_cell_for_test(
                 fresh,
                 &format!(
-                    "import qualified Tidepool.Command.Types as OriginalJob\nfreshHost <- pure ({accepted} :: OriginalJob.Job)\nfreshNative <- pure (completedNative :: Int)",
+                    "import qualified Tidepool.Aeson as Aeson\nfreshHost <- pure ({accepted} :: Aeson.Value)\nfreshNative <- pure (completedNative :: Int)",
                 ),
             )
             .await
@@ -21016,7 +20815,7 @@ pub(crate) mod request_tests {
         .unwrap();
         let execution = workbench.private_execution.as_ref().unwrap().clone();
         workbench
-            .bind_command_job(private.clone(), "prototype job".into())
+            .bind_json_for_test(private.clone(), None, serde_json::json!("prototype job"))
             .await
             .unwrap()
             .accept()
@@ -21024,7 +20823,7 @@ pub(crate) mod request_tests {
         let before_interface =
             tidepool_toolchain::artifacts::host_binding_interface_request_count();
         let pending = workbench
-            .bind_command_job(private.clone(), "cancelled job".into())
+            .bind_json_for_test(private.clone(), None, serde_json::json!("cancelled job"))
             .await
             .unwrap();
         assert_eq!(
@@ -24288,6 +24087,26 @@ let private = Arc::new(private);
     }
 
     impl ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput> {
+        async fn bind_json_for_test(
+            &self,
+            context: crate::ActorSessionContext,
+            binding: Option<String>,
+            value: serde_json::Value,
+        ) -> Result<RetainedHostBinding, ResidentActorWorkbenchError> {
+            let (carrier, dependencies) = self
+                .prepare_host_input(context.clone(), HostCarrierKind::Json, binding)
+                .await?;
+            let mounted = self
+                .mount_prepared_host_input(context, carrier, OwnedHostPayload::Json(value), false)
+                .await?;
+            let name = mounted.mounted_input().name.clone();
+            drop(dependencies);
+            Ok(RetainedHostBinding {
+                name,
+                mounted: Some(mounted),
+            })
+        }
+
         async fn host_binding_identity_for_test(
             &self,
             context: crate::ActorSessionContext,
@@ -24351,7 +24170,6 @@ let private = Arc::new(private);
                         let expected = match binder.host_authority.unwrap() {
                             HostBindingAuthority::JsonValue => HostBindingType::JSON_VALUE,
                             HostBindingAuthority::Text => HostBindingType::TEXT,
-                            HostBindingAuthority::CommandJob => HostBindingType::COMMAND_JOB,
                         };
                         let residency = session.residency();
                         assert!(carrier
@@ -24401,7 +24219,6 @@ let private = Arc::new(private);
                     let expected = match binder.host_authority.unwrap() {
                         HostBindingAuthority::JsonValue => HostBindingType::JSON_VALUE,
                         HostBindingAuthority::Text => HostBindingType::TEXT,
-                        HostBindingAuthority::CommandJob => HostBindingType::COMMAND_JOB,
                     };
                     let original = carrier.code();
                     let missing = tidepool_runtime::session::CompiledTurn::from_prepared(
@@ -24441,9 +24258,7 @@ let private = Arc::new(private);
                         HostBindingAuthority::JsonValue => {
                             HostPayload::Text("wrong nominal payload")
                         }
-                        HostBindingAuthority::Text | HostBindingAuthority::CommandJob => {
-                            HostPayload::Json(&wrong_json)
-                        }
+                        HostBindingAuthority::Text => HostPayload::Json(&wrong_json),
                     };
                     assert!(matches!(
                         tidepool_testing::with_settlement(|settlement| session

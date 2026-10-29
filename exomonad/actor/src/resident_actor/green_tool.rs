@@ -266,14 +266,7 @@ where
                             std::mem::take(&mut cursor.scopes),
                             Box::pin(async move {
                                 let result = operation.await;
-                                let outcome = if result.retained_job_binding.is_some() {
-                                    Err(ResidentActorWorkbenchError::ActorProtocol(
-                                        "notebook command binding reached the tool frontier".into(),
-                                    ))
-                                } else {
-                                    result.outcome
-                                };
-                                (outcome, ToolEffectCompletion { observed_child })
+                                (result.outcome, ToolEffectCompletion { observed_child })
                             }),
                         );
                     }

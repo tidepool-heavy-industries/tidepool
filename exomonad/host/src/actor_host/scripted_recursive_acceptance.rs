@@ -100,9 +100,8 @@ fn assert_canonical_command_success(
     let canonical = canonical_tool_receipt(host, issuer, original, model_round);
     let item = &canonical["items"][0];
     let bindings = item["installedBindings"].as_array().unwrap();
-    assert_eq!(bindings.len(), 1, "{canonical}");
-    let binding = bindings[0].as_str().unwrap();
-    assert_eq!(canonical["publication"]["bindings"], json!([binding]));
+    assert!(bindings.is_empty(), "{canonical}");
+    assert_eq!(canonical["publication"]["bindings"], json!([]));
     let facts = &item["value"];
     assert_eq!(facts["state"], "Finished", "{canonical}");
     assert_eq!(facts["successful"], true, "{canonical}");
@@ -112,8 +111,7 @@ fn assert_canonical_command_success(
         "{canonical}"
     );
     assert_eq!(facts["cleanup"], "CleanupClean", "{canonical}");
-    assert_eq!(facts["retained_binding"], binding, "{canonical}");
-    binding.to_owned()
+    facts["session_id"].as_str().unwrap().to_owned()
 }
 
 async fn next(
@@ -585,7 +583,7 @@ async fn production_harness_recursive_captured_helper_and_typed_replies() {
                 "{shell}"
             );
             child.call("recursive-default-command-proof", &format!(
-                "terminal <- Cmd.await {binding}\ndisplay (Cmd.commandOutcome (Cmd.commandResult terminal) == Cmd.CommandExited 0 && Cmd.commandCleanup (Cmd.commandResult terminal) == Cmd.CommandClean)"
+                "lookedUpJob <- Cmd.lookupJob (pack {binding:?})\nterminal <- Cmd.await lookedUpJob\ndisplay (Cmd.commandOutcome (Cmd.commandResult terminal) == Cmd.CommandExited 0 && Cmd.commandCleanup (Cmd.commandResult terminal) == Cmd.CommandClean)"
             ));
             child = next(host, &mut requests, &mut pending, &child_path).await;
             child.assert_authored_value(

@@ -124,8 +124,7 @@ data CommandToolFacts
         stdout_end :: Maybe Int,
         stderr_end :: Maybe Int,
         payload_lines :: Int,
-        complete :: Bool,
-        retained_binding :: Maybe Text
+        complete :: Bool
       }
   | InputReceipt
       { session_id :: Text,
@@ -250,7 +249,7 @@ toolsWith presenter =
   ShellTools
     { bash =
         presentWith presentation $ tool
-          "Run Bash once; no shell profiles. Default: wait for terminal completion under invocation ownership. yield_time_ms (0..300000) observes for that long, then retains a running job under actor ownership with no completion notice; use write_stdin to observe it. background:true returns immediately and wakes you on completion with status, output tail and starting commit; ignores focus/yield_time_ms/max_output_bytes. Receipts identify session_id and retained Cmd.Job. Inspect that job after uncertainty; rerunning starts new work. With a selecting presenter, focus names the evidence wanted, e.g. \"failing test and assertion\"; intent supplies purpose to the presenter. read_output pages retained bytes. Options: workdir; environment:[{name,value}] (last duplicate wins); memory_mib positive, default 1024; tty:true or stdin:true for input, mutually exclusive. max_output_bytes: positive, clamped 1024..32768, default 32768. Presented excerpts can omit evidence; page the relevant stream before drawing conclusions."
+          "Run Bash once; no shell profiles. Default: wait for terminal completion under invocation ownership. yield_time_ms (0..300000) observes for that long, then retains a running job under actor ownership with no completion notice; use write_stdin to observe it. background:true returns immediately and wakes you on completion with status, output tail and starting commit; ignores focus/yield_time_ms/max_output_bytes. Receipts identify session_id. Use Cmd.lookupJob to bind that ID explicitly in Haskell. Inspect that job after uncertainty; rerunning starts new work. With a selecting presenter, focus names the evidence wanted, e.g. \"failing test and assertion\"; intent supplies purpose to the presenter. read_output pages retained bytes. Options: workdir; environment:[{name,value}] (last duplicate wins); memory_mib positive, default 1024; tty:true or stdin:true for input, mutually exclusive. max_output_bytes: positive, clamped 1024..32768, default 32768. Presented excerpts can omit evidence; page the relevant stream before drawing conclusions."
           (executeWith presenter),
       writeStdin =
         presentWith presentation $ tool
@@ -361,22 +360,14 @@ executeWith presenter
           Left issue -> pure $ rejected OpBash (T.pack (show issue)) NoSideEffect
           Right retained@(Job key)
             | inBackground -> do
-                binding <- Cmd.retainJobBinding retained
                 current <- Cmd.status retained
-                let currentFacts = facts (observedResult retained current Nothing Nothing 0 False "")
-                    factsWithBinding = case currentFacts of
-                      ObservedCommand {session_id = observedKey, state = currentState, successful = success, outcome = commandOutcome, cleanup = commandCleanup, stdout_end = stdoutEnd, stderr_end = stderrEnd, payload_lines = linesShown, complete = isComplete} ->
-                        ObservedCommand observedKey currentState success commandOutcome commandCleanup stdoutEnd stderrEnd linesShown isComplete (Just binding)
-                      other -> other
-                pure (boundedResult (Cmd.outputBytes options) (result factsWithBinding ("session_id: " <> key <> "\nretained as " <> binding <> " :: Cmd.Job\nStarted in background; its completion notice will wake you. Keep working; do not poll. Use read_output to inspect output or cancel_command to stop it.")))
+                pure (boundedResult (Cmd.outputBytes options) (observedResult retained current Nothing Nothing 0 False ("session_id: " <> key <> "\nStarted in background; its completion notice will wake you. Keep working; do not poll. Use read_output to inspect output or cancel_command to stop it.")))
             | otherwise -> case wait of
                 Nothing -> do
-                  binding <- Cmd.retainJobBinding retained
                   let blockingOptions = options {Cmd.observationWait = Cmd.UntilFinished}
-                  boundedResult (Cmd.outputBytes options) . attachBinding key binding <$> presenter (Just script) purpose focus (budgetForBinding blockingOptions binding) retained
+                  boundedResult (Cmd.outputBytes options) <$> presenter (Just script) purpose focus blockingOptions retained
                 Just _ -> do
-                  binding <- Cmd.retainJobBinding retained
-                  shown <- boundedResult (Cmd.outputBytes options) . attachBinding key binding <$> presenter (Just script) purpose focus (budgetForBinding options binding) retained
+                  shown <- boundedResult (Cmd.outputBytes options) <$> presenter (Just script) purpose focus options retained
                   current <- Cmd.status retained
                   case current of
                     Cmd.CommandFinished _ -> pure shown
@@ -597,7 +588,7 @@ readRecovery key selectedStream offset =
 
 jobNotFoundGuidance :: Text -> Text
 jobNotFoundGuidance key =
-  "No retained command job exists for session_id=\"" <> key <> "\"; this operation had no effect. Find the existing session_id in the original command receipt or use its retained Cmd.Job binding. Repeating the operation with this identifier cannot succeed."
+  "No retained command job exists for session_id=\"" <> key <> "\"; this operation had no effect. Find the existing session_id in the original command receipt. Repeating the operation with this identifier cannot succeed."
 
 boundedErrorPresentation :: Int -> Text -> Text -> Text -> Text
 boundedErrorPresentation budget prefix detail recovery =
@@ -614,19 +605,11 @@ boundedErrorDetail budget detail
 observedResult :: Cmd.Job -> Cmd.CommandStatus -> Maybe Int -> Maybe Int -> Int -> Bool -> Text -> CommandToolResult
 observedResult job status outEnd errEnd linesShown isComplete text =
   result
-    (ObservedCommand (jobKey job) (commandState status) (statusSuccess status) (statusOutcome status) (statusCleanup status) outEnd errEnd linesShown isComplete Nothing)
+    (ObservedCommand (jobKey job) (commandState status) (statusSuccess status) (statusOutcome status) (statusCleanup status) outEnd errEnd linesShown isComplete)
     text
 
 result :: CommandToolFacts -> Text -> CommandToolResult
 result semantic text = CommandToolResult semantic text
-
-attachBinding :: Text -> Text -> CommandToolResult -> CommandToolResult
-attachBinding key binding CommandToolResult {facts = ObservedCommand {session_id = observedKey, state = currentState, successful = success, outcome = commandOutcome, cleanup = commandCleanup, stdout_end = stdoutEnd, stderr_end = stderrEnd, payload_lines = linesShown, complete = isComplete}, presentation = text} =
-  let bindingLine = "retained as " <> binding <> " :: Cmd.Job"
-      (first, rest) = T.breakOn "\n" text
-      withReference = if key == observedKey && "session_id: " `T.isPrefixOf` first then first <> "\n" <> bindingLine <> rest else bindingLine <> "\n" <> text
-   in result (ObservedCommand observedKey currentState success commandOutcome commandCleanup stdoutEnd stderrEnd linesShown isComplete (Just binding)) withReference
-attachBinding _ _ other = other
 
 rejected :: CommandOperation -> Text -> SideEffectDisposition -> CommandToolResult
 rejected name reason effect = result (Rejected name Nothing reason effect) ("Rejected · " <> reason)
@@ -701,8 +684,8 @@ boundedResult budget CommandToolResult {facts = semantic, presentation = text}
       let suffix = "\n[presentation truncated]"
           bounded = utf8Prefix (max 0 (budget - utf8Bytes suffix)) text <> suffix
           boundedFacts = case semantic of
-            ObservedCommand {session_id = key, state = currentState, successful = success, outcome = commandOutcome, cleanup = commandCleanup, stdout_end = stdoutEnd, stderr_end = stderrEnd, payload_lines = linesShown, retained_binding = binding} ->
-              ObservedCommand key currentState success commandOutcome commandCleanup stdoutEnd stderrEnd linesShown False binding
+            ObservedCommand {session_id = key, state = currentState, successful = success, outcome = commandOutcome, cleanup = commandCleanup, stdout_end = stdoutEnd, stderr_end = stderrEnd, payload_lines = linesShown} ->
+              ObservedCommand key currentState success commandOutcome commandCleanup stdoutEnd stderrEnd linesShown False
             OutputPage {session_id = key, stream = selectedStream, start_offset = start, end_offset = end, next_offset = next, retained_start = retainedStart, available_end = availableEnd, shown_text_bytes = shown, omitted_text_bytes = omitted, finished = isFinished, lost_bytes = lost, lossy = isLossy, payload_lines = linesShown} ->
               OutputPage key selectedStream start end next retainedStart availableEnd shown omitted isFinished lost isLossy linesShown False
             other -> other
@@ -721,7 +704,3 @@ utf8Prefix budget = go budget
       | ord c < 0x800 = 2
       | ord c < 0x10000 = 3
       | otherwise = 4
-
-budgetForBinding :: Cmd.Observation -> Text -> Cmd.Observation
-budgetForBinding observation binding =
-  observation {Cmd.outputBytes = max 0 (Cmd.outputBytes observation - utf8Bytes ("retained as " <> binding <> " :: Cmd.Job\n"))}

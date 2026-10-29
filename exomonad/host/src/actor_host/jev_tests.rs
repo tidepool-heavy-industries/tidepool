@@ -267,17 +267,8 @@ async fn template_bash_scores_before_display_and_keeps_recovery() {
         output.contains("omitted:"),
         "omission summary missing: {output}"
     );
-    let binding = response["items"][0]["installedBindings"][0]
-        .as_str()
-        .expect("bash installs its retained job binding");
-    assert!(
-        output.contains(&format!("Project.Shell.outputSnapshot {binding}")),
-        "recovery should name the real retained binding {binding}, not a placeholder: {output}"
-    );
-    assert!(
-        !output.contains("jobN") && !output.contains("{{job_binding}}"),
-        "recovery must not leak an unresolved binding placeholder: {output}"
-    );
+    assert!(response["items"][0]["installedBindings"].as_array().unwrap().is_empty());
+    assert!(output.contains("Project.Shell.outputSnapshotFor"), "{output}");
     assert!(
         output.len() <= 2048,
         "selected output exceeded its byte budget"
@@ -1569,9 +1560,8 @@ async fn trivial_bash_call_abstains_before_jev_but_destructive_text_still_asks()
         backend.requests.lock()
     );
 
-    // The real result text `trivialCall` reads carries three fixed lines
-    // before the command's own output -- `retained as jobN :: Cmd.Job`,
-    // `session_id: ...`, and the `terminal: yes ...` status line -- none of
+    // The result text carries session and terminal status lines before
+    // the command output. Neither of
     // which count against `Project.Shell.rawLineThreshold` (15): the shell
     // itself renders this output raw (no Jev output scoring) by that same
     // bound, measured on the output alone. Exactly 15 lines of real output
@@ -1653,8 +1643,8 @@ import Tidepool.Inspection (display)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 let call = ToolCall "bash" (object ["cmd" .= ("printf ok" :: Text)])
-let failed = Shell.ObservedCommand "job1" Shell.Finished (Just False) (Just (Shell.OutcomeExited 7)) (Just Shell.CleanupClean) (Just 100) (Just 0) 1 True Nothing
-let clean = Shell.ObservedCommand "job2" Shell.Finished (Just True) (Just (Shell.OutcomeExited 0)) (Just Shell.CleanupClean) (Just 100) (Just 0) 1 True Nothing
+let failed = Shell.ObservedCommand "job1" Shell.Finished (Just False) (Just (Shell.OutcomeExited 7)) (Just Shell.CleanupClean) (Just 100) (Just 0) 1 True
+let clean = Shell.ObservedCommand "job2" Shell.Finished (Just True) (Just (Shell.OutcomeExited 0)) (Just Shell.CleanupClean) (Just 100) (Just 0) 1 True
 let decoded = case (fromJSON (toJSON clean) :: Result Shell.CommandToolFacts) of
       Success (Shell.ObservedCommand {Shell.state = Shell.Finished, Shell.successful = Just True, Shell.complete = True}) -> True
       _ -> False
