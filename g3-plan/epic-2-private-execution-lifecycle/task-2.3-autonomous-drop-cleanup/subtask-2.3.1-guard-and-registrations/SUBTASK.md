@@ -1,7 +1,7 @@
 # Subtask 2.3.1 — Transfer one affine cell cleanup obligation
 
 Status: shared stage/carrier implementation held pending Task 2.2/2.3 review.
-The bounded HostInputCustody parcel is joined; its joined gate remains pending below.
+The bounded HostInputCustody parcel is joined and independently accepted below.
 Parent: [task contract](../TASK.md).
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Source anchors: c07fc9f467; use named functions after migration.
@@ -20,8 +20,8 @@ unless this parcel explicitly owns their migration.
 
 Joined at `1b386ecb5e` plus `c71355651c`, independently of stage disposal and the
 affine lifecycle migration. Candidate controls passed 14/14 and public replay
-passed. The joined two-case gate is running; do not report joined acceptance until
-its terminal result is recorded in the [live evidence](../../../wave-1-checkpoint.md).
+passed. The joined two-case gate passed 2/2; see the
+[live evidence](../../../wave-1-checkpoint.md). This does not release stage disposal.
 
 HostInputMount selects the actual public/private constructor path. HostInputCustody
 replaces parallel options and dummy callbacks with Public, Private and Disarmed;
@@ -128,17 +128,25 @@ accepted transfer of the remaining obligations, including those surviving public
 Never retry the faulted machine.
 
 Task 2.2 owns recorded cleanup authentication of the distinct private lexical
-original and compiler-basis World original, with full inspection evidence. It also
-owns issued capture/declaration settlement through the real ticket/reservation and
-actor admission path: the second declaration with_compiler_machine currently needs
-fresh Active admission. The carrier must permit only the original issued settlement
-after close. Its typed terminal-discard result covers both value and declaration
-consumers without Committed projection, after_tool, trailing work or publication;
-ordinary cleanup cannot manufacture a source-supersession proof. Completed-value
+original and compiler-basis World original, each DAG node's actual owner/recorded
+epoch under ordered issuer locks, and full inspection revalidation. Its narrow
+issued-reservation terminal operation borrows the exact reservation/stage claim
+through cleanup checkout. The second declaration with_compiler_machine requests
+Active inside checkout, after set_actor_execution; either can refuse before
+adoption. Ordinary with_machine repeats the context gate, so it is not this terminal
+route. Add no generic cleanup compiler mode or fresh ticket, and preserve existing
+failure/drop fallbacks without claiming refusal necessarily strands Active.
+
+The shared value/declaration terminal consumer moves current-unit operations,
+effect output and recovered bindings into a non-Committed receipt with the actual
+cancellation/failure cause. Prior receipts alone cannot preserve them; do not erase
+an executed unit as NotRun, invent a Cancelled operation variant, or project every
+cleanup as RequestCancelled. Skip after_tool, trailing work and publication.
+Ordinary cleanup cannot manufacture a source-supersession proof. Completed-value
 retirement remains distinct from pending-mount settlement. Transfer exact obligations,
 not counts, missing queue entries or summaries.
 
-The [stage/shutdown review](../../../reviews/astra/runtime-stage-shutdown-review-362.md)
+The [stage/shutdown review](../../../reviews/astra/runtime-stage-shutdown-review-0a26.md)
 records source evidence and release boundaries. This stage/carrier consumer remains
 held independently of both the owned-checkout foundation and the HostInputCustody
 representation parcel. Its first vertical consumer includes ordinary failing-cell

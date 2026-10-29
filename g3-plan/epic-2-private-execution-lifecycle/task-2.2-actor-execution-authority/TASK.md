@@ -3,8 +3,8 @@
 Status: partial implementation joined at `35079040ef`; shared lifecycle and
 ordinary-abandonment interface held for paired design review. The finite compiler
 work repair in 2.2.1 is joined and independently accepted at `bdc05191fc`.
-The bounded HostInputCustody parcel is joined; its remaining joined gate is below.
-See the [stage/shutdown review](../../reviews/astra/runtime-stage-shutdown-review-362.md)
+The bounded HostInputCustody parcel is joined and independently accepted below.
+See the [stage/shutdown review](../../reviews/astra/runtime-stage-shutdown-review-0a26.md)
 and [live evidence](../../wave-1-checkpoint.md). Older source anchors below are
 planning context, not evidence that a proposed API exists.
 Parent: [Epic 2](../EPIC.md).
@@ -99,9 +99,15 @@ API before implementation:
   and binding/root/generation/association. The private lexical record authenticates
   scope_lease and that lease's own original_source; compiler_basis.original_source
   belongs to the admitted published World and has its own canonical record. Keep
-  that original, public target and prerequisite custody distinct. Preserve the
-  inspection base's key/binding-snapshot revalidation as well as its owner, epoch,
-  source and target; matching source hashes alone does not validate the selection.
+  that original, public target and prerequisite custody distinct. Validate the
+  canonical source/lease DAG using each node's actual issuer and recorded epoch,
+  acquiring issuer locks in the existing total order; do not impose the private
+  caller's owner/epoch on every prerequisite. Preserve the inspection base's owner,
+  epoch, source, target and actual retained_world_key_is_current semantics: an
+  unchanged key or successful matches_revalidated_bindings against the scope
+  snapshot. Do not replace that fallback with unconditional key equality or
+  source hashes. Recorded validation is a proposed terminal operation, not a
+  relaxation of current forward admission.
   Current `retire_private_host_binding_owner` requires Open and current-epoch
   forward checks. Split the recorded cleanup authorization from those checks;
   never reacquire their source read lock under the issuer writer.
@@ -148,22 +154,37 @@ RuntimeCheckedItemAdmission.ticket is the real Arc<CheckedItemReservation>;
 a declaration reservation pairs CellPhase::Reserved with PrivateAuthoredProgram::Active.
 Validate that ticket/snapshot and Active prefix allocation, not just a digest or
 Ready phase. Keep full forward checks for Open work and revalidate after unlocking.
-The actor currently reserves, then adopts in a second with_compiler_machine call
-that requests fresh Active compiler admission. An issued-settlement route must
-reach discard/failure even if invocation close refuses that second admission;
-it may settle only the original reservation, not authorize another compiler item.
+The actor reserves, then adopts in a second with_compiler_machine call. Its fresh
+Active admission occurs inside the machine checkout, after set_actor_execution;
+invocation close or the live lexical-context gate can refuse before adoption.
+Retain the exact reservation with the stage claim and reach a narrow issued-
+reservation terminal operation through cleanup checkout, without set_actor_execution,
+a fresh compiler ticket/transaction or a generic CleanupOnly compiler mode. The
+existing with_cleanup_owner checks a current-epoch stamp; recorded-owner access
+must be explicit. source_transaction == None refuses ordinary source admission
+but does not itself authorize terminal mutation. Moving an Arc reservation is not
+once-only consumption: authenticate the matching ticket/snapshot and Active prefix
+under the owning locks, and retain unresolved custody on refusal or checkout fault.
+Preserve RunningCheckedTicket/CheckedCaptureTicket failure fallbacks and the last
+RuntimeCheckedPrefix drop fallback; Reserved declarations have no reservation Drop.
+A refused second admission does not necessarily strand Active state.
 
 Carry a typed terminal-discard result through both value and declaration consumers.
 Current SupersededReturn becomes a Committed step and can allocate after_tool;
 ResidentWorkbenchStep::Superseded is not an existing recipient. Ordinary cleanup
 must end the item/cell without installation, Committed projection, after_tool,
-trailing work or publication, preserving cancellation/failure and committed operation
-receipts. Source-superseded projection still requires its actual validated
-RuntimeSourceRetirementProof, including when CleanupOnly is also present. Preserve
-the existing RunningCheckedTicket/CheckedCaptureTicket failure fallbacks; refusal
-does not necessarily strand current Active state. Settle the real owner before
-taking its stage under checked-prefix/private/source exclusion. Cancellation or
-unconfirmed compiler END does not authorize abortion of Running/Parked/Capturing.
+trailing work or publication. Move current-unit operations, effect output and
+recovered bindings into a non-Committed terminal receipt before releasing the
+cursor; returning only prior receipts lets workbench_response erase this evidence
+as NotRun. Preserve settled operation dispositions and the actual cancellation or
+failure cause. WorkbenchOperationDisposition has no Cancelled variant, and cleanup
+alone cannot justify RequestCancelled. Reuse the evidence-owning failure path and
+provide the corresponding cancellation terminal receipt. Source-superseded
+projection still requires the actual control-bound RuntimeSourceRetirementProof,
+including when CleanupOnly is also present; transport it from its real owner rather
+than infer it from the declaration reservation. Settle the real owner before taking
+its stage under checked-prefix/private/source exclusion. Cancellation or unconfirmed
+compiler END does not authorize abortion of Running/Parked/Capturing.
 
 Use one external affine PrivateExecutionStageClaim for the capability, exact claimed
 writes and per-write receipts. The stage remains in the admission until taken;
@@ -293,7 +314,7 @@ pending-operation registry is needed.
 The [HostInputCustody representation parcel](../task-2.3-autonomous-drop-cleanup/subtask-2.3.1-guard-and-registrations/SUBTASK.md#released-hostinputcustody-representation-parcel)
 is **joined** at `1b386ecb5e` plus `c71355651c`, independently of stage/lifecycle
 work. Candidate controls passed 14/14 and public replay passed; the joined two-case
-gate is running and is not yet accepted. The sum preserves MountedHostInput,
+gate passed 2/2. The sum preserves MountedHostInput,
 BindingLease, exact private writes and existing public/private cleanup mechanisms;
 keep_binding still accepts before disarming. It claims no autonomous cleanup.
 

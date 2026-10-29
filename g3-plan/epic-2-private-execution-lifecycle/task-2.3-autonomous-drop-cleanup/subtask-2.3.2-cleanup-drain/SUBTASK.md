@@ -1,12 +1,13 @@
 # Subtask 2.3.2 — Own checkout settlement, cleanup scheduling and shutdown
 
-Status: owned-checkout, common source-action and bounded actor-registry
-consolidation are released for implementation after the `1a95f9761c`,
-`96a53dfc47` and `362b0748f6` reviews (production `fe31f3cd6f`).
+Status: owned-checkout, common source-action, bounded actor-registry
+consolidation and close-realm reconciliation are released for implementation
+after the `1a95f9761c`, `96a53dfc47`, `362b0748f6` and `0a26ab1ee4` reviews.
+The latest review checks integration `405428318c` against `0a26ab1ee4`.
 New scheduler, stage/packet ownership, placement retirement and dedicated-session
 removal retain the gates below. Release is not executed acceptance.
 Parent: [task contract](../TASK.md). Coordinate shared mechanisms with 2.2/2.3.1.
-The [current stage/shutdown review](../../../reviews/astra/runtime-stage-shutdown-review-362.md)
+The [current stage/shutdown review](../../../reviews/astra/runtime-stage-shutdown-review-0a26.md)
 separates accepted directions, source findings and implementation release.
 
 ## Systems to replace
@@ -177,6 +178,40 @@ Compile affected actor/host consumers and independently review the joined result
 Pointer equality alone is insufficient; future stage/placement matrices are not
 prerequisites for this deliberately bounded ownership migration.
 
+## Released close-realm reconciliation
+
+Repair the existing ResidentSession::close_realm production consumer. It closes
+native frames before reconciling parked metadata; a Retired observer panic inside
+Vec::retain currently leaves current/unvisited dead-frame metadata discoverable.
+Replace that inline callback-bearing retain with one local reconciliation owner:
+partition by surviving native ids, install all surviving metadata, then process
+removed records in their original order. Notify Retired for each record before
+dropping that same record, preserving successful callback/Drop order. Keep names
+with their records rather than parallel inventories.
+
+On unwind, the local owner releases the current/unprocessed retired metadata;
+sibling metadata remains coherent with the machine. Return the existing counts
+only after notifications and destruction finish normally. Do not catch a panic
+and report successful cleanup. F1 remains the actor path's outer panic and exact
+checkout-settlement owner; a direct runtime catch obtains coherent metadata, not
+a physical/source cleanup certificate. Keep the existing public signature,
+custody drain and native root deregistration. No public extraction API, new source
+writer, placement predicate, scheduler or session-removal authority is released.
+A later guarded placement consumer still needs its own surviving partial outcome.
+
+First reproduce the failure through actual close_realm: two frames in the closed
+realm plus a sibling, with the first Retired observer panicking. Compare raw
+resident parked metadata ids against native parked ids; a filtered public lookup
+can hide the defect. Verify dead owners release once, the sibling remains usable,
+the prior observer is restored and no success tuple returns. A normal control
+checks per-record notify-before-Drop order and unchanged counts. Exercise a real
+attached host owner whose Drop takes the issuing source lock; do not add a fake
+production writer solely for this control. Preserve ROOT/already-empty and sibling
+semantics through the existing prepared_residency realm controls, plus the
+observer-panic/resuspension control. Compile runtime unit/integration tests and
+affected actor/host consumers; execute the focused nonzero selections. This
+release does not qualify the later source-writer leaf or placement/removal policy.
+
 ## Later canonical scheduling and source accounting
 
 The consolidated actor registry supplies the shared allocation. A later generic
@@ -316,12 +351,15 @@ The missing handoffs are extraction from B, not its serial transport:
 
 Select and construct one actor-layer recipient that synchronously accepts the
 exact claim/packet or returns it intact. A typed Retained transfer can be the
-first consumer without placement disposal, but it remains held until its actual
-constructor and lifetime are specified. ResidentForest owns ResidentEnvironment
-outside actor metadata: a recipient there must also define transfer of accepted
-payloads when the forest's last owning reference is released. AgentForget,
+first consumer without placement disposal. Returning the exact retained owner
+through a typed error/result at the real host shutdown consumer is a promising
+alternative to another registry debt ledger. It remains held until the concrete
+issuer, receiving host owner, acceptance transfer and cancellation/final-Drop
+paths are specified; an error string is not custody transfer. A forest inbox also
+needs that surviving recipient when its last owner disappears. AgentForget,
 producer loss, dispatch refusal and final forest-owner loss cannot silently
-discard the only claim. No actor payload queue, child map or terminal policy
+discard the only claim. Do not drop source/startup custody merely to make a final
+transfer appear acyclic. No actor payload queue, child map or terminal policy
 belongs in generic runtime SessionRegistryInner.
 
 Normalize all nested owners before retained intake, not only the top packet:
@@ -334,6 +372,10 @@ the runtime claim; an actor guard carries it through the blocking checkout and
 restores/retains it according to the actual disposition. RetainedActorExit may
 observe or retain the same slot, but is not already a payload driver. Audit the
 real successor/workspace-to-exit edges before making an exit own the recipient.
+Removing explicit sink/channel edges does not prove the whole graph acyclic:
+Arc<dyn WorkspaceCustody>, host owners and closures can retain other owners.
+Validate actual production constructors and their captures; type names and an
+assumed forest-to-runner hierarchy do not establish a downward-only graph.
 
 ChildSessionStartupLease aliases currently share one last-owner discard action;
 admission disarms every alias. Preserve that behavior. A downward exact-incarnation
@@ -371,8 +413,12 @@ work and shared-gate counts cannot substitute for placement-local obligations.
 No parked frames and no lexical shares are insufficient: RootCustody can retain
 a native handle rehomed into this realm without a lexical lease. Authenticate
 actual realm-handle holders or an authorized cutoff before releasing those handles.
-Preserve uncertain targets and original-source custody separately; lexical/realm
-retirement alone does not confirm all compiler/source cleanup.
+A zero-all-handles/frames/leases test is only conservative deferral. Classify the
+cleanup packet's own roots separately from external holders, specify which exact
+roots cleanup may release, and retain a recipient and wake for the remaining
+holder debt. Waiting for zero while retaining cleanup's own roots supplies no
+progress. Preserve uncertain targets and original-only source custody separately;
+lexical/realm retirement alone does not confirm all compiler/source cleanup.
 
 Deferral leaves source gates intact unless their issuing owner has authorized the
 exact cutoff. A placement can inherit a gate, and descendants can own independent
