@@ -7655,6 +7655,10 @@ impl DeclarationJoinInputs {
         includes: &[PathBuf],
         settlement: &mut dyn FnMut(tidepool_extract_cmd::CompilerTransactionClose),
     ) -> Result<Vec<crate::declaration_join::ExportIdentity>, CompileError> {
+        if self.0.artifacts.is_empty() {
+            self.0.validate()?;
+            return Ok(Vec::new());
+        }
         let outcome = self.0.inspect(includes, settlement)?;
         match outcome.decision {
             crate::declaration_join::JoinDecision::Accepted => outcome
