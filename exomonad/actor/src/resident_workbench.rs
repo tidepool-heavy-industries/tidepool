@@ -37869,7 +37869,7 @@ let execution = Arc::new(execution);
                 "type FusedStartMarker = Int",
                 "fusedStartAnswer <- pure (42 :: Int)",
             ] {
-                let (workbench, context) = ResidentActorWorkbench::new(
+                let (workbench, context, _private_cleanup) = ResidentActorWorkbench::new(
                     machines.clone(), source.clone().bind_preparation(client.clone()), None,
                 ).admit_private_cell_for_test(public.clone()).await.unwrap();
                 let (checked, prepared) = workbench.prepare_cell(context.clone(), text.to_owned()).await.unwrap();
