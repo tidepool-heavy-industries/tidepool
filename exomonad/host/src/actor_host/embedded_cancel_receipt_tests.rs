@@ -34,22 +34,19 @@ impl Provider for HeldDispatch {
 
     async fn call(&self, _: &str, _: Value) -> Result<Value, ProviderError> {
         Err(ProviderError::Tool(
-            "fixture requires exact custom context".into(),
+            "fixture requires exact completion context".into(),
         ))
     }
 
-    async fn call_custom_with_context(
+    async fn complete_call(
         &self,
         name: &str,
-        input: String,
+        input: harness::item::ToolInput,
         context: CallContext,
-    ) -> Result<Value, ProviderError> {
+    ) -> ProviderCompletion {
         let _drop = WaiterDrop(self.dropped.clone());
         self.dispatched.fetch_add(1, Ordering::SeqCst);
-        let reply = self
-            .dispatcher
-            .call_custom_with_context(name, input, context)
-            .await;
+        let reply = self.dispatcher.complete_call(name, input, context).await;
         // Hold the ordinary waiter until the owner wins. Scenario unwinding
         // closes this observer so a task receiving actor cleanup can terminate.
         let _ = self.scenario_lifetime.clone().changed().await;
@@ -317,7 +314,7 @@ async fn cancelled_prefix_with_order(order: Option<CancellationOrder>) {
                 let provider: Arc<dyn Provider> = if let Some(race) = &race {
                     assert!(
                         !dispatcher.snapshot.context_read_write("haskell").unwrap(),
-                        "fixture must use the real read-only async tool declaration"
+                        "fixture must use the real concurrent notebook declaration"
                     );
                     let actual = dispatcher.cancellation_owner().unwrap();
                     Arc::new(RaceDispatch {
@@ -345,9 +342,11 @@ async fn cancelled_prefix_with_order(order: Option<CancellationOrder>) {
                         identity.actor.clone(),
                         Some(request),
                         "haskell".into(),
-                        harness::item::ToolInput::Custom(tidepool_testing::fixture_source(
-                            "exomonad/host/src/actor_host/embedded_cancelled_prefix.hs",
-                        )),
+                        harness::item::ToolInput::Function(
+                            json!({"source":tidepool_testing::fixture_source(
+                                "exomonad/host/src/actor_host/embedded_cancelled_prefix.hs",
+                            )}),
+                        ),
                     )
                     .await
                     .unwrap();
@@ -493,8 +492,8 @@ async fn cancelled_prefix_with_order(order: Option<CancellationOrder>) {
                     !failure.message().contains("unreachable suffix"),
                     "the suffix must not execute: {failure}"
                 );
-                let item = Item::tool_output(&operation.call, ToolKind::Custom, &output);
-                assert_eq!(item.0["type"], "custom_tool_call_output");
+                let item = Item::tool_output(&operation.call, ToolKind::Function, &output);
+                assert_eq!(item.0["type"], "function_call_output");
                 assert_eq!(item.0["call_id"], operation.call.0);
                 let rendered_output: Value =
                     serde_json::from_str(item.0["output"].as_str().unwrap()).unwrap();
@@ -588,32 +587,40 @@ impl harness::engine::ResponsesTransport for DiagnosticFailureTransport {
     }
     async fn create(
         &self,
-        request: harness::transport::PreparedProviderRequest,
+        _request: harness::transport::PreparedProviderRequest,
     ) -> Result<harness::transport::ResponsesTurn, harness::transport::TransportError> {
-        match self.requests.fetch_add(1, Ordering::SeqCst) {
-            0 => {
-                self.native_call.send(request.request_id().clone()).unwrap();
-                Ok(harness::transport::ResponsesTurn {
-                    response_id: "native-before-diagnostic".into(),
-                    items: vec![Item(
-                        json!({"type":"custom_tool_call", "call_id":"diagnostic-pending-cell", "name":"haskell", "input":tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_cancelled_prefix.hs"), "async":true}),
-                    )],
-                    usage: Default::default(),
-                })
-            }
-            1 => {
-                self.fail.notified().await;
-                Err(harness::transport::TransportError::ProviderStreamFailure {
-                    event: harness::transport::ProviderStreamFailureEvent::Error,
-                    diagnostic: Some(harness::transport::HttpDiagnostic {
-                        code: Some("invalid_tools".into()),
-                        message: Some("unsupported tool schema".into()),
-                        ..Default::default()
-                    }),
-                })
-            }
-            other => panic!("failure history unexpectedly retried provider request {other}"),
-        }
+        unreachable!("the diagnostic fixture requires actual streamed tool admission")
+    }
+
+    async fn create_streaming(
+        &self,
+        request: harness::transport::PreparedProviderRequest,
+        sink: mpsc::Sender<harness::transport::sse::StreamEvent>,
+    ) -> Result<harness::transport::ResponsesTurn, harness::transport::TransportError> {
+        assert_eq!(
+            self.requests.fetch_add(1, Ordering::SeqCst),
+            0,
+            "the issuing stream fails; no unanswered-call successor is permitted"
+        );
+        self.native_call.send(request.request_id().clone()).unwrap();
+        let mut assembly = harness::transport::sse::ResponseAssembly::default();
+        let event = assembly.accept(&json!({
+            "type":"response.output_item.done", "output_index":0,
+            "item":{"type":"function_call", "call_id":"diagnostic-pending-cell", "name":"haskell",
+                "arguments":{"source":tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_cancelled_prefix.hs")}}
+        }).to_string())?.expect("the completed function item admits its exact native call");
+        sink.send(event)
+            .await
+            .expect("Engine receives the issuing stream's completed call");
+        self.fail.notified().await;
+        Err(harness::transport::TransportError::ProviderStreamFailure {
+            event: harness::transport::ProviderStreamFailureEvent::Error,
+            diagnostic: Some(harness::transport::HttpDiagnostic {
+                code: Some("invalid_tools".into()),
+                message: Some("unsupported tool schema".into()),
+                ..Default::default()
+            }),
+        })
     }
 }
 
@@ -702,7 +709,7 @@ async fn provider_diagnostic_and_block_write_refusal_retain_native_cleanup_cause
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].state, harness::store::ClaimState::Settled);
         assert!(matches!(service.runtime.store().embedded_inference_state(&identity).unwrap(), harness::embedding::HostInferenceState::Running));
-        assert_eq!(transport.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(transport.requests.load(Ordering::SeqCst), 1);
         sql.execute_batch("DROP TRIGGER diagnostic_block_fault; DROP TRIGGER diagnostic_block_insert_fault;").unwrap();
         service.shutdown().await.unwrap();
     })).await;

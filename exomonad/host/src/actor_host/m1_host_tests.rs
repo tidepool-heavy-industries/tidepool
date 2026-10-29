@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use harness::{
     engine::ResponsesTransport,
-    item::ToolExecution,
     model::AgentPath,
     transport::{ResponsesRequest, ResponsesTurn, TransportError, Usage},
 };
@@ -79,7 +78,6 @@ struct HostCellTransport {
 #[derive(Clone)]
 struct CancelRunningCellTransport {
     requests: Arc<AtomicUsize>,
-    successor: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -108,17 +106,7 @@ impl ResponsesTransport for CancelRunningCellTransport {
             1 => vec![haskell_call(
                 "host-cancel-cell",
                 "do { sleep (seconds 30); pure (99 :: Int) }",
-                ToolExecution::Asynchronous,
             )],
-            2 => {
-                self.successor.notify_one();
-                vec![harness::item::Item(json!({
-                    "type":"message",
-                    "role":"assistant",
-                    "phase":"final_answer",
-                    "content":[{"type":"output_text","text":"waiting for cell"}]
-                }))]
-            }
             other => panic!("unexpected model request after cancellation scenario: {other}"),
         };
         Ok(ResponsesTurn {
@@ -159,15 +147,17 @@ impl ResponsesTransport for HostCellTransport {
                 items: vec![haskell_call(
                     "host-real-cell",
                     "_ <- display (40 + 2 :: Int)",
-                    ToolExecution::Synchronous,
                 )],
                 usage: Usage::default(),
             }),
-            2..=4 => {
-                let completed = request.input.iter().any(|item| {
-                    item.0["type"] == "custom_tool_call_output"
-                        && item.0["call_id"] == "host-real-cell"
-                });
+            2 => {
+                assert!(
+                    request.input.iter().any(|item| {
+                        item.0["type"] == "function_call_output"
+                            && item.0["call_id"] == "host-real-cell"
+                    }),
+                    "the first successor must contain the actual final result"
+                );
                 self.second_request.send(request).unwrap();
                 Ok(ResponsesTurn {
                     response_id: format!("host-cell-observation-{round}"),
@@ -175,11 +165,7 @@ impl ResponsesTransport for HostCellTransport {
                         "type":"message",
                         "role":"assistant",
                         "phase":"final_answer",
-                        "content":[{"type":"output_text","text":if completed {
-                            "The resident cell settled."
-                        } else {
-                            "Waiting for the resident cell."
-                        }}]
+                        "content":[{"type":"output_text","text":"The resident cell settled."}]
                     }))],
                     usage: Usage::default(),
                 })
@@ -346,17 +332,7 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
         .parse::<i64>()
         .unwrap();
 
-    let request_after_cell = tokio::time::timeout(Duration::from_secs(300), async {
-        while let Some(request) = second_rx.recv().await {
-            if request.input.iter().any(|item| {
-                item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == "host-real-cell"
-            }) {
-                return Some(request);
-            }
-        }
-        None
-    })
-    .await;
+    let request_after_cell = tokio::time::timeout(Duration::from_secs(300), second_rx.recv()).await;
     let diagnostic = if request_after_cell.is_err() {
         fixture.cell_settlement_diagnostic("host-real-cell").await
     } else {
@@ -371,6 +347,7 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
         })
         .expect("scripted transport dropped its successor request");
     let completed_provider_turns = transport.calls.load(Ordering::SeqCst);
+    assert_eq!(completed_provider_turns, 2);
     assert_eq!(
         request_after_cell
             .input
@@ -461,7 +438,7 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
     assert_eq!(
         retained_items
             .iter()
-            .filter(|item| item["call_id"] == "host-real-cell" && item["type"] == "custom_tool_call")
+            .filter(|item| item["call_id"] == "host-real-cell" && item["type"] == "function_call")
             .count(),
         1,
         "reconnect/replay must not re-execute the Haskell call"
@@ -577,7 +554,6 @@ async fn host_cancellation_stops_a_real_running_haskell_cell() {
     };
     let transport = CancelRunningCellTransport {
         requests: Arc::new(AtomicUsize::new(0)),
-        successor: Arc::new(tokio::sync::Notify::new()),
     };
     let provider: Arc<dyn ResponsesTransport> = Arc::new(transport.clone());
     let host = HostedTestRuntime::start(&settings, &provider)
@@ -586,50 +562,55 @@ async fn host_cancellation_stops_a_real_running_haskell_cell() {
     host.input("Run the resident Sleep cell before cancellation.")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(300), async {
-        transport.successor.notified().await;
-        loop {
-            let claims = host
-                .runtime
-                .store()
-                .claims(&harness::model::CallId("host-cancel-cell".into()))
-                .unwrap();
-            if let [claim] = claims.as_slice() {
-                assert_eq!(claim.state, harness::store::ClaimState::Pending);
-                let context = exomonad_tool::ToolInvocationContext {
-                    origin: exomonad_tool::ToolInvocationOrigin::Model(
-                        embedded_harness::original_operation(
-                            &browser_target(&host.context),
-                            &claim.operation,
-                        )
-                        .unwrap(),
-                    ),
-                    call_id: claim.operation.call.0.clone(),
-                    namespace: None,
-                };
-                if host
-                    .context
-                    .actor
-                    .hosted_workbench_waiting(&context)
-                    .is_some()
-                {
-                    assert!(host
-                        .runtime
-                        .scheduler()
-                        .output(&claim.operation)
-                        .await
-                        .unwrap()
-                        .is_none());
-                    break;
+    let operation = host
+        .while_host_running(tokio::time::timeout(Duration::from_secs(300), async {
+            loop {
+                let claims = host
+                    .runtime
+                    .store()
+                    .claims(&harness::model::CallId("host-cancel-cell".into()))
+                    .unwrap();
+                if let [claim] = claims.as_slice() {
+                    assert_eq!(claim.state, harness::store::ClaimState::Pending);
+                    let context = exomonad_tool::ToolInvocationContext {
+                        origin: exomonad_tool::ToolInvocationOrigin::Model(
+                            embedded_harness::original_operation(
+                                &browser_target(&host.context),
+                                &claim.operation,
+                            )
+                            .unwrap(),
+                        ),
+                        call_id: claim.operation.call.0.clone(),
+                        namespace: None,
+                    };
+                    if host
+                        .context
+                        .actor
+                        .hosted_workbench_waiting(&context)
+                        .is_some()
+                    {
+                        assert!(host
+                            .runtime
+                            .scheduler()
+                            .output(&claim.operation)
+                            .await
+                            .unwrap()
+                            .is_none());
+                        break claim.operation.clone();
+                    }
                 }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the admitted resident Haskell cell must reach its actual Sleep suspension");
-
-    let started = tokio::time::Instant::now();
+        }))
+        .await
+        .expect("host exited before native admission")
+        .expect("the admitted resident Haskell cell must reach its actual Sleep suspension");
+    assert_eq!(
+        transport.requests.load(Ordering::SeqCst),
+        1,
+        "an unanswered cell cannot issue a successor inference"
+    );
+    let store = host.runtime.store();
     tokio::time::timeout(
         Duration::from_secs(8),
         host.stop(&crate::actor_host::hosted_test_context::ScenarioOutcome::Passed),
@@ -637,8 +618,20 @@ async fn host_cancellation_stops_a_real_running_haskell_cell() {
     .await
     .expect("host cancellation failed to stop the 30-second resident Haskell cell")
     .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(8));
-    assert_eq!(transport.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(transport.requests.load(Ordering::SeqCst), 1);
+    let retained = store
+        .replay_tool_output_operation(&operation)
+        .unwrap()
+        .expect("cancelling the admitted cell retains its exact terminal");
+    assert!(
+        matches!(
+            retained.terminal,
+            harness::store::TerminalOutcome::Cancelled
+                | harness::store::TerminalOutcome::CancelledWithReceipt(_)
+                | harness::store::TerminalOutcome::CancelledWithValueReceipt
+        ),
+        "host shutdown must cancel the original native operation: {retained:?}"
+    );
 }
 
 struct RejectFirstRequest {
@@ -682,7 +675,6 @@ impl ResponsesTransport for RejectFirstRequest {
                 items: vec![haskell_call(
                     "before-rejection-cell",
                     include_str!("m1_rejected_ancestor_cell.hs"),
-                    ToolExecution::Asynchronous,
                 )],
                 usage: Usage::default(),
             });
@@ -706,6 +698,21 @@ impl ResponsesTransport for RejectFirstRequest {
                 }
             });
         }
+        if self.tool_before_rejection && round == 3 {
+            return Ok(ResponsesTurn {
+                response_id: "observe-recovered-job".into(),
+                items: vec![haskell_call(
+                    "recovered-command-observation",
+                    include_str!("m1_recovered_ancestor_job.hs"),
+                )],
+                usage: Usage::default(),
+            });
+        }
+        assert_eq!(
+            round,
+            if self.tool_before_rejection { 4 } else { 2 },
+            "recovery must not create an unrequested extra model turn"
+        );
         Ok(ResponsesTurn {
             response_id: "explicit-successor".into(),
             items: vec![harness::item::Item(json!({
@@ -760,49 +767,31 @@ async fn rejected_request_host_case(authentication: bool, tool_before_rejection:
         reject_successor: tokio::sync::Notify::new(),
     });
     let host_transport: Arc<dyn ResponsesTransport> = transport.clone();
-    let fixture = HostedTestRuntime::start_configured(&settings, &host_transport, |config| {
-        if tool_before_rejection {
-            super::test_campaign::configure_command_path(config);
-            let owner = exomonad_node::command_resources::CommandResources::delegated(
-                exomonad_node::command_resources::CommandResourcePolicy {
-                    general_bytes: 2 * exomonad_node::command_resources::GIB,
-                    protected_bytes: 0,
-                    swap_max_bytes: 0,
-                    ..Default::default()
-                },
-            )
-            .expect("the isolated test delegates production command resources");
-            config.command_resources = Some(
-                exomonad_node::command_resources::CommandResourceClient::local(
-                    owner,
-                    exomonad_node::command_resources::CommandRunIdentity::new(
-                        "isolated-test".into(),
-                        1,
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-            );
-        }
-    })
-    .await
-    .unwrap();
-    let release_path = if tool_before_rejection {
-        let fifo = fixture
-            .context
-            .config
-            .workspace
-            .join("ancestor-output-release");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    let fixture = if tool_before_rejection {
+        HostedTestRuntime::start_configured_with_command_resources(
+            &settings,
+            &host_transport,
+            exomonad_node::command_resources::CommandResourcePolicy {
+                general_bytes: 2 * exomonad_node::command_resources::GIB,
+                protected_bytes: 0,
+                swap_max_bytes: 0,
+                ..Default::default()
+            },
+            super::test_campaign::configure_command_path,
         )
-        .unwrap();
-        Some(fifo)
+        .await
+        .unwrap()
     } else {
-        None
+        HostedTestRuntime::start(&settings, &host_transport)
+            .await
+            .unwrap()
     };
+    let release_path = fixture
+        .context
+        .config
+        .workspace
+        .join("ancestor-output-release");
+    assert!(!release_path.exists());
     let target = browser_target(&fixture.context);
     let actor = fixture.context.actor.identity();
     let api = format!("http://{}/api", fixture.address);
@@ -836,8 +825,7 @@ async fn rejected_request_host_case(authentication: bool, tool_before_rejection:
     let store = fixture.runtime.store();
     let output_origin = test_campaign::actor_output_origin(fixture.runtime.run_identity(), actor);
     let retained_ancestor_matches = |item: &harness::item::Item| {
-        if item.0["type"] != "custom_tool_call_output"
-            || item.0["call_id"] != "before-rejection-cell"
+        if item.0["type"] != "function_call_output" || item.0["call_id"] != "before-rejection-cell"
         {
             return false;
         }
@@ -847,11 +835,11 @@ async fn rejected_request_host_case(authentication: bool, tool_before_rejection:
                 .expect("the retained ancestor output is a Workbench response"),
         )
         .unwrap();
-        super::hosted_test_context::committed_explicit_display_reference(&response)
+        let response = response.pointer("/nativeResult/body").unwrap_or(&response);
+        super::hosted_test_context::committed_explicit_display_reference(response)
             .expect("the ancestor display retains its issued publication reference");
         assert_eq!(
-            test_campaign::retained_committed_display_text(&store, &output_origin, &response)
-                .trim(),
+            test_campaign::retained_committed_display_text(&store, &output_origin, response).trim(),
             "42"
         );
         true
@@ -872,33 +860,6 @@ async fn rejected_request_host_case(authentication: bool, tool_before_rejection:
             .await
             .expect("host exited before admitting the original cell")
             .expect("the original cell was not admitted");
-        let invocation = exomonad_tool::ToolInvocationContext {
-            origin: exomonad_tool::ToolInvocationOrigin::Model(
-                embedded_harness::original_operation(&target, &operation).unwrap(),
-            ),
-            call_id: operation.call.0.clone(),
-            namespace: None,
-        };
-        fixture
-            .while_operation_succeeds(
-                &operation,
-                tokio::time::timeout(Duration::from_secs(300), async {
-                    loop {
-                        if fixture
-                            .context
-                            .actor
-                            .hosted_workbench_waiting(&invocation)
-                            .is_some()
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                }),
-            )
-            .await
-            .expect("the actual cell failed before arming its command completion wait")
-            .expect("the actual cell never armed its command completion wait");
         fixture
             .while_operation_succeeds(
                 &operation,
@@ -908,98 +869,100 @@ async fn rejected_request_host_case(authentication: bool, tool_before_rejection:
                 ),
             )
             .await
-            .expect("the actual cell failed before successor preparation")
-            .expect("successor request did not start while the command was pending");
-        assert!(fixture
-            .context
-            .actor
-            .hosted_workbench_waiting(&invocation)
-            .is_some());
-        assert!(!transport.requests.lock()[1].input.iter().any(|item| {
-            item.0["type"] == "custom_tool_call_output"
-                && item.0["call_id"] == "before-rejection-cell"
-        }));
+            .expect("the launch failed before successor preparation")
+            .expect("the completed Job launch must admit a successor request");
+        let requests = transport.requests.lock();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1]
+                .input
+                .iter()
+                .filter(|item| retained_ancestor_matches(item))
+                .count(),
+            1,
+            "the successor must contain the actual final launch result"
+        );
+        drop(requests);
+        let retained = store.replay_output_operation(&operation).unwrap().unwrap();
+        assert!(retained_ancestor_matches(&retained));
+        let envelope: Value = serde_json::from_str(retained.0["output"].as_str().unwrap()).unwrap();
+        let launch = envelope.pointer("/nativeResult/body").unwrap_or(&envelope);
+        assert!(
+            launch["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["installedBindings"]
+                    .as_array()
+                    .is_some_and(|names| names.contains(&json!("ancestorJob")))),
+            "the completed invocation must publish its actual Job binding: {launch}"
+        );
         let resources = fixture.context.config.command_resources.as_ref().unwrap();
         fixture
-            .while_operation_succeeds(
-                &operation,
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    loop {
-                        if resources.observation().await.unwrap().active == 1 {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                }),
-            )
+            .while_host_running(tokio::time::timeout(Duration::from_secs(30), async {
+                while !fixture
+                    .context
+                    .config
+                    .workspace
+                    .join("ancestor-command-ready")
+                    .exists()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(resources.observation().await.unwrap().active, 1);
+            }))
             .await
-            .expect("the actual cell failed before command resource admission")
-            .expect("the actual command was not admitted");
-        // A nonblocking write-only open succeeds only after the real child has
-        // opened its reader. The native command owner cancels that child if the
-        // test abandons the scenario before this rendezvous.
-        let writer = fixture
-            .while_operation_succeeds(
-                &operation,
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    loop {
-                        match rustix::fs::openat(
-                            rustix::fs::CWD,
-                            release_path.as_ref().unwrap(),
-                            rustix::fs::OFlags::WRONLY
-                                | rustix::fs::OFlags::NONBLOCK
-                                | rustix::fs::OFlags::CLOEXEC,
-                            rustix::fs::Mode::empty(),
-                        ) {
-                            Ok(writer) => break writer,
-                            Err(rustix::io::Errno::NXIO) => {
-                                tokio::time::sleep(Duration::from_millis(10)).await
-                            }
-                            Err(error) => {
-                                panic!("the actual command release could not be opened: {error}")
-                            }
-                        }
-                    }
-                }),
-            )
-            .await
-            .expect("the actual cell failed before its command opened the reader")
-            .expect("the actual command never opened the reader");
-        assert_eq!(
-            rustix::io::write(&writer, b"released\n").unwrap(),
-            b"released\n".len()
-        );
-        drop(writer);
+            .expect("host exited before command admission")
+            .expect("the independent command never started");
+        assert!(!fixture
+            .context
+            .config
+            .workspace
+            .join("ancestor-command-effects")
+            .exists());
+        std::fs::write(&release_path, "release").unwrap();
         fixture
-            .while_operation_succeeds(
-                &operation,
-                tokio::time::timeout(Duration::from_secs(300), async {
-                    loop {
-                        let claims = store
-                            .claims(&harness::model::CallId("before-rejection-cell".into()))
-                            .unwrap();
-                        if claims.first().is_some_and(|claim| {
-                            store
-                                .replay_output_operation(&claim.operation)
-                                .unwrap()
-                                .is_some_and(|item| retained_ancestor_matches(&item))
-                        }) {
-                            assert_eq!(claims.len(), 1);
-                            assert_eq!(resources.observation().await.unwrap().historical, 1);
-                            assert!(!store
-                                .items(&claims[0].request)
-                                .unwrap()
-                                .iter()
-                                .any(|item| { item.0["type"] == "custom_tool_call_output" }));
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                }),
-            )
+            .while_host_running(tokio::time::timeout(Duration::from_secs(30), async {
+                while resources.observation().await.unwrap().active != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }))
             .await
-            .expect("the actual cell failed before settling its output")
-            .expect("tool did not settle before provider rejection");
+            .expect("host exited before command settlement")
+            .expect("the command did not settle before rejection");
+        assert_eq!(resources.observation().await.unwrap().historical, 1);
+        assert_eq!(
+            std::fs::read_to_string(
+                fixture
+                    .context
+                    .config
+                    .workspace
+                    .join("ancestor-command-effects")
+            )
+            .unwrap(),
+            "once\n"
+        );
+        assert_eq!(
+            store.replay_output_operation(&operation).unwrap().unwrap(),
+            retained,
+            "domain completion must not publish a second launch result"
+        );
+        let binding = fixture
+            .context
+            .binding(actor)
+            .expect("the actual root retains its inbox");
+        fixture.while_host_running(tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(envelope) = binding.inbox.front_pending().unwrap() {
+                    let DurableActorEvent::Text(text) = envelope.payload;
+                    assert!(text.contains("ancestor-command-complete"),
+                        "the only late actor notification must be the original Job completion: {text}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })).await.expect("host exited before completion notice admission")
+            .expect("the original Job must retain its separate notice before rejection");
         transport.reject_successor.notify_one();
     }
     let failed_head = tokio::time::timeout(Duration::from_secs(30), async {
@@ -1020,7 +983,6 @@ async fn rejected_request_host_case(authentication: bool, tool_before_rejection:
     })
     .await
     .expect("provider failure never advanced the exact durable head");
-    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         transport.requests.lock().len(),
         if tool_before_rejection { 2 } else { 1 },
@@ -1119,8 +1081,23 @@ async fn rejected_request_host_case(authentication: bool, tool_before_rejection:
         store.request(&successor).unwrap().unwrap().parent,
         Some(failed_head)
     );
+    let expected_requests = if tool_before_rejection { 4 } else { 2 };
+    fixture
+        .while_host_running(tokio::time::timeout(
+            super::test_campaign::COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
+            async {
+                loop {
+                    if transport.requests.lock().len() >= expected_requests {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        ))
+        .await
+        .expect("host exited before the authorized final-result request")
+        .expect("the recovered Job observation did not reach its final-result successor");
     let requests = transport.requests.lock();
-    let expected_requests = if tool_before_rejection { 3 } else { 2 };
     assert_eq!(requests.len(), expected_requests);
     let followup_request = &requests[expected_requests - 1];
     if tool_before_rejection {
@@ -1138,11 +1115,39 @@ async fn rejected_request_host_case(authentication: bool, tool_before_rejection:
                 .input
                 .iter()
                 .filter(|item| {
-                    item.0["type"] == "custom_tool_call"
+                    item.0["type"] == "function_call"
                         && item.0["call_id"] == "before-rejection-cell"
                 })
                 .count(),
             1
+        );
+        assert!(
+            followup_request.input.iter().any(|item| {
+                if item.0["type"] != "function_call_output"
+                    || item.0["call_id"] != "recovered-command-observation"
+                {
+                    return false;
+                }
+                let envelope: Value =
+                    serde_json::from_str(item.0["output"].as_str().unwrap()).unwrap();
+                let receipt = envelope.pointer("/nativeResult/body").unwrap_or(&envelope);
+                test_campaign::retained_committed_display_text(&store, &output_origin, receipt)
+                    .trim()
+                    == "True"
+            }),
+            "recovery must observe the original Job's successful clean terminal"
+        );
+        assert_eq!(
+            followup_request
+                .input
+                .iter()
+                .filter(|item| {
+                    item.0["type"] == "message"
+                        && item.0.to_string().contains("ancestor-command-complete")
+                })
+                .count(),
+            1,
+            "explicit recovery must include the separate Job completion notice once"
         );
         assert_eq!(
             store

@@ -129,7 +129,7 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                     .input
                     .iter()
                     .find(|item| {
-                        item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == previous
+                        item.0["type"] == "function_call_output" && item.0["call_id"] == previous
                     })
                     .unwrap();
                 let output: serde_json::Value =
@@ -178,7 +178,7 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                         .input
                         .iter()
                         .find(|item| {
-                            item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == call
+                            item.0["type"] == "function_call_output" && item.0["call_id"] == call
                         })
                         .expect("real synchronous persona call settled before next inference");
                     let output: serde_json::Value =
@@ -235,8 +235,8 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
         }
         if matches!(self.phase.as_str(), "publish-original" | "execute-original") {
             assert!(
-                count <= 16,
-                "resident fixture exceeded provider request budget"
+                count <= 2,
+                "the first successor must already contain the final resident result"
             );
             let call = format!("{}-cell", self.phase);
             let items = if count == 1 {
@@ -248,13 +248,18 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                     "display (case coldAnswer of RecoveryBox value -> value)".to_owned()
                 };
                 vec![harness::item::Item(json!({
-                    "type":"custom_tool_call", "call_id":call,
-                    "name":"haskell", "input":source,
+                    "type":"function_call", "call_id":call,
+                    "name":"haskell", "arguments":{"source":source},
                 }))]
             } else {
-                if let Some(item) = request.input.iter().find(|item| {
-                    item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == call
-                }) {
+                {
+                    let item = request
+                        .input
+                        .iter()
+                        .find(|item| {
+                            item.0["type"] == "function_call_output" && item.0["call_id"] == call
+                        })
+                        .expect("the first successor must contain the settled original result");
                     let output: serde_json::Value =
                         serde_json::from_str(item.0["output"].as_str().unwrap()).unwrap();
                     assert!(
@@ -289,7 +294,7 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                 }
                 vec![harness::item::Item(
                     json!({"type":"message","role":"assistant",
-                    "phase":"final_answer","content":[{"type":"output_text","text":"Waiting for the resident cell."}]}),
+                    "phase":"final_answer","content":[{"type":"output_text","text":"The resident cell settled."}]}),
                 )]
             };
             return Ok(ResponsesTurn {
