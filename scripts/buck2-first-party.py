@@ -2192,6 +2192,7 @@ tidepool_buildscript_run(
                         "resident_actor::child_launch::tests::child_factory_requires_clean_uncancelled_preparation_before_runtime_adoption",
                         "resident_workbench::request_tests::durable_sleep_binding_observes_real_retraction_request_and_clean_end",
                         "resident_workbench::request_tests::tool_installation_preserves_durable_child_private_admission",
+                        "resident_workbench::request_tests::actual_publisher_checkout_loss_reaches_reload_as_unconfirmed",
                         "request::activation::phase_properties::generated_run_fences_preserve_publication_receipts",
                         "request::activation::phase_properties::request_activation_phase_support_covers_contract_partitions",
                         "resident_actor::activation_publication_tests::durable_cancellation_before_native_claim_preserves_public_owner_and_second_activation",
