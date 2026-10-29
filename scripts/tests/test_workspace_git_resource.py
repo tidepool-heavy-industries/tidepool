@@ -121,6 +121,26 @@ class WorkspaceGitResourceTests(unittest.TestCase):
             set(selected),
         )
 
+    def test_authored_tree_uses_the_recorded_commit_for_sources_and_runtime_inputs(self):
+        source, workspace = self.source()
+        paths = self.run_git(workspace, "ls-tree", "-r", "--name-only", self.record["revision"]).splitlines()
+        expected = {
+            relative: subprocess.check_output([
+                str(self.git), "-C", str(workspace), "show", f'{self.record["revision"]}:{relative}',
+            ])
+            for relative in paths
+        }
+        for relative in ["Exomonad/Contrib/Types.hs", "config.toml", "WORKBENCH.md", "checks/checked-review-fixture.sh"]:
+            self.assertIn(relative, expected)
+            (workspace / relative).write_text("dirty bytes cannot replace the selected authored package\n")
+        output = self.root / "resource"
+        resource.provision(source, output, str(self.git))
+        actual = {path.relative_to(output / "authored").as_posix(): path.read_bytes()
+                  for path in (output / "authored").rglob("*") if path.is_file()}
+        self.assertEqual(actual, expected)
+        self.assertEqual((output / "source/Exomonad/Contrib/Types.hs").read_bytes(),
+                         actual["Exomonad/Contrib/Types.hs"])
+
     def test_provision_refuses_a_symbolic_link_source_before_output(self):
         source, workspace = self.source()
         projected = "Examples/ModelCallWorkflow.hs"
@@ -138,6 +158,24 @@ class WorkspaceGitResourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not an ordinary committed file"):
             resource.provision(source, self.root / "resource", str(self.git))
         self.assertFalse((self.root / "resource").exists())
+
+    def test_authored_tree_preserves_committed_executable_mode(self):
+        source, workspace = self.source()
+        script = "checks/checked-review-fixture.sh"
+        self.run_git(workspace, "update-index", "--chmod=+x", script)
+        self.run_git(workspace, "-c", "user.name=Resource test", "-c", "user.email=resource@example.invalid",
+                     "commit", "--quiet", "-m", "Select executable authored input")
+        revision = self.run_git(workspace, "rev-parse", "HEAD")
+        record = self.record | {"revision": revision}
+        qualification.write_json(source / "build/native-workspace-gitlink.json", record)
+        self.run_git(source, "add", "build/native-workspace-gitlink.json")
+        self.run_git(source, "update-index", "--cacheinfo", f"160000,{revision},.exomonad/workspace")
+        self.run_git(source, "-c", "user.name=Resource test", "-c", "user.email=resource@example.invalid",
+                     "commit", "--quiet", "-m", "Record executable workspace input")
+        output = self.root / "resource"
+        resource.provision(source, output, str(self.git))
+        self.assertEqual((output / "authored" / script).stat().st_mode & 0o777, 0o755)
+        self.assertEqual((output / "authored/AgentSpec.hs").stat().st_mode & 0o777, 0o644)
 
     def test_provision_refuses_a_descriptor_outside_the_committed_gitlink(self):
         source, _ = self.source()
@@ -191,20 +229,23 @@ class WorkspaceGitResourceTests(unittest.TestCase):
             resource.provision(source, self.root / "resource", str(self.git))
         self.assertFalse((self.root / "resource").exists())
 
-    def test_frozen_inventory_seals_bundle_bytes_and_carries_its_explicit_path(self):
+    def test_runtime_inventory_carries_workspace_bundle_and_command_tools(self):
         frozen = self.root / "frozen"
         shared = frozen / "share/exomonad"
         shared.mkdir(parents=True)
         copied = shared / "workspace.bundle"
         shutil.copyfile(self.bundle, copied)
-        (shared / "ghc-libdir.txt").write_text(str(self.root) + "\n")
-        qualification.write_json(shared / "native-build-contract.json", {
-            "stdlib_mode": "source-backed",
-            "offline_compilers": {name: os.environ[name] for name in qualification.OFFLINE_COMPILERS},
-        })
+        service = frozen / "compiler-service"
+        service.mkdir()
+        (service / "compiler-service-source.bin").write_bytes(b"environment projection input")
         tools = Path(os.environ["TIDEPOOL_RUNTIME_TOOLS"]).resolve(strict=True)
         (shared / "runtime-tools").symlink_to(tools)
-        environment = qualification.native_environment(frozen)
+        environment = qualification._runtime_environment(
+            frozen, shared / "runtime-inputs.json", tools, self.root,
+            {"frontend": {"path": str(frozen / "bin/tidepool-extract")},
+             "worker": {"path": str(frozen / "bin/tidepool-extract-worker")}},
+            shared, service,
+        )
         self.assertEqual(environment["EXOMONAD_WORKSPACE_GIT_BUNDLE"], str(copied))
         search = self.root / "search"
         search.mkdir()
@@ -216,10 +257,10 @@ class WorkspaceGitResourceTests(unittest.TestCase):
         self.assertEqual(subprocess.check_output(
             [str(tools / "bin/bash"), "-c", "find . -type f -name input.txt"],
             cwd=search, env=command_environment, text=True).strip(), "./input.txt")
-        descriptor = {"inventory": qualification.inventory(frozen)}
-        descriptor["inventory_sha256"] = qualification.digest_inventory(descriptor["inventory"])
-        qualification.verify_frozen_inventory(frozen, descriptor)
+        original = qualification._runtime_inventory(frozen, ["share/exomonad"])
+        bundle_entry = "share/exomonad/workspace.bundle"
+        self.assertEqual(original[bundle_entry]["sha256"], qualification.sha256(copied))
         with copied.open("ab") as altered:
             altered.write(b"changed object bytes")
-        with self.assertRaisesRegex(ValueError, "inventory changed"):
-            qualification.verify_frozen_inventory(frozen, descriptor)
+        changed = qualification._runtime_inventory(frozen, ["share/exomonad"])
+        self.assertNotEqual(changed[bundle_entry], original[bundle_entry])

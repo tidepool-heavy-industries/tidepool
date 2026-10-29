@@ -96,6 +96,12 @@ export_file(name = "source_snapshot_driver", src = "source_snapshot.py", visibil
 export_file(name = "workspace_gitlink", src = "//:workspace_gitlink", visibility = ["PUBLIC"])
 export_file(name = "workspace_git_bundle", src = "toolchains//:workspace_git_resource[workspace_bundle]", visibility = ["PUBLIC"])
 
+filegroup(
+    name = "workspace_authored_tree",
+    srcs = {"": "toolchains//:workspace_git_resource[authored]"},
+    visibility = ["PUBLIC"],
+)
+
 native_source_snapshot(
     name = "native_qualification_sources",
     trees = NATIVE_QUALIFICATION_TREES,

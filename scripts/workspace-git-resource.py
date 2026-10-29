@@ -57,22 +57,25 @@ def selected_source_paths(source: Path, git: str) -> tuple[str, ...]:
     return _source_paths(repository, record["revision"], git)
 
 
-def _source_paths(repository: Path, revision: str, git: str) -> tuple[str, ...]:
+def _authored_entries(repository: Path, revision: str, git: str) -> dict[str, int]:
     tree = subprocess.check_output([git, "-C", str(repository), "ls-tree", "-rz", revision],
                                    env=git_environment())
-    selected = []
+    selected = {}
     for entry in tree.split(b"\0"):
         if not entry:
             continue
         header, encoded_path = entry.split(b"\t", 1)
         relative = encoded_path.decode("utf-8")
-        if Path(relative).suffix not in PROJECTED_SOURCE_SUFFIXES:
-            continue
         mode, kind, _ = header.decode("ascii").split(" ")
         if mode not in {"100644", "100755"} or kind != "blob":
             raise ValueError(f"workspace source is not an ordinary committed file: {relative}")
-        selected.append(relative)
-    return tuple(sorted(selected))
+        selected[relative] = 0o755 if mode == "100755" else 0o644
+    return dict(sorted(selected.items()))
+
+
+def _source_paths(repository: Path, revision: str, git: str) -> tuple[str, ...]:
+    return tuple(relative for relative in _authored_entries(repository, revision, git)
+                 if Path(relative).suffix in PROJECTED_SOURCE_SUFFIXES)
 
 
 def provision(source: Path, output: Path, git: str) -> str:
@@ -96,12 +99,13 @@ def provision(source: Path, output: Path, git: str) -> str:
                 f"workspace skill publication differs from its authored template: {relative}; "
                 "publish the template and record its reviewed workspace commit"
             )
-    projected = {
+    entries = _authored_entries(repository, revision, git)
+    authored = {
         relative: subprocess.check_output(
             [git, "-C", str(repository), "show", f"{revision}:{relative}"],
             env=environment,
         )
-        for relative in _source_paths(repository, revision, git)
+        for relative in entries
     }
     tree = run(repository, "rev-parse", revision + "^{tree}")
     output.mkdir()
@@ -122,10 +126,15 @@ def provision(source: Path, output: Path, git: str) -> str:
             raise ValueError("workspace bundle does not advertise its exact recorded commit")
         run(isolated, "bundle", "verify", str(output / "workspace.bundle"))
     # Publish only the declared original bytes, never the mutable checkout.
-    for relative, original in projected.items():
-        destination = output / "source" / relative
+    for relative, original in authored.items():
+        destination = output / "authored" / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(original)
+        destination.chmod(entries[relative])
+        if Path(relative).suffix in PROJECTED_SOURCE_SUFFIXES:
+            destination = output / "source" / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(original)
     (output / "workspace-gitlink.json").write_bytes(descriptor.read_bytes())
     return revision
 

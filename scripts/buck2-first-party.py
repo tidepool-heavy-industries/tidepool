@@ -514,6 +514,9 @@ def register_test_fixture(included, external_labels):
         # Hex encoding is injective even when filenames differ only by punctuation.
         name = "haskell_test_fixture_" + source.encode().hex()
         label = "//" + owner + ":" + name
+    elif relative.startswith(".exomonad/workspace/"):
+        source = relative.removeprefix(".exomonad/workspace/")
+        label = "toolchains//:workspace_git_resource[source_" + source.replace("/", "_").replace(".", "_").replace("-", "_") + "]"
     elif relative.startswith("exomonad/examples/workspace/.exomonad/"):
         source = relative.removeprefix("exomonad/examples/workspace/.exomonad/")
         label = "//exomonad/examples/workspace:authored_haskell_" + source.replace("/", "_").replace(".", "_").replace("-", "_")
@@ -751,6 +754,11 @@ def source_inputs(package, target, features=(), test_target=False):
             if not included.is_relative_to(ROOT):
                 raise SystemExit(f"compile-time input outside repository {included} from {source}")
             repo_relative = included.relative_to(ROOT).as_posix()
+            if repo_relative.startswith(".exomonad/workspace/"):
+                workspace_relative = repo_relative.removeprefix(".exomonad/workspace/")
+                label = "toolchains//:workspace_git_resource[source_" + workspace_relative.replace("/", "_").replace(".", "_").replace("-", "_") + "]"
+                external[label] = repo_relative
+                continue
             if test_target and (
                 repo_relative.startswith("exomonad/examples/workspace/.exomonad/")
                 or repo_relative in {
@@ -758,7 +766,7 @@ def source_inputs(package, target, features=(), test_target=False):
                     "exomonad/examples/workspace/flake.lock",
                 }
             ):
-                external["//exomonad/examples/workspace:facade_test_sources"] = "exomonad/examples/workspace"
+                external["//exomonad/examples/workspace:facade_scaffold_sources"] = "exomonad/examples/workspace"
                 continue
             if repo_relative in LIBRARY_TEST_FIXTURES.get((package["name"], target["name"]), set()):
                 continue

@@ -19,6 +19,7 @@ filegroup(
     name = "facade_scaffold_sources",
     srcs = {source: source for source in glob([
         "flake.nix",
+        "flake.lock",
         ".exomonad/AgentSpec.hs",
         ".exomonad/WORKBENCH.md",
         ".exomonad/prompts/**/*",
@@ -44,16 +45,20 @@ filegroup(
     visibility = ["PUBLIC"],
 )
 
-# Directory inputs retain hidden and extensionless authored files. Filter through
-# the shared snapshot owner; Buck globs omit nested hidden paths.
+# Shared modules and recipes come from the exact recorded workspace commit.
+# Project scaffold files above retain their independent authored owner.
 filegroup(
     name = "authored_workspace_tree",
-    srcs = {source: source for source in ["flake.nix", "flake.lock", ".exomonad"]},
+    srcs = {
+        ".exomonad": "//build/rust:workspace_authored_tree",
+        "flake.nix": "flake.nix",
+        "flake.lock": "flake.lock",
+    },
 )
 
 filegroup(
     name = "authored_exomonad_tree",
-    srcs = {".exomonad": ".exomonad"},
+    srcs = {".exomonad": "//build/rust:workspace_authored_tree"},
 )
 
 native_source_snapshot(
@@ -117,7 +122,7 @@ sh_test(
 
 export_file(name = "authored_workspace_input_test_source", src = "test_authored_inputs.py")
 
-# Cabal component resources include authored source and adjacent runtime data.
+# Project-owned scaffold fixture exports.
 declare_authored_haskell_sources(glob([
     ".exomonad/**/*.hs",
     ".exomonad/**/*.hs-boot",
