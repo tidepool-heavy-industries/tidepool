@@ -272,9 +272,10 @@ backend provides no `unsafePerformIO` escape hatch to host operations.
 ## Try it
 
 You need **Linux, Nix, systemd user services/cgroup v2, Bubblewrap, and
-tmux**. Exomonad drives a pinned Tidepool fork of the Codex client as each
-agent's interface, so authenticate that client before model work. For Jev,
-set `TYPESAFE_API_KEY` before launching.
+tmux**. Configure the workspace's model provider credentials before model work;
+the [getting-started guide](exomonad/docs/getting-started.md) describes the
+embedded browser interface and authentication. For Jev, set `TYPESAFE_API_KEY`
+before launching.
 
 ```bash
 git clone --recurse-submodules https://github.com/tidepool-heavy-industries/tidepool.git
@@ -285,8 +286,8 @@ just exomonad-build
 ```
 
 Nix supplies the pinned toolchains and source bytes; native Buck actions build
-the project bundle. Freeze and qualify that bundle through the
-[package guide](build/package/README.md) before launching. Stock `codex` remains
+the local runtime described in the [package guide](build/package/README.md).
+Fresh runs capture workspace source and compile it automatically. Stock `codex` remains
 separately installed, with authentication outside project artifacts.
 
 ### The binary cache
@@ -301,22 +302,20 @@ Before launching, configure the finite RAM and swap limits described in
 [getting started](exomonad/docs/getting-started.md). Exomonad defaults to
 `swarm.slice` and checks placement before running payloads.
 
-From the Tidepool checkout, use the frozen bundle's final path and descriptor.
-Each operation receives its own absolute report path:
+From the Tidepool checkout, use the local runtime entrypoint:
 
 ```bash
-DESCRIPTOR="$FINAL_BUNDLE/share/exomonad/qualification.json"
-just exomonad-run "$DESCRIPTOR" "$NEW_REPORT" new /path/to/repository
-just exomonad-run "$DESCRIPTOR" "$CHECK_REPORT" check --workspace /path/to/repository
-just exomonad-init "$DESCRIPTOR" "$INIT_REPORT" --workspace /path/to/repository
+swarm-build just --set native_profile production exomonad-run new /path/to/repository
+swarm-build just --set native_profile production exomonad-run check --workspace /path/to/repository
+swarm-build just --set native_profile production exomonad-init --workspace /path/to/repository
 ```
 
 - `new` scaffolds a workspace package: configuration, the pinned
   [jev-dsl](https://github.com/inanna-malick/jev-dsl) operators, a starter
   agent spec, and the workspace skills.
-- `check` checks workspace customization without launching native workers or
-  providers.
-- `init` starts the host, compiler, and root agent's Codex TUI in tmux.
+- `check` compiles workspace customization without launching actors or providers.
+- `init` starts the host and compiler in tmux and exposes the configured root
+  conversation interface.
 
 Detach with `Ctrl-b d`, or use `--no-attach` and the printed connection
 information. Model and Jev calls use your accounts.

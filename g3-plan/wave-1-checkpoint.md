@@ -10,11 +10,21 @@ core itself is not yet qualified.
 
 Integration: `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`, branch
 `integration/g2-domain-runtime-20261023`, HEAD
-`6e07e19a9f01d1bf4ce6c30ea057cb5c564b5648` (code before this documentation update).
+`d1a965e88589523d155ad5f123bb9cf785816f67` (code before this documentation update).
 The user approved source-only local delivery: delete prepared catalog/workspace
 deployment, capture and automatically compile fresh runs, strictly reopen the same
-run, and defer portable frozen bundles. Implementation is underway outside this
-integration; no source-only joined or live pass is established. The accepted cleanup
+run, and defer portable frozen bundles. Source-only implementation is integrated:
+the production local runtime builds, and its published CLI entrypoint passes.
+The first entrypoint failure exposed Buck moving a path-bound compiler record;
+the owning action now has a fixed local output and cannot upload those records
+to a cross-checkout cache. Strict verification is unchanged. The first host test
+harness compile exposed stale test callers; their repairs are integrated but
+the selected sixteen controls have not yet executed. The actual Persona source
+check reached compiler admission and exposed the next production composition gap:
+the launcher uses direct/raw daemon endpoints, while the rooted declaration requires
+the existing owned service's acquisition and readiness association. Fresh source
+publication before workspace checking is repaired at d1a965e885. The owned service
+integration is in progress; no live workflow pass is established. The accepted cleanup
 candidates are integrated. Their source-specific checks remain distinct from hosted release
 acceptance. New cleanup expansion is stopped while the delivery blockers below
 are resolved.
@@ -30,7 +40,7 @@ are resolved.
 | Paired installed-program facts | Accepted 1c3defc765 + 9f339fd8d5 integrated as 4bc9fbdbb0 + c1a61ae15e | Runtime library/test compilation and three actual candidate controls pass; exact-case compiler declaration verified. Integrated consumer checks remain pending; no full zero-root or support graph-equivalence claim |
 | Named standing Tools output | Separate bounded reporting follow-up open | Generic Kernel failure still drops retained output; independent machine fencing is unchanged. No global output-preservation claim |
 | Earlier joined foundations | Fused start, C/D1 normal shutdown, realm reconciliation, canonical registry and OwnedCheckout | Their source-specific receipts below remain valid within scope; they do not qualify this HEAD or substitute for current hosted checks |
-| Source-only startup and retained run | Approved implementation underway; not joined at this checkpoint | Fresh capture/automatic compile, strict reopen, declaration after final run/bin copies and full run-owned assets/tools/Nix closure remain unqualified; preserve runtime Originals and separate service epoch roots |
+| Source-only startup and retained run | Integrated through d1a965e885 | Production local runtime builds; actual published-wrapper control passed 1/1 at 9590b580cc. Fresh capture/strict reopen and final-path run input retention are implemented. Selected host controls await execution after test-caller repairs. Actual source check refuses a direct endpoint without rooted service association; owned service launch/stop integration is in progress. Persona launch/restart remains unqualified |
 | Local core qualification | Not accepted | Same-SHA local CLI/core histories, scoped joined audit and actual Persona DeepSeek Flash/high coding run with memory/helper/shell/reload/restart required; portable frozen bundle deferred |
 
 The [joined cleanup evidence](/srv/swarm/evidence/inanna/g3-three-cleanups-joined-20261028)
@@ -46,6 +56,12 @@ and [paired-facts candidate evidence](/srv/swarm/evidence/inanna/g3-paired-progr
 remain separate from the integration run.
 
 ## Immediate delivery questions
+
+The current first gate is the rooted compiler service: reuse its existing finite
+owner for `check`, and extend that same owner with a persistent mode for the run.
+Keep host restart independent. Orderly stop must observe host lease release and
+actual compiler worker/socket retirement plus source settlement before closing
+tmux. Raw daemon fallback and observation-only authority are not supported repairs.
 
 1. Why do both fresh dc935 host smokes overflow the native Rust stack during
    initial-generation World completion? Both cores identify the same instruction

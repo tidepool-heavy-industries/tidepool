@@ -321,11 +321,11 @@ atomic configuration switch. A failed preparation preserves the prior config
 and retains its partial roots and evidence for inspection.
 
 Previous generations stay rooted by default. Before explicitly retiring one,
-inspect its recorded paths against active Buck configurations, frozen bundles
+inspect its recorded paths against active Buck configurations, retained runs
 and live processes. Do not delete the generation directory or its root links
 while any consumer still needs them. Configuring a new generation does not
 retire old roots, and checkout roots do not replace the independent retention
-owned by a frozen native bundle's qualification descriptor. `nix build --no-link`
+owned by each run's runtime-input record. `nix build --no-link`
 provides no durable retention and is not the checkout preparation workflow.
 The pinned Buck CLI is a selected, rooted output alongside the action tools.
 `scripts/buck2-run.sh` verifies the published generation, checkout and user,
