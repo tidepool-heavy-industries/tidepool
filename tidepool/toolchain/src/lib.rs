@@ -254,6 +254,16 @@ pub fn extract_module_name(source: &str) -> Option<String> {
 /// Pure worker inspection wire values and decoding; no runtime authority.
 pub use tidepool_extract_report::inspection;
 
+impl From<owned_input_arena::ArenaError> for CompileError {
+    fn from(error: owned_input_arena::ArenaError) -> Self {
+        match error {
+            owned_input_arena::ArenaError::Io(error)
+            | owned_input_arena::ArenaError::EndpointUnavailable(error) => Self::Io(error),
+            error => Self::ExtractFailed(format!("immutable compiler inputs: {error}")),
+        }
+    }
+}
+
 impl From<inspection::InspectionDecodeError> for CompileError {
     fn from(error: inspection::InspectionDecodeError) -> Self {
         Self::ExtractFailed(error.to_string())

@@ -2698,14 +2698,17 @@ tidepool_buildscript_run(
                 )
                 if world_target == "toolchain_world_reference_history_test":
                     world_inputs.env["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"] = "0"
+                world_cases = [world_case]
+                if world_target == "toolchain_world_value_type_history_test":
+                    world_cases.append("compiler_world::answer_tests::genuine_world_type_transport_preserves_descriptor_exhaustion")
                 rules.append("\n".join([
                     "tidepool_rust_test_cases(",
                     f'    name = {json.dumps(world_target)},',
                     f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                    "    exact_tests = [" + json.dumps(world_case) + "],",
-                    "    expected_count = 1,", "    ignored = True,",
+                    "    exact_tests = [" + ", ".join(map(json.dumps, world_cases)) + "],",
+                    f"    expected_count = {len(world_cases)},", "    ignored = True,",
                     "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 1260000,",
-                    "    case_compiler_modes = {" + json.dumps(world_case) + ': "owned-resident"},',
+                    "    case_compiler_modes = {" + ", ".join(json.dumps(case) + ': "owned-resident"' for case in world_cases) + "},",
                     runtime_arguments(world_inputs),
                     '    visibility = ["PUBLIC"],', ")", "",
                 ]))

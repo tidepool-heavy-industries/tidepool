@@ -1122,13 +1122,13 @@ tidepool_rust_test_cases(
 tidepool_rust_test_cases(
     name = "toolchain_world_value_type_history_test",
     binary = ":tidepool_toolchain_unit_tests_binary",
-    exact_tests = ["compiler_world::answer_tests::genuine_world_type_transport_matches_cold_dependency_census"],
-    expected_count = 1,
+    exact_tests = ["compiler_world::answer_tests::genuine_world_type_transport_matches_cold_dependency_census", "compiler_world::answer_tests::genuine_world_type_transport_preserves_descriptor_exhaustion"],
+    expected_count = 2,
     ignored = True,
     jobs = 1,
     timeout = 600,
     test_rule_timeout_ms = 1260000,
-    case_compiler_modes = {"compiler_world::answer_tests::genuine_world_type_transport_matches_cold_dependency_census": "owned-resident"},
+    case_compiler_modes = {"compiler_world::answer_tests::genuine_world_type_transport_matches_cold_dependency_census": "owned-resident", "compiler_world::answer_tests::genuine_world_type_transport_preserves_descriptor_exhaustion": "owned-resident"},
     env = {
         "TIDEPOOL_KEEP_TEST_LOGS": "1",
     },

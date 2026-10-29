@@ -8845,16 +8845,21 @@ impl RetainedArtifactRow {
                 total.checked_add(bytes.len() as u64)
             })
             .ok_or_else(|| failure("checked value row size overflow"))?;
-        let mut builder =
-            crate::owned_input_arena::OwnedInputArenaBuilder::new(length).map_err(failure)?;
+        let mut builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(length)
+            .map_err(CompileError::from)?;
         let pending = payloads
             .into_iter()
-            .map(|(kind, bytes)| Ok((kind, builder.append(bytes).map_err(failure)?)))
+            .map(|(kind, bytes)| Ok((kind, builder.append(bytes).map_err(CompileError::from)?)))
             .collect::<Result<Vec<_>, CompileError>>()?;
-        let arena = builder.finish().map_err(failure)?;
+        let arena = builder.finish().map_err(CompileError::from)?;
         let owned_inputs = pending
             .into_iter()
-            .map(|(kind, pending)| Ok((kind, arena.issue_slice(pending).map_err(failure)?)))
+            .map(|(kind, pending)| {
+                Ok((
+                    kind,
+                    arena.issue_slice(pending).map_err(CompileError::from)?,
+                ))
+            })
             .collect::<Result<BTreeMap<_, _>, CompileError>>()?;
         let row = RetainedArtifactRow {
             value_custody,
@@ -15486,13 +15491,9 @@ fn materialization_failure(error: recovery_artifacts::RecoveryArtifactError) -> 
                 crate::certified_products::CertificationError::InputDecision { owner, reason },
             )
         }
-        recovery_artifacts::RecoveryArtifactError::Io(error)
-        | recovery_artifacts::RecoveryArtifactError::Unreadable { error, .. }
-            if error.kind() == std::io::ErrorKind::Interrupted =>
-        {
-            CompileError::Io(error)
-        }
-        error @ recovery_artifacts::RecoveryArtifactError::CompletedSourceEvidence { .. } => {
+        recovery_artifacts::RecoveryArtifactError::Io(error) => CompileError::Io(error),
+        error @ (recovery_artifacts::RecoveryArtifactError::Unreadable { .. }
+        | recovery_artifacts::RecoveryArtifactError::CompletedSourceEvidence { .. }) => {
             compiler_evidence_failure(
                 crate::certified_products::CertificationError::CapturedModulePayload(error),
             )
@@ -16468,7 +16469,7 @@ impl ExactDeclarationContext {
                     &mut validation,
                     MaterializationMode::Durable,
                 )
-                .map_err(failure)
+                .map_err(materialization_failure)
             })
             .collect()
     }
@@ -18065,7 +18066,7 @@ impl ExactDeclarationContext {
         let mut arena_builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(
             tidepool_repr::execution_schema::InventoryDecodeLimits::default().max_bytes as u64,
         )
-        .map_err(failure)?;
+        .map_err(CompileError::from)?;
         let mut pending_inputs = BTreeMap::new();
         let mut validation = PackageInterfaceValidation::default();
         let mut package_rows = parents
@@ -18116,7 +18117,7 @@ impl ExactDeclarationContext {
             for (kind, bytes) in original_inputs::entry_payloads(entry) {
                 pending_inputs.insert(
                     (entry.descriptor.id, kind),
-                    arena_builder.append(bytes).map_err(failure)?,
+                    arena_builder.append(bytes).map_err(CompileError::from)?,
                 );
             }
         }
@@ -18251,22 +18252,30 @@ impl ExactDeclarationContext {
                         if !graph_transports.contains_key(&graph.digest()) {
                             pending_graphs.insert(
                                 graph.digest(),
-                                arena_builder.append(graph.bytes()).map_err(failure)?,
+                                arena_builder
+                                    .append(graph.bytes())
+                                    .map_err(CompileError::from)?,
                             );
                         }
                     }
                 }
             }
         }
-        let arena = arena_builder.finish().map_err(failure)?;
+        let arena = arena_builder.finish().map_err(CompileError::from)?;
         for ((id, kind), pending) in pending_inputs {
             rows.get_mut(&id)
                 .expect("new materialization row")
                 .owned_inputs
-                .insert(kind, arena.issue_slice(pending).map_err(failure)?);
+                .insert(
+                    kind,
+                    arena.issue_slice(pending).map_err(CompileError::from)?,
+                );
         }
         for (digest, pending) in pending_graphs {
-            graph_transports.insert(digest, arena.issue_slice(pending).map_err(failure)?);
+            graph_transports.insert(
+                digest,
+                arena.issue_slice(pending).map_err(CompileError::from)?,
+            );
         }
         let work = validation.work();
         tracing::info!(target: "tidepool_toolchain::artifacts", phase = "exact_immutable_materialization",
@@ -28532,6 +28541,154 @@ mod tests {
         }
         drop(second_packet);
         assert!(second_paths.iter().all(|(path, _)| !path.exists()));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn retained_materialization_preserves_descriptor_exhaustion() {
+        const CHILD: &str = "TIDEPOOL_RETAINED_ARENA_FD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "declaration_context::tests::retained_materialization_preserves_descriptor_exhaustion", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (context, _) = metadata_fixture();
+        let scaffold = ProtectedScaffoldRequirements::default();
+        let inputs = ExactRequestInputs::issue(
+            context.clone(),
+            scaffold.clone(),
+            None,
+            scaffold.compiler_inputs(&context, None).unwrap(),
+        );
+        let lowered = NativeCompilerTransport::lower(inputs).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut directory = tempfile::tempdir_in(root.path()).unwrap();
+        // The writer receives ownership, but cleanup waits until descriptors are restored.
+        directory.disable_cleanup(true);
+        let high_fd = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .max()
+            .unwrap();
+        let mut old = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the pointer names initialized storage for this process's rlimit.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) }, 0);
+        let limited = libc::rlimit {
+            rlim_cur: old.rlim_cur.min(high_fd + 32),
+            rlim_max: old.rlim_max,
+        };
+        let mut fillers = Vec::with_capacity(limited.rlim_cur as usize);
+        // SAFETY: only this isolated child lowers its soft limit; the hard limit is unchanged.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limited) }, 0);
+        let exhausted = loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(file) => fillers.push(file),
+                Err(error) => break error,
+            }
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            context.materialize_retained_artifacts(
+                lowered.inputs.compiler().artifacts(),
+                &lowered.metadata,
+                vec![],
+                directory,
+                &RequestInputTransport::OwnedArena,
+            )
+        }));
+        // SAFETY: restore the previously observed soft limit before assertions or cleanup.
+        let restored = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) };
+        drop(fillers);
+        assert_eq!(restored, 0);
+        assert_eq!(exhausted.raw_os_error(), Some(libc::EMFILE));
+        let error = match result.unwrap() {
+            Err(error) => error,
+            Ok(_) => panic!("retained materialization accepted exhausted descriptors"),
+        };
+        assert!(
+            matches!(&error, CompileError::Io(source) if source.raw_os_error() == Some(libc::EMFILE))
+        );
+        let envelope = crate::failclass::classify_compile(&error);
+        assert_eq!(
+            (envelope.class, envelope.phase),
+            (
+                crate::failclass::FailureClass::Infra,
+                crate::failclass::Phase::Compile
+            )
+        );
+        assert_eq!(
+            envelope.cause,
+            Some(crate::failclass::CompileFailureCause::Io)
+        );
+        context
+            .materialize_retained_artifacts(
+                lowered.inputs.compiler().artifacts(),
+                &lowered.metadata,
+                vec![],
+                tempfile::tempdir_in(root.path()).unwrap(),
+                &RequestInputTransport::OwnedArena,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn recovery_materialization_preserves_path_and_io_source() {
+        use crate::failclass::{
+            classify_compile, CompileFailureCause, CompilerEvidenceFailure, EvidenceReadCause,
+            FailureClass, Phase,
+        };
+        use crate::recovery_artifacts::RecoveryArtifactError;
+        let error = materialization_failure(RecoveryArtifactError::Io(
+            std::io::Error::from_raw_os_error(libc::EMFILE),
+        ));
+        assert!(
+            matches!(&error, CompileError::Io(source) if source.raw_os_error() == Some(libc::EMFILE))
+        );
+        assert_eq!(
+            classify_compile(&error).cause,
+            Some(CompileFailureCause::Io)
+        );
+        let path = PathBuf::from("/retained/module.hi");
+        let error = materialization_failure(RecoveryArtifactError::Unreadable {
+            path: path.clone(),
+            error: std::io::Error::from_raw_os_error(libc::EMFILE),
+        });
+        assert!(
+            matches!(&error, CompileError::CompilerEvidence(error) if matches!(error.as_ref(), crate::certified_products::CertificationError::CapturedModulePayload(RecoveryArtifactError::Unreadable { path: retained, error }) if retained == &path && error.raw_os_error() == Some(libc::EMFILE)))
+        );
+        let envelope = classify_compile(&error);
+        assert_eq!(
+            (envelope.class, envelope.phase),
+            (FailureClass::Infra, Phase::Compile)
+        );
+        assert_eq!(
+            envelope.cause,
+            Some(CompileFailureCause::CompilerEvidence {
+                failure: CompilerEvidenceFailure::Read {
+                    path: path.clone(),
+                    failure: EvidenceReadCause::Unreadable
+                }
+            })
+        );
+        assert_eq!(
+            classify_compile(&materialization_failure(
+                RecoveryArtifactError::DigestMismatch(path)
+            ))
+            .class,
+            FailureClass::VersionSkew
+        );
     }
 
     #[test]

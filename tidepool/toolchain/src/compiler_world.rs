@@ -4094,7 +4094,7 @@ fn materialize_primary_type_row<BS: fvm_ipld_blockstore::Blockstore>(
         .ok_or_else(|| binding_capture_refusal(estimate, *remaining_raw))?;
     let root = directory.join(format!("primary-{ordinal}"));
     let mut builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(capture_allowance()?)
-        .map_err(|e| source_failure(e.to_string()))?;
+        .map_err(CompileError::from)?;
     let mut pending = Vec::new();
     for (kind, bytes) in crate::declaration_context::original_inputs::entry_payloads(entry) {
         if matches!(kind, K::Native | K::Census | K::Graph) {
@@ -4106,22 +4106,13 @@ fn materialize_primary_type_row<BS: fvm_ipld_blockstore::Blockstore>(
         *remaining_raw = remaining_raw
             .checked_sub(bytes.len() as u64)
             .ok_or_else(source_size_failure)?;
-        pending.push((
-            kind,
-            builder
-                .append(bytes)
-                .map_err(|e| source_failure(e.to_string()))?,
-        ));
+        pending.push((kind, builder.append(bytes).map_err(CompileError::from)?));
     }
-    let arena = builder
-        .finish()
-        .map_err(|e| source_failure(e.to_string()))?;
+    let arena = builder.finish().map_err(CompileError::from)?;
     let parts = pending
         .into_iter()
         .map(|(kind, pending)| {
-            let transport = arena
-                .issue_slice(pending)
-                .map_err(|e| source_failure(e.to_string()))?;
+            let transport = arena.issue_slice(pending).map_err(CompileError::from)?;
             Ok(OriginalInputPart {
                 kind,
                 path: root.join(kind.wire_tag()),
@@ -9916,6 +9907,161 @@ mod answer_tests {
         let fields = answer_array(&packet, 4).unwrap();
         assert_eq!(answer_text(&fields[0]).unwrap(), "TPCWVALUETYPEFIXTURE1");
         assert_eq!(answer_array(&fields[2], 7).unwrap().len(), 7);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires declared compiler; genuine World TYPE inputs before descriptor exhaustion"]
+    fn genuine_world_type_transport_preserves_descriptor_exhaustion() {
+        const CHILD: &str = "TIDEPOOL_WORLD_ARENA_FD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "compiler_world::answer_tests::genuine_world_type_transport_preserves_descriptor_exhaustion", "--ignored", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        use crate::artifact_inventory::{
+            ArtifactInventory, ArtifactPayload, CompilerInputProjection,
+        };
+        let (value, _) =
+            crate::artifacts::test_support::prepare_checked_value_dependency_pair_fixture(601, 602);
+        let producer = value.world_issuer().0;
+        let entries = value
+            .type_product()
+            .dependencies()
+            .values()
+            .filter(|row| matches!(row.entry().payload, ArtifactPayload::Canonical(_)))
+            .map(|row| row.entry().clone())
+            .collect::<Vec<_>>();
+        assert!(
+            !entries.is_empty(),
+            "actual checked value must retain canonical TYPE dependencies"
+        );
+        let inventory = ArtifactInventory::default();
+        let view = inventory
+            .admit_shared(&inventory.empty_view(), entries.clone())
+            .unwrap();
+        let context = ExactDeclarationContext::from_authenticated_interfaces(
+            producer,
+            &view,
+            CompilerInputProjection::from_issued_entries(&entries).unwrap(),
+        )
+        .unwrap();
+        let selected = context
+            .compiler_source_support()
+            .compiler_primary_inputs()
+            .next()
+            .unwrap()
+            .unwrap();
+        let directory = crate::artifacts::test_support::compiler_input_directory().unwrap();
+        let store = fvm_ipld_blockstore::MemoryBlockstore::new();
+        let mut materializer = Materializer::new(&store);
+        let new_rows = || WorldColdRows {
+            producer,
+            files: BTreeMap::new(),
+            images: BTreeMap::new(),
+            rows: BTreeMap::new(),
+            arenas: Default::default(),
+            diagnostics: None,
+        };
+        let mut rows = new_rows();
+        let mut remaining = capture_allowance().unwrap();
+        // Establish that this issued input reaches the real successful writer.
+        materialize_primary_type_row(
+            &selected,
+            &producer,
+            directory.path(),
+            0,
+            &mut rows,
+            &mut materializer,
+            &mut remaining,
+        )
+        .unwrap();
+        let mut old = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the pointer names initialized storage for this process's rlimit.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) }, 0);
+        for free_descriptors in [0, 1] {
+            let high_fd = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .map(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+                })
+                .max()
+                .unwrap();
+            let limited = libc::rlimit {
+                rlim_cur: old.rlim_cur.min(high_fd + 32),
+                rlim_max: old.rlim_max,
+            };
+            let mut fillers = Vec::with_capacity(limited.rlim_cur as usize);
+            let mut rows = new_rows();
+            let mut remaining = capture_allowance().unwrap();
+            // SAFETY: only this isolated child lowers its soft limit; the hard limit is unchanged.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limited) }, 0);
+            let exhausted = loop {
+                match std::fs::File::open("/dev/null") {
+                    Ok(file) => fillers.push(file),
+                    Err(error) => break error,
+                }
+            };
+            // Zero free descriptors refuses memfd_create; one permits creation and
+            // append/sealing, then refuses the mandatory /proc endpoint reopen.
+            for _ in 0..free_descriptors {
+                drop(fillers.pop());
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                materialize_primary_type_row(
+                    &selected,
+                    &producer,
+                    directory.path(),
+                    1,
+                    &mut rows,
+                    &mut materializer,
+                    &mut remaining,
+                )
+            }));
+            // SAFETY: restore before assertions and before fixtures or directories are released.
+            let restored = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) };
+            drop(fillers);
+            assert_eq!(restored, 0);
+            assert_eq!(exhausted.raw_os_error(), Some(libc::EMFILE));
+            let error = result.unwrap().unwrap_err();
+            assert!(
+                matches!(&error, CompileError::Io(source) if source.raw_os_error() == Some(libc::EMFILE)),
+                "free descriptors: {free_descriptors}, {error:?}"
+            );
+            let envelope = crate::failclass::classify_compile(&error);
+            assert_eq!(
+                (envelope.class, envelope.phase),
+                (
+                    crate::failclass::FailureClass::Infra,
+                    crate::failclass::Phase::Compile
+                )
+            );
+            assert_eq!(
+                envelope.cause,
+                Some(crate::failclass::CompileFailureCause::Io)
+            );
+        }
+        materialize_primary_type_row(
+            &selected,
+            &producer,
+            directory.path(),
+            2,
+            &mut new_rows(),
+            &mut materializer,
+            &mut capture_allowance().unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]

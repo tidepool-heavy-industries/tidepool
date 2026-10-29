@@ -190,6 +190,9 @@ pub enum CompilerTransactionPublicationFailure {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CompilerEvidenceFailure {
     Interrupted,
+    Io {
+        raw_os_error: Option<i32>,
+    },
     MissingRetainedCustody {
         artifact: crate::artifact_inventory::ArtifactId,
     },
@@ -249,6 +252,17 @@ impl From<&crate::certified_products::CertificationError> for CompilerEvidenceFa
         use tidepool_repr::execution_schema::ParseError;
         match error {
             CertificationError::Interrupted(_) => Self::Interrupted,
+            CertificationError::CapturedModulePayload(RecoveryArtifactError::Io(error)) => {
+                Self::Io {
+                    raw_os_error: error.raw_os_error(),
+                }
+            }
+            CertificationError::OriginalClosure(error) => match error.as_ref() {
+                CompileError::Io(error) => Self::Io {
+                    raw_os_error: error.raw_os_error(),
+                },
+                _ => Self::Contract,
+            },
             CertificationError::MissingRetainedCustody { artifact }
             | CertificationError::CapturedModulePayload(
                 RecoveryArtifactError::MissingRetainedCustody { artifact },
@@ -811,6 +825,87 @@ mod tests {
         assert_eq!(completed.output.stdout, b"completed compiler response");
         assert_eq!(completed.output.stderr, b"retained compiler diagnostics");
         assert_eq!(completed.elapsed, std::time::Duration::from_millis(17));
+    }
+
+    #[test]
+    fn arena_conversion_preserves_io_and_keeps_contract_refusals_strict() {
+        use crate::owned_input_arena::ArenaError;
+        for original in [
+            ArenaError::Io(std::io::Error::from_raw_os_error(libc::EMFILE)),
+            ArenaError::EndpointUnavailable(std::io::Error::from_raw_os_error(libc::EMFILE)),
+        ] {
+            let error = CompileError::from(original);
+            assert!(
+                matches!(&error, CompileError::Io(source) if source.raw_os_error() == Some(libc::EMFILE))
+            );
+            let envelope = classify_compile(&error);
+            assert_eq!(
+                (envelope.class, envelope.phase),
+                (FailureClass::Infra, Phase::Compile)
+            );
+            assert_eq!(envelope.cause, Some(CompileFailureCause::Io));
+        }
+        for original in [
+            ArenaError::UnsupportedPlatform,
+            ArenaError::InvalidLimit,
+            ArenaError::EmptyPart,
+            ArenaError::RangeOverflow,
+            ArenaError::RangeOutsideArena,
+            ArenaError::WrongGeneration,
+            ArenaError::ExtentChanged,
+            ArenaError::IncompleteWrite,
+        ] {
+            let error = CompileError::from(original);
+            assert!(matches!(&error, CompileError::ExtractFailed(_)));
+            let envelope = classify_compile(&error);
+            assert_eq!(envelope.class, FailureClass::VersionSkew);
+            assert_eq!(envelope.cause, Some(CompileFailureCause::ExtractorContract));
+        }
+    }
+
+    #[test]
+    fn nested_compiler_evidence_io_retains_errno_without_weakening_contracts() {
+        use crate::certified_products::CertificationError;
+        use crate::recovery_artifacts::RecoveryArtifactError;
+        for original in [
+            CertificationError::CapturedModulePayload(RecoveryArtifactError::Io(
+                std::io::Error::from_raw_os_error(libc::EMFILE),
+            )),
+            CertificationError::OriginalClosure(Box::new(CompileError::Io(
+                std::io::Error::from_raw_os_error(libc::EMFILE),
+            ))),
+        ] {
+            let error = CompileError::CompilerEvidence(Box::new(original));
+            let envelope = classify_compile(&error);
+            assert_eq!(
+                (envelope.class, envelope.phase),
+                (FailureClass::Infra, Phase::Compile)
+            );
+            let cause = CompileFailureCause::CompilerEvidence {
+                failure: CompilerEvidenceFailure::Io {
+                    raw_os_error: Some(libc::EMFILE),
+                },
+            };
+            assert_eq!(envelope.cause, Some(cause.clone()));
+            assert_eq!(
+                serde_json::from_value::<CompileFailureCause>(serde_json::to_value(cause).unwrap())
+                    .unwrap(),
+                envelope.cause.unwrap()
+            );
+        }
+        for original in [
+            CertificationError::CapturedModulePayload(RecoveryArtifactError::DigestMismatch(
+                PathBuf::from("/retained/interface"),
+            )),
+            CertificationError::OriginalClosure(Box::new(CompileError::ExtractFailed(
+                "original authority refused".into(),
+            ))),
+        ] {
+            assert_eq!(
+                classify_compile(&CompileError::CompilerEvidence(Box::new(original))).class,
+                FailureClass::VersionSkew
+            );
+        }
     }
 
     #[test]
