@@ -754,7 +754,9 @@ def source_inputs(package, target, features=(), test_target=False):
             if not included.is_relative_to(ROOT):
                 raise SystemExit(f"compile-time input outside repository {included} from {source}")
             repo_relative = included.relative_to(ROOT).as_posix()
-            if repo_relative.startswith(".exomonad/workspace/"):
+            if repo_relative.startswith(".exomonad/workspace/") and repo_relative not in external_labels:
+                if included.suffix not in {".hs", ".hs-boot"}:
+                    raise SystemExit(f"no declared canonical workspace input owner: {repo_relative}")
                 workspace_relative = repo_relative.removeprefix(".exomonad/workspace/")
                 label = "toolchains//:workspace_git_resource[source_" + workspace_relative.replace("/", "_").replace(".", "_").replace("-", "_") + "]"
                 external[label] = repo_relative

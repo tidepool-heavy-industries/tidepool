@@ -331,10 +331,14 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
     def test_canonical_workspace_inputs_keep_their_exact_owner_and_scaffold_overrides(self):
         relative = ".exomonad/workspace/Project/Work.hs"
         self.write(relative, "module Project.Work where\nvalue = 1\n")
+        skill = ".exomonad/workspace/skills/exomonad-agent-spec/SKILL.md"
+        for path in declared_generator_list("RUNTIME_SOURCE_PROJECTIONS")[("exomonad-host", "exomonad_host_unit_tests")]:
+            self.write(path, "canonical skill publication\n")
         self.write("exomonad/examples/workspace/flake.nix", "project-owned scaffold\n")
         self.write("exomonad/host/src/actor_host/tests.rs", '\n'.join([
             'const WORK: &str = include_str!("../../../../.exomonad/workspace/Project/Work.hs");',
             'const FLAKE: &str = include_str!("../../../examples/workspace/flake.nix");',
+            'const SKILL: &str = include_str!("../../../../.exomonad/workspace/skills/exomonad-agent-spec/SKILL.md");',
         ]))
         self.write("build/test-fixtures.json", json.dumps({
             "schema": 1, "kind": "haskell-test-fixtures", "files": [relative],
@@ -347,6 +351,8 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertEqual(sources["//exomonad/examples/workspace:facade_scaffold_sources"],
                          "exomonad/examples/workspace")
         self.assertNotIn("//exomonad/examples/workspace:facade_test_sources", sources)
+        self.assertEqual(sources["//:actor_skill_exomonad_agent_spec"], skill)
+        self.assertNotIn("toolchains//:workspace_git_resource[source_skills_exomonad_agent_spec_SKILL_md]", sources)
 
     def test_complete_fixture_projection_preserves_paths_and_owners(self):
         tree = ast.parse(GENERATOR.read_text())
