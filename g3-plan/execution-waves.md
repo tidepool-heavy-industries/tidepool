@@ -1,79 +1,102 @@
-# Delivery gates for the interactive core
+# Persona reliability and simplification wave
 
-Status: active work order, reconciled against code 6e07e19a9f and the approved source-only
-local-server direction. Compiler and stack failures remain unqualified.
-[README](README.md) owns the supported product; the
-[checkpoint](wave-1-checkpoint.md) binds claims to exact source and artifacts.
-Completion of refactors is not a forecast of delivery readiness.
+Status: implementation authorized at `822454f7bc` (production code `63ec26be0b`).
+[README](README.md) owns supported behavior; the
+[checkpoint](wave-1-checkpoint.md) records source, artifacts and executed results.
+Actual source-only startup passed, but Persona's coding task failed after 35 tool
+calls with compiler-input descriptor exhaustion. Startup is not delivery acceptance.
 
-## Work admission
+## Accepted boundaries
 
-Implement the approved prepared catalog/workspace deployment deletion through the
-existing source capture and run-launch owners, and close joined checks for accepted
-changes. Start no miscellaneous cleanup, broader compiler migration, lifecycle redesign or historical full matrix. A new
-repair needs a concrete failure of the supported core, an owning mechanism and a
-discriminating check. Independent source investigation may proceed alongside the
-current gate; implementation should not get ahead of its evidence.
+- Ordinary commands return job IDs without automatic `jobN` notebook bindings.
+  Explicit Haskell bindings remain available through typed job lookup.
+- After-tool pruning selects provider presentation. Canonical output, semantic
+  values and effect receipts stay in the existing result store; hidden Text
+  bindings and their compiler/publication work are deleted.
+- Explicit restart uses current operator commands and exact actor identity.
+  Cross-service proxy migration remains unsupported; stale selections and
+  uncertain operations are retained, never silently reset or replayed.
+- Fresh source capture, strict same-run reopening, memory, helpers, typed requests,
+  source reload, equal-surface ReplaceSpec and committed callbacks remain supported.
+  Prepared deployment, seamless stateful actor replacement and portable delivery
+  remain outside this local core.
 
-Do not remove helpers, typed requests, refresh, source reload, equal-surface
-ReplaceSpec or committed callbacks to obtain a pass. If evidence makes a support
-change materially simpler, present the cost and lost behavior to the user first.
-The approved replacement deletion remains. Portable frozen delivery is now deferred;
-runtime Originals, exact source identity and strict same-run reopen remain required.
+## Implementation owners
 
-## Ordered milestones
+Six isolated Sol worktrees implement the bounded changes. The coordinator owns
+integration and the live workflow; an Astra-high peer reviews exact candidates and
+joined production consumers. No worker edits another checkout or launches Persona.
 
-| Gate | Immediate work | Evidence required to advance |
+| Lane | Replacement and deletion contract | Discriminating acceptance |
 |---|---|---|
-| 0. Integrate the source-only contract | Delete prepared catalog/workspace deployment and migrate launch, capture/reopen, retained compiler declaration and actual consumers. Close accepted typed-startup/paired-facts joined checks. | Complete deletion census and affected consumer compilation; exact fresh-start/reopen/refusal controls under Task 3.3, source/artifact identity and cleanup. Candidate passes do not establish joined acceptance. |
-| 1. Establish actual local startup | Use fresh source capture and automatic compilation through the actual CLI/runtime/profile. Distinguish native poll-stack pressure from a test-only contract mismatch. Investigate the held phase-home refusal without assuming its carrier must merge. | Host reaches initialized interactive state with retained compiler, source, assets and tools, without a prepared deployment. Confirm first-World identity and actual scenario entry; rerun failed controls after the relevant repair. |
-| 2. Prove ordinary usefulness | On that integrated candidate, run successive notebook cells, a real file effect, and a helper that receives two typed requests, replies and finishes. | Expected values/effects, retained earlier results, next-cell progress and truthful shutdown evidence through production consumers. This milestone is usable-path evidence, not release acceptance. |
-| 3. Prove the supported boundaries | Run the scoped Task 3.2 histories: failed-cell nonpublication/evidence, cancellation, callback survival, reload/ReplaceSpec refusal, task loss, handler retirement and explicit same-run restart without uncertain replay. Complete the independent joined review. | Every required relationship maps to a real selector/run and exact receipt, including provider-visible output where supported. Retain missing coverage and unresolved failures explicitly. |
-| 4. Qualify local delivery | Run the final source-only CLI candidate and a bounded real Persona coding workflow with DeepSeek Flash/high, memory, shell/file work, typed helper completion, reload, same-run restart and cleanup. | One recorded source/profile/run-owned compiler/assets/tool closure and actual live-provider result; strict reopen and no uncertain replay. Portable frozen packaging is deferred; scripted or component tests alone do not qualify live delivery. |
+| Command IDs | Remove Haskell and Rust automatic retention, its protocol operation, special Job HOST carriers and orphaned bookkeeping. `lookupJob` / `tryLookupJob` use existing status authority. | Sync/timed/background commands, output/stdin/cancel, explicit binding, unknown and foreign handles; no automatic binding preparation. |
+| Result projection | Keep original receipt output and typed after-tool metadata. Validate exact hosted operation/item locators; represent unavailable references explicitly. Apply selection after canonical persistence. Delete hidden Text retention and orphaned actor carriers. | Real Store lookup returns the original after provider pruning; mismatch/unbound/failure/cancellation, multiple items and idempotent projection. |
+| TYPE backing | Carry accepted incoming physical TYPE rows through projection with exact issuer facts. Use existing physical-owner traversal and keyed row lookup; retain selected rows only. | Warm production host preparation/projection/use, cold reuse, producer-drop lifetime, crossed authority, multiple sources and existing bounded-work controls. |
+| Resource errors | One arena-to-compile conversion preserves I/O and errno. Repair related recovery-I/O adapters through the sole evidence classifier. | Real isolated-child descriptor exhaustion at arena creation and endpoint reopen; infrastructure classification, strict contract controls and preserved effect outcomes. |
+| Startup observation | Share init/restart observation of the exact issued Host pane plus existing run/generation status. Missing observation is not proof of death or cleanup. | Early host exit with Compiler alive, lost pane, stale status, readiness, timeout and incomplete ordered settlement. |
+| Qualification friction | Supply rooted public-check resources; reject configured checks with zero counted assertions; correct stale fixtures and actionable proxy guidance. | Actual public workspace checks, zero/positive/failing assertion histories, combined cleanup failure and existing same-service proxy controls. |
 
-Gate 1 must not be postponed until all component matrices are green. The approved
-local launch captures sources and compiles automatically; it must not require a
-prepared descriptor or portable bundle. Measure scratch growth and use the
-recorded local candidate. Preserve protected WIP. After code changes, requalify the
-actual source/runtime and fresh-run inputs; an existing durable run still reopens
-only its own retained inputs. Reuse the existing CLI and counted test owners.
+Integrate the previously reviewed typed startup aggregate and compiler-owned
+environment/named-boot-field candidates only with their complete base-to-tip
+changes and remaining fixture results. The environment candidate's initial 7/9
+Rust result is not acceptance of its two failing fixtures.
 
-## Questions that select the next repair
+TYPE and resource-error owners coordinate separate materialization hunks.
+Command and pruning deletions join before final orphan-carrier removal. Generated
+protocol/build files come from their owning generators. Shared workspace changes
+use an isolated authored-source commit and explicit gitlink update.
 
-1. **Does the startup crash reproduce under the delivered execution contract?**
-   The two dc935 controls use current-thread libtests; the CLI uses Tokio workers.
-   Some hosted Persona tests explicitly use an 8 MiB thread. Their pass cannot
-   establish default CLI stack safety. The retained core shows large finite poll
-   frames and does not show recursive error conversion. The existing hosted helper
-   documents an earlier fast-dev stack allowance; verify the current source and
-   profile before treating this as a new production defect. A test-only stack
-   increase is not a production repair. Record profile and thread policy with
-   the result.
-2. **What exact compiler invariant rejects the bootstrap candidate?** Both original
-   failures occur during imports-only World planning, before their scenario work.
-   Retain typed phase-home failure evidence at the existing catch owner; separate
-   metadata mismatch from allocation-identity loss. Keep refusal and laziness
-   unchanged. Reproduce on the relevant source before selecting the repair.
-3. **Which supported failure/output routes remain unqualified?** Notebook failure
-   facts have bounded passes; standing `serveTools` still has a confirmed reporting
-   gap. Basic Persona uses installed AgentSpec/workbench dispatch, so this gap does
-   not prevent that first probe. It remains a Task 3.2 obligation for supported
-   standing tools; no silent scope deletion or inference of machine safety follows.
-4. **Can the local run reopen with truthful cleanup and no ambient repair?**
-   No source-only local/live acceptance exists. Verify the retained final binary
-   paths, source/configuration, assets/tools and Nix roots before stopping a live
-   host. Run-owned closure must survive compiler-service epoch retirement. Missing
-   or changed retained input refuses; portable packaging is not a prerequisite.
+## Interface constraints
 
-## Stopping and escalation
+`ToolResult.toolResultHandle` becomes `Maybe ResultHandle`. Rust distinguishes a
+hosted operation/item from an unbound invocation, without an empty-string sentinel
+or another ID registry. Direct operator output remains original. A wrong echoed
+handle rejects the annotation, preserving completed tool and hook effects.
+Projection covers successful, failed and cancelled receipts, including nested
+wrappers; it never overwrites canonical Store data.
 
-After a failed run, retain inputs and name which competing explanation the next
-observation will distinguish. Do not repeat a broad run with unchanged evidence.
-If a diagnostic pass differs in worker/artifacts, explain that difference before
-calling the original failure resolved. A fix that requires a new ownership model
-or a supported-use change returns to review; local cleanup opportunities go to
-the deferred backlog. No ETA or completion percentage follows from the number of
-closed parcels.
+Arena I/O uses existing `CompileError::Io`. Wrapped evidence I/O receives
+`CompilerEvidenceFailure::Io { raw_os_error }`; matching readers migrate together.
+Unreadable paths and original causes remain typed. Digest, authority and arena
+contract refusals do not become I/O errors. Optional candidate acquisition keeps
+its existing separate policy; unconfirmed cleanup still retires an unsafe actor.
 
-The former wave design is preserved in Git and the
-[pre-scope-change copy](/srv/swarm/evidence/inanna/g3-runtime-phase-joined-20261028/plan-pair-review/core-scope-before/g3-plan/execution-waves.md).
+TYPE custody does not infer authority from equal bytes or retain whole incoming
+graphs. Its cost includes physical-owner/cache traversal and selected-key lookup;
+no constant-cost claim is made for arbitrary physical history.
+
+## Joined delivery gate
+
+Compile changed production/test consumers early and run focused nonzero checks.
+Retain exact source, input identity, commands, counts, outcomes and cleanup. Run an
+independent adversarial review after integration and repair its scoped findings.
+
+One matched production runtime must then complete:
+
+1. Public Persona source/AgentSpec checking and fresh startup.
+2. A deterministic 100-command history, including background/cancelled work,
+   output lookup, explicit job binding and later notebook execution.
+3. The live Persona coding task: synthetic memory cases, file effects, typed
+   helper request/reply/retirement and source reload, preserving existing memory.
+4. Failed-cell nonpublication with retained output/effect receipts and subsequent
+   progress, plus the applicable supported cancellation/callback/lifecycle controls.
+5. Same-run restart, exact current actor input and no uncertain replay.
+6. Production stop with physical host/compiler/socket/source settlement.
+
+Observe descriptor usage throughout, arena issuance, retained backing, bytes
+hashed, memory and latency. Keep the current descriptor limit. Distinguish repeated
+dependency materialization from genuinely new retained values; a short successful
+run or a post-failure descriptor count alone is insufficient.
+
+## Resource and escalation boundaries
+
+Admit builds using actual aggregate memory and scratch headroom; keep active caches
+warm and close idle owned daemons after their final review. Preserve failed-run
+evidence and user WIP. New code uses fresh matched run inputs, never rewritten old
+run products. The coordinator performs any live lifecycle action.
+
+Hold broader storage/cache redesign, systemd notification redesign, automatic
+proxy migration and unrelated lifecycle consolidation. Reopen a held mechanism
+only for a concrete remaining failure and a bounded discriminating observation.
+Unqualified historical compiler/stack controls remain visible in the checkpoint;
+they neither establish a current CLI failure nor count as passing evidence.

@@ -1,7 +1,9 @@
 # Reliable interactive Exomonad core
 
-Status: delivery is blocked; the integrated core has not passed its hosted
-acceptance. Stop expanding cleanup while establishing the usable product path.
+Status: source-only startup works; the live Persona coding task failed after 35
+tool calls with compiler-input descriptor exhaustion. The approved reliability
+wave removes unnecessary compilation and repairs physical reuse before repeating
+the joined workflow. The integrated core is not yet qualified.
 This file owns scope; [delivery gates](execution-waves.md) own work order; the
 [live checkpoint](wave-1-checkpoint.md) owns exact source and execution evidence.
 Owning tasks preserve mechanism contracts. Historical reviews do not release
@@ -37,8 +39,19 @@ Retain the full run-owned asset/tool dependencies and Nix closure independently 
 compiler-service epoch roots. [Task 3.3](epic-3-verification-and-qualification/task-3.3-hosted-persona-qualification/TASK.md)
 owns that source-only run contract and its failure/refusal controls. Portable
 frozen bundles are deferred; neither preparation nor bundle freezing is a local
-startup or acceptance prerequisite. This approved deletion is being implemented,
-not yet joined or qualified.
+startup or acceptance prerequisite. Source-only delivery is integrated; actual
+startup passed at `63ec26be0b`, while complete workflow qualification remains open.
+
+Ordinary commands return job IDs without automatic notebook bindings. Explicit
+typed lookup and ordinary Haskell binding remain supported. After-tool pruning
+uses canonical result references instead of hidden Text bindings: the provider
+sees a selection while the result store preserves original output and receipts.
+Direct operator calls receive original output without a fictional durable lookup.
+These approved deletions are part of the current reliability wave.
+
+Cross-service proxy migration is unsupported. After restart, use the existing
+operator interface with the current actor identity; retain stale proxy records
+and uncertain outcomes rather than deleting state or replaying work.
 
 Delete seamless stateful actor replacement: replaceActor / R.replace, its
 predecessor/successor state handoff and paused record-handler repair. Handler
@@ -64,17 +77,18 @@ Abort/cancellation, failure classification, atomic lifecycle enrollment and
 stateful replacement deletion are integrated. The completed typed-startup and
 paired-program-facts refactors are also integrated; their remaining joined checks
 are closeout work, not new cleanup lanes. Component passes do not establish a
-working host. Two fresh hosted controls abort during startup before their scenario
-assertions; the test-versus-delivered stack contract needs verification.
+working host. Earlier fast-dev hosted controls aborted during startup before their
+scenario assertions; they remain unqualified. The later production CLI reached
+Persona readiness and executed cells before the descriptor failure.
 
 The bootstrap Original-selection carrier under
 [Task 1.1](epic-1-compiler-inventory/task-1.1-inventory-and-projection/TASK.md)
 remains unjoined with unresolved original host failures. Preserve exact compiler
 identity; do not prescribe merging this candidate before its evidence supports
-that decision. The next milestone is actual startup, multiple cells and a typed
-helper request/finish on the integrated candidate, followed by the remaining core
-histories and local live acceptance. Source-only startup does not itself resolve
-the retained compiler or stack failures.
+that decision. The next milestone is sustained command/notebook execution without
+repeated dependency materialization, followed by helper completion, the supported
+core histories and local live acceptance. Production startup does not qualify
+those earlier compiler or test-stack failures.
 
 ## Bounded notebook execution closure
 

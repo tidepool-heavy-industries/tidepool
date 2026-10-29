@@ -33,29 +33,54 @@ independent review has no remaining blocking finding. The production consumer th
 built and the second init passed at `63ec26be0b`: actual Persona root `1@1` reached
 embedded readiness with DeepSeek Flash/high. Its authored memory/runtime/effects
 seed matches the provider Store publication exactly, and all 35 retained memory
-files remain unchanged. The bounded coding task is running through actual provider
-and tool calls. A Haskell cell committed, a later authored type error remained
-unpublished, and the actor continued. Full coding/helper/reload/restart/shutdown
-acceptance remains open.
+files remain unchanged. The bounded coding task then failed after 35 settled tool
+calls: immutable compiler input issuance hit `EMFILE`. Two compile refusals left
+the actor usable, but a later command-result carrier failure left cleanup
+unconfirmed and the root actor became lost. A prior Haskell cell committed, and an
+authored type error remained unpublished while the actor continued. Full
+coding/helper/reload/restart/shutdown acceptance remains open.
+
+The retained failure evidence records 847 checked-value row issuances. After the
+actor failure, 179 distinct arena descriptors contained 77 distinct byte images;
+this establishes repeated physical materialization, not that all issued arenas
+leaked. Source review finds that the TYPE-only projection carries exact bindings
+and payloads but omits their existing physical row owners. Its host-value consumer
+then recreates the dependency closure. The existing sharing control bypasses that
+projection. The user approved removing implicit `Cmd.Job` notebook bindings and
+hidden Text bindings for pruned results. Explicit typed job lookup/binding and
+canonical result inspection remain available. The Haskell and Rust command paths
+must migrate together; pruning must preserve original Store output before selecting
+provider presentation. Implementation is isolated and not yet joined or qualified.
 
 Evidence: [public Persona check](/srv/swarm/evidence/inanna/g3-source-only-20261029/persona-public-check-04.log),
 [compiler retirement](/srv/swarm/evidence/inanna/g3-source-only-20261029/persona-public-check-04-owner.json),
 [joined host controls](/srv/swarm/evidence/inanna/g3-source-only-plan-20261029/host-joined-verification/receipt.json),
 [tmux controls](/srv/swarm/evidence/inanna/g3-source-only-20261029/tmux-launch-controls/receipt.json),
-[actual Persona startup](/srv/swarm/evidence/inanna/g3-source-only-20261029/persona-startup-02.json).
+[actual Persona startup](/srv/swarm/evidence/inanna/g3-source-only-20261029/persona-startup-02.json),
+[actual workflow failure](/srv/swarm/evidence/inanna/g3-source-only-20261029/persona-fd-failure/summary.json).
 The failed init also exposed a readiness-observation gap: an early host refusal
 before publishing status can leave init waiting 420 seconds while its compiler
 window remains live. This is a separate bounded follow-up, not evidence that the
 host ran successfully. Disk cleanup retained source/WIP and verified products while
 recovering about 117 GiB; storage is no longer the active blocker.
 
-The user approved two parallel cleanup parcels while the retained Persona runtime
-runs unchanged: one compiler-owned inherited-environment policy with named worker
-boot fields, and typed startup failure aggregation preserving primary policy,
-cleanup and status-publication failures. Implementation is isolated in the owned
-compiler service/host checkouts, with independent review. The larger startup
-readiness redesign remains a separate decision. Source findings and replacement
-options are retained under
+Two earlier candidates remain separate from integration: `c4d4b25d1f` for the
+compiler-owned inherited-environment policy/named boot fields, and `7fea0de39f`
+for typed startup failure aggregation. The former compiled 19 consumers and passed
+7/9 Rust cases; two fixture corrections are being checked. The latter compiled
+eight consumers and passed 3/3 selected cases. Independent source review is clear
+within those scopes. The current startup lane extends that aggregate with exact
+Host-pane observation; a larger supervision redesign is deferred.
+
+The [approved implementation wave](execution-waves.md) is active in six isolated
+checkouts from `822454f7bc`, except startup, which extends the retained host
+candidate. It covers command IDs, canonical result projection, keyed physical TYPE
+reuse, typed resource errors, startup observation, and qualification friction.
+An Astra-high peer reviews candidates and joined consumers. Cross-service proxy
+migration is explicitly unsupported; restart qualification uses current operator
+commands without editing stale records. New evidence is retained under
+[/srv/swarm/evidence/inanna/persona-reliability-wave-20261029](/srv/swarm/evidence/inanna/persona-reliability-wave-20261029).
+Source findings and replacement options are retained under
 [/srv/swarm/evidence/inanna/g3-source-only-20261029/scouts](/srv/swarm/evidence/inanna/g3-source-only-20261029/scouts).
 
 | Active lane | Integrated or candidate source | Current evidence and remaining gate |
@@ -69,7 +94,7 @@ options are retained under
 | Paired installed-program facts | Accepted 1c3defc765 + 9f339fd8d5 integrated as 4bc9fbdbb0 + c1a61ae15e | Runtime library/test compilation and three actual candidate controls pass; exact-case compiler declaration verified. Integrated consumer checks remain pending; no full zero-root or support graph-equivalence claim |
 | Named standing Tools output | Separate bounded reporting follow-up open | Generic Kernel failure still drops retained output; independent machine fencing is unchanged. No global output-preservation claim |
 | Earlier joined foundations | Fused start, C/D1 normal shutdown, realm reconciliation, canonical registry and OwnedCheckout | Their source-specific receipts below remain valid within scope; they do not qualify this HEAD or substitute for current hosted checks |
-| Source-only startup and retained run | Integrated through 63ec26be0b | Production public Persona source/AgentSpec check and seven joined host controls pass at 81a. Tmux repair has four passing controls. Second actual init passes with exact provider startup seed and unchanged memory; actual coding is in progress. Complete workflow/reload/restart remain unqualified |
+| Source-only startup and retained run | Integrated through 63ec26be0b | Production public Persona source/AgentSpec check and seven joined host controls pass at 81a. Tmux repair has four passing controls. Second actual init passes with exact provider startup seed and unchanged memory; actual coding fails with compiler-input descriptor exhaustion. Complete workflow/reload/restart remain unqualified |
 | Local core qualification | Not accepted | Same-SHA local CLI/core histories, scoped joined audit and actual Persona DeepSeek Flash/high coding run with memory/helper/shell/reload/restart required; portable frozen bundle deferred |
 
 The [joined cleanup evidence](/srv/swarm/evidence/inanna/g3-three-cleanups-joined-20261028)
@@ -86,12 +111,14 @@ remain separate from the integration run.
 
 ## Immediate delivery questions
 
-The current first gate is actual actor startup and Persona workflow execution using
-the integrated source-only production launcher. Rooted service acquisition and
-finite check now pass. Keep host restart independent and strict; orderly stop must
-observe host release and actual compiler worker/socket/source retirement. The tmux
-environment repair must pass the production init consumer before any live workflow
-claim. Raw daemon fallback and relaxed runtime identity are unsupported repairs.
+The current gate is repeated Persona workflow execution without repeated immutable
+dependency materialization exhausting descriptors. Rooted service acquisition,
+finite check and actual startup pass. Prove the TYPE-projection repair through its
+production consumer and delete the approved implicit bindings. Retain exact issuer checks and
+measure descriptor/byte growth separately for shared dependencies and genuinely
+new retained values. Keep host restart independent and strict; orderly stop must
+observe host release and actual compiler worker/socket/source retirement. The
+historical component questions below do not replace this live-workflow gate.
 
 1. Why do both fresh dc935 host smokes overflow the native Rust stack during
    initial-generation World completion? Both cores identify the same instruction
