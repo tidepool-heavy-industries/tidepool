@@ -2907,7 +2907,7 @@ fn candidate_owned_acquisition(
     let producer =
         crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(producer).hex();
     let mut images = Vec::new();
-    for (key, bundle) in bundles {
+    for key in bundles.keys() {
         let parts = acquired
             .iter()
             .filter(|((owner, _), _)| owner == key)

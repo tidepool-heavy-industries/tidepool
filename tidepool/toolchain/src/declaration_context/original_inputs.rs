@@ -1,6 +1,6 @@
 //! Original content custody is independent of a receiving request's roles.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
