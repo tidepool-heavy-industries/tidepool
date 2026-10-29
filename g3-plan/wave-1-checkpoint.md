@@ -9,34 +9,54 @@ core itself is not yet qualified.
 ## Current source and scope
 
 Integration: `/srv/swarm/checkouts/tidepool-domain-runtime-join-20261023`, branch
-`integration/g2-domain-runtime-20261023`, HEAD
-`d1a965e88589523d155ad5f123bb9cf785816f67` (code before this documentation update).
-The user approved source-only local delivery: delete prepared catalog/workspace
-deployment, capture and automatically compile fresh runs, strictly reopen the same
-run, and defer portable frozen bundles. Source-only implementation is integrated:
-the production local runtime builds, and its published CLI entrypoint passes.
-The first entrypoint failure exposed Buck moving a path-bound compiler record;
-the owning action now has a fixed local output and cannot upload those records
-to a cross-checkout cache. Strict verification is unchanged. The first host test
-harness compile exposed stale test callers; their repairs are integrated but
-the selected sixteen controls executed: fifteen passed, and one direct compiler
-fixture failed because it had captured source without publishing the accepted
-source layer. After repairing that fixture and two analogous callers, three of
-four focused controls passed; the native bootstrap control now reaches compilation
-and requires an owned package-service profile. Its runner-resource migration is
-pending. The lost-publication refusal oracle passes unchanged. The actual Persona source
-check reached compiler admission and exposed the next production composition gap:
-the launcher uses direct/raw daemon endpoints, while the rooted declaration requires
-the existing owned service's acquisition and readiness association. Fresh source
-publication before workspace checking is repaired at d1a965e885. The owned service
-integration is in progress. A diagnostic using the actual production host beneath
-the existing finite compiler owner compiled Persona's source and all selected
-AgentSpec profiles, with action/daemon exit 0, worker/socket retirement and source
-release confirmed. This does not qualify the public CLI dispatch or live actor
-workflow. The accepted cleanup
-candidates are integrated. Their source-specific checks remain distinct from hosted release
-acceptance. New cleanup expansion is stopped while the delivery blockers below
-are resolved.
+`integration/g2-domain-runtime-20261023`, code HEAD
+`63ec26be0be82d4c99d6e4715a00bcdb39a46af6`.
+The approved scope is source-only local delivery: fresh source capture and automatic
+compilation, strict same-run reopening, and no prepared catalog/workspace deployment.
+Portable distribution is deferred.
+
+At `81a83ff443`, the production local runtime builds and the actual public
+`exomonad check` compiles Persona's workspace and every selected AgentSpec profile.
+Its finite compiler owner confirms action/daemon exit 0, worker/socket retirement
+and source settlement. The persistent compiler and public check now use that same
+existing ownership protocol. Seven joined host controls pass, including two actual
+rooted compiler cases; the earlier missing-publication/resource fixture failures
+are resolved without changing the lost-publication refusal oracle.
+
+The first live init at that revision refused before actor admission: tmux and its
+shell changed the retained runtime PATH. Its startup cleanup completed with actual
+compiler/source retirement. `63ec26be0b` replaces shell serialization in the shared
+tmux owner with direct argv plus explicit environment application, preserves literal
+arguments and refuses executable spellings that `env` would treat as assignments.
+Four production controls pass, including real isolated create/spawn/unary execution;
+independent review has no remaining blocking finding. The production consumer then
+built and the second init passed at `63ec26be0b`: actual Persona root `1@1` reached
+embedded readiness with DeepSeek Flash/high. Its authored memory/runtime/effects
+seed matches the provider Store publication exactly, and all 35 retained memory
+files remain unchanged. The bounded coding task is running through actual provider
+and tool calls. A Haskell cell committed, a later authored type error remained
+unpublished, and the actor continued. Full coding/helper/reload/restart/shutdown
+acceptance remains open.
+
+Evidence: [public Persona check](/srv/swarm/evidence/inanna/g3-source-only-20261029/persona-public-check-04.log),
+[compiler retirement](/srv/swarm/evidence/inanna/g3-source-only-20261029/persona-public-check-04-owner.json),
+[joined host controls](/srv/swarm/evidence/inanna/g3-source-only-plan-20261029/host-joined-verification/receipt.json),
+[tmux controls](/srv/swarm/evidence/inanna/g3-source-only-20261029/tmux-launch-controls/receipt.json),
+[actual Persona startup](/srv/swarm/evidence/inanna/g3-source-only-20261029/persona-startup-02.json).
+The failed init also exposed a readiness-observation gap: an early host refusal
+before publishing status can leave init waiting 420 seconds while its compiler
+window remains live. This is a separate bounded follow-up, not evidence that the
+host ran successfully. Disk cleanup retained source/WIP and verified products while
+recovering about 117 GiB; storage is no longer the active blocker.
+
+The user approved two parallel cleanup parcels while the retained Persona runtime
+runs unchanged: one compiler-owned inherited-environment policy with named worker
+boot fields, and typed startup failure aggregation preserving primary policy,
+cleanup and status-publication failures. Implementation is isolated in the owned
+compiler service/host checkouts, with independent review. The larger startup
+readiness redesign remains a separate decision. Source findings and replacement
+options are retained under
+[/srv/swarm/evidence/inanna/g3-source-only-20261029/scouts](/srv/swarm/evidence/inanna/g3-source-only-20261029/scouts).
 
 | Active lane | Integrated or candidate source | Current evidence and remaining gate |
 |---|---|---|
@@ -49,7 +69,7 @@ are resolved.
 | Paired installed-program facts | Accepted 1c3defc765 + 9f339fd8d5 integrated as 4bc9fbdbb0 + c1a61ae15e | Runtime library/test compilation and three actual candidate controls pass; exact-case compiler declaration verified. Integrated consumer checks remain pending; no full zero-root or support graph-equivalence claim |
 | Named standing Tools output | Separate bounded reporting follow-up open | Generic Kernel failure still drops retained output; independent machine fencing is unchanged. No global output-preservation claim |
 | Earlier joined foundations | Fused start, C/D1 normal shutdown, realm reconciliation, canonical registry and OwnedCheckout | Their source-specific receipts below remain valid within scope; they do not qualify this HEAD or substitute for current hosted checks |
-| Source-only startup and retained run | Integrated through d1a965e885 | Production local runtime builds; actual published-wrapper control passed 1/1 at 9590b580cc. Fresh capture/strict reopen and final-path run input retention are implemented. Host controls executed 15 passed/1 failed; missing accepted-source fixture setup is being repaired without weakening strict reopen. Actual source check refuses a direct endpoint without rooted service association; owned service launch/stop integration is in progress. Persona launch/restart remains unqualified |
+| Source-only startup and retained run | Integrated through 63ec26be0b | Production public Persona source/AgentSpec check and seven joined host controls pass at 81a. Tmux repair has four passing controls. Second actual init passes with exact provider startup seed and unchanged memory; actual coding is in progress. Complete workflow/reload/restart remain unqualified |
 | Local core qualification | Not accepted | Same-SHA local CLI/core histories, scoped joined audit and actual Persona DeepSeek Flash/high coding run with memory/helper/shell/reload/restart required; portable frozen bundle deferred |
 
 The [joined cleanup evidence](/srv/swarm/evidence/inanna/g3-three-cleanups-joined-20261028)
@@ -66,11 +86,12 @@ remain separate from the integration run.
 
 ## Immediate delivery questions
 
-The current first gate is the rooted compiler service: reuse its existing finite
-owner for `check`, and extend that same owner with a persistent mode for the run.
-Keep host restart independent. Orderly stop must observe host lease release and
-actual compiler worker/socket retirement plus source settlement before closing
-tmux. Raw daemon fallback and observation-only authority are not supported repairs.
+The current first gate is actual actor startup and Persona workflow execution using
+the integrated source-only production launcher. Rooted service acquisition and
+finite check now pass. Keep host restart independent and strict; orderly stop must
+observe host release and actual compiler worker/socket/source retirement. The tmux
+environment repair must pass the production init consumer before any live workflow
+claim. Raw daemon fallback and relaxed runtime identity are unsupported repairs.
 
 1. Why do both fresh dc935 host smokes overflow the native Rust stack during
    initial-generation World completion? Both cores identify the same instruction
