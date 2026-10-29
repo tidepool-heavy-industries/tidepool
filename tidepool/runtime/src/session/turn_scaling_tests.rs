@@ -2489,78 +2489,6 @@ fn growing_prefix(prefix: usize, baseline: usize) {
     growing_prefix_with_publication(prefix, baseline, false);
 }
 
-#[test]
-#[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
-fn resident_durable_growing_prefix_1_baseline_0() {
-    growing_prefix_with_publication(1, 0, true);
-}
-
-#[test]
-#[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
-fn resident_durable_growing_prefix_100_baseline_0() {
-    growing_prefix_with_publication(100, 0, true);
-}
-
-#[test]
-#[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
-fn resident_durable_growing_prefix_1_baseline_100() {
-    growing_prefix_with_publication(1, 100, true);
-}
-
-#[test]
-#[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
-fn resident_durable_growing_prefix_100_baseline_100() {
-    growing_prefix_with_publication(100, 100, true);
-}
-
-#[test]
-#[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
-fn resident_durable_growing_prefix_10_baseline_0() {
-    growing_prefix_with_publication(10, 0, true);
-}
-
-#[test]
-#[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
-fn resident_durable_growing_prefix_10_baseline_100() {
-    growing_prefix_with_publication(10, 100, true);
-}
-
-#[test]
-#[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
-fn protected_growing_prefix_1_baseline_0() {
-    growing_prefix(1, 0);
-}
-#[test]
-#[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
-fn protected_growing_prefix_10_baseline_0() {
-    growing_prefix(10, 0);
-}
-#[test]
-#[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
-fn protected_growing_prefix_100_baseline_0() {
-    growing_prefix(100, 0);
-}
-#[test]
-#[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
-fn protected_growing_prefix_1_baseline_100() {
-    growing_prefix(1, 100);
-}
-#[test]
-#[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
-fn protected_growing_prefix_1_baseline_2() {
-    growing_prefix(1, 2);
-}
-#[test]
-#[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
-fn protected_growing_prefix_10_baseline_100() {
-    growing_prefix(10, 100);
-}
-#[test]
-#[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
-fn protected_growing_prefix_100_baseline_100() {
-    growing_prefix(100, 100);
-}
-
 // The source action checks its integer before returning the opaque capture
 // thunk. Capture completion does not render or force that thunk in Rust.
 fn guarded_integer_capture_source(expression: &str, expected: i64) -> String {
@@ -2799,12 +2727,6 @@ fn resident_warm_capture_cells_50() {
 #[ignore = "requires an admitted real resident compiler for a bounded baseline"]
 fn resident_capture_cells_2_baseline() {
     resident_capture_cells(2, false);
-}
-
-#[test]
-#[ignore = "requires an admitted real resident compiler and retains its durable workspace"]
-fn resident_durable_capture_cells_2_baseline() {
-    resident_capture_cells(2, true);
 }
 
 fn simple_cell_vertical(
@@ -4085,199 +4007,6 @@ fn ordinary_exact_scope_retains_transitive_original_binding_capture() {
     .unwrap();
 }
 
-#[test]
-#[ignore = "requires an admitted real compiler, retained durable workspace, and fresh native test process"]
-fn durable_mixed_originals_recover_independent_native_entry() {
-    tidepool_testing::eval_harness::require_extract();
-    let child_root = std::env::var_os("TIDEPOOL_RECOVERY_CHILD_WORKSPACE").map(PathBuf::from);
-    let (root_path, root_guard) = if let Some(root) = &child_root {
-        (root.clone(), None)
-    } else {
-        scale_workspace(true)
-    };
-    let recovery = if child_root.is_some() {
-        crate::session::recovery_test_fixture::RecoveryFixture::reopen(
-            crate::session::recovery_test_fixture::run_owner(&root_path),
-        )
-    } else {
-        crate::session::recovery_test_fixture::RecoveryFixture::create(&root_path)
-    };
-    let owner = RecoveryPublicOwner::new(
-        &tidepool_repr::ActorPath::parse("root/performance").unwrap(),
-        1,
-    )
-    .unwrap();
-    let effects = TestEffectSurface::minimal(&[]).unwrap();
-    let images = Arc::new(ImageRegistry::new());
-    let source_root = root_path.join("compiler");
-    let mut lib = SessionLib::open(
-        SessionId(if child_root.is_some() { 1003 } else { 1002 }),
-        &source_root,
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(effects.include_paths().to_vec());
-    tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
-        .unwrap();
-    let mut persistent = PersistentSession::new(Some(lib), 1024 * 1024);
-    persistent.set_image_registry(images.clone());
-    let public = if child_root.is_some() {
-        persistent.recover_public_scope(&owner).unwrap()
-    } else {
-        persistent.mint_scope(ScopeId::ROOT).unwrap()
-    };
-    let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
-    let mut resident =
-        ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
-    let publication = ScalePublication::Durable {
-        owner: owner.clone(),
-        recovery,
-    };
-    if child_root.is_some() {
-        assert!(!resident
-            .binding_names_in(public)
-            .iter()
-            .any(|name| name == "x"));
-        eprintln!("durable-recovery fresh_process_pid={}", std::process::id());
-        // One original owns both entries. Hydration must retain its complete
-        // typed interface while native demand enforces the exact old x lease.
-        execute_cell(
-            &mut resident,
-            public,
-            &effects,
-            &images,
-            (0, 0),
-            "recovered_independent",
-            "independent",
-            0,
-            &publication,
-        );
-        execute_cell(
-            &mut resident,
-            public,
-            &effects,
-            &images,
-            (0, 0),
-            "later_capture_after_fresh_recovery",
-            "recoveredCapture <- pure (independent + 1)\nif recoveredCapture == (43 :: Int) then pure () else error \"lost recovered native capture\"",
-            0,
-            &publication,
-        );
-        let missing_before = demand_missing_retained(
-            &mut resident,
-            public,
-            &effects,
-            &images,
-            "lost_dependent_before_rebind",
-            &publication,
-        );
-        execute_cell(
-            &mut resident,
-            public,
-            &effects,
-            &images,
-            (0, 0),
-            "rebind_x",
-            "let x = (2 :: Int)",
-            0,
-            &publication,
-        );
-        assert!(resident
-            .binding_names_in(public)
-            .iter()
-            .any(|name| name == "x"));
-        let missing_after = demand_missing_retained(
-            &mut resident,
-            public,
-            &effects,
-            &images,
-            "lost_dependent_after_rebind",
-            &publication,
-        );
-        assert_eq!(
-            missing_after, missing_before,
-            "same-spelled x must not satisfy the original's exact old Val import"
-        );
-        return;
-    }
-    assert!(matches!(
-        resident
-            .initialize_durable_public_scope(owner.clone(), public)
-            .unwrap(),
-        PublicManifestCommit::Durable
-    ));
-    execute_cell(
-        &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
-        "live_x",
-        "x <- pure (1 :: Int)",
-        0,
-        &publication,
-    );
-    execute_cell(
-        &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
-        "independent_original",
-        include_str!("fixtures/compiled-cell-independent-original.hs"),
-        1,
-        &publication,
-    );
-    assert!(matches!(
-        persisted_root_state(&publication, &owner),
-        crate::session::recovery::RecoveryNodeState::ExactArtifactClosure
-    ));
-    execute_cell(
-        &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
-        "mixed_original",
-        include_str!("fixtures/compiled-cell-mixed-original.hs"),
-        1,
-        &publication,
-    );
-    assert!(matches!(
-        persisted_root_state(&publication, &owner),
-        crate::session::recovery::RecoveryNodeState::LiveValueDependency { .. }
-    ));
-    execute_cell(
-        &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
-        "later_capture_before_fresh_recovery",
-        "beforeRecoveryCapture <- pure (independent + 1)\nif beforeRecoveryCapture == (43 :: Int) then pure () else error \"lost continued native capture\"",
-        0,
-        &publication,
-    );
-    drop(resident);
-    drop(publication);
-    // Execute the already-built native test binary in a fresh process. The
-    // battery still owns the one compiler daemon and configured endpoint.
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["session::turn::scaling_tests::durable_mixed_originals_recover_independent_native_entry", "--ignored", "--exact", "--nocapture"])
-        .env("TIDEPOOL_RECOVERY_CHILD_WORKSPACE", &root_path).output().unwrap();
-    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
-    println!("{}", String::from_utf8_lossy(&output.stdout));
-    assert!(
-        output.status.success(),
-        "fresh process must execute the mixed original independent entry and refuse its exact lost dependency"
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
-        "fresh process must select exactly its one test"
-    );
-    drop(root_guard);
-}
-
 /// Any compile, authority, source, or unrelated runtime failure fails this test.
 /// Only the native resolver's exact missing retained owner counts as refusal.
 fn demand_missing_retained(
@@ -4755,4 +4484,289 @@ fn later_cells_retain_more_than_128_distinct_value_owners() {
     execute_cell(&mut resident, public, &effects, &images, (0, 0), "later_capture_after_129_owners",
         "laterOwner <- pure (owner001 + owner128)\nif laterOwner == (129 :: Int) then pure () else error \"lost later capture\"",
         0, &ScalePublication::Ephemeral);
+}
+
+mod direct_measurements {
+    use super::*;
+
+    #[test]
+    #[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
+    fn protected_growing_prefix_1_baseline_0() {
+        growing_prefix(1, 0);
+    }
+
+    #[test]
+    #[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
+    fn protected_growing_prefix_10_baseline_0() {
+        growing_prefix(10, 0);
+    }
+
+    #[test]
+    #[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
+    fn protected_growing_prefix_100_baseline_0() {
+        growing_prefix(100, 0);
+    }
+
+    #[test]
+    #[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
+    fn protected_growing_prefix_1_baseline_100() {
+        growing_prefix(1, 100);
+    }
+
+    #[test]
+    #[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
+    fn protected_growing_prefix_1_baseline_2() {
+        growing_prefix(1, 2);
+    }
+
+    #[test]
+    #[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
+    fn protected_growing_prefix_10_baseline_100() {
+        growing_prefix(10, 100);
+    }
+
+    #[test]
+    #[ignore = "historical isolated compiler cost cohort; requires TIDEPOOL_EXTRACT_NO_DAEMON=1"]
+    fn protected_growing_prefix_100_baseline_100() {
+        growing_prefix(100, 100);
+    }
+}
+
+mod durable_measurements {
+    use super::*;
+
+    #[test]
+    #[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
+    fn resident_durable_growing_prefix_1_baseline_0() {
+        growing_prefix_with_publication(1, 0, true);
+    }
+
+    #[test]
+    #[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
+    fn resident_durable_growing_prefix_100_baseline_0() {
+        growing_prefix_with_publication(100, 0, true);
+    }
+
+    #[test]
+    #[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
+    fn resident_durable_growing_prefix_1_baseline_100() {
+        growing_prefix_with_publication(1, 100, true);
+    }
+
+    #[test]
+    #[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
+    fn resident_durable_growing_prefix_100_baseline_100() {
+        growing_prefix_with_publication(100, 100, true);
+    }
+
+    #[test]
+    #[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
+    fn resident_durable_growing_prefix_10_baseline_0() {
+        growing_prefix_with_publication(10, 0, true);
+    }
+
+    #[test]
+    #[ignore = "resident durable scaling attribution; run after the two-cell baseline"]
+    fn resident_durable_growing_prefix_10_baseline_100() {
+        growing_prefix_with_publication(10, 100, true);
+    }
+
+    #[test]
+    #[ignore = "requires an admitted real resident compiler and retains its durable workspace"]
+    fn resident_durable_capture_cells_2_baseline() {
+        resident_capture_cells(2, true);
+    }
+
+    #[test]
+    #[ignore = "requires an admitted real compiler, retained durable workspace, and fresh native test process"]
+    fn durable_mixed_originals_recover_independent_native_entry() {
+        tidepool_testing::eval_harness::require_extract();
+        let child_root = std::env::var_os("TIDEPOOL_RECOVERY_CHILD_WORKSPACE").map(PathBuf::from);
+        let (root_path, root_guard) = if let Some(root) = &child_root {
+            (root.clone(), None)
+        } else {
+            scale_workspace(true)
+        };
+        let recovery = if child_root.is_some() {
+            crate::session::recovery_test_fixture::RecoveryFixture::reopen(
+                crate::session::recovery_test_fixture::run_owner(&root_path),
+            )
+        } else {
+            crate::session::recovery_test_fixture::RecoveryFixture::create(&root_path)
+        };
+        let owner = RecoveryPublicOwner::new(
+            &tidepool_repr::ActorPath::parse("root/performance").unwrap(),
+            1,
+        )
+        .unwrap();
+        let effects = TestEffectSurface::minimal(&[]).unwrap();
+        let images = Arc::new(ImageRegistry::new());
+        let source_root = root_path.join("compiler");
+        let mut lib = SessionLib::open(
+            SessionId(if child_root.is_some() { 1003 } else { 1002 }),
+            &source_root,
+            ModuleEnv::standalone_default(),
+        )
+        .unwrap()
+        .with_validation_include(effects.include_paths().to_vec());
+        tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
+            .unwrap();
+        let mut persistent = PersistentSession::new(Some(lib), 1024 * 1024);
+        persistent.set_image_registry(images.clone());
+        let public = if child_root.is_some() {
+            persistent.recover_public_scope(&owner).unwrap()
+        } else {
+            persistent.mint_scope(ScopeId::ROOT).unwrap()
+        };
+        let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
+        let mut resident =
+            ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
+        let publication = ScalePublication::Durable {
+            owner: owner.clone(),
+            recovery,
+        };
+        if child_root.is_some() {
+            assert!(!resident
+                .binding_names_in(public)
+                .iter()
+                .any(|name| name == "x"));
+            eprintln!("durable-recovery fresh_process_pid={}", std::process::id());
+            // One original owns both entries. Hydration must retain its complete
+            // typed interface while native demand enforces the exact old x lease.
+            execute_cell(
+                &mut resident,
+                public,
+                &effects,
+                &images,
+                (0, 0),
+                "recovered_independent",
+                "independent",
+                0,
+                &publication,
+            );
+            execute_cell(
+                &mut resident,
+                public,
+                &effects,
+                &images,
+                (0, 0),
+                "later_capture_after_fresh_recovery",
+                "recoveredCapture <- pure (independent + 1)\nif recoveredCapture == (43 :: Int) then pure () else error \"lost recovered native capture\"",
+                0,
+                &publication,
+            );
+            let missing_before = demand_missing_retained(
+                &mut resident,
+                public,
+                &effects,
+                &images,
+                "lost_dependent_before_rebind",
+                &publication,
+            );
+            execute_cell(
+                &mut resident,
+                public,
+                &effects,
+                &images,
+                (0, 0),
+                "rebind_x",
+                "let x = (2 :: Int)",
+                0,
+                &publication,
+            );
+            assert!(resident
+                .binding_names_in(public)
+                .iter()
+                .any(|name| name == "x"));
+            let missing_after = demand_missing_retained(
+                &mut resident,
+                public,
+                &effects,
+                &images,
+                "lost_dependent_after_rebind",
+                &publication,
+            );
+            assert_eq!(
+                missing_after, missing_before,
+                "same-spelled x must not satisfy the original's exact old Val import"
+            );
+            return;
+        }
+        assert!(matches!(
+            resident
+                .initialize_durable_public_scope(owner.clone(), public)
+                .unwrap(),
+            PublicManifestCommit::Durable
+        ));
+        execute_cell(
+            &mut resident,
+            public,
+            &effects,
+            &images,
+            (0, 0),
+            "live_x",
+            "x <- pure (1 :: Int)",
+            0,
+            &publication,
+        );
+        execute_cell(
+            &mut resident,
+            public,
+            &effects,
+            &images,
+            (0, 0),
+            "independent_original",
+            include_str!("fixtures/compiled-cell-independent-original.hs"),
+            1,
+            &publication,
+        );
+        assert!(matches!(
+            persisted_root_state(&publication, &owner),
+            crate::session::recovery::RecoveryNodeState::ExactArtifactClosure
+        ));
+        execute_cell(
+            &mut resident,
+            public,
+            &effects,
+            &images,
+            (0, 0),
+            "mixed_original",
+            include_str!("fixtures/compiled-cell-mixed-original.hs"),
+            1,
+            &publication,
+        );
+        assert!(matches!(
+            persisted_root_state(&publication, &owner),
+            crate::session::recovery::RecoveryNodeState::LiveValueDependency { .. }
+        ));
+        execute_cell(
+            &mut resident,
+            public,
+            &effects,
+            &images,
+            (0, 0),
+            "later_capture_before_fresh_recovery",
+            "beforeRecoveryCapture <- pure (independent + 1)\nif beforeRecoveryCapture == (43 :: Int) then pure () else error \"lost continued native capture\"",
+            0,
+            &publication,
+        );
+        drop(resident);
+        drop(publication);
+        // Execute the already-built native test binary in a fresh process. The
+        // battery still owns the one compiler daemon and configured endpoint.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["session::turn::scaling_tests::durable_measurements::durable_mixed_originals_recover_independent_native_entry", "--ignored", "--exact", "--nocapture"])
+            .env("TIDEPOOL_RECOVERY_CHILD_WORKSPACE", &root_path).output().unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(
+            output.status.success(),
+            "fresh process must execute the mixed original independent entry and refuse its exact lost dependency"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+            "fresh process must select exactly its one test"
+        );
+        drop(root_guard);
+    }
 }
