@@ -90,20 +90,6 @@ impl RequestedRound {
             })
             .expect("resident Engine still awaits its scripted reply");
     }
-
-    fn wait_for_pending(self) {
-        let call_id = uuid::Uuid::new_v4().simple().to_string();
-        self.reply
-            .send(ResponsesTurn {
-                response_id: format!("wait-{call_id}"),
-                items: vec![Item(json!({
-                    "type": "function_call", "call_id": call_id,
-                    "name": "yield", "arguments": "{}",
-                }))],
-                usage: Default::default(),
-            })
-            .expect("resident Engine still awaits its scripted reply");
-    }
 }
 
 struct ScriptedProvider {
@@ -168,20 +154,13 @@ async fn next_round_with_output(
     context: &HostedActorContext,
     call_id: &str,
 ) -> RequestedRound {
-    tokio::time::timeout(CELL_TIMEOUT, async {
-        loop {
-            let round = next_round(rounds, context).await;
-            assert!(round.is_root(), "expected root output for {call_id}");
-            if output_item(&round.request.input, call_id).is_some() {
-                return round;
-            }
-            // The built-in wait observes the real settlement wake, including a
-            // completion that races this already-issued provider request.
-            round.wait_for_pending();
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("native cell {call_id} did not publish its actual terminal output"))
+    let round = next_round(rounds, context).await;
+    assert!(round.is_root(), "expected root output for {call_id}");
+    assert!(
+        output_item(&round.request.input, call_id).is_some(),
+        "the first successor inference must contain the final output for {call_id}"
+    );
+    round
 }
 
 async fn next_round_with_state(
@@ -250,12 +229,13 @@ async fn root_and_child_rounds_with_output(
     let mut root = None;
     while root.is_none() || child.is_none() {
         let round = next_round_with_state(rounds, fixture).await;
-        if round.is_root()
-            && root_output
-                .is_some_and(|call_id| output_item(&round.request.input, call_id).is_none())
-        {
-            round.wait_for_pending();
-            continue;
+        if round.is_root() {
+            if let Some(call_id) = root_output {
+                assert!(
+                    output_item(&round.request.input, call_id).is_some(),
+                    "the first parent successor must contain final output for {call_id}"
+                );
+            }
         }
         let slot = if round.is_root() {
             &mut root

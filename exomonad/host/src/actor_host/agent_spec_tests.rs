@@ -1194,12 +1194,6 @@ async fn provider_delivery_after_presentation(notebook: bool, presentation: Deli
     .unwrap();
     host.run_scenario(|host| {
         Box::pin(async move {
-            rustix::fs::mkfifoat(
-                rustix::fs::CWD,
-                host.context.config.workspace.join("after-tool-release"),
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-            )
-            .unwrap();
             host.input("Exercise awaited after-tool presentation.")
                 .await
                 .unwrap();
@@ -1241,10 +1235,7 @@ async fn provider_delivery_after_presentation(notebook: bool, presentation: Deli
                 "no final-result inference before hook settlement"
             );
             let release = host.context.config.workspace.join("after-tool-release");
-            tokio::task::spawn_blocking(move || std::fs::write(release, "release\n"))
-                .await
-                .unwrap()
-                .unwrap();
+            std::fs::write(release, "release\n").unwrap();
             let scheduler = host.runtime.scheduler();
             let completed = host
                 .while_host_running(scheduler.wait(&operation))

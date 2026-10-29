@@ -18,7 +18,7 @@ agentSpec = defaultSpec
       | toolCallName call == "probe" || toolCallName call == "haskell" = do
           _ <- Cmd.quiet (Cmd.run (Cmd.argv
             [ "sh", "-c"
-            , "printf x >> after-tool-entries; printf ready > after-tool-ready; read release < after-tool-release"
+            , "printf x >> after-tool-entries; printf ready > after-tool-ready; while ! test -f after-tool-release; do sleep 0.05; done"
             ]))
           pure (Annotated "presentation-finished")
       | otherwise = pure NoAnnotation
