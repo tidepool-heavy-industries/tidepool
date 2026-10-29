@@ -37,6 +37,11 @@ hashes, source/assets inventory, issuer and environment form one input contract.
 `EXOMONAD_RUNTIME_INPUTS` names that record. The native host checks this selection
 against its executing bytes before run admission.
 
+The action issues compiler authority at its output path. That output disables
+Buck's content-based relocation, and the action runs locally without cache
+uploads: absolute checkout-bound records cannot move between published roots.
+The strict record checks remain the same for action outputs and retained runs.
+
 At run admission, the host invokes the record's declared Nix Python and issuer:
 
 ```sh
@@ -103,6 +108,8 @@ Run the smallest affected controls through the declared targets:
 ```sh
 swarm-build bash scripts/buck2-run.sh test //scripts:local_runtime_tests
 swarm-build bash scripts/buck2-run.sh test //scripts:native_runner_tests
+swarm-build bash scripts/buck2-run.sh test -c tidepool.profile=production \
+  //build/package:local_runtime_entrypoint_test
 ```
 
 The local runtime controls include mutation/refusal, final-path compiler issuance,
@@ -110,6 +117,9 @@ missing-root refusal and reopening after deleting the original action and source
 inputs. Package-source controls preserve acquisition, partial registration,
 uncertainty, release and actual provider child lifetime. Generic native test
 runner/reporting controls remain separate from runtime startup.
+The entrypoint control executes the actual published wrapper and reaches native
+CLI help. It detects action-publication path mismatches; it is not live-provider
+or actor-startup acceptance.
 
 A built action, validated record or model-free test does not establish a live
 coding trial. Retain the actual production source/profile, DeepSeek configuration

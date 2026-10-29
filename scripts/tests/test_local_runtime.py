@@ -127,6 +127,14 @@ class LocalRuntimeTests(unittest.TestCase):
             self.retain(impostor)
         self.assertEqual(list(self.run.iterdir()), [])
 
+    def test_path_bound_local_record_cannot_follow_a_relocated_output(self):
+        original = self.root / "local-runtime"
+        published = self.root / "content-addressed-output"
+        original.rename(published)
+        moved = published / owner.LOCAL_RUNTIME
+        with self.assertRaises((ValueError, OSError)):
+            owner.verify(moved)
+
     def test_program_source_assets_and_issuer_mutations_refuse_before_admission(self):
         record = owner.verify(self.manifest)
         for relative in ("bin/exomonad-unwrapped", "share/exomonad/sources/lib/Tidepool/Prelude.hs",

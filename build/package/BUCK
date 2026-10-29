@@ -1,4 +1,4 @@
-load("@prelude//:rules.bzl", "export_file", "filegroup", "genrule", "python_bootstrap_binary", "python_bootstrap_library")
+load("@prelude//:rules.bzl", "export_file", "filegroup", "genrule", "python_bootstrap_binary", "python_bootstrap_library", "sh_test")
 load(":runtime_shared_libraries.bzl", "tidepool_runtime_shared_libraries")
 load(":native_runtime.bzl", "local_runtime")
 load("//build:native_profile.bzl", "selected_native_profile")
@@ -126,5 +126,14 @@ local_runtime(
     ghc_libdir = "toolchains//:ghc_libdir",
     ghc_libdir_root = read_root_config("nix", "ghc_libdir"),
     profile = selected_native_profile(),
+    visibility = ["PUBLIC"],
+)
+
+sh_test(
+    name = "local_runtime_entrypoint_test",
+    test = "check-local-runtime.sh",
+    args = ["$(location :local_runtime)"],
+    env = {"PATH": read_root_config("nix", "action_path")},
+    resources = [":local_runtime", "toolchains//:test_tools_closure"],
     visibility = ["PUBLIC"],
 )
