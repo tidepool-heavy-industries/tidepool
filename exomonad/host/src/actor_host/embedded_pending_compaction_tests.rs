@@ -1,5 +1,5 @@
 //! Engine component tests use a gated tool endpoint to isolate scheduler and
-//! compaction behavior. Hosted lifetime coverage uses production assembly.
+//! final-result and compaction behavior. Hosted lifetime coverage uses production assembly.
 
 use super::embedded_service::{attach_actor, drive_conversation_with_transport};
 use super::test_campaign::TestCampaign;
@@ -143,8 +143,8 @@ impl ResidentToolEndpoint for GatedEndpoint {
                 ResidentToolError::Unavailable("test call release was dropped".into())
             })?;
             let result = match invocation.arguments {
-                ToolArguments::Raw(_) => json!("raw late output"),
-                ToolArguments::Structured(_) => json!({"result":"typed late output"}),
+                ToolArguments::Raw(_) => json!("raw final output"),
+                ToolArguments::Structured(_) => json!({"result":"typed final output"}),
             };
             settled
                 .send(call_id)
@@ -158,7 +158,7 @@ impl ResidentToolEndpoint for GatedEndpoint {
 struct CompactionTransport {
     model_requests: Arc<Mutex<Vec<ResponsesRequest>>>,
     successor_seen: mpsc::UnboundedSender<()>,
-    late_output_seen: mpsc::UnboundedSender<()>,
+    final_outputs_seen: mpsc::UnboundedSender<()>,
     compactions: Arc<AtomicU64>,
 }
 
@@ -187,19 +187,9 @@ impl ResponsesTransport for CompactionTransport {
         if request.tools_allowed.as_ref().is_some_and(Vec::is_empty) {
             assert!(request.tools.is_empty());
             self.compactions.fetch_add(1, Ordering::Relaxed);
-            for call_id in ["raw-pending-call", "typed-pending-call"] {
-                assert!(
-                    !request
-                        .input
-                        .iter()
-                        .any(|item| item.0["call_id"] == call_id),
-                    "compaction must not summarize an unanswered call: {:#?}",
-                    request.input
-                );
-            }
             return Ok(message_turn(
                 "plain-text-compaction",
-                "Keep the raw and typed operations pending.",
+                "Both the raw and typed operations completed successfully.",
             ));
         }
 
@@ -210,72 +200,57 @@ impl ResponsesTransport for CompactionTransport {
         };
         match round {
             1 => Ok(ResponsesTurn {
-                response_id: "pending-calls".into(),
+                response_id: "held-calls".into(),
                 items: vec![
                     harness::item::Item(json!({
-                        "type":"custom_tool_call",
-                        "call_id":"raw-pending-call",
-                        "name":"raw_hold",
-                        "input":"opaque raw input"
+                        "type":"function_call", "call_id":"raw-held-call",
+                        "name":"raw_hold", "arguments":{"text":"opaque raw input"}
                     })),
                     harness::item::Item(json!({
-                        "type":"function_call",
-                        "call_id":"typed-pending-call",
-                        "name":"typed_hold",
-                        "arguments":"{\"value\":7}"
+                        "type":"function_call", "call_id":"typed-held-call",
+                        "name":"typed_hold", "arguments":{"value":7}
                     })),
                 ],
-                usage: harness::transport::Usage {
-                    input_tokens: Some(100_001),
-                    ..Default::default()
-                },
+                usage: Default::default(),
             }),
             2 => {
-                for call_id in ["raw-pending-call", "typed-pending-call"] {
+                for (call_id, expected) in [
+                    ("raw-held-call", "raw final output"),
+                    ("typed-held-call", "typed final output"),
+                ] {
+                    let outputs = request
+                        .input
+                        .iter()
+                        .filter(|item| {
+                            item.0["type"] == "function_call_output" && item.0["call_id"] == call_id
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(outputs.len(), 1, "one final result for {call_id}");
                     assert!(
-                        request
-                            .input
-                            .iter()
-                            .any(|item| item.0["call_id"] == call_id),
-                        "successor request must carry exact pending call {call_id}: {:#?}",
-                        request.input
+                        outputs[0].0.to_string().contains(expected),
+                        "final output for {call_id}: {:?}",
+                        outputs[0]
                     );
                 }
-                let _ = self.successor_seen.send(());
-                Ok(message_turn("await-late-output", "Waiting for both tools."))
+                let _ = self.final_outputs_seen.send(());
+                let mut turn = message_turn("compact-final-results", &"x".repeat(8192));
+                turn.items[0].0["phase"] = json!("commentary");
+                turn.usage.input_tokens = Some(100_001);
+                Ok(turn)
             }
             3 => {
-                for (call_id, expected) in [
-                    ("raw-pending-call", "raw late output"),
-                    ("typed-pending-call", "typed late output"),
-                ] {
-                    assert!(
-                        request.input.iter().any(|item| {
-                            item.0["call_id"] == call_id && item.0.to_string().contains(expected)
-                        }),
-                        "successor request must contain late output for {call_id}: {:#?}",
-                        request.input
-                    );
-                }
-                let _ = self.late_output_seen.send(());
-                Ok(message_turn("finished", "Both late outputs were retained."))
+                let _ = self.successor_seen.send(());
+                Ok(message_turn(
+                    "finished",
+                    "Both final results were retained.",
+                ))
             }
             4 => Ok(ResponsesTurn {
-                response_id: "pending-before-cancel".into(),
-                items: vec![
-                    harness::item::Item(json!({
-                        "type":"custom_tool_call",
-                        "call_id":"cancel-pending-call",
-                        "name":"raw_hold",
-                        "input":"hold until Engine cancellation"
-                    })),
-                    harness::item::Item(json!({
-                        "type":"message",
-                        "role":"assistant",
-                        "phase":"final_answer",
-                        "content":[{"type":"output_text","text":"cancel this pending call"}]
-                    })),
-                ],
+                response_id: "held-before-cancel".into(),
+                items: vec![harness::item::Item(json!({
+                    "type":"function_call", "call_id":"cancel-held-call",
+                    "name":"raw_hold", "arguments":{"text":"hold until Engine cancellation"}
+                }))],
                 usage: Default::default(),
             }),
             other => panic!("unexpected model request {other}"),
@@ -297,7 +272,7 @@ fn message_turn(response_id: &str, text: &str) -> ResponsesTurn {
 }
 
 #[tokio::test]
-async fn engine_component_carries_raw_and_typed_pending_calls_through_compaction_and_late_output() {
+async fn engine_component_waits_for_raw_and_typed_final_results_before_compaction() {
     let campaign = TestCampaign::start().await;
     campaign
         .run_scenario(|campaign| {
@@ -312,7 +287,7 @@ async fn engine_component_carries_raw_and_typed_pending_calls_through_compaction
                         HostedTool::Custom(CustomToolDeclaration {
                             name: "raw_hold".into(),
                             description: "Hold a raw call until the test releases it.".into(),
-                            schedule: exomonad_tool::ToolScheduling::default(),
+                            schedule: exomonad_tool::ToolScheduling::Concurrent,
                             implementation: exomonad_tool::ToolImplementation::default(),
                             effect_keys: Vec::new(),
                         }),
@@ -327,15 +302,15 @@ async fn engine_component_carries_raw_and_typed_pending_calls_through_compaction
                             }),
                             output_schema: None,
                             kind: ToolKind::Call,
-                            schedule: exomonad_tool::ToolScheduling::default(),
+                            schedule: exomonad_tool::ToolScheduling::Concurrent,
                             implementation: exomonad_tool::ToolImplementation::default(),
                             effect_keys: Vec::new(),
                         }),
                     ],
                     releases: Arc::new(Mutex::new(HashMap::from([
-                        ("raw-pending-call".into(), raw_release_rx),
-                        ("typed-pending-call".into(), typed_release_rx),
-                        ("cancel-pending-call".into(), cancel_release_rx),
+                        ("raw-held-call".into(), raw_release_rx),
+                        ("typed-held-call".into(), typed_release_rx),
+                        ("cancel-held-call".into(), cancel_release_rx),
                     ]))),
                     started: started_tx,
                     settled: settled_tx,
@@ -383,18 +358,18 @@ async fn engine_component_carries_raw_and_typed_pending_calls_through_compaction
                     AgentPath("/root".into()),
                     None,
                     installation,
-                    Some("exercise pending-call compaction".into()),
+                    Some("exercise final-result compaction".into()),
                 )
                 .await
                 .unwrap();
                 let (lifecycle, _lifecycle_rx) =
                     watch::channel((Some(actor), harness::server::HostActorLifecycle::Waiting));
                 let (successor_tx, mut successor_rx) = mpsc::unbounded_channel();
-                let (late_output_tx, mut late_output_rx) = mpsc::unbounded_channel();
+                let (final_outputs_tx, mut final_outputs_rx) = mpsc::unbounded_channel();
                 let transport = CompactionTransport {
                     model_requests: Arc::new(Mutex::new(Vec::new())),
                     successor_seen: successor_tx,
-                    late_output_seen: late_output_tx,
+                    final_outputs_seen: final_outputs_tx,
                     compactions: Arc::new(AtomicU64::new(0)),
                 };
                 let settings_for_engine = settings.clone();
@@ -409,7 +384,7 @@ async fn engine_component_carries_raw_and_typed_pending_calls_through_compaction
                         &settings_for_engine,
                         "offline-compaction".into(),
                         Effort::Medium,
-                        "production pending-call test".into(),
+                        "production final-result test".into(),
                         embedded.cancellation_rx,
                         lifecycle,
                         actor,
@@ -430,39 +405,70 @@ async fn engine_component_carries_raw_and_typed_pending_calls_through_compaction
                     [first.as_str(), second.as_str()]
                         .into_iter()
                         .collect::<std::collections::HashSet<_>>(),
-                    ["raw-pending-call", "typed-pending-call"]
-                        .into_iter()
-                        .collect()
+                    ["raw-held-call", "typed-held-call"].into_iter().collect()
                 );
-                tokio::time::timeout(Duration::from_secs(10), successor_rx.recv())
-                    .await
-                    .expect("compacted successor request did not include pending calls")
-                    .expect("transport dropped successor signal");
+                assert_eq!(transport.model_requests.lock().unwrap().len(), 1);
+                assert_eq!(transport.compactions.load(Ordering::Relaxed), 0);
                 raw_release_tx.send(()).unwrap();
-                typed_release_tx.send(()).unwrap();
-                for _ in 0..2 {
+                assert_eq!(
                     tokio::time::timeout(Duration::from_secs(5), settled_rx.recv())
                         .await
-                        .expect("released operations did not settle")
-                        .expect("test endpoint dropped settlement observer");
-                }
-                conversation
-                    .input(
-                        "release-follow-up",
-                        "operator",
-                        "Continue after both held operations settle.",
-                    )
+                        .unwrap()
+                        .unwrap(),
+                    "raw-held-call"
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), final_outputs_rx.recv())
+                        .await
+                        .is_err(),
+                    "one final result cannot bypass the other held handler"
+                );
+                assert_eq!(transport.model_requests.lock().unwrap().len(), 1);
+                assert_eq!(transport.compactions.load(Ordering::Relaxed), 0);
+                typed_release_tx.send(()).unwrap();
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), settled_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    "typed-held-call"
+                );
+                tokio::time::timeout(Duration::from_secs(10), final_outputs_rx.recv())
                     .await
+                    .expect("Engine did not deliver both final outputs")
                     .unwrap();
-                tokio::time::timeout(Duration::from_secs(5), late_output_rx.recv())
+                tokio::time::timeout(Duration::from_secs(10), successor_rx.recv())
                     .await
-                    .expect("Engine did not make a request after both late outputs settled")
-                    .expect("transport dropped late-output request signal");
+                    .expect("Engine did not continue after compaction")
+                    .unwrap();
+                for call in ["raw-held-call", "typed-held-call"] {
+                    let claims = service
+                        .runtime
+                        .store()
+                        .claims(&CallId(call.into()))
+                        .unwrap();
+                    assert!(!claims.is_empty());
+                    let original = claims[0].operation.clone();
+                    assert_eq!(original.call.0, call);
+                    assert!(claims.iter().any(|claim| claim.request == original.request));
+                    assert!(claims.iter().all(|claim| {
+                        claim.operation == original && claim.state == ClaimState::Settled
+                    }));
+                    assert!(
+                        service
+                            .runtime
+                            .store()
+                            .replay_output_operation(&original)
+                            .unwrap()
+                            .is_some(),
+                        "compaction must retain the original final output for {call}"
+                    );
+                }
                 conversation
                     .input(
                         "begin-pending-cancel",
                         "operator",
-                        "Start a held operation so the Engine can cancel it.",
+                        "Start a held invocation so the Engine can cancel it.",
                     )
                     .await
                     .unwrap();
@@ -471,7 +477,7 @@ async fn engine_component_carries_raw_and_typed_pending_calls_through_compaction
                         .await
                         .expect("cancellable operation did not start")
                         .expect("test endpoint dropped start observer"),
-                    "cancel-pending-call"
+                    "cancel-held-call"
                 );
                 stop_driver.send_replace(true);
                 tokio::time::timeout(Duration::from_secs(10), &mut running)
@@ -485,15 +491,15 @@ async fn engine_component_carries_raw_and_typed_pending_calls_through_compaction
                         .await
                         .expect("cancelled test future did not exit after release")
                         .expect("test endpoint dropped settlement observer"),
-                    "cancel-pending-call"
+                    "cancel-held-call"
                 );
                 let requests = transport.model_requests.lock().unwrap();
                 assert_eq!(requests.len(), 4);
                 for (call_id, output) in [
-                    ("raw-pending-call", "raw late output"),
-                    ("typed-pending-call", "typed late output"),
+                    ("raw-held-call", "raw final output"),
+                    ("typed-held-call", "typed final output"),
                 ] {
-                    assert!(requests[2].input.iter().any(|item| {
+                    assert!(requests[1].input.iter().any(|item| {
                         item.0["call_id"] == call_id && item.0.to_string().contains(output)
                     }));
                 }
@@ -502,7 +508,7 @@ async fn engine_component_carries_raw_and_typed_pending_calls_through_compaction
                 let cancellation_claim = service
                     .runtime
                     .store()
-                    .claims(&CallId("cancel-pending-call".into()))
+                    .claims(&CallId("cancel-held-call".into()))
                     .unwrap();
                 assert_eq!(cancellation_claim.len(), 1);
                 assert_eq!(cancellation_claim[0].state, ClaimState::Settled);
@@ -550,24 +556,53 @@ impl ResponsesTransport for FailedCompactionTransport {
         let round = self.normal_requests.fetch_add(1, Ordering::Relaxed);
         match round {
             0 => Ok(ResponsesTurn {
-                response_id: "pending-before-failed-compaction".into(),
+                response_id: "held-before-failed-compaction".into(),
                 items: vec![harness::item::Item(json!({
-                    "type":"custom_tool_call",
-                    "call_id":"cleanup-after-failed-compaction",
-                    "name":"raw_hold",
-                    "input":"hold until the test cancels the Engine"
+                    "type":"function_call", "call_id":"final-before-failed-compaction",
+                    "name":"raw_hold", "arguments":{"text":"hold before final result"}
                 }))],
-                usage: harness::transport::Usage {
-                    input_tokens: Some(100_001),
-                    ..Default::default()
-                },
+                usage: Default::default(),
             }),
             1 => {
+                let outputs = request
+                    .input
+                    .iter()
+                    .filter(|item| {
+                        item.0["type"] == "function_call_output"
+                            && item.0["call_id"] == "final-before-failed-compaction"
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(outputs.len(), 1);
+                assert!(outputs[0].0.to_string().contains("raw final output"));
+                let mut turn = message_turn("trigger-failed-compaction", &"x".repeat(8192));
+                turn.items[0].0["phase"] = json!("commentary");
+                turn.usage.input_tokens = Some(100_001);
+                Ok(turn)
+            }
+            2 => {
+                let outputs = request
+                    .input
+                    .iter()
+                    .filter(|item| {
+                        item.0["type"] == "function_call_output"
+                            && item.0["call_id"] == "final-before-failed-compaction"
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    outputs.len(),
+                    1,
+                    "failed compaction must keep the original history"
+                );
+                assert!(outputs[0].0.to_string().contains("raw final output"));
                 let _ = self.resumed_after_failure.send(());
-                Ok(message_turn(
-                    "continued-after-failed-compaction",
-                    "Continue.",
-                ))
+                Ok(ResponsesTurn {
+                    response_id: "held-after-failed-compaction".into(),
+                    items: vec![harness::item::Item(json!({
+                        "type":"function_call", "call_id":"cleanup-after-failed-compaction",
+                        "name":"raw_hold", "arguments":{"text":"hold until Engine cancellation"}
+                    }))],
+                    usage: Default::default(),
+                })
             }
             other => panic!("unexpected unbounded normal request {other}"),
         }
@@ -575,7 +610,7 @@ impl ResponsesTransport for FailedCompactionTransport {
 }
 
 #[tokio::test]
-async fn engine_component_compaction_failure_continues_once_then_cleans_pending_call_on_cancel() {
+async fn engine_component_failed_compaction_preserves_final_result_and_cleans_next_invocation() {
     let campaign = TestCampaign::start().await;
     campaign
         .run_scenario(|campaign| {
@@ -583,18 +618,19 @@ async fn engine_component_compaction_failure_continues_once_then_cleans_pending_
                 let (started_tx, mut started_rx) = mpsc::unbounded_channel();
                 let (settled_tx, mut settled_rx) = mpsc::unbounded_channel();
                 let (release_tx, release_rx) = oneshot::channel();
+                let (initial_release_tx, initial_release_rx) = oneshot::channel();
                 let endpoint = GatedEndpoint {
                     tools: vec![HostedTool::Custom(CustomToolDeclaration {
                         name: "raw_hold".into(),
                         description: "Hold a raw call until the test releases it.".into(),
-                        schedule: exomonad_tool::ToolScheduling::default(),
+                        schedule: exomonad_tool::ToolScheduling::Concurrent,
                         implementation: exomonad_tool::ToolImplementation::default(),
                         effect_keys: Vec::new(),
                     })],
-                    releases: Arc::new(Mutex::new(HashMap::from([(
-                        "cleanup-after-failed-compaction".into(),
-                        release_rx,
-                    )]))),
+                    releases: Arc::new(Mutex::new(HashMap::from([
+                        ("final-before-failed-compaction".into(), initial_release_rx),
+                        ("cleanup-after-failed-compaction".into(), release_rx),
+                    ]))),
                     started: started_tx,
                     settled: settled_tx,
                 };
@@ -676,9 +712,24 @@ async fn engine_component_compaction_failure_continues_once_then_cleans_pending_
                 assert_eq!(
                     tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
                         .await
-                        .expect("pending operation did not start")
+                        .unwrap()
                         .unwrap(),
-                    "cleanup-after-failed-compaction"
+                    "final-before-failed-compaction"
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), compaction_rx.recv())
+                        .await
+                        .is_err(),
+                    "compaction cannot bypass the held final result"
+                );
+                assert_eq!(transport.normal_requests.load(Ordering::Relaxed), 1);
+                initial_release_tx.send(()).unwrap();
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), settled_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    "final-before-failed-compaction"
                 );
                 tokio::time::timeout(Duration::from_secs(10), compaction_rx.recv())
                     .await
@@ -686,9 +737,16 @@ async fn engine_component_compaction_failure_continues_once_then_cleans_pending_
                     .expect("transport dropped compaction signal");
                 tokio::time::timeout(Duration::from_secs(10), resumed_rx.recv())
                     .await
-                    .expect("Engine did not continue on the original window")
+                    .expect("Engine did not continue on the original history")
                     .expect("transport dropped post-failure signal");
-                assert_eq!(transport.normal_requests.load(Ordering::Relaxed), 2);
+                assert_eq!(transport.normal_requests.load(Ordering::Relaxed), 3);
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    "cleanup-after-failed-compaction"
+                );
                 stop_driver.send_replace(true);
                 tokio::time::timeout(Duration::from_secs(10), &mut running)
                     .await
@@ -715,6 +773,26 @@ async fn engine_component_compaction_failure_continues_once_then_cleans_pending_
                 let attempt: serde_json::Value =
                     serde_json::from_str(&attempts[0].payload).unwrap();
                 assert_eq!(attempt["outcome"], "failed");
+                let original_claims = service
+                    .runtime
+                    .store()
+                    .claims(&CallId("final-before-failed-compaction".into()))
+                    .unwrap();
+                assert_eq!(
+                    original_claims.len(),
+                    1,
+                    "failed compaction creates no inherited claimant"
+                );
+                let original = &original_claims[0];
+                assert_eq!(original.request, original.operation.request);
+                assert_eq!(original.state, ClaimState::Settled);
+                let retained = service
+                    .runtime
+                    .store()
+                    .replay_output_operation(&original.operation)
+                    .unwrap()
+                    .expect("failed compaction retains the original final result");
+                assert!(retained.0.to_string().contains("raw final output"));
                 let claim = service
                     .runtime
                     .store()

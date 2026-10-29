@@ -1,9 +1,9 @@
-//! Request-owned installed handlers across actor reload and pending compaction.
+//! Request-owned installed handlers across reload and the final-result barrier.
 
-use super::test_campaign::{dispatch_structured_tool, scripted_tool_call};
+use super::test_campaign::dispatch_structured_tool;
 use super::*;
 use harness::{
-    item::{Item, ToolExecution, ToolInput},
+    item::Item,
     model::{CallId, ConversationIdentity, OperationId, RequestId},
     store::ClaimState,
     transport::sse::StreamEvent,
@@ -112,7 +112,7 @@ fn message_turn(id: &str, tokens: u64, phase: MessagePhase) -> ResponsesTurn {
         response_id: id.into(),
         items: vec![Item(json!({
             "type":"message", "role":"assistant", "phase":phase,
-            "content":[{"type":"output_text","text":"The typed operation remains retained."}]
+            "content":[{"type":"output_text","text":"The final typed result remains retained."}]
         }))],
         usage: Usage {
             input_tokens: Some(tokens),
@@ -121,85 +121,13 @@ fn message_turn(id: &str, tokens: u64, phase: MessagePhase) -> ResponsesTurn {
     }
 }
 
-fn bounded_receipt(value: &Value) -> Value {
-    json!({
-        "status": value["status"],
-        "total": value["total"],
-        "nextIndex": value["nextIndex"],
-        "items": value["items"].as_array().into_iter().flatten().take(4).map(|item| {
-            json!({
-                "status":item["status"],
-                "failureLayer":item["failureLayer"],
-                "output":item["output"].as_str().map(|text| text.chars().take(512).collect::<String>()),
-            })
-        }).collect::<Vec<_>>(),
-    })
-}
-
-async fn assert_pending(host: &HostedTestRuntime, operation: &OperationId, phase: &str) {
-    let output = host.runtime.scheduler().output(operation).await.unwrap();
-    if let Some(output) = output {
-        let terminal = match &output {
-            JobOutput::Completed(Ok(value)) => {
-                json!({"kind":"completed", "receipt":bounded_receipt(value)})
-            }
-            JobOutput::Completed(Err(error)) => json!({
-                "kind":"failed", "message":error.message().chars().take(512).collect::<String>(),
-                "metadata":error.metadata(),
-            }),
-            JobOutput::Cancelled => json!({"kind":"cancelled"}),
-            JobOutput::CancelledWithReceipt(receipt) => {
-                json!({"kind":"cancelled", "receipt":receipt})
-            }
-            JobOutput::Interrupted => json!({"kind":"interrupted"}),
-            JobOutput::CancellationUnconfirmed(error) => json!({
-                "kind":"cancellation_unconfirmed", "message":error.message().chars().take(512).collect::<String>(),
-            }),
-        };
-        let store = host.runtime.store();
-        let retained = store
-            .replay_output_operation(operation)
-            .unwrap()
-            .and_then(|item| {
-                item.0["output"]
-                    .as_str()
-                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            });
-        let claims = store.claims_for_operation(operation).unwrap();
-        let evidence = json!({
-            "phase":phase, "operation":operation, "scheduler":terminal,
-            "retained":retained.as_ref().map(bounded_receipt),
-            "claims":claims.iter().take(4).map(|claim| json!({
-                "request":claim.request, "outputHash":claim.output,
-                "state":match claim.state {
-                    ClaimState::Pending => "pending",
-                    ClaimState::Settled => "settled",
-                    ClaimState::Interrupted => "interrupted",
-                },
-            })).collect::<Vec<_>>(),
-        });
-        if let Some(root) = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
-            let root = std::path::PathBuf::from(root);
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(
-                root.join(format!("{phase}-terminal.json")),
-                serde_json::to_vec_pretty(&evidence).unwrap(),
-            )
-            .unwrap();
-        }
-        panic!("typed operation unexpectedly terminal at pending boundary: {evidence}");
-    }
-}
-
-fn probe_turn(id: &str, call: &str, pause: u32, execution: ToolExecution) -> ResponsesTurn {
+fn probe_turn(id: &str, call: &str) -> ResponsesTurn {
     ResponsesTurn {
         response_id: id.into(),
-        items: vec![scripted_tool_call(
-            call,
-            "probe",
-            ToolInput::Function(json!({"number":40,"delay":pause})),
-            execution,
-        )],
+        items: vec![Item(json!({
+            "type":"function_call", "call_id":call, "name":"probe",
+            "arguments":{"number":40}
+        }))],
         usage: Usage::default(),
     }
 }
@@ -275,7 +203,7 @@ async fn completed(host: &HostedTestRuntime, operation: &OperationId, expected: 
 }
 
 #[tokio::test]
-async fn real_host_pins_typed_handler_across_reload_and_pending_compaction() {
+async fn real_host_pins_issued_typed_handler_across_reload_and_final_result_compaction() {
     let files = tempfile::tempdir().unwrap();
     let assets = super::test_campaign::hosted_browser_assets();
     let secret = "request-reload-secret-is-long-enough";
@@ -371,12 +299,7 @@ async fn real_host_pins_typed_handler_across_reload_and_pending_compaction() {
             let compiled_after_reload = tidepool_extract_cmd::extract_spawn_count();
             first
                 .reply
-                .send(probe_turn(
-                    "old-issued-handler",
-                    OLD_CALL,
-                    60,
-                    ToolExecution::Asynchronous,
-                ))
+                .send(probe_turn("old-issued-handler", OLD_CALL))
                 .unwrap();
 
             let before_compaction = issued(&mut receiver).await;
@@ -390,30 +313,17 @@ async fn real_host_pins_typed_handler_across_reload_and_pending_compaction() {
                     incarnation: target.incarnation.clone()
                 }
             );
-            let context = exomonad_tool::ToolInvocationContext {
-                origin: exomonad_tool::ToolInvocationOrigin::Model(
-                    embedded_harness::original_operation(&target, &old).unwrap(),
-                ),
-                call_id: OLD_CALL.into(),
-                namespace: None,
-            };
-            tokio::time::timeout(Duration::from_secs(90), async {
-                while host
-                    .context
-                    .actor
-                    .hosted_workbench_waiting(&context)
-                    .is_none()
-                {
-                    assert_pending(host, &old, "before-sleep-armed").await;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("old installed handler must park in actual resident Sleep");
+            completed(host, &old, 42).await;
             assert_eq!(before_compaction.request.tools, declared);
-            assert_eq!(outputs(&before_compaction.request, OLD_CALL).count(), 0);
+            let retained = outputs(&before_compaction.request, OLD_CALL).collect::<Vec<_>>();
+            assert_eq!(
+                retained.len(),
+                1,
+                "the issued handler must finish before inference"
+            );
+            assert_value(retained[0], OLD_CALL, 42);
             let mut trigger = message_turn(
-                "compact-pending-typed-call",
+                "compact-final-typed-result",
                 100_001,
                 MessagePhase::Commentary,
             );
@@ -428,11 +338,11 @@ async fn real_host_pins_typed_handler_across_reload_and_pending_compaction() {
                 .tools_allowed
                 .as_ref()
                 .is_some_and(Vec::is_empty));
-            assert_pending(host, &old, "compaction-issued").await;
+            completed(host, &old, 42).await;
             compact
                 .reply
                 .send(message_turn(
-                    "pending-typed-summary",
+                    "final-typed-summary",
                     0,
                     MessagePhase::FinalAnswer,
                 ))
@@ -441,30 +351,13 @@ async fn real_host_pins_typed_handler_across_reload_and_pending_compaction() {
             let successor_request = successor.id.clone().expect("compacted successor identity");
             assert_ne!(successor_request, original_request);
             assert_eq!(successor.request.tools, declared);
-            assert!(successor.request.input.iter().any(|item| {
-                item.0["type"] == "function_call" && item.0["call_id"] == OLD_CALL
-            }));
-            assert_eq!(outputs(&successor.request, OLD_CALL).count(), 0);
-            assert_eq!(
-                real_host_late_output_tests::assert_applied_compaction(host, &old),
-                successor_request,
-            );
-            let inherited = host.runtime.store().claims_for_operation(&old).unwrap();
-            assert_eq!(inherited.len(), 2, "original and compacted claimant only");
-            assert!(inherited
-                .iter()
-                .any(|claim| claim.request == successor_request));
-            assert!(inherited
-                .iter()
-                .all(|claim| claim.operation == old && claim.state == ClaimState::Pending));
+            real_host_late_output_tests::assert_applied_compaction(host, &old);
+            // The old output remains durable under its issuing operation even
+            // when the provider history has been replaced by a summary.
+            completed(host, &old, 42).await;
             successor
                 .reply
-                .send(probe_turn(
-                    "new-installed-handler",
-                    NEW_CALL,
-                    0,
-                    ToolExecution::Synchronous,
-                ))
+                .send(probe_turn("new-installed-handler", NEW_CALL))
                 .unwrap();
 
             let after_new_call = issued(&mut receiver).await;
@@ -472,54 +365,19 @@ async fn real_host_pins_typed_handler_across_reload_and_pending_compaction() {
             assert_eq!(new.request, successor_request);
             assert_eq!(new.origin, old.origin);
             completed(host, &new, 43).await;
-            assert_eq!(outputs(&after_new_call.request, OLD_CALL).count(), 0);
-            // Retain the already-issued model request while the original Sleep settles.
-            // Its final answer is followed by the pending job's retained-output continuation.
-            completed(host, &old, 42).await;
-            after_new_call
-                .reply
-                .send(message_turn(
-                    "new-result-is-retained",
-                    0,
-                    MessagePhase::FinalAnswer,
-                ))
-                .unwrap();
+            let retained = outputs(&after_new_call.request, NEW_CALL).collect::<Vec<_>>();
+            assert_eq!(
+                retained.len(),
+                1,
+                "new handler must return one final result"
+            );
+            assert_value(retained[0], NEW_CALL, 43);
             assert_eq!(
                 tidepool_extract_cmd::extract_spawn_count(),
                 compiled_after_reload,
                 "old and new installed typed handlers must issue no compiler requests"
             );
-
-            // The retained late output drives the actual successor inference.
-            // Consume that request before expecting the host to become idle.
-            let final_request = issued(&mut receiver).await;
-            assert_eq!(final_request.request.tools, declared);
-            for (call, expected) in [(OLD_CALL, 42), (NEW_CALL, 43)] {
-                let retained = outputs(&final_request.request, call).collect::<Vec<_>>();
-                assert_eq!(
-                    retained.len(),
-                    1,
-                    "each original typed result must appear exactly once"
-                );
-                assert_value(retained[0], call, expected);
-            }
-            assert_eq!(
-                host.runtime
-                    .store()
-                    .claims(&CallId(OLD_CALL.into()))
-                    .unwrap()
-                    .len(),
-                2
-            );
-            assert_eq!(
-                host.runtime
-                    .store()
-                    .claims(&CallId(NEW_CALL.into()))
-                    .unwrap()
-                    .len(),
-                1
-            );
-            final_request
+            after_new_call
                 .reply
                 .send(message_turn(
                     "both-original-results-once",
