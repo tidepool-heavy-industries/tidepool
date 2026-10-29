@@ -1434,16 +1434,17 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
         .ok_or_else(|| runtime_error("compiler executable path is not UTF-8"))?
         .to_owned();
     let compiler_service = compiler_service::CompilerService::issue(&run_root)?;
-    let mut compiler_launch = compiler_daemon_launch(
-        &workspace,
-        &compiler_socket,
-        compiler_service.owner(),
+    let mut compiler_launch = prepare_compiler_window(
+        &run_root,
+        &coordinates,
+        &compiler_service,
         compiler_program,
-        &run_id,
+        &compiler_socket,
         &compiler_log_path,
         &configuration.compiler,
         &selected_environment,
-    )?;
+    )
+    .await?;
     let scoped_compiler = slice.scope(slice.verified_command(
         &executable,
         exomonad_node::ProcessInvocation {
@@ -1627,16 +1628,17 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
     if !compiler_ready {
         compiler_service =
             compiler_service::CompilerService::issue(&run_root).map_err(boot_refusal)?;
-        let mut launch = compiler_daemon_launch(
-            &coordinates.workspace,
-            &compiler_socket,
-            compiler_service.owner(),
+        let mut launch = prepare_compiler_window(
+            &run_root,
+            &coordinates,
+            &compiler_service,
             compiler.display().to_string(),
-            run_id,
+            &compiler_socket,
             &exomonad_compiler_log_path(&coordinates.workspace, run_id),
             &configuration.compiler,
             &selected_environment,
-        )?;
+        )
+        .await?;
         let scoped = slice.scope(slice.verified_command(
             &executable,
             exomonad_node::ProcessInvocation {
@@ -1646,10 +1648,10 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
         ));
         launch.program = scoped.program;
         launch.args = scoped.args;
-        let launched = if tmux.exists().await.map_err(HostCommandError::other)? {
-            tmux.spawn_window(&launch).await
-        } else {
-            tmux.create(&launch).await
+        let launched = match tmux.exists().await {
+            Ok(true) => tmux.spawn_window(&launch).await,
+            Ok(false) => tmux.create(&launch).await,
+            Err(error) => Err(error),
         };
         if let Err(error) = launched {
             return Err(settle_startup_failure(
@@ -1909,6 +1911,39 @@ async fn stop_host_unit(systemctl: &Path, unit: &str) -> Result<(), Box<dyn std:
         properties.trim(),
         String::from_utf8_lossy(&observed.stderr).trim(),
     )))
+}
+
+/// Once compiler ownership is issued, fallible launch preparation settles
+/// through the same ordered owner as failures after process creation.
+async fn prepare_compiler_window(
+    run_root: &Path,
+    coordinates: &RunLaunchCoordinates,
+    service: &compiler_service::CompilerService,
+    program: String,
+    socket: &Path,
+    log_path: &Path,
+    compiler: &CompilerConfig,
+    selected_environment: &std::collections::BTreeMap<String, String>,
+) -> Result<TmuxLaunch, HostCommandError> {
+    match compiler_daemon_launch(
+        &coordinates.workspace,
+        socket,
+        service.owner(),
+        program,
+        &coordinates.run_id,
+        log_path,
+        compiler,
+        selected_environment,
+    ) {
+        Ok(launch) => Ok(launch),
+        Err(error) => Err(settle_startup_failure(
+            run_root,
+            coordinates,
+            service,
+            HostCommandError::other(error),
+        )
+        .await),
+    }
 }
 
 fn compiler_daemon_launch(
@@ -4723,7 +4758,7 @@ mod tests {
     }
 
     struct StartupTmux {
-        socket: String,
+        socket: Option<String>,
         session: TmuxSession,
         directory: tempfile::TempDir,
     }
@@ -4734,16 +4769,32 @@ mod tests {
                 clippy::disallowed_methods,
                 reason = "test owns this isolated tmux server"
             )]
-            let _ = std::process::Command::new("tmux")
-                .args(["-L", &self.socket, "kill-server"])
-                .output();
+            let mut command = std::process::Command::new("tmux");
+            if let Some(socket) = &self.socket {
+                command.args(["-L", socket, "kill-server"]);
+            } else {
+                command.args([
+                    "kill-session",
+                    "-t",
+                    &format!("={}", self.session.name().as_str()),
+                ]);
+            }
+            let _ = command.output();
         }
     }
 
     impl StartupTmux {
         async fn new() -> Self {
-            let socket = format!("exomonad-startup-{}", uuid::Uuid::new_v4().simple());
-            let session = TmuxSession::with_socket("startup", &socket).unwrap();
+            Self::create(true).await
+        }
+
+        async fn create(isolated: bool) -> Self {
+            let name = format!("exomonad-startup-{}", uuid::Uuid::new_v4().simple());
+            let socket = isolated.then(|| name.clone());
+            let session = match &socket {
+                Some(socket) => TmuxSession::with_socket(&name, socket).unwrap(),
+                None => TmuxSession::new(&name).unwrap(),
+            };
             let fixture = Self {
                 socket,
                 session,
@@ -4785,7 +4836,7 @@ mod tests {
                 &RunStatus::new(
                     run,
                     self.directory.path(),
-                    "startup",
+                    self.session.name().as_str(),
                     test_agent_defaults(),
                     phase,
                 )
@@ -4833,7 +4884,8 @@ mod tests {
     async fn startup_observer_lost_pane_does_not_claim_host_death() {
         let fixture = StartupTmux::new().await;
         let pane = fixture.host("sleep 60").await;
-        let neighbor = TmuxSession::with_socket("neighbor", &fixture.socket).unwrap();
+        let neighbor =
+            TmuxSession::with_socket("neighbor", fixture.socket.as_deref().unwrap()).unwrap();
         let target = neighbor
             .create(&fixture.launch("Neighbor", "sleep 60"))
             .await
@@ -4845,7 +4897,7 @@ mod tests {
         let moved = tokio::process::Command::new("tmux")
             .args([
                 "-L",
-                &fixture.socket,
+                fixture.socket.as_deref().unwrap(),
                 "move-pane",
                 "-s",
                 pane.as_str(),
@@ -5016,7 +5068,9 @@ mod tests {
 
     #[tokio::test]
     async fn startup_observer_cleanup_refusal_retains_release_stage_and_compiler() {
-        let fixture = StartupTmux::new().await;
+        // Production reconstructs this exact unique session on the default server.
+        let fixture = StartupTmux::create(false).await;
+        let diagnostic = fixture.host("sleep 60").await;
         let root = fixture.directory.path();
         let run_id = uuid::Uuid::new_v4().to_string();
         let compiler = compiler_service::CompilerService::issue(root).unwrap();
@@ -5032,7 +5086,7 @@ mod tests {
             version: RUN_LAUNCH_VERSION,
             run_id,
             workspace: root.into(),
-            session: "startup".into(),
+            session: fixture.session.name().as_str().into(),
             agent: test_agent_defaults(),
         };
         let primary = HostCommandError::StartupObservationLost {
@@ -5051,11 +5105,89 @@ mod tests {
             RunCleanupStage::HostRelease
         );
         assert!(settlement.status_publication.is_none());
+        // This is retained compiler selection evidence, not a live compiler.
         assert_eq!(
             std::fs::read(root.join("compiler-owner.json")).unwrap(),
             selection
         );
-        assert!(fixture.session.exists().await.unwrap());
+        assert!(
+            !fixture
+                .session
+                .pane_status(&diagnostic)
+                .await
+                .unwrap()
+                .unwrap()
+                .dead
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_compiler_preparation_refusal_settles_issued_owner() {
+        let fixture = StartupTmux::create(false).await;
+        let diagnostic = fixture.host("sleep 60").await;
+        let root = fixture.directory.path();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let compiler = compiler_service::CompilerService::issue(root).unwrap();
+        let selection = std::fs::read(root.join("compiler-owner.json")).unwrap();
+        fixture.status(&run_id, 0, RunPhase::Starting);
+        let coordinates = RunLaunchCoordinates {
+            version: RUN_LAUNCH_VERSION,
+            run_id,
+            workspace: root.into(),
+            session: fixture.session.name().as_str().into(),
+            agent: test_agent_defaults(),
+        };
+        let failure = prepare_compiler_window(
+            root,
+            &coordinates,
+            &compiler,
+            "not-launched".into(),
+            &root.join("compiler.sock"),
+            &root.join("compiler.log"),
+            &CompilerConfig::default(),
+            &std::collections::BTreeMap::from([(
+                "TIDEPOOL_TEST_TRACE_PROFILE".into(),
+                "invalid-selected-profile".into(),
+            )]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.exit_code(), 1);
+        let HostCommandError::StartupSettlement(settlement) = &failure else {
+            panic!("launch preparation bypassed settlement: {failure:?}")
+        };
+        assert!(settlement
+            .primary
+            .to_string()
+            .contains("invalid-selected-profile"));
+        // No frontend was launched to confirm this fresh owner's retirement.
+        // Missing retirement evidence remains a refusal, not invented success.
+        assert_eq!(
+            settlement.cleanup.as_ref().unwrap_err().stage,
+            RunCleanupStage::CompilerRetirement
+        );
+        assert!(settlement.status_publication.is_none());
+        assert_eq!(
+            std::fs::read(root.join("compiler-owner.json")).unwrap(),
+            selection
+        );
+        assert!(
+            !fixture
+                .session
+                .pane_status(&diagnostic)
+                .await
+                .unwrap()
+                .unwrap()
+                .dead
+        );
+        let published =
+            decode_run_status(&std::fs::read(root.join("status.json")).unwrap()).unwrap();
+        assert_eq!(
+            published.phase,
+            RunPhase::Failed {
+                error: failure.to_string()
+            }
+        );
     }
 
     #[tokio::test]
