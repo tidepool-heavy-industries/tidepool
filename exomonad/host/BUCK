@@ -741,6 +741,7 @@ tidepool_rust_isolated_test(
 rust_filegroup(
     name = "exomonad_host_unit_tests_sources",
     mapped_srcs = {
+        "toolchains//:workspace_git_resource[source_checks_file_snapshot_example_hs]": ".exomonad/workspace/checks/file-snapshot-example.hs",
         "//:actor_skill_exomonad_agent_spec": ".exomonad/workspace/skills/exomonad-agent-spec/SKILL.md",
         "//:facade_doc__exomonad_workspace_skills_exomonad_agent_work_SKILL_md": ".exomonad/workspace/skills/exomonad-agent-work/SKILL.md",
         "//:actor_skill_exomonad_cleanup": ".exomonad/workspace/skills/exomonad-cleanup/SKILL.md",
@@ -759,7 +760,7 @@ rust_filegroup(
         "//exomonad/examples/persona:authored_prompt_references_companion_compositions_md": "exomonad/examples/persona/.exomonad/prompts/references/companion-compositions.md",
         "//exomonad/examples/persona:authored_prompt_references_typesafe_compositions_md": "exomonad/examples/persona/.exomonad/prompts/references/typesafe-compositions.md",
         "//exomonad/examples/persona:authored_prompt_typesafe_ai_LICENSE_md": "exomonad/examples/persona/.exomonad/prompts/typesafe-ai-LICENSE.md",
-        "//exomonad/examples/workspace:facade_test_sources": "exomonad/examples/workspace",
+        "//exomonad/examples/workspace:facade_scaffold_sources": "exomonad/examples/workspace",
         "Cargo.toml": "exomonad/host/Cargo.toml",
         "src/actor_host.rs": "exomonad/host/src/actor_host.rs",
         "src/actor_host/agent_spec_tests.rs": "exomonad/host/src/actor_host/agent_spec_tests.rs",
