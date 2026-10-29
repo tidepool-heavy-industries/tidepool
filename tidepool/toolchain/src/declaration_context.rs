@@ -28424,15 +28424,15 @@ mod tests {
                 );
                 let rows = outputs
                     .iter()
-                    .map(|(product, _)| Arc::downgrade(&product.leaf.row))
-                    .chain(
-                        outputs[0]
-                            .0
-                            .dependencies
-                            .values()
-                            .map(|row| Arc::downgrade(&row.row)),
-                    )
-                    .collect::<Vec<_>>();
+                    .flat_map(|(product, _)| {
+                        std::iter::once(&product.leaf).chain(product.dependencies.values())
+                    })
+                    .fold(BTreeMap::<_, Vec<_>>::new(), |mut rows, row| {
+                        rows.entry(row.entry.descriptor.owner.clone())
+                            .or_default()
+                            .push(Arc::downgrade(&row.row));
+                        rows
+                    });
                 let paths = outputs
                     .iter()
                     .map(|(product, _)| product.leaf.row.interface.path.clone())
@@ -28450,7 +28450,12 @@ mod tests {
                     "detached rows retain no producing materialization"
                 );
             }
-            assert!(rows.iter().all(|row| row.upgrade().is_some()));
+            for (owner, candidates) in &rows {
+                assert!(
+                    candidates.iter().any(|row| row.upgrade().is_some()),
+                    "consumer retains one actually issued physical row for {owner:?}, warm={warm}"
+                );
+            }
             assert!(paths.iter().all(|path| path.is_file()));
             let directory = tempfile::tempdir().unwrap();
             let request = consumer
@@ -28463,7 +28468,7 @@ mod tests {
             request.validate_artifacts().unwrap();
             drop(request);
             drop(consumer);
-            assert!(rows.iter().all(|row| row.upgrade().is_none()));
+            assert!(rows.values().flatten().all(|row| row.upgrade().is_none()));
             assert!(paths.iter().all(|path| !path.exists()));
         }
     }

@@ -1343,9 +1343,10 @@ fn real_world_reference_history_restores_same_owner_and_rejects_crossed_ready() 
 #[test]
 #[ignore = "requires the declared rooted compiler service; toolchain_host_type_backing_test owns it"]
 fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer() {
-    let template = include_str!("../../tests/fixtures/world-native/CellTemplate.hs").replace(
+    let template = include_str!("../../tests/fixtures/world-native/CellTemplate.hs")
+        .replace("DataKinds, QuasiQuotes", "DataKinds, QuasiQuotes, OverloadedStrings").replace(
         "{{CELL_IMPORTS}}",
-        "import qualified Tidepool.Aeson.Value as Json\n{{CELL_IMPORTS}}",
+        "import Tidepool.Aeson (object, (.=), toJSON)\nimport qualified Tidepool.Aeson as TidepoolHostJson\n{{CELL_IMPORTS}}",
     );
     let ((endpoint, world, source, prepared), admission) = settle(|| {
         let (endpoint, world, source) = open_world_with_primary_and_module(
@@ -1357,7 +1358,7 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
             &endpoint,
             &world,
             &source,
-            "let original = Json.Array [Json.Null, Json.Bool True]".into(),
+            include_str!("../../tests/fixtures/world-native/HostJsonAnchor.hs").into(),
             None,
             &[(901, "original")],
             template.clone(),
@@ -1493,7 +1494,7 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
             &endpoint,
             visible.world(),
             &source,
-            "let observed = Json.Array [hostFirst, hostSecond]".into(),
+            "let observed = TidepoolHostJson.Array [hostFirst, hostSecond]".into(),
             None,
             &[(904, "observed")],
             template,
