@@ -421,12 +421,11 @@ impl OwnedServiceRun {
                 .as_ref()
                 .is_some_and(|pump| pump.stop_requested() || pump.terminal().is_some())
         {
-            self.report.socket_path.as_ref().map(|socket| {
-                match self.pump.as_ref().and_then(|pump| pump.epoch()) {
-                    Some(epoch) => daemon::StopRequest::start_epoch(socket, &epoch),
-                    None => daemon::StopRequest::start(socket),
-                }
-            })
+            self.report
+                .socket_path
+                .as_ref()
+                .zip(self.pump.as_ref().and_then(|pump| pump.epoch()))
+                .map(|(socket, epoch)| daemon::StopRequest::start_epoch(socket, &epoch))
         } else {
             None
         };
@@ -1902,6 +1901,22 @@ mod tests {
         assert_eq!(
             report["complete"], true,
             "settlement remains separate from daemon execution failure"
+        );
+    }
+    #[test]
+    fn owner_without_authenticated_epoch_never_stops_a_socket_occupant() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("foreign.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut owner = service_owner_fixture(root.path(), 0, vec![]);
+        owner.pump = None;
+        owner.report.socket_path = Some(socket);
+        assert!(owner.finish(Ok(0)).is_err());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "an unobserved service epoch cannot select an external STOP target"
         );
     }
     #[test]

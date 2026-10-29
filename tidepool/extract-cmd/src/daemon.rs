@@ -1788,9 +1788,6 @@ pub(crate) struct StopRequest {
     request: Vec<u8>,
 }
 impl StopRequest {
-    pub(crate) fn start(path: &Path) -> io::Result<Self> {
-        Self::start_request(path, STOP.to_vec())
-    }
     pub(crate) fn start_epoch(path: &Path, epoch: &[u8; 32]) -> io::Result<Self> {
         let mut request = STOP_EPOCH.to_vec();
         request.extend_from_slice(epoch);
