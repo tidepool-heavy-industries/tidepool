@@ -1834,82 +1834,260 @@ fn closing_one_realm_notifies_exact_retirement_and_preserves_sibling() {
     use std::sync::{Arc, Mutex};
     use tidepool_codegen::suspension::RealmId;
     use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
-    use tidepool_runtime::session::{ResidentContinuationEvent, SessionRunContext};
+    use tidepool_runtime::session::{ResidentContinuationEvent, SourceAdmissionError};
 
-    let mut notebook = Notebook::with_effects(&[tidepool_mcp::console_decl()]);
-    let compiled = notebook.prepare_expression("say \"pause\" >> pure (42 :: Int)");
-    let realms = [RealmId::fresh(), RealmId::fresh()];
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let observed = events.clone();
-    let observer: Arc<dyn Fn(ResidentContinuationEvent) + Send + Sync> =
-        Arc::new(move |event| observed.lock().unwrap().push(event));
-    let mut holes = Vec::new();
-    for realm in realms {
-        notebook
-            .session
-            .set_actor_execution(
-                SessionRunContext {
-                    resource_scope: realm,
-                    ..SessionRunContext::ROOT
-                },
-                EffectRunPolicy::SuspendAll,
-                LivePayloadPolicy::HASKELL_EFFECT_VALUE,
-            )
-            .unwrap();
-        let outcome = notebook
-            .session
-            .with_continuation_observer(observer.clone(), |session| {
-                source_action(session, &notebook.source, |session, settlement| {
-                    session.run_with_sites("realm_observation", compiled.code(), settlement)
-                })
-                .unwrap()
-            });
-        let ResidentOutcome::Suspended { hole, .. } = outcome else {
-            panic!("actual Console frame must park");
-        };
-        holes.push(hole);
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Event {
+        Retired(String, Result<(), SourceAdmissionError>),
+        Dropped(usize, Result<(), SourceAdmissionError>),
     }
-    let original = events.lock().unwrap().clone();
-    assert_eq!(
-        original,
-        holes
-            .iter()
-            .map(|hole| ResidentContinuationEvent::Parked(hole.cont_id().to_owned()))
-            .collect::<Vec<_>>()
-    );
-    let counts = notebook
-        .session
-        .with_continuation_observer(observer.clone(), |session| session.close_realm(realms[0]));
-    assert_eq!(counts.0, 1, "the closed realm retires its actual frame");
-    assert_eq!(notebook.session.parked_holes(), [holes[1].cont_id()]);
-    let mut expected = original;
-    expected.push(ResidentContinuationEvent::Retired(
-        holes[0].cont_id().to_owned(),
-    ));
-    assert_eq!(*events.lock().unwrap(), expected);
-    assert_eq!(
+    struct FrameOwner {
+        slot: usize,
+        source: Arc<RuntimeLexicalScopeLease>,
+        events: Arc<Mutex<Vec<Event>>>,
+    }
+    impl Drop for FrameOwner {
+        fn drop(&mut self) {
+            let read = self.source.validate_lexical_issuer();
+            self.events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(Event::Dropped(self.slot, read));
+        }
+    }
+    #[derive(Debug)]
+    struct ObserverPanic;
+
+    for panic_first in [false, true] {
+        let mut notebook = Notebook::with_effects(&[tidepool_mcp::console_decl()]);
+        let closed_realm = RealmId::fresh();
+        let sibling_realm = RealmId::fresh();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut checked_owners = Vec::new();
+        let mut reservations = Vec::new();
+        let mut holes = Vec::new();
+        let mut owners = Vec::new();
+        for (slot, realm) in [closed_realm, sibling_realm, closed_realm]
+            .into_iter()
+            .enumerate()
+        {
+            let checked = CheckedExecution::start(
+                &mut notebook.session,
+                &notebook.include,
+                &notebook.preamble,
+                &notebook.effect_stack,
+            );
+            let context = notebook.session.run_context();
+            notebook
+                .session
+                .set_actor_execution(
+                    tidepool_runtime::session::SessionRunContext {
+                        resource_scope: realm,
+                        ..context
+                    },
+                    EffectRunPolicy::SuspendAll,
+                    LivePayloadPolicy::HASKELL_EFFECT_VALUE,
+                )
+                .unwrap();
+            let (binder, compiled, reservation) = checked.compile(
+                &mut notebook.session,
+                "say \"pause\" >> pure (42 :: Int)",
+                "",
+            );
+            let outcome =
+                source_action(&mut notebook.session, &checked.source, |session, report| {
+                    session.run_observation_with_sites(
+                        compiled.code(),
+                        &binder,
+                        reservation.generation(),
+                        reservation.item().expression_lift().unwrap()
+                            == Some(
+                                tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful,
+                            ),
+                        report,
+                    )
+                })
+                .unwrap();
+            let ResidentOutcome::Suspended { hole, .. } = outcome else {
+                panic!("actual checked Console frame must park");
+            };
+            let owner = Arc::new(FrameOwner {
+                slot,
+                source: checked.source.clone(),
+                events: events.clone(),
+            });
+            owners.push(Arc::downgrade(&owner));
+            notebook
+                .session
+                .retain_continuation_resource_owner(&hole, owner)
+                .unwrap();
+            assert_eq!(notebook.session.parked_realm(&hole), Some(realm));
+            assert_eq!(
+                reservation
+                    .prefix()
+                    .snapshot()
+                    .compiler_prefix()
+                    .next_item(),
+                0
+            );
+            holes.push(hole);
+            reservations.push(reservation);
+            checked_owners.push(checked);
+        }
+        assert_eq!(notebook.session.parked_count(), 3);
+        assert_eq!(notebook.session.stowed_roots_count(), 3);
+        assert_eq!(notebook.session.close_realm(RealmId::ROOT), (0, 0));
+        assert_eq!(notebook.session.parked_holes().len(), 3);
+        assert!(events.lock().unwrap().is_empty());
+        assert!(owners.iter().all(|owner| owner.strong_count() == 1));
+
+        let observed = events.clone();
+        let read_source = notebook.source.clone();
+        let first = holes[0].cont_id().to_owned();
+        let observer: Arc<dyn Fn(ResidentContinuationEvent) + Send + Sync> =
+            Arc::new(move |event| {
+                if let ResidentContinuationEvent::Retired(name) = event {
+                    let read = read_source.validate_lexical_issuer();
+                    observed
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(Event::Retired(name.clone(), read));
+                    if panic_first && name == first {
+                        std::panic::panic_any(ObserverPanic);
+                    }
+                }
+            });
+        let restored_events = Arc::new(Mutex::new(Vec::new()));
+        let restored_observed = restored_events.clone();
+        let previous: Arc<dyn Fn(ResidentContinuationEvent) + Send + Sync> =
+            Arc::new(move |event| {
+                restored_observed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(event);
+            });
         notebook
             .session
-            .with_continuation_observer(observer.clone(), |session| session.close_realm(realms[0])),
-        (0, 0)
-    );
-    assert_eq!(
-        *events.lock().unwrap(),
-        expected,
-        "idempotent close reports no second retirement"
-    );
-    let outcome = notebook
-        .session
-        .with_continuation_observer(observer, |session| {
-            tidepool_testing::with_settlement(|settlement| {
-                session.resume_classified(holes[1].clone(), (), settlement)
-            })
-            .unwrap()
-        });
-    assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
-    expected.push(ResidentContinuationEvent::Retired(
-        holes[1].cont_id().to_owned(),
-    ));
-    assert_eq!(*events.lock().unwrap(), expected);
-    assert!(notebook.session.parked_holes().is_empty());
+            .with_continuation_observer(previous, |session| {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    session.with_continuation_observer(observer, |session| {
+                        session.close_realm(closed_realm)
+                    })
+                }));
+
+                // Observe native and metadata identity before any cleanup entry.
+                let metadata = session
+                    .parked_holes()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let native = session.parked_count();
+                let roots = session.stowed_roots_count();
+                let realms = holes
+                    .iter()
+                    .map(|hole| session.parked_realm(hole))
+                    .collect::<Vec<_>>();
+                let owner_counts = owners
+                    .iter()
+                    .map(|owner| owner.strong_count())
+                    .collect::<Vec<_>>();
+                eprintln!(
+                    "REALM_RECONCILIATION_HISTORY {}",
+                    serde_json::json!({
+                        "history": if panic_first { "first-observer-panic" } else { "normal" },
+                        "metadata": metadata,
+                        "native_frames": native,
+                        "stowed_roots": roots,
+                        "owner_counts": owner_counts,
+                        "panicked": result.is_err(),
+                        "returned_counts": result.as_ref().ok(),
+                    })
+                );
+                if panic_first {
+                    assert!(result
+                        .expect_err("the first observer must panic")
+                        .is::<ObserverPanic>());
+                } else {
+                    let counts = result.expect("normal close must return its native counts");
+                    assert_eq!(counts, (2, 0), "two frames and no realm-owned handles");
+                }
+                assert_eq!(metadata, [holes[1].cont_id()]);
+                assert_eq!(native, 1);
+                assert_eq!(roots, 1);
+                assert_eq!(realms, [None, Some(sibling_realm), None]);
+                assert_eq!(owner_counts, [0, 1, 0]);
+                let recorded = events.lock().unwrap().clone();
+                if panic_first {
+                    assert_eq!(
+                        recorded
+                            .iter()
+                            .filter(|event| matches!(event, Event::Retired(_, _)))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        recorded.first(),
+                        Some(&Event::Retired(holes[0].cont_id().to_owned(), Ok(())))
+                    );
+                    for slot in [0, 2] {
+                        assert_eq!(
+                            recorded
+                                .iter()
+                                .filter(|event| **event == Event::Dropped(slot, Ok(())))
+                                .count(),
+                            1
+                        );
+                    }
+                    assert_eq!(
+                        recorded.len(),
+                        3,
+                        "unvisited notifications are not delivered"
+                    );
+                } else {
+                    assert_eq!(
+                        recorded,
+                        vec![
+                            Event::Retired(holes[0].cont_id().to_owned(), Ok(())),
+                            Event::Dropped(0, Ok(())),
+                            Event::Retired(holes[2].cont_id().to_owned(), Ok(())),
+                            Event::Dropped(2, Ok(())),
+                        ]
+                    );
+                }
+                assert_eq!(session.close_realm(closed_realm), (0, 0));
+                assert_eq!(
+                    *events.lock().unwrap(),
+                    recorded,
+                    "already-empty close has no host effects"
+                );
+                let outcome =
+                    source_action(session, &checked_owners[1].source, |session, report| {
+                        session.resume_classified(holes[1].clone(), (), report)
+                    })
+                    .unwrap();
+                assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
+                assert_eq!(
+                    *restored_events.lock().unwrap(),
+                    [ResidentContinuationEvent::Retired(
+                        holes[1].cont_id().to_owned()
+                    )]
+                );
+                assert_eq!(
+                    reservations[1]
+                        .prefix()
+                        .snapshot()
+                        .compiler_prefix()
+                        .next_item(),
+                    1
+                );
+                drop(outcome);
+                assert_eq!(owners[1].strong_count(), 0);
+                assert_eq!(
+                    events.lock().unwrap().last(),
+                    Some(&Event::Dropped(1, Ok(())))
+                );
+                assert_eq!(session.parked_count(), 0);
+                assert!(session.parked_holes().is_empty());
+            });
+    }
 }

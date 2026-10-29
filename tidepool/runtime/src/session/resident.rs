@@ -5946,17 +5946,18 @@ where
         self.settle_dropped_custody();
         let counts = self.state.close_realm(realm);
         let survivors = self.state.parked_ids();
-        let observer = &self.continuation_observer;
-        self.parked.retain(|entry| {
-            if survivors.contains(&entry.id) {
-                true
-            } else {
-                if let Some(observer) = observer {
-                    observer(ResidentContinuationEvent::Retired(entry.name.clone()));
-                }
-                false
+        let (surviving, retired): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked)
+            .into_iter()
+            .partition(|entry| survivors.contains(&entry.id));
+        // Native close has committed. Publish the complete surviving index
+        // before an observer or retired metadata's host owner can unwind.
+        self.parked = surviving;
+        for entry in retired {
+            if let Some(observer) = &self.continuation_observer {
+                observer(ResidentContinuationEvent::Retired(entry.name.clone()));
             }
-        });
+            drop(entry);
+        }
         counts
     }
 
