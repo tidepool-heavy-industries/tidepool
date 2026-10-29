@@ -321,12 +321,6 @@ fn first_authored_projection_and_public_join_retain_initial_source_families() {
         1,
     )
     .unwrap();
-    assert!(matches!(
-        resident
-            .initialize_durable_public_scope(owner.clone(), public)
-            .unwrap(),
-        PublicManifestCommit::Durable
-    ));
     resident
         .set_run_context(SessionRunContext {
             lexical_scope: public,
@@ -338,6 +332,12 @@ fn first_authored_projection_and_public_join_retain_initial_source_families() {
         .stage_published_source_originals_in(public, initial_source)
         .unwrap();
     resident.state.publish_source_originals(pending).unwrap();
+    assert!(matches!(
+        resident
+            .initialize_durable_public_scope(owner.clone(), public)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
     assert!(
         crate::session::paired_publication::tip(resident.state.lib(), Generation(0))
             .unwrap()
