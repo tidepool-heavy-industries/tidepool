@@ -1251,6 +1251,8 @@ async fn provider_delivery_after_presentation(
             .unwrap();
             crate::exomonad::edit_fixture_project_config(&config.workspace.join(".exomonad"), |project| {
                 project.launch.embedded = config.embedded.clone();
+                project.inference = None;
+                crate::exomonad::author_scripted_model_catalog(project);
             });
             super::test_campaign::configure_scripted_model_catalog(config);
         },
