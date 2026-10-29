@@ -14,6 +14,12 @@ source-bundle emission, materialization and validation. Development identity
 covers the ordered pair of stdlib and actor roots; source capture must validate
 both against the exact build-owned identity.
 
+Fresh startup captures configuration, prompts and ordered source roots into its
+run. `FrozenWorkspace::capture` owns fresh admission; `reopen` requires the
+retained selection and never substitutes current project files. Lost accepted
+source or compiled originals refuse recovery. The source service owns explicit
+reload publication separately from boot selection.
+
 Workspace capture, inspection and drift exclude the exact `.exomonad/state`
 tree used for durable memory. Other authored directories named `state` remain
 inputs. Keep accepted source, installed tools and shared writable files distinct.
