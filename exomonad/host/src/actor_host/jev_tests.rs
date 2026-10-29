@@ -261,7 +261,11 @@ async fn template_bash_native_view_preserves_facts_and_unbound_hook_authority() 
     assert_eq!(facts["complete"], false);
     assert!(output.contains("read_output(session_id="), "{output}");
     assert!(response["items"][0]["installedBindings"].as_array().unwrap().is_empty());
-    assert!(!any_section_scoring_request(&backend), "unbound direct calls cannot prune");
+    assert_eq!(response["items"][0]["afterTool"]["annotation"], serde_json::json!({
+        "kind": "abstained",
+        "reason": "canonical tool result is unavailable; keeping the displayed result unchanged"
+    }), "the unbound guard runs before selection's size or history gates");
+    assert!(!any_selection_request(&backend), "unbound direct calls refuse before Jev");
     assert_eq!(commands.executions(), 1);
     assert!(commands.slice_requests.lock().is_empty(), "native view must not load full streams for Haskell formatting");
 
@@ -342,7 +346,7 @@ async fn template_bash_shows_any_length_output_raw_without_focus() {
         "output that fits the budget must not be truncated: {output}"
     );
     assert!(
-        !any_section_scoring_request(&backend),
+        !any_selection_request(&backend),
         "output without focus must never invoke Jev to score sections, for any length: {output}\nrequests: {:?}",
         backend.requests.lock()
     );
@@ -422,7 +426,7 @@ async fn template_bash_over_budget_native_view_bounds_work_and_preserves_endpoin
         "the no-focus path must not section or mark up output: {output}"
     );
     assert!(
-        !any_section_scoring_request(&backend),
+        !any_selection_request(&backend),
         "the no-focus path must never invoke Jev to score sections: {:?}",
         backend.requests.lock()
     );
@@ -494,23 +498,17 @@ async fn template_bash_focus_with_large_budget_shows_everything() {
         "output that fits a generous budget must not be trimmed, even with focus set: {output}"
     );
     assert!(
-        !any_section_scoring_request(&backend),
+        !any_selection_request(&backend),
         "text that already fits the budget must not be scored, even with focus set: {:?}",
         backend.requests.lock()
     );
 })).await;
 }
 
-/// Requests carrying a `Project.Sift` section-relevance question, as
-/// opposed to the campaign's own unrelated per-call heuristics review (a
-/// destructive-command/repeating-itself check the harness runs regardless
-/// of command output, and which never mentions "sections").
-fn any_section_scoring_request(backend: &SectionScoreJev) -> bool {
-    backend.requests.lock().iter().any(|request| {
-        request["questions"]
-            .as_object()
-            .is_some_and(|questions| questions.keys().any(|key| key.starts_with("sections.")))
-    })
+/// This workspace installs only the Shell selection hook. Any Jev request
+/// therefore violates cases whose hook must keep the bounded view unchanged.
+fn any_selection_request(backend: &SectionScoreJev) -> bool {
+    !backend.requests.lock().is_empty()
 }
 
 /// A `max_output_bytes` below the supported 1024..32768 range is clamped

@@ -207,8 +207,10 @@ async fn freshly_scaffolded_agent_spec_installs_notebook_and_workspace_tools() {
     round.assert_authored_value(&store, &origin, "scaffold-facts", "(True,True,True,True,True)");
     let stdout = format!("{}stdout-tail\n", "λ".repeat(800));
     let stderr = format!("{}stderr-tail\n", "μ".repeat(800));
-    // The marker independently checks that recovering the exact emitted pointer
-    // reads the retained process output without executing the shell again.
+    // The marker independently checks that following the issued result reference
+    // and frozen stream endpoints never executes the shell again.
+    let shell_operation = round.operation("scaffold-shell");
+    let shell_issuer = round.host_identity();
     round.function("scaffold-shell", "bash", serde_json::json!({
         "cmd": format!("printf x >> scaffold-shell-executions; printf '%s' '{}'; printf '%s' '{}' >&2", stdout, stderr),
         "workdir": null, "environment": null, "memory_mib": null, "tty": null,
@@ -218,7 +220,33 @@ async fn freshly_scaffolded_agent_spec_installs_notebook_and_workspace_tools() {
     let mut round = next_hosted_script_round(&mut requests, &mut pending, &root).await;
     let response = round.settled_output("scaffold-shell");
     assert_eq!(response["status"], "committed", "{response}");
-    let snapshot = retained_snapshot(&response["items"][0], stdout.len(), stderr.len());
+    let provider_item = &response["items"][0];
+    assert!(provider_item["output"].as_str().unwrap().len() <= 2048);
+    assert!(provider_item.get("value").is_none(), "semantic facts stay in the canonical receipt");
+    let reference = &response["resultRef"];
+    let field = |name: &str| reference[name].as_str().expect("issued result reference field").to_owned();
+    let issuer = harness::embedding::HostIdentity {
+        run: field("resultRun"),
+        actor: harness::model::AgentPath(field("resultActor")),
+        incarnation: field("resultIncarnation"),
+    };
+    let operation = harness::model::OperationId {
+        origin: harness::model::ConversationIdentity::Embedded {
+            run: issuer.run.clone(), actor: issuer.actor.clone(), incarnation: issuer.incarnation.clone(),
+        },
+        request: harness::model::RequestId(field("resultRequest")),
+        call: harness::model::CallId(field("resultCall")),
+    };
+    assert_eq!(issuer, shell_issuer, "reference preserves the actual issuing host");
+    assert_eq!(operation, shell_operation, "reference names the exact executed call");
+    let retained = store.inspect_embedded_result(&issuer, &operation).unwrap()
+        .expect("the issued reference resolves to canonical operation output");
+    assert_eq!(retained.output_format, harness::provider::OutputFormat::NativeReceiptV1);
+    let envelope: serde_json::Value = serde_json::from_str(retained.item.0["output"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["nativeResult"]["kind"], "workbench");
+    let canonical = &envelope["nativeResult"]["body"];
+    assert_eq!(canonical["status"], "committed");
+    let snapshot = retained_snapshot(&canonical["items"][0], stdout.len(), stderr.len());
     for (section, tail) in [(1, "stdout-tail"), (2, "stderr-tail")] {
         let source = format!("{snapshot}\nrecovered <- Project.Shell.section snap (Project.Shell.SectionId {section})\ndisplay (show recovered)");
         let call_id = format!("scaffold-recover-{section}");
