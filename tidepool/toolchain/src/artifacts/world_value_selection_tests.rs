@@ -1370,7 +1370,6 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
         ))
     });
     let original = prepared.seal(&admission).unwrap();
-    drop(prepared);
     let prototype = crate::checked_cell::ExactHostBindingPrototype::from_checked(
         original.items()[0].native().unwrap(),
     )
