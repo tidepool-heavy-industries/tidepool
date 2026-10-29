@@ -142,6 +142,10 @@ EXPECTED_PHASES = (
     "first-arithmetic", "publish-retained", "lookup-retained", "reuse-retained",
     "repeat-retained", "async-yield-result", "reuse-async-action", "repeat-arithmetic",
 )
+FINAL_RESULT_PHASES = (
+    "first-arithmetic", "publish-retained", "reuse-retained", "repeat-retained",
+    "concurrent-endpoint-final-result", "reuse-delayed-action", "repeat-arithmetic",
+)
 PERSONA_PHASES = (
     "persona-setup", "fresh-source-display", "fresh-context-read",
     "accumulate-one", "accumulate-two", "accumulate-three", "accumulate-four",
@@ -155,6 +159,7 @@ if not THREE_ACTOR_ROSTER_PATH.is_file():
     THREE_ACTOR_ROSTER_PATH = Path(__file__).resolve().parent / "three-actor-workload-roster.json"
 THREE_ACTOR_PHASES = tuple(json.loads(THREE_ACTOR_ROSTER_PATH.read_text()))
 KNOWN_ROSTERS = {"harness-eight-phase": EXPECTED_PHASES,
+                 "notebook-final-results": FINAL_RESULT_PHASES,
                  "persona-workbench": PERSONA_PHASES,
                  "three-actor-capture": THREE_ACTOR_PHASES,
                  "two-children-concurrent": ("activation", "root-setup", "root-fork-capture", "async-yield", "children-concurrent-replies", "parent-publication-read", "explicit-child-cleanup", "host-cleanup"),
@@ -522,7 +527,7 @@ def native_call_requirement(cohort, name):
     """The named workload owns applicability; observed rows cannot remove obligations."""
     if name in ("environment", "activation", "measurement-summary"):
         return 0, "lifecycle"
-    if cohort in ("harness-eight-phase", "notebook-a-a-b-a", "persona-workbench") and name in KNOWN_ROSTERS[cohort]:
+    if cohort in ("harness-eight-phase", "notebook-final-results", "notebook-a-a-b-a", "persona-workbench") and name in KNOWN_ROSTERS[cohort]:
         return 1, None
     if cohort in ("three-actor-capture", "two-children-concurrent"):
         if name == "async-yield":
@@ -1246,6 +1251,8 @@ def analyze(record_path):
             "phase": phase["phase"], "sequence": phase.get("sequence"), "call_id": call_id,
             "completed": phase.get("completed") is True,
             "behavior_role": phase_evidence.get("cell_role"),
+            "tool_endpoint": phase.get("tool_endpoint"),
+            "result_delivery": phase.get("result_delivery"),
             "invocation_execution": phase.get("invocation_execution"),
             "yielded_before_terminal": phase.get("yielded_before_terminal"),
             "wall_ns": nonnegative_integer(phase.get("wall_ns")),

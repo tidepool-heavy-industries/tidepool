@@ -2,7 +2,9 @@
 //!
 //! Run alone against an owned matched compiler daemon with `TIDEPOOL_TEST_TRACE`
 //! and its daemon JSONL retained. Rows measure reply-to-successor wall time and
-//! logical submissions. Physical service/queue time belongs to the daemon trace.
+//! logical submissions. Every successor contains the final call result; this
+//! workload does not measure provider progress while a notebook cell is pending.
+//! Physical service/queue time belongs to the daemon trace.
 
 use super::super::test_campaign::{prepare_performance_traces, record_phase};
 use super::*;
@@ -18,7 +20,7 @@ enum NotebookHistory {
 impl NotebookHistory {
     fn cohort(self) -> &'static str {
         match self {
-            Self::OrderedUsecase => "harness-eight-phase",
+            Self::OrderedUsecase => "notebook-final-results",
             Self::AABA => "notebook-a-a-b-a",
             Self::Persona => "persona-workbench",
         }
@@ -29,7 +31,7 @@ struct Phase {
     name: &'static str,
     source: &'static str,
     expected: &'static str,
-    asynchronous: bool,
+    endpoint: &'static str,
 }
 
 fn issue(round: RequestedRound, phase: &Phase, call_id: &str) {
@@ -46,8 +48,9 @@ fn issue(round: RequestedRound, phase: &Phase, call_id: &str) {
             })
             .collect::<Vec<_>>();
         items.push(Item(json!({
-            "type": "custom_tool_call", "call_id": call_id,
-            "name": "haskell_sync", "input": phase.source,
+            "type": "function_call", "call_id": call_id,
+            "name": phase.endpoint,
+            "arguments": json!({"source": phase.source}).to_string(),
         })));
         round
             .reply
@@ -59,20 +62,7 @@ fn issue(round: RequestedRound, phase: &Phase, call_id: &str) {
             .expect("resident Engine still awaits its scripted reply");
         return;
     }
-    round.cell_named(
-        if phase.asynchronous {
-            "haskell"
-        } else {
-            "haskell_sync"
-        },
-        call_id,
-        phase.source,
-        if phase.asynchronous {
-            ToolExecution::Asynchronous
-        } else {
-            ToolExecution::Synchronous
-        },
-    );
+    round.cell_named(phase.endpoint, call_id, phase.source);
 }
 
 #[tokio::test]
@@ -87,79 +77,79 @@ async fn production_harness_persona_workbench_history() {
                 name: "persona-setup",
                 source: include_str!("fixtures/harness_usecase_persona_setup.hs"),
                 expected: "persona-ready",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "fresh-source-display",
                 source: display,
                 expected: "module Tidepool.Agent.Context",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "fresh-context-read",
                 source: read,
                 expected: "True",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "accumulate-one",
                 source: include_str!("fixtures/harness_usecase_persona_accumulate_one.hs"),
                 expected: "36",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "accumulate-two",
                 source: include_str!("fixtures/harness_usecase_persona_accumulate_two.hs"),
                 expected: "100",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "accumulate-three",
                 source: include_str!("fixtures/harness_usecase_persona_accumulate_three.hs"),
                 expected: "164",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "accumulate-four",
                 source: include_str!("fixtures/harness_usecase_persona_accumulate_four.hs"),
                 expected: "228",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "warm-source-display-first",
                 source: display,
                 expected: "module Tidepool.Agent.Context",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "warm-source-display-repeat",
                 source: display,
                 expected: "module Tidepool.Agent.Context",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "warm-context-read-first",
                 source: read,
                 expected: "True",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "warm-context-read-repeat",
                 source: read,
                 expected: "True",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "context-edit-five",
                 source: include_str!("fixtures/harness_usecase_persona_edit.hs"),
                 expected: "staged-five",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "context-edit-readback",
                 source: include_str!("fixtures/harness_usecase_persona_readback.hs"),
                 expected: "True",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
         ],
     )
@@ -171,7 +161,7 @@ fn has_output(round: &RequestedRound, call_id: &str) -> bool {
         .request
         .input
         .iter()
-        .any(|item| item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == call_id)
+        .any(|item| item.0["type"] == "function_call_output" && item.0["call_id"] == call_id)
 }
 
 #[tokio::test]
@@ -184,43 +174,43 @@ async fn production_harness_notebook_usecase_phases() {
                 name: "first-arithmetic",
                 source: "_ <- display (40 + 2 :: Int)",
                 expected: "42",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "publish-retained",
                 source: include_str!("fixtures/harness_usecase_publish.hs"),
                 expected: "6",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "reuse-retained",
                 source: "value <- perfAction\n_ <- display (value + 36 :: Int)",
                 expected: "42",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "repeat-retained",
                 source: "value <- perfAction\n_ <- display (value + 36 :: Int)",
                 expected: "42",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
-                name: "async-yield-result",
+                name: "concurrent-endpoint-final-result",
                 source: include_str!("fixtures/harness_usecase_async.hs"),
                 expected: "42",
-                asynchronous: true,
+                endpoint: "haskell",
             },
             Phase {
-                name: "reuse-async-action",
+                name: "reuse-delayed-action",
                 source: "value <- perfDelayed\n_ <- display value",
                 expected: "42",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "repeat-arithmetic",
                 source: "_ <- display (40 + 2 :: Int)",
                 expected: "42",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
         ],
     )
@@ -237,25 +227,25 @@ async fn production_harness_notebook_a_a_b_a() {
                 name: "first-a",
                 source: "_ <- display (40 + 2 :: Int)",
                 expected: "42",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "repeat-a",
                 source: "_ <- display (40 + 2 :: Int)",
                 expected: "42",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "changed-b",
                 source: "_ <- display (40 + 3 :: Int)",
                 expected: "43",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
             Phase {
                 name: "return-a",
                 source: "_ <- display (40 + 2 :: Int)",
                 expected: "42",
-                asynchronous: false,
+                endpoint: "haskell_sync",
             },
         ],
     )
@@ -391,15 +381,11 @@ async fn notebook_phases(history: NotebookHistory, phases: &[Phase]) {
         let provider_before = round.provider_calls.load(Ordering::SeqCst);
         let start_ns = case_started.elapsed().as_nanos();
         issue(round, phase, &call_id);
-        let successor = next_round(&mut rounds, &fixture.context).await;
-        let first_successor_ns = case_started.elapsed().as_nanos() - start_ns;
-        let yielded_before_terminal = !has_output(&successor, &call_id);
-        round = if phase.asynchronous && yielded_before_terminal {
-            successor.wait_for_pending();
-            next_round_with_output(&mut rounds, &fixture.context, &call_id).await
-        } else {
-            successor
-        };
+        round = next_round(&mut rounds, &fixture.context).await;
+        assert!(
+            has_output(&round, &call_id),
+            "the first successor must contain the actual final result for {call_id}"
+        );
         let end_ns = case_started.elapsed().as_nanos();
         let completed_ns = end_ns - start_ns;
         let output = successful_output(&round.request, &call_id);
@@ -417,15 +403,15 @@ async fn notebook_phases(history: NotebookHistory, phases: &[Phase]) {
             json!({
                 "schema": 1, "phase": phase.name, "sequence": index, "call_id": call_id,
                 "actor_id": actor.to_string(),
-                "completed": true, "wall_ns": completed_ns, "first_successor_ns": first_successor_ns,
+                "completed": true, "wall_ns": completed_ns,
                 "start_ns": start_ns, "end_ns": end_ns,
                 "logical_compiler_requests": logical_compiler_requests,
                 "successful_native_image_constructions": tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations() - images_before,
                 "provider_calls": round.provider_calls.load(Ordering::SeqCst) - provider_before,
                 "context_items": round.request.input.len(),
                 "context_json_bytes": serde_json::to_vec(&round.request.input).unwrap().len(),
-                "invocation_execution": if phase.asynchronous { "asynchronous" } else { "synchronous" },
-                "yielded_before_terminal": yielded_before_terminal,
+                "tool_endpoint": phase.endpoint,
+                "result_delivery": "final-before-inference",
                 "source": phase.source, "expected": phase.expected, "displayed": displayed,
                 "history": if index == 0 { "first authored cell in fresh session" } else { "ordered prior phases in same session" },
             }),

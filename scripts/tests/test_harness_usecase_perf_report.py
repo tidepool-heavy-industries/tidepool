@@ -565,7 +565,8 @@ class HarnessUsecasePerfReportTests(unittest.TestCase):
         if cohort == "three-actor-capture":
             activation["sequence"] = 0
             activation["host_start_readiness_ns"] = 7_000
-        measured_phase = {"harness-eight-phase": "reuse-retained", "three-actor-capture": "root-fork-capture",
+        measured_phase = {"harness-eight-phase": "reuse-retained", "notebook-final-results": "reuse-retained",
+                          "three-actor-capture": "root-fork-capture",
                           "persona-workbench": "warm-context-read-first",
                           "two-children-concurrent": "root-fork-capture", "notebook-a-a-b-a": "repeat-a",
                           "prepare-once-repeated-launch": "fresh-preparation"}[cohort]
@@ -653,6 +654,30 @@ class HarnessUsecasePerfReportTests(unittest.TestCase):
             {"target": "tidepool_extract_cmd::daemon", "fields": {
                 "message": "compiler daemon ready", "daemon_pid": 123}}, *daemon[1:]])
         self.write_jsonl(phase_path, phases)
+
+    def test_final_result_notebook_cohort_keeps_its_own_roster_and_delivery_contract(self):
+        record = self.make_complete_case("notebook-final-results")
+        phase_path = self.root / "artifacts/phases.jsonl"
+        phases = reporter.read_jsonl(phase_path)
+        for phase in phases[2:]:
+            phase["tool_endpoint"] = ("haskell" if phase["phase"] == "concurrent-endpoint-final-result"
+                                      else "haskell_sync")
+            phase["result_delivery"] = "final-before-inference"
+        self.write_jsonl(phase_path, phases)
+        report = reporter.analyze(record)
+        self.assertEqual(report["phase_coverage"]["cohort"], "notebook-final-results")
+        self.assertEqual(len(report["phases"]), 7)
+        concurrent = next(phase for phase in report["phases"]
+                          if phase["phase"] == "concurrent-endpoint-final-result")
+        self.assertEqual(concurrent["tool_endpoint"], "haskell")
+        self.assertEqual(concurrent["result_delivery"], "final-before-inference")
+        self.assertIsNone(concurrent["yielded_before_terminal"])
+        self.assertEqual(reporter.native_call_requirement("notebook-final-results", concurrent["phase"]),
+                         (1, None))
+        phases[0]["workload_roster"] = list(reporter.EXPECTED_PHASES)
+        self.write_jsonl(phase_path, phases)
+        with self.assertRaisesRegex(ValueError, "workload roster does not match declared cohort"):
+            reporter.analyze(record)
 
     def test_applied_capture_requires_owner_receipts_and_actual_writers(self):
         for profile in ("minimal", "full"):
@@ -1238,7 +1263,8 @@ class HarnessUsecasePerfReportTests(unittest.TestCase):
                 record = self.make_complete_case(cohort)
                 phase_path = self.root / "artifacts/phases.jsonl"
                 phases = reporter.read_jsonl(phase_path)
-                second_phase = {"harness-eight-phase": "first-arithmetic", "three-actor-capture": "child-alpha-reply",
+                second_phase = {"harness-eight-phase": "first-arithmetic", "notebook-final-results": "first-arithmetic",
+                                "three-actor-capture": "child-alpha-reply",
                                 "persona-workbench": "warm-source-display-first",
                                 "two-children-concurrent": "children-concurrent-replies", "notebook-a-a-b-a": "changed-b",
                                 "prepare-once-repeated-launch": "launch-1"}[cohort]
