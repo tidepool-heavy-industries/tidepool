@@ -2,11 +2,17 @@
 
 ## Accepted outcome
 
-Deliver a matched, qualified Persona bundle that supports long-lived notebooks,
+Deliver a reliable Persona workflow through the matched local source-backed
+runtime, supporting long-lived notebooks,
 Haskell-defined file editing, request-bound specialist replies, and retained
-documentation navigation. Preserve authored memory and source when preparing
+documentation navigation. Preserve authored memory and source when starting
 the next session. Notebook compilation, installed tool execution, source
 publication, and inference settlement remain distinct operations.
+
+Current scope and execution status live in the [interactive core plan](../g3-plan/README.md)
+and [checkpoint](../g3-plan/wave-1-checkpoint.md). Prepared catalog/workspace
+deployment is removed. Portable delivery and frozen-bundle qualification are
+deferred; they do not gate local startup or the early main development checkpoint.
 
 ## Implementation contracts
 
@@ -58,8 +64,8 @@ publication, and inference settlement remain distinct operations.
   function schemas; do not add a schema-normalization exception. Validate the
   entire Persona tool surface before testing individual calls.
 - Preserve exact filesystem publication receipts. The changed filesystem wire
-  requires one matched Haskell/native bundle and a fresh session; it cannot be
-  delivered by copying new Haskell modules into the old running bundle.
+  requires matched Haskell/native runtime inputs and a fresh session; it cannot
+  be delivered by copying new modules into an incompatible running host.
 - Generic JSON records must preserve every field. The protocol schema owner
   refuses lossy payload-bearing singleton positional sums and object mappings
   with duplicate keys or missing/repeated fields. Intentional transparent and
@@ -75,23 +81,13 @@ publication, and inference settlement remain distinct operations.
 
 ## Ownership and integration
 
-| Parcel | Owner |
-| --- | --- |
-| Applied compiler offers and preparation diagnostics | persona_kaizen_flow |
-| File publication receipts and authored file tools | persona_kaizen_perf |
-| Prepared spec and preflight | account_switch_review |
-| Native request reply and provider adapter | queue_ownership_review |
-| Harness terminal admission | response_continuation_owner |
-| Persona.Spec, actor_host composition, compiled examples and joined scenarios | persona_kaizen_api |
-| Independent boundary reviews | queue_failure_review and queue_surface_review |
-| Release fixture migration and qualification | delivery_coordinator |
-| Review, integration and final launch | root |
-
-Workers compile production and test consumers early, execute counted checks,
-and deliver commits for independent review. Integrate qualified parcels into
-one candidate; do not mutate live sessions or another owner's checkout. Use
-warm outputs and measured headroom, preserving 100 GiB scratch and 24 GiB
-available RAM. Share interface changes before editing overlapping consumers.
+Extend the owning compiler, filesystem, request, Harness and actor-host boundaries.
+Use the current [reliability plan](persona-reliability-wave.md) for active work
+assignments. Compile production/test consumers early and execute counted checks.
+Review exact candidates and joined production consumers; preserve live sessions,
+authored memory, source and other workers' WIP. Integrate source through Git, then
+verify exact Harness/shared-workspace pins from their canonical remotes. A local
+object or source override is not public delivery.
 
 ## Acceptance
 
@@ -119,71 +115,40 @@ available RAM. Share interface changes before editing overlapping consumers.
 - Repair release fixtures through the public operations they claim to test:
   authenticated retirement, ordinary-input continuation, and distinct base versus
   synchronous invocation effects. Preserve cleanup and no-effect assertions.
-- Qualify one exact matched bundle with the relevant M1-M3 cohorts. Then run a
-  bounded real Luna smoke, retaining tool receipts, compiler counts and cache
-  usage, before launching the fresh Astra-medium Persona.
+- Execute the local core workflow with the existing Persona on DeepSeek Flash/high:
+  actual file changes, typed helper review, source reload, failed-cell continuation,
+  strict same-run restart and observed stop. Retain exact runtime/source identity,
+  receipts, compiler counts and cleanup; component passes do not qualify it.
 
-## Finish order and ownership
+## Finish order
 
-1. Finish the environment-support repair through both public spec validation and
-   raw spawn. Run the actual valid-Sync, exact scalar-schema refusal and forged
-   installer cleanup controls. Re-run the ordinary callable-reply history, which
-   was blocked before it ever reached request settlement.
-2. Finish the real shared-machine researcher history, then its dedicated-machine
-   equivalent. Assert actual machine/session placement, search/open receipts,
-   two different schema-bound requests, and no successor inference after each
-   settlement. The API owner is the sole writer of the hosted scenario file;
-   the reply owner supplies decoder and lifecycle controls through that owner.
-3. Complete invalid/corrected/duplicate/stale/pending-work request histories,
-   whole-Persona spec validation, and installed file-tool execution after an
-   intentional notebook compilation refusal. Count logical compiler requests,
-   including requests served by an already-running daemon.
-4. Integrate source-reviewed parcels, compile the joined production and test
-   consumers, and regenerate metadata using its actual owning producers. Use
-   source-only integration plus the returned warm delivery checkout; avoid a
-   second cold release build. Preserve every existing branch and authored file.
-   Verify that exact Harness and shared-workspace revisions are fetchable from
-   their canonical remotes; a local object or source override is not delivery.
-6. Freeze once the joined source and all pins are final. The final roster must
-   contain actual implemented facade cases, not promised tests or regexes that
-   select nothing. The 129-owner runtime test remains a separately executed
-   joined-source gate because the bundle's facade libtest does not contain it.
-   Do not add a test-binary override to disguise that distinction.
-7. Run independent frozen cohorts concurrently when aggregate measured memory
-   and scratch permit. Use the same retained source configuration for every Buck
-   client and honor each cohort's job bound. prepared-child-smoke precedes the
-   larger prepared-child cohort. One failure stops its dependent checks, not
-   unrelated evidence collection.
-8. Stage a fresh Persona workspace from a new stable snapshot of the live
-   authored source, prompts and complete memory/notes. Merge the new tools into
-   that source; never replace it wholesale with the seed. Preserve the saved
-   closing handoff, even though Persona's own write failed. Review the staged
-   diff, prepare with the frozen descriptor, run the bounded Luna smoke, then
-   launch Astra at medium effort with the selected saved account. Confirm actual
-   startup context and readiness before retiring the old run.
-   Preserve drafts as drafts: retaining a file is not evidence that it compiled
-   or became active. Do not overwrite an authored specialist with the tutorial
-   specimen, or claim that the unsaved LookupScout attempt produced a file.
+1. Compile the joined production and test consumers and run the meaningful focused
+   controls above through public owners. Preserve their failure and cleanup
+   assertions, exact counts and pending boundaries.
+2. Publish exact dependency pins and an honest early main checkpoint. This shares
+   the in-progress design and reviewed source without declaring workflow acceptance.
+3. Repair the malformed outer tool-input failure through its actual admission
+   consumer and distinguish refusal from completed or uncertain tool effects.
+   Continue the remaining reliability work in its owning plan.
+4. Execute the deterministic 100-command history and a real coding task with
+   memory cases, file effects, typed helper request/reply/retirement and reload.
+   Use synthetic disposable memory fixtures; preserve the authored memory bytes.
+5. Verify strict same-run restart with current actor identity and normal stop
+   through physical host/compiler/socket/source settlement. Never replay an
+   uncertain effect to manufacture success.
 
-## Bounded overnight repair policy
+Stage new Persona runs from the actual authored source, prompts and complete
+memory/notes. Review the staged diff and compile it through the local runtime.
+Preserve drafts as drafts: a saved file does not prove compilation or activation.
+Do not replace an authored specialist with the tutorial seed. Runtime input,
+source and profile identity must match the evidence claimed for each run.
 
-Continue implementation, source review, counted tests and integration until the
-accepted campaign is delivered. Use Sol owners and independent Sol/Luna review;
-reuse owners with relevant context. Fix ordinary integration/type/fixture errors
-without reopening settled design choices. Preserve the original failing evidence
-and strengthen the narrow relationship its test missed.
-
-Stop the affected lane and record a discriminating reproducer if a repair needs
-a new compiler architecture, settlement owner, authority bypass, second document
-registry, or changed effect-replay semantics. Continue independent work. Do not
-weaken typed failures, cleanup evidence, strict schemas, grants or fixture
-semantics to make a gate green. Record resource refusals and exact deferred
-commands instead of bypassing admission.
-
-The coordinator's private handoff owns current commit mappings, output custody,
-commands, receipts and pending selectors. This plan owns the contracts and finish
-criteria. Component passes, source acceptance and bundle acceptance remain
-separate claims.
+The coordinator's private handoff retains exact artifacts, commands, receipts and
+pending selectors. Public status distinguishes source readiness, counted checks
+and actual workflow acceptance. A new compiler architecture, authority bypass,
+second document registry or changed replay semantics requires a bounded reproducer
+and explicit scope decision. Preserve typed failures and original evidence;
+resource refusals require admission fixes rather than bypasses.
 
 ## Deferred
 

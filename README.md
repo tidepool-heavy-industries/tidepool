@@ -281,8 +281,8 @@ before launching.
 git clone --recurse-submodules https://github.com/tidepool-heavy-industries/tidepool.git
 cd tidepool
 # After provisioning this checkout's buck-out bind mount:
-bash scripts/buck2-configure.sh --tests --browser
-just exomonad-build
+swarm-build bash scripts/buck2-configure.sh
+swarm-build just --set native_profile production exomonad-build
 ```
 
 Nix supplies the pinned toolchains and source bytes; native Buck actions build
@@ -360,9 +360,15 @@ bindings connect the sides.
 
 ## Status and development
 
-Early alpha: interfaces will change, setup is involved, and real tasks still
-find workbench papercuts. Fresh cells and child startup pay significant
-compilation cost; installed tools and hooks avoid that cost per invocation.
+This is a development checkpoint for sharing the programmable-agent design.
+Source-backed Persona checking and fresh startup pass; the latest live run
+completed 21 Bash calls before malformed tool input terminated its actor. A full
+coding task with helper review, reload, restart, and the 100-command soak remains
+unqualified. See the [current checkpoint](g3-plan/wave-1-checkpoint.md).
+
+Early alpha: interfaces will change and setup is involved. Fresh cells and child
+startup pay significant compilation cost; installed tools and hooks avoid that
+cost per invocation.
 
 Bring a real task, build a better way to do it, and make that part of the
 harness. That is how we develop Tidepool.

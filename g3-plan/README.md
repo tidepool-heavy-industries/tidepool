@@ -1,9 +1,11 @@
 # Reliable interactive Exomonad core
 
-Status: source-only startup works; the live Persona coding task failed after 35
-tool calls with compiler-input descriptor exhaustion. The approved reliability
-wave removes unnecessary compilation and repairs physical reuse before repeating
-the joined workflow. The integrated core is not yet qualified.
+Status: the approved runtime repairs are integrated through `f5ad57ab42`, with
+joined test and fixture follow-ups through `d0f1456004`. Source-backed Persona
+checking and fresh startup pass. The latest live run completed 21 Bash calls with
+zero automatic notebook bindings; malformed outer tool input on call 22 terminated
+the actor. Normal stop completed. The coding/helper/reload workflow, 100-command
+soak and complete local core qualification remain open.
 This file owns scope; [delivery gates](execution-waves.md) own work order; the
 [live checkpoint](wave-1-checkpoint.md) owns exact source and execution evidence.
 Owning tasks preserve mechanism contracts. Historical reviews do not release
@@ -27,8 +29,8 @@ not transparent recovery of a live notebook.
 
 ## Approved simplification
 
-Delete prepared catalog and prepared workspace deployment, including their launch
-requirements and fallback routes. Fresh runs capture their selected sources and
+Prepared catalog and prepared workspace deployment are removed, including their
+launch requirements and fallback routes. Fresh runs capture selected sources and
 compile automatically. Reopening the same durable run strictly verifies its
 retained inputs; it must not silently recapture current workspace/configuration or
 replay uncertain work. Keep runtime Originals, exact compiler facts and identity
@@ -39,15 +41,17 @@ Retain the full run-owned asset/tool dependencies and Nix closure independently 
 compiler-service epoch roots. [Task 3.3](epic-3-verification-and-qualification/task-3.3-hosted-persona-qualification/TASK.md)
 owns that source-only run contract and its failure/refusal controls. Portable
 frozen bundles are deferred; neither preparation nor bundle freezing is a local
-startup or acceptance prerequisite. Source-only delivery is integrated; actual
-startup passed at `63ec26be0b`, while complete workflow qualification remains open.
+startup or acceptance prerequisite. Source-only startup is integrated and exercised
+through the production runtime at `f5ad57ab42`; complete workflow qualification
+remains open.
 
 Ordinary commands return job IDs without automatic notebook bindings. Explicit
 typed lookup and ordinary Haskell binding remain supported. After-tool pruning
 uses canonical result references instead of hidden Text bindings: the provider
 sees a selection while the result store preserves original output and receipts.
 Direct operator calls receive original output without a fictional durable lookup.
-These approved deletions are part of the current reliability wave.
+These approved deletions are integrated. The latest live run observed zero
+automatic notebook bindings; this short history does not establish bounded growth.
 
 Cross-service proxy migration is unsupported. After restart, use the existing
 operator interface with the current actor identity; retain stale proxy records
@@ -78,8 +82,9 @@ stateful replacement deletion are integrated. The completed typed-startup and
 paired-program-facts refactors are also integrated; their remaining joined checks
 are closeout work, not new cleanup lanes. Component passes do not establish a
 working host. Earlier fast-dev hosted controls aborted during startup before their
-scenario assertions; they remain unqualified. The later production CLI reached
-Persona readiness and executed cells before the descriptor failure.
+scenario assertions; they remain unqualified. The current production CLI reaches
+Persona readiness. Its latest actor failure was malformed outer tool input; it does
+not qualify the earlier failed controls.
 
 The bootstrap Original-selection carrier under
 [Task 1.1](epic-1-compiler-inventory/task-1.1-inventory-and-projection/TASK.md)
