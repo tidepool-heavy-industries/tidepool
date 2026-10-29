@@ -1,6 +1,12 @@
 # Subtask 1.2.2 — Seal products and derive final target demand
 
-Status: Target-demand candidate `2562391714` independently accepted and locally executed, not yet joined; declaration export-root work remains open.
+Status: deferred from the reliable interactive core unless a reachable core defect
+requires a bounded repair. Preserve joined authority and evidence; no further
+migration or full-matrix prerequisite is dispatched here. See the [current scope](../../../README.md).
+
+## Deferred design and retained checkpoint
+
+Prior-scope checkpoint: Target-demand candidate `2562391714` independently accepted and locally executed, not yet joined; declaration export-root work remains open.
 Parent: [task contract](../TASK.md).
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Source anchors: c07fc9f467; use named functions after migration.

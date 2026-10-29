@@ -1,5 +1,9 @@
 # Compiler history oracle design checkpoint
 
+Historical broader design, deferred from the reliable interactive core. The
+[current subtask](SUBTASK.md) governs any bounded reuse; this document is not an
+active dispatch or a full-matrix release prerequisite.
+
 Design base: `331c7ad23745662803a35000eacf1f0753d9cbdd`.
 Production baseline: `c07fc9f4674ff8592bd118bbf4ced0691d1e22ec`.
 Owner: Wave-1 compiler-oracle lane; integration owner: coordinator.

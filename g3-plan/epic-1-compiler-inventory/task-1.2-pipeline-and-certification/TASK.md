@@ -1,6 +1,12 @@
 # Task 1.2 — Pipeline admission through final certification
 
-Status: partial implementation joined; remaining consumer migration active.
+Status: deferred from the reliable interactive core unless a reachable core defect
+requires a bounded repair. Preserve joined authority and evidence; no further
+migration or full-matrix prerequisite is dispatched here. See the [current scope](../../README.md).
+
+## Deferred design and retained checkpoint
+
+Prior-scope checkpoint: partial implementation joined; remaining consumer migration active.
 Parent: [Epic 1](../EPIC.md). Depends on 1.1's approved interface.
 Coordinate GhcPipeline ownership with 1.3; coordinate oracle with 3.1.
 Concrete A4-01 snippets are corrected by [Astra round 5](../../reviews/astra/round-5-handover.md); use Task 1.1's single neutral row schema (`ARGON-R6-01` nominal `ModuleOwnerKey`, `NativeGroupKey`, `Sha256Hex`, `EvaluationGuarantee`, `ExecutableDemandRole`, `CertifiedPackageOwner` in [Argon round 6](../../reviews/argon/round-6-type-hygiene-and-anti-jank.md)) and upper backing issuer.

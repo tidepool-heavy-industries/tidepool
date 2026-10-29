@@ -1,6 +1,12 @@
 # Task 1.3 — Authenticated literal Bash closure on both sides
 
-Status: closed phase/provenance foundation and corrected mixed-input receipt
+Status: deferred from the reliable interactive core unless a reachable core defect
+requires a bounded repair. Preserve joined authority and evidence; no further
+migration or full-matrix prerequisite is dispatched here. See the [current scope](../../README.md).
+
+## Deferred design and retained checkpoint
+
+Prior-scope checkpoint: closed phase/provenance foundation and corrected mixed-input receipt
 controls joined. Unlisted-home reuse mutation sensitivity and typed Make failure
 transport remain open; repeated resident calls do not establish actual successor-
 publication replay. See the [live ledger](../../wave-1-checkpoint.md). Historical

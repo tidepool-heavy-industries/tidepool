@@ -1,6 +1,12 @@
 # Subtask 1.2.3 — Migrate certification and remove remaining classifiers
 
-Status: Backed sole-store and DATA/native issuance foundations joined; remaining certification consumer migration active and incomplete.
+Status: deferred from the reliable interactive core unless a reachable core defect
+requires a bounded repair. Preserve joined authority and evidence; no further
+migration or full-matrix prerequisite is dispatched here. See the [current scope](../../../README.md).
+
+## Deferred design and retained checkpoint
+
+Prior-scope checkpoint: Backed sole-store and DATA/native issuance foundations joined; remaining certification consumer migration active and incomplete.
 Parent: [task contract](../TASK.md).
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Source anchors: c07fc9f467; use named functions after migration.

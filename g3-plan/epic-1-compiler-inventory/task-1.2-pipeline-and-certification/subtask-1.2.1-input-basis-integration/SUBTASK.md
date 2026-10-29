@@ -1,6 +1,12 @@
 # Subtask 1.2.1 — Admit the input basis before HOME recovery
 
-Status: Basis/module eligibility and sealed backing joined at `4ef241d103`; preserve this boundary through downstream joins.
+Status: deferred from the reliable interactive core unless a reachable core defect
+requires a bounded repair. Preserve joined authority and evidence; no further
+migration or full-matrix prerequisite is dispatched here. See the [current scope](../../../README.md).
+
+## Deferred design and retained checkpoint
+
+Prior-scope checkpoint: Basis/module eligibility and sealed backing joined at `4ef241d103`; preserve this boundary through downstream joins.
 Parent: [task contract](../TASK.md).
 Proposed implementer: Sol high; reviewer: the parent task/epic owner.
 Source anchors: c07fc9f467; use named functions after migration.

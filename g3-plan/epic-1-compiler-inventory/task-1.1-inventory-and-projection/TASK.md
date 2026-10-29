@@ -1,6 +1,12 @@
 # Task 1.1 — Input basis, inventory and projection scopes
 
-Status: input-basis/sealed-inventory foundation joined; target-selection candidate
+Status: deferred from the reliable interactive core unless a reachable core defect
+requires a bounded repair. Preserve joined authority and evidence; no further
+migration or full-matrix prerequisite is dispatched here. See the [current scope](../../README.md).
+
+## Deferred design and retained checkpoint
+
+Prior-scope checkpoint: input-basis/sealed-inventory foundation joined; target-selection candidate
 locally accepted but unjoined. Projection/recovery migration, deletion and full
 matrix acceptance remain open. See the [live ledger](../../wave-1-checkpoint.md).
 Parent: [Epic 1](../EPIC.md).

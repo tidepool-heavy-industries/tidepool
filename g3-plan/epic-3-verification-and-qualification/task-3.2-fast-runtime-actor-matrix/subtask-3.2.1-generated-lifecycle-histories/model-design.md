@@ -1,5 +1,9 @@
 # Generated lifecycle history model
 
+Historical broader design, deferred from the reliable interactive core. The
+[current subtask](SUBTASK.md) governs any bounded reuse; this document is not an
+active dispatch or a full-matrix release prerequisite.
+
 Design checkpoint for Task 3.2.1. Exact inspected source:
 `331c7ad23745662803a35000eacf1f0753d9cbdd`; production contract baseline:
 `c07fc9f467`. This note specifies tests pending the Task 2.1–2.3 production

@@ -1,6 +1,12 @@
 # Task 1.4 — One exact prior-product lookup and result
 
-Status: exact Source lookup and recovery repairs joined at the
+Status: deferred from the reliable interactive core unless a reachable core defect
+requires a bounded repair. Preserve joined authority and evidence; no further
+migration or full-matrix prerequisite is dispatched here. See the [current scope](../../README.md).
+
+## Deferred design and retained checkpoint
+
+Prior-scope checkpoint: exact Source lookup and recovery repairs joined at the
 [live-ledger checkpoints](../../wave-1-checkpoint.md). Preserve crossed-coordinate,
 current-selection refusal and exact historical selection through downstream joins.
 Full compiler matrix and final deletion acceptance remain open. Replacement
