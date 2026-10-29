@@ -421,7 +421,6 @@ where
                             if notify_owner { None } else { invocation },
                         )
                         .await;
-                    if let Ok(id) = &started {}
                     started
                 })
             }

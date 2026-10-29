@@ -1499,10 +1499,6 @@ fn exact_host_constructor(
     Ok(row.host_id)
 }
 
-// The sealed target retains the jointly admitted Job/Text representation. The
-// compiler verifies Job's field against its selected Text owner before seeding
-// these rows; the wire carries physical fields, not their boxed nominal types.
-// A second same-spelling Text owner makes this bundle ambiguous and is refused.
 fn host_representation(
     binder: &BoundBinder,
     code: &TurnCode<'_>,
@@ -4285,10 +4281,6 @@ pub struct ResidentSession<H, O> {
     parked: Vec<ParkedContinuation>,
     continuation_resource_owners: Vec<ContinuationResourceOwner>,
     continuation_observer: Option<Arc<dyn Fn(ResidentContinuationEvent) + Send + Sync>>,
-    /// Host-owned text identities for materialized bindings whose equality is
-    /// meaningful to a caller (currently retained command jobs). The binding
-    /// table remains the owner of reachability and scope retirement; this map
-    /// only records a payload identity for deduplication.
     /// Private request carriers remain rooted for closures that captured them,
     /// but never become ordinary unqualified workbench vocabulary.
     hidden_host_bindings: HashMap<SessionVarId, HiddenHostBinding>,
