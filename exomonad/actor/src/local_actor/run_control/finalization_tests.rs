@@ -86,7 +86,9 @@ async fn confirmed_finish_releases_boot_lease_after_journal_and_lifecycle_exit()
         assert_excluded(&competing);
         control.seal().await.unwrap();
         assert!(matches!(
-            control.settle_root_preparations(Duration::from_secs(1)).await,
+            control
+                .settle_root_preparations(Duration::from_secs(1))
+                .await,
             crate::CleanupComponentOutcome::Confirmed
         ));
         assert!(matches!(
@@ -131,17 +133,16 @@ async fn uncertain_preparation_refuses_finish_and_keeps_actual_boot_lease() {
             );
             let error = writer.admit(actor, &descriptor, &[]).await.unwrap_err();
             let uncertainty = crate::CleanupComponentOutcome::Unconfirmed(error.to_string());
-            (
-                Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
-                uncertainty,
-            )
+            (Err(error.into()), uncertainty)
         })
     });
     assert!(control.prepare_root(operation).await.unwrap().is_err());
     drop(reservation);
     control.seal().await.unwrap();
     assert!(matches!(
-        control.settle_root_preparations(Duration::from_secs(1)).await,
+        control
+            .settle_root_preparations(Duration::from_secs(1))
+            .await,
         crate::CleanupComponentOutcome::Unconfirmed(_)
     ));
     assert!(matches!(

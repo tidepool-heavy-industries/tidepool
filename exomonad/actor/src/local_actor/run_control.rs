@@ -31,11 +31,11 @@ pub(crate) use generation::{
 };
 mod transfers;
 #[cfg(test)]
-pub(crate) use preparation::RootPlacementPublicationError;
+pub(crate) use preparation::RootPlacementPublicationFailure;
 use preparation::{IssuedRootPlacement, PreparationMessage, PreparationSupervisor, RootDelivery};
 pub(crate) use preparation::{
     PublishedRootPlacement, RootAdmissionOutcome, RootOperation, RootOperationResult,
-    RootPlacementMint,
+    RootPlacementMint, RootPreparationFailure,
 };
 #[cfg(test)]
 pub(in crate::local_actor) use transfers::ResourceTransferTestFailure;
@@ -2851,7 +2851,7 @@ impl RunControlClient {
         intent: crate::RootStartupIntent,
         journal: Arc<crate::ActorRecoveryJournal>,
         recovery: Option<Arc<RootStartupRecoveryAuthority>>,
-    ) -> Result<RootStartupAdmission, DirectoryError> {
+    ) -> Result<RootStartupAdmission, RootPreparationFailure> {
         let actor = reservation.identity();
         let predecessor = self
             .ask(|reply| RunControlMessage::SelectStartup {
@@ -2866,17 +2866,14 @@ impl RunControlClient {
                 let result = startup::authorize(actor, intent, journal, predecessor)
                     .await
                     .map(preparation::RootAdmissionOutcome::StartupPermit)
-                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>);
+                    .map_err(RootPreparationFailure::from);
                 (result, crate::CleanupComponentOutcome::Confirmed)
             })
         });
         match self.prepare_root(operation).await? {
             Ok(preparation::RootAdmissionOutcome::StartupPermit(permit)) => Ok(permit),
-            Err(error) => Err(error
-                .downcast::<DirectoryError>()
-                .map(|error| *error)
-                .unwrap_or(DirectoryError::Unavailable)),
-            _ => Err(DirectoryError::Unavailable),
+            Err(error) => Err(error),
+            _ => Err(RootPreparationFailure::UnexpectedOutcome),
         }
     }
     pub(crate) async fn reserve_worker(

@@ -342,15 +342,6 @@ impl KernelContext {
         &self.lifecycle
     }
 
-    fn preparation_spawn_failure(
-        error: Box<dyn std::error::Error + Send + Sync>,
-    ) -> ractor::SpawnErr {
-        match error.downcast::<ractor::SpawnErr>() {
-            Ok(error) => *error,
-            Err(error) => ractor::SpawnErr::StartupFailed(error),
-        }
-    }
-
     pub(crate) async fn reserve_worker_lifetime_transfer(
         &self,
         child: &LocalActorRef,
@@ -400,8 +391,7 @@ impl KernelContext {
                                             cleanup(ResourceCleanup::Retire).await,
                                         );
                                         custody.accounted = true;
-                                        return Err(Box::new(error)
-                                            as Box<dyn std::error::Error + Send + Sync>);
+                                        return Err(error.into());
                                     }
                                 };
                             let resource = ResourceChild {
@@ -433,9 +423,7 @@ impl KernelContext {
                                     .retain_child_cleanup(context.identity, outcome);
                                 drop(task);
                                 custody.accounted = true;
-                                return Err(
-                                    Box::new(error) as Box<dyn std::error::Error + Send + Sync>
-                                );
+                                return Err(run_control::RootPreparationFailure::from(error));
                             }
                             drop(task);
                             custody.accounted = true;
@@ -453,7 +441,7 @@ impl KernelContext {
             )
             .await
             .map_err(|error| ractor::SpawnErr::StartupFailed(Box::new(error)))?
-            .map_err(Self::preparation_spawn_failure)?;
+            .map_err(run_control::RootPreparationFailure::into_spawn_error)?;
         match result {
             // This exact cell was created by the same generic A producer.
             run_control::RootAdmissionOutcome::NativeResource(resource) => Ok(resource.cell.into()),
@@ -732,11 +720,12 @@ impl KernelContext {
                 let (address, task) = match spawned {
                     Ok(spawned) => spawned,
                     Err(error) => {
-                        let cleanup = startup_cleanup(&error).map(|cleanup| combine_cleanup(combine_cleanup(cleanup.hook, cleanup.realm), cleanup.children))
+                        let error = run_control::RootPreparationFailure::from(error);
+                        let cleanup = error.startup_cleanup().cloned().map(|cleanup| combine_cleanup(combine_cleanup(cleanup.hook, cleanup.realm), cleanup.children))
                             .unwrap_or_else(|| crate::CleanupComponentOutcome::Unconfirmed(format!("child startup failed without retained cleanup: {error}")));
                         context.retain_child_startup_cleanup(cleanup);
                         custody.accounted = true;
-                        return Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>);
+                        return Err(error);
                     }
                 };
                 let child = LocalActorRef::with_identity_admission(address, terminal, identity, lifecycle);
@@ -749,7 +738,7 @@ impl KernelContext {
                 else { context.directory.child_cleanup(context.identity).await };
             (produced, cleanup)
         }))).await.map_err(|error| ractor::SpawnErr::StartupFailed(Box::new(error)))?
-            .map_err(Self::preparation_spawn_failure)?;
+            .map_err(run_control::RootPreparationFailure::into_spawn_error)?;
         match result {
             run_control::RootAdmissionOutcome::Actor(child, task) => {
                 drop(task);
@@ -780,7 +769,7 @@ pub(crate) enum StartupFailureCause {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{cause}")]
-struct StartupRefusal {
+pub(crate) struct StartupRefusal {
     #[source]
     cause: StartupFailureCause,
     cleanup: Option<crate::ResidentCleanupOutcome>,
@@ -3052,18 +3041,21 @@ where
     let producer_directory = directory.clone();
     let operation: run_control::RootOperation = Box::new(move |_ticket| {
         Box::pin(async move {
-            let result = async {
+            let result: Result<_, run_control::RootPreparationFailure> = async {
                 let reservation = producer_directory
                     .reserve_existing_input(incarnation)
+                    .await?;
+                spawn_reserved_local_actor(name, behavior, reservation, producer_directory)
                     .await
-                    .map_err(|error| ractor::SpawnErr::StartupFailed(error.into()))?;
-                spawn_reserved_local_actor(name, behavior, reservation, producer_directory).await
+                    .map_err(run_control::RootPreparationFailure::from)
             }
             .await;
             let settlement = match &result {
                 Ok(_) => crate::CleanupComponentOutcome::Confirmed,
                 Err(error)
-                    if startup_cleanup(error).is_some_and(|cleanup| cleanup.is_confirmed()) =>
+                    if error
+                        .startup_cleanup()
+                        .is_some_and(|cleanup| cleanup.is_confirmed()) =>
                 {
                     crate::CleanupComponentOutcome::Confirmed
                 }
@@ -3072,9 +3064,7 @@ where
                 )),
             };
             (
-                result
-                    .map(|(actor, task)| run_control::RootAdmissionOutcome::Actor(actor, task))
-                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+                result.map(|(actor, task)| run_control::RootAdmissionOutcome::Actor(actor, task)),
                 settlement,
             )
         })
@@ -3085,7 +3075,7 @@ where
         .map_err(|error| ractor::SpawnErr::StartupFailed(error.into()))?
     {
         Ok(run_control::RootAdmissionOutcome::Actor(actor, task)) => Ok((actor, task)),
-        Err(error) => Err(KernelContext::preparation_spawn_failure(error)),
+        Err(error) => Err(error.into_spawn_error()),
         _ => unreachable!("existing actor producer returns only actor outcomes"),
     }
 }

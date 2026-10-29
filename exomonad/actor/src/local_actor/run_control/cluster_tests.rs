@@ -332,7 +332,7 @@ proptest::proptest! {
                             // is deliberately delivered through the production result path.
                             let error = std::fs::metadata(directory.path().join("absent-input")).unwrap_err();
                             completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            (Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>), crate::CleanupComponentOutcome::Confirmed)
+                            (Err(error.into()), crate::CleanupComponentOutcome::Confirmed)
                         }));
                         if open {
                             if let Some(observer) = observers[slot].take() { observer.abort(); dropped_observers.push(observer); }

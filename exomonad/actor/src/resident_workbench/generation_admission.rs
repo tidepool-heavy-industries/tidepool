@@ -1045,7 +1045,10 @@ mod tests {
                     pending.run(|_| ());
                 }
                 (
-                    Err("preparation control allocates no native resource".into()),
+                    Err(
+                        std::io::Error::other("preparation control allocates no native resource")
+                            .into(),
+                    ),
                     crate::CleanupComponentOutcome::Confirmed,
                 )
             })

@@ -251,7 +251,7 @@ async fn native_mint_after_producer_death_still_reaches_actual_cleanup() {
 
 #[tokio::test]
 async fn refused_control_notification_keeps_supervisor_owned_native_cleanup() {
-    use crate::local_actor::run_control::{RootPlacementPublicationError, RunControlClient};
+    use crate::local_actor::run_control::{RootPlacementPublicationFailure, RunControlClient};
     let session_root = tempfile::tempdir().unwrap();
     let session_id = tidepool_runtime::session::fresh_session_id();
     let lib = SessionLib::open(
@@ -310,16 +310,17 @@ async fn refused_control_notification_keeps_supervisor_owned_native_cleanup() {
                     .with_control_for_test(&refused_control);
                 let mint = publisher.into_mint();
                 let placement = runner.provision_root_scope(session_id).await.unwrap();
-                let error = match mint.publish(placement) {
-                    Err(error @ RootPlacementPublicationError::ControlUnavailable(_)) => error,
-                    Err(error) => {
-                        panic!("supervisor handoff failed before control refusal: {error:?}")
-                    }
+                let (failure, _record) = match mint.publish(placement) {
+                    Err(error) => error.into_parts(),
                     Ok(_) => panic!("a stopped control endpoint accepted publication"),
                 };
+                assert!(matches!(
+                    failure,
+                    RootPlacementPublicationFailure::ControlUnavailable
+                ));
                 let _ = published.send(placement);
                 (
-                    Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+                    Err(failure.into()),
                     crate::CleanupComponentOutcome::Confirmed,
                 )
             })
@@ -329,7 +330,12 @@ async fn refused_control_notification_keeps_supervisor_owned_native_cleanup() {
     let Err(error) = result else {
         panic!("control refusal returned an admitted resource")
     };
-    assert!(error.downcast::<RootPlacementPublicationError>().is_ok());
+    assert!(matches!(
+        error,
+        crate::local_actor::run_control::RootPreparationFailure::Placement(
+            crate::local_actor::run_control::RootPlacementPublicationFailure::ControlUnavailable
+        )
+    ));
     let placement = placement.await.unwrap();
     assert!(matches!(
         forest

@@ -573,17 +573,37 @@ async fn stopped_lifecycle_owner_still_cleans_prepared_native_input_without_conf
     assert!(reservation.cleanup_only());
     let identity = reservation.identity();
     reservation.lifecycle().stop_owner_for_test().await;
-    let error = match crate::local_actor::spawn_reserved_local_actor(
-        None,
-        fixture.behavior(ActorDescriptor::new("lost-lifecycle", placement)),
-        reservation,
-        forest.directory.clone(),
-    )
-    .await
-    {
+    let behavior = fixture.behavior(ActorDescriptor::new("lost-lifecycle", placement));
+    let directory = forest.directory.clone();
+    let produced = forest
+        .directory
+        .prepare_existing_input(Box::new(move |_ticket| {
+            Box::pin(async move {
+                let result = crate::local_actor::spawn_reserved_local_actor(
+                    None,
+                    behavior,
+                    reservation,
+                    directory,
+                )
+                .await
+                .map(|(actor, task)| {
+                    crate::local_actor::run_control::RootAdmissionOutcome::Actor(actor, task)
+                })
+                .map_err(crate::local_actor::run_control::RootPreparationFailure::from);
+                (result, crate::CleanupComponentOutcome::Confirmed)
+            })
+        }))
+        .await
+        .unwrap();
+    let failure = match produced {
         Ok(_) => panic!("stopped lifecycle owner admitted prepared input"),
-        Err(error) => error,
+        Err(failure) => failure,
     };
+    let cleanup = failure
+        .startup_cleanup()
+        .expect("typed preparation retains the actual startup owner's cleanup")
+        .clone();
+    let error = failure.into_spawn_error();
     let cause = match &error {
         ractor::SpawnErr::StartupFailed(error) => error
             .source()
@@ -597,8 +617,6 @@ async fn stopped_lifecycle_owner_still_cleans_prepared_native_input_without_conf
         ),
         "actual lifecycle refusal is retained: {error:?}"
     );
-    let cleanup = crate::local_actor::startup_cleanup(&error)
-        .expect("actual prepared placement cleanup survives lifecycle owner loss");
     assert_eq!(cleanup.actor(), identity);
     assert!(matches!(
         cleanup.hook(),
@@ -620,7 +638,7 @@ async fn stopped_lifecycle_owner_still_cleans_prepared_native_input_without_conf
             .directory
             .settle_root_preparations(Duration::from_secs(2))
             .await,
-        crate::CleanupComponentOutcome::Confirmed
+        crate::CleanupComponentOutcome::Unconfirmed(_)
     ));
     assert!(matches!(
         forest.directory.shutdown_run_resources().await,

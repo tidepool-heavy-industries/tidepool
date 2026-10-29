@@ -14941,7 +14941,7 @@ where
                         }
                     })
                 }));
-                let result = async {
+                let result: crate::local_actor::run_control::RootOperationResult = async {
                     let root_preparation::PreparedRootExecution {
                         publication,
                         outcome,
@@ -14976,7 +14976,11 @@ where
                             )
                         }
                         Err(error) => {
-                            match crate::local_actor::startup_cleanup(&error) {
+                            let error =
+                                crate::local_actor::run_control::RootPreparationFailure::from(
+                                    error,
+                                );
+                            match error.startup_cleanup() {
                                 Some(cleanup) if cleanup.is_confirmed() => {
                                     let _ = publication.release();
                                 }
@@ -14986,7 +14990,7 @@ where
                                     let _ = publication.release();
                                 }
                             }
-                            Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+                            Err(error)
                         }
                     }
                 }
@@ -14998,7 +15002,7 @@ where
             Ok(crate::local_actor::run_control::RootAdmissionOutcome::Actor(actor, task)) => {
                 Ok((actor, task))
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.into_error()),
             _ => Err(std::io::Error::other("program producer returned incompatible result").into()),
         }
     }
@@ -15105,7 +15109,7 @@ where
                         }
                     })
                 }));
-                let result = async {
+                let result: crate::local_actor::run_control::RootOperationResult = async {
                     let publication = environment
                         .runner
                         .provision_root_scope_tracked(session, publisher.into_mint())
@@ -15144,7 +15148,11 @@ where
                             )
                         }
                         Err(error) => {
-                            match crate::local_actor::startup_cleanup(&error) {
+                            let error =
+                                crate::local_actor::run_control::RootPreparationFailure::from(
+                                    error,
+                                );
+                            match error.startup_cleanup() {
                                 Some(cleanup) if cleanup.is_confirmed() => {
                                     let _ = publication.release();
                                 }
@@ -15154,7 +15162,7 @@ where
                                     let _ = publication.release();
                                 }
                             }
-                            Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+                            Err(error)
                         }
                     }
                 }
@@ -15166,7 +15174,7 @@ where
             Ok(crate::local_actor::run_control::RootAdmissionOutcome::Workbench(actor)) => {
                 Ok(actor)
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.into_error()),
             _ => {
                 Err(std::io::Error::other("workbench producer returned incompatible result").into())
             }
@@ -15364,11 +15372,11 @@ where
                     Ok(record) => record,
                     Err(error) => {
                         // The affine machine has never entered the registry.
-                        let detail = error.to_string();
-                        let _ = error.into_record().release();
+                        let (failure, record) = error.into_parts();
+                        let _ = record.release();
                         drop(machine);
                         return (
-                            Err(std::io::Error::other(detail).into()),
+                            Err(failure.into()),
                             crate::CleanupComponentOutcome::Confirmed,
                         );
                     }
@@ -15428,14 +15436,15 @@ where
                             actor, task,
                         ),
                     })
-                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+                    .map_err(crate::local_actor::run_control::RootPreparationFailure::from)
                 }
                 .await;
                 if result
                     .as_ref()
                     .err()
-                    .and_then(|error| error.downcast_ref::<ractor::SpawnErr>())
-                    .and_then(crate::local_actor::startup_cleanup)
+                    .and_then(
+                        crate::local_actor::run_control::RootPreparationFailure::startup_cleanup,
+                    )
                     .is_some_and(|cleanup| cleanup.is_confirmed())
                 {
                     let _ = publication.release();
@@ -15459,10 +15468,7 @@ where
             Ok(crate::local_actor::run_control::RootAdmissionOutcome::Actor(actor, task)) => {
                 Ok((actor, task, None))
             }
-            Err(error) => Err(error
-                .downcast::<ractor::SpawnErr>()
-                .map(|error| *error)
-                .unwrap_or_else(ractor::SpawnErr::StartupFailed)),
+            Err(error) => Err(error.into_spawn_error()),
             _ => Err(refuse(
                 "pending root producer returned an incompatible result",
             )),

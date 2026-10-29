@@ -423,8 +423,80 @@ impl ProducedCustody {
         }
     }
 }
-pub(crate) type RootOperationResult =
-    Result<RootAdmissionOutcome, Box<dyn std::error::Error + Send + Sync>>;
+/// Preparation keeps the issuing owner's failure and startup cleanup together
+/// until its supervisor and recipient have observed the same result.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RootPreparationFailure {
+    #[error(transparent)]
+    Directory(#[from] DirectoryError),
+    #[error(transparent)]
+    Lifecycle(#[from] crate::KernelCallFailure),
+    #[error(transparent)]
+    Workbench(Box<crate::ResidentActorWorkbenchError>),
+    #[error(transparent)]
+    Startup(crate::local_actor::StartupRefusal),
+    #[error(transparent)]
+    Spawn(ractor::SpawnErr),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Placement(#[from] RootPlacementPublicationFailure),
+    #[error("root preparation returned an incompatible result")]
+    UnexpectedOutcome,
+}
+
+impl From<crate::ResidentActorWorkbenchError> for RootPreparationFailure {
+    fn from(error: crate::ResidentActorWorkbenchError) -> Self {
+        Self::Workbench(Box::new(error))
+    }
+}
+
+impl From<ractor::SpawnErr> for RootPreparationFailure {
+    fn from(error: ractor::SpawnErr) -> Self {
+        match error {
+            ractor::SpawnErr::StartupFailed(error) => {
+                match error.downcast::<crate::local_actor::StartupRefusal>() {
+                    Ok(refusal) => Self::Startup(*refusal),
+                    Err(error) => Self::Spawn(ractor::SpawnErr::StartupFailed(error)),
+                }
+            }
+            error => Self::Spawn(error),
+        }
+    }
+}
+
+impl RootPreparationFailure {
+    pub(crate) fn startup_cleanup(&self) -> Option<&crate::ResidentCleanupOutcome> {
+        match self {
+            Self::Startup(refusal) => refusal.cleanup.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Restore the external error surface only after typed preparation delivery.
+    pub(crate) fn into_error(self) -> Box<dyn std::error::Error + Send + Sync> {
+        match self {
+            Self::Directory(error) => Box::new(error),
+            Self::Lifecycle(error) => Box::new(error),
+            Self::Workbench(error) => error,
+            Self::Startup(refusal) => Box::new(ractor::SpawnErr::StartupFailed(Box::new(refusal))),
+            Self::Spawn(error) => Box::new(error),
+            Self::Io(error) => Box::new(error),
+            Self::Placement(error) => Box::new(error),
+            Self::UnexpectedOutcome => Box::new(self),
+        }
+    }
+
+    pub(crate) fn into_spawn_error(self) -> ractor::SpawnErr {
+        match self {
+            Self::Startup(refusal) => ractor::SpawnErr::StartupFailed(Box::new(refusal)),
+            Self::Spawn(error) => error,
+            failure => ractor::SpawnErr::StartupFailed(failure.into_error()),
+        }
+    }
+}
+
+pub(crate) type RootOperationResult = Result<RootAdmissionOutcome, RootPreparationFailure>;
 pub(crate) type RootOperation = Box<
     dyn FnOnce(
             RootPreparationTicket,
@@ -489,31 +561,35 @@ pub(crate) struct PublishedRootPlacement {
 }
 
 #[derive(thiserror::Error)]
-pub(crate) enum RootPlacementPublicationError {
-    #[error("root placement cleanup handoff was refused")]
-    SupervisorUnavailable(PublishedRootPlacement),
-    #[error("root placement cleanup was queued but observation publication was refused")]
-    ControlUnavailable(PublishedRootPlacement),
+#[error("{failure}")]
+pub(crate) struct RootPlacementPublicationError {
+    #[source]
+    failure: RootPlacementPublicationFailure,
+    record: PublishedRootPlacement,
 }
 impl RootPlacementPublicationError {
-    pub(crate) fn into_record(self) -> PublishedRootPlacement {
-        match self {
-            Self::SupervisorUnavailable(record) | Self::ControlUnavailable(record) => record,
-        }
+    pub(crate) fn into_parts(self) -> (RootPlacementPublicationFailure, PublishedRootPlacement) {
+        (self.failure, self.record)
     }
+
+    pub(crate) fn into_record(self) -> PublishedRootPlacement {
+        self.into_parts().1
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RootPlacementPublicationFailure {
+    #[error("root placement cleanup handoff was refused")]
+    SupervisorUnavailable,
+    #[error("root placement cleanup was queued but observation publication was refused")]
+    ControlUnavailable,
 }
 impl std::fmt::Debug for RootPlacementPublicationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SupervisorUnavailable(record) => f
-                .debug_tuple("SupervisorUnavailable")
-                .field(&record.placement)
-                .finish(),
-            Self::ControlUnavailable(record) => f
-                .debug_tuple("ControlUnavailable")
-                .field(&record.placement)
-                .finish(),
-        }
+        f.debug_struct("RootPlacementPublicationError")
+            .field("failure", &self.failure)
+            .field("placement", &self.record.placement)
+            .finish()
     }
 }
 
@@ -557,7 +633,10 @@ impl RootPlacementPublisher {
             }))
             .is_err()
         {
-            return Err(RootPlacementPublicationError::SupervisorUnavailable(record));
+            return Err(RootPlacementPublicationError {
+                failure: RootPlacementPublicationFailure::SupervisorUnavailable,
+                record,
+            });
         }
         if record
             .publisher
@@ -565,7 +644,10 @@ impl RootPlacementPublisher {
             .send_message(RunControlMessage::PlacementPrepared(issued))
             .is_err()
         {
-            return Err(RootPlacementPublicationError::ControlUnavailable(record));
+            return Err(RootPlacementPublicationError {
+                failure: RootPlacementPublicationFailure::ControlUnavailable,
+                record,
+            });
         }
         Ok(record)
     }
@@ -1063,8 +1145,7 @@ impl Actor for RootWorker {
                 let settled = if let Some(cleanup) = result
                     .as_ref()
                     .err()
-                    .and_then(|error| error.downcast_ref::<ractor::SpawnErr>())
-                    .and_then(crate::local_actor::startup_cleanup)
+                    .and_then(RootPreparationFailure::startup_cleanup)
                 {
                     if cleanup.is_confirmed() {
                         settled

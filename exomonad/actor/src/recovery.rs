@@ -3784,10 +3784,14 @@ mod tests {
             Some(pin.clone()),
             Some(initial.conversation.clone()),
         );
-        assert!(control
-            .authorize_root_startup(&next, branch.clone(), journal.clone(), None)
-            .await
-            .is_err());
+        assert!(matches!(
+            control
+                .authorize_root_startup(&next, branch.clone(), journal.clone(), None)
+                .await,
+            Err(crate::local_actor::run_control::RootPreparationFailure::Directory(
+                crate::DirectoryError::Unauthorized { actor }
+            )) if actor == d
+        ));
         let records: BTreeMap<_, _> = journal
             .validated_records()
             .await
