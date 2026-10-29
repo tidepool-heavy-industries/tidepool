@@ -10,7 +10,7 @@ display (case (runtimeExecutingSpec runtimeFacts, runtimeStartup runtimeFacts) o
       && InvocationReload `elem` map effectDocumentationIdentity (effectDocsEffects runtimeDocs)
       && ActorEffect EffectCommands `elem` map effectDocumentationIdentity (effectDocsEffects runtimeDocs)
       && map effectDocumentationIdentity (effectDocsEffects runtimeDocs) == EXPECTED_EFFECTS
-      && runtimeSpecEntry selected == Just "Persona.Spec.runtimeSpec"
+      && runtimeSpecEntry selected == Just EXPECTED_ENTRY
       && runtimeSpecInstall selected == EXPECTED_INSTALL
       && runtimeSpecSource selected == EXPECTED_SOURCE
       && runtimeExecutingGeneration runtimeFacts == Just EXPECTED_GENERATION

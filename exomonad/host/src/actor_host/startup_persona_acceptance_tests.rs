@@ -922,6 +922,8 @@ async fn authored_runtime_info_reports_preparing_then_actual_publication() {
             // Observe typed facts before display: the full tool inventory can
             // exceed the ordinary page budget before startup evidence appears.
             let publication_source = include_str!("fixtures/startup_runtime_published.hs")
+                .replace("EXPECTED_ENTRY", &format!("{:?}", original_identity.spec_entry.as_deref()
+                    .expect("the authored Persona installation has a named spec entry")))
                 .replace("EXPECTED_INSTALL", &original_identity.spec_install.to_string())
                 .replace("EXPECTED_SOURCE", &format!("{:?}", original_identity.spec_source))
                 .replace("EXPECTED_GENERATION", &original_generation.to_string())
