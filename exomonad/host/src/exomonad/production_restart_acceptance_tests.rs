@@ -1,4 +1,6 @@
-//! Real outer host admission, resources, provider driving and physical release.
+//! Host recovery, resources, scripted provider driving and physical release.
+//! These subprocesses enter through `host_with_test_hooks`; package retention and
+//! the public CLI admission gate are exercised by the local-runtime controls.
 use super::*;
 use crate::actor_host::HostTestHooks;
 use harness::{
@@ -6,13 +8,13 @@ use harness::{
     item::Item,
     transport::{PreparedProviderRequest, ResponsesRequest, ResponsesTurn, TransportError},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -292,11 +294,13 @@ impl Process {
         .expect("owned subprocess did not settle")
     }
     async fn stop(&mut self) {
-        assert!(Command::new("kill")
-            .args(["-TERM", &self.0.id().to_string()])
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &self.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(self.wait().await.success());
     }
     async fn crash(&mut self) {
@@ -568,47 +572,33 @@ impl Fixture {
             .child(&run_id)
             .unwrap();
         ensure_private_run_root(&run).unwrap();
-        let selected = std::env::current_exe().unwrap();
-        retain_run_executable(run.path(), "exomonad", &selected).unwrap();
-        retain_run_executable(
-            run.path(),
-            "exomonad-view-helper",
-            &exomonad_node::view_command::helper_path().unwrap(),
-        )
-        .unwrap();
-        let tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::Configured(authority) =
-            tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::from_env().unwrap()
-        else {
-            panic!("declared native compiler authority is required")
-        };
-        retain_run_executable(run.path(), "tidepool-extract", &authority.frontend_path).unwrap();
-        retain_run_executable(
-            run.path(),
-            "tidepool-extract-worker",
-            &authority.worker_path,
-        )
-        .unwrap();
-        write_json(&run.path().join("compiler-deployment.json"), &authority);
         if admit {
-            admit_run_launch(
-                run.path(),
-                &RunLaunchCoordinates {
-                    version: RUN_LAUNCH_VERSION,
-                    run_id,
-                    workspace: project.to_path_buf(),
-                    session: "outer-restart-acceptance".into(),
-                    agent: ExomonadAgentDefaults {
-                        model: exomonad_actor::Model::for_backend(
-                            exomonad_actor::Backend::OpenAIPlan,
-                            "test-model",
-                        ),
-                        reasoning: exomonad_actor::Reasoning::OpenAIReasoning(
-                            exomonad_actor::OpenAIReasoning::OpenAILow,
-                        ),
-                    },
+            // The child runs this libtest executable with its declared compiler
+            // resources. Issue the real source/journal inputs it consumes, rather
+            // than copying libtest into a pretend retained CLI installation.
+            let frozen = workspace::FrozenWorkspace::capture(project, run.path()).unwrap();
+            source::SourceLayer::new(run.path())
+                .ensure_active(&frozen)
+                .unwrap();
+            crate::actor_host::admit_run_journals(&run, project, &run_id)
+                .await
+                .unwrap();
+            RunLaunchCoordinates {
+                version: RUN_LAUNCH_VERSION,
+                run_id,
+                workspace: project.to_path_buf(),
+                session: "outer-restart-acceptance".into(),
+                agent: ExomonadAgentDefaults {
+                    model: exomonad_actor::Model::for_backend(
+                        exomonad_actor::Backend::OpenAIPlan,
+                        "test-model",
+                    ),
+                    reasoning: exomonad_actor::Reasoning::OpenAIReasoning(
+                        exomonad_actor::OpenAIReasoning::OpenAILow,
+                    ),
                 },
-            )
-            .await
+            }
+            .publish(run.path())
             .unwrap();
         }
         std::fs::create_dir(files.path().join("resources")).unwrap();
@@ -1082,9 +1072,11 @@ async fn outer_host_stop_and_crash_restore_accepted_source_and_selected_account_
     )
     .await;
     let retained = fixture.store().claims_for_operation(&original).unwrap();
-    assert!(retained
-        .iter()
-        .all(|claim| claim.state == harness::store::ClaimState::Settled));
+    assert!(
+        retained
+            .iter()
+            .all(|claim| claim.state == harness::store::ClaimState::Settled)
+    );
     let retained_output = fixture
         .store()
         .replay_tool_output_operation(&original)
@@ -1304,7 +1296,11 @@ async fn outer_host_uncertain_initializer_refuses_before_successor_without_repla
     )
     .unwrap();
     assert_eq!(receipt["permanent"], true);
-    assert_eq!(std::fs::read(&journal_path).unwrap(), before, "refusal must preserve the exact prior actor and operation evidence without successor admission");
+    assert_eq!(
+        std::fs::read(&journal_path).unwrap(),
+        before,
+        "refusal must preserve the exact prior actor and operation evidence without successor admission"
+    );
     assert_eq!(
         std::fs::read(fixture.run.join("root-binding.json")).ok(),
         binding
@@ -1313,18 +1309,22 @@ async fn outer_host_uncertain_initializer_refuses_before_successor_without_repla
         std::fs::read_to_string(fixture.workspace().join("initializer-count.txt")).unwrap(),
         "x"
     );
-    assert!(!evidence(
-        fixture.root(),
-        "refusal-uncertain-initializer",
-        "assembled.json"
-    )
-    .exists());
-    assert!(!evidence(
-        fixture.root(),
-        "refusal-uncertain-initializer",
-        "request-0.json"
-    )
-    .exists());
+    assert!(
+        !evidence(
+            fixture.root(),
+            "refusal-uncertain-initializer",
+            "assembled.json"
+        )
+        .exists()
+    );
+    assert!(
+        !evidence(
+            fixture.root(),
+            "refusal-uncertain-initializer",
+            "request-0.json"
+        )
+        .exists()
+    );
 }
 
 #[tokio::test]
@@ -1425,11 +1425,13 @@ async fn outer_host_pending_effect_after_crash_remains_blocked_without_replay() 
     let retained = fixture.store().claims_for_operation(&original).unwrap();
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].state, harness::store::ClaimState::Pending);
-    assert!(fixture
-        .store()
-        .replay_tool_output_operation(&original)
-        .unwrap()
-        .is_none());
+    assert!(
+        fixture
+            .store()
+            .replay_tool_output_operation(&original)
+            .unwrap()
+            .is_none()
+    );
     assert!(!evidence(fixture.root(), "uncertain-restored", "request-0.json").exists());
     assert_eq!(
         std::fs::read_to_string(fixture.workspace().join("effect-count.txt")).unwrap(),
