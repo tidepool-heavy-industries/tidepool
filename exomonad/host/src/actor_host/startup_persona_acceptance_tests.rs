@@ -179,7 +179,7 @@ pub(super) fn configure_persona(
     });
     commit_workspace(&config.workspace);
     config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::load(
+        crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
             &config.run_directory.path(),
         )
@@ -844,12 +844,8 @@ async fn authored_runtime_info_reports_preparing_then_actual_publication() {
     .unwrap();
     host.run_scenario(|host| {
         Box::pin(async move {
-            // The spec is polymorphic; completed preparation owns the exact
-            // admitted specialization, independently of its illustrative aliases.
-            let coverage = host.context.config.workspace_inputs.as_ref().unwrap()
-                .prepared_toolset_coverage().unwrap();
-            assert_eq!(coverage.len(), 1);
-            let base_effects = coverage[0].effective_effects.iter().map(|key| {
+            let installation = host.context.observer.installation(host.context.actor.identity()).await;
+            let base_effects = installation.capabilities.effect_keys().iter().map(|key| {
                 format!("ActorEffect {}", key.haskell_constructor().unwrap())
             }).collect::<Vec<_>>();
             let original_generation = host.context.observer

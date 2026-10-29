@@ -933,7 +933,6 @@ pub(super) struct HostedTestRuntime {
     terminal: HostTerminal,
     thread: Option<std::thread::JoinHandle<()>>,
     diagnostics: Option<HostedTestDiagnostics>,
-    preparation_elapsed: Option<Duration>,
     startup_readiness_elapsed: Duration,
     released: watch::Receiver<host_incarnation::HostLeaseRelease>,
     _repository: Option<exomonad_worktree::testing::TestRepo>,
@@ -948,68 +947,38 @@ impl Drop for HostedTestRuntime {
     }
 }
 
-pub(super) enum PreparedWorkspaceInstallation {
-    BuiltinDeploymentProgram {
-        program: exomonad_actor::BuiltinDeploymentProgram,
-    },
-    WorkspaceOriginal {
-        recipe: String,
-        original: uuid::Uuid,
-        directory: std::path::PathBuf,
-        roots: Vec<std::path::PathBuf>,
-    },
+pub(super) struct SourceWorkspaceInstallation {
+    pub(super) recipe: String,
+    pub(super) original: uuid::Uuid,
+    pub(super) directory: std::path::PathBuf,
+    pub(super) roots: Vec<std::path::PathBuf>,
 }
 
-impl PreparedWorkspaceInstallation {
+impl SourceWorkspaceInstallation {
     pub(super) fn selection(&self) -> exomonad_actor::ToolsetProgramSelection {
-        match self {
-            Self::BuiltinDeploymentProgram { program } => {
-                exomonad_actor::ToolsetProgramSelection::BuiltinDeploymentProgram {
-                    program: program.clone(),
-                }
-            }
-            Self::WorkspaceOriginal {
-                recipe, original, ..
-            } => exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal {
-                recipe: recipe.clone(),
-                original: *original,
-            },
+        exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal {
+            recipe: self.recipe.clone(),
+            original: self.original,
         }
     }
 }
 
 impl HostedTestRuntime {
-    pub(super) fn preparation_elapsed_ns(&self) -> Option<u128> {
-        self.preparation_elapsed.map(|elapsed| elapsed.as_nanos())
-    }
-
     pub(super) fn startup_readiness_elapsed_ns(&self) -> u128 {
         self.startup_readiness_elapsed.as_nanos()
     }
 
-    pub(super) async fn assert_prepared_workspace_installation(
-        &self,
-    ) -> PreparedWorkspaceInstallation {
-        let installation = self
-            .context
-            .observer
-            .installation(self.context.actor.identity())
-            .await;
+    pub(super) async fn assert_source_workspace_installation(&self) -> SourceWorkspaceInstallation {
+        let actor = self.context.actor.identity();
+        let installation = self.context.observer.installation(actor).await;
         let frozen = self
             .context
             .config
             .workspace_inputs
             .as_ref()
-            .expect("the immediate launch selected its completed workspace");
-        let completed = frozen
-            .completed_entry_selections()
-            .expect("the workspace owns its completed original inventory");
-        let coverage = frozen
-            .prepared_toolset_coverage()
-            .expect("the workspace owns its prepared root coverage");
-        assert_eq!(coverage.len(), 1);
+            .expect("startup captures workspace inputs");
         assert_eq!(
-            coverage[0].requested_effects,
+            installation.capabilities.effect_keys(),
             super::admitted_capabilities(Some(frozen))
                 .unwrap()
                 .effect_keys()
@@ -1018,24 +987,9 @@ impl HostedTestRuntime {
             .acquisition
             .as_ref()
             .and_then(exomonad_actor::ToolsetAcquisition::selection)
-            .expect("the issuing acquisition retains its exact original selection");
-        let ready = frozen
-            .prepared_toolset
-            .as_ref()
-            .expect("immediate startup retains the preparation owner's ready toolset");
-        assert_eq!(ready.effects(), coverage[0].effective_effects);
-        assert_eq!(
-            installation.capabilities.effect_keys(),
-            coverage[0].requested_effects
-        );
-        assert_eq!(selection, coverage[0].program);
-        assert_eq!(ready.selection(), Some(selection.clone()));
-        assert_eq!(
-            Some(ready.acquisition()),
-            installation.acquisition.as_ref(),
-            "handoff preserves the original producer's acquisition provenance"
-        );
-        let actor = self.context.actor.identity();
+            .expect("the actual installation retains its original selection");
+        let exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal { recipe, original } =
+            selection;
         let placement = self
             .context
             .forest
@@ -1048,7 +1002,7 @@ impl HostedTestRuntime {
             placement.owner(),
         )
         .unwrap()
-        .expect("the actual installed root has a durable selected generation");
+        .expect("the installed root owns a durable generation");
         let retained = exomonad_actor::PersistedActorInstallation::decode(
             &head.references.installation,
             &head.references.source,
@@ -1058,7 +1012,6 @@ impl HostedTestRuntime {
             Some(retained.acquisition()),
             installation.acquisition.as_ref()
         );
-        assert_eq!(retained.acquisition().selection(), Some(selection.clone()));
         let source: serde_json::Value =
             serde_json::from_slice(head.references.source.bytes()).unwrap();
         assert_eq!(source["version"], 2);
@@ -1068,64 +1021,28 @@ impl HostedTestRuntime {
             .unwrap()
             .iter()
             .map(|root| std::path::PathBuf::from(root["path"].as_str().unwrap()))
-            .collect::<Vec<_>>();
-        let entries = frozen
-            .prepared_deployment
-            .as_ref()
-            .expect("the selected deployment retains its physical owner")
+            .collect();
+        let entries = self
+            .context
+            .config
+            .run_directory
             .path()
             .join("workspace/entries");
-        assert_eq!(source["entries"]["kind"], "completed");
         assert_eq!(source["entries"]["directory"], entries.to_str().unwrap());
-        assert_eq!(
-            source["entries"]["selections"],
-            serde_json::to_value(&completed).unwrap()
-        );
-        match selection {
-            exomonad_actor::ToolsetProgramSelection::BuiltinDeploymentProgram { program } => {
-                assert!(
-                    completed.is_empty(),
-                    "a built-in installer has no workspace-original UUID"
-                );
-                let name = match program.policy {
-                    exomonad_actor::BuiltinToolsetPolicy::Workbench => "workbench",
-                    exomonad_actor::BuiltinToolsetPolicy::AsyncWorkbench => "async_workbench",
-                };
-                let builtin = std::path::PathBuf::from(
-                    std::env::var_os("TIDEPOOL_PREPARED_BUILTIN_ENTRIES")
-                        .expect("the selected built-in retains its frozen deployment"),
-                );
-                let manifest = std::fs::read(builtin.join(name).join("entry.json")).unwrap();
-                assert_eq!(
-                    blake3::hash(&manifest).to_hex().as_str(),
-                    program.manifest_blake3,
-                    "the installed built-in must be the exact selected frozen manifest"
-                );
-                assert_eq!(
-                    ready.source_revision(),
-                    program.manifest_blake3,
-                    "built-in readiness is bound to its exact deployment source"
-                );
-                PreparedWorkspaceInstallation::BuiltinDeploymentProgram { program }
-            }
-            exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal { recipe, original } => {
-                assert_eq!(completed.get(&recipe), Some(&original));
-                let directory = entries.join(&recipe).join(original.to_string());
-                assert_eq!(std::fs::canonicalize(&directory).unwrap(), directory);
-                PreparedWorkspaceInstallation::WorkspaceOriginal {
-                    recipe,
-                    original,
-                    directory,
-                    roots,
-                }
-            }
+        let directory = entries.join(&recipe).join(original.to_string());
+        assert_eq!(std::fs::canonicalize(&directory).unwrap(), directory);
+        SourceWorkspaceInstallation {
+            recipe,
+            original,
+            directory,
+            roots,
         }
     }
 
-    pub(super) async fn assert_prepared_workspace_original_handoff(
+    pub(super) async fn assert_source_workspace_original_handoff(
         &self,
     ) -> tidepool_toolchain::artifacts::ProductionEntryOutput {
-        let observed = self.assert_prepared_workspace_installation().await;
+        let observed = self.assert_source_workspace_installation().await;
         let installation = self
             .context
             .observer
@@ -1136,39 +1053,31 @@ impl HostedTestRuntime {
                 installation.acquisition.as_ref(),
                 Some(exomonad_actor::ToolsetAcquisition::FreshRunOriginal { .. })
             ),
-            "this cold-handoff control requires an independently authored fresh original"
+            "cold startup creates the independently authored original"
         );
-        let PreparedWorkspaceInstallation::WorkspaceOriginal {
-            directory, roots, ..
-        } = observed
-        else {
-            panic!("the authored cold-handoff control requires its workspace original");
-        };
-        let frozen = self.context.config.workspace_inputs.as_ref().unwrap();
-        let wrapper = directory.join("Expr.hs");
-        let observed =
-            tidepool_toolchain::artifacts::FrozenEntrySources::capture(&roots, &wrapper).unwrap();
+        let wrapper = observed.directory.join("Expr.hs");
+        let sources =
+            tidepool_toolchain::artifacts::FrozenEntrySources::capture(&observed.roots, &wrapper)
+                .unwrap();
         let tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::Configured(authority) =
             tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::from_env().unwrap()
         else {
-            panic!("the actual original requires configured compiler deployment");
+            panic!("the original requires configured compiler deployment");
         };
         let before = tidepool_extract_cmd::extract_spawn_count();
-        let original_output =
-            tidepool_toolchain::artifacts::load_selected_production_entry_with_catalog(
-                &directory.join("entry"),
-                &authority,
-                &tidepool_toolchain::artifacts::ProductionEntrySources::FrozenWorkspace(observed),
-                &frozen.catalog_selection,
-            )
-            .expect("the selected deployment owner's exact completed original authenticates");
-        assert_eq!(original_output.source_path(), wrapper);
+        let output = tidepool_toolchain::artifacts::load_selected_production_entry(
+            &observed.directory.join("entry"),
+            &authority,
+            &tidepool_toolchain::artifacts::ProductionEntrySources::FrozenWorkspace(sources),
+        )
+        .expect("the run owner's exact completed original authenticates");
+        assert_eq!(output.source_path(), wrapper);
         assert_eq!(
             tidepool_extract_cmd::extract_spawn_count(),
             before,
-            "checking selected original custody must not submit compilation"
+            "original custody verification does not compile"
         );
-        original_output
+        output
     }
 
     /// A barrier requiring the existing production host must fail on its own
@@ -1515,7 +1424,6 @@ impl HostedTestRuntime {
             configure,
             Some(Arc::clone(transport)),
             None,
-            false,
             None,
             HostedChildMachines::Shared,
             None,
@@ -1538,7 +1446,6 @@ impl HostedTestRuntime {
             configure,
             Some(Arc::clone(transport)),
             None,
-            false,
             None,
             HostedChildMachines::Shared,
             None,
@@ -1562,7 +1469,6 @@ impl HostedTestRuntime {
             configure,
             Some(Arc::clone(transport)),
             None,
-            false,
             None,
             HostedChildMachines::Shared,
             None,
@@ -1586,7 +1492,6 @@ impl HostedTestRuntime {
             configure,
             Some(Arc::clone(transport)),
             None,
-            false,
             Some(diagnostics_root),
             HostedChildMachines::Shared,
             None,
@@ -1598,23 +1503,9 @@ impl HostedTestRuntime {
         .await
     }
 
-    pub(super) async fn start_prepared_configured(
-        settings: &crate::exomonad::EmbeddedLaunchConfig,
-        transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig),
-    ) -> Result<Self, HostedStartupError> {
-        Self::start_prepared_configured_with_child_machines(
-            settings,
-            transport,
-            configure,
-            HostedChildMachines::Shared,
-        )
-        .await
-    }
-
     /// Select the existing dedicated-machine capability with the root owner's
     /// compiled bootstrap; all construction and transfer remain runtime-owned.
-    pub(super) async fn start_prepared_configured_with_child_machines(
+    pub(super) async fn start_configured_with_child_machines(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
         configure: impl FnOnce(&mut ActorHostConfig),
@@ -1626,7 +1517,6 @@ impl HostedTestRuntime {
             configure,
             Some(Arc::clone(transport)),
             None,
-            true,
             None,
             child_machines,
             None,
@@ -1655,7 +1545,6 @@ impl HostedTestRuntime {
             configure,
             None,
             Some(Box::new(transport)),
-            false,
             None,
             HostedChildMachines::Shared,
             None,
@@ -1680,7 +1569,6 @@ impl HostedTestRuntime {
             configure,
             Some(Arc::clone(transport)),
             None,
-            false,
             None,
             HostedChildMachines::Shared,
             Some(assembled),
@@ -1704,7 +1592,6 @@ impl HostedTestRuntime {
             configure,
             Some(Arc::clone(transport)),
             None,
-            false,
             None,
             HostedChildMachines::Shared,
             None,
@@ -1731,7 +1618,6 @@ impl HostedTestRuntime {
             configure,
             Some(Arc::clone(transport)),
             None,
-            false,
             None,
             child_machines,
             None,
@@ -1755,7 +1641,6 @@ impl HostedTestRuntime {
             configure,
             Some(Arc::clone(transport)),
             None,
-            false,
             None,
             HostedChildMachines::Shared,
             None,
@@ -1773,7 +1658,6 @@ impl HostedTestRuntime {
         configure: impl FnOnce(&mut ActorHostConfig),
         transport: Option<Arc<dyn harness::engine::ResponsesTransport>>,
         transport_factory: Option<HostTransportFactory>,
-        prepare: bool,
         diagnostics_root_override: Option<std::path::PathBuf>,
         child_machines: HostedChildMachines,
         mut initialization_observer: Option<oneshot::Sender<HostedActorContext>>,
@@ -1869,48 +1753,11 @@ impl HostedTestRuntime {
             jev: None,
         };
         configure(&mut config);
-        // Scripted inference still enters production admission through an authored,
-        // frozen catalog. Prepared selections already own their immutable inputs;
-        // invalid workspaces must reach the production startup refusal unchanged.
-        let prepared_inputs = config
-            .workspace_inputs
-            .as_ref()
-            .is_some_and(|inputs| inputs.prepared_toolset.is_some());
-        if !prepared_inputs
-            && exomonad_worktree::GitCli::new()
-                .try_run(&config.workspace, &["rev-parse", "--git-dir"])
-                .is_ok()
+        if exomonad_worktree::GitCli::new()
+            .try_run(&config.workspace, &["rev-parse", "--git-dir"])
+            .is_ok()
         {
             super::test_campaign::configure_scripted_model_catalog(&mut config);
-        }
-        let mut preparation_elapsed = None;
-        if prepare {
-            let started = std::time::Instant::now();
-            let directory = Arc::new(
-                config
-                    .run_directory
-                    .child("prepared-deployment")
-                    .map_err(|error| error.to_string())?,
-            );
-            let prepared = crate::exomonad::workspace::prepare_workspace(
-                &config.workspace,
-                Arc::clone(&directory),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            preparation_elapsed = Some(started.elapsed());
-            eprintln!(
-                "prepared-runtime-first-preparation {}",
-                serde_json::json!({
-                    "elapsed_ns": started.elapsed().as_nanos(), "deployment": directory.path(),
-                    "completed": true,
-                })
-            );
-            config.workspace_inputs = Some(
-                prepared
-                    .select_for_run(&config.workspace, config.run_directory.path())
-                    .map_err(|error| error.to_string())?,
-            );
         }
         if let Some(diagnostics) = &mut diagnostics {
             diagnostics.workspace = config.workspace.clone();
@@ -2131,7 +1978,6 @@ impl HostedTestRuntime {
             terminal,
             thread: Some(thread),
             diagnostics,
-            preparation_elapsed,
             startup_readiness_elapsed: elapsed,
             released,
             _repository: Some(repository),
@@ -2749,233 +2595,6 @@ mod tests {
                 terminal
             })
         );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires matched compiler deployment; one real workspace toolset preparation"]
-    async fn production_workspace_preparation_retries_sealing_and_refuses_drift() {
-        use std::os::unix::fs::PermissionsExt;
-
-        // Sealing deliberately removes directory write permission. Restore it
-        // only when releasing this test's private filesystem, including panic.
-        struct WritableOnDrop(std::path::PathBuf);
-        impl Drop for WritableOnDrop {
-            fn drop(&mut self) {
-                fn restore(path: &std::path::Path) {
-                    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-                        return;
-                    };
-                    if metadata.file_type().is_symlink() {
-                        return;
-                    }
-                    let mut permissions = metadata.permissions();
-                    permissions.set_mode(
-                        permissions.mode() | if metadata.is_dir() { 0o700 } else { 0o600 },
-                    );
-                    let _ = std::fs::set_permissions(path, permissions);
-                    if metadata.is_dir() {
-                        if let Ok(entries) = std::fs::read_dir(path) {
-                            for entry in entries.flatten() {
-                                restore(&entry.path());
-                            }
-                        }
-                    }
-                }
-                restore(&self.0);
-            }
-        }
-
-        tidepool_testing::eval_harness::require_extract();
-        let files = tempfile::tempdir().unwrap();
-        let settings = super::super::test_campaign::hosted_test_settings(&files, 1);
-        let repository = exomonad_worktree::testing::TestRepo::init().unwrap();
-        let authored = repository.path().join(".exomonad");
-        crate::exomonad::write_fixture_project_config(&authored, "test-model", |project| {
-            project.launch.embedded = Some(settings);
-            project.prompts.agent = Some("agent.md".into());
-        });
-        let prompt = authored.join("agent.md");
-        std::fs::write(&prompt, "preparation lifecycle fixture").unwrap();
-        super::super::test_campaign::commit_workspace(repository.path());
-        let directory = Arc::new(
-            tidepool_atomic_write::DirectoryAnchor::open_existing(files.path())
-                .unwrap()
-                .child("prepared")
-                .unwrap(),
-        );
-        let _release = WritableOnDrop(directory.path().to_owned());
-        let prepared = crate::exomonad::workspace::prepare_workspace(
-            repository.path(),
-            Arc::clone(&directory),
-        )
-        .await
-        .expect("fresh preparation completes through the production operation");
-        let pointer = prepared.pointer().unwrap();
-        let selection = directory.path().join("workspace/selection.json");
-        let completed = std::fs::read(&selection).unwrap();
-        assert_eq!(
-            std::fs::metadata(&selection).unwrap().permissions().mode() & 0o222,
-            0
-        );
-
-        // Model completion publication followed by interrupted sealing. The
-        // original selection stays valid, but retry must finish the seal.
-        let mut permissions = std::fs::metadata(&selection).unwrap().permissions();
-        permissions.set_mode(permissions.mode() | 0o200);
-        std::fs::set_permissions(&selection, permissions).unwrap();
-        let requests = tidepool_extract_cmd::extract_spawn_count();
-        let retried = crate::exomonad::workspace::prepare_workspace(
-            repository.path(),
-            Arc::clone(&directory),
-        )
-        .await
-        .expect("completed retry only finishes sealing");
-        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), requests);
-        assert_eq!(std::fs::read(&selection).unwrap(), completed);
-        assert_eq!(
-            retried.pointer().unwrap().selection_digest,
-            pointer.selection_digest
-        );
-        assert_eq!(
-            std::fs::metadata(&selection).unwrap().permissions().mode() & 0o222,
-            0
-        );
-
-        let root = tidepool_atomic_write::DirectoryAnchor::open_existing(files.path()).unwrap();
-        let first = root.child("first-run").unwrap();
-        let second = root.child("second-run").unwrap();
-        let first_inputs = prepared
-            .select_for_run(repository.path(), first.path())
-            .unwrap();
-        let second_inputs = retried
-            .select_for_run(repository.path(), second.path())
-            .unwrap();
-        assert!(
-            first_inputs.prepared_toolset.is_some(),
-            "immediate selection carries immutable readiness"
-        );
-        assert!(
-            first_inputs.prepared_toolset_coverage().unwrap()[0]
-                .effective_effects
-                .contains(&exomonad_actor::ActorEffectKey::Source),
-            "preparation installs the same source authority as the live host"
-        );
-        assert!(
-            second_inputs.prepared_toolset.is_none(),
-            "durable reopening authenticates the original independently"
-        );
-        assert_eq!(first_inputs.identity(), second_inputs.identity());
-        assert_eq!(
-            first_inputs.completed_entry_selections().unwrap(),
-            second_inputs.completed_entry_selections().unwrap(),
-        );
-        assert_eq!(
-            std::fs::read(first.path().join("workspace-prepared.json")).unwrap(),
-            std::fs::read(second.path().join("workspace-prepared.json")).unwrap(),
-        );
-        assert!(!first.path().join("workspace").exists());
-        assert!(!second.path().join("workspace").exists());
-        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), requests);
-
-        use exomonad_actor::ActorSourceLayers;
-        let mut original_configuration = None;
-        let mut original_recipe = None;
-        for (run, inputs) in [(&first, &first_inputs), (&second, &second_inputs)] {
-            let lease = Arc::new(super::super::HostIncarnationLease::claim(run).unwrap());
-            let source = crate::exomonad::source::ExomonadSourceReload::new_owned(
-                inputs.clone(),
-                repository.path().to_owned(),
-                run.path().to_owned(),
-                inputs.runtime_actors(),
-                crate::exomonad::source::SourceRootOwner::Host(lease),
-            )
-            .unwrap();
-            let promised = source.prepared_toolset_layer().unwrap();
-            assert!(
-                !run.path().join("helpers").exists(),
-                "preflight does not initialize live helper state"
-            );
-            let live = source
-                .freeze_checkpoint_layer(tidepool_repr::PrincipalId::SYSTEM)
-                .unwrap();
-            let initial = inputs.prepared_initial_source().unwrap();
-            let helper = inputs.prepared_helper_revision().unwrap().unwrap();
-            let authored = inputs.prepared_source_revision().unwrap().unwrap();
-            let mut expected = vec![helper.join("0"), helper.join("resources")];
-            expected.extend(
-                (0..inputs.captured_source_roots().len())
-                    .map(|index| authored.join(index.to_string())),
-            );
-            expected.push(authored.join("resources"));
-            expected.push(inputs.workspace_resources());
-            let expected = expected
-                .into_iter()
-                .map(|path| path.canonicalize().unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(&live.include_paths()[..expected.len()], expected);
-            assert_eq!(promised.include_paths(), live.include_paths());
-            assert_eq!(promised.semantic_digest(), live.semantic_digest());
-            assert_eq!(
-                std::fs::read_dir(&expected[0]).unwrap().count(),
-                0,
-                "initial helper is empty"
-            );
-            let helper_revision =
-                std::fs::read_to_string(expected[1].join("Exomonad/Source/Revision.hs")).unwrap();
-            assert!(helper_revision.contains(&initial.helper_revision));
-            let run_revision = std::fs::read_to_string(
-                expected[expected.len() - 2].join("Exomonad/Source/Revision.hs"),
-            )
-            .unwrap();
-            assert!(run_revision.contains(&initial.run_revision));
-            let configuration = live.generation_evidence().unwrap().configuration_digest;
-            assert_eq!(
-                configuration,
-                promised.generation_evidence().unwrap().configuration_digest
-            );
-            if let Some(original) = original_configuration.replace(configuration) {
-                assert_eq!(original, configuration);
-            }
-            let workbench = exomonad_actor::ActorWorkbenchSource::new(String::new(), Vec::new());
-            let effects = [exomonad_actor::ActorEffectKey::Source];
-            let support = [exomonad_tool::ToolEffectKey::Actor(
-                exomonad_actor::ActorEffectKey::Source,
-            )];
-            let recipe = workbench
-                .source_toolset_recipe(&live, &effects, &support)
-                .unwrap()
-                .program;
-            assert_eq!(
-                recipe,
-                workbench
-                    .source_toolset_recipe(&promised, &effects, &support)
-                    .unwrap()
-                    .program
-            );
-            if let Some(original) = original_recipe.replace(recipe.clone()) {
-                assert_eq!(original, recipe);
-            }
-            let restored = source
-                .restore_source(&live.generation_evidence().unwrap().reference)
-                .unwrap();
-            assert_eq!(restored.semantic_digest(), live.semantic_digest());
-        }
-        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), requests);
-
-        std::fs::write(&prompt, "changed after preparation").unwrap();
-        let refused = crate::exomonad::workspace::prepare_workspace(
-            repository.path(),
-            Arc::clone(&directory),
-        )
-        .await;
-        assert!(matches!(refused, Err(error) if error.to_string().contains("prompt changed")));
-        let refused_run = root.child("refused-run").unwrap();
-        assert!(prepared
-            .select_for_run(repository.path(), refused_run.path())
-            .is_err());
-        assert!(!refused_run.path().join("workspace-prepared.json").exists());
-        assert_eq!(std::fs::read(selection).unwrap(), completed);
-        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), requests);
     }
 
     fn pending_host_terminal() -> (

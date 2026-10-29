@@ -198,18 +198,9 @@ fn prepare_recipe(entry: &str, selected: &FrozenWorkspace) -> Result<PreparedRec
     let mut declarations = exomonad_effect_declarations();
     declarations.push(tidepool_mcp::recipe_check_decl());
     let effects = tidepool_mcp::ensure_effects_module(&declarations)?;
-    let mut includes = if let Some(mut roots) = selected.runtime_catalog_roots() {
-        if roots.first() != Some(&effects.core) {
-            return Err("frozen stable effect source selection changed".into());
-        }
-        roots.push(effects.orchestration.clone());
-        roots
-    } else {
-        let mut roots = effects.include_paths().to_vec();
-        roots.push(selected.runtime_actors());
-        roots.push(selected.runtime_stdlib());
-        roots
-    };
+    let mut includes = effects.include_paths().to_vec();
+    includes.push(selected.runtime_actors());
+    includes.push(selected.runtime_stdlib());
     includes.extend(selected.include.iter().cloned());
     // Assemble the same prepared-STG scaffold as ordinary one-shot runs.
     let preamble = format!(
@@ -858,7 +849,7 @@ impl Driver {
             tidepool_atomic_write::DirectoryAnchor::open_existing(self.runtime.path())?
                 .child(format!("selection-{}", self.round))?;
         let selected =
-            FrozenWorkspace::load(self.repository.path(), &self.config.run_directory.path())?;
+            FrozenWorkspace::capture(self.repository.path(), &self.config.run_directory.path())?;
         let identity = selected.identity().to_owned();
         let defaults = selected.config()?;
         self.config.model = defaults.defaults.model;
@@ -1130,7 +1121,7 @@ mod tests {
                 vec!["Project.EpochStartupChecks.installedOriginalEpoch".into()];
         });
         let selection = tempfile::tempdir().unwrap();
-        let selected = FrozenWorkspace::load(workspace.path(), selection.path()).unwrap();
+        let selected = FrozenWorkspace::capture(workspace.path(), selection.path()).unwrap();
         // This is the production recipe issuer, including its lifecycle ticket.
         // An enclosing raw compiler transaction would refuse ForeignTransaction.
         let prepared = prepare_recipe(
@@ -1168,7 +1159,7 @@ mod tests {
                 vec!["Project.EpochStartupChecks.installedOriginalEpoch".into()];
         });
         let selection = tempfile::tempdir().unwrap();
-        let selected = FrozenWorkspace::load(workspace.path(), selection.path()).unwrap();
+        let selected = FrozenWorkspace::capture(workspace.path(), selection.path()).unwrap();
         run(
             workspace.path(),
             &selected,
@@ -1200,7 +1191,7 @@ mod tests {
             project.haskell.checks = vec!["Project.RecipeBoundaryChecks.displayPublication".into()];
         });
         let selection = tempfile::tempdir().unwrap();
-        let selected = FrozenWorkspace::load(workspace.path(), selection.path()).unwrap();
+        let selected = FrozenWorkspace::capture(workspace.path(), selection.path()).unwrap();
         let prepared = tokio::task::block_in_place(|| {
             prepare_recipe("Project.RecipeBoundaryChecks.displayPublication", &selected)
         })

@@ -589,13 +589,6 @@ impl Fixture {
         )
         .unwrap();
         write_json(&run.path().join("compiler-deployment.json"), &authority);
-        let preparation = files.path().join("prepared");
-        prepare(PrepareOptions {
-            workspace: Some(project.to_path_buf()),
-            directory: preparation.clone(),
-        })
-        .await
-        .unwrap();
         if admit {
             admit_run_launch(
                 run.path(),
@@ -614,7 +607,6 @@ impl Fixture {
                         ),
                     },
                 },
-                Some(&preparation),
             )
             .await
             .unwrap();

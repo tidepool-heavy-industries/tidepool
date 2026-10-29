@@ -378,7 +378,7 @@ fn production_recovery_process() {
             if phase == "persona-original" {
                 super::startup_persona_acceptance_tests::configure_persona(&mut config, "Persona.Spec.agentSpec", |_, _| {});
             } else {
-                config.workspace_inputs = Some(crate::exomonad::workspace::FrozenWorkspace::load(&config.workspace, config.run_directory.path()).unwrap());
+                config.workspace_inputs = Some(crate::exomonad::workspace::FrozenWorkspace::reopen(config.run_directory.path()).unwrap());
             }
             config.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
         }
@@ -403,7 +403,7 @@ fn production_recovery_process() {
                     project.haskell.modules.extend(["Project.Work".into(), "Recovery.Initializer".into()]);
                 });
             } else {
-                config.workspace_inputs = Some(crate::exomonad::workspace::FrozenWorkspace::load(&config.workspace, config.run_directory.path()).unwrap());
+                config.workspace_inputs = Some(crate::exomonad::workspace::FrozenWorkspace::reopen(config.run_directory.path()).unwrap());
             }
             config.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
         }
@@ -1279,11 +1279,7 @@ async fn coherent_recovery_history(fault: InstallerFault) {
         .unwrap();
     let mut config = configuration(root);
     config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::load(
-            &config.workspace,
-            config.run_directory.path(),
-        )
-        .unwrap(),
+        crate::exomonad::workspace::FrozenWorkspace::reopen(config.run_directory.path()).unwrap(),
     );
     let lease = Arc::new(HostIncarnationLease::claim(&config.run_directory).unwrap());
     let (worktrees, bindings, allocation) =

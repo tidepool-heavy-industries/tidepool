@@ -33,7 +33,7 @@ async fn frozen_tools_dispatch_raw_and_structured_inputs_without_workbench_bindi
                 project.haskell.spec = Some("Project.Tools.agentSpec".into());
             });
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -233,7 +233,7 @@ async fn oversized_presented_results_preserve_semantics_and_effects_across_sync_
                 project.haskell.spec = Some("AgentSpec.agentSpec".into());
             });
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )

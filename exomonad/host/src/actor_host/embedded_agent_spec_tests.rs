@@ -63,7 +63,7 @@ fn configure_supplied_spec(config: &mut super::ActorHostConfig) {
     });
     commit_workspace(&config.workspace);
     config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::load(
+        crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
             &config.run_directory.path(),
         )
@@ -976,7 +976,7 @@ async fn issued_tool_snapshot_keeps_old_handler_after_spec_reload() {
             );
             commit_workspace(&config.workspace);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )

@@ -25,7 +25,7 @@ pub(super) fn scaffold(config: &mut super::ActorHostConfig) {
     scaffold_files(config);
     commit_workspace(&config.workspace);
     config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::load(
+        crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
             &config.run_directory.path(),
         )
@@ -77,7 +77,7 @@ async fn prepared_scaffolded_agent_spec_and_context_fork_execute_originals() {
     let files = tempfile::tempdir().unwrap();
     let settings = hosted_test_settings(&files, 2);
     let (provider, mut requests) = hosted_script_provider();
-    let host = HostedTestRuntime::start_prepared_configured(&settings, &provider, |config| {
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
         prepared_scaffold(config);
         config.jev = Some(std::sync::Arc::new(super::test_campaign::FixtureJev));
     })
@@ -85,7 +85,7 @@ async fn prepared_scaffolded_agent_spec_and_context_fork_execute_originals() {
     .expect("the shipped workspace must prepare and select its completed deployment");
     host.run_scenario(|host| {
         Box::pin(async move {
-            host.assert_prepared_workspace_original_handoff().await;
+            host.assert_source_workspace_original_handoff().await;
             host.input("Inspect and fork the prepared default workspace.")
                 .await
                 .unwrap();

@@ -177,50 +177,54 @@ fn has_output(round: &RequestedRound, call_id: &str) -> bool {
 #[tokio::test]
 #[ignore = "requires exclusive matched compiler daemon and retained host/daemon traces"]
 async fn production_harness_notebook_usecase_phases() {
-    notebook_phases(NotebookHistory::OrderedUsecase, &[
-        Phase {
-            name: "first-arithmetic",
-            source: "_ <- display (40 + 2 :: Int)",
-            expected: "42",
-            asynchronous: false,
-        },
-        Phase {
-            name: "publish-retained",
-            source: include_str!("fixtures/harness_usecase_publish.hs"),
-            expected: "6",
-            asynchronous: false,
-        },
-        Phase {
-            name: "reuse-retained",
-            source: "value <- perfAction\n_ <- display (value + 36 :: Int)",
-            expected: "42",
-            asynchronous: false,
-        },
-        Phase {
-            name: "repeat-retained",
-            source: "value <- perfAction\n_ <- display (value + 36 :: Int)",
-            expected: "42",
-            asynchronous: false,
-        },
-        Phase {
-            name: "async-yield-result",
-            source: include_str!("fixtures/harness_usecase_async.hs"),
-            expected: "42",
-            asynchronous: true,
-        },
-        Phase {
-            name: "reuse-async-action",
-            source: "value <- perfDelayed\n_ <- display value",
-            expected: "42",
-            asynchronous: false,
-        },
-        Phase {
-            name: "repeat-arithmetic",
-            source: "_ <- display (40 + 2 :: Int)",
-            expected: "42",
-            asynchronous: false,
-        },
-    ]).await;
+    notebook_phases(
+        NotebookHistory::OrderedUsecase,
+        &[
+            Phase {
+                name: "first-arithmetic",
+                source: "_ <- display (40 + 2 :: Int)",
+                expected: "42",
+                asynchronous: false,
+            },
+            Phase {
+                name: "publish-retained",
+                source: include_str!("fixtures/harness_usecase_publish.hs"),
+                expected: "6",
+                asynchronous: false,
+            },
+            Phase {
+                name: "reuse-retained",
+                source: "value <- perfAction\n_ <- display (value + 36 :: Int)",
+                expected: "42",
+                asynchronous: false,
+            },
+            Phase {
+                name: "repeat-retained",
+                source: "value <- perfAction\n_ <- display (value + 36 :: Int)",
+                expected: "42",
+                asynchronous: false,
+            },
+            Phase {
+                name: "async-yield-result",
+                source: include_str!("fixtures/harness_usecase_async.hs"),
+                expected: "42",
+                asynchronous: true,
+            },
+            Phase {
+                name: "reuse-async-action",
+                source: "value <- perfDelayed\n_ <- display value",
+                expected: "42",
+                asynchronous: false,
+            },
+            Phase {
+                name: "repeat-arithmetic",
+                source: "_ <- display (40 + 2 :: Int)",
+                expected: "42",
+                asynchronous: false,
+            },
+        ],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -325,19 +329,18 @@ async fn notebook_phases(history: NotebookHistory, phases: &[Phase]) {
             requests,
             calls: Arc::new(AtomicUsize::new(0)),
         });
-        let fixture =
-            HostedTestRuntime::start_prepared_configured(&settings, &transport, |config| {
-                crate::exomonad::write_fixture_project_config(
-                    &config.workspace.join(".exomonad"),
-                    "test-model",
-                    |project| {
-                        project.launch.embedded = Some(settings.clone());
-                    },
-                );
-                super::super::test_campaign::commit_workspace(&config.workspace);
-            })
-            .await
-            .unwrap();
+        let fixture = HostedTestRuntime::start_configured(&settings, &transport, |config| {
+            crate::exomonad::write_fixture_project_config(
+                &config.workspace.join(".exomonad"),
+                "test-model",
+                |project| {
+                    project.launch.embedded = Some(settings.clone());
+                },
+            );
+            super::super::test_campaign::commit_workspace(&config.workspace);
+        })
+        .await
+        .unwrap();
         fixture
             .http_input("Exercise the prepared notebook history.")
             .await
@@ -354,7 +357,7 @@ async fn notebook_phases(history: NotebookHistory, phases: &[Phase]) {
     let prepared_selection = if prepared_workspace {
         Some(
             fixture
-                .assert_prepared_workspace_installation()
+                .assert_source_workspace_installation()
                 .await
                 .selection(),
         )
@@ -444,160 +447,5 @@ async fn notebook_phases(history: NotebookHistory, phases: &[Phase]) {
             "start_ns": shutdown_start_ns, "end_ns": shutdown_end_ns,
             "case_wall_ns": shutdown_end_ns,
             "logical_compiler_requests": tidepool_extract_cmd::extract_spawn_count() - shutdown_requests}),
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires exclusive matched compiler daemon and frozen prepared bundle"]
-async fn production_harness_prepare_once_repeated_launch() {
-    use super::super::test_campaign::{
-        commit_workspace, hosted_script_provider, hosted_test_settings, next_hosted_script_round,
-    };
-    use crate::exomonad::workspace::{prepare_workspace, FrozenWorkspace};
-    use harness::model::AgentPath;
-    use std::collections::{HashSet, VecDeque};
-    let (host_trace, compiler_trace, phase_trace, lifecycle, trace_capture) =
-        prepare_performance_traces();
-    let roster = [
-        "fresh-preparation",
-        "launch-1",
-        "launch-2",
-        "launch-3",
-        "host-cleanup",
-    ];
-    record_phase(
-        &phase_trace,
-        json!({"schema": 1, "phase": "environment",
-        "workload_cohort": "prepare-once-repeated-launch", "workload_roster": roster,
-        "campaign_trace_profile": super::super::test_campaign::campaign_trace_profile(),
-            "campaign_trace_capture": trace_capture,
-        "prepared_root_entry_supplied": std::env::var_os("TIDEPOOL_PREPARED_ROOT_ENTRY").is_some(),
-        "host_trace": host_trace, "compiler_trace": compiler_trace, "phase_trace": phase_trace,
-        "owned_compiler_lifecycle": lifecycle,
-        "deployment": (["TIDEPOOL_COMPILER_MODULES", "TIDEPOOL_PREPARED_ROOT_ENTRY", "TIDEPOOL_COMPILER_DEPLOYMENT"].into_iter().map(|key| (key, std::env::var(key).unwrap())).collect::<BTreeMap<_, _>>())}),
-    );
-    let artifact_root = PathBuf::from(std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT").unwrap());
-    let mut files = tempfile::Builder::new()
-        .prefix("repeat-launch-")
-        .tempdir_in(&artifact_root)
-        .unwrap();
-    files.disable_cleanup(true);
-    let settings = hosted_test_settings(&files, 1);
-    let mut repository = exomonad_worktree::testing::TestRepo::init_in(&artifact_root).unwrap();
-    repository.disable_cleanup(true);
-    crate::exomonad::write_fixture_project_config(
-        &repository.path().join(".exomonad"),
-        "test-model",
-        |project| {
-            project.launch.embedded = Some(settings.clone());
-        },
-    );
-    commit_workspace(repository.path());
-    let directory = Arc::new(
-        tidepool_atomic_write::DirectoryAnchor::open_existing(files.path())
-            .unwrap()
-            .child("prepared-once")
-            .unwrap(),
-    );
-    let started = Instant::now();
-    let requests_before = tidepool_extract_cmd::extract_spawn_count();
-    let prepared = prepare_workspace(repository.path(), Arc::clone(&directory))
-        .await
-        .unwrap();
-    let preparation_ns = started.elapsed().as_nanos();
-    let selection = prepared.pointer().unwrap().selection_digest;
-    record_phase(
-        &phase_trace,
-        json!({"schema": 1, "phase": "fresh-preparation", "sequence": 0,
-        "completed": true, "wall_ns": preparation_ns, "logical_compiler_requests": tidepool_extract_cmd::extract_spawn_count() - requests_before,
-        "evidence": {"deployment": directory.path(), "selection_digest": selection, "fresh_preparation": true}}),
-    );
-    let mut actors = HashSet::new();
-    let mut journals = HashSet::new();
-    let mut shutdown_ns = 0;
-    let mut shutdown_requests = 0;
-    for index in 0..3 {
-        let (provider, mut rounds) = hosted_script_provider();
-        let started = Instant::now();
-        let requests_before = tidepool_extract_cmd::extract_spawn_count();
-        let images_before =
-            tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations();
-        let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
-            config.workspace = repository.path().to_owned();
-            let inputs = FrozenWorkspace::select_prepared(
-                repository.path(),
-                config.run_directory.path(),
-                Some(directory.path()),
-            )
-            .unwrap();
-            assert!(
-                inputs.prepared_toolset.is_none(),
-                "each launch authenticates the completed deployment independently"
-            );
-            config.haskell_root = inputs.runtime_actors();
-            config.workspace_inputs = Some(inputs);
-        })
-        .await
-        .unwrap();
-        let launch_ns = started.elapsed().as_nanos();
-        if index == 0 {
-            record_phase(
-                &phase_trace,
-                json!({"schema": 1, "phase": "activation", "completed": true,
-                "wall_ns": launch_ns, "logical_compiler_requests": 0, "workspace_preparation_ns": preparation_ns,
-                "host_start_readiness_ns": host.startup_readiness_elapsed_ns(),
-                "evidence": {"scope": "first durable production launch; fresh preparation recorded separately"}}),
-            );
-        }
-        assert_eq!(
-            tidepool_extract_cmd::extract_spawn_count(),
-            requests_before,
-            "repeat launch submits no compiler request"
-        );
-        assert!(actors.insert(host.context.actor.identity()));
-        let run_id = host
-            .context
-            .config
-            .run_directory
-            .path()
-            .file_name()
-            .unwrap()
-            .to_owned();
-        assert!(journals.insert(crate::exomonad::exomonad_journal_path(
-            repository.path(),
-            run_id.to_str().unwrap()
-        )));
-        record_phase(
-            &phase_trace,
-            json!({"schema": 1, "phase": roster[index + 1], "sequence": index + 1,
-            "completed": true, "wall_ns": launch_ns, "logical_compiler_requests": 0,
-            "successful_native_image_constructions": tidepool_codegen::prepared_program::CompiledProgram::successful_image_compilations() - images_before,
-            "evidence": {"fresh_preparation": false, "selection_digest": selection,
-                "host_start_readiness_ns": host.startup_readiness_elapsed_ns(), "fresh_actor_identity": host.context.actor.identity().to_string(),
-                "selection_and_fixture_ns": launch_ns.saturating_sub(host.startup_readiness_elapsed_ns())}}),
-        );
-        let shutdown_started = Instant::now();
-        let shutdown_requests_before = tidepool_extract_cmd::extract_spawn_count();
-        host.run_scenario(|host| {
-            Box::pin(async move {
-                host.http_input("Start this independently launched resident actor.")
-                    .await
-                    .unwrap();
-                let mut pending = VecDeque::new();
-                let round =
-                    next_hosted_script_round(&mut rounds, &mut pending, &AgentPath("/root".into()))
-                        .await;
-                round.finish();
-            })
-        })
-        .await;
-        shutdown_ns += shutdown_started.elapsed().as_nanos();
-        shutdown_requests += tidepool_extract_cmd::extract_spawn_count() - shutdown_requests_before;
-    }
-    record_phase(
-        &phase_trace,
-        json!({"schema": 1, "phase": "host-cleanup", "sequence": 4,
-        "completed": true, "wall_ns": shutdown_ns, "logical_compiler_requests": shutdown_requests,
-        "evidence": {"production_hosts_shutdown_acknowledged": 3, "scope": "sum of disjoint HTTP input, provider completion and host shutdown windows"}}),
     );
 }

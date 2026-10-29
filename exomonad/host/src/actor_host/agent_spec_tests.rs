@@ -171,7 +171,7 @@ async fn start(description: &str, answer: &str) -> TestCampaign {
         |config| {
             write_workspace(&config.workspace, description, answer);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -199,7 +199,7 @@ async fn start_with_slot(answer: &str, slot: &str) -> TestCampaign {
             );
             std::fs::write(authored.join("AgentSpec.hs"), spec_module(&slot)).unwrap();
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -230,7 +230,7 @@ async fn start_with_cell_slot(slot: &str) -> TestCampaign {
             )
             .unwrap();
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -434,7 +434,7 @@ async fn removing_only_the_slot_keeps_transitive_tool_implementation_linkable() 
             .unwrap();
             commit(&config.workspace, "capture reload fixture inputs");
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -756,7 +756,7 @@ async fn a_workspace_without_a_spec_installs_the_empty_default() {
                 },
             );
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -800,7 +800,7 @@ async fn the_run_spec_module_is_installed_for_a_child_with_a_checkout() {
             .unwrap();
             commit(&config.workspace, "authored package with a spec");
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -893,7 +893,7 @@ async fn a_child_checkout_spec_edit_cannot_replace_the_run_spec() {
             .unwrap();
             commit(&config.workspace, "authored package with a spec");
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -1146,7 +1146,7 @@ async fn the_root_finds_its_spec_by_convention_with_no_key_naming_it() {
         .unwrap();
         super::test_campaign::commit_workspace(&config.workspace);
         config.workspace_inputs = Some(
-            crate::exomonad::workspace::FrozenWorkspace::load(
+            crate::exomonad::workspace::FrozenWorkspace::capture(
                 &config.workspace,
                 &config.run_directory.path(),
             )
@@ -1234,7 +1234,7 @@ async fn provider_delivery_after_presentation(asynchronous: bool) {
             .unwrap();
             super::test_campaign::commit_workspace(&config.workspace);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -1634,7 +1634,7 @@ async fn start_nested() -> TestCampaign {
             );
             std::fs::write(authored.join("Project/Tools.hs"), NESTED_TOOLS_MODULE).unwrap();
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )

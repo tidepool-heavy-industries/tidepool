@@ -394,7 +394,7 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
             });
             super::test_campaign::commit_workspace(&config.workspace);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )

@@ -250,7 +250,7 @@ pub(super) fn configure_shell_workspace(config: &mut ActorHostConfig) {
     });
     commit_workspace(&config.workspace);
     config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::load(
+        crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
             &config.run_directory.path(),
         )
@@ -277,7 +277,7 @@ pub(super) fn configure_notebook_jev_workspace(config: &mut ActorHostConfig) {
     });
     commit_workspace(&config.workspace);
     config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::load(
+        crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
             &config.run_directory.path(),
         )
@@ -1775,7 +1775,7 @@ pub(super) fn configure_scripted_model_catalog(config: &mut ActorHostConfig) {
     );
     commit_workspace(&config.workspace);
     config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::load(
+        crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
             &config.run_directory.path(),
         )
@@ -1904,7 +1904,7 @@ fn prepared_scaffold_captures_the_final_catalog_once() {
         crate::exomonad::author_scripted_model_catalog(project);
     });
     commit_workspace(&config.workspace);
-    let first = crate::exomonad::workspace::FrozenWorkspace::load(
+    let first = crate::exomonad::workspace::FrozenWorkspace::capture(
         &config.workspace,
         config.run_directory.path(),
     )
@@ -1934,11 +1934,8 @@ fn prepared_scaffold_captures_the_final_catalog_once() {
             .model = "later-model".into();
     });
     commit_workspace(&config.workspace);
-    let reopened = crate::exomonad::workspace::FrozenWorkspace::load(
-        &config.workspace,
-        config.run_directory.path(),
-    )
-    .unwrap();
+    let reopened =
+        crate::exomonad::workspace::FrozenWorkspace::reopen(config.run_directory.path()).unwrap();
     assert_eq!(reopened.identity(), first.identity());
     assert_eq!(
         serde_json::to_value(&reopened.model_catalog).unwrap(),
@@ -1975,7 +1972,7 @@ pub(super) fn pinned_jev_workspace_with(
     });
     commit_workspace(&config.workspace);
     config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::load(
+        crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
             &config.run_directory.path(),
         )

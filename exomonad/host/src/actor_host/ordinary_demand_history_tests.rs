@@ -466,7 +466,7 @@ async fn prepared_actor_entry_late_binding_and_warm_repeat_observe_actual_work()
     let files = tempfile::tempdir().unwrap();
     let settings = hosted_test_settings(&files, 1);
     let (provider, mut requests) = hosted_script_provider();
-    let host = HostedTestRuntime::start_prepared_configured(&settings, &provider, |config| {
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
         super::scaffold_admission_tests::prepared_scaffold(config);
         let authored = config.workspace.join(".exomonad");
         std::fs::create_dir_all(authored.join("Project")).unwrap();
@@ -502,7 +502,7 @@ async fn prepared_actor_entry_late_binding_and_warm_repeat_observe_actual_work()
     .await
     .expect("the shipped preparation and InitialTools owner publishes its originals");
     host.run_scenario(|host| Box::pin(async move {
-        let original = host.assert_prepared_workspace_original_handoff().await;
+        let original = host.assert_source_workspace_original_handoff().await;
         let products = original.products().recovery_products.iter()
             .filter(|product| product.owner().unit == "main" && product.owner().module == PROBE)
             .collect::<Vec<_>>();

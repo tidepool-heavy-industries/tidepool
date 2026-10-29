@@ -98,7 +98,7 @@ async fn authored_helpers_publish_explicitly_and_children_keep_their_inherited_r
             .unwrap();
             commit_workspace(&config.workspace);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -316,7 +316,7 @@ async fn a_child_with_stale_or_missing_checkout_tooling_uses_the_run_graph() {
             write_workspace(&config.workspace, 1);
             commit_workspace(&config.workspace);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -398,7 +398,7 @@ async fn a_child_without_its_own_source_cannot_republish_the_run() {
             ignore_workspace(&config.workspace);
             write_workspace(&config.workspace, 1);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -486,7 +486,7 @@ async fn a_reloaded_module_starts_a_fresh_notebook_and_preserves_issued_bindings
             std::fs::create_dir_all(authored.join("state/memory")).unwrap();
             std::fs::write(authored.join("state/memory/persona.md"), "retained memory").unwrap();
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -562,7 +562,7 @@ async fn reload_admits_a_valid_new_module_into_the_complete_graph() {
         |config| {
             write_workspace(&config.workspace, 1);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -613,7 +613,7 @@ async fn a_rejected_reload_is_a_value_and_leaves_the_notebook_running() {
             });
             std::fs::write(authored.join("Project/Work.hs"), work_module(1)).unwrap();
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )

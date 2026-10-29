@@ -268,8 +268,6 @@ impl ExomonadSourceReload {
         };
         Ok(self.source_issuer.issue(Arc::new(RetainedSourceGraph {
             _root_owner: Arc::clone(&self.source_owner),
-            _prepared_owner: self.frozen.prepared_deployment.clone(),
-            catalog: self.frozen.catalog_selection.clone(),
             identities,
             include_paths,
             manifests,
@@ -320,22 +318,12 @@ impl ExomonadSourceReload {
                 .and_then(|identity| identity.strip_prefix("helpers:"))
                 .ok_or("source reference lacks helper revision ownership")?;
             let layer = self.helper_layer(branch);
-            let retained = if graph
-                .roots
-                .first()
-                .is_some_and(|root| root.path.starts_with(layer.revisions()))
-            {
-                inspect_retained_revision(
-                    self.frozen.identity(),
-                    identity,
-                    &layer.revisions().join(identity),
-                    1,
-                )?
-            } else {
-                self.prepared_helper_revision()?
-                    .filter(|helper| helper.identity == identity)
-                    .ok_or("source reference does not select this deployment's original helper")?
-            };
+            let retained = inspect_retained_revision(
+                self.frozen.identity(),
+                identity,
+                &layer.revisions().join(identity),
+                1,
+            )?;
             expected_identities.push(format!("helpers:{identity}"));
             expected_paths.extend(retained.paths);
         }
@@ -345,28 +333,15 @@ impl ExomonadSourceReload {
             .get(run_index)
             .and_then(|identity| identity.strip_prefix("run:"))
             .ok_or("source reference lacks run revision ownership")?;
-        let run_start = expected_paths.len();
-        if graph
-            .roots
-            .get(run_start)
-            .is_some_and(|root| root.path.starts_with(self.layer.revisions()))
-        {
-            expected_paths.extend(
-                inspect_retained_revision(
-                    self.frozen.identity(),
-                    identity,
-                    &self.layer.revisions().join(identity),
-                    self.frozen.captured_source_roots().len(),
-                )?
-                .paths,
-            );
-        } else {
-            let prepared = self
-                .prepared_run_revision()?
-                .filter(|prepared| prepared.identity == identity)
-                .ok_or("source reference does not select this deployment's original source")?;
-            expected_paths.extend(prepared.paths);
-        }
+        expected_paths.extend(
+            inspect_retained_revision(
+                self.frozen.identity(),
+                identity,
+                &self.layer.revisions().join(identity),
+                self.frozen.captured_source_roots().len(),
+            )?
+            .paths,
+        );
         expected_identities.push(format!("run:{identity}"));
         expected_identities.push(format!("workspace:{}", self.frozen.identity()));
         expected_paths.push(self.frozen.workspace_resources().canonicalize()?);
@@ -401,9 +376,7 @@ impl ExomonadSourceReload {
             manifests.push(actual);
         }
         let entries = graph.entries.restore();
-        if entries.directory() != self.fresh_entry_storage.directory()
-            && entries.directory() != self.entry_storage.directory()
-        {
+        if entries.directory() != self.entry_storage.directory() {
             return Err("source reference selects unowned installer entry storage".into());
         }
         if source_revision(self.frozen.identity(), &manifests) != graph.revision {
@@ -415,8 +388,6 @@ impl ExomonadSourceReload {
         };
         Ok(RetainedSourceGraph {
             _root_owner: Arc::clone(&self.source_owner),
-            _prepared_owner: self.frozen.prepared_deployment.clone(),
-            catalog: self.frozen.catalog_selection.clone(),
             identities: graph.identities,
             include_paths: include,
             manifests,
@@ -433,9 +404,7 @@ impl ExomonadSourceReload {
         entries: exomonad_actor::SourceEntryStorage,
     ) -> Result<CheckpointSourceLayer> {
         let mut source = self.restore_graph_owner(reference)?;
-        if entries.directory() != self.fresh_entry_storage.directory()
-            && entries.directory() != self.entry_storage.directory()
-        {
+        if entries.directory() != self.entry_storage.directory() {
             return Err("source recovery selects unowned installer entry storage".into());
         }
         // Installer acquisition is a separate retained fact. Selecting its
@@ -452,15 +421,9 @@ impl ExomonadSourceReload {
         let restore = || -> RestoreResult<CheckpointSourceLayer> {
             let mut source = self.restore_graph_owner(reference)?;
             let (storage, recipe, original) = match acquisition {
-                exomonad_actor::ToolsetAcquisition::BuiltinDeploymentProgram { .. } => {
-                    return Ok(self.source_issuer.issue(Arc::new(source)));
-                }
-                exomonad_actor::ToolsetAcquisition::DeploymentOriginal { recipe, original } => {
-                    (&self.entry_storage, recipe, *original)
-                }
                 exomonad_actor::ToolsetAcquisition::FreshRunOriginal { recipe, original }
                 | exomonad_actor::ToolsetAcquisition::ExistingRunOriginal { recipe, original } => {
-                    (&self.fresh_entry_storage, recipe, *original)
+                    (&self.entry_storage, recipe, *original)
                 }
                 exomonad_actor::ToolsetAcquisition::UnretainedCompilation { .. } => {
                     return Err("source recovery requires a retained installer acquisition".into());
@@ -483,14 +446,12 @@ impl ExomonadSourceReload {
         let effects = tidepool_mcp::ensure_effects_module(
             &crate::actor_host::exomonad_effect_declarations(),
         )?;
-        let mut roots = self.frozen.runtime_catalog_roots().unwrap_or_else(|| {
-            vec![
-                effects.core,
-                self.frozen.runtime_actors(),
-                self.frozen.runtime_stdlib(),
-            ]
-        });
-        roots.push(self.frozen.runtime_orchestration());
+        let roots = vec![
+            effects.core,
+            self.frozen.runtime_actors(),
+            self.frozen.runtime_stdlib(),
+            self.frozen.runtime_orchestration(),
+        ];
         let mut selected = Vec::new();
         for root in roots {
             let root = root.canonicalize()?;
@@ -594,7 +555,7 @@ impl ExomonadSourceReload {
         .map_err(|error| unavailable(error.into()))?;
         let (prompts, prompt_reference) = self.capture_prompts(false).map_err(unavailable)?;
         let entries = exomonad_actor::SourceEntryStorage::FreshCompilation {
-            directory: self.fresh_entry_storage.directory().to_owned(),
+            directory: self.entry_storage.directory().to_owned(),
             preparation: uuid::Uuid::new_v4(),
         };
         let source = self

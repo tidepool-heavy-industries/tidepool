@@ -37,7 +37,6 @@ pub const EXOMONAD_LOCAL_EXCLUDES: &[&str] = &[
     "/.exomonad/sessions/",
     "/.exomonad/runtime/",
     "/.exomonad/build/",
-    "/.exomonad/prepared.json",
 ];
 
 /// One `info/exclude` line without the carriage return of a CRLF file.

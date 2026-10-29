@@ -69,7 +69,6 @@ impl Default for NewOptions {
 
 pub struct InitOptions {
     pub workspace: Option<PathBuf>,
-    pub prepared: Option<PathBuf>,
     pub session: Option<String>,
     pub recreate: bool,
     pub no_attach: bool,
@@ -78,18 +77,12 @@ pub struct InitOptions {
     pub preflight: PreflightMode,
 }
 
-/// Prepare one immutable source deployment for reuse by fresh runs.
-pub struct PrepareOptions {
-    pub workspace: Option<PathBuf>,
-    pub directory: PathBuf,
-}
-
 pub struct HostOptions {
     pub run_id: String,
     pub run_root: PathBuf,
 }
 
-/// Immutable coordinates only; prepared source/configuration and Store remain
+/// Immutable coordinates only; captured source/configuration and Store remain
 /// owned by their existing run selections.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1109,7 +1102,7 @@ pub async fn check_recipe(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let workspace = resolve_workspace(workspace)?;
     let scratch = tempfile::tempdir()?;
-    let selected = workspace::FrozenWorkspace::load(&workspace, scratch.path())?;
+    let selected = workspace::FrozenWorkspace::capture(&workspace, scratch.path())?;
     let missing_effects = crate::actor_host::run_compiler_preparation(|settlement| {
         crate::actor_host::validate_workspace_program(&selected, scratch.path(), settlement)?;
         crate::actor_host::spec_effect_preflight(&selected, scratch.path(), settlement)
@@ -1196,96 +1189,6 @@ async fn enter_workspace_budget(
             .into());
     }
     tracing::info!(slice = slice.as_str(), ?limits, "selected swarm budget");
-    Ok(())
-}
-
-#[derive(Debug, thiserror::Error)]
-enum PreparationDirectoryError {
-    #[error(
-        "preparation destination must name an absolute child directory without parent components: {directory:?}"
-    )]
-    InvalidDestination { directory: PathBuf },
-    #[error("preparation parent must already exist and be accessible: {parent:?}: {source}")]
-    ParentUnavailable {
-        parent: PathBuf,
-        #[source]
-        source: tidepool_atomic_write::WriteError,
-    },
-    #[error(
-        "could not durably establish preparation directory {directory:?} below its existing parent {parent:?}: {source}"
-    )]
-    ChildEstablishment {
-        parent: PathBuf,
-        directory: PathBuf,
-        #[source]
-        source: tidepool_atomic_write::WriteError,
-    },
-}
-
-fn establish_preparation_directory(
-    requested: &Path,
-) -> Result<tidepool_atomic_write::DirectoryAnchor, PreparationDirectoryError> {
-    let invalid = || PreparationDirectoryError::InvalidDestination {
-        directory: requested.to_path_buf(),
-    };
-    if !requested.is_absolute()
-        || requested.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir | std::path::Component::Prefix(_)
-            )
-        })
-    {
-        return Err(invalid());
-    }
-    let parent = requested.parent().ok_or_else(invalid)?;
-    let name = requested.file_name().ok_or_else(invalid)?;
-    // The existing parent is the caller's established durability boundary.
-    // Retry from this same parent; a visible failed child is never promoted
-    // into an anchor whose own parent link has not been confirmed.
-    let anchor =
-        tidepool_atomic_write::DirectoryAnchor::open_existing(parent).map_err(|source| {
-            PreparationDirectoryError::ParentUnavailable {
-                parent: parent.to_path_buf(),
-                source,
-            }
-        })?;
-    anchor
-        .child(name)
-        .map_err(|source| PreparationDirectoryError::ChildEstablishment {
-            parent: anchor.path().to_path_buf(),
-            directory: anchor.path().join(name),
-            source,
-        })
-}
-
-pub async fn prepare(options: PrepareOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let workspace = resolve_workspace(options.workspace)?;
-    let configuration = read_project_config(&workspace)?.0;
-    if configuration.launch.backend == ExomonadBackend::Codex {
-        return Err(runtime_error(
-            "the Codex backend is retired; workspace preparation requires embedded native support",
-        ));
-    }
-    enter_workspace_budget(&configuration.launch.systemd_slice).await?;
-    let requested = if options.directory.is_absolute() {
-        options.directory
-    } else {
-        std::env::current_dir()?.join(options.directory)
-    };
-    let directory = std::sync::Arc::new(establish_preparation_directory(&requested)?);
-    let prepared =
-        workspace::prepare_workspace(&workspace, std::sync::Arc::clone(&directory)).await?;
-    let pointer = prepared.pointer()?;
-    exomonad_worktree::GitCli::new().ensure_exomonad_local_exclude(&workspace)?;
-    tidepool_atomic_write::write_durable(
-        &workspace.join(".exomonad/prepared.json"),
-        &serde_json::to_vec_pretty(&pointer)?,
-    )?;
-    println!(
-        "Prepared workspace deployment: {}",
-        directory.path().display()
-    );
     Ok(())
 }
 
@@ -1384,7 +1287,7 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
         session: session_name.clone(),
         agent: agent.clone(),
     };
-    admit_run_launch(&run_root, &coordinates, options.prepared.as_deref()).await?;
+    admit_run_launch(&run_root, &coordinates).await?;
     if options.recreate {
         let previous_run = std::fs::read_to_string(session_root.join("run-id")).map_err(|error| {
             runtime_error(format!(
@@ -1549,11 +1452,9 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
 async fn admit_run_launch(
     root: &Path,
     coordinates: &RunLaunchCoordinates,
-    prepared: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     runtime_inputs::RunRuntimeInputs::reopen(root).await?;
-    let frozen =
-        workspace::FrozenWorkspace::select_prepared(&coordinates.workspace, root, prepared)?;
+    let frozen = workspace::FrozenWorkspace::capture(&coordinates.workspace, root)?;
     frozen.config()?;
     source::SourceLayer::new(root).ensure_active(&frozen)?;
     crate::actor_host::admit_run_journals(
@@ -1573,8 +1474,7 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
         .join("exomonad/runs")
         .join(run_id);
     let coordinates = RunLaunchCoordinates::read(&run_root, run_id).map_err(boot_refusal)?;
-    let frozen = workspace::FrozenWorkspace::load_prepared_run(&coordinates.workspace, &run_root)
-        .map_err(boot_refusal)?;
+    let frozen = workspace::FrozenWorkspace::reopen(&run_root).map_err(boot_refusal)?;
     source::SourceLayer::new(&run_root)
         .reopen_active()
         .map_err(boot_refusal)?;
@@ -1675,8 +1575,7 @@ async fn launch_host_window(
     filesystem: &exomonad_node::systemd_slice::HostFilesystemPolicy,
     tmux: &TmuxSession,
 ) -> Result<(), HostCommandError> {
-    let frozen = workspace::FrozenWorkspace::load_prepared_run(&coordinates.workspace, run_root)
-        .map_err(boot_refusal)?;
+    let frozen = workspace::FrozenWorkspace::reopen(run_root).map_err(boot_refusal)?;
     let catalog = frozen
         .config()
         .map_err(boot_refusal)?
@@ -2111,8 +2010,7 @@ async fn run_host(
     #[cfg(test)] resource_endpoint: Option<PathBuf>,
 ) -> Result<(), HostCommandError> {
     let workspace_inputs =
-        workspace::FrozenWorkspace::load_prepared_run(&options.workspace, &options.run_root)
-            .map_err(boot_refusal)?;
+        workspace::FrozenWorkspace::reopen(&options.run_root).map_err(boot_refusal)?;
     let accepted_source = source::SourceLayer::new(&options.run_root)
         .reopen_active()
         .map_err(boot_refusal)?
@@ -3094,93 +2992,6 @@ mod tests {
     }
 
     #[test]
-    fn preparation_directory_requires_existing_parent_and_refuses_path_escape() {
-        let root = tempfile::tempdir().unwrap();
-        let absent = root.path().join("missing-parent");
-        let error = super::establish_preparation_directory(&absent.join("deployment")).unwrap_err();
-        assert!(
-            matches!(error, super::PreparationDirectoryError::ParentUnavailable { parent, source }
-            if parent == absent && source.source.kind() == std::io::ErrorKind::NotFound)
-        );
-        assert!(!absent.exists(), "missing parents refuse before creation");
-        for requested in [
-            std::path::PathBuf::from("relative"),
-            std::path::PathBuf::from("/"),
-            root.path().join("new/../escape"),
-        ] {
-            assert!(matches!(
-                super::establish_preparation_directory(&requested),
-                Err(super::PreparationDirectoryError::InvalidDestination { .. })
-            ));
-        }
-        assert!(!root.path().join("new").exists());
-        assert!(!root.path().join("escape").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn preparation_directory_retries_below_owned_parent_and_loads_through_traversal_only_ancestor()
-    {
-        use std::os::unix::fs::PermissionsExt;
-        struct RestorePermissions(std::path::PathBuf, std::fs::Permissions);
-        impl Drop for RestorePermissions {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, self.1.clone());
-            }
-        }
-        let root = tempfile::tempdir().unwrap();
-        let ancestor = root.path().join("traversal-only");
-        let parent = ancestor.join("owned-parent");
-        std::fs::create_dir_all(&parent).unwrap();
-        let _restore_ancestor = RestorePermissions(
-            ancestor.clone(),
-            std::fs::metadata(&ancestor).unwrap().permissions(),
-        );
-        // A private fixture owned by the test UID needs 0111 to reproduce the
-        // effective traversal-only access of a foreign-owned 0711 ancestor.
-        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o111)).unwrap();
-        assert_eq!(
-            std::fs::File::open(&ancestor).unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        let requested = parent.join("deployment");
-        let first = super::establish_preparation_directory(&requested).unwrap();
-        assert_eq!(first.path(), requested.canonicalize().unwrap());
-        let retry = super::establish_preparation_directory(&requested).unwrap();
-        assert_eq!(retry.path(), first.path());
-        // Prepared loading reopens its selected deployment directly; it does
-        // not need to read an ancestor above the established boundary.
-        let reopened = tidepool_atomic_write::DirectoryAnchor::open_existing(first.path()).unwrap();
-        let published = first.path().join("selection.json");
-        tidepool_atomic_write::write_durable(&published, b"original selection").unwrap();
-        assert_eq!(
-            std::fs::read(reopened.path().join("selection.json")).unwrap(),
-            b"original selection"
-        );
-
-        let blocked = parent.join("unconfirmed-child");
-        std::fs::create_dir(&blocked).unwrap();
-        let restore_child = RestorePermissions(
-            blocked.clone(),
-            std::fs::metadata(&blocked).unwrap().permissions(),
-        );
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let error = super::establish_preparation_directory(&blocked).unwrap_err();
-        assert!(
-            matches!(error, super::PreparationDirectoryError::ChildEstablishment { parent: boundary, directory, source }
-            if boundary == parent.canonicalize().unwrap() && directory == blocked
-                && source.path == blocked && source.source.kind() == std::io::ErrorKind::PermissionDenied)
-        );
-        assert!(
-            blocked.is_dir(),
-            "failed durability leaves a visible child, without admitting an anchor"
-        );
-        drop(restore_child);
-        let settled = super::establish_preparation_directory(&blocked).unwrap();
-        assert_eq!(settled.path(), blocked.canonicalize().unwrap());
-    }
-
-    #[test]
     fn default_state_creation_uses_the_established_home_boundary() {
         let home = tempfile::tempdir().unwrap();
         let state = home.path().join(".local/state/tidepool");
@@ -4024,7 +3835,6 @@ mod tests {
 
         let error = init(InitOptions {
             workspace: Some(workspace.path().to_path_buf()),
-            prepared: None,
             session: None,
             recreate: false,
             no_attach: true,
@@ -5213,9 +5023,7 @@ mod tests {
                 ),
             },
         };
-        assert!(admit_run_launch(root.path(), &coordinates, None)
-            .await
-            .is_err());
+        assert!(admit_run_launch(root.path(), &coordinates).await.is_err());
         assert!(!root.path().join("launch.json").exists());
     }
 

@@ -511,14 +511,14 @@ async fn production_harness_recursive_captured_helper_and_typed_replies() {
     let files = tempfile::TempDir::new().unwrap();
     let settings = hosted_test_settings(&files, 3);
     let (provider, mut requests) = hosted_script_provider_with_envelopes();
-    let host = HostedTestRuntime::start_prepared_configured(&settings, &provider, |config| {
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
         prepared_default_sol_workspace(config);
     })
     .await
     .expect("production preparation and host startup succeed");
     host.run_scenario(|host| {
         Box::pin(async move {
-            host.assert_prepared_workspace_original_handoff().await;
+            host.assert_source_workspace_original_handoff().await;
             let root_actor = host.context.actor.identity();
             let root_path = AgentPath("/root".into());
             let mut pending = VecDeque::new();
@@ -742,13 +742,13 @@ async fn production_harness_fresh_default_workspace_shell_and_typed_text_reply()
     let files = tempfile::tempdir().unwrap();
     let settings = hosted_test_settings(&files, 2);
     let (provider, mut requests) = hosted_script_provider_with_envelopes();
-    let host = HostedTestRuntime::start_prepared_configured(&settings, &provider, |config| {
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
         prepared_default_sol_workspace(config)
     })
     .await
     .expect("the shipped workspace prepares its exact original");
     host.run_scenario(|host| { Box::pin(async move {
-        host.assert_prepared_workspace_original_handoff().await;
+        host.assert_source_workspace_original_handoff().await;
         host.http_input("Exercise a fresh full-default child and its typed Text reply.").await.unwrap();
         let root_actor = host.context.actor.identity();
         let root_path = AgentPath("/root".into());
@@ -834,7 +834,7 @@ async fn production_review_tool_retains_request_scope_and_fresh_consumer() {
     let settings = hosted_test_settings(&files, 3);
     let (provider, mut requests) = hosted_script_provider_with_envelopes();
     let mut authored = Vec::new();
-    let host = HostedTestRuntime::start_prepared_configured(&settings, &provider, |config| {
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
         prepared_default_sol_workspace(config);
         let git = exomonad_worktree::GitCli::new();
         authored.push(

@@ -1,9 +1,8 @@
 # Getting started with Exomonad
 
 `exomonad new` creates a project workspace with a pinned shared-source
-submodule. `exomonad prepare` creates an immutable deployment from that
-workspace, and `exomonad init` starts a fresh run from the workspace or a
-prepared deployment.
+submodule. `exomonad init` captures its configuration, prompts and source,
+compiles the selected AgentSpec, and starts a fresh run.
 
 ## What you need
 
@@ -38,44 +37,30 @@ describes admission and output provisioning.
 git clone --recurse-submodules https://github.com/tidepool-heavy-industries/tidepool.git
 cd tidepool
 # After provisioning this checkout's buck-out mount:
-bash scripts/buck2-configure.sh --tests --browser
-just exomonad-build
-just build //build/testing/browser:driver_bundle
+swarm-build bash scripts/buck2-configure.sh --tests --browser
+swarm-build just --set native_profile production exomonad-build
 ```
 
-`just exomonad-build` builds `//build/package:native_runtime_bundle` without
-starting a run. The bundle owns the host, libtest, extractor frontend, resident
-worker, stdlib sources, runtime libraries and browser assets under one native
-source/profile contract. Configure materializes and roots its selected Nix
-outputs before publishing `.buckconfig.local`; ambient Cargo, Cabal or compiler
-outputs do not select these artifacts.
+`just exomonad-build` builds `//build/package:local_runtime` without starting
+a run. The local entrypoint selects the host, compiler, stdlib sources and
+browser assets from those declared build products. Configure materializes and
+roots its selected Nix outputs before publishing `.buckconfig.local`.
 
-Follow [the package guide](../../build/package/README.md) to retain the actual
-build command and log, freeze the outputs at a new final path, and run the
-descriptor-owned M2 cohort and M1 browser gate against that descriptor. The
-descriptor supplies their exact case rosters, counts and deadlines. Linking the
-bundle or running a help command does not qualify it. Keep the existing host
-until the same frozen binary succeeds in the recursive live scenario.
-
-For the source workflow below, `FINAL_BUNDLE` is that canonical frozen path,
-and `DESCRIPTOR` is its `share/exomonad/qualification.json`. Each operation
-also receives an absolute report path. From the Tidepool checkout, the existing
-frontends pass ordinary Exomonad arguments to the verified bundle:
+From the Tidepool checkout, run the current local products directly:
 
 ```bash
-DESCRIPTOR="$FINAL_BUNDLE/share/exomonad/qualification.json"
-just exomonad-run "$DESCRIPTOR" "$NEW_REPORT" \
-  new /path/to/your/project
-just exomonad-init "$DESCRIPTOR" "$INIT_REPORT" \
+swarm-build just --set native_profile production exomonad-run new /path/to/your/project
+swarm-build just --set native_profile production exomonad-init \
   --workspace /path/to/your/project --no-attach
 ```
 
-Use `just exomonad-run DESCRIPTOR REPORT COMMAND ...` for the other
-Exomonad operations described on this page. The descriptor selects its bundled
-owner and records actual process execution;
-the report alone does not prove a live scenario's replies or cleanup.
+Use `swarm-build just --set native_profile production exomonad-run COMMAND ...`
+for the other operations below. The runtime entrypoint supplies its matching
+inputs through `EXOMONAD_RUNTIME_INPUTS`. See [the package guide](../../build/package/README.md)
+for the local input contract. Compilation alone does not establish that a live
+scenario or its cleanup succeeded.
 
-Nix supplies pinned toolchain and source inputs; project binaries and catalogs
+Nix supplies pinned toolchain and source inputs; project binaries
 come from the native actions above. The flake configures the public Cachix cache
 for its declared outputs; availability depends on the revision. See the
 [binary cache guide](binary-cache.md) for setup and coverage details. Stock
@@ -84,10 +69,10 @@ deployment artifacts.
 
 ## `exomonad new`: write a workspace
 
-For the frozen native bundle, from the Tidepool checkout:
+From the Tidepool checkout:
 
 ```bash
-just exomonad-run "$DESCRIPTOR" "$NEW_REPORT" \
+swarm-build just --set native_profile production exomonad-run \
   new /path/to/your/project
 ```
 
@@ -168,7 +153,7 @@ authoritative candidate validation before publication.
 ## `exomonad check`: typecheck the workspace without starting anything
 
 ```bash
-just exomonad-run "$DESCRIPTOR" "$CHECK_REPORT" \
+swarm-build just --set native_profile production exomonad-run \
   check --workspace /path/to/your/project
 ```
 
@@ -176,41 +161,18 @@ This resolves the pinned sources and typechecks every module the config names.
 It launches no agents and makes no model calls. `--recipes` also runs the
 workspace's own model-free recipe checks, if it declares any.
 
-## `exomonad prepare`: capture a reusable deployment
-
-Prepare a workspace after its configuration, prompts and source are ready:
-
-```bash
-just exomonad-run "$DESCRIPTOR" "$PREPARE_REPORT" \
-  prepare --workspace /path/to/your/project --directory /path/to/deployment
-```
-
-The destination's immediate parent must already exist and be accessible.
-Preparation creates the final directory and refuses missing parent directories.
-
-Preparation creates an immutable deployment that later runs can reuse. It
-covers the required root toolset and the standard public profiles selected by
-the explicitly configured preparation roles. The deployment records each exact
-requested and supported effect list with its installer recipe and retained original.
-Init refuses missing or changed promised coverage before installing actor tools.
-Other valid leaf, inherited-role, and narrowed effect lists prepare fresh when
-their exact recipe is uncovered. Recipe
-checks remain a separate, fresh, model-free operation through `exomonad check
---recipes`. To start a run from the deployment, pass
-`--prepared /path/to/deployment` to `exomonad init`. Each init creates an
-independent run with its own run state. A prepared deployment does not resume or
-attach to an earlier run.
-
-Preparation records the selected deployment in
-`.exomonad/prepared.json`; `init` uses that pointer unless `--prepared` is
-given. Each run retains its own pointer to the original deployment. Changing
-workspace configuration, prompts or source makes the deployment stale, and
-init refuses it; prepare a new deployment for the changed workspace.
-The version 2 pointer pins the exact completed selection bytes. Editing or
-removing that selection causes refusal before actor admission. Older pointer
-formats require running `prepare` again to publish a current pointer.
-
 ## `exomonad init`: start a run
+
+
+Startup captures the workspace's ordered source roots, pinned dependencies,
+prompts and configuration into the new run. It compiles source automatically;
+there is no separate preparation command. Each run owns its immutable source
+revisions and original compiled entries. Editable files take effect through
+explicit source reload or a fresh run.
+
+Restart reopens the run's retained source, configuration and compiled originals.
+Missing or changed retained inputs refuse restart; the host never replaces them
+with the current project files.
 
 Select the embedded backend in the project's `.exomonad/config.toml`:
 
@@ -250,7 +212,7 @@ For an OpenAI run, select an explicit OpenAI model and reasoning pair instead.
 For native ChatGPT plan authentication, sign in with a separate Exomonad record:
 
 ```bash
-just exomonad-run "$DESCRIPTOR" "$AUTH_REPORT" \
+swarm-build just --set native_profile production exomonad-run \
   auth login --credential-file /absolute/private/path/chatgpt.json
 ```
 
@@ -283,8 +245,8 @@ Configure `[launch.embedded]` with `listen`, `credential_file`, and optional
 `compaction_input_tokens` (default 500000). This is the reported input-token
 threshold for plain-text compaction, not a provider context-capacity limit.
 The listener must use loopback or a local Tailscale address. File paths must be absolute;
-`asset_root` must contain the verified browser bundle, or be supplied by the
-frozen bundle entrypoint through `EXOMONAD_EMBEDDED_ASSET_ROOT`. The host checks
+`asset_root` must contain the verified browser assets. The local runtime
+entrypoint supplies its declared assets through `EXOMONAD_RUNTIME_INPUTS`. The host checks
 source, schema, and asset identities before listening. Provider authentication is
 independent of browser access. Declare the provider explicitly. Legacy configuration
 without a provider keeps its OpenAI interpretation; it does not adopt the new
@@ -326,7 +288,7 @@ its zero value does not establish free inference. No price or missing token coun
 is inferred. Live cache effectiveness and cost require actual provider evidence.
 
 ```bash
-just exomonad-init "$DESCRIPTOR" "$INIT_REPORT" \
+swarm-build just --set native_profile production exomonad-init \
   --workspace /path/to/your/project
 ```
 
@@ -430,7 +392,7 @@ full. `EXOMONAD_TRACE=info` leaves content out. The directory is ignored by Git.
 
 ## Stopping and cleaning up
 
-Use `exomonad restart --run-id <run>` to reopen the same run with its retained source and products and the caller’s current startup environment. `init --recreate` creates a fresh run.
+Use `exomonad restart --run-id <run>` to reopen the same run with its retained source, configuration and runtime products. `init --recreate` creates a fresh run.
 
 Use `exomonad stop --run-id <run>` for intentional shutdown;
 stopping only tmux leaves the supervised host running. A host failure restarts
@@ -456,8 +418,8 @@ and recovery are refused without rewriting those records.
 Live Haskell values, requests, watches, and bindings are reported lost rather
 than reconstructed. Unresolved tool calls are not replayed automatically.
 
-An interrupted embedded startup can advance through a fresh root admission
-when its exact startup chain and independently observed owners remain valid.
+Recovery requires the exact startup chain and independently observed owners.
+An initializer whose completion cannot be established is not rerun automatically.
 Missing or changed evidence leaves the run unavailable. Retain the failed
 run's artifacts for inspection and confirmed cleanup. Host incarnations are
 never rolled back to bypass missing ownership evidence.

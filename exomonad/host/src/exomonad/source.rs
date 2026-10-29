@@ -2,18 +2,16 @@
 //!
 //! An ordinary run freezes its authored Haskell roots under
 //! `<run_root>/workspace/sources/<capture>/<index>` and verifies that capture
-//! when the run is loaded ([`super::workspace::FrozenWorkspace::load`]). A
-//! completed prepared workspace retains those roots in its deployment.
+//! when the run is reopened ([`super::workspace::FrozenWorkspace::reopen`]).
 //!
-//! Boot preparation publishes an `active` link to the initial revision:
+//! Fresh run admission publishes an `active` link to the initial revision:
 //!
 //! ```text
 //! <run_root>/workspace/revisions/<identity>/{0,1,…,resources}
 //! <run_root>/workspace/active -> revisions/<identity>
 //! ```
 //!
-//! The initial revision may refer to a prepared deployment. Reload candidates
-//! are complete run-owned revision directories. The generated
+//! Initial and reloaded revisions are complete run-owned directories. The generated
 //! `Exomonad.Workspace` resource and immutable shared libraries have explicit
 //! roots; an older workspace or cache cannot restore a removed module.
 //!
@@ -271,61 +269,7 @@ impl SourceLayer {
     }
 
     pub(crate) fn ensure_active(&self, frozen: &FrozenWorkspace) -> Result<SourceRevision> {
-        if let Some(revision) = frozen.prepared_source_revision()? {
-            if self.read_active()?.is_none() {
-                let initial = frozen
-                    .prepared_initial_source()
-                    .ok_or("prepared run has no initial source selection")?;
-                inspect_retained_revision(
-                    frozen.identity(),
-                    &initial.run_revision,
-                    &revision,
-                    frozen.captured_source_roots().len(),
-                )?;
-            }
-            return self.ensure_active_from_prepared(frozen.identity(), &revision);
-        }
         self.ensure_active_from(frozen.identity(), frozen.captured_source_roots())
-    }
-
-    /// Publish a validated prepared source tree as this run's initial source
-    /// revision. The run owns its active link and publication record; the
-    /// revision directory itself remains owned by the prepared deployment.
-    fn ensure_active_from_prepared(
-        &self,
-        domain: &str,
-        prepared_revision: &Path,
-    ) -> Result<SourceRevision> {
-        if let Some(active) = self.read_active()? {
-            return Ok(active);
-        }
-        let prepared_revision = std::fs::canonicalize(prepared_revision)?;
-        let roots = revision_root_count(&prepared_revision)?;
-        // A prepared directory is named by its preparation revision, whereas
-        // the live source identity is derived from the run's frozen domain.
-        // Validate its contents under that identity before retaining it.
-        let manifests = source_manifests(&prepared_revision, roots)?;
-        let revision = source_revision(domain, &manifests[..roots]);
-        validate_revision_resource(&prepared_revision, roots, &revision.identity, &manifests)?;
-        let target = self.revisions().join(&revision.identity);
-        std::fs::create_dir_all(self.revisions())?;
-        match std::os::unix::fs::symlink(&prepared_revision, &target) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if std::fs::canonicalize(&target)? != prepared_revision {
-                    return Err(
-                        "prepared source revision identity is already owned by another path".into(),
-                    );
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-        let pending = PendingRevision {
-            directory: target,
-            source_roots: Vec::new(),
-            revision,
-        };
-        self.publish(pending)
     }
 
     /// As [`Self::ensure_active`], for a layer with no frozen capture of its
@@ -726,27 +670,6 @@ fn inspect_retained_revision(
     })
 }
 
-/// Validate both owner-selected immutable originals without initializing a run.
-pub(crate) fn validate_prepared_initial_source(frozen: &FrozenWorkspace) -> Result<()> {
-    let initial = frozen
-        .prepared_initial_source()
-        .ok_or("completed preparation has no initial source selection")?;
-    let run = frozen
-        .prepared_source_revision()?
-        .ok_or("completed preparation has no original run resource")?;
-    let helper = frozen
-        .prepared_helper_revision()?
-        .ok_or("completed preparation has no original helper resource")?;
-    inspect_retained_revision(
-        frozen.identity(),
-        &initial.run_revision,
-        &run,
-        frozen.captured_source_roots().len(),
-    )?;
-    inspect_retained_revision(frozen.identity(), &initial.helper_revision, &helper, 1)?;
-    Ok(())
-}
-
 /// Which layer one actor's own source calls act on.
 ///
 /// Selected when the actor is constructed and never afterwards, so an actor
@@ -769,8 +692,6 @@ enum ActorSourceScope {
 /// last issued capture releases. Disposable sessions retain their TempDir.
 pub(crate) enum SourceRootOwner {
     Host(Arc<crate::actor_host::HostIncarnationLease>),
-    /// Immutable deployment preparation has no live run or host lease.
-    Prepared(Arc<tidepool_atomic_write::DirectoryAnchor>),
     Temporary(Arc<tempfile::TempDir>),
 }
 
@@ -778,7 +699,6 @@ impl SourceRootOwner {
     fn validate(&self, run_root: &Path) -> Result<()> {
         let owns = match self {
             Self::Host(owner) => owner.owns_run(run_root)?,
-            Self::Prepared(owner) => owner.path() == std::fs::canonicalize(run_root)?.as_path(),
             Self::Temporary(owner) => {
                 std::fs::canonicalize(owner.path())? == std::fs::canonicalize(run_root)?
             }
@@ -846,12 +766,10 @@ fn runtime_preparation_identity(
 
 struct RetainedSourceGraph {
     _root_owner: Arc<SourceRootOwner>,
-    _prepared_owner: Option<Arc<tidepool_atomic_write::DirectoryAnchor>>,
     identities: Vec<String>,
     include_paths: Vec<PathBuf>,
     manifests: Vec<tidepool_toolchain::cache::SourceRootManifest>,
     entries: exomonad_actor::SourceEntryStorage,
-    catalog: tidepool_toolchain::toolchain::CatalogSelection,
     evidence: exomonad_actor::SourceGenerationEvidence,
     source_revision_identity: String,
     compiler_sources:
@@ -890,21 +808,6 @@ impl RetainedSourceGraph {
         use tidepool_toolchain::compiler_world::{
             CapturedCompilerSourceRoot, CapturedCompilerSources,
         };
-        // Source-only worlds never acquire a later ambient catalog. Every
-        // catalog home root must already belong to this ordered captured graph.
-        let tidepool_toolchain::toolchain::CatalogSelection::Acquired(catalog) = &self.catalog
-        else {
-            return Ok(None);
-        };
-        if catalog.as_ref().is_some_and(|catalog| {
-            catalog
-                .source_selection()
-                .include_roots()
-                .iter()
-                .any(|root| !self.include_paths.contains(root))
-        }) {
-            return Ok(None);
-        }
         if self.include_paths.len() != self.manifests.len() {
             return Err(SourceInspectionError::Unavailable(
                 "retained source graph has incomplete ordered root evidence".into(),
@@ -921,18 +824,6 @@ impl RetainedSourceGraph {
         };
         if let Some(captured) = captured.as_ref() {
             return Ok(Some(Arc::clone(captured)));
-        }
-        if let Some(catalog) = catalog {
-            match catalog.validate_captured_source_lookup(&self.include_paths, &self.manifests) {
-                Ok(()) => {}
-                Err(tidepool_toolchain::toolchain::ModulePackageError::Interrupted(error)) => {
-                    return Err(captured_source_io_error(error));
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "captured compiler world catalog lookup unsupported");
-                    return Ok(None);
-                }
-            }
         }
         let allowance = CapturedCompilerSources::capture_byte_allowance()
             .map_err(captured_compiler_source_error)?;
@@ -956,11 +847,8 @@ impl RetainedSourceGraph {
         // Retain the existing physical owners, not a new source authority.
         // The cold seal authenticates these bodies; graph-v2 does not acquire
         // new header-only revisions or authorize preprocessing.
-        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new((
-            Arc::clone(&self._root_owner),
-            self._prepared_owner.clone(),
-            self.catalog.clone(),
-        ));
+        let owner: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::new((Arc::clone(&self._root_owner),));
         let sources = Arc::new(
             CapturedCompilerSources::from_captured_roots(
                 roots,
@@ -981,10 +869,6 @@ impl exomonad_actor::RetainedSourceLayer for RetainedSourceGraph {
 
     fn include_paths(&self) -> &[PathBuf] {
         &self.include_paths
-    }
-
-    fn catalog_selection(&self) -> tidepool_toolchain::toolchain::CatalogSelection {
-        self.catalog.clone()
     }
 
     fn source_manifests(&self) -> Option<&[tidepool_toolchain::cache::SourceRootManifest]> {
@@ -1023,7 +907,6 @@ pub(crate) struct ExomonadSourceReload {
     source_issuer: exomonad_actor::SourceLayerIssuer,
     source_owner: Arc<SourceRootOwner>,
     entry_storage: exomonad_actor::SourceEntryStorage,
-    fresh_entry_storage: exomonad_actor::SourceEntryStorage,
     frozen: FrozenWorkspace,
     workspace: PathBuf,
     run_root: PathBuf,
@@ -1061,43 +944,17 @@ impl ExomonadSourceReload {
         let workspace_directory =
             tidepool_atomic_write::DirectoryAnchor::open_existing(&run_root)?.child("workspace")?;
         let entries = workspace_directory.child("entries")?;
-        let preparation = match (&owner, &frozen.preparation) {
-            (
-                SourceRootOwner::Prepared(_),
-                Some(
-                    super::workspace::WorkspacePreparation::Preparing { original }
-                    | super::workspace::WorkspacePreparation::Completed { original, .. },
-                ),
-            ) => *original,
-            _ => runtime_preparation_identity(&workspace_directory, &entries)?,
-        };
-        let fresh_entry_storage = exomonad_actor::SourceEntryStorage::FreshCompilation {
+        let preparation = runtime_preparation_identity(&workspace_directory, &entries)?;
+        let entry_storage = exomonad_actor::SourceEntryStorage::FreshCompilation {
             directory: entries.path().to_owned(),
             preparation,
         };
-        let entry_storage = match &frozen.preparation {
-            Some(super::workspace::WorkspacePreparation::Completed { .. }) => {
-                let deployment = frozen
-                    .prepared_deployment
-                    .as_ref()
-                    .ok_or("completed workspace has no acquired immutable deployment owner")?;
-                exomonad_actor::SourceEntryStorage::CompletedOriginal {
-                    directory: deployment.path().join("workspace/entries"),
-                    selections: frozen.completed_entry_selections()?,
-                }
-            }
-            _ => fresh_entry_storage.clone(),
-        };
-        let helper_root = match &owner {
-            SourceRootOwner::Prepared(_) => run_root.join("workspace/helpers"),
-            _ => run_root.join("helpers"),
-        };
+        let helper_root = run_root.join("helpers");
         let layer = SourceLayer::new(&run_root);
         Ok(Self {
             source_issuer: exomonad_actor::SourceLayerIssuer::default(),
             source_owner: Arc::new(owner),
             entry_storage,
-            fresh_entry_storage,
             frozen,
             workspace,
             run_root,
@@ -1130,6 +987,7 @@ impl ExomonadSourceReload {
         run_root: PathBuf,
         haskell_root: PathBuf,
     ) -> Self {
+        SourceLayer::new(&run_root).ensure_active(&frozen).unwrap();
         let owner = Arc::new(
             crate::actor_host::HostIncarnationLease::claim(
                 &tidepool_atomic_write::DirectoryAnchor::open_existing(&run_root).unwrap(),
@@ -1252,79 +1110,6 @@ impl ExomonadSourceReload {
         Ok(())
     }
 
-    /// Paths that may represent the completed deployment's original live
-    /// source revision in an issued graph. Other deployment paths are never
-    /// accepted by toolset projection.
-    fn prepared_run_revision(&self) -> RestoreResult<Option<RetainedRevision>> {
-        let Some(directory) = self
-            .frozen
-            .prepared_source_revision()
-            .map_err(SourceRestoreError::invalid)?
-        else {
-            return Ok(None);
-        };
-        let initial_source = self
-            .frozen
-            .prepared_initial_source()
-            .ok_or("prepared run has no initial source selection")?;
-        inspect_retained_revision(
-            self.frozen.identity(),
-            &initial_source.run_revision,
-            &directory,
-            self.frozen.captured_source_roots().len(),
-        )
-        .map(Some)
-    }
-
-    /// The deployment's promised recipes belong to this original immutable
-    /// graph, even when a recovered run has accepted a newer source revision.
-    pub(crate) fn prepared_toolset_layer(&self) -> Result<exomonad_actor::CheckpointSourceLayer> {
-        let revision = self
-            .prepared_run_revision()?
-            .ok_or("source owner has no completed deployment revision")?;
-        let helper = self
-            .prepared_helper_revision()?
-            .ok_or("source owner has no completed deployment helper revision")?;
-        let (_, prompts) = self.capture_prompts(true)?;
-        self.compose_graph("run", helper, revision, self.entry_storage.clone(), prompts)
-    }
-
-    fn prepared_helper_revision(&self) -> RestoreResult<Option<RetainedRevision>> {
-        let Some(directory) = self
-            .frozen
-            .prepared_helper_revision()
-            .map_err(SourceRestoreError::invalid)?
-        else {
-            return Ok(None);
-        };
-        let initial_source = self
-            .frozen
-            .prepared_initial_source()
-            .ok_or("prepared helper has no initial source selection")?;
-        inspect_retained_revision(
-            self.frozen.identity(),
-            &initial_source.helper_revision,
-            &directory,
-            1,
-        )
-        .map(Some)
-    }
-
-    pub(crate) fn prepared_initial_source(
-        &self,
-    ) -> Result<super::workspace::PreparedInitialSource> {
-        Ok(super::workspace::PreparedInitialSource {
-            run_revision: self
-                .layer
-                .checkpoint_revision(self.frozen.identity())?
-                .identity,
-            helper_revision: self
-                .helper_layer("run")
-                .checkpoint_revision(self.frozen.identity())?
-                .identity,
-        })
-    }
-
     fn compose_graph(
         &self,
         helper_branch: &str,
@@ -1401,19 +1186,13 @@ impl ExomonadSourceReload {
         let seed = self.helper_root.join("empty");
         std::fs::create_dir_all(&seed)?;
         let draft = self.helper_draft(branch);
-        if !matches!(self.source_owner.as_ref(), SourceRootOwner::Prepared(_)) {
-            if branch == "run" {
-                crate::actor_host::initialize_helper_draft(&self.workspace, &draft)?;
-            }
-            std::fs::create_dir_all(&draft)?;
+        if branch == "run" {
+            crate::actor_host::initialize_helper_draft(&self.workspace, &draft)?;
         }
+        std::fs::create_dir_all(&draft)?;
         let layer = self.helper_layer(branch);
         if let Some(active) = layer.read_active()? {
             return Ok(active);
-        }
-        if let Some(prepared) = self.frozen.prepared_helper_revision()? {
-            self.prepared_helper_revision()?;
-            return layer.ensure_active_from_prepared(self.frozen.identity(), &prepared);
         }
         self.helper_layer(branch)
             .ensure_active_from(self.frozen.identity(), &[seed])
@@ -1532,7 +1311,7 @@ impl exomonad_actor::ActorSourceLayers for ExomonadSourceReload {
             .ok_or("source graph has no generation evidence")?
             .reference
             .clone();
-        self.restore_graph_with_entries(&reference, self.fresh_entry_storage.clone())
+        self.restore_graph_with_entries(&reference, self.entry_storage.clone())
             .map_err(|error| error.to_string())
     }
 
@@ -1788,7 +1567,23 @@ mod tests {
         project: &Path,
         run: Arc<tempfile::TempDir>,
     ) -> Result<ExomonadSourceReload> {
-        let frozen = FrozenWorkspace::load(project, run.path())?;
+        let frozen = FrozenWorkspace::capture(project, run.path())?;
+        runtime_reload_with_inputs(frozen, project, run)
+    }
+
+    fn reopen_runtime_for_run(
+        project: &Path,
+        run: Arc<tempfile::TempDir>,
+    ) -> Result<ExomonadSourceReload> {
+        let frozen = FrozenWorkspace::reopen(run.path())?;
+        runtime_reload_with_inputs(frozen, project, run)
+    }
+
+    fn runtime_reload_with_inputs(
+        frozen: FrozenWorkspace,
+        project: &Path,
+        run: Arc<tempfile::TempDir>,
+    ) -> Result<ExomonadSourceReload> {
         ExomonadSourceReload::new_owned(
             frozen,
             project.to_path_buf(),
@@ -1799,7 +1594,7 @@ mod tests {
     }
 
     fn fresh_preparation(reload: &ExomonadSourceReload) -> uuid::Uuid {
-        match &reload.fresh_entry_storage {
+        match &reload.entry_storage {
             exomonad_actor::SourceEntryStorage::FreshCompilation { preparation, .. } => {
                 *preparation
             }
@@ -1810,8 +1605,10 @@ mod tests {
     #[test]
     fn runtime_preparation_survives_host_replacement_after_entry_allocation() {
         let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
+        SourceLayer::new(run.path()).ensure_active(&frozen).unwrap();
         let construct = || {
-            let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+            let frozen = FrozenWorkspace::reopen(run.path()).unwrap();
             let root = tidepool_atomic_write::DirectoryAnchor::open_existing(run.path()).unwrap();
             let lease = Arc::new(crate::actor_host::HostIncarnationLease::claim(&root).unwrap());
             ExomonadSourceReload::new_owned(
@@ -1826,7 +1623,7 @@ mod tests {
         let first = construct();
         let issued = fresh_preparation(&first);
         let original = first
-            .fresh_entry_storage
+            .entry_storage
             .directory()
             .join("a".repeat(64))
             .join(issued.to_string());
@@ -1848,7 +1645,7 @@ mod tests {
         let first_run = Arc::new(first_run);
         let other_run = Arc::new(tempfile::tempdir().unwrap());
         let first = runtime_reload_for_run(project.path(), Arc::clone(&first_run)).unwrap();
-        let same = runtime_reload_for_run(project.path(), first_run).unwrap();
+        let same = reopen_runtime_for_run(project.path(), first_run).unwrap();
         let other = runtime_reload_for_run(project.path(), other_run).unwrap();
         assert_eq!(fresh_preparation(&first), fresh_preparation(&same));
         assert_ne!(fresh_preparation(&first), fresh_preparation(&other));
@@ -1867,10 +1664,10 @@ mod tests {
         ] {
             let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
             let run = Arc::new(run);
-            FrozenWorkspace::load(project.path(), run.path()).unwrap();
+            FrozenWorkspace::capture(project.path(), run.path()).unwrap();
             let identity = run.path().join("workspace/runtime-preparation.json");
             std::fs::write(&identity, &bytes).unwrap();
-            assert!(runtime_reload_for_run(project.path(), Arc::clone(&run)).is_err());
+            assert!(reopen_runtime_for_run(project.path(), Arc::clone(&run)).is_err());
             assert_eq!(std::fs::read(&identity).unwrap(), bytes);
         }
     }
@@ -1881,7 +1678,7 @@ mod tests {
         for alias in [true, false] {
             let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
             let run = Arc::new(run);
-            FrozenWorkspace::load(project.path(), run.path()).unwrap();
+            FrozenWorkspace::capture(project.path(), run.path()).unwrap();
             let identity = run.path().join("workspace/runtime-preparation.json");
             let target = run.path().join("foreign-preparation.json");
             let bytes = serde_json::to_vec(&serde_json::json!({
@@ -1894,7 +1691,7 @@ mod tests {
             } else {
                 std::fs::create_dir(&identity).unwrap();
             }
-            assert!(runtime_reload_for_run(project.path(), Arc::clone(&run)).is_err());
+            assert!(reopen_runtime_for_run(project.path(), Arc::clone(&run)).is_err());
             assert_eq!(std::fs::read(&target).unwrap(), bytes);
             let metadata = std::fs::symlink_metadata(&identity).unwrap();
             assert_eq!(metadata.file_type().is_symlink(), alias);
@@ -1906,12 +1703,12 @@ mod tests {
     fn runtime_preparation_refuses_legacy_entries_without_issuing_identity() {
         let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
         let run = Arc::new(run);
-        FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let retained = run.path().join("workspace/entries/legacy-original");
         std::fs::create_dir_all(&retained).unwrap();
         std::fs::write(retained.join("retained"), "original evidence").unwrap();
         for _ in 0..2 {
-            assert!(runtime_reload_for_run(project.path(), Arc::clone(&run)).is_err());
+            assert!(reopen_runtime_for_run(project.path(), Arc::clone(&run)).is_err());
             assert!(!run
                 .path()
                 .join("workspace/runtime-preparation.json")
@@ -1924,66 +1721,9 @@ mod tests {
     }
 
     #[test]
-    fn prepared_source_owner_preserves_declared_preparation_without_runtime_identity() {
-        use super::super::workspace::WorkspacePreparation;
-        for completed in [false, true] {
-            let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
-            let mut frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
-            let original = uuid::Uuid::new_v4();
-            let anchor = Arc::new(
-                tidepool_atomic_write::DirectoryAnchor::open_existing(run.path()).unwrap(),
-            );
-            frozen.preparation = Some(if completed {
-                frozen.prepared_deployment = Some(Arc::clone(&anchor));
-                WorkspacePreparation::Completed {
-                    original,
-                    initial_source: super::super::workspace::PreparedInitialSource {
-                        run_revision: "a".repeat(64),
-                        helper_revision: "b".repeat(64),
-                    },
-                    // This is source selection metadata, not a compiled entry
-                    // or a claim that the deployment is ready to execute.
-                    coverage: vec![super::super::workspace::PreparedToolsetCoverage {
-                        requested_effects: exomonad_actor::ActorCapabilities::default()
-                            .effect_keys()
-                            .to_vec(),
-                        effective_effects: Vec::new(),
-                        program: exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal {
-                            recipe: "a".repeat(64),
-                            original,
-                        },
-                    }],
-                }
-            } else {
-                WorkspacePreparation::Preparing { original }
-            });
-            let reload = ExomonadSourceReload::new_owned(
-                frozen,
-                project.path().to_path_buf(),
-                run.path().to_path_buf(),
-                crate::haskell_sources::ensure_exomonad_haskell().unwrap(),
-                SourceRootOwner::Prepared(anchor),
-            )
-            .unwrap();
-            assert_eq!(fresh_preparation(&reload), original);
-            assert!(!run
-                .path()
-                .join("workspace/runtime-preparation.json")
-                .exists());
-            assert_eq!(
-                matches!(
-                    reload.entry_storage,
-                    exomonad_actor::SourceEntryStorage::CompletedOriginal { .. }
-                ),
-                completed,
-            );
-        }
-    }
-
-    #[test]
     fn reopening_accepted_source_never_recaptures_changed_draft_or_missing_publication() {
         let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let layer = SourceLayer::new(run.path());
         assert!(layer.reopen_active().is_err());
         let accepted = layer.ensure_active(&frozen).unwrap();
@@ -2001,7 +1741,7 @@ mod tests {
     #[test]
     fn retained_revision_reuses_manifests_and_preserves_original_after_publication() {
         let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let layer = SourceLayer::new(run.path());
         layer.ensure_active(&frozen).unwrap();
         let original = layer.checkpoint_revision(frozen.identity()).unwrap();
@@ -2044,7 +1784,7 @@ mod tests {
     fn checkpoint_paths_pin_revision_and_admission_preserves_issued_source() {
         use exomonad_actor::ActorSourceLayers;
         let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let reload = ExomonadSourceReload::new(
             frozen,
             project.path().to_path_buf(),
@@ -2278,7 +2018,7 @@ mod tests {
         use exomonad_actor::{ActorSourceLayers, SourceEntryStorage};
         let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
         let run = Arc::new(run);
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let mut reload = ExomonadSourceReload::new_owned(
             frozen.clone(),
             project.path().to_path_buf(),
@@ -2334,8 +2074,7 @@ mod tests {
         let a = b"module Public.Unimported where\nvalue :: Int\nvalue = 1\n";
         let b = b"module Public.Unimported where\nvalue :: Bool\nvalue = True\n";
         std::fs::write(public.join("Unimported.hs"), a).unwrap();
-        let mut frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
-        frozen.catalog_selection = tidepool_toolchain::toolchain::CatalogSelection::Acquired(None);
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let reload = ExomonadSourceReload::new_owned(
             frozen,
             project.path().to_path_buf(),
@@ -2433,9 +2172,7 @@ mod tests {
             )
             .unwrap();
             let run = Arc::new(tempfile::tempdir().unwrap());
-            let mut frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
-            frozen.catalog_selection =
-                tidepool_toolchain::toolchain::CatalogSelection::Acquired(None);
+            let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
             let reload = ExomonadSourceReload::new_owned(
                 frozen,
                 project.path().to_path_buf(),
@@ -2473,7 +2210,7 @@ mod tests {
         use exomonad_actor::ActorSourceLayers;
         let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
         let run = Arc::new(run);
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let reload = ExomonadSourceReload::new_owned(
             frozen.clone(),
             project.path().to_path_buf(),
@@ -2527,7 +2264,7 @@ mod tests {
         let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
         let run = Arc::new(run);
         let run_path = run.path().to_path_buf();
-        let frozen = FrozenWorkspace::load(project.path(), &run_path).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), &run_path).unwrap();
         let reload = ExomonadSourceReload::new_owned(
             frozen,
             project.path().to_path_buf(),
@@ -2557,7 +2294,7 @@ mod tests {
     fn checkpoint_source_capsule_retains_run_exclusion_after_owner_drop() {
         use exomonad_actor::ActorSourceLayers;
         let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let reload = ExomonadSourceReload::new(
             frozen,
             project.path().to_path_buf(),
@@ -2582,7 +2319,7 @@ mod tests {
     fn source_service_refuses_owner_for_another_run_tree() {
         let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
         let foreign_run = Arc::new(tempfile::tempdir().unwrap());
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let result = ExomonadSourceReload::new_owned(
             frozen,
             project.path().to_path_buf(),
@@ -2591,330 +2328,6 @@ mod tests {
             SourceRootOwner::Temporary(foreign_run),
         );
         assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn prepared_source_reference_transitions_to_a_run_owned_live_revision() {
-        use exomonad_actor::ActorSourceLayers;
-        let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
-        let original_run = tempfile::tempdir().unwrap();
-        let frozen = FrozenWorkspace::load(project.path(), original_run.path()).unwrap();
-        let original_layer = SourceLayer::new(original_run.path());
-        let original = original_layer.ensure_active(&frozen).unwrap();
-
-        let deployment = tempfile::tempdir().unwrap();
-        let prepared_revision = deployment
-            .path()
-            .join("workspace/revisions")
-            .join(&original.identity);
-        std::fs::create_dir_all(prepared_revision.parent().unwrap()).unwrap();
-        copy_revision_tree(
-            &original_layer.revisions().join(&original.identity),
-            &prepared_revision,
-        )
-        .unwrap();
-        let layer = SourceLayer::new(run.path());
-        let seeded = layer
-            .ensure_active_from_prepared(frozen.identity(), &prepared_revision)
-            .unwrap();
-        assert_eq!(seeded.identity, original.identity);
-        let run_revision = run
-            .path()
-            .join("workspace/revisions")
-            .join(&original.identity);
-        assert!(std::fs::symlink_metadata(&run_revision)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(
-            std::fs::canonicalize(&run_revision).unwrap(),
-            prepared_revision
-        );
-        let retained = layer.checkpoint_revision(frozen.identity()).unwrap();
-        assert_eq!(
-            retained.paths,
-            revision_include_paths(
-                &prepared_revision,
-                revision_root_count(&prepared_revision).unwrap()
-            )
-            .iter()
-            .map(|path| std::fs::canonicalize(path).unwrap())
-            .collect::<Vec<_>>()
-        );
-        std::fs::write(
-            project.path().join(".exomonad/Project/Work.hs"),
-            "module Project.Work where\nwork = 2\n",
-        )
-        .unwrap();
-        let pending = layer
-            .capture_from_workspace(&frozen, project.path())
-            .unwrap();
-        let updated = layer.publish(pending).unwrap();
-        assert_ne!(updated.identity, seeded.identity);
-        let live = layer.checkpoint_revision(frozen.identity()).unwrap();
-        assert!(live.paths[0].starts_with(run.path().join("workspace/revisions")));
-        let live_revision = run
-            .path()
-            .join("workspace/revisions")
-            .join(&updated.identity);
-        assert!(!std::fs::symlink_metadata(&live_revision)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(
-            std::fs::read_to_string(prepared_revision.join("0/Project/Work.hs")).unwrap(),
-            "module Project.Work where\nwork = 1\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(live.paths[0].join("Project/Work.hs")).unwrap(),
-            "module Project.Work where\nwork = 2\n"
-        );
-
-        // These selections exercise source/recipe observation only; no
-        // compiled entry or compiler authority is manufactured by this case.
-        let original_selection = uuid::Uuid::new_v4();
-        let helper_seed = tempfile::tempdir().unwrap();
-        let helper_layer =
-            SourceLayer::helpers(&deployment.path().join("workspace/helpers"), "run");
-        let original_helper = helper_layer
-            .ensure_active_from(frozen.identity(), &[helper_seed.path().to_owned()])
-            .unwrap();
-        let retained_helper = helper_layer.checkpoint_revision(frozen.identity()).unwrap();
-        let mut deployed = frozen.clone();
-        deployed.preparation = Some(super::super::workspace::WorkspacePreparation::Completed {
-            original: original_selection,
-            initial_source: super::super::workspace::PreparedInitialSource {
-                run_revision: original.identity.clone(),
-                helper_revision: original_helper.identity.clone(),
-            },
-            coverage: vec![super::super::workspace::PreparedToolsetCoverage {
-                requested_effects: exomonad_actor::ActorCapabilities::default()
-                    .effect_keys()
-                    .to_vec(),
-                effective_effects: Vec::new(),
-                program: exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal {
-                    recipe: "a".repeat(64),
-                    original: original_selection,
-                },
-            }],
-        });
-        deployed.prepared_deployment = Some(Arc::new(
-            tidepool_atomic_write::DirectoryAnchor::open_existing(deployment.path()).unwrap(),
-        ));
-        let run = Arc::new(run);
-        let mut reload = ExomonadSourceReload::new_owned(
-            deployed,
-            project.path().to_path_buf(),
-            run.path().to_path_buf(),
-            crate::haskell_sources::ensure_exomonad_haskell().unwrap(),
-            SourceRootOwner::Temporary(Arc::clone(&run)),
-        )
-        .unwrap();
-        let workbench = exomonad_actor::ActorWorkbenchSource::new(String::new(), Vec::new());
-        let requested = reload.frozen.prepared_toolset_coverage().unwrap()[0]
-            .requested_effects
-            .clone();
-        let preflight = reload.prepared_toolset_layer().unwrap();
-        let original_recipe = workbench
-            .source_toolset_recipe(&preflight, &requested, &[])
-            .unwrap();
-        let Some(super::super::workspace::WorkspacePreparation::Completed { coverage, .. }) =
-            &mut reload.frozen.preparation
-        else {
-            panic!("the source observation retains its original coverage");
-        };
-        let exomonad_actor::ToolsetProgramRecipe::WorkspaceOriginal(original_key) =
-            &original_recipe.program
-        else {
-            panic!("unmatched row uses workspace original")
-        };
-        let exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal { recipe, .. } =
-            &mut coverage[0].program
-        else {
-            panic!("workspace original fixture")
-        };
-        *recipe = original_key.clone();
-        reload.entry_storage = exomonad_actor::SourceEntryStorage::CompletedOriginal {
-            directory: reload.entry_storage.directory().to_path_buf(),
-            selections: reload.frozen.completed_entry_selections().unwrap(),
-        };
-        let preflight = reload.prepared_toolset_layer().unwrap();
-        let current = reload.freeze_toolset_layer(PrincipalId::SYSTEM).unwrap();
-        assert!(preflight
-            .identities()
-            .contains(&format!("run:{}", original.identity)));
-        assert!(current
-            .identities()
-            .contains(&format!("run:{}", updated.identity)));
-        assert_eq!(
-            preflight.include_paths()
-                [retained_helper.paths.len()..retained_helper.paths.len() + retained.paths.len()],
-            retained.paths
-        );
-        assert_eq!(
-            current.include_paths()
-                [retained_helper.paths.len()..retained_helper.paths.len() + live.paths.len()],
-            live.paths
-        );
-        for (expected, actual) in retained
-            .manifests
-            .iter()
-            .zip(&preflight.source_manifests().unwrap()[retained_helper.paths.len()..])
-        {
-            assert!(same_source_manifest(expected, actual));
-        }
-        reload
-            .frozen
-            .validate_prepared_toolset_recipes(&workbench, &preflight, &[])
-            .unwrap();
-        assert!(reload
-            .frozen
-            .validate_prepared_toolset_recipes(&workbench, &current, &[])
-            .is_err());
-        let current_recipe = workbench
-            .source_toolset_recipe(&current, &requested, &[])
-            .unwrap();
-        assert_ne!(current_recipe.program, original_recipe.program);
-        let exomonad_actor::ToolsetProgramRecipe::WorkspaceOriginal(current_key) =
-            &current_recipe.program
-        else {
-            panic!("unmatched row uses workspace original")
-        };
-        assert!(reload
-            .frozen
-            .completed_entry_selections()
-            .unwrap()
-            .contains_key(original_key));
-        assert!(!reload
-            .frozen
-            .completed_entry_selections()
-            .unwrap()
-            .contains_key(current_key));
-        let before = tidepool_extract_cmd::extract_spawn_count();
-        let mut compiler_owner = exomonad_actor::CompilerPreparationOwner::new();
-        let lifetime = compiler_owner
-            .scope_with_client(|client| async {
-                let workbench = workbench.bind_preparation(client);
-                let mut waiter = exomonad_actor::CompilerPreparationOwner::new();
-                waiter
-                    .scope(workbench.prepare_source_toolset(
-                        tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                        current.clone(),
-                        &requested,
-                        &[],
-                        Arc::new(tidepool_runtime::session::ImageRegistry::new()),
-                    ))
-                    .await
-            })
-            .await;
-        assert!(lifetime.cleanup.observation().is_confirmed());
-        let refusal = lifetime.action;
-        assert!(matches!(
-            refusal.action,
-            Err(exomonad_actor::ResidentActorWorkbenchError::PreparedEntryAbsent { .. })
-        ));
-        let cleanup = refusal.cleanup.observation();
-        assert!(cleanup.is_confirmed());
-        assert!(matches!(
-            cleanup.work.as_slice(),
-            [exomonad_actor::CompilerWorkClose::Settled(
-                tidepool_runtime::CompilerTransactionClose::NotStarted
-            )]
-        ));
-        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before);
-        let fresh = reload.fresh_toolset_layer_from(&current).unwrap();
-        assert_eq!(fresh.include_paths(), current.include_paths());
-        assert!(fresh.same_revision(&current));
-        assert!(matches!(
-            fresh.prepared_entries(),
-            Some(exomonad_actor::SourceEntryStorage::FreshCompilation { .. })
-        ));
-        assert_eq!(
-            reload.prepared_toolset_layer().unwrap().semantic_digest(),
-            preflight.semantic_digest()
-        );
-
-        let cold = ExomonadSourceReload::new_owned(
-            reload.frozen.clone(),
-            project.path().to_path_buf(),
-            run.path().to_path_buf(),
-            crate::haskell_sources::ensure_exomonad_haskell().unwrap(),
-            SourceRootOwner::Temporary(Arc::clone(&run)),
-        )
-        .unwrap();
-        let source_reference = &current.generation_evidence().unwrap().reference;
-        assert_ne!(
-            cold.entry_storage.directory(),
-            cold.fresh_entry_storage.directory()
-        );
-        assert_eq!(
-            current.prepared_entries().unwrap().directory(),
-            cold.entry_storage.directory()
-        );
-        let run_original = fresh_preparation(&cold);
-        let acquisitions = [
-            (
-                exomonad_actor::ToolsetAcquisition::FreshRunOriginal {
-                    recipe: current_key.clone(),
-                    original: run_original,
-                },
-                cold.fresh_entry_storage.directory(),
-            ),
-            (
-                exomonad_actor::ToolsetAcquisition::ExistingRunOriginal {
-                    recipe: current_key.clone(),
-                    original: run_original,
-                },
-                cold.fresh_entry_storage.directory(),
-            ),
-            (
-                exomonad_actor::ToolsetAcquisition::DeploymentOriginal {
-                    recipe: original_key.clone(),
-                    original: original_selection,
-                },
-                cold.entry_storage.directory(),
-            ),
-        ];
-        for (acquisition, expected_directory) in acquisitions {
-            let restored = cold
-                .restore_graph_with_acquisition(source_reference, &acquisition)
-                .unwrap();
-            assert_eq!(restored.identities(), current.identities());
-            assert_eq!(restored.include_paths(), current.include_paths());
-            assert_eq!(
-                &restored.generation_evidence().unwrap().reference,
-                source_reference
-            );
-            let Some(exomonad_actor::SourceEntryStorage::CompletedOriginal {
-                directory,
-                selections,
-            }) = restored.prepared_entries()
-            else {
-                panic!("retained acquisition must restore completed storage");
-            };
-            assert_eq!(directory, expected_directory);
-            let (recipe, original) = acquisition.completed_entry_selection().unwrap();
-            assert_eq!(selections, &BTreeMap::from([(recipe.to_owned(), original)]));
-        }
-        assert!(matches!(
-            cold.restore_graph_with_acquisition(
-                source_reference,
-                &exomonad_actor::ToolsetAcquisition::UnretainedCompilation {
-                    recipe: current_key.clone()
-                }
-            ),
-            Err(exomonad_actor::SourceInspectionError::Unreadable(_))
-        ));
-        assert!(matches!(
-            cold.restore_graph_with_acquisition(
-                source_reference,
-                &exomonad_actor::ToolsetAcquisition::FreshRunOriginal {
-                    recipe: "invalid".into(),
-                    original: run_original
-                }
-            ),
-            Err(exomonad_actor::SourceInspectionError::Unreadable(_))
-        ));
     }
 
     #[test]
@@ -3003,7 +2416,7 @@ mod tests {
         std::fs::create_dir_all(&seed).unwrap();
         let source = "module SessionHelpers where\nanswer :: Int\nanswer = 42\n";
         std::fs::write(seed.join("SessionHelpers.hs"), source).unwrap();
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let reload = ExomonadSourceReload::new(
             frozen,
             project.path().to_path_buf(),
@@ -3043,7 +2456,7 @@ mod tests {
             "module SessionHelpers where\nanswer :: Int\nanswer = 41\n",
         )
         .unwrap();
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let reload = ExomonadSourceReload::new(
             frozen,
             project.path().to_path_buf(),
@@ -3230,7 +2643,7 @@ mod tests {
     #[test]
     fn revision_identity_is_content_based() {
         let (project, run) = workspace_with("module Project.Work where\nwork :: Int\nwork = 1\n");
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let layer = SourceLayer::new(run.path());
         let first = layer.ensure_active(&frozen).unwrap();
 
@@ -3259,7 +2672,7 @@ mod tests {
     #[test]
     fn publishing_a_revision_leaves_the_frozen_capture_verifiable() {
         let (project, run) = workspace_with("module Project.Work where\nwork :: Int\nwork = 1\n");
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let layer = SourceLayer::new(run.path());
         let first = layer.ensure_active(&frozen).unwrap();
 
@@ -3303,8 +2716,8 @@ mod tests {
             "{generated}\n{}",
             published.identity
         );
-        // …and the run still loads, which is the tamper check passing.
-        FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        // Reopening validates the retained capture after live publication.
+        FrozenWorkspace::reopen(run.path()).unwrap();
     }
 
     #[test]
@@ -3360,7 +2773,7 @@ mod tests {
         use exomonad_actor::ActorSourceLayers;
 
         let (project, run) = workspace_with("module Project.Work where\nwork = 1\n");
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let helper_root = run.path().join("retained-helpers");
         let reload = ExomonadSourceReload::new(
             frozen,
@@ -3391,7 +2804,7 @@ mod tests {
     #[test]
     fn missing_active_record_is_reconciled_from_the_published_link() {
         let (project, run) = workspace_with("module Project.Work where\nwork :: Int\nwork = 1\n");
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let layer = SourceLayer::new(run.path());
         let published = layer.ensure_active(&frozen).unwrap();
         std::fs::remove_file(layer.active_record()).unwrap();
@@ -3403,7 +2816,7 @@ mod tests {
     #[test]
     fn corrupt_published_root_indexes_remain_visibly_unavailable() {
         let (project, run) = workspace_with("module Project.Work where\nwork :: Int\nwork = 1\n");
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let layer = SourceLayer::new(run.path());
         let published = layer.ensure_active(&frozen).unwrap();
         let revision = layer.revisions().join(published.identity);
@@ -3419,7 +2832,7 @@ mod tests {
     #[test]
     fn stale_active_record_is_reconciled_without_republishing_source() {
         let (project, run) = workspace_with("module Project.Work where\nwork :: Int\nwork = 1\n");
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let layer = SourceLayer::new(run.path());
         let first = layer.ensure_active(&frozen).unwrap();
         let old_record = std::fs::read(layer.active_record()).unwrap();
@@ -3474,7 +2887,7 @@ mod tests {
             .run(&histories, |history| {
                 let (project, run) =
                     workspace_with("module Project.Work where\nwork :: Int\nwork = 1\n");
-                let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+                let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
                 let layer = SourceLayer::new(run.path());
                 let mut active = layer.ensure_active(&frozen).unwrap();
                 // Guarantee recovery and repeated identical publication alongside
@@ -3572,7 +2985,7 @@ mod tests {
         write_work(project.path(), "evidenceValue");
         init_git_repo(authored.join("workspace").as_path());
         init_git_repo(project.path());
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let reload = ExomonadSourceReload::new(
             frozen,
             project.path().to_path_buf(),
@@ -3634,353 +3047,6 @@ mod tests {
         assert_eq!(edited.changed_modules, vec!["Project.Work".to_string()]);
         drop(run);
     }
-    struct PreparedSourceFixture {
-        project: exomonad_worktree::testing::TestRepo,
-        files: Arc<tempfile::TempDir>,
-        deployment: Arc<tidepool_atomic_write::DirectoryAnchor>,
-        selected: super::super::workspace::PreparedWorkspaceSelection,
-    }
-
-    impl PreparedSourceFixture {
-        async fn prepare() -> Self {
-            tidepool_testing::eval_harness::require_extract();
-            let files = Arc::new(tempfile::tempdir().unwrap());
-            let project = exomonad_worktree::testing::TestRepo::init().unwrap();
-            let settings =
-                crate::actor_host::test_campaign::hosted_test_settings(files.as_ref(), 1);
-            let authored = project.path().join(".exomonad");
-            crate::exomonad::write_fixture_project_config(&authored, "test-model", |config| {
-                config.launch.embedded = Some(settings);
-                config.haskell.source_roots = vec![PathBuf::from(".")];
-            });
-            std::fs::create_dir_all(authored.join("Project")).unwrap();
-            std::fs::write(
-                authored.join("Project/Work.hs"),
-                "module Project.Work where\nwork :: Int\nwork = 1\n",
-            )
-            .unwrap();
-            let git = exomonad_worktree::GitCli::new();
-            git.try_run(project.path(), &["add", "--all"]).unwrap();
-            git.try_run(
-                project.path(),
-                &[
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "--quiet",
-                    "-m",
-                    "prepared source fixture",
-                ],
-            )
-            .unwrap();
-            let deployment = Arc::new(
-                tidepool_atomic_write::DirectoryAnchor::open_existing(files.path())
-                    .unwrap()
-                    .child("prepared")
-                    .unwrap(),
-            );
-            let selected =
-                super::super::workspace::prepare_workspace(project.path(), Arc::clone(&deployment))
-                    .await
-                    .unwrap();
-            Self {
-                project,
-                files,
-                deployment,
-                selected,
-            }
-        }
-
-        fn new_run(&self) -> (Arc<tempfile::TempDir>, Arc<ExomonadSourceReload>) {
-            // Each generated history begins at the same authored baseline and
-            // receives independent mutable publication and draft owners.
-            std::fs::write(
-                self.project.path().join(".exomonad/Project/Work.hs"),
-                "module Project.Work where\nwork :: Int\nwork = 1\n",
-            )
-            .unwrap();
-            let run = Arc::new(tempfile::tempdir().unwrap());
-            let frozen = self
-                .selected
-                .select_for_run(self.project.path(), run.path())
-                .unwrap();
-            let reload = Arc::new(
-                ExomonadSourceReload::new_owned(
-                    frozen.clone(),
-                    self.project.path().to_owned(),
-                    run.path().to_owned(),
-                    frozen.runtime_actors(),
-                    SourceRootOwner::Temporary(Arc::clone(&run)),
-                )
-                .unwrap(),
-            );
-            (run, reload)
-        }
-
-        fn make_writable(&self) {
-            fn restore(path: &Path) {
-                use std::os::unix::fs::PermissionsExt;
-                let metadata = std::fs::symlink_metadata(path).unwrap();
-                if metadata.file_type().is_symlink() {
-                    return;
-                }
-                std::fs::set_permissions(
-                    path,
-                    std::fs::Permissions::from_mode(
-                        metadata.permissions().mode()
-                            | if metadata.is_dir() { 0o700 } else { 0o600 },
-                    ),
-                )
-                .unwrap();
-                if metadata.is_dir() {
-                    for entry in std::fs::read_dir(path).unwrap() {
-                        restore(&entry.unwrap().path());
-                    }
-                }
-            }
-            restore(self.files.path());
-        }
-    }
-
-    impl Drop for PreparedSourceFixture {
-        fn drop(&mut self) {
-            self.make_writable();
-        }
-    }
-
-    #[tokio::test]
-    async fn prepared_source_histories_keep_original_pair_and_restore_published_helpers() {
-        use exomonad_actor::ActorSourceLayers;
-        use proptest::prelude::*;
-        let fixture = PreparedSourceFixture::prepare().await;
-        let requests = tidepool_extract_cmd::extract_spawn_count();
-        let mut config = proptest::test_runner::Config::default();
-        config.cases = 16;
-        let mut config = proptest::test_runner::contextualize_config(config);
-        config.source_file = Some(file!());
-        config.test_name = Some(concat!(
-            module_path!(),
-            "::prepared_source_histories_keep_original_pair_and_restore_published_helpers"
-        ));
-        let mut runner = proptest::test_runner::TestRunner::new(config);
-        let publications = std::cell::RefCell::new([0usize; 2]);
-        let restores = std::cell::Cell::new(0usize);
-        runner
-            .run(&proptest::collection::vec(0u8..4, 0..8), |random| {
-                let (run, reload) = fixture.new_run();
-                let project = &fixture.project;
-                let original = reload.prepared_toolset_layer().unwrap();
-                let initial = reload.freeze_checkpoint_layer(PrincipalId::SYSTEM).unwrap();
-                prop_assert_eq!(initial.semantic_digest(), original.semantic_digest());
-                let mut helper = reload.prepared_helper_revision().unwrap().unwrap();
-                let mut authored = reload.prepared_run_revision().unwrap().unwrap();
-                let mut captures = vec![initial];
-                for (step, action) in [0u8, 1, 2, 3].into_iter().chain(random).enumerate() {
-                    match action {
-                        0 => {
-                            std::fs::write(
-                                project.path().join(".exomonad/Project/Work.hs"),
-                                format!(
-                                    "module Project.Work where\nwork :: Int\nwork = {}\n",
-                                    step + 2
-                                ),
-                            )
-                            .unwrap();
-                            let pending = reload
-                                .layer
-                                .capture_from_workspace(&reload.frozen, project.path())
-                                .unwrap();
-                            reload.layer.publish(pending).unwrap();
-                            authored = reload
-                                .layer
-                                .checkpoint_revision(reload.frozen.identity())
-                                .unwrap();
-                            publications.borrow_mut()[0] += 1;
-                        }
-                        1 => {
-                            let draft = reload.helper_draft("run");
-                            std::fs::write(
-                                draft.join("SessionHelpers.hs"),
-                                format!(
-                                    "module SessionHelpers where\nhelper :: Int\nhelper = {}\n",
-                                    step + 2
-                                ),
-                            )
-                            .unwrap();
-                            let layer = reload.helper_layer("run");
-                            let pending = layer
-                                .capture_from_roots(reload.frozen.identity(), &[draft])
-                                .unwrap();
-                            layer.publish(pending).unwrap();
-                            helper = layer.checkpoint_revision(reload.frozen.identity()).unwrap();
-                            publications.borrow_mut()[1] += 1;
-                        }
-                        2 => {
-                            let before =
-                                reload.freeze_checkpoint_layer(PrincipalId::SYSTEM).unwrap();
-                            let pending = reload
-                                .layer
-                                .capture_from_workspace(&reload.frozen, project.path())
-                                .unwrap();
-                            reload.layer.publish(pending).unwrap();
-                            let layer = reload.helper_layer("run");
-                            let pending = layer
-                                .capture_from_roots(
-                                    reload.frozen.identity(),
-                                    &[reload.helper_draft("run")],
-                                )
-                                .unwrap();
-                            layer.publish(pending).unwrap();
-                            let after =
-                                reload.freeze_checkpoint_layer(PrincipalId::SYSTEM).unwrap();
-                            prop_assert_eq!(before.semantic_digest(), after.semantic_digest());
-                            captures.push(after);
-                        }
-                        3 => {
-                            let cold = ExomonadSourceReload::new_owned(
-                                reload.frozen.clone(),
-                                project.path().to_owned(),
-                                run.path().to_owned(),
-                                reload.frozen.runtime_actors(),
-                                SourceRootOwner::Temporary(Arc::clone(&run)),
-                            )
-                            .unwrap();
-                            for capture in &captures {
-                                let restored = cold
-                                    .restore_graph(
-                                        &capture.generation_evidence().unwrap().reference,
-                                    )
-                                    .unwrap();
-                                prop_assert_eq!(restored.include_paths(), capture.include_paths());
-                                prop_assert_eq!(
-                                    restored.generation_evidence().unwrap().configuration_digest,
-                                    capture.generation_evidence().unwrap().configuration_digest
-                                );
-                                restores.set(restores.get() + 1);
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                    let current = reload.freeze_checkpoint_layer(PrincipalId::SYSTEM).unwrap();
-                    // Oracle: retain each lower-level publication separately, then
-                    // concatenate the expected precedence independently of composer.
-                    let mut expected = helper.paths.clone();
-                    expected.extend(authored.paths.iter().cloned());
-                    expected.push(reload.frozen.workspace_resources().canonicalize().unwrap());
-                    for shared in reload.shared_roots().unwrap() {
-                        if !expected.contains(&shared) {
-                            expected.push(shared);
-                        }
-                    }
-                    prop_assert_eq!(current.include_paths(), expected.as_slice());
-                    for (path, actual) in expected.iter().zip(current.source_manifests().unwrap()) {
-                        prop_assert!(same_source_manifest(
-                            actual,
-                            &source_root_manifest(path).unwrap()
-                        ));
-                    }
-                    prop_assert_eq!(
-                        reload.prepared_toolset_layer().unwrap().semantic_digest(),
-                        original.semantic_digest()
-                    );
-                    prop_assert_ne!(
-                        current.generation_evidence().unwrap().configuration_digest,
-                        original.generation_evidence().unwrap().configuration_digest
-                    );
-                }
-                Ok(())
-            })
-            .unwrap();
-        eprintln!(
-            "prepared histories cases=16 run_publications={} helper_publications={} restores={}",
-            publications.borrow()[0],
-            publications.borrow()[1],
-            restores.get()
-        );
-        assert!(publications.borrow().iter().all(|count| *count >= 16));
-        assert!(restores.get() >= 32);
-        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), requests);
-    }
-
-    #[tokio::test]
-    async fn prepared_initial_pair_refuses_missing_corrupt_and_wrong_helper_or_run() {
-        let fixture = PreparedSourceFixture::prepare().await;
-        let (_run, reload) = fixture.new_run();
-        fixture.make_writable();
-        assert!(reload
-            .frozen
-            .prepared_helper_revision()
-            .unwrap()
-            .unwrap()
-            .starts_with(fixture.deployment.path().join("workspace/helpers")));
-        let original = reload.prepared_toolset_layer().unwrap();
-        let reference = &original.generation_evidence().unwrap().reference;
-        assert!(reload.restore_graph(reference).is_ok());
-        for legacy in [false, true] {
-            let mut graph: serde_json::Value = serde_json::from_slice(reference.bytes()).unwrap();
-            if legacy {
-                graph["version"] = serde_json::json!(1);
-            } else {
-                graph["helper_branch"] = serde_json::Value::Null;
-            }
-            let altered = tidepool_runtime::session::GenerationArtifactReference::capture(
-                serde_json::to_vec(&graph).unwrap(),
-            );
-            assert!(
-                reload.restore_graph(&altered).is_err(),
-                "helper-free or legacy graphs refuse"
-            );
-        }
-        let assert_refused = || {
-            assert!(reload.prepared_toolset_layer().is_err());
-            assert!(reload.restore_graph(reference).is_err());
-            let new_run = tempfile::tempdir().unwrap();
-            assert!(fixture
-                .selected
-                .select_for_run(fixture.project.path(), new_run.path())
-                .is_err());
-            assert!(!new_run.path().join("workspace-prepared.json").exists());
-        };
-        for (selected, layer, wrong_file, wrong_source) in [
-            (
-                reload.frozen.prepared_helper_revision().unwrap().unwrap(),
-                reload.helper_layer("run"),
-                "SessionHelpers.hs",
-                "module SessionHelpers where\nwrong = 3\n",
-            ),
-            (
-                reload.frozen.prepared_source_revision().unwrap().unwrap(),
-                reload.layer.clone(),
-                "Project/Work.hs",
-                "module Project.Work where\nwrong = 4\n",
-            ),
-        ] {
-            let retained = selected.with_extension("retained");
-            std::fs::rename(&selected, &retained).unwrap();
-            assert_refused();
-            let seed = tempfile::tempdir().unwrap();
-            let wrong_path = seed.path().join(wrong_file);
-            std::fs::create_dir_all(wrong_path.parent().unwrap()).unwrap();
-            std::fs::write(wrong_path, wrong_source).unwrap();
-            let wrong = layer
-                .capture_from_roots(reload.frozen.identity(), &[seed.path().to_owned()])
-                .unwrap();
-            copy_revision_tree(&wrong.directory, &selected).unwrap();
-            assert_refused();
-            std::fs::remove_dir_all(&selected).unwrap();
-            copy_revision_tree(&retained, &selected).unwrap();
-            let resource = selected.join("resources/Exomonad/Source/Revision.hs");
-            std::fs::write(&resource, "corrupt revision resource").unwrap();
-            assert_refused();
-            std::fs::remove_dir_all(&selected).unwrap();
-            std::fs::rename(retained, selected).unwrap();
-            assert_eq!(
-                reload.prepared_toolset_layer().unwrap().semantic_digest(),
-                original.semantic_digest()
-            );
-        }
-    }
-
     fn generation_owner() -> (tempfile::TempDir, Arc<ExomonadSourceReload>) {
         let (project, run) = workspace_with("module Project.Work where\nwork :: Int\nwork = 1\n");
         let config = project.path().join(".exomonad/config.toml");
@@ -4116,7 +3182,7 @@ mod tests {
             let SourceRootOwner::Temporary(run) = owner.source_owner.as_ref() else {
                 panic!("owned temporary source fixture");
             };
-            let cold = Arc::new(runtime_reload_for_run(project.path(), Arc::clone(run)).unwrap());
+            let cold = Arc::new(reopen_runtime_for_run(project.path(), Arc::clone(run)).unwrap());
             let restored = cold.restore_source(&reference).unwrap();
             let restored_revision = cold.revision_issued(&restored).unwrap();
             assert_eq!(restored_revision, b_revision);
@@ -4139,7 +3205,7 @@ mod tests {
             );
             assert_eq!(cold.revision_projection_work(), before);
             let entries = cold
-                .restore_graph_with_entries(&reference, cold.fresh_entry_storage.clone())
+                .restore_graph_with_entries(&reference, cold.entry_storage.clone())
                 .unwrap();
             assert_eq!(
                 entries.source_revision_identity(),
@@ -4370,22 +3436,14 @@ mod tests {
             recipe: "a".repeat(64),
             original: uuid::Uuid::new_v4(),
         };
-        let builtin = ToolsetAcquisition::BuiltinDeploymentProgram {
-            program: exomonad_actor::BuiltinDeploymentProgram {
-                policy: exomonad_actor::BuiltinToolsetPolicy::Workbench,
-                manifest_blake3: "b".repeat(64),
-            },
-        };
         let assert_refused = |reference: &GenerationArtifactReference| {
             assert!(reload.restore_source(reference).is_err());
             assert!(reload
-                .restore_graph_with_entries(reference, reload.fresh_entry_storage.clone())
+                .restore_graph_with_entries(reference, reload.entry_storage.clone())
                 .is_err());
-            for acquisition in [&acquisition, &builtin] {
-                assert!(reload
-                    .restore_source_with_acquisition(reference, acquisition)
-                    .is_err());
-            }
+            assert!(reload
+                .restore_source_with_acquisition(reference, &acquisition)
+                .is_err());
         };
         let foreign = tempfile::tempdir().unwrap();
         let mut graph: serde_json::Value = serde_json::from_slice(reference.bytes()).unwrap();
@@ -4882,11 +3940,9 @@ mod tests {
                         3 => reload
                             .restore_source_with_acquisition(
                                 reference,
-                                &ToolsetAcquisition::BuiltinDeploymentProgram {
-                                    program: exomonad_actor::BuiltinDeploymentProgram {
-                                        policy: exomonad_actor::BuiltinToolsetPolicy::Workbench,
-                                        manifest_blake3: "b".repeat(64),
-                                    },
+                                &ToolsetAcquisition::ExistingRunOriginal {
+                                    recipe: recipe.clone(),
+                                    original,
                                 },
                             )
                             .unwrap(),
@@ -4902,7 +3958,7 @@ mod tests {
                         capsule.source.source_revision_identity()
                     );
                     match mode {
-                        0 | 3 => proptest::prop_assert_eq!(
+                        0 => proptest::prop_assert_eq!(
                             restored.semantic_digest(),
                             capsule.source.semantic_digest()
                         ),
@@ -4911,12 +3967,12 @@ mod tests {
                                 restored.prepared_entries(),
                                 Some(SourceEntryStorage::FreshCompilation {
                                     directory, preparation,
-                                }) if directory == reload.fresh_entry_storage.directory()
+                                }) if directory == reload.entry_storage.directory()
                                     && *preparation == fresh_preparation(&reload)
                             ),
                             "fresh source recovery changed its selected preparation"
                         ),
-                        2 => {
+                        2 | 3 => {
                             let Some(SourceEntryStorage::CompletedOriginal {
                                 directory,
                                 selections,
@@ -4926,10 +3982,7 @@ mod tests {
                                     "completed acquisition lost its exact selection",
                                 ));
                             };
-                            proptest::prop_assert_eq!(
-                                directory,
-                                reload.fresh_entry_storage.directory()
-                            );
+                            proptest::prop_assert_eq!(directory, reload.entry_storage.directory());
                             proptest::prop_assert_eq!(
                                 selections,
                                 &BTreeMap::from([(recipe, original)])
@@ -5132,7 +4185,7 @@ mod tests {
         let SourceRootOwner::Temporary(run) = reload.source_owner.as_ref() else {
             panic!("generation fixture must own temporary run storage")
         };
-        let cold = Arc::new(runtime_reload_for_run(project.path(), Arc::clone(run)).unwrap());
+        let cold = Arc::new(reopen_runtime_for_run(project.path(), Arc::clone(run)).unwrap());
         let restored = cold
             .restore_source_with_acquisition(&reference_b, ready.acquisition())
             .unwrap();

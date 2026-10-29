@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tidepool_toolchain::toolchain::{NativeCatalogSourceSelection, NativeSourceRole};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -68,262 +67,7 @@ pub(crate) struct PromptConfig {
     pub files: BTreeMap<String, PathBuf>,
 }
 
-/// Deployed libraries retain one ordered original source selection.
-/// The catalog identity authenticates its compiler and original module products;
-/// this record pins the run's selection and grants no native value authority.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct DeploymentSources {
-    version: u32,
-    sources: NativeCatalogSourceSelection,
-    source_pin: String,
-    producer_identity: [u8; 32],
-    catalog_identity: String,
-}
-
-impl DeploymentSources {
-    fn from_package(package: &tidepool_toolchain::toolchain::DeploymentModulePackage) -> Self {
-        Self {
-            version: 1,
-            sources: package.source_selection().clone(),
-            source_pin: package.source_identity().to_owned(),
-            producer_identity: *package.producer_identity(),
-            catalog_identity: package.catalog_identity().to_owned(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum RuntimeLibraries {
-    Captured { stdlib: PathBuf, actors: PathBuf },
-    Deployment { selection: DeploymentSources },
-}
-
-impl Default for RuntimeLibraries {
-    fn default() -> Self {
-        Self::Captured {
-            stdlib: PathBuf::new(),
-            actors: PathBuf::new(),
-        }
-    }
-}
-
-impl RuntimeLibraries {
-    fn stdlib(&self) -> PathBuf {
-        match self {
-            Self::Captured { stdlib, .. } => stdlib.clone(),
-            Self::Deployment { selection } => selection.sources.root(NativeSourceRole::Stdlib),
-        }
-    }
-
-    fn actors(&self) -> PathBuf {
-        match self {
-            Self::Captured { actors, .. } => actors.clone(),
-            Self::Deployment { selection } => selection.sources.root(NativeSourceRole::Actors),
-        }
-    }
-
-    fn roots(&self) -> [PathBuf; 2] {
-        [self.stdlib(), self.actors()]
-    }
-
-    fn deployment(&self) -> Option<&DeploymentSources> {
-        match self {
-            Self::Captured { .. } => None,
-            Self::Deployment { selection } => Some(selection),
-        }
-    }
-}
-
-/// Frozen workspace inputs. Actor launch and compilation use this run's captured
-/// authored sources and its pinned library selection.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum WorkspacePreparation {
-    /// Persisted before compilation. Retrying the same deployment keeps the
-    /// exact original namespace even after completed-output publication fails.
-    Preparing { original: uuid::Uuid },
-    Completed {
-        original: uuid::Uuid,
-        initial_source: PreparedInitialSource,
-        coverage: Vec<PreparedToolsetCoverage>,
-    },
-}
-
-/// The exact immutable source pair selected by completed preparation.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PreparedInitialSource {
-    pub(crate) run_revision: String,
-    pub(crate) helper_revision: String,
-}
-
-impl PreparedInitialSource {
-    fn validate(&self) -> Result<()> {
-        if [&self.run_revision, &self.helper_revision]
-            .iter()
-            .any(|revision| {
-                revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-        {
-            return Err("completed preparation lacks its initial run/helper selection; prepare a new deployment".into());
-        }
-        Ok(())
-    }
-}
-
-/// The root's requested effects and the exact specialization its producer
-/// completed. Recipe selections are derived from this single primary record.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PreparedToolsetCoverage {
-    pub(crate) requested_effects: Vec<exomonad_actor::ActorEffectKey>,
-    pub(crate) effective_effects: Vec<exomonad_actor::ActorEffectKey>,
-    pub(crate) program: exomonad_actor::ToolsetProgramSelection,
-}
-
-fn coverage_entries(coverage: &[PreparedToolsetCoverage]) -> Result<BTreeMap<String, uuid::Uuid>> {
-    if coverage.len() != 1 {
-        return Err(
-            "completed workspace must contain exactly one root toolset coverage record".into(),
-        );
-    }
-    let entry = &coverage[0];
-    match &entry.program {
-        exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal { recipe, original } => {
-            if recipe.len() != 64
-                || !recipe.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || original.is_nil()
-            {
-                return Err("prepared toolset coverage has an invalid original selection".into());
-            }
-            Ok([(recipe.clone(), *original)].into_iter().collect())
-        }
-        exomonad_actor::ToolsetProgramSelection::BuiltinDeploymentProgram { program } => {
-            if program.manifest_blake3.len() != 64
-                || !program
-                    .manifest_blake3
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit())
-            {
-                return Err("prepared built-in coverage has an invalid entry selection".into());
-            }
-            if entry.effective_effects != exomonad_actor::ActorCapabilities::default().effect_keys()
-            {
-                return Err("prepared built-in coverage has a nonstandard effect row".into());
-            }
-            Ok(BTreeMap::new())
-        }
-    }
-}
-
-/// A run-local reference to an independently retained immutable deployment.
-/// Each run still owns its own identity, actor state and incarnation lease.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PreparedWorkspacePointer {
-    pub(crate) version: u32,
-    pub(crate) directory: PathBuf,
-    pub(crate) selection_digest: String,
-}
-
-impl PreparedWorkspacePointer {
-    pub(crate) fn for_directory(directory: &Path) -> Result<Self> {
-        let directory = directory.canonicalize()?;
-        let selection = std::fs::read(directory.join("workspace/selection.json"))?;
-        Ok(Self {
-            version: 2,
-            directory,
-            selection_digest: blake3::hash(&selection).to_hex().to_string(),
-        })
-    }
-
-    fn read_selection(&self) -> Result<Vec<u8>> {
-        if self.version != 2
-            || !self.directory.is_absolute()
-            || self.directory.canonicalize()? != self.directory
-            || self.selection_digest.len() != 64
-            || !self
-                .selection_digest
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err("prepared workspace pointer is unsupported or relocated".into());
-        }
-        let selection = std::fs::read(self.directory.join("workspace/selection.json"))?;
-        if blake3::hash(&selection).to_hex().as_str() != self.selection_digest {
-            return Err("prepared workspace selection changed after publication".into());
-        }
-        Ok(selection)
-    }
-}
-
-/// A completed, sealed deployment issued by workspace preparation. Selecting it
-/// for a run still validates current inputs and retains a run-local pointer.
-pub(crate) struct PreparedWorkspaceSelection {
-    directory: std::sync::Arc<tidepool_atomic_write::DirectoryAnchor>,
-    prepared_toolset: Option<exomonad_actor::PreparedSourceToolset>,
-}
-
-impl PreparedWorkspaceSelection {
-    pub(crate) fn pointer(&self) -> Result<PreparedWorkspacePointer> {
-        PreparedWorkspacePointer::for_directory(self.directory.path())
-    }
-
-    pub(crate) fn select_for_run(
-        &self,
-        workspace: &Path,
-        run_root: &Path,
-    ) -> Result<FrozenWorkspace> {
-        let mut selected =
-            FrozenWorkspace::select_prepared(workspace, run_root, Some(self.directory.path()))?;
-        selected.prepared_toolset = self.prepared_toolset.clone();
-        Ok(selected)
-    }
-}
-
-/// Prepare the original root toolset once, or finish sealing a completed retry.
-/// Directory establishment, process budgeting and default-pointer publication
-/// remain with the caller that owns those operations.
-pub(crate) async fn prepare_workspace(
-    workspace: &Path,
-    directory: std::sync::Arc<tidepool_atomic_write::DirectoryAnchor>,
-) -> Result<PreparedWorkspaceSelection> {
-    let mut frozen = FrozenWorkspace::begin_preparation(workspace, &directory)?;
-    let mut prepared_toolset = None;
-    if matches!(
-        frozen.preparation,
-        Some(WorkspacePreparation::Completed { .. })
-    ) {
-        // Completion is published before sealing. Retry confirms the physical
-        // deployment before any caller publishes or selects its pointer.
-        frozen.seal_preparation(&directory)?;
-    } else {
-        let source = std::sync::Arc::new(super::source::ExomonadSourceReload::new_owned(
-            frozen.clone(),
-            workspace.to_owned(),
-            directory.path().to_owned(),
-            frozen.runtime_actors(),
-            super::source::SourceRootOwner::Prepared(std::sync::Arc::clone(&directory)),
-        )?);
-        let (entries, ready) = crate::actor_host::prepare_workspace_toolsets(
-            workspace,
-            &directory,
-            frozen.clone(),
-            source.clone(),
-        )
-        .await?;
-        prepared_toolset = Some(ready);
-        let initial_source = source.prepared_initial_source()?;
-        frozen.complete_preparation(&directory, initial_source, entries)?;
-    }
-    Ok(PreparedWorkspaceSelection {
-        directory,
-        prepared_toolset,
-    })
-}
-
+/// Immutable workspace inputs captured once when a fresh run is admitted.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FrozenWorkspace {
     #[serde(default)]
@@ -347,200 +91,175 @@ pub struct FrozenWorkspace {
     #[serde(default)]
     core_identity: String,
     #[serde(default)]
-    runtime_libraries: RuntimeLibraries,
+    runtime_libraries: [PathBuf; 2],
     /// Detect added Haskell modules as well as edits to recorded files.
     #[serde(default)]
     runtime_capture_identity: String,
     runtime_orchestration: PathBuf,
-    #[serde(default)]
-    pub(crate) preparation: Option<WorkspacePreparation>,
-    /// Acquired only after the existing frozen-input loader validates the
-    /// deployment. Deserializing a path never supplies this physical owner.
-    #[serde(skip)]
-    pub(crate) prepared_deployment: Option<std::sync::Arc<tidepool_atomic_write::DirectoryAnchor>>,
-    /// Process-local immutable readiness; serialized selections never issue it.
-    #[serde(skip)]
-    pub(crate) prepared_toolset: Option<exomonad_actor::PreparedSourceToolset>,
-    #[serde(skip)]
-    pub(crate) catalog_selection: tidepool_toolchain::toolchain::CatalogSelection,
 }
 
 impl FrozenWorkspace {
-    /// Reopen a qualified run's exact consumed deployment. Loss of this
-    /// selection is a refusal; a running host cannot admit a new source capture.
-    pub(crate) fn load_prepared_run(workspace: &Path, run_root: &Path) -> Result<Self> {
-        let path = run_root.join("workspace-prepared.json");
-        if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
-            return Err("prepared run selection is not a regular file".into());
-        }
-        let pointer: PreparedWorkspacePointer = serde_json::from_slice(&std::fs::read(path)?)?;
-        Self::load_prepared(workspace, pointer, false)
-    }
-
-    /// Explicit source capture for preparation, checks and developer consumers.
-    pub(crate) fn load(workspace: &Path, run_root: &Path) -> Result<Self> {
-        let pointer = run_root.join("workspace-prepared.json");
-        match std::fs::symlink_metadata(&pointer) {
-            Ok(_) => return Self::load_prepared_run(workspace, run_root),
+    /// Capture inputs for a new run. Existing selections are never replaced.
+    pub(crate) fn capture(workspace: &Path, run_root: &Path) -> Result<Self> {
+        let directory = run_root.join("workspace");
+        let manifest = directory.join("selection.json");
+        match std::fs::symlink_metadata(&manifest) {
+            Ok(_) => return Err("run already has a workspace selection".into()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let package = tidepool_toolchain::toolchain::configured_module_package()?;
-        let deployment = package
-            .as_ref()
-            .map(|package| DeploymentSources::from_package(package));
-        let mut frozen = Self::load_with_deployment(workspace, run_root, deployment)?;
-        frozen.catalog_selection =
-            tidepool_toolchain::toolchain::CatalogSelection::Acquired(package);
+        Self::capture_inputs(workspace, run_root)
+    }
+
+    /// Reopen only this run's retained inputs. Loss or corruption is a refusal;
+    /// editable project files never supply replacement state during recovery.
+    pub(crate) fn reopen(run_root: &Path) -> Result<Self> {
+        let directory = run_root.join("workspace");
+        let manifest = directory.join("selection.json");
+        if !std::fs::symlink_metadata(&manifest)?.file_type().is_file() {
+            return Err("run workspace selection is not a regular file".into());
+        }
+        let bytes = std::fs::read(&manifest)?;
+        let selection: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if selection.get("tools").is_some_and(|tools| !tools.is_null()) {
+            return Err("frozen workspace uses obsolete [haskell] tools; migrate to spec = 'Module.agentSpec' with agentSpec = defaultSpec { specTools = yourTools }, then start a new run".into());
+        }
+        if selection.get("version").and_then(serde_json::Value::as_u64) != Some(12) {
+            return Err("unsupported frozen workspace format; start a new run".into());
+        }
+        let frozen: Self = serde_json::from_value(selection).map_err(|error| {
+            format!("invalid frozen workspace selection; start a new run: {error}")
+        })?;
+        let captured_config: super::ExomonadConfig = toml::from_str(&frozen.config)?;
+        if serde_json::to_value(&frozen.model_catalog)?
+            != serde_json::to_value(captured_config.resolved_catalog()?)?
+        {
+            return Err("frozen model catalog differs from captured launch configuration".into());
+        }
+        if frozen.library_identity != crate::haskell_sources::source_identity()? {
+            return Err(
+                "frozen workspace library differs from this build; start a new swarm".into(),
+            );
+        }
+        if frozen.core_identity != generated_core_identity()? {
+            return Err(
+                "frozen workspace generated Core differs from this build; start a new swarm".into(),
+            );
+        }
+        if frozen.modules != captured_config.haskell.modules
+            || frozen.checks != captured_config.haskell.checks
+            || frozen.spec != captured_config.haskell.spec
+            || serde_json::to_value(&frozen.models)?
+                != serde_json::to_value(&captured_config.models)?
+        {
+            return Err("frozen workspace metadata differs from captured configuration".into());
+        }
+        let capture_root = directory.canonicalize()?;
+        if frozen.include.is_empty() {
+            return Err("frozen workspace lacks its generated resource root".into());
+        }
+        for root in frozen
+            .include
+            .iter()
+            .chain(std::iter::once(&frozen.runtime_orchestration))
+        {
+            if root.canonicalize()? != *root || !root.starts_with(&capture_root) {
+                return Err("frozen workspace source root is outside its original capture".into());
+            }
+        }
+        let runtime_roots = frozen.runtime_libraries.clone();
+        for (root, sentinel) in runtime_roots
+            .iter()
+            .zip(["Tidepool/Prelude.hs", "Tidepool/Check.hs"])
+        {
+            if !root.canonicalize()?.starts_with(&capture_root) || !root.join(sentinel).is_file() {
+                return Err("frozen runtime library is outside its run capture".into());
+            }
+        }
+
+        crate::haskell_sources::verify_runtime_capture(
+            &runtime_roots,
+            &frozen.runtime_capture_identity,
+        )?;
+        let captured_identity = tidepool_toolchain::cache::source_roots_identity(
+            crate::haskell_sources::DEV_SOURCE_DOMAIN,
+            &runtime_roots,
+        )?;
+        if captured_identity != frozen.runtime_capture_identity {
+            return Err("frozen runtime library source changed".into());
+        }
+        for (relative, hash) in &frozen.files {
+            if relative.is_absolute()
+                || relative
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err("frozen workspace file inventory escapes its capture".into());
+            }
+            let bytes = std::fs::read(directory.join(relative))?;
+            if blake3::hash(&bytes).to_hex().as_str() != hash {
+                return Err(
+                    format!("frozen workspace input changed: {}", relative.display()).into(),
+                );
+            }
+        }
+
+        for root in frozen
+            .include
+            .iter()
+            .chain(std::iter::once(&frozen.runtime_orchestration))
+            .chain(runtime_roots.iter())
+        {
+            let relative = root.strip_prefix(&capture_root)?;
+            let expected = frozen
+                .files
+                .iter()
+                .filter_map(|(path, hash)| {
+                    path.strip_prefix(relative)
+                        .ok()
+                        .map(|path| (path.to_path_buf(), hash.clone()))
+                })
+                .collect::<BTreeMap<_, _>>();
+            if inspect_sources(root)? != expected {
+                return Err(format!(
+                    "frozen workspace input inventory changed: {}",
+                    relative.display()
+                )
+                .into());
+            }
+        }
+        let authored = frozen
+            .captured_source_roots()
+            .iter()
+            .map(|root| inspect_sources(root))
+            .collect::<Result<Vec<_>>>()?;
+        if workspace_identity(
+            &frozen.config,
+            &frozen.library_identity,
+            &frozen.core_identity,
+            &frozen.prompts,
+            &authored,
+            &inspect_sources(&frozen.runtime_orchestration)?,
+        )? != frozen.identity
+        {
+            return Err(
+                "frozen workspace identity differs from retained configuration and source".into(),
+            );
+        }
+        let generated = tidepool_mcp::ensure_effects_module(
+            &crate::actor_host::exomonad_effect_declarations(),
+        )?;
+        if inspect_sources(&frozen.runtime_orchestration)?
+            != inspect_sources(&generated.orchestration)?
+        {
+            return Err("frozen workspace orchestration differs from this build".into());
+        }
         Ok(frozen)
     }
 
-    fn load_with_deployment(
-        workspace: &Path,
-        run_root: &Path,
-        deployment: Option<DeploymentSources>,
-    ) -> Result<Self> {
-        Self::load_with_deployment_selection(workspace, run_root, deployment, None)
-    }
-
-    fn load_with_deployment_selection(
-        workspace: &Path,
-        run_root: &Path,
-        deployment: Option<DeploymentSources>,
-        pinned_selection: Option<Vec<u8>>,
-    ) -> Result<Self> {
-        if deployment
-            .as_ref()
-            .is_some_and(|selection| selection.version != 1)
-        {
-            return Err("unsupported runtime library deployment source format".into());
-        }
+    fn capture_inputs(workspace: &Path, run_root: &Path) -> Result<Self> {
         let directory = run_root.join("workspace");
         let manifest = directory.join("selection.json");
-        if pinned_selection.is_some() || manifest.exists() {
-            let bytes = match pinned_selection {
-                Some(bytes) => bytes,
-                None => std::fs::read(&manifest)?,
-            };
-            let selection: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if selection.get("tools").is_some_and(|tools| !tools.is_null()) {
-                return Err("frozen workspace uses obsolete [haskell] tools; migrate to spec = 'Module.agentSpec' with agentSpec = defaultSpec { specTools = yourTools }, then start a new run".into());
-            }
-            if selection.get("version").and_then(serde_json::Value::as_u64) != Some(11) {
-                return Err("unsupported frozen workspace format; prepare a new deployment and start a new run".into());
-            }
-            let mut frozen: Self = serde_json::from_value(selection).map_err(|error| {
-                format!("invalid frozen workspace selection; prepare a new deployment and start a new run: {error}")
-            })?;
-            let captured_config: super::ExomonadConfig = toml::from_str(&frozen.config)?;
-            if serde_json::to_value(&frozen.model_catalog)?
-                != serde_json::to_value(captured_config.resolved_catalog()?)?
-            {
-                return Err(
-                    "frozen model catalog differs from captured launch configuration".into(),
-                );
-            }
-            if frozen.library_identity != crate::haskell_sources::source_identity()? {
-                return Err(
-                    "frozen workspace library differs from this build; start a new swarm".into(),
-                );
-            }
-            if frozen.core_identity != generated_core_identity()? {
-                return Err(
-                    "frozen workspace generated Core differs from this build; start a new swarm"
-                        .into(),
-                );
-            }
-            if frozen.runtime_libraries.deployment() != deployment.as_ref() {
-                return Err("frozen runtime library deployment changed; start a new swarm".into());
-            }
-            let capture_root = directory.canonicalize()?;
-            if frozen.include.is_empty() {
-                return Err("frozen workspace lacks its generated resource root".into());
-            }
-            for root in frozen
-                .include
-                .iter()
-                .chain(std::iter::once(&frozen.runtime_orchestration))
-            {
-                if root.canonicalize()? != *root || !root.starts_with(&capture_root) {
-                    return Err(
-                        "frozen workspace source root is outside its original capture".into(),
-                    );
-                }
-            }
-            let runtime_roots = frozen.runtime_libraries.roots();
-            if let RuntimeLibraries::Captured { .. } = &frozen.runtime_libraries {
-                for (root, sentinel) in runtime_roots
-                    .iter()
-                    .zip(["Tidepool/Prelude.hs", "Tidepool/Check.hs"])
-                {
-                    if !root.canonicalize()?.starts_with(&capture_root)
-                        || !root.join(sentinel).is_file()
-                    {
-                        return Err("frozen runtime library is outside its run capture".into());
-                    }
-                }
-            }
-            if let Some(selection) = frozen.runtime_libraries.deployment() {
-                verify_deployment_sources(selection)?;
-            }
-            crate::haskell_sources::verify_runtime_capture(
-                &runtime_roots,
-                &frozen.runtime_capture_identity,
-            )?;
-            let captured_identity = tidepool_toolchain::cache::source_roots_identity(
-                crate::haskell_sources::DEV_SOURCE_DOMAIN,
-                &runtime_roots,
-            )?;
-            if captured_identity != frozen.runtime_capture_identity {
-                return Err("frozen runtime library source changed".into());
-            }
-            for (relative, hash) in &frozen.files {
-                if relative.is_absolute()
-                    || relative
-                        .components()
-                        .any(|part| !matches!(part, std::path::Component::Normal(_)))
-                {
-                    return Err("frozen workspace file inventory escapes its capture".into());
-                }
-                if !matches!(
-                    frozen.preparation,
-                    Some(WorkspacePreparation::Completed { .. })
-                ) {
-                    let bytes = std::fs::read(directory.join(relative))?;
-                    if blake3::hash(&bytes).to_hex().as_str() != hash {
-                        return Err(format!(
-                            "frozen workspace input changed: {}",
-                            relative.display()
-                        )
-                        .into());
-                    }
-                }
-            }
-            let generated = tidepool_mcp::ensure_effects_module(
-                &crate::actor_host::exomonad_effect_declarations(),
-            )?;
-            if inspect_sources(&frozen.runtime_orchestration)?
-                != inspect_sources(&generated.orchestration)?
-            {
-                return Err("frozen workspace orchestration differs from this build".into());
-            }
-            if let Some(WorkspacePreparation::Completed { initial_source, .. }) =
-                &frozen.preparation
-            {
-                initial_source.validate()?;
-                frozen.validate_prepared_toolset_promises()?;
-                if deployment_files(&directory)? != frozen.files {
-                    return Err("prepared workspace deployment inventory changed".into());
-                }
-                frozen.prepared_deployment = Some(std::sync::Arc::new(
-                    tidepool_atomic_write::DirectoryAnchor::open_existing(run_root)?,
-                ));
-                super::source::validate_prepared_initial_source(&frozen)?;
-            }
-            return Ok(frozen);
-        }
         let (config, config_text) = super::read_project_config(workspace)?;
         for (alias, model) in &config.models {
             if alias.trim().is_empty() || model.value().trim().is_empty() {
@@ -549,9 +268,7 @@ impl FrozenWorkspace {
         }
         let model_catalog = config.resolved_catalog()?;
         let base = workspace.join(".exomonad");
-        let runtime_sources = crate::haskell_sources::runtime_source_roots(
-            deployment.as_ref().map(|selection| &selection.sources),
-        )?;
+        let runtime_sources = crate::haskell_sources::runtime_source_roots()?;
         let runtime_identity = crate::haskell_sources::runtime_capture_identity(&runtime_sources)?;
         std::fs::create_dir_all(&directory)?;
         let mut files = BTreeMap::new();
@@ -565,10 +282,9 @@ impl FrozenWorkspace {
             capture_sources(source, &relative, &directory, &mut files)?;
             include.push(directory.join(relative));
         }
-        let runtime_libraries = capture_selected_runtime_libraries(
+        let runtime_libraries = capture_runtime_libraries(
             &runtime_sources,
             &runtime_identity,
-            deployment,
             &directory,
             capture,
             &mut files,
@@ -642,26 +358,18 @@ impl FrozenWorkspace {
         }
         let library_identity = crate::haskell_sources::source_identity()?;
         let core_identity = generated_core_identity()?;
-        let source_prefix = PathBuf::from(format!("sources/{capture}"));
-        // Library bytes are represented by the build-bound identity above.
-        // Their per-run capture UUID must not change an otherwise identical
-        // workspace selection's logical identity.
-        let library_prefix = PathBuf::from(format!("libraries/{capture}"));
-        let logical_files = files
+        let authored = include
             .iter()
-            .filter(|(path, _)| !path.starts_with(&library_prefix))
-            .map(|(path, hash)| (path.strip_prefix(&source_prefix).unwrap_or(path), hash))
-            .collect::<Vec<_>>();
-        let identity = blake3::hash(&serde_json::to_vec(&(
+            .map(|root| inspect_sources(root))
+            .collect::<Result<Vec<_>>>()?;
+        let identity = workspace_identity(
             &config_text,
             &library_identity,
             &core_identity,
-            runtime_libraries.deployment(),
             &prompts,
-            logical_files,
-        ))?)
-        .to_hex()
-        .to_string();
+            &authored,
+            &inspect_sources(&runtime_orchestration)?,
+        )?;
         let workspace_root = authored_workspace_root(&config.haskell.source_roots);
         let resources = resource_module(
             &identity,
@@ -693,7 +401,7 @@ impl FrozenWorkspace {
         }
         include.push(directory.join("resources"));
         let frozen = Self {
-            version: 11,
+            version: 12,
             identity,
             include,
             modules: config.haskell.modules,
@@ -709,195 +417,9 @@ impl FrozenWorkspace {
             runtime_libraries,
             runtime_capture_identity: runtime_identity,
             runtime_orchestration,
-            preparation: None,
-            prepared_deployment: None,
-            prepared_toolset: None,
-            catalog_selection: Default::default(),
         };
         tidepool_atomic_write::write_durable(&manifest, &serde_json::to_vec_pretty(&frozen)?)?;
         Ok(frozen)
-    }
-
-    fn load_prepared(
-        workspace: &Path,
-        pointer: PreparedWorkspacePointer,
-        check_current: bool,
-    ) -> Result<Self> {
-        let selection = pointer.read_selection()?;
-        let package = tidepool_toolchain::toolchain::configured_module_package()?;
-        let deployment = package
-            .as_ref()
-            .map(|package| DeploymentSources::from_package(package));
-        let mut frozen = Self::load_with_deployment_selection(
-            workspace,
-            &pointer.directory,
-            deployment,
-            Some(selection),
-        )?;
-        if !matches!(
-            frozen.preparation,
-            Some(WorkspacePreparation::Completed { .. })
-        ) {
-            return Err(
-                "workspace preparation is incomplete; finish exomonad prepare before init".into(),
-            );
-        }
-        if check_current {
-            frozen.verify_current_inputs(workspace)?;
-        }
-        frozen.catalog_selection =
-            tidepool_toolchain::toolchain::CatalogSelection::Acquired(package);
-        Ok(frozen)
-    }
-
-    pub(crate) fn select_prepared(
-        workspace: &Path,
-        run_root: &Path,
-        explicit: Option<&Path>,
-    ) -> Result<Self> {
-        let pointer = match explicit {
-            Some(directory) => PreparedWorkspacePointer::for_directory(directory)?,
-            None => {
-                let path = workspace.join(".exomonad/prepared.json");
-                if !path.is_file() {
-                    return Err("workspace has no completed preparation; run exomonad prepare --directory DIRECTORY".into());
-                }
-                serde_json::from_slice(&std::fs::read(path)?)?
-            }
-        };
-        let frozen = Self::load_prepared(workspace, pointer.clone(), true)?;
-        let path = run_root.join("workspace-prepared.json");
-        let bytes = serde_json::to_vec_pretty(&pointer)?;
-        if !tidepool_atomic_write::write_durable_new(&path, &bytes)?
-            && std::fs::read(&path)? != bytes
-        {
-            return Err("run already selected another prepared workspace deployment".into());
-        }
-        Ok(frozen)
-    }
-
-    fn begin_preparation(
-        workspace: &Path,
-        directory: &tidepool_atomic_write::DirectoryAnchor,
-    ) -> Result<Self> {
-        let mut frozen = Self::load(workspace, directory.path())?;
-        frozen.verify_current_inputs(workspace)?;
-        frozen.admit_preparation(directory.path())?;
-        Ok(frozen)
-    }
-
-    fn admit_preparation(&mut self, directory: &Path) -> Result<()> {
-        if self.preparation.is_none() {
-            self.preparation = Some(WorkspacePreparation::Preparing {
-                original: uuid::Uuid::new_v4(),
-            });
-            self.write_selection(directory)?;
-        }
-        Ok(())
-    }
-
-    fn complete_preparation(
-        &mut self,
-        directory: &tidepool_atomic_write::DirectoryAnchor,
-        initial_source: PreparedInitialSource,
-        coverage: Vec<PreparedToolsetCoverage>,
-    ) -> Result<()> {
-        let Some(WorkspacePreparation::Preparing { original }) = &self.preparation else {
-            return Err("only an admitted workspace preparation can complete".into());
-        };
-        initial_source.validate()?;
-        self.validate_toolset_coverage(&coverage)?;
-        self.files = deployment_files(&directory.path().join("workspace"))?;
-        self.preparation = Some(WorkspacePreparation::Completed {
-            original: *original,
-            initial_source,
-            coverage,
-        });
-        self.write_selection(directory.path())?;
-        self.prepared_deployment = Some(std::sync::Arc::new(
-            tidepool_atomic_write::DirectoryAnchor::open_existing(directory.path())?,
-        ));
-        self.seal_preparation(directory)
-    }
-
-    fn seal_preparation(&self, directory: &tidepool_atomic_write::DirectoryAnchor) -> Result<()> {
-        if !matches!(
-            self.preparation,
-            Some(WorkspacePreparation::Completed { .. })
-        ) {
-            return Err("only a completed workspace preparation can be sealed".into());
-        }
-        self.validate_prepared_toolset_promises()?;
-        seal_prepared_directory(directory.path())
-    }
-
-    pub(crate) fn prepared_toolset_coverage(&self) -> Option<&[PreparedToolsetCoverage]> {
-        match &self.preparation {
-            Some(WorkspacePreparation::Completed { coverage, .. }) => Some(coverage),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn completed_entry_selections(&self) -> Result<BTreeMap<String, uuid::Uuid>> {
-        coverage_entries(
-            self.prepared_toolset_coverage()
-                .ok_or("workspace toolset preparation is incomplete")?,
-        )
-    }
-
-    fn validate_toolset_coverage(&self, coverage: &[PreparedToolsetCoverage]) -> Result<()> {
-        coverage_entries(coverage)?;
-        let capabilities =
-            crate::actor_host::admitted_capabilities(Some(self)).map_err(std::io::Error::other)?;
-        let expected = capabilities.effect_keys();
-        if coverage[0].requested_effects != expected {
-            return Err(
-                "prepared root toolset differs from this build's requested effect row".into(),
-            );
-        }
-        Ok(())
-    }
-
-    fn validate_prepared_toolset_promises(&self) -> Result<()> {
-        self.validate_toolset_coverage(
-            self.prepared_toolset_coverage()
-                .ok_or("workspace toolset preparation is incomplete")?,
-        )
-    }
-
-    /// Check every promised specialization against actual assembled support
-    /// before actor startup can interpret an absent recipe as uncovered work.
-    pub(crate) fn validate_prepared_toolset_recipes(
-        &self,
-        workbench: &exomonad_actor::ActorWorkbenchSource,
-        source: &exomonad_actor::CheckpointSourceLayer,
-        supported_effects: &[exomonad_tool::ToolEffectKey],
-    ) -> Result<()> {
-        self.validate_prepared_toolset_promises()?;
-        for entry in self
-            .prepared_toolset_coverage()
-            .expect("promises validated")
-        {
-            let actual = workbench.source_toolset_recipe(
-                source,
-                &entry.requested_effects,
-                supported_effects,
-            )?;
-            if actual.effective_effects != entry.effective_effects
-                || actual.program != entry.program.recipe()
-            {
-                return Err("prepared toolset recipe differs from actual host source or interpreter support; prepare a new deployment".into());
-            }
-        }
-        Ok(())
-    }
-
-    fn write_selection(&self, directory: &Path) -> Result<()> {
-        tidepool_atomic_write::write_durable(
-            &directory.join("workspace/selection.json"),
-            &serde_json::to_vec_pretty(self)?,
-        )?;
-        Ok(())
     }
 
     pub(crate) fn runtime_orchestration(&self) -> PathBuf {
@@ -911,104 +433,16 @@ impl FrozenWorkspace {
             .clone()
     }
 
-    pub(crate) fn prepared_initial_source(&self) -> Option<&PreparedInitialSource> {
-        match &self.preparation {
-            Some(WorkspacePreparation::Completed { initial_source, .. }) => Some(initial_source),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn prepared_source_revision(&self) -> Result<Option<PathBuf>> {
-        match &self.preparation {
-            Some(WorkspacePreparation::Completed { initial_source, .. }) => {
-                let deployment = self
-                    .prepared_deployment
-                    .as_ref()
-                    .ok_or("completed preparation has no acquired deployment owner")?;
-                Ok(Some(
-                    deployment
-                        .path()
-                        .join("workspace/revisions")
-                        .join(&initial_source.run_revision),
-                ))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    pub(crate) fn prepared_helper_revision(&self) -> Result<Option<PathBuf>> {
-        match &self.preparation {
-            Some(WorkspacePreparation::Completed { initial_source, .. }) => {
-                let deployment = self
-                    .prepared_deployment
-                    .as_ref()
-                    .ok_or("completed preparation has no acquired deployment owner")?;
-                Ok(Some(
-                    deployment
-                        .path()
-                        .join("workspace/helpers/layers/run/revisions")
-                        .join(&initial_source.helper_revision),
-                ))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    pub(crate) fn verify_current_inputs(&self, workspace: &Path) -> Result<()> {
-        let (config, text) = super::read_project_config(workspace)?;
-        if text != self.config {
-            return Err(
-                "workspace configuration changed since preparation; prepare a new deployment"
-                    .into(),
-            );
-        }
-        let roots = resolve_source_roots(workspace, &config.haskell)?;
-        if roots.len() != self.captured_source_roots().len() {
-            return Err("workspace source roots changed since preparation".into());
-        }
-        for (current, captured) in roots.iter().zip(self.captured_source_roots()) {
-            if inspect_sources(current)? != inspect_sources(captured)? {
-                return Err(
-                    "workspace source bytes changed since preparation; prepare a new deployment"
-                        .into(),
-                );
-            }
-        }
-        let base = workspace.join(".exomonad");
-        for (name, path) in [
-            ("base", config.prompts.base),
-            ("agent", config.prompts.agent),
-            ("api-guide", config.prompts.api_guide),
-        ]
-        .into_iter()
-        .filter_map(|(name, path)| path.map(|path| (name.to_owned(), path)))
-        .chain(config.prompts.files)
-        {
-            if self.prompts.get(&name) != Some(&std::fs::read_to_string(base.join(path))?) {
-                return Err(
-                    "workspace prompt changed since preparation; prepare a new deployment".into(),
-                );
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn identity(&self) -> &str {
         &self.identity
     }
 
     pub(crate) fn runtime_stdlib(&self) -> PathBuf {
-        self.runtime_libraries.stdlib()
+        self.runtime_libraries[0].clone()
     }
 
     pub(crate) fn runtime_actors(&self) -> PathBuf {
-        self.runtime_libraries.actors()
-    }
-
-    pub(crate) fn runtime_catalog_roots(&self) -> Option<Vec<PathBuf>> {
-        self.runtime_libraries
-            .deployment()
-            .map(|selection| selection.sources.include_roots())
+        self.runtime_libraries[1].clone()
     }
 
     /// This run's verified capture of the workspace's source roots, in search
@@ -1051,71 +485,26 @@ impl FrozenWorkspace {
     }
 }
 
-fn deployment_files(directory: &Path) -> Result<BTreeMap<PathBuf, String>> {
-    fn walk(root: &Path, relative: &Path, files: &mut BTreeMap<PathBuf, String>) -> Result<()> {
-        for entry in std::fs::read_dir(root.join(relative))? {
-            let entry = entry?;
-            let path = relative.join(entry.file_name());
-            if path == Path::new("selection.json") {
-                continue;
-            }
-            let metadata = entry.file_type()?;
-            if metadata.is_dir() {
-                walk(root, &path, files)?;
-            } else if metadata.is_file() {
-                files.insert(
-                    path,
-                    blake3::hash(&std::fs::read(entry.path())?)
-                        .to_hex()
-                        .to_string(),
-                );
-            } else if metadata.is_symlink() {
-                // Active source publication is a pointer, never copied compiler bytes.
-                let target = std::fs::read_link(entry.path())?;
-                if entry.path().canonicalize()?.starts_with(root) {
-                    files.insert(
-                        path,
-                        blake3::hash(target.as_os_str().as_encoded_bytes())
-                            .to_hex()
-                            .to_string(),
-                    );
-                } else {
-                    return Err("prepared workspace alias escapes its owned deployment".into());
-                }
-            } else {
-                return Err("unsupported prepared workspace file".into());
-            }
-        }
-        Ok(())
-    }
-    let mut files = BTreeMap::new();
-    walk(directory, Path::new(""), &mut files)?;
-    Ok(files)
+fn workspace_identity(
+    config: &str,
+    library: &str,
+    core: &str,
+    prompts: &BTreeMap<String, String>,
+    authored: &[BTreeMap<PathBuf, String>],
+    orchestration: &BTreeMap<PathBuf, String>,
+) -> Result<String> {
+    Ok(blake3::hash(&serde_json::to_vec(&(
+        config,
+        library,
+        core,
+        prompts,
+        authored,
+        orchestration,
+    ))?)
+    .to_hex()
+    .to_string())
 }
 
-fn seal_prepared_directory(directory: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let metadata = entry.file_type()?;
-        if metadata.is_dir() {
-            seal_prepared_directory(&entry.path())?;
-        } else if metadata.is_file() {
-            let mut permissions = entry.metadata()?.permissions();
-            permissions.set_mode(permissions.mode() & !0o222);
-            std::fs::set_permissions(entry.path(), permissions)?;
-        }
-    }
-    let mut permissions = directory.metadata()?.permissions();
-    permissions.set_mode(permissions.mode() & !0o222);
-    std::fs::set_permissions(directory, permissions)?;
-    Ok(())
-}
-
-/// The generated interface is appended as the last source root. An authored
-/// file at its exact module path would either shadow that interface or make
-/// the same module name resolve differently across source roots. Other
-/// `Exomonad.*` modules are ordinary workspace source.
 fn generates_workspace_module(root: &Path) -> bool {
     ["hs", "lhs", "hs-boot", "lhs-boot"]
         .into_iter()
@@ -1458,60 +847,6 @@ pub(super) fn capture_sources(
     files: &mut BTreeMap<PathBuf, String>,
 ) -> Result<()> {
     capture_tree(source, relative, destination, files, false)
-}
-
-fn capture_selected_runtime_libraries(
-    sources: &[PathBuf; 2],
-    expected_identity: &str,
-    deployment: Option<DeploymentSources>,
-    directory: &Path,
-    capture: uuid::Uuid,
-    files: &mut BTreeMap<PathBuf, String>,
-) -> Result<RuntimeLibraries> {
-    let Some(selection) = deployment else {
-        let [stdlib, actors] =
-            capture_runtime_libraries(sources, expected_identity, directory, capture, files)?;
-        return Ok(RuntimeLibraries::Captured { stdlib, actors });
-    };
-    verify_deployment_sources(&selection)?;
-    let selected = [
-        selection.sources.root(NativeSourceRole::Stdlib),
-        selection.sources.root(NativeSourceRole::Actors),
-    ];
-    if selected != [sources[0].canonicalize()?, sources[1].canonicalize()?] {
-        return Err("relocated runtime library deployment".into());
-    }
-    let selected_identity = tidepool_toolchain::cache::source_roots_identity(
-        crate::haskell_sources::DEV_SOURCE_DOMAIN,
-        &selected,
-    )?;
-    if selected_identity != expected_identity {
-        return Err("runtime Haskell library changed during run capture".into());
-    }
-    crate::haskell_sources::verify_runtime_capture(&selected, expected_identity)?;
-    Ok(RuntimeLibraries::Deployment { selection })
-}
-
-fn verify_deployment_sources(selection: &DeploymentSources) -> Result<()> {
-    if selection.version != 1
-        || selection.sources.roles != NativeSourceRole::ORDERED
-        || selection.sources.snapshot_root.canonicalize()? != selection.sources.snapshot_root
-    {
-        return Err("unsupported or relocated runtime library deployment".into());
-    }
-    for root in selection.sources.include_roots() {
-        if !root.is_dir() || root.canonicalize()? != root {
-            return Err("missing or aliased runtime library deployment root".into());
-        }
-    }
-    // Inspect before hashing so source aliases cannot enter a retained selection.
-    inspect_sources(&selection.sources.snapshot_root)?;
-    if NativeCatalogSourceSelection::source_manifest(&selection.sources.snapshot_root)?
-        != selection.sources.source_files
-    {
-        return Err("runtime library deployment source changed".into());
-    }
-    Ok(())
 }
 
 /// Inspect the same files and enforce the same source-tree policy as capture,
@@ -1881,703 +1216,83 @@ mod tests {
 
     // Workspace tests supply a private selection mirror. Production constructs
     // that mirror only from the toolchain's admitted immutable module package.
-    fn deployment_fixture() -> (tempfile::TempDir, DeploymentSources) {
-        let fixture = tempfile::tempdir().unwrap();
-        let sources = crate::haskell_sources::runtime_source_roots(None).unwrap();
-        capture_sources(
-            &sources[0],
-            Path::new("lib"),
-            fixture.path(),
-            &mut BTreeMap::new(),
-        )
-        .unwrap();
-        capture_sources(
-            &sources[1],
-            Path::new("actors"),
-            fixture.path(),
-            &mut BTreeMap::new(),
-        )
-        .unwrap();
-        for role in NativeSourceRole::ORDERED {
-            std::fs::create_dir_all(fixture.path().join(role.relative_root())).unwrap();
-        }
-        let selection = DeploymentSources {
-            version: 1,
-            sources: NativeCatalogSourceSelection {
-                snapshot_root: fixture.path().canonicalize().unwrap(),
-                roles: NativeSourceRole::ORDERED,
-                source_files: NativeCatalogSourceSelection::source_manifest(fixture.path())
-                    .unwrap(),
-            },
-            source_pin: "fixture-source".into(),
-            producer_identity: [7; 32],
-            catalog_identity: "fixture-catalog".into(),
-        };
-        (fixture, selection)
-    }
-
-    fn deployment_project(config: &str) -> tempfile::TempDir {
-        let project = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(project.path().join(".exomonad")).unwrap();
-        std::fs::write(project.path().join(".exomonad/config.toml"), config).unwrap();
-        project
-    }
-
     #[test]
-    fn prepared_toolset_coverage_history_refuses_mutated_promises() {
-        let (_libraries, selection) = deployment_fixture();
-        let project = deployment_project("[defaults]\nmodel = 'gpt-6-sol'\n");
-        let directory = tempfile::tempdir().unwrap();
-        let frozen = FrozenWorkspace::load_with_deployment(
-            project.path(),
-            directory.path(),
-            Some(selection),
-        )
-        .unwrap();
-        let original = uuid::Uuid::new_v4();
-        let recipe = "a".repeat(64);
-        let coverage = vec![PreparedToolsetCoverage {
-            requested_effects: exomonad_actor::ActorCapabilities::default()
-                .effect_keys()
-                .to_vec(),
-            effective_effects: vec![exomonad_actor::ActorEffectKey::Replies],
-            program: exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal {
-                recipe: recipe.clone(),
-                original,
-            },
-        }];
-        let admitted = serde_json::to_vec(&coverage).unwrap();
-        let expected = [(recipe.clone(), original)]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>();
-        frozen.validate_toolset_coverage(&coverage).unwrap();
-        assert_eq!(coverage_entries(&coverage).unwrap(), expected);
-
-        #[derive(Debug)]
-        enum MalformedCoverage {
-            RequestedEffectOrder,
-            InvalidRecipe,
-            NilOriginal,
-            DuplicateRoot,
-        }
-        for mutation in [
-            MalformedCoverage::RequestedEffectOrder,
-            MalformedCoverage::InvalidRecipe,
-            MalformedCoverage::NilOriginal,
-            MalformedCoverage::DuplicateRoot,
-        ] {
-            let mut changed = coverage.clone();
-            match mutation {
-                MalformedCoverage::RequestedEffectOrder => changed[0].requested_effects.reverse(),
-                MalformedCoverage::InvalidRecipe => {
-                    changed[0].program =
-                        exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal {
-                            recipe: "invalid".into(),
-                            original,
-                        }
-                }
-                MalformedCoverage::NilOriginal => {
-                    changed[0].program =
-                        exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal {
-                            recipe: recipe.clone(),
-                            original: uuid::Uuid::nil(),
-                        }
-                }
-                MalformedCoverage::DuplicateRoot => changed.push(changed[0].clone()),
-            }
-            assert!(
-                frozen.validate_toolset_coverage(&changed).is_err(),
-                "mutation {mutation:?}"
-            );
-            // Refusal leaves the primary records available for the next
-            // observation; it cannot repair them or infer another original.
-            assert_eq!(serde_json::to_vec(&coverage).unwrap(), admitted);
-            frozen.validate_toolset_coverage(&coverage).unwrap();
-            assert_eq!(coverage_entries(&coverage).unwrap(), expected);
-        }
-
-        // Original UUIDs are primary selections. This structural validator
-        // cannot infer a prior selection or certify its native container.
-        // The CompletedOriginal acquisition consumer validates that container.
-        let mut alternate = coverage.clone();
-        let alternate_original = uuid::Uuid::new_v4();
-        alternate[0].program = exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal {
-            recipe: recipe.clone(),
-            original: alternate_original,
-        };
-        frozen.validate_toolset_coverage(&alternate).unwrap();
-        assert_eq!(
-            coverage_entries(&alternate).unwrap(),
-            [(recipe, alternate_original)]
-                .into_iter()
-                .collect::<BTreeMap<_, _>>()
-        );
-        assert_eq!(serde_json::to_vec(&coverage).unwrap(), admitted);
-    }
-
-    #[test]
-    fn prepared_builtin_coverage_requires_exact_standard_row_and_typed_provenance() {
-        let (_libraries, selection) = deployment_fixture();
-        let project = deployment_project("[defaults]\nmodel = 'gpt-6-sol'\n");
-        let directory = tempfile::tempdir().unwrap();
-        let frozen = FrozenWorkspace::load_with_deployment(
-            project.path(),
-            directory.path(),
-            Some(selection),
-        )
-        .unwrap();
-        let standard = exomonad_actor::ActorCapabilities::default()
-            .effect_keys()
-            .to_vec();
-        for policy in [
-            exomonad_actor::BuiltinToolsetPolicy::Workbench,
-            exomonad_actor::BuiltinToolsetPolicy::AsyncWorkbench,
-        ] {
-            let coverage = vec![PreparedToolsetCoverage {
-                requested_effects: standard.clone(),
-                effective_effects: standard.clone(),
-                program: exomonad_actor::ToolsetProgramSelection::BuiltinDeploymentProgram {
-                    program: exomonad_actor::BuiltinDeploymentProgram {
-                        policy,
-                        manifest_blake3: "a".repeat(64),
-                    },
-                },
-            }];
-            frozen.validate_toolset_coverage(&coverage).unwrap();
-            assert!(coverage_entries(&coverage).unwrap().is_empty());
-            let mut malformed = coverage.clone();
-            malformed[0].effective_effects.pop();
-            assert!(frozen.validate_toolset_coverage(&malformed).is_err());
-            let mut packet = serde_json::to_value(&coverage).unwrap();
-            packet[0]["program"]["original"] = serde_json::json!(uuid::Uuid::new_v4());
-            assert!(
-                serde_json::from_value::<Vec<PreparedToolsetCoverage>>(packet).is_err(),
-                "built-in observations cannot acquire a workspace-original UUID"
-            );
-        }
-    }
-
-    #[test]
-    fn prepared_toolset_recipe_refuses_changed_projection_without_compilation() {
-        use exomonad_actor::ActorEffectKey;
-        use exomonad_tool::ToolEffectKey;
-        let (_libraries, selection) = deployment_fixture();
-        let project = deployment_project("[defaults]\nmodel = 'gpt-6-sol'\n");
-        let directory = tempfile::tempdir().unwrap();
-        let mut frozen = FrozenWorkspace::load_with_deployment(
-            project.path(),
-            directory.path(),
-            Some(selection),
-        )
-        .unwrap();
-        let workbench = exomonad_actor::ActorWorkbenchSource::new(String::new(), Vec::new());
-        let source = exomonad_actor::CheckpointSourceLayer::default();
-        let support = vec![
-            ToolEffectKey::Actor(ActorEffectKey::Replies),
-            ToolEffectKey::Actor(ActorEffectKey::Watches),
-        ];
-        let before = tidepool_extract_cmd::extract_spawn_count();
-        let original = uuid::Uuid::new_v4();
-        let requested_effects = exomonad_actor::ActorCapabilities::default()
-            .effect_keys()
-            .to_vec();
-        let actual = workbench
-            .source_toolset_recipe(&source, &requested_effects, &support)
-            .unwrap();
-        assert_eq!(
-            actual.effective_effects,
-            vec![ActorEffectKey::Replies, ActorEffectKey::Watches]
-        );
-        let coverage = vec![PreparedToolsetCoverage {
-            requested_effects,
-            effective_effects: actual.effective_effects,
-            program: match actual.program {
-                exomonad_actor::ToolsetProgramRecipe::WorkspaceOriginal(recipe) => {
-                    exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal { recipe, original }
-                }
-                _ => panic!("unmatched row uses workspace original"),
-            },
-        }];
-        frozen.preparation = Some(WorkspacePreparation::Completed {
-            original,
-            initial_source: PreparedInitialSource {
-                run_revision: "b".repeat(64),
-                helper_revision: "c".repeat(64),
-            },
-            coverage,
-        });
-        let admitted = serde_json::to_vec(&frozen.preparation).unwrap();
-        frozen
-            .validate_prepared_toolset_recipes(&workbench, &source, &support)
-            .unwrap();
-        let mut changed_support = support.clone();
-        changed_support.pop();
-        assert!(frozen
-            .validate_prepared_toolset_recipes(&workbench, &source, &changed_support)
-            .is_err());
-        // Context support selects a different builtin installer even when its
-        // support-filtered actor row remains unchanged.
-        let mut changed_installer = support.clone();
-        changed_installer.push(ToolEffectKey::ContextReadWrite);
-        assert!(frozen
-            .validate_prepared_toolset_recipes(&workbench, &source, &changed_installer)
-            .is_err());
-        assert_eq!(serde_json::to_vec(&frozen.preparation).unwrap(), admitted);
-        frozen
-            .validate_prepared_toolset_recipes(&workbench, &source, &support)
-            .unwrap();
-
-        // Effective effects and recipe bytes are compared with actual host
-        // support by this consumer, after structural coverage validation.
-        for mutate_effects in [false, true] {
-            let mut changed = frozen.clone();
-            let Some(WorkspacePreparation::Completed { coverage, .. }) = &mut changed.preparation
-            else {
-                panic!("completed selection fixture");
-            };
-            if mutate_effects {
-                coverage[0].effective_effects.pop();
-            } else {
-                let exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal { recipe, .. } =
-                    &mut coverage[0].program
-                else {
-                    panic!("workspace original fixture")
-                };
-                *recipe = if *recipe == "a".repeat(64) {
-                    "b".repeat(64)
-                } else {
-                    "a".repeat(64)
-                };
-            }
-            changed.validate_prepared_toolset_promises().unwrap();
-            let mutated = serde_json::to_vec(&changed.preparation).unwrap();
-            assert!(changed
-                .validate_prepared_toolset_recipes(&workbench, &source, &support)
-                .is_err());
-            assert_eq!(serde_json::to_vec(&changed.preparation).unwrap(), mutated);
-            assert_eq!(serde_json::to_vec(&frozen.preparation).unwrap(), admitted);
-        }
-        frozen
-            .validate_prepared_toolset_recipes(&workbench, &source, &support)
-            .unwrap();
-        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before);
-    }
-
-    #[test]
-    fn preparing_retry_preserves_original_nonce_and_refuses_mutable_source_drift() {
-        let (_libraries, selection) = deployment_fixture();
-        let project = deployment_project(
-            "[defaults]\nmodel = 'gpt-6-sol'\n[haskell]\nsource_roots = ['src']\n[prompts]\nagent = 'agent.md'\n",
-        );
-        let authored = project.path().join(".exomonad/src");
-        std::fs::create_dir_all(&authored).unwrap();
-        std::fs::write(
-            authored.join("Original.hs"),
-            "module Original where\noriginal = (37 :: Int)\n",
-        )
-        .unwrap();
-        let prompt = project.path().join(".exomonad/agent.md");
-        std::fs::write(&prompt, "original agent prompt").unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let mut frozen = FrozenWorkspace::load_with_deployment(
-            project.path(),
-            directory.path(),
-            Some(selection.clone()),
-        )
-        .unwrap();
-        frozen.verify_current_inputs(project.path()).unwrap();
-        frozen.admit_preparation(directory.path()).unwrap();
-        let Some(WorkspacePreparation::Preparing { original }) = frozen.preparation else {
-            panic!("preparing nonce must be published before compilation");
-        };
-        let before = std::fs::read(directory.path().join("workspace/selection.json")).unwrap();
-        let mut retry = FrozenWorkspace::load_with_deployment(
-            project.path(),
-            directory.path(),
-            Some(selection),
-        )
-        .unwrap();
-        retry.admit_preparation(directory.path()).unwrap();
-        assert!(
-            matches!(retry.preparation, Some(WorkspacePreparation::Preparing { original: selected }) if selected == original)
-        );
-        assert_eq!(
-            std::fs::read(directory.path().join("workspace/selection.json")).unwrap(),
-            before
-        );
-        let anchor =
-            tidepool_atomic_write::DirectoryAnchor::open_existing(directory.path()).unwrap();
-        assert!(retry
-            .seal_preparation(&anchor)
-            .unwrap_err()
-            .to_string()
-            .contains("only a completed"));
-        assert_eq!(
-            std::fs::read(directory.path().join("workspace/selection.json")).unwrap(),
-            before
-        );
-        std::fs::write(&prompt, "changed root prompt").unwrap();
-        assert!(retry
-            .verify_current_inputs(project.path())
-            .unwrap_err()
-            .to_string()
-            .contains("prompt changed"));
-        std::fs::write(&prompt, "original root prompt").unwrap();
-        std::fs::write(authored.join("Added.hs"), "module Added where\n").unwrap();
-        assert!(retry
-            .verify_current_inputs(project.path())
-            .unwrap_err()
-            .to_string()
-            .contains("source bytes changed"));
-        assert_eq!(
-            std::fs::read(directory.path().join("workspace/selection.json")).unwrap(),
-            before
-        );
-    }
-
-    #[test]
-    fn qualified_run_refuses_lost_or_unreadable_selection_without_source_capture() {
+    fn reopening_lost_or_invalid_selection_never_captures_editable_source() {
         use std::os::unix::fs::PermissionsExt;
-
-        let project = deployment_project("[defaults]\nmodel = 'gpt-6-sol'\n");
+        let project = tempfile::tempdir().unwrap();
         let run = tempfile::tempdir().unwrap();
-        let pointer = run.path().join("workspace-prepared.json");
+        let authored = project.path().join(".exomonad");
+        std::fs::create_dir(&authored).unwrap();
+        std::fs::write(
+            authored.join("config.toml"),
+            "[defaults]\nmodel = 'gpt-6-sol'\n",
+        )
+        .unwrap();
         let before = tidepool_extract_cmd::extract_spawn_count();
-        let refuse = || {
-            assert!(FrozenWorkspace::load_prepared_run(project.path(), run.path()).is_err());
-            assert!(std::fs::read_dir(run.path())
-                .unwrap()
-                .all(|entry| { entry.unwrap().file_name() == "workspace-prepared.json" }));
-            assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before);
-        };
-        // A consumed selection that disappears cannot become a fresh capture.
-        std::fs::write(&pointer, b"prior consumed selection").unwrap();
-        std::fs::remove_file(&pointer).unwrap();
-        refuse();
-
-        std::os::unix::fs::symlink(run.path().join("missing-selection"), &pointer).unwrap();
-        refuse();
-        assert!(FrozenWorkspace::load(project.path(), run.path()).is_err());
+        assert!(FrozenWorkspace::reopen(run.path()).is_err());
         assert!(!run.path().join("workspace").exists());
-        std::fs::remove_file(&pointer).unwrap();
-
-        std::fs::create_dir(&pointer).unwrap();
-        refuse();
-        std::fs::remove_dir(&pointer).unwrap();
-
-        std::fs::write(&pointer, b"malformed pointer").unwrap();
-        refuse();
-        std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0)).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
+        let manifest = run.path().join("workspace/selection.json");
+        let bytes = std::fs::read(&manifest).unwrap();
+        assert!(FrozenWorkspace::capture(project.path(), run.path()).is_err());
+        std::fs::write(authored.join("config.toml"), "broken editable config").unwrap();
         assert_eq!(
-            std::fs::read(&pointer).unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied,
-            "this qualification runs under the supported unprivileged account"
+            FrozenWorkspace::reopen(run.path()).unwrap().identity(),
+            frozen.identity()
         );
-        refuse();
-        std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    #[test]
-    fn prepared_pointer_refuses_changed_or_removed_metadata_before_decoding() {
-        let project = deployment_project("[defaults]\nmodel = 'gpt-6-sol'\n");
-        let directory = tempfile::tempdir().unwrap();
-        let anchor =
-            tidepool_atomic_write::DirectoryAnchor::open_existing(directory.path()).unwrap();
-        FrozenWorkspace::begin_preparation(project.path(), &anchor).unwrap();
-        let pointer = PreparedWorkspacePointer::for_directory(directory.path()).unwrap();
-        let original = pointer.read_selection().unwrap();
-        let manifest = directory.path().join("workspace/selection.json");
-        let mut selected: serde_json::Value = serde_json::from_slice(&original).unwrap();
-        // None of these edits can turn a published selection into an absent
-        // recipe and silently enable fresh compilation during run recovery.
-        for replacement in [
-            serde_json::Value::Null,
-            serde_json::json!({"state": "completed", "entries": {}}),
-            serde_json::json!({"state": "completed", "entries": {"changed": uuid::Uuid::new_v4()}}),
-        ] {
-            selected["preparation"] = replacement;
-            std::fs::write(&manifest, serde_json::to_vec(&selected).unwrap()).unwrap();
-            assert!(pointer
-                .read_selection()
-                .unwrap_err()
-                .to_string()
-                .contains("selection changed"));
-        }
-        // Hash refusal precedes deserialization, including malformed metadata.
-        std::fs::write(&manifest, b"invalid selection").unwrap();
-        assert!(pointer
-            .read_selection()
-            .unwrap_err()
-            .to_string()
-            .contains("selection changed"));
         std::fs::remove_file(&manifest).unwrap();
-        assert!(pointer.read_selection().is_err());
-        std::fs::write(&manifest, &original).unwrap();
-        let legacy = PreparedWorkspacePointer {
-            version: 1,
-            ..pointer
-        };
-        assert!(legacy
-            .read_selection()
+        assert!(FrozenWorkspace::reopen(run.path()).is_err());
+        assert!(!manifest.exists());
+        std::os::unix::fs::symlink(run.path().join("absent"), &manifest).unwrap();
+        assert!(FrozenWorkspace::reopen(run.path()).is_err());
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::create_dir(&manifest).unwrap();
+        assert!(FrozenWorkspace::reopen(run.path()).is_err());
+        std::fs::remove_dir(&manifest).unwrap();
+        std::fs::write(&manifest, b"malformed selection").unwrap();
+        assert!(FrozenWorkspace::reopen(run.path()).is_err());
+        std::fs::write(&manifest, &bytes).unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0)).unwrap();
+        assert_eq!(
+            std::fs::read(&manifest).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(FrozenWorkspace::reopen(run.path()).is_err());
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&manifest).unwrap(), bytes);
+        let mut altered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        altered["config"] =
+            serde_json::json!(format!("{}\n# retained config changed\n", frozen.config));
+        std::fs::write(&manifest, serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert!(FrozenWorkspace::reopen(run.path())
             .unwrap_err()
             .to_string()
-            .contains("unsupported"));
-    }
-
-    #[test]
-    fn selected_preparation_refuses_incomplete_or_legacy_formats_before_run_pointer() {
-        let project = deployment_project("[defaults]\nmodel = 'gpt-6-sol'\n");
-        let directory = tempfile::tempdir().unwrap();
-        let run = tempfile::tempdir().unwrap();
-        let anchor =
-            tidepool_atomic_write::DirectoryAnchor::open_existing(directory.path()).unwrap();
-        FrozenWorkspace::begin_preparation(project.path(), &anchor).unwrap();
-        let error =
-            FrozenWorkspace::select_prepared(project.path(), run.path(), Some(directory.path()))
-                .unwrap_err();
-        assert!(error.to_string().contains("incomplete"), "{error}");
-        assert!(!run.path().join("workspace-prepared.json").exists());
-        let manifest = directory.path().join("workspace/selection.json");
-        let mut selected: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-        for version in [4, 5, 6, 7, 8, 9, 10] {
-            selected["version"] = serde_json::json!(version);
-            // An old completed inventory must be refused by its version,
-            // before decoding its missing current coverage fields.
-            selected["preparation"] = serde_json::json!({
-                "state": "completed", "entries": {"old-recipe": uuid::Uuid::new_v4()}
-            });
-            std::fs::write(&manifest, serde_json::to_vec(&selected).unwrap()).unwrap();
-            let error = FrozenWorkspace::load(project.path(), directory.path()).unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("unsupported frozen workspace format"));
-            assert!(error.to_string().contains("prepare a new deployment"));
-            assert!(!run.path().join("workspace-prepared.json").exists());
-        }
-    }
-
-    #[test]
-    fn completed_preparation_requires_the_paired_initial_source_selection() {
-        let project = deployment_project("[defaults]\nmodel = 'gpt-6-sol'\n");
-        let directory = tempfile::tempdir().unwrap();
-        FrozenWorkspace::load(project.path(), directory.path()).unwrap();
-        let path = directory.path().join("workspace/selection.json");
-        let mut selection: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        selection["preparation"] = serde_json::json!({
-            "state": "completed", "original": uuid::Uuid::new_v4(),
-            "revision": "a".repeat(64), "coverage": []
-        });
-        std::fs::write(&path, serde_json::to_vec(&selection).unwrap()).unwrap();
-        let error = FrozenWorkspace::load(project.path(), directory.path()).unwrap_err();
-        assert!(
-            error.to_string().contains("prepare a new deployment"),
-            "{error}"
-        );
-        selection["preparation"]
-            .as_object_mut()
-            .unwrap()
-            .remove("revision");
-        selection["preparation"]["initial_source"] =
-            serde_json::json!({"run_revision": "a".repeat(64)});
-        std::fs::write(&path, serde_json::to_vec(&selection).unwrap()).unwrap();
-        let error = FrozenWorkspace::load(project.path(), directory.path()).unwrap_err();
-        assert!(
-            error.to_string().contains("prepare a new deployment"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn deployed_libraries_retain_original_roots_without_run_copy() {
-        let (_fixture, selection) = deployment_fixture();
-        let project = deployment_project("[defaults]\nmodel = 'gpt-6-sol'\n");
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        let frozen = FrozenWorkspace::load_with_deployment(
-            project.path(),
-            first.path(),
-            Some(selection.clone()),
-        )
-        .unwrap();
-        assert_eq!(
-            frozen.runtime_stdlib(),
-            selection.sources.root(NativeSourceRole::Stdlib)
-        );
-        assert_eq!(
-            frozen.runtime_actors(),
-            selection.sources.root(NativeSourceRole::Actors)
-        );
-        assert!(!first.path().join("workspace/libraries").exists());
-        let identical = FrozenWorkspace::load_with_deployment(
-            project.path(),
-            second.path(),
-            Some(selection.clone()),
-        )
-        .unwrap();
-        assert_eq!(frozen.identity(), identical.identity());
-        let resumed =
-            FrozenWorkspace::load_with_deployment(project.path(), first.path(), Some(selection))
-                .unwrap();
-        assert_eq!(resumed.identity(), frozen.identity());
-    }
-
-    #[test]
-    fn deployed_stdlib_changed_source_refuses_without_rewriting_selection() {
-        let (_fixture, selection) = deployment_fixture();
-        let project = deployment_project("[defaults]\nmodel = 'gpt-6-sol'\n");
-        let run = tempfile::tempdir().unwrap();
-        FrozenWorkspace::load_with_deployment(project.path(), run.path(), Some(selection.clone()))
-            .unwrap();
-        let manifest = run.path().join("workspace/selection.json");
-        let admitted = std::fs::read(&manifest).unwrap();
-        let prelude = selection
-            .sources
-            .root(NativeSourceRole::Stdlib)
-            .join("Tidepool/Prelude.hs");
-        let original = std::fs::read(&prelude).unwrap();
-        std::fs::write(&prelude, "module Tidepool.Prelude where\n").unwrap();
-        assert!(FrozenWorkspace::load_with_deployment(
-            project.path(),
-            run.path(),
-            Some(selection.clone())
-        )
-        .is_err());
-        std::fs::write(&prelude, original).unwrap();
-        let extra = selection
-            .sources
-            .root(NativeSourceRole::Stdlib)
-            .join("Tidepool/DeploymentExtra.hs");
-        std::fs::write(&extra, "module Tidepool.DeploymentExtra where\n").unwrap();
-        assert!(FrozenWorkspace::load_with_deployment(
-            project.path(),
-            run.path(),
-            Some(selection.clone())
-        )
-        .is_err());
-        std::fs::remove_file(extra).unwrap();
-        std::fs::remove_file(prelude).unwrap();
-        assert!(
-            FrozenWorkspace::load_with_deployment(project.path(), run.path(), Some(selection))
-                .is_err()
-        );
-        assert_eq!(std::fs::read(manifest).unwrap(), admitted);
-    }
-
-    #[test]
-    fn deployed_actor_changes_and_aliases_refuse_without_copying_sources() {
-        let (fixture, selection) = deployment_fixture();
-        let project = deployment_project("[defaults]\nmodel = 'gpt-6-sol'\n");
-        let run = tempfile::tempdir().unwrap();
-        FrozenWorkspace::load_with_deployment(project.path(), run.path(), Some(selection.clone()))
-            .unwrap();
-        let manifest = run.path().join("workspace/selection.json");
-        let admitted = std::fs::read(&manifest).unwrap();
-        let actors = selection.sources.root(NativeSourceRole::Actors);
-        let sentinel = actors.join("Tidepool/Check.hs");
-        let original = std::fs::read(&sentinel).unwrap();
-        std::fs::write(&sentinel, "changed actor source").unwrap();
-        assert!(FrozenWorkspace::load_with_deployment(
-            project.path(),
-            run.path(),
-            Some(selection.clone())
-        )
-        .is_err());
-        std::fs::write(&sentinel, original).unwrap();
-        std::fs::rename(&actors, fixture.path().join("original-actors")).unwrap();
-        std::os::unix::fs::symlink(fixture.path().join("original-actors"), &actors).unwrap();
-        assert!(
-            FrozenWorkspace::load_with_deployment(project.path(), run.path(), Some(selection))
-                .is_err()
-        );
-        assert_eq!(std::fs::read(manifest).unwrap(), admitted);
-        assert!(!run.path().join("workspace/libraries").exists());
-    }
-
-    #[test]
-    fn deployed_stdlib_changed_authority_or_format_refuses_resume() {
-        let (_fixture, selection) = deployment_fixture();
-        let project = deployment_project("[defaults]\nmodel = 'gpt-6-sol'\n");
-        let run = tempfile::tempdir().unwrap();
-        FrozenWorkspace::load_with_deployment(project.path(), run.path(), Some(selection.clone()))
-            .unwrap();
-        let manifest = run.path().join("workspace/selection.json");
-        let admitted = std::fs::read(&manifest).unwrap();
-        let mut changed = vec![selection.clone(); 7];
-        changed[0].version = 2;
-        changed[1].source_pin.push_str("-changed");
-        changed[2].producer_identity[0] ^= 1;
-        changed[3].catalog_identity.push_str("-changed");
-        changed[4].sources.snapshot_root = selection
-            .sources
-            .snapshot_root
-            .parent()
-            .unwrap()
-            .join("relocated");
-        changed[5].sources.roles.swap(0, 1);
-        changed[6].sources.source_files[0]
-            .sha256
-            .push_str("-changed");
-        for selection in changed {
-            assert!(FrozenWorkspace::load_with_deployment(
-                project.path(),
-                run.path(),
-                Some(selection)
-            )
-            .is_err());
-            assert_eq!(std::fs::read(&manifest).unwrap(), admitted);
-        }
-        assert!(FrozenWorkspace::load_with_deployment(project.path(), run.path(), None).is_err());
-        let mut old: serde_json::Value = serde_json::from_slice(&admitted).unwrap();
-        old["version"] = serde_json::json!(2);
-        let old = serde_json::to_vec(&old).unwrap();
-        std::fs::write(&manifest, &old).unwrap();
-        let error =
-            FrozenWorkspace::load_with_deployment(project.path(), run.path(), Some(selection))
-                .unwrap_err();
-        assert!(error
+            .contains("identity differs"));
+        altered = serde_json::from_slice(&bytes).unwrap();
+        altered["prompts"] = serde_json::json!({"agent": "changed retained prompt"});
+        std::fs::write(&manifest, serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert!(FrozenWorkspace::reopen(run.path())
+            .unwrap_err()
             .to_string()
-            .contains("unsupported frozen workspace format"));
-        assert_eq!(std::fs::read(manifest).unwrap(), old);
-    }
-
-    #[test]
-    fn deployed_stdlib_preserves_ordered_authored_source_selection() {
-        let (_fixture, selection) = deployment_fixture();
-        let project = deployment_project(
-            "[defaults]\nmodel = 'gpt-6-sol'\n[haskell]\nsource_roots = ['first', 'second']\n",
-        );
-        for (root, value) in [("first", 1), ("second", 2)] {
-            let path = project.path().join(".exomonad").join(root).join("Project");
-            std::fs::create_dir_all(&path).unwrap();
-            std::fs::write(
-                path.join("Shared.hs"),
-                format!("module Project.Shared where\nvalue = {value}\n"),
-            )
-            .unwrap();
-        }
-        let run = tempfile::tempdir().unwrap();
-        let frozen =
-            FrozenWorkspace::load_with_deployment(project.path(), run.path(), Some(selection))
-                .unwrap();
-        let roots = frozen.captured_source_roots();
-        assert_eq!(roots.len(), 2);
-        let winner = roots
-            .iter()
-            .find_map(|root| std::fs::read_to_string(root.join("Project/Shared.hs")).ok())
-            .unwrap();
-        assert!(winner.contains("value = 1"));
-        assert!(std::fs::read_to_string(roots[1].join("Project/Shared.hs"))
-            .unwrap()
-            .contains("value = 2"));
-        assert!(frozen.include.last().unwrap().ends_with("resources"));
+            .contains("identity differs"));
+        std::fs::write(&manifest, &bytes).unwrap();
+        let added = frozen.workspace_resources().join("Added.hs");
+        std::fs::write(&added, "module Added where\n").unwrap();
+        assert!(FrozenWorkspace::reopen(run.path())
+            .unwrap_err()
+            .to_string()
+            .contains("inventory changed"));
+        std::fs::remove_file(added).unwrap();
+        std::fs::remove_dir_all(frozen.runtime_actors()).unwrap();
+        assert!(FrozenWorkspace::reopen(run.path()).is_err());
+        assert_eq!(std::fs::read(&manifest).unwrap(), bytes);
+        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before);
     }
 
     #[test]
     fn runtime_libraries_are_captured_and_changed_sources_refuse_publication() {
         let root = tempfile::tempdir().unwrap();
-        let selected = crate::haskell_sources::runtime_source_roots(None).unwrap();
+        let selected = crate::haskell_sources::runtime_source_roots().unwrap();
         let relative = [PathBuf::from("stdlib"), PathBuf::from("actors")];
         for (source, path) in selected.iter().zip(&relative) {
             capture_sources(source, path, root.path(), &mut BTreeMap::new()).unwrap();
@@ -2628,13 +1343,13 @@ mod tests {
             "[defaults]\nmodel = 'gpt-6-sol'\n",
         )
         .unwrap();
-        let selected = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let selected = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         std::fs::write(
             selected.runtime_stdlib().join("Tidepool/Prelude.hs"),
             "mutated",
         )
         .unwrap();
-        assert!(FrozenWorkspace::load(project.path(), run.path()).is_err());
+        assert!(FrozenWorkspace::reopen(run.path()).is_err());
     }
 
     #[test]
@@ -2647,21 +1362,19 @@ mod tests {
             "[defaults]\nmodel = 'gpt-6-sol'\n[haskell]\nspec = 'Project.Spec.agentSpec'\n",
         )
         .unwrap();
-        let selected = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let selected = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let manifest = run.path().join("workspace/selection.json");
         let mut selection: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-        assert_eq!(selection["version"], 11);
+        assert_eq!(selection["version"], 12);
         selection["tools"] = serde_json::Value::Null;
         std::fs::write(&manifest, serde_json::to_vec(&selection).unwrap()).unwrap();
-        let retained = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let retained = FrozenWorkspace::reopen(run.path()).unwrap();
         assert_eq!(retained.spec, selected.spec);
         assert_eq!(retained.identity, selected.identity);
         selection["tools"] = serde_json::json!("Project.Tools.tools");
         std::fs::write(&manifest, serde_json::to_vec(&selection).unwrap()).unwrap();
-        let error = FrozenWorkspace::load(project.path(), run.path())
-            .unwrap_err()
-            .to_string();
+        let error = FrozenWorkspace::reopen(run.path()).unwrap_err().to_string();
         assert!(
             error.contains("frozen workspace uses obsolete [haskell] tools"),
             "{error}"
@@ -2679,7 +1392,7 @@ mod tests {
             "[defaults]\nmodel = 'gpt-6-sol'\n",
         )
         .unwrap();
-        FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let manifest = run.path().join("workspace/selection.json");
         let mut selection: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
@@ -2695,7 +1408,7 @@ mod tests {
             .remove("runtime_capture_identity");
         selection.as_object_mut().unwrap().remove("core_identity");
         std::fs::write(&manifest, serde_json::to_vec(&selection).unwrap()).unwrap();
-        let error = FrozenWorkspace::load(project.path(), run.path()).unwrap_err();
+        let error = FrozenWorkspace::reopen(run.path()).unwrap_err();
         assert!(error
             .to_string()
             .contains("unsupported frozen workspace format"));
@@ -2711,13 +1424,13 @@ mod tests {
             "[defaults]\nmodel = 'gpt-6-sol'\n",
         )
         .unwrap();
-        FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let manifest = run.path().join("workspace/selection.json");
         let mut selection: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
         selection["core_identity"] = serde_json::json!("different-core");
         std::fs::write(&manifest, serde_json::to_vec(&selection).unwrap()).unwrap();
-        let error = FrozenWorkspace::load(project.path(), run.path()).unwrap_err();
+        let error = FrozenWorkspace::reopen(run.path()).unwrap_err();
         assert!(error.to_string().contains("generated Core differs"));
     }
 
@@ -2741,9 +1454,9 @@ mod tests {
         .unwrap();
         std::fs::write(authored.join("base.md"), "Original guidance").unwrap();
         std::fs::write(authored.join("guide.md"), "Original profile guide").unwrap();
-        let frozen = FrozenWorkspace::load(project.path(), first.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), first.path()).unwrap();
         let identical_run = tempfile::tempdir().unwrap();
-        let identical = FrozenWorkspace::load(project.path(), identical_run.path()).unwrap();
+        let identical = FrozenWorkspace::capture(project.path(), identical_run.path()).unwrap();
         assert_eq!(identical.identity, frozen.identity);
         std::fs::write(
             authored.join("Project/Types.hs"),
@@ -2752,14 +1465,14 @@ mod tests {
         .unwrap();
         std::fs::write(authored.join("base.md"), "Revised guidance").unwrap();
         std::fs::write(authored.join("guide.md"), "Revised profile guide").unwrap();
-        let reused = FrozenWorkspace::load(project.path(), first.path()).unwrap();
+        let reused = FrozenWorkspace::reopen(first.path()).unwrap();
         assert_eq!(reused.prompts, frozen.prompts);
         assert!(
             std::fs::read_to_string(reused.include[0].join("Project/Types.hs"))
                 .unwrap()
                 .contains("Old")
         );
-        let next = FrozenWorkspace::load(project.path(), second.path()).unwrap();
+        let next = FrozenWorkspace::capture(project.path(), second.path()).unwrap();
         assert_ne!(next.identity, frozen.identity);
         assert_eq!(next.prompts["base"], "Revised guidance");
         assert_eq!(frozen.prompts["api-guide"], "Original profile guide");
@@ -2770,7 +1483,7 @@ mod tests {
                 .contains("New")
         );
         std::fs::write(frozen.include[0].join("Project/Types.hs"), "tampered").unwrap();
-        assert!(FrozenWorkspace::load(project.path(), first.path())
+        assert!(FrozenWorkspace::reopen(first.path())
             .unwrap_err()
             .to_string()
             .contains("frozen workspace input changed"));
@@ -2792,7 +1505,7 @@ mod tests {
             .join("../../exomonad/examples/workspace/.exomonad/Exomonad/Contrib/Types.hs");
         std::fs::copy(&canonical_module, contrib.join("Types.hs")).unwrap();
 
-        let selected = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let selected = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
 
         let captured = selected.include[0].join("Exomonad/Contrib/Types.hs");
         assert_eq!(
@@ -2816,7 +1529,7 @@ mod tests {
                     "[defaults]\nmodel = 'gpt-6-sol'\n[haskell]\nsource_roots = ['.']\n",
                 )
                 .unwrap();
-                let error = FrozenWorkspace::load(project.path(), run.path())
+                let error = FrozenWorkspace::capture(project.path(), run.path())
                     .unwrap_err()
                     .to_string();
                 assert!(
@@ -2838,67 +1551,23 @@ mod tests {
             ..Default::default()
         };
         config.prompts = PromptConfig::default();
-        deployment_project(&toml::to_string(&config).unwrap())
-    }
-
-    #[test]
-    fn prepared_root_coverage_uses_its_admitted_catalog_effect_row() {
-        let project = catalog_project();
-        let (_libraries, selection) = deployment_fixture();
-        let run = tempfile::tempdir().unwrap();
-        let frozen =
-            FrozenWorkspace::load_with_deployment(project.path(), run.path(), Some(selection))
-                .unwrap();
-        let requested = crate::actor_host::admitted_capabilities(Some(&frozen))
-            .unwrap()
-            .effect_keys()
-            .to_vec();
-        let default = exomonad_actor::ActorCapabilities::default()
-            .effect_keys()
-            .to_vec();
-        assert_ne!(requested, default);
-        assert!(requested.iter().any(|key| key.model_permission().is_some()));
-        let coverage = vec![PreparedToolsetCoverage {
-            requested_effects: requested.clone(),
-            effective_effects: vec![exomonad_actor::ActorEffectKey::Replies],
-            program: exomonad_actor::ToolsetProgramSelection::WorkspaceOriginal {
-                recipe: "a".repeat(64),
-                original: uuid::Uuid::new_v4(),
-            },
-        }];
-        frozen.validate_toolset_coverage(&coverage).unwrap();
-        let mut wrong = coverage.clone();
-        wrong[0].requested_effects = default;
-        assert!(frozen.validate_toolset_coverage(&wrong).is_err());
-        wrong[0].requested_effects = requested.clone();
-        wrong[0].requested_effects.pop();
-        assert!(frozen.validate_toolset_coverage(&wrong).is_err());
-        wrong[0].requested_effects = requested.clone();
-        let other_family = exomonad_actor::ActorEffectKey::ALL
-            .iter()
-            .copied()
-            .find(|key| key.model_permission().is_some() && !requested.contains(key))
+        {
+            let project = tempfile::tempdir().unwrap();
+            std::fs::create_dir(project.path().join(".exomonad")).unwrap();
+            std::fs::write(
+                project.path().join(".exomonad/config.toml"),
+                toml::to_string(&config).unwrap(),
+            )
             .unwrap();
-        wrong[0].requested_effects.push(other_family);
-        assert!(frozen.validate_toolset_coverage(&wrong).is_err());
-        let model_index = requested
-            .iter()
-            .position(|key| key.model_permission().is_some())
-            .unwrap();
-        wrong[0].requested_effects = requested.clone();
-        wrong[0].requested_effects[model_index] = other_family;
-        assert!(frozen.validate_toolset_coverage(&wrong).is_err());
-        wrong[0].requested_effects = requested;
-        wrong[0].requested_effects.reverse();
-        assert!(frozen.validate_toolset_coverage(&wrong).is_err());
-        frozen.validate_toolset_coverage(&coverage).unwrap();
+            project
+        }
     }
 
     #[test]
     fn frozen_model_catalog_and_generated_bytes_survive_reopen_and_launch_edits() {
         let project = catalog_project();
         let run = tempfile::tempdir().unwrap();
-        let selected = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let selected = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let catalog = selected.model_catalog.as_ref().unwrap();
         let generated = selected.workspace_resources().join("Exomonad/Models.hs");
         let bytes = std::fs::read(&generated).unwrap();
@@ -2908,7 +1577,7 @@ mod tests {
             blake3::hash(&bytes).to_hex().to_string()
         );
         assert_eq!(catalog.primary, "argon");
-        let reopened = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let reopened = FrozenWorkspace::reopen(run.path()).unwrap();
         assert_eq!(
             serde_json::to_value(&reopened.model_catalog).unwrap(),
             serde_json::to_value(&selected.model_catalog).unwrap()
@@ -2932,7 +1601,7 @@ mod tests {
             toml::to_string(&edited).unwrap(),
         )
         .unwrap();
-        let retained = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let retained = FrozenWorkspace::reopen(run.path()).unwrap();
         assert_eq!(
             retained.config().unwrap().defaults.model,
             exomonad_actor::Model::GeminiArgon
@@ -2942,14 +1611,9 @@ mod tests {
             serde_json::to_value(&selected.model_catalog).unwrap()
         );
         assert_eq!(std::fs::read(&generated).unwrap(), bytes);
-        assert!(retained
-            .verify_current_inputs(project.path())
-            .unwrap_err()
-            .to_string()
-            .contains("workspace configuration changed since preparation"));
 
         let next_run = tempfile::tempdir().unwrap();
-        let next = FrozenWorkspace::load(project.path(), next_run.path()).unwrap();
+        let next = FrozenWorkspace::capture(project.path(), next_run.path()).unwrap();
         let next_catalog = next.model_catalog.as_ref().unwrap();
         assert_eq!(next_catalog.primary, "flash");
         assert_ne!(next_catalog.identity, catalog.identity);
@@ -2963,7 +1627,7 @@ mod tests {
     fn frozen_model_catalog_tampering_refuses_before_reopen() {
         let project = catalog_project();
         let run = tempfile::tempdir().unwrap();
-        FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let manifest = run.path().join("workspace/selection.json");
         let original: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
@@ -2975,46 +1639,37 @@ mod tests {
             let mut tampered = original.clone();
             *tampered.pointer_mut(pointer).unwrap() = serde_json::json!("tampered");
             std::fs::write(&manifest, serde_json::to_vec(&tampered).unwrap()).unwrap();
-            let error = FrozenWorkspace::load(project.path(), run.path())
-                .unwrap_err()
-                .to_string();
+            let error = FrozenWorkspace::reopen(run.path()).unwrap_err().to_string();
             assert!(
                 error.contains("frozen model catalog differs from captured launch configuration"),
                 "{pointer}: {error}"
             );
         }
         std::fs::write(&manifest, serde_json::to_vec(&original).unwrap()).unwrap();
-        assert!(FrozenWorkspace::load(project.path(), run.path()).is_ok());
+        assert!(FrozenWorkspace::reopen(run.path()).is_ok());
     }
 
     #[test]
     fn generated_model_bytes_and_added_authored_shadow_fail_input_admission() {
         let project = catalog_project();
         let run = tempfile::tempdir().unwrap();
-        let selected = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let selected = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         let generated = selected.workspace_resources().join("Exomonad/Models.hs");
         let original = std::fs::read(&generated).unwrap();
         std::fs::write(&generated, "module Exomonad.Models where\n").unwrap();
-        let error = FrozenWorkspace::load(project.path(), run.path())
-            .unwrap_err()
-            .to_string();
+        let error = FrozenWorkspace::reopen(run.path()).unwrap_err().to_string();
         assert!(
             error.contains("frozen workspace input changed: resources/Exomonad/Models.hs"),
             "{error}"
         );
         std::fs::write(&generated, original).unwrap();
-        assert!(FrozenWorkspace::load(project.path(), run.path()).is_ok());
+        assert!(FrozenWorkspace::reopen(run.path()).is_ok());
 
         let shadow = project.path().join(".exomonad/Exomonad/Models.hs");
         std::fs::create_dir_all(shadow.parent().unwrap()).unwrap();
         std::fs::write(shadow, "module Exomonad.Models where\n").unwrap();
-        assert!(selected
-            .verify_current_inputs(project.path())
-            .unwrap_err()
-            .to_string()
-            .contains("workspace source bytes changed since preparation"));
         // Reopening keeps the captured source, including after an authored shadow appears.
-        let retained = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let retained = FrozenWorkspace::reopen(run.path()).unwrap();
         assert_eq!(
             std::fs::read(retained.workspace_resources().join("Exomonad/Models.hs")).unwrap(),
             selected
@@ -3041,7 +1696,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            assert!(FrozenWorkspace::load(project.path(), run.path()).is_err());
+            assert!(FrozenWorkspace::capture(project.path(), run.path()).is_err());
         }
     }
 
@@ -3080,18 +1735,19 @@ mod tests {
         ] {
             write(entry);
             assert!(
-                FrozenWorkspace::load(project.path(), tempfile::tempdir().unwrap().path()).is_err()
+                FrozenWorkspace::capture(project.path(), tempfile::tempdir().unwrap().path())
+                    .is_err()
             );
         }
         write("Project.Spec.agentSpec");
         let run = tempfile::tempdir().unwrap();
-        let frozen = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let frozen = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
         assert_eq!(frozen.spec.as_deref(), Some("Project.Spec.agentSpec"));
         write("Project.Next.agentSpec");
-        let same_run = FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        let same_run = FrozenWorkspace::reopen(run.path()).unwrap();
         assert_eq!(same_run.spec, frozen.spec);
         let next =
-            FrozenWorkspace::load(project.path(), tempfile::tempdir().unwrap().path()).unwrap();
+            FrozenWorkspace::capture(project.path(), tempfile::tempdir().unwrap().path()).unwrap();
         assert_eq!(next.spec.as_deref(), Some("Project.Next.agentSpec"));
         assert_ne!(next.identity, frozen.identity);
     }
@@ -3132,13 +1788,13 @@ mod tests {
 
         config(false);
         let first_run = tempfile::tempdir().unwrap();
-        let first = FrozenWorkspace::load(project.path(), first_run.path()).unwrap();
+        let first = FrozenWorkspace::capture(project.path(), first_run.path()).unwrap();
         assert!(tiny(&first).contains("41"), "{}", tiny(&first));
         let lock = std::fs::read(project.path().join("flake.lock")).unwrap();
 
         config(true);
         let second_run = tempfile::tempdir().unwrap();
-        let second = FrozenWorkspace::load(project.path(), second_run.path()).unwrap();
+        let second = FrozenWorkspace::capture(project.path(), second_run.path()).unwrap();
         assert!(tiny(&second).contains("99"), "{}", tiny(&second));
         assert_eq!(
             std::fs::read(project.path().join("flake.lock")).unwrap(),
@@ -3150,7 +1806,7 @@ mod tests {
 
         write_tiny_module(&local, "123");
         let third_run = tempfile::tempdir().unwrap();
-        let third = FrozenWorkspace::load(project.path(), third_run.path()).unwrap();
+        let third = FrozenWorkspace::capture(project.path(), third_run.path()).unwrap();
         assert!(tiny(&third).contains("123"), "{}", tiny(&third));
         assert_ne!(cache_key(&second.include), cache_key(&third.include));
     }
@@ -3267,7 +1923,7 @@ mod tests {
             "module Project.Check where\ncheck :: Bool\ncheck = True\n",
         )
         .unwrap();
-        let old = FrozenWorkspace::load(project.path(), old_run.path()).unwrap();
+        let old = FrozenWorkspace::capture(project.path(), old_run.path()).unwrap();
         std::fs::write(
             &source,
             "module Project.Check where\ncheck :: Bool\ncheck = undefinedWorkspaceFunction\n",
@@ -3277,7 +1933,7 @@ mod tests {
             crate::actor_host::validate_workspace_program(&old, old_run.path(), settlement)
         })
         .unwrap();
-        let new = FrozenWorkspace::load(project.path(), new_run.path()).unwrap();
+        let new = FrozenWorkspace::capture(project.path(), new_run.path()).unwrap();
         let error = tidepool_testing::with_settlement(|settlement| {
             crate::actor_host::validate_workspace_program(&new, new_run.path(), settlement)
         })

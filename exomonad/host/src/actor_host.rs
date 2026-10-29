@@ -1958,17 +1958,6 @@ async fn run_owned(
         .map_err(crate::exomonad::HostCommandError::other)?;
     let prior_actor_records = actor_recovery.records().await?;
     let accepted_source = active_source_identity(&run_root, config.workspace_inputs.is_some())?;
-    let prepared_validation = config
-        .workspace_inputs
-        .as_ref()
-        .filter(|inputs| inputs.prepared_toolset_coverage().is_some())
-        .map(|inputs| {
-            let mut supported = host_context_support();
-            supported.extend(
-                exomonad_tool::InstalledEffectSupport::installed_effect_support(root.handlers()),
-            );
-            (inputs, source.clone(), supported)
-        });
     let bootstrap_identity = root
         .compile_input_identity()
         .ok_or_else(|| {
@@ -2031,18 +2020,6 @@ async fn run_owned(
         actor_recovery.clone(),
         cell_model::admitted_factory(&embedded_service, settings, &config),
     )?;
-    if let Some((inputs, workbench, mut supported)) = prepared_validation {
-        for key in forest.installed_intrinsic_effect_support() {
-            if !supported.contains(&key) {
-                supported.push(key);
-            }
-        }
-        let layers = source_layers.as_ref().ok_or_else(|| {
-            runtime_error("prepared toolset validation requires its admitted source owner")
-        })?;
-        let frozen = layers.prepared_toolset_layer()?;
-        inputs.validate_prepared_toolset_recipes(&workbench, &frozen, &supported)?;
-    }
     forest.track_resource_release();
     let forest = Arc::new(forest);
     let recovered_root = durable_root_identity(&prior_actor_records, accepted_source.as_deref())
@@ -3243,30 +3220,16 @@ fn driver_sources(
         }
         None => effects.orchestration.clone(),
     };
-    let deployment_roots = match inputs {
-        Some(inputs) => inputs.runtime_catalog_roots(),
-        None => tidepool_toolchain::toolchain::configured_module_source_selection()?
-            .map(|selection| selection.include_roots()),
-    };
-    let mut include = if let Some(mut roots) = deployment_roots {
-        if roots.first() != Some(&effects.core) {
-            return Err("frozen stable effect source selection changed".into());
-        }
-        roots.push(orchestration);
-        roots
-    } else {
-        let mut roots = vec![effects.core.clone(), orchestration];
-        roots.push(
-            inputs
-                .map(|inputs| inputs.runtime_actors())
-                .unwrap_or_else(|| haskell_root.to_path_buf()),
-        );
-        roots.push(match inputs {
-            Some(inputs) => inputs.runtime_stdlib(),
-            None => tidepool::haskell_sources::ensure_embedded_stdlib()?,
-        });
-        roots
-    };
+    let mut include = vec![effects.core.clone(), orchestration];
+    include.push(
+        inputs
+            .map(|inputs| inputs.runtime_actors())
+            .unwrap_or_else(|| haskell_root.to_path_buf()),
+    );
+    include.push(match inputs {
+        Some(inputs) => inputs.runtime_stdlib(),
+        None => tidepool::haskell_sources::ensure_embedded_stdlib()?,
+    });
     let mut preamble = insert_preamble_imports(
         &tidepool_mcp::build_notebook_preamble_with_companions_hiding(
             &declarations,
@@ -3334,59 +3297,34 @@ fn compile_driver(
     let include_refs: Vec<_> = include.iter().map(PathBuf::as_path).collect();
     let session_root = run_root.join("haskell-session");
     std::fs::create_dir_all(&session_root)?;
-    let compiled = if let Some(path) = std::env::var_os("TIDEPOOL_PREPARED_ROOT_ENTRY") {
-        let configuration =
-            tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::from_env()?;
-        let tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::Configured(authority) =
-            configuration
-        else {
-            return Err(runtime_error(
-                "prepared root entry requires configured compiler deployment authority",
-            ));
-        };
-        let selection = tidepool_toolchain::toolchain::configured_module_source_selection()?
-            .ok_or_else(|| {
-                runtime_error("prepared root entry requires the retained native source selection")
-            })?;
-        let entry = tidepool_toolchain::artifacts::load_production_entry(
-            &PathBuf::from(path),
-            &authority,
-            &selection,
-        )?;
-        tidepool_runtime::session::CompiledTurn::from_production_entry(&entry)?
-    } else {
-        match run_turn(
-            HaskellTurnRequest {
-                exact_context: None,
-                session_id: None,
-                turn_text: DRIVER_ENTRY,
-                templates: &templates,
-                include: &include_refs,
-                session_root: &session_root,
-                inject_modules: &[],
-                gen: 1,
-                verdict: None,
-                // The driver is the session's first turn, so there is nothing
-                // retained to link against yet.
-                retained_imports: &[],
-            },
-            settlement,
-        )
-        .map_err(render_root_compile_failure)?
-        {
-            TurnResult::Expr { compiled, .. } => compiled,
-            other => {
-                return Err(runtime_error(format!(
-                    "root interactive driver is not an expression: {other:?}"
-                )))
-            }
+    let compiled = match run_turn(
+        HaskellTurnRequest {
+            exact_context: None,
+            session_id: None,
+            turn_text: DRIVER_ENTRY,
+            templates: &templates,
+            include: &include_refs,
+            session_root: &session_root,
+            inject_modules: &[],
+            gen: 1,
+            verdict: None,
+            // The driver is the session's first turn, so there is nothing
+            // retained to link against yet.
+            retained_imports: &[],
+        },
+        settlement,
+    )
+    .map_err(render_root_compile_failure)?
+    {
+        TurnResult::Expr { compiled, .. } => compiled,
+        other => {
+            return Err(runtime_error(format!(
+                "root interactive driver is not an expression: {other:?}"
+            )))
         }
     };
     let compiled = Arc::new(compiled);
-    let registry = inputs
-        .and_then(|inputs| inputs.prepared_toolset.as_ref())
-        .map(exomonad_actor::PreparedSourceToolset::image_registry)
-        .unwrap_or_else(|| Arc::new(tidepool_runtime::session::ImageRegistry::new()));
+    let registry = Arc::new(tidepool_runtime::session::ImageRegistry::new());
     let prepared = Arc::new(tidepool_runtime::session::PreparedSourceEntry::prepare(
         Arc::clone(&compiled),
         registry,
@@ -3593,12 +3531,6 @@ fn compile_root(
             Some(library),
         );
         machine.set_activation_display_owners(Arc::clone(&child_display_owners));
-        machine.set_catalog_selection(
-            child_workspace_inputs
-                .as_ref()
-                .map(|inputs| inputs.catalog_selection.clone())
-                .unwrap_or_default(),
-        );
         Ok(Box::new(machine))
     });
     let mut machine = ResidentSession::unbootstrapped(
@@ -3614,13 +3546,7 @@ fn compile_root(
         Some(library),
     );
     machine.set_activation_display_owners(display_owners);
-    machine.set_catalog_selection(
-        config
-            .workspace_inputs
-            .as_ref()
-            .map(|inputs| inputs.catalog_selection.clone())
-            .unwrap_or_default(),
-    );
+
     machine.set_effect_execution(
         EffectRunPolicy::HandleOrSuspend,
         LivePayloadPolicy::HASKELL_EFFECT_VALUE,
@@ -3704,12 +3630,6 @@ fn host_workbench_source(
     // defines. The same answer tells the agent so in its instructions.
     let jev = config.jev_surface() == prompt_catalog::JevSurface::Installed;
     let mut workbench = ActorWorkbenchSource::new(preamble, include)
-        .with_prepared_toolset(
-            config
-                .workspace_inputs
-                .as_ref()
-                .and_then(|inputs| inputs.prepared_toolset.clone()),
-        )
         .with_toolset_support_roots(toolset_support)
         .with_installed_effect_support(host_context_support())
         .with_tool_surface_validator(Arc::new(embedded_policy::validate_tools))
@@ -3745,211 +3665,6 @@ fn host_workbench_source(
                 .map(|inputs| inputs.modules.clone())
                 .unwrap_or_default(),
         ))
-}
-
-/// Prepare the selected rows with the live host's actual handler and native
-/// interpreter composition. The temporary Store and idle machine admit no
-/// actors; completed entries retain only the independent source deployment.
-#[tracing::instrument(
-    target = "tidepool::actor_host::startup",
-    name = "workspace_toolsets_prepare",
-    skip_all,
-    fields(workspace = %workspace.display(), deployment = %directory.path().display())
-)]
-pub(crate) async fn prepare_workspace_toolsets(
-    workspace: &Path,
-    directory: &tidepool_atomic_write::DirectoryAnchor,
-    inputs: crate::exomonad::workspace::FrozenWorkspace,
-    source: Arc<crate::exomonad::source::ExomonadSourceReload>,
-) -> Result<
-    (
-        Vec<crate::exomonad::workspace::PreparedToolsetCoverage>,
-        exomonad_actor::PreparedSourceToolset,
-    ),
-    Box<dyn std::error::Error>,
-> {
-    let authored = inputs.config()?;
-    let requested_effects = admitted_capabilities(Some(&inputs))
-        .map_err(runtime_error)?
-        .effect_keys()
-        .to_vec();
-    let settings = authored
-        .launch
-        .embedded
-        .as_ref()
-        .ok_or("native preparation requires [launch.embedded]")?
-        .clone();
-    settings.validate()?;
-    let temporary = Arc::new(tempfile::tempdir()?);
-    let runtime_directory =
-        tidepool_atomic_write::DirectoryAnchor::open_existing(temporary.path())?;
-    let config = ActorHostConfig {
-        run_id: "preparation".into(),
-        systemd_slice: Some(authored.launch.systemd_slice),
-        source_exclude: authored.launch.source_exclude,
-        source_import: authored.launch.source,
-        command_resources: None,
-        exomonad_executable: std::env::current_exe()?,
-        workspace_inputs: Some(inputs.clone()),
-        workspace: workspace.to_owned(),
-        haskell_root: inputs.runtime_actors(),
-        run_directory: runtime_directory.clone(),
-        root_binding_path: runtime_directory.path().join("root-binding.json"),
-        embedded: Some(settings.clone()),
-        inference_auth: None,
-        tmux_session: String::new(),
-        model: authored.defaults.model,
-        reasoning: authored.defaults.reasoning,
-        pane_environment: Default::default(),
-        jev: None,
-    };
-    let DriverSources {
-        workbench_preamble,
-        include,
-        toolset_support,
-        ..
-    } = driver_sources(&config.haskell_root, Some(&inputs), directory.path(), None)?;
-    let workbench = host_workbench_source(&config, workbench_preamble, include, toolset_support)?;
-    let (worktrees, bindings) = actor_worktree_resources_at(&runtime_directory, workspace)?;
-    let authority = ActorWorktreeAuthority::new(
-        runtime_namespace(runtime_directory.path()),
-        Arc::new(Mutex::new(bindings)),
-    );
-    let events = RepoEventHandler::with_registry_namespace(
-        WorktreeMonitor::new(
-            GitCli::new(),
-            EventJournal::open(&runtime_directory, "repo-events.jsonl")?,
-        ),
-        WorktreeRegistry::open(&runtime_directory, "registry")?,
-        EventConfig::default(),
-        runtime_namespace(runtime_directory.path()),
-    );
-    let handlers = host_handlers(
-        runtime_directory.path(),
-        tidepool_handlers::JournalHandler::new(tidepool_handlers::SegmentPath::create_exclusive(
-            runtime_directory.path().join("journal.jsonl"),
-        )?)?,
-        events,
-        ActorWorktreeHandler::new(WorktreeHandler::from_manager(worktrees), authority),
-        tidepool_handlers::WebHandler::default(),
-    );
-    let mut supported = host_context_support();
-    supported.extend(exomonad_tool::InstalledEffectSupport::installed_effect_support(&handlers));
-    let runtime = embedded_harness::EmbeddedHarnessRuntime::open(
-        runtime_directory.path(),
-        settings.concurrent_jobs,
-    )?;
-    runtime.configure_inference(run_auth::RunAuth::from_settings(
-        &settings,
-        runtime.store(),
-        runtime.run_identity().to_owned(),
-    )?)?;
-    let recovery = exomonad_actor::ActorRecoveryJournal::open(
-        &runtime_directory,
-        "actor-lifecycle.v2.jsonl",
-        temporary.clone(),
-    )
-    .await?;
-    runtime
-        .configure_context_models(&config)
-        .map_err(runtime_error)?;
-    let source_layers: exomonad_actor::ActorSourceLayerResolver = source.clone();
-    let jev = jev_backend(&config);
-    let models: Arc<dyn exomonad_actor::CellModelFactory> =
-        cell_model::admitted_runtime_factory(&runtime, &settings, &config);
-    let conversation = embedded_reflect::run_conversation_reader(runtime.store(), recovery);
-    for key in exomonad_actor::installed_intrinsic_effect_support(
-        Some(&source_layers),
-        &jev,
-        Some(&models),
-        Some(&conversation),
-    ) {
-        if !supported.contains(&key) {
-            supported.push(key);
-        }
-    }
-    let frozen = exomonad_actor::ActorSourceLayers::freeze_toolset_layer(
-        source.as_ref(),
-        tidepool_repr::PrincipalId::SYSTEM,
-    )
-    .map_err(std::io::Error::other)?;
-    let registry = Arc::new(tidepool_runtime::session::ImageRegistry::new());
-    // All explicitly requested rows are required work. Runtime proactive
-    // warming continues to use Preparation urgency after its root is ready.
-    let mut compiler_owner = exomonad_actor::CompilerPreparationOwner::new();
-    let outcome = compiler_owner
-        .scope_with_client(|client| async move {
-            let workbench = workbench.bind_preparation(client);
-            let ready = workbench
-                .prepare_source_toolset(
-                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                    frozen.clone(),
-                    &requested_effects,
-                    &supported,
-                    Arc::clone(&registry),
-                )
-                .await?;
-            let program = ready.selection().ok_or_else(|| {
-                exomonad_actor::ResidentActorWorkbenchError::ActorProtocol(
-                    "source preparation produced no retained original selection".into(),
-                )
-            })?;
-            let selected = vec![crate::exomonad::workspace::PreparedToolsetCoverage {
-                requested_effects,
-                effective_effects: ready.effects().to_vec(),
-                program,
-            }];
-            Ok::<_, exomonad_actor::ResidentActorWorkbenchError>((selected, ready))
-        })
-        .await;
-    if !outcome.cleanup.observation().is_confirmed() {
-        return Err(Box::new(SourcePreparationCleanupUnconfirmed {
-            action: outcome.action,
-            cleanup: outcome.cleanup,
-        }));
-    }
-    Ok(outcome.action?)
-}
-
-struct SourcePreparationCleanupUnconfirmed {
-    action: Result<
-        (
-            Vec<crate::exomonad::workspace::PreparedToolsetCoverage>,
-            exomonad_actor::PreparedSourceToolset,
-        ),
-        exomonad_actor::ResidentActorWorkbenchError,
-    >,
-    cleanup: exomonad_actor::CompilerPreparationCleanup,
-}
-
-impl fmt::Debug for SourcePreparationCleanupUnconfirmed {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SourcePreparationCleanupUnconfirmed")
-            .field("action", &self.action)
-            .field("cleanup", &self.cleanup.observation())
-            .finish()
-    }
-}
-
-impl fmt::Display for SourcePreparationCleanupUnconfirmed {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "source preparation compiler cleanup is unconfirmed: {:?}",
-            self.cleanup.observation()
-        )?;
-        if let Err(error) = &self.action {
-            write!(formatter, "; {error}")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for SourcePreparationCleanupUnconfirmed {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.action.as_ref().err().map(|error| error as _)
-    }
 }
 
 fn render_root_compile_failure(

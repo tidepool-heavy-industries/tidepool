@@ -9,7 +9,7 @@ use exomonad_worktree::{
 };
 
 #[test]
-fn generated_preparation_pointer_keeps_current_checkout_clean_but_authored_inputs_do_not() {
+fn runtime_outputs_keep_current_checkout_clean_but_authored_inputs_do_not() {
     let repo = TestRepo::init().unwrap();
     let git = repo.git();
     for (path, body) in [
@@ -21,14 +21,17 @@ fn generated_preparation_pointer_keeps_current_checkout_clean_but_authored_input
             .unwrap();
     }
     git.ensure_exomonad_local_exclude(repo.path()).unwrap();
-    let pointer = repo.path().join(".exomonad/prepared.json");
-    // Git admission does not decode this pointer or confer preparation authority.
-    fs::write(&pointer, "generated local deployment pointer\n").unwrap();
+    fs::create_dir_all(repo.path().join(".exomonad/logs")).unwrap();
+    fs::write(
+        repo.path().join(".exomonad/logs/runtime.log"),
+        "runtime output\n",
+    )
+    .unwrap();
     assert_eq!(
-        git.try_read(repo.path(), &["check-ignore", ".exomonad/prepared.json"])
+        git.try_read(repo.path(), &["check-ignore", ".exomonad/logs/runtime.log"])
             .unwrap()
             .trimmed(),
-        ".exomonad/prepared.json"
+        ".exomonad/logs/runtime.log"
     );
     assert!(git
         .try_read(repo.path(), &["status", "--porcelain"])
@@ -44,11 +47,11 @@ fn generated_preparation_pointer_keeps_current_checkout_clean_but_authored_input
         repo.path(),
     );
     let child = manager
-        .create(&WorktreeSpec::from_current_repository("prepared-child"))
+        .create(&WorktreeSpec::from_current_repository("source-child"))
         .unwrap();
     assert!(child.cwd().join(".exomonad/config.toml").is_file());
     assert!(child.cwd().join(".exomonad/Project/Input.hs").is_file());
-    assert!(!child.cwd().join(".exomonad/prepared.json").exists());
+    assert!(!child.cwd().join(".exomonad/logs/runtime.log").exists());
     for path in [".exomonad/config.toml", ".exomonad/Project/Input.hs"] {
         assert_eq!(
             git.try_read(repo.path(), &["ls-files", "--", path])

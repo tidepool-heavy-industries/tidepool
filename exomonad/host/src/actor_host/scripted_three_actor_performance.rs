@@ -510,7 +510,7 @@ async fn three_actor_capture(concurrent: bool) {
     let settings = hosted_test_settings(&files, 3);
     let authored_settings = settings.clone();
     let (provider, mut requests) = hosted_script_provider();
-    let host = HostedTestRuntime::start_prepared_configured(&settings, &provider, |config| {
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
         config.model =
             exomonad_actor::Model::for_backend(exomonad_actor::Backend::OpenAIPlan, "gpt-6.1-sol");
         let authored = config.workspace.join(".exomonad");
@@ -538,7 +538,7 @@ async fn three_actor_capture(concurrent: bool) {
         let root = host.context.actor.identity();
         let root_name = root.to_string();
         let output_origin = super::test_campaign::actor_output_origin(host.runtime.run_identity(), root);
-        host.assert_prepared_workspace_installation().await;
+        host.assert_source_workspace_installation().await;
         let installation = host.context.observer.installation(root).await;
         host.http_input("Exercise the real three-actor capture workload.").await.unwrap();
         let mut pending = VecDeque::new();
@@ -548,7 +548,6 @@ async fn three_actor_capture(concurrent: bool) {
         activation.record(roster, &scenario_phases, 0, "root", &root_name, None, "lifecycle", "",
             None,
             json!({"prepared_root_original": true, "http_input_admitted": true,
-                "workspace_preparation_ns": host.preparation_elapsed_ns(),
                 "host_start_readiness_ns": host.startup_readiness_elapsed_ns()}));
 
         let phase = PhaseClock::begin();

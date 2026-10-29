@@ -424,7 +424,7 @@ fn driver_sources_use_run_captured_libraries() {
         |_| {},
     );
     let selected =
-        crate::exomonad::workspace::FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        crate::exomonad::workspace::FrozenWorkspace::capture(project.path(), run.path()).unwrap();
     let sources = driver_sources(
         Path::new("unused-live-actors"),
         Some(&selected),
@@ -478,7 +478,8 @@ fn driver_sources_keep_policy_private_and_preserve_explicit_public_modules() {
         });
         let run = tempfile::tempdir().unwrap();
         let selected =
-            crate::exomonad::workspace::FrozenWorkspace::load(project.path(), run.path()).unwrap();
+            crate::exomonad::workspace::FrozenWorkspace::capture(project.path(), run.path())
+                .unwrap();
         assert!(selected.provides_module("ConfiguredSpec"));
         assert!(selected.provides_module("AgentSpec"));
         let sources = driver_sources(
@@ -519,8 +520,9 @@ fn runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec
             "exomonad/host/src/actor_host/fixtures/configured_bootstrap_spec.hs",
         ),
     );
-    let valid = crate::exomonad::workspace::FrozenWorkspace::load(project.path(), valid_run.path())
-        .unwrap();
+    let valid =
+        crate::exomonad::workspace::FrozenWorkspace::capture(project.path(), valid_run.path())
+            .unwrap();
     // Public check/init use this full-workspace validation owner.
     tidepool_testing::with_settlement(|settlement| {
         validate_workspace_program(&valid, valid_run.path(), settlement)
@@ -534,7 +536,7 @@ fn runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec
         ),
     );
     let invalid =
-        crate::exomonad::workspace::FrozenWorkspace::load(project.path(), invalid_run.path())
+        crate::exomonad::workspace::FrozenWorkspace::capture(project.path(), invalid_run.path())
             .unwrap();
     let bootstrap = tidepool_testing::with_settlement(|settlement| {
         compile_driver(
@@ -591,7 +593,7 @@ async fn direct_runtime_launch_refuses_invalid_configured_spec_before_ready() {
         write_bootstrap_workspace(&config.workspace, spec);
         test_campaign::commit_workspace(&config.workspace);
         config.workspace_inputs = Some(
-            crate::exomonad::workspace::FrozenWorkspace::load(
+            crate::exomonad::workspace::FrozenWorkspace::capture(
                 &config.workspace,
                 &config.run_directory.path(),
             )
@@ -1269,7 +1271,7 @@ fn actor_recovery_records_the_published_source_revision() {
     )
     .unwrap();
     let frozen =
-        crate::exomonad::workspace::FrozenWorkspace::load(project.path(), run.path()).unwrap();
+        crate::exomonad::workspace::FrozenWorkspace::capture(project.path(), run.path()).unwrap();
     let layer = crate::exomonad::source::SourceLayer::new(run.path());
     let first = layer.ensure_active(&frozen).unwrap();
 

@@ -398,7 +398,7 @@ async fn scaffolded_selected_coding_child_preserves_workspace_input_and_effect_r
     let files = tempfile::tempdir().unwrap();
     let settings = hosted_test_settings(&files, 2);
     let (provider, mut requests) = hosted_script_provider();
-    let host = HostedTestRuntime::start_prepared_configured(
+    let host = HostedTestRuntime::start_configured(
         &settings,
         &provider,
         super::scaffold_admission_tests::prepared_scaffold,
@@ -408,14 +408,13 @@ async fn scaffolded_selected_coding_child_preserves_workspace_input_and_effect_r
     eprintln!(
         "selected-coding-root-startup {}",
         serde_json::json!({
-            "preparation_elapsed_ns": host.preparation_elapsed_ns(),
             "readiness_elapsed_ns": host.startup_readiness_elapsed_ns(),
         })
     );
     host.run_scenario(|host| {
         Box::pin(async move {
             let scenario_started = std::time::Instant::now();
-            host.assert_prepared_workspace_original_handoff().await;
+            host.assert_source_workspace_original_handoff().await;
             host.input("Pass a workspace Task to the supplied child spec and return its typed candidate.")
                 .await
                 .unwrap();

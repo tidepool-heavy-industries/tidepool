@@ -198,7 +198,7 @@ pub(super) fn selected_shell_workspace(config: &mut ActorHostConfig) {
     });
     super::test_campaign::commit_workspace(&config.workspace);
     config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::load(
+        crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
             &config.run_directory.path(),
         )
@@ -1016,7 +1016,7 @@ fn pinned_jev_agent_spec_workspace(config: &mut ActorHostConfig) {
     // admission refuses a dirty source repository.
     super::test_campaign::commit_workspace(&config.workspace);
     config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::load(
+        crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
             &config.run_directory.path(),
         )
@@ -1258,7 +1258,7 @@ fn pinned_watchdog_workspace(config: &mut ActorHostConfig) {
     // admission refuses a dirty source repository.
     super::test_campaign::commit_workspace(&config.workspace);
     config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::load(
+        crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
             &config.run_directory.path(),
         )

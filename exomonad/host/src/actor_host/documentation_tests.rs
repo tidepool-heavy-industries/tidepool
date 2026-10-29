@@ -152,7 +152,7 @@ async fn check_frozen_static_model_selection(
             std::fs::write(authored.join("GeneratedModelChecks.hs"), fixture).unwrap();
             super::test_campaign::commit_workspace(&config.workspace);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -971,7 +971,7 @@ async fn record_actor_launch_publishes_and_routes_child_reply() {
             .unwrap();
             super::test_campaign::commit_workspace(&config.workspace);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -1511,7 +1511,7 @@ async fn published_introspection_example_returns_structured_declaration() {
             });
             super::test_campaign::commit_workspace(&config.workspace);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -2281,7 +2281,7 @@ async fn configured_modules_are_available_to_resident_declarations_from_frozen_s
             )
             .unwrap();
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
@@ -2385,7 +2385,7 @@ async fn workspace_campaign_with(configure: impl FnOnce(&Path)) -> TestCampaign 
             );
             super::test_campaign::commit_workspace(&config.workspace);
             config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::load(
+                crate::exomonad::workspace::FrozenWorkspace::capture(
                     &config.workspace,
                     &config.run_directory.path(),
                 )
