@@ -664,7 +664,7 @@ async fn hosted_persona_handles_progress_while_commands_and_requests_are_pending
             super::test_campaign::scaffold_workspace(&config.workspace);
             super::startup_persona_acceptance_tests::configure_persona(
                 config,
-                "Persona.Spec.runtimeSpec",
+                super::startup_persona_acceptance_tests::PersonaSpec::Runtime,
                 |_, project| {
                     project.haskell.source_roots = vec![".".into(), "workspace".into()];
                     project
@@ -702,12 +702,33 @@ async fn hosted_persona_handles_progress_while_commands_and_requests_are_pending
     };
     host.run_scenario(|host| Box::pin(async move {
         let actor = host.context.actor.identity();
+        host.assert_source_workspace_installation().await;
+        let startup = host.context.forest.initial_context_observation(actor).await.unwrap();
+        assert_eq!(startup.state, exomonad_actor::InitialContextState::Published);
+        assert_eq!(startup.identity.as_ref().unwrap().spec_entry.as_deref(),
+            Some("AgentSpec.agentSpec"));
+        let seed = startup.result.as_ref().expect("the selected Persona publishes its startup seed");
+        assert_eq!(seed.sections.iter().map(|section| section.label.as_str()).collect::<Vec<_>>(),
+            ["persona memory", "runtime at arrival", "effects at arrival"]);
+        for (_, memory) in super::startup_persona_acceptance_tests::PERSONA_MEMORIES {
+            assert!(seed.sections[0].body.contains(memory), "{}", seed.sections[0].body);
+        }
         let started = host.context.config.workspace.join("command-started");
         let release = host.context.config.workspace.join("command-release");
         let effects = host.context.config.workspace.join("command-effects");
         let marker = "provider-handle-command-complete";
         host.http_input("Exercise completed calls with retained domain work.").await.unwrap();
         let root = driver.next(host, actor).await;
+        let tools = root.body["tools"].as_array().unwrap().iter()
+            .map(|tool| tool["name"].as_str().unwrap()).collect::<HashSet<_>>();
+        assert_eq!(tools, HashSet::from([
+            "bash", "cancel_command", "edit_file", "haskell", "preview_edit",
+            "read_file", "read_output", "reload", "write_file", "write_stdin",
+        ]), "the actual installed Persona tool surface must reach the provider");
+        let request_text = root.body.to_string();
+        for (_, memory) in super::startup_persona_acceptance_tests::PERSONA_MEMORIES {
+            assert!(request_text.contains(memory), "the published memory must reach the first request");
+        }
         let launch = issued_call(&root, "handle-command-launch");
         let command = format!("printf started > {}; while ! test -f {}; do sleep 0.05; done; printf '%s\\n' {} >> {}; printf '%s\\n' {}",
             shell_word(&started.to_string_lossy()), shell_word(&release.to_string_lossy()),

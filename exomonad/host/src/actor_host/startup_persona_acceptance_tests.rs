@@ -41,7 +41,7 @@ impl exomonad_actor::JevBackend for PersonaJevGate {
     }
 }
 
-const PERSONA_MEMORIES: [(&str, &str); 3] = [
+pub(super) const PERSONA_MEMORIES: [(&str, &str); 3] = [
     ("persona", "persona-memory-original"),
     (
         "human",
@@ -69,10 +69,33 @@ fn retained_location(config: &mut super::ActorHostConfig, workspace: &Path, run:
     config.root_binding_path = run.join("root-binding.json");
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PersonaSpec {
+    Companion,
+    Runtime,
+    Helper,
+}
+
+impl PersonaSpec {
+    fn facade(self) -> String {
+        let value = match self {
+            Self::Companion => "agentSpec",
+            Self::Runtime => "runtimeSpec",
+            Self::Helper => "helperSpec",
+        };
+        format!(
+            "{{-# LANGUAGE FlexibleContexts, NoMonomorphismRestriction #-}}\n\
+             module AgentSpec (agentSpec) where\n\
+             import qualified Persona.Spec as Persona\n\
+             agentSpec = Persona.{value}\n"
+        )
+    }
+}
+
 /// Author the complete fixture before its single immutable production selection.
 pub(super) fn configure_persona(
     config: &mut super::ActorHostConfig,
-    entry: &str,
+    spec: PersonaSpec,
     author: impl FnOnce(&Path, &mut crate::exomonad::ExomonadConfig),
 ) {
     let authored = config.workspace.join(".exomonad");
@@ -130,14 +153,10 @@ pub(super) fn configure_persona(
         std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
         std::fs::write(destination, source).unwrap();
     }
-    let conventional_spec = entry == "AgentSpec.agentSpec";
-    if conventional_spec {
-        std::fs::write(
-            authored.join("AgentSpec.hs"),
-            tidepool_testing::fixture_source("exomonad/examples/persona/.exomonad/AgentSpec.hs"),
-        )
-        .unwrap();
-    }
+    // Conventional discovery precedes the configured entry, including a
+    // scaffold or shared workspace's AgentSpec. Keep that winning module
+    // authoritative for the requested Persona fixture.
+    std::fs::write(authored.join("AgentSpec.hs"), spec.facade()).unwrap();
     std::fs::write(
         config.workspace.join("flake.nix"),
         include_str!("../../../../exomonad/examples/workspace/flake.nix"),
@@ -165,10 +184,8 @@ pub(super) fn configure_persona(
             "Persona.Context".into(),
             "Jev.Operators".into(),
         ];
-        if conventional_spec {
-            project.haskell.modules.insert(0, "AgentSpec".into());
-        }
-        project.haskell.spec = Some(entry.into());
+        project.haskell.modules.insert(0, "AgentSpec".into());
+        project.haskell.spec = Some("AgentSpec.agentSpec".into());
         project
             .haskell
             .flake_sources
@@ -224,7 +241,7 @@ async fn actual_persona_arrives_refreshes_and_retires_without_judgment() {
     let (entered, mut judgments) = mpsc::unbounded_channel();
     let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
         retained_location(config, &workspace, &run);
-        configure_persona(config, "AgentSpec.agentSpec", |_, _| {});
+        configure_persona(config, PersonaSpec::Companion, |_, _| {});
         config.jev = Some(Arc::new(PersonaJevGate(entered)));
     })
     .await
@@ -472,7 +489,7 @@ async fn persona_with_shared_workspace_keeps_effects_and_later_cells_usable() {
     let (provider, mut requests) = hosted_script_provider();
     let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
         super::test_campaign::scaffold_workspace(&config.workspace);
-        configure_persona(config, "AgentSpec.agentSpec", |workspace, project| {
+        configure_persona(config, PersonaSpec::Companion, |workspace, project| {
             project.haskell.source_roots = vec![".".into(), "workspace".into()];
             project
                 .haskell
@@ -579,7 +596,7 @@ async fn authored_persona_directory_reads_leave_later_cells_usable() {
     let settings = hosted_test_settings(&files, 1);
     let (provider, mut requests) = hosted_script_provider();
     let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
-        configure_persona(config, "AgentSpec.agentSpec", |workspace, _| {
+        configure_persona(config, PersonaSpec::Companion, |workspace, _| {
             let notes = workspace.join(".exomonad/state/notes");
             std::fs::create_dir_all(&notes).unwrap();
             std::fs::write(notes.join("history-seed.md"), "retained note\n").unwrap();
@@ -653,7 +670,7 @@ async fn persona_snapshot_memory_examples_preserve_versions_errors_and_context()
     let settings = hosted_test_settings(&files, 1);
     let (provider, mut requests) = hosted_script_provider();
     let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
-        configure_persona(config, "AgentSpec.agentSpec", |_, _| {});
+        configure_persona(config, PersonaSpec::Companion, |_, _| {});
     })
     .await
     .unwrap();
@@ -716,7 +733,7 @@ async fn persona_web_selection_retains_native_judgment_and_empty_control() {
     let (provider, mut requests) = hosted_script_provider();
     let (entered, mut judgments) = mpsc::unbounded_channel();
     let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
-        configure_persona(config, "Persona.Spec.agentSpec", |_, _| {});
+        configure_persona(config, PersonaSpec::Companion, |_, _| {});
         config.jev = Some(Arc::new(PersonaJevGate(entered)));
     })
     .await
@@ -825,7 +842,7 @@ async fn authored_runtime_info_reports_preparing_then_actual_publication() {
     let settings = hosted_test_settings(&files, 1);
     let (provider, mut requests) = hosted_script_provider();
     let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
-        configure_persona(config, "Persona.Spec.runtimeSpec", |_, _| {});
+        configure_persona(config, PersonaSpec::Runtime, |_, _| {});
     })
     .await
     .unwrap();
@@ -845,6 +862,8 @@ async fn authored_runtime_info_reports_preparing_then_actual_publication() {
                 .await
                 .unwrap();
             assert_eq!(retained.state, InitialContextState::Published);
+            assert_eq!(retained.identity.as_ref().unwrap().spec_entry.as_deref(),
+                Some("AgentSpec.agentSpec"));
             let seed = retained.result.as_ref().unwrap();
             assert_eq!(seed.sections.len(), 3);
             assert_eq!(seed.sections[2].label, "effects at arrival");
@@ -870,7 +889,7 @@ async fn authored_runtime_info_reports_preparing_then_actual_publication() {
                 "{at_arrival}"
             );
             assert!(
-                at_arrival.contains("Persona.Spec.runtimeSpec"),
+                at_arrival.contains("AgentSpec.agentSpec"),
                 "{at_arrival}"
             );
             assert!(
@@ -969,7 +988,7 @@ async fn runtime_info_distinguishes_absent_initializer_from_unobserved_startup()
     let settings = hosted_test_settings(&files, 1);
     let (provider, mut requests) = hosted_script_provider();
     let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
-        configure_persona(config, "Persona.Spec.helperSpec", |_, _| {});
+        configure_persona(config, PersonaSpec::Helper, |_, _| {});
     })
     .await
     .unwrap();

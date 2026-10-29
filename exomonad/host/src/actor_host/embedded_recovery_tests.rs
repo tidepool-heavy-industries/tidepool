@@ -383,7 +383,7 @@ mod process_helpers {
             let mut config = configuration(&root);
             if matches!(phase.as_str(), "persona-original" | "persona-recovered") {
                 if phase == "persona-original" {
-                    super::super::startup_persona_acceptance_tests::configure_persona(&mut config, "Persona.Spec.agentSpec", |_, _| {});
+                    super::super::startup_persona_acceptance_tests::configure_persona(&mut config, super::super::startup_persona_acceptance_tests::PersonaSpec::Companion, |_, _| {});
                 } else {
                     config.workspace_inputs = Some(crate::exomonad::workspace::FrozenWorkspace::reopen(config.run_directory.path()).unwrap());
                 }
@@ -391,7 +391,7 @@ mod process_helpers {
             }
             if phase.starts_with("coherent-") {
                 if phase == "coherent-original" {
-                    super::super::startup_persona_acceptance_tests::configure_persona(&mut config, "Persona.Spec.agentSpec", |workspace, project| {
+                    super::super::startup_persona_acceptance_tests::configure_persona(&mut config, super::super::startup_persona_acceptance_tests::PersonaSpec::Companion, |workspace, project| {
                         let authored = workspace.join(".exomonad");
                         std::fs::create_dir_all(authored.join("Project")).unwrap();
                         std::fs::create_dir_all(authored.join("Recovery")).unwrap();

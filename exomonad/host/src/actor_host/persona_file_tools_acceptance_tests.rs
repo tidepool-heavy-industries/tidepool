@@ -1,13 +1,13 @@
 //! Native file operations remain callable after a notebook typecheck refusal.
-use super::ResidentToolEndpointTestExt;
 use super::hosted_test_context::HostedTestRuntime;
 use super::test_campaign::{
-    HostedScriptSelection, actor_output_origin, hosted_script_provider, hosted_test_settings,
-    next_hosted_child_round, next_hosted_script_round, retained_committed_display_text,
-    select_hosted_script_round,
+    actor_output_origin, hosted_script_provider, hosted_test_settings, next_hosted_child_round,
+    next_hosted_script_round, retained_committed_display_text, select_hosted_script_round,
+    HostedScriptSelection,
 };
+use super::ResidentToolEndpointTestExt;
 use exomonad_tool::{ToolArguments, ToolInvocation};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 
 const DRAFT: &str = ".exomonad/RepairDraft.hs";
@@ -18,7 +18,7 @@ const FIXED: &str = "module RepairDraft where\nanswer = True\n";
 fn configure(config: &mut super::ActorHostConfig) {
     super::startup_persona_acceptance_tests::configure_persona(
         config,
-        "AgentSpec.agentSpec",
+        super::startup_persona_acceptance_tests::PersonaSpec::Companion,
         |workspace, _| {
             std::fs::write(
                 workspace.join(".exomonad/AgentSpec.hs"),

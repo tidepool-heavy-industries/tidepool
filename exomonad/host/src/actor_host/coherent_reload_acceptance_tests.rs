@@ -308,7 +308,7 @@ fn configure_workshop_inventory(
     config.jev = Some(judgments.clone());
     super::startup_persona_acceptance_tests::configure_persona(
         config,
-        "AgentSpec.agentSpec",
+        super::startup_persona_acceptance_tests::PersonaSpec::Companion,
         |workspace, project| {
             let authored = workspace.join(".exomonad");
             std::fs::create_dir_all(authored.join("Project")).unwrap();
