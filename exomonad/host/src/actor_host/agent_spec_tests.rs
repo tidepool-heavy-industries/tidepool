@@ -1381,6 +1381,12 @@ async fn provider_delivery_after_presentation(
                 assert_eq!(canonical_receipt["value"], "keptwhole");
             }
             assert!(canonical_receipt.get("afterTool").is_some());
+            let hook_entries = host.context.config.workspace.join("after-tool-entries");
+            assert_eq!(
+                std::fs::read(&hook_entries).unwrap(),
+                b"x",
+                "the completed hook effect remains committed even if its handle is refused"
+            );
             let response = super::embedded_policy::project_retained_result(&outcome, &operation)
                 .unwrap()
                 .unwrap();
@@ -1431,6 +1437,11 @@ async fn provider_delivery_after_presentation(
                     store.replay_output_operation(&operation).unwrap().unwrap(),
                     retained,
                     "inspection does not replay or replace the original operation"
+                );
+                assert_eq!(
+                    std::fs::read(&hook_entries).unwrap(),
+                    b"x",
+                    "result inspection must not execute the hook again"
                 );
                 inspection.function(
                     "delivery-status",
