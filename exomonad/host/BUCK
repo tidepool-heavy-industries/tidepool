@@ -580,6 +580,8 @@ rust_filegroup(
         "src/actor_host/fixtures/m3_recursive_grandchild_reply.hs": "exomonad/host/src/actor_host/fixtures/m3_recursive_grandchild_reply.hs",
         "src/actor_host/fixtures/m3_recursive_root.hs": "exomonad/host/src/actor_host/fixtures/m3_recursive_root.hs",
         "src/actor_host/fixtures/m3_recursive_setup.hs": "exomonad/host/src/actor_host/fixtures/m3_recursive_setup.hs",
+        "src/actor_host/fixtures/provider_handle_helper_join.hs": "exomonad/host/src/actor_host/fixtures/provider_handle_helper_join.hs",
+        "src/actor_host/fixtures/provider_handle_helper_request.hs": "exomonad/host/src/actor_host/fixtures/provider_handle_helper_request.hs",
         "src/actor_host/fixtures/recipe_assertion_coverage.hs": "exomonad/host/src/actor_host/fixtures/recipe_assertion_coverage.hs",
         "src/actor_host/fixtures/recipe_fresh_original_epoch.hs": "exomonad/host/src/actor_host/fixtures/recipe_fresh_original_epoch.hs",
         "src/actor_host/fixtures/recipe_unbound_restart.hs": "exomonad/host/src/actor_host/fixtures/recipe_unbound_restart.hs",
@@ -852,6 +854,7 @@ rust_filegroup(
         "src/actor_host/fixtures/deferred_reply_late.hs": "exomonad/host/src/actor_host/fixtures/deferred_reply_late.hs",
         "src/actor_host/fixtures/deferred_reply_sibling.hs": "exomonad/host/src/actor_host/fixtures/deferred_reply_sibling.hs",
         "src/actor_host/fixtures/deferred_reply_spawn.hs": "exomonad/host/src/actor_host/fixtures/deferred_reply_spawn.hs",
+        "src/actor_host/fixtures/final_result_command_gate.hs": "exomonad/host/src/actor_host/fixtures/final_result_command_gate.hs",
         "src/actor_host/fixtures/harness_usecase_async.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_async.hs",
         "src/actor_host/fixtures/harness_usecase_persona_accumulate_four.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_persona_accumulate_four.hs",
         "src/actor_host/fixtures/harness_usecase_persona_accumulate_one.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_persona_accumulate_one.hs",
@@ -884,6 +887,8 @@ rust_filegroup(
         "src/actor_host/fixtures/persona_shared_jev_agent_spec.hs": "exomonad/host/src/actor_host/fixtures/persona_shared_jev_agent_spec.hs",
         "src/actor_host/fixtures/persona_shared_jev_reentry_probe.hs": "exomonad/host/src/actor_host/fixtures/persona_shared_jev_reentry_probe.hs",
         "src/actor_host/fixtures/persona_snapshot_refusals.hs": "exomonad/host/src/actor_host/fixtures/persona_snapshot_refusals.hs",
+        "src/actor_host/fixtures/provider_handle_helper_join.hs": "exomonad/host/src/actor_host/fixtures/provider_handle_helper_join.hs",
+        "src/actor_host/fixtures/provider_handle_helper_request.hs": "exomonad/host/src/actor_host/fixtures/provider_handle_helper_request.hs",
         "src/actor_host/fixtures/recipe_assertion_coverage.hs": "exomonad/host/src/actor_host/fixtures/recipe_assertion_coverage.hs",
         "src/actor_host/fixtures/recipe_decision_consumer_stale_question.hs": "exomonad/host/src/actor_host/fixtures/recipe_decision_consumer_stale_question.hs",
         "src/actor_host/fixtures/recipe_fresh_original_epoch.hs": "exomonad/host/src/actor_host/fixtures/recipe_fresh_original_epoch.hs",
@@ -966,6 +971,7 @@ rust_filegroup(
         "src/actor_host/m1_eight_actor_performance.rs": "exomonad/host/src/actor_host/m1_eight_actor_performance.rs",
         "src/actor_host/m1_host_tests.rs": "exomonad/host/src/actor_host/m1_host_tests.rs",
         "src/actor_host/m1_real_host_late_output_tests.rs": "exomonad/host/src/actor_host/m1_real_host_late_output_tests.rs",
+        "src/actor_host/m1_recovered_ancestor_job.hs": "exomonad/host/src/actor_host/m1_recovered_ancestor_job.hs",
         "src/actor_host/m1_rejected_ancestor_cell.hs": "exomonad/host/src/actor_host/m1_rejected_ancestor_cell.hs",
         "src/actor_host/m1_request_reload_tests.rs": "exomonad/host/src/actor_host/m1_request_reload_tests.rs",
         "src/actor_host/m1_warm_cell_performance.rs": "exomonad/host/src/actor_host/m1_warm_cell_performance.rs",
@@ -3757,6 +3763,7 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/deferred_reply_late.hs": "src/actor_host/fixtures/deferred_reply_late.hs",
         "exomonad/host/src/actor_host/fixtures/deferred_reply_sibling.hs": "src/actor_host/fixtures/deferred_reply_sibling.hs",
         "exomonad/host/src/actor_host/fixtures/deferred_reply_spawn.hs": "src/actor_host/fixtures/deferred_reply_spawn.hs",
+        "exomonad/host/src/actor_host/fixtures/final_result_command_gate.hs": "src/actor_host/fixtures/final_result_command_gate.hs",
         "exomonad/host/src/actor_host/fixtures/harness_usecase_async.hs": "src/actor_host/fixtures/harness_usecase_async.hs",
         "exomonad/host/src/actor_host/fixtures/harness_usecase_persona_accumulate_four.hs": "src/actor_host/fixtures/harness_usecase_persona_accumulate_four.hs",
         "exomonad/host/src/actor_host/fixtures/harness_usecase_persona_accumulate_one.hs": "src/actor_host/fixtures/harness_usecase_persona_accumulate_one.hs",
@@ -3789,6 +3796,8 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/persona_shared_jev_agent_spec.hs": "src/actor_host/fixtures/persona_shared_jev_agent_spec.hs",
         "exomonad/host/src/actor_host/fixtures/persona_shared_jev_reentry_probe.hs": "src/actor_host/fixtures/persona_shared_jev_reentry_probe.hs",
         "exomonad/host/src/actor_host/fixtures/persona_snapshot_refusals.hs": "src/actor_host/fixtures/persona_snapshot_refusals.hs",
+        "exomonad/host/src/actor_host/fixtures/provider_handle_helper_join.hs": "src/actor_host/fixtures/provider_handle_helper_join.hs",
+        "exomonad/host/src/actor_host/fixtures/provider_handle_helper_request.hs": "src/actor_host/fixtures/provider_handle_helper_request.hs",
         "exomonad/host/src/actor_host/fixtures/recipe_assertion_coverage.hs": "src/actor_host/fixtures/recipe_assertion_coverage.hs",
         "exomonad/host/src/actor_host/fixtures/recipe_decision_consumer_stale_question.hs": "src/actor_host/fixtures/recipe_decision_consumer_stale_question.hs",
         "exomonad/host/src/actor_host/fixtures/recipe_fresh_original_epoch.hs": "src/actor_host/fixtures/recipe_fresh_original_epoch.hs",
@@ -3871,6 +3880,7 @@ filegroup(
         "exomonad/host/src/actor_host/m1_eight_actor_performance.rs": "src/actor_host/m1_eight_actor_performance.rs",
         "exomonad/host/src/actor_host/m1_host_tests.rs": "src/actor_host/m1_host_tests.rs",
         "exomonad/host/src/actor_host/m1_real_host_late_output_tests.rs": "src/actor_host/m1_real_host_late_output_tests.rs",
+        "exomonad/host/src/actor_host/m1_recovered_ancestor_job.hs": "src/actor_host/m1_recovered_ancestor_job.hs",
         "exomonad/host/src/actor_host/m1_rejected_ancestor_cell.hs": "src/actor_host/m1_rejected_ancestor_cell.hs",
         "exomonad/host/src/actor_host/m1_request_reload_tests.rs": "src/actor_host/m1_request_reload_tests.rs",
         "exomonad/host/src/actor_host/m1_warm_cell_performance.rs": "src/actor_host/m1_warm_cell_performance.rs",
@@ -4313,34 +4323,6 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f656d6265646465645f6c617465725f6661696c7572655f73636f70655f73657475702e6873",
     src = "src/actor_host/embedded_later_failure_scope_setup.hs",
     out = "embedded_later_failure_scope_setup.hs",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "haskell_test_fixture_7372632f6163746f725f686f73742f656d6265646465645f6e6f6d696e616c5f6a6f696e5f612e6873",
-    src = "src/actor_host/embedded_nominal_join_a.hs",
-    out = "embedded_nominal_join_a.hs",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "haskell_test_fixture_7372632f6163746f725f686f73742f656d6265646465645f6e6f6d696e616c5f6a6f696e5f622e6873",
-    src = "src/actor_host/embedded_nominal_join_b.hs",
-    out = "embedded_nominal_join_b.hs",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "haskell_test_fixture_7372632f6163746f725f686f73742f656d6265646465645f6e6f6d696e616c5f6a6f696e5f66696e616c2e6873",
-    src = "src/actor_host/embedded_nominal_join_final.hs",
-    out = "embedded_nominal_join_final.hs",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "haskell_test_fixture_7372632f6163746f725f686f73742f656d6265646465645f6e6f6d696e616c5f6a6f696e5f73657475702e6873",
-    src = "src/actor_host/embedded_nominal_join_setup.hs",
-    out = "embedded_nominal_join_setup.hs",
     visibility = ["PUBLIC"],
 )
 
@@ -4800,6 +4782,13 @@ export_file(
 )
 
 export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f66696e616c5f726573756c745f636f6d6d616e645f676174652e6873",
+    src = "src/actor_host/fixtures/final_result_command_gate.hs",
+    out = "final_result_command_gate.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f67656e6572617465645f6d6f64656c5f63686f696365732e6873",
     src = "src/actor_host/fixtures/generated_model_choices.hs",
     out = "generated_model_choices.hs",
@@ -5111,6 +5100,20 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f70726f6a6563742f576f726b2e6873",
     src = "src/actor_host/fixtures/project/Work.hs",
     out = "Work.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f70726f76696465725f68616e646c655f68656c7065725f6a6f696e2e6873",
+    src = "src/actor_host/fixtures/provider_handle_helper_join.hs",
+    out = "provider_handle_helper_join.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f70726f76696465725f68616e646c655f68656c7065725f726571756573742e6873",
+    src = "src/actor_host/fixtures/provider_handle_helper_request.hs",
+    out = "provider_handle_helper_request.hs",
     visibility = ["PUBLIC"],
 )
 
@@ -5839,6 +5842,13 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f6d315f65696768745f6163746f725f6c61756e63682e6873",
     src = "src/actor_host/m1_eight_actor_launch.hs",
     out = "m1_eight_actor_launch.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f6d315f7265636f76657265645f616e636573746f725f6a6f622e6873",
+    src = "src/actor_host/m1_recovered_ancestor_job.hs",
+    out = "m1_recovered_ancestor_job.hs",
     visibility = ["PUBLIC"],
 )
 
