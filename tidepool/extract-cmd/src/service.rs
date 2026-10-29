@@ -508,7 +508,7 @@ pub fn read_owned_compiler_service_report(owner: &Path) -> io::Result<OwnedCompi
     let private = |metadata: &std::fs::Metadata| {
         metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0
     };
-    if !owner.is_absolute() || std::fs::canonicalize(owner)? != owner {
+    if !owner.is_absolute() || std::fs::canonicalize(owner)?.as_os_str() != owner.as_os_str() {
         return Err(invalid("owned service report owner must be canonical"));
     }
     let metadata = std::fs::metadata(owner)?;
@@ -556,7 +556,7 @@ fn validate_report(r: &OwnedServiceReport, owner: &Path) -> io::Result<()> {
     };
     if r.schema != 2
         || r.kind != "owned-compiler-service"
-        || r.owner_directory != owner
+        || r.owner_directory.as_os_str() != owner.as_os_str()
         || !digest(&r.operation)
         || [&r.daemon_epoch, &r.producer, &r.endpoint]
             .into_iter()
@@ -818,6 +818,19 @@ mod tests {
         assert!(
             read_owned_compiler_service_report(owner.path()).is_err(),
             "foreign terminal must refuse"
+        );
+        r.service_terminal.as_mut().unwrap().epoch = [2; 32];
+        r.owner_directory = owner.path().join(".");
+        r.publish().unwrap();
+        assert!(
+            read_owned_compiler_service_report(owner.path()).is_err(),
+            "normalized Path equality must not admit a different owner spelling"
+        );
+        r.owner_directory = owner.path().to_owned();
+        r.publish().unwrap();
+        assert!(
+            read_owned_compiler_service_report(&owner.path().join(".")).is_err(),
+            "owner argument must itself be canonical"
         );
     }
     fn child(code: u8) -> crate::process::OwnedChild {
