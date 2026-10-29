@@ -477,6 +477,44 @@ fn issued_call(round: &Round, call: &str) -> (HostIdentity, OperationId) {
     (round.identity.clone(), round.operation(call))
 }
 
+async fn not_admitted(
+    host: &HostedTestRuntime,
+    previous: &(HostIdentity, OperationId),
+    next: &Round,
+) {
+    next.output(&previous.1.call.0);
+    let recorded = host
+        .runtime
+        .store()
+        .inspect_embedded_result(&previous.0, &previous.1)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        recorded.terminal,
+        harness::store::TerminalOutcome::Failure(_)
+    ));
+    let installation = host.context.observer.installation(next.actor).await;
+    let context = exomonad_tool::ToolInvocationContext::original(
+        embedded_harness::original_operation(&previous.0, &previous.1).unwrap(),
+    );
+    let owner = installation.policy.retained_operation(context).unwrap();
+    assert!(
+        matches!(
+            owner.finalization(),
+            exomonad_actor::HostedOperationFinalization::Settled(Ok(
+                exomonad_actor::ProviderFinalizationKind::NotAdmitted
+            ))
+        ),
+        "invalid calls must be refused before native handler admission"
+    );
+    assert!(
+        matches!(owner.reply(), Some(Err(
+        exomonad_actor::KernelInvocationFailure::Rejected { receipts, .. }
+    )) if receipts.is_empty()),
+        "a preexecution refusal must retain no handler effects"
+    );
+}
+
 fn shell_word(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
@@ -741,9 +779,14 @@ async fn hosted_persona_handles_progress_while_commands_and_requests_are_pending
             "call_id":"handle-invalid-arguments", "name":"bash", "arguments":"[]"
         })]);
         let root = driver.next(host, actor).await;
-        root.output("handle-invalid-arguments");
-        let refused = host.runtime.store().inspect_embedded_result(&bad.0, &bad.1).unwrap().unwrap();
-        assert!(matches!(refused.terminal, harness::store::TerminalOutcome::Failure(_)), "{refused:?}");
+        not_admitted(host, &bad, &root).await;
+        let unknown = issued_call(&root, "handle-unknown-function");
+        root.respond("handle-unknown-function", vec![json!({
+            "type":"function_call", "id":"unknown-function", "status":"completed",
+            "call_id":"handle-unknown-function", "name":"uninstalled_function", "arguments":"{}"
+        })]);
+        let root = driver.next(host, actor).await;
+        not_admitted(host, &unknown, &root).await;
         assert_eq!(root.output("handle-command-launch"), launch_output);
         assert_eq!(std::fs::read_to_string(&effects).unwrap(), format!("{marker}\n"));
         let good = issued_call(&root, "handle-good-after-refusal");
