@@ -2837,12 +2837,6 @@ fn seal_turn_outputs_with_validation(
     } else if publication == OriginalOutputPublication::Transaction {
         module_candidates::record_exact_context_publication_skip(fresh_products.products());
     }
-    if publication == OriginalOutputPublication::Transaction {
-        module_candidates::record_deployment_acceptance(
-            offer.selected.as_deref(),
-            &ordinary_receipt,
-        );
-    }
     Ok(Some(SealedTurnProducts {
         prepared: prepared.clone(),
         original,
@@ -4007,7 +4001,7 @@ fn compile_invocation_inner(
                     inv.include,
                     output_owner.path(),
                 )
-                .map_err(CompileAttemptError::Io)?
+                .map_err(|error| CompileAttemptError::Diagnostic(CompileError::Io(error)))?
             } else {
                 None
             };
