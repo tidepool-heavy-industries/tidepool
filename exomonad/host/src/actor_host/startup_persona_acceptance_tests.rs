@@ -3,7 +3,7 @@
 
 use super::hosted_test_context::{HostedTestRuntime, ScenarioOutcome};
 use super::test_campaign::{
-    commit_workspace, hosted_script_provider, hosted_test_settings, next_hosted_script_round,
+    hosted_script_provider, hosted_test_settings, next_hosted_script_round,
     retained_committed_display_text, COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
 };
 use exomonad_actor::{InitialContextState, JevCallFailure};
@@ -119,9 +119,7 @@ pub(super) fn configure_persona(
         ),
         (
             "Jev/Operators.hs",
-            tidepool_testing::fixture_source(
-                "exomonad/examples/workspace/.exomonad/Jev/Operators.hs",
-            ),
+            tidepool_testing::fixture_source(".exomonad/workspace/Jev/Operators.hs"),
         ),
     ];
     for (relative, source) in sources {
@@ -177,17 +175,7 @@ pub(super) fn configure_persona(
             .insert("jev-dsl".into(), vec!["core".into()]);
         author(&config.workspace, project);
     });
-    commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            &config.run_directory.path(),
-        )
-        .unwrap(),
-    );
-    crate::exomonad::source::SourceLayer::new(config.run_directory.path())
-        .ensure_active(config.workspace_inputs.as_ref().unwrap())
-        .unwrap();
+
     let memory = authored.join("state/memory");
     std::fs::create_dir_all(&memory).unwrap();
     for (name, body) in PERSONA_MEMORIES {
@@ -684,7 +672,7 @@ async fn persona_snapshot_memory_examples_preserve_versions_errors_and_context()
         for (call, source, expected) in [
             ("snapshot-context-before", "import qualified Tidepool.Agent.Context as C\nimport Control.Lens (view)\nC.InitialContextPublished _ _ _ initialMemoryReference <- C.getInitialContext\nbeforeMemoryContext <- C.getContext\nlet memoryBlockTexts context = [body | C.Text (Just reference) _ body _ <- view C.contextBlocks context, reference == initialMemoryReference]\nlet originalMemoryBlock = memoryBlockTexts beforeMemoryContext\n", None),
             ("persona-memory-edit", memory_source, Some("Written")),
-            ("file-snapshot-example", include_str!("../../../../exomonad/examples/workspace/.exomonad/checks/file-snapshot-example.hs"), Some("True")),
+            ("file-snapshot-example", include_str!("../../../../.exomonad/workspace/checks/file-snapshot-example.hs"), Some("True")),
             ("snapshot-refusals", include_str!("fixtures/persona_snapshot_refusals.hs"), Some("True")),
         ] {
             let operation = round.operation(call);

@@ -2,7 +2,7 @@
 
 use super::hosted_test_context::HostedTestRuntime;
 use super::test_campaign::{
-    commit_workspace, hosted_script_provider, hosted_test_settings, next_hosted_script_round,
+    hosted_script_provider, hosted_test_settings, next_hosted_script_round,
     select_hosted_script_round, HostedScriptSelection,
 };
 use super::*;
@@ -540,7 +540,6 @@ async fn prepared_children_execute_original_native_probe(
                 project.haskell.modules = vec!["PreparedRuntimeSpec".into()];
                 project.haskell.spec = Some("PreparedRuntimeSpec.agentSpec".into());
             });
-            commit_workspace(&config.workspace);
         },
         child_machines,
     )

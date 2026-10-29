@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 fn example_stage(name: &str) -> String {
     let example = tidepool_testing::fixture_source(
-        "exomonad/examples/workspace/.exomonad/checks/background-command-example.hs",
+        ".exomonad/workspace/checks/background-command-example.hs",
     );
     let marker = format!("-- Stage: {name}\n");
     let (_, after) = example

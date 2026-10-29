@@ -1,5 +1,7 @@
 //! Hosted acceptance executes the application entrypoint and observes its owners.
 
+use super::test_campaign::WorkspacePreparation;
+
 use super::*;
 use futures_util::FutureExt;
 use serde_json::json;
@@ -1412,11 +1414,11 @@ impl HostedTestRuntime {
 
     /// Admit command resources in the actual delegated test service, using the
     /// same run and host incarnation that own the hosted runtime.
-    pub(super) async fn start_configured_with_command_resources(
+    pub(super) async fn start_configured_with_command_resources<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
         policy: exomonad_node::command_resources::CommandResourcePolicy,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
             true,
@@ -1435,10 +1437,10 @@ impl HostedTestRuntime {
         .await
     }
 
-    pub(super) async fn start_configured(
+    pub(super) async fn start_configured<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
             true,
@@ -1458,15 +1460,18 @@ impl HostedTestRuntime {
     }
 
     /// Reopen an already admitted run without reissuing either durable journal.
-    pub(super) async fn start_existing_configured(
+    pub(super) async fn start_existing_configured<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
             false,
             settings,
-            configure,
+            |config| {
+                configure(config);
+                WorkspacePreparation::Supplied
+            },
             Some(Arc::clone(transport)),
             None,
             None,
@@ -1480,10 +1485,10 @@ impl HostedTestRuntime {
         .await
     }
 
-    async fn start_configured_with_diagnostics(
+    async fn start_configured_with_diagnostics<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
         diagnostics_root: std::path::PathBuf,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
@@ -1505,10 +1510,10 @@ impl HostedTestRuntime {
 
     /// Select the existing dedicated-machine capability with the root owner's
     /// compiled bootstrap; all construction and transfer remain runtime-owned.
-    pub(super) async fn start_configured_with_child_machines(
+    pub(super) async fn start_configured_with_child_machines<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
         child_machines: HostedChildMachines,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
@@ -1528,10 +1533,10 @@ impl HostedTestRuntime {
         .await
     }
 
-    pub(super) async fn start_with_factory(
+    pub(super) async fn start_with_factory<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         command_policy: Option<exomonad_node::command_resources::CommandResourcePolicy>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
         transport: impl FnOnce(
                 &Arc<embedded_harness::EmbeddedHarnessRuntime>,
                 &ActorHostConfig,
@@ -1557,10 +1562,10 @@ impl HostedTestRuntime {
     }
 
     /// Observe actual production assembly while readiness still waits on startup.
-    pub(super) async fn start_observing_initialization(
+    pub(super) async fn start_observing_initialization<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
         assembled: oneshot::Sender<HostedActorContext>,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
@@ -1580,10 +1585,10 @@ impl HostedTestRuntime {
         .await
     }
 
-    pub(super) async fn start_configured_with_source_layers(
+    pub(super) async fn start_configured_with_source_layers<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
         source_layers: HostSourceLayersTransform,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
@@ -1605,12 +1610,12 @@ impl HostedTestRuntime {
 
     /// Replace network transport while retaining the production Web interpreter
     /// and the exact same dependency in root and dedicated child machines.
-    pub(super) async fn start_configured_with_web(
+    pub(super) async fn start_configured_with_web<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
         web: Arc<dyn tidepool_handlers::WebTransport>,
         child_machines: HostedChildMachines,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
             true,
@@ -1629,10 +1634,10 @@ impl HostedTestRuntime {
         .await
     }
 
-    pub(super) async fn start_observing_startup_release(
+    pub(super) async fn start_observing_startup_release<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
         released: oneshot::Sender<ReleasedRootStartup>,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
@@ -1652,10 +1657,10 @@ impl HostedTestRuntime {
         .await
     }
 
-    async fn start_owned(
+    async fn start_owned<W: Into<WorkspacePreparation>>(
         admit_journals: bool,
         settings: &crate::exomonad::EmbeddedLaunchConfig,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
         transport: Option<Arc<dyn harness::engine::ResponsesTransport>>,
         transport_factory: Option<HostTransportFactory>,
         diagnostics_root_override: Option<std::path::PathBuf>,
@@ -1752,13 +1757,8 @@ impl HostedTestRuntime {
             pane_environment: BTreeMap::new(),
             jev: None,
         };
-        configure(&mut config);
-        if exomonad_worktree::GitCli::new()
-            .try_run(&config.workspace, &["rev-parse", "--git-dir"])
-            .is_ok()
-        {
-            super::test_campaign::configure_scripted_model_catalog(&mut config);
-        }
+        let preparation = configure(&mut config).into();
+        super::test_campaign::finalize_fixture_workspace(&mut config, preparation)?;
         if let Some(diagnostics) = &mut diagnostics {
             diagnostics.workspace = config.workspace.clone();
             diagnostics.run_root = config.run_directory.path().to_path_buf();
@@ -2983,6 +2983,7 @@ mod tests {
         std::fs::create_dir(&workspace).unwrap();
         let failure = match HostedTestRuntime::start_configured(&settings, &transport, |config| {
             config.workspace = workspace.clone();
+            WorkspacePreparation::Supplied
         })
         .await
         {

@@ -280,13 +280,6 @@ async fn start_with_after_tool_worker() -> TestCampaign {
                 project.haskell.modules = vec!["AgentSpec".into()];
                 project.haskell.spec = Some("AgentSpec.agentSpec".into());
             });
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await

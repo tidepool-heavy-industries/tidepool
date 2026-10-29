@@ -77,12 +77,6 @@ fn commit(workspace: &Path, message: &str) {
     ]);
 }
 
-/// Commit the authored package, so a checkout cut from the project's head
-/// carries it and can have a source layer of its own.
-fn commit_workspace(workspace: &Path) {
-    commit(workspace, "authored package");
-}
-
 #[tokio::test]
 async fn authored_helpers_publish_explicitly_and_children_keep_their_inherited_revision() {
     let campaign = TestCampaign::start_with_config(
@@ -96,14 +90,6 @@ async fn authored_helpers_publish_explicitly_and_children_keep_their_inherited_r
                 "module SessionHelpers where\nhelperAnswer :: Int\nhelperAnswer = 41\n",
             )
             .unwrap();
-            commit_workspace(&config.workspace);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await;
@@ -314,14 +300,6 @@ async fn a_child_with_stale_or_missing_checkout_tooling_uses_the_run_graph() {
         |admission| admission,
         |config| {
             write_workspace(&config.workspace, 1);
-            commit_workspace(&config.workspace);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await;
@@ -397,13 +375,6 @@ async fn a_child_without_its_own_source_cannot_republish_the_run() {
             // tree, and a checkout cut from the project's head has no `.exomonad`.
             ignore_workspace(&config.workspace);
             write_workspace(&config.workspace, 1);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await;
@@ -485,13 +456,6 @@ async fn a_reloaded_module_starts_a_fresh_notebook_and_preserves_issued_bindings
             std::fs::write(authored.join("Project/Work.hs"), work_module(1)).unwrap();
             std::fs::create_dir_all(authored.join("state/memory")).unwrap();
             std::fs::write(authored.join("state/memory/persona.md"), "retained memory").unwrap();
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await;
@@ -561,13 +525,6 @@ async fn reload_admits_a_valid_new_module_into_the_complete_graph() {
         |admission| admission,
         |config| {
             write_workspace(&config.workspace, 1);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await;
@@ -612,13 +569,6 @@ async fn a_rejected_reload_is_a_value_and_leaves_the_notebook_running() {
                 project.haskell.modules = vec!["Project.Work".into()];
             });
             std::fs::write(authored.join("Project/Work.hs"), work_module(1)).unwrap();
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await;

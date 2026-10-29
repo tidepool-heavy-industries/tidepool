@@ -2368,13 +2368,6 @@ async fn admitted_cell_late_type_error_has_no_effect_or_publication_on_retry() {
                 project.haskell.spec = Some("AgentSpec.agentSpec".into());
             });
             test_campaign::commit_workspace(&config.workspace);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
         move |runtime, config| {
             let (sender, steps) = mpsc::unbounded_channel();

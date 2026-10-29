@@ -229,14 +229,6 @@ pub(super) fn configure_shell_workspace(config: &mut ActorHostConfig) {
         project.haskell.source_roots = vec![".".into()];
         project.haskell.spec = Some("AgentSpec.agentSpec".into());
     });
-    commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            &config.run_directory.path(),
-        )
-        .unwrap(),
-    );
 }
 
 /// Install a Jev-capable notebook row with a deterministic in-process backend.
@@ -256,14 +248,6 @@ pub(super) fn configure_notebook_jev_workspace(config: &mut ActorHostConfig) {
         project.haskell.modules = vec!["AgentSpec".into()];
         project.haskell.spec = Some("AgentSpec.agentSpec".into());
     });
-    commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            &config.run_directory.path(),
-        )
-        .unwrap(),
-    );
 }
 
 pub(super) struct FixtureJev;
@@ -957,26 +941,26 @@ impl TestCampaign {
         Self::start_with_config(transform, |_| {}).await
     }
 
-    pub async fn start_with_config(
+    pub async fn start_with_config<W: Into<WorkspacePreparation>>(
         transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
     ) -> Self {
         Self::start_with_conversation(transform, configure, None).await
     }
 
     /// Install the conversation reader before admission so the root admits
     /// Reflect. The reader may return turns or a typed unavailable result.
-    pub async fn start_with_conversation(
+    pub async fn start_with_conversation<W: Into<WorkspacePreparation>>(
         transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
         conversation: Option<exomonad_actor::ConversationReader>,
     ) -> Self {
         Self::start_with_model_factory(transform, configure, conversation, None).await
     }
 
-    pub(super) async fn start_with_model_factory(
+    pub(super) async fn start_with_model_factory<W: Into<WorkspacePreparation>>(
         transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
         conversation: Option<exomonad_actor::ConversationReader>,
         model_factory: Option<Arc<dyn exomonad_actor::CellModelFactory>>,
     ) -> Self {
@@ -991,9 +975,9 @@ impl TestCampaign {
         .await
     }
 
-    async fn start_configured(
+    async fn start_configured<W: Into<WorkspacePreparation>>(
         transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut ActorHostConfig) -> W,
         root: CampaignRoot,
     ) -> Self {
         tidepool_testing::eval_harness::require_extract();
@@ -1032,8 +1016,9 @@ impl TestCampaign {
             pane_environment: BTreeMap::new(),
             jev: Some(exomonad_actor::unconfigured_jev()),
         };
-        configure(&mut config);
-        configure_scripted_model_catalog(&mut config);
+        let preparation = configure(&mut config).into();
+        finalize_fixture_workspace(&mut config, preparation)
+            .expect("finalize campaign fixture before admission");
         let super::model_free::ModelFreeSession {
             session_root,
             host_incarnation,
@@ -1737,31 +1722,66 @@ fn scaffolded_lock_stays_editable_when_declared_source_is_read_only() {
     );
 }
 
-/// Select ordinary scripted fixtures once; supplied frozen inputs stay authoritative.
-pub(super) fn configure_scripted_model_catalog(config: &mut ActorHostConfig) {
+/// Who owns the selected test workspace. Normal callbacks author files and
+/// return `()`; explicit catalogs and retained/refusal inputs name their owner.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum WorkspacePreparation {
+    FreshScripted,
+    Authored,
+    Supplied,
+}
+
+impl From<()> for WorkspacePreparation {
+    fn from(_: ()) -> Self {
+        Self::FreshScripted
+    }
+}
+
+/// Finalize fresh authored inputs once, after every fixture setting is selected.
+/// Supplied evidence is neither rewritten nor recaptured.
+pub(super) fn finalize_fixture_workspace(
+    config: &mut ActorHostConfig,
+    preparation: WorkspacePreparation,
+) -> Result<(), String> {
+    if matches!(preparation, WorkspacePreparation::Supplied) {
+        return Ok(());
+    }
     if config.workspace_inputs.is_some() {
-        return;
+        return Err("fresh fixture captured workspace_inputs before finalization; author files in the callback, or explicitly select WorkspacePreparation::Supplied for retained/refusal evidence".into());
     }
     let authored = config.workspace.join(".exomonad");
-    if !authored.join("config.toml").exists() {
-        crate::exomonad::write_fixture_project_config(&authored, config.model.value(), |project| {
+    if matches!(preparation, WorkspacePreparation::FreshScripted) {
+        if !authored.join("config.toml").exists() {
+            crate::exomonad::write_fixture_project_config(
+                &authored,
+                config.model.value(),
+                |project| {
+                    project.defaults.model = config.model.clone();
+                    project.defaults.reasoning = config.reasoning;
+                },
+            );
+        }
+        let text = std::fs::read_to_string(authored.join("config.toml"))
+            .map_err(|error| format!("read authored fixture configuration: {error}"))?;
+        let project: crate::exomonad::ExomonadConfig = toml::from_str(&text)
+            .map_err(|error| format!("parse authored fixture configuration: {error}"))?;
+        if project.inference.is_some() {
+            return Err("fresh scripted fixture already authored an inference catalog; leave derivation to finalization, or explicitly select WorkspacePreparation::Authored to test that catalog".into());
+        }
+        crate::exomonad::edit_fixture_project_config(&authored, |project| {
             project.launch.embedded = config.embedded.clone();
-            project.defaults.model = config.model.clone();
-            project.defaults.reasoning = config.reasoning;
+            crate::exomonad::author_scripted_model_catalog(project);
         });
     }
-    crate::exomonad::edit_fixture_project_config(
-        &authored,
-        crate::exomonad::author_scripted_model_catalog,
-    );
     commit_workspace(&config.workspace);
     config.workspace_inputs = Some(
         crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
             &config.run_directory.path(),
         )
-        .expect("freeze the scripted model catalog before root admission"),
+        .map_err(|error| format!("freeze final fixture workspace: {error}"))?,
     );
+    Ok(())
 }
 
 #[test]
@@ -1799,7 +1819,14 @@ fn scripted_catalog_creation_carries_host_settings_into_frozen_inputs() {
             pane_environment: BTreeMap::new(),
             jev: None,
         };
-        configure_scripted_model_catalog(&mut config);
+        crate::exomonad::write_fixture_project_config(
+            &config.workspace.join(".exomonad"),
+            "test-model",
+            |_| {},
+        );
+        // Existing authored configuration must acquire the final host credential
+        // before the owner issues immutable inputs.
+        finalize_fixture_workspace(&mut config, WorkspacePreparation::FreshScripted).unwrap();
         let frozen = config.workspace_inputs.as_ref().unwrap();
         let catalog = frozen.model_catalog.as_ref().unwrap();
         let provider = &catalog.providers[&catalog.models[&catalog.primary].provider];
@@ -1827,7 +1854,12 @@ fn scripted_catalog_creation_carries_host_settings_into_frozen_inputs() {
         let identity = frozen.identity().to_owned();
         let path = repository.path().join(".exomonad/config.toml");
         let bytes = std::fs::read(&path).unwrap();
-        configure_scripted_model_catalog(&mut config);
+        assert!(
+            finalize_fixture_workspace(&mut config, WorkspacePreparation::FreshScripted)
+                .unwrap_err()
+                .contains("captured workspace_inputs before finalization")
+        );
+        finalize_fixture_workspace(&mut config, WorkspacePreparation::Supplied).unwrap();
         assert_eq!(
             config.workspace_inputs.as_ref().unwrap().identity(),
             identity
@@ -1882,14 +1914,9 @@ fn prepared_scaffold_captures_the_final_catalog_once() {
             exomonad_actor::Backend::OpenAIPlan,
             "first-configured-model",
         );
-        crate::exomonad::author_scripted_model_catalog(project);
     });
-    commit_workspace(&config.workspace);
-    let first = crate::exomonad::workspace::FrozenWorkspace::capture(
-        &config.workspace,
-        config.run_directory.path(),
-    )
-    .unwrap();
+    finalize_fixture_workspace(&mut config, WorkspacePreparation::FreshScripted).unwrap();
+    let first = config.workspace_inputs.as_ref().unwrap().clone();
     let catalog = first.model_catalog.as_ref().unwrap();
     assert_eq!(
         catalog.models[&catalog.primary].model.value(),
@@ -1922,7 +1949,46 @@ fn prepared_scaffold_captures_the_final_catalog_once() {
         serde_json::to_value(&reopened.model_catalog).unwrap(),
         serde_json::to_value(&first.model_catalog).unwrap()
     );
-    assert_eq!(std::fs::read(manifest).unwrap(), issued);
+    assert_eq!(std::fs::read(&manifest).unwrap(), issued);
+    finalize_fixture_workspace(&mut config, WorkspacePreparation::Supplied).unwrap();
+    assert_eq!(
+        config.workspace_inputs.as_ref().unwrap().identity(),
+        first.identity()
+    );
+    assert_eq!(std::fs::read(&manifest).unwrap(), issued);
+
+    // A separately authored catalog is an explicit selection. Scripted setup
+    // refuses it without rewriting it; authored setup freezes those exact bytes.
+    let authored_run = tempfile::tempdir().unwrap();
+    config.run_directory =
+        tidepool_atomic_write::DirectoryAnchor::open_existing(authored_run.path()).unwrap();
+    config.workspace_inputs = None;
+    let path = authored.join("config.toml");
+    let authored_bytes = std::fs::read(&path).unwrap();
+    let refusal =
+        finalize_fixture_workspace(&mut config, WorkspacePreparation::FreshScripted).unwrap_err();
+    assert!(
+        refusal.contains("already authored an inference catalog"),
+        "{refusal}"
+    );
+    assert!(config.workspace_inputs.is_none());
+    assert!(!authored_run
+        .path()
+        .join("workspace/selection.json")
+        .exists());
+    assert_eq!(std::fs::read(&path).unwrap(), authored_bytes);
+    finalize_fixture_workspace(&mut config, WorkspacePreparation::Authored).unwrap();
+    let selected = config.workspace_inputs.as_ref().unwrap();
+    let catalog = selected.model_catalog.as_ref().unwrap();
+    assert_eq!(
+        catalog.models[&catalog.primary].model.value(),
+        "later-model"
+    );
+    assert_eq!(
+        catalog.providers["scripted"].credential_file.as_ref(),
+        Some(&credential)
+    );
+    assert_eq!(std::fs::read(path).unwrap(), authored_bytes);
 }
 
 /// The Jev surface is pinned source, not Tidepool library: a run reaches it
@@ -1951,14 +2017,6 @@ pub(super) fn pinned_jev_workspace_with(
             .insert("jev-dsl".into(), vec!["core".into()]);
         configure(project);
     });
-    commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            &config.run_directory.path(),
-        )
-        .expect("resolve the pinned Haskell source"),
-    );
 }
 
 fn require_live_compiler_observation(observation: &Value, expected: &Value) {

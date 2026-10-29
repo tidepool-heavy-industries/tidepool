@@ -8,13 +8,13 @@ use harness::{
     item::Item,
     transport::{PreparedProviderRequest, ResponsesRequest, ResponsesTurn, TransportError},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
         atomic::{AtomicUsize, Ordering},
+        Arc,
     },
 };
 
@@ -294,13 +294,11 @@ impl Process {
         .expect("owned subprocess did not settle")
     }
     async fn stop(&mut self) {
-        assert!(
-            Command::new("kill")
-                .args(["-TERM", &self.0.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(Command::new("kill")
+            .args(["-TERM", &self.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
         assert!(self.wait().await.success());
     }
     async fn crash(&mut self) {
@@ -541,7 +539,7 @@ impl Fixture {
                 .unwrap();
             file.write_all(text.as_bytes()).unwrap();
         }
-        write_fixture_project_config(&authored, "test-model", |project| {
+        write_scripted_fixture_project_config(&authored, "test-model", |project| {
             project.launch.embedded = Some(settings);
             project.launch.systemd_slice = SLICE.to_owned().try_into().unwrap();
             project.haskell.source_roots = vec![PathBuf::from(".")];
@@ -1072,11 +1070,9 @@ async fn outer_host_stop_and_crash_restore_accepted_source_and_selected_account_
     )
     .await;
     let retained = fixture.store().claims_for_operation(&original).unwrap();
-    assert!(
-        retained
-            .iter()
-            .all(|claim| claim.state == harness::store::ClaimState::Settled)
-    );
+    assert!(retained
+        .iter()
+        .all(|claim| claim.state == harness::store::ClaimState::Settled));
     let retained_output = fixture
         .store()
         .replay_tool_output_operation(&original)
@@ -1309,22 +1305,18 @@ async fn outer_host_uncertain_initializer_refuses_before_successor_without_repla
         std::fs::read_to_string(fixture.workspace().join("initializer-count.txt")).unwrap(),
         "x"
     );
-    assert!(
-        !evidence(
-            fixture.root(),
-            "refusal-uncertain-initializer",
-            "assembled.json"
-        )
-        .exists()
-    );
-    assert!(
-        !evidence(
-            fixture.root(),
-            "refusal-uncertain-initializer",
-            "request-0.json"
-        )
-        .exists()
-    );
+    assert!(!evidence(
+        fixture.root(),
+        "refusal-uncertain-initializer",
+        "assembled.json"
+    )
+    .exists());
+    assert!(!evidence(
+        fixture.root(),
+        "refusal-uncertain-initializer",
+        "request-0.json"
+    )
+    .exists());
 }
 
 #[tokio::test]
@@ -1425,13 +1417,11 @@ async fn outer_host_pending_effect_after_crash_remains_blocked_without_replay() 
     let retained = fixture.store().claims_for_operation(&original).unwrap();
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].state, harness::store::ClaimState::Pending);
-    assert!(
-        fixture
-            .store()
-            .replay_tool_output_operation(&original)
-            .unwrap()
-            .is_none()
-    );
+    assert!(fixture
+        .store()
+        .replay_tool_output_operation(&original)
+        .unwrap()
+        .is_none());
     assert!(!evidence(fixture.root(), "uncertain-restored", "request-0.json").exists());
     assert_eq!(
         std::fs::read_to_string(fixture.workspace().join("effect-count.txt")).unwrap(),

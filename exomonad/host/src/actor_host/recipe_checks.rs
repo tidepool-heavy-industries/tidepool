@@ -1175,12 +1175,9 @@ mod tests {
     fn recipe_preparation_uses_one_runtime_source_transaction() {
         use super::*;
         let workspace = tempfile::tempdir().unwrap();
-        crate::exomonad::workspace::copy_authored(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../exomonad/examples/workspace"),
-            workspace.path(),
-        )
-        .unwrap();
+        crate::actor_host::test_campaign::scaffold_workspace(workspace.path());
         let authored = workspace.path().join(".exomonad");
+        std::fs::create_dir_all(authored.join("Project")).unwrap();
         std::fs::write(
             authored.join("Project/EpochStartupChecks.hs"),
             include_str!("fixtures/recipe_fresh_original_epoch.hs"),
@@ -1213,12 +1210,9 @@ mod tests {
         use super::*;
 
         let workspace = tempfile::tempdir().unwrap();
-        crate::exomonad::workspace::copy_authored(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../exomonad/examples/workspace"),
-            workspace.path(),
-        )
-        .unwrap();
+        crate::actor_host::test_campaign::scaffold_workspace(workspace.path());
         let authored = workspace.path().join(".exomonad");
+        std::fs::create_dir_all(authored.join("Project")).unwrap();
         std::fs::write(
             authored.join("Project/EpochStartupChecks.hs"),
             include_str!("fixtures/recipe_fresh_original_epoch.hs"),
@@ -1246,12 +1240,9 @@ mod tests {
         use harness::store::actor_output::ActorOutputOrigin;
 
         let workspace = tempfile::tempdir().unwrap();
-        crate::exomonad::workspace::copy_authored(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../exomonad/examples/workspace"),
-            workspace.path(),
-        )
-        .unwrap();
+        crate::actor_host::test_campaign::scaffold_workspace(workspace.path());
         let authored = workspace.path().join(".exomonad");
+        std::fs::create_dir_all(authored.join("Project")).unwrap();
         std::fs::write(
             authored.join("Project/RecipeBoundaryChecks.hs"),
             include_str!("fixtures/recipe_unbound_restart.hs"),

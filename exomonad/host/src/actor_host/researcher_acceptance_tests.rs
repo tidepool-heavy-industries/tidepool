@@ -2,7 +2,7 @@
 //! installed Sync handlers, Web normalization and typed request settlement.
 use super::hosted_test_context::{HostedChildMachines, HostedTestRuntime};
 use super::test_campaign::{
-    commit_workspace, hosted_script_provider, hosted_test_settings, next_hosted_child_round,
+    hosted_script_provider, hosted_test_settings, next_hosted_child_round,
     next_hosted_script_round, select_hosted_script_round, HostedScriptRound, HostedScriptSelection,
 };
 use super::ResidentToolEndpointTestExt;
@@ -46,9 +46,7 @@ fn configure_research(config: &mut super::ActorHostConfig, script: ResearchScrip
     std::fs::create_dir_all(authored.join("Project")).unwrap();
     std::fs::write(
         authored.join("Project/Researcher.hs"),
-        tidepool_testing::fixture_source(
-            "exomonad/examples/workspace/.exomonad/Project/Researcher.hs",
-        ),
+        tidepool_testing::fixture_source(".exomonad/workspace/Project/Researcher.hs"),
     )
     .unwrap();
     std::fs::write(
@@ -82,14 +80,6 @@ fn configure_research(config: &mut super::ActorHostConfig, script: ResearchScrip
         }
         project.haskell.spec = Some("AgentSpec.agentSpec".into());
     });
-    commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            config.run_directory.path(),
-        )
-        .unwrap(),
-    );
 }
 
 fn reply_properties(round: &HostedScriptRound) -> Vec<String> {
@@ -142,7 +132,7 @@ async fn research_history(child_machines: HostedChildMachines, script: ResearchS
         assert!(web.0.lock().unwrap().is_empty(), "preflight invokes no Web handlers");
         let tutorial = initial.operation("researcher-tutorial");
         initial.call("researcher-tutorial", &match script {
-            ResearchScript::Tutorial => tidepool_testing::fixture_source("exomonad/examples/workspace/.exomonad/checks/researcher-two-replies.hs"),
+            ResearchScript::Tutorial => tidepool_testing::fixture_source(".exomonad/workspace/checks/researcher-two-replies.hs"),
             ResearchScript::RefusalControls => tidepool_testing::fixture_source("exomonad/host/src/actor_host/fixtures/researcher_controlled_request.hs"),
         });
         let first = host.while_operation_succeeds(&tutorial,

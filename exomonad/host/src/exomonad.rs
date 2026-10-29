@@ -550,8 +550,20 @@ pub(crate) fn write_fixture_project_config(
         prompts: workspace::PromptConfig::default(),
     };
     configure(&mut config);
-    author_scripted_model_catalog(&mut config);
     write_fixture_config(authored, &config);
+}
+
+/// A catalog-only fixture explicitly selects its scripted provider before capture.
+#[cfg(test)]
+pub(crate) fn write_scripted_fixture_project_config(
+    authored: &Path,
+    model: &str,
+    configure: impl FnOnce(&mut ExomonadConfig),
+) {
+    write_fixture_project_config(authored, model, |project| {
+        configure(project);
+        author_scripted_model_catalog(project);
+    });
 }
 
 #[cfg(test)]
@@ -3167,7 +3179,7 @@ mod tests {
         let credential = files.path().join("chatgpt-auth.json");
         std::fs::write(&credential, "{}").unwrap();
         let authored = files.path().join(".exomonad");
-        write_fixture_project_config(&authored, "test-model", |project| {
+        write_scripted_fixture_project_config(&authored, "test-model", |project| {
             let mut embedded: EmbeddedLaunchConfig =
                 toml::from_str("listen='127.0.0.1:0'\ncompaction_input_tokens=2_048").unwrap();
             embedded.credential_file = credential.clone();
@@ -3196,7 +3208,7 @@ mod tests {
     #[test]
     fn scripted_catalog_without_embedded_provider_uses_explicit_unread_environment_reference() {
         let files = tempfile::tempdir().unwrap();
-        write_fixture_project_config(files.path(), "test-model", |_| {});
+        write_scripted_fixture_project_config(files.path(), "test-model", |_| {});
         let config: ExomonadConfig =
             toml::from_str(&std::fs::read_to_string(files.path().join("config.toml")).unwrap())
                 .unwrap();
@@ -3477,7 +3489,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let authored = root.path().join(".exomonad");
             let expected = Model::for_backend(backend, model);
-            write_fixture_project_config(&authored, "constructor-default", |project| {
+            write_scripted_fixture_project_config(&authored, "constructor-default", |project| {
                 project.defaults.model = expected.clone();
                 project.defaults.reasoning = reasoning;
                 project.models.insert("custom".into(), expected.clone());
@@ -3508,7 +3520,7 @@ mod tests {
         let expected_json = serde_json::to_value(&expected).unwrap();
         let root = tempfile::tempdir().unwrap();
         let authored = root.path().join(".exomonad");
-        write_fixture_project_config(&authored, "constructor-default", |project| {
+        write_scripted_fixture_project_config(&authored, "constructor-default", |project| {
             project.defaults = explicit.defaults;
             project.inference = Some(expected);
         });

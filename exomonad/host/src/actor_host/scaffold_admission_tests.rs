@@ -1,7 +1,6 @@
 use super::command_test_support::{backend_request, TestCommands};
 use super::test_campaign::{
-    commit_workspace, committed_display_text, dispatch_haskell_script, dispatch_structured_tool,
-    TestCampaign,
+    committed_display_text, dispatch_haskell_script, dispatch_structured_tool, TestCampaign,
 };
 use exomonad_tool::{ActorEffectKey, HostedTool, ToolImplementation, ToolScheduling};
 use futures_util::FutureExt;
@@ -23,14 +22,6 @@ fn scaffold_files(config: &super::ActorHostConfig) {
 
 pub(super) fn scaffold(config: &mut super::ActorHostConfig) {
     scaffold_files(config);
-    commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            &config.run_directory.path(),
-        )
-        .expect("the freshly scaffolded project's inputs must freeze"),
-    );
 }
 
 pub(super) fn prepared_scaffold(config: &mut super::ActorHostConfig) {
@@ -67,7 +58,6 @@ pub(super) fn prepared_scaffold(config: &mut super::ActorHostConfig) {
             "the hosted transport must resolve an inference catalog"
         );
     });
-    commit_workspace(&config.workspace);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -8,7 +8,7 @@
 
 use super::hosted_test_context::HostedTestRuntime;
 use super::test_campaign::{
-    commit_workspace, hosted_script_provider, hosted_test_settings, next_hosted_script_round,
+    hosted_script_provider, hosted_test_settings, next_hosted_script_round,
     prepare_performance_traces, record_phase, select_hosted_script_round,
     transcript_tool_operation, HostedScriptRound, HostedScriptSelection,
     COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
@@ -527,7 +527,6 @@ async fn three_actor_capture(concurrent: bool) {
                 exomonad_actor::OpenAIReasoning::OpenAILow,
             );
         });
-        commit_workspace(&config.workspace);
     })
     .await
     .expect("prepare and start through the production frozen workspace owner");

@@ -1557,7 +1557,7 @@ mod tests {
         )
         .unwrap();
         let canonical_module = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../exomonad/examples/workspace/.exomonad/Exomonad/Contrib/Types.hs");
+            .join("../../.exomonad/workspace/Exomonad/Contrib/Types.hs");
         std::fs::copy(&canonical_module, contrib.join("Types.hs")).unwrap();
 
         let selected = FrozenWorkspace::capture(project.path(), run.path()).unwrap();

@@ -2,10 +2,10 @@
 
 use super::hosted_test_context::HostedTestRuntime;
 use super::test_campaign::{
-    actor_output_origin, commit_workspace, hosted_script_provider_with_envelopes,
-    hosted_test_settings, next_hosted_script_round, require_ghc_compile_rejection,
-    retained_committed_display_text, retained_replied_display_text, transcript_tool_operation,
-    HostedScriptRound, COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
+    actor_output_origin, hosted_script_provider_with_envelopes, hosted_test_settings,
+    next_hosted_script_round, require_ghc_compile_rejection, retained_committed_display_text,
+    retained_replied_display_text, transcript_tool_operation, HostedScriptRound,
+    COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
 };
 use super::*;
 use harness::embedding::HostIdentity;
@@ -500,7 +500,6 @@ fn prepared_default_sol_workspace(config: &mut ActorHostConfig) {
         project.defaults.reasoning =
             exomonad_actor::Reasoning::OpenAIReasoning(exomonad_actor::OpenAIReasoning::OpenAILow);
     });
-    commit_workspace(&config.workspace);
 }
 
 #[tokio::test]
@@ -834,6 +833,7 @@ async fn production_review_tool_retains_request_scope_and_fresh_consumer() {
     let mut authored = Vec::new();
     let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
         prepared_default_sol_workspace(config);
+        super::test_campaign::commit_workspace(&config.workspace);
         let git = exomonad_worktree::GitCli::new();
         authored.push(
             git.try_read(&config.workspace, &["rev-parse", "HEAD"])
@@ -843,7 +843,7 @@ async fn production_review_tool_retains_request_scope_and_fresh_consumer() {
         );
         for body in ["original review\n", "revised review\n"] {
             std::fs::write(config.workspace.join("review-fixture.txt"), body).unwrap();
-            commit_workspace(&config.workspace);
+            super::test_campaign::commit_workspace(&config.workspace);
             authored.push(
                 git.try_read(&config.workspace, &["rev-parse", "HEAD"])
                     .unwrap()

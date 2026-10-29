@@ -418,7 +418,7 @@ fn driver_sources_use_run_captured_libraries() {
     let project = tempfile::tempdir().unwrap();
     let run = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(project.path().join(".exomonad")).unwrap();
-    crate::exomonad::write_fixture_project_config(
+    crate::exomonad::write_scripted_fixture_project_config(
         &project.path().join(".exomonad"),
         "gpt-6-sol",
         |_| {},
@@ -471,7 +471,7 @@ fn driver_sources_keep_policy_private_and_preserve_explicit_public_modules() {
     )
     .unwrap();
     for expose_policy in [false, true] {
-        crate::exomonad::write_fixture_project_config(&authored, "test-model", |config| {
+        crate::exomonad::write_scripted_fixture_project_config(&authored, "test-model", |config| {
             config.haskell.source_roots = vec![".".into()];
             config.haskell.modules = vec!["Project.BootstrapWitness".into()];
             if expose_policy {
@@ -527,6 +527,10 @@ fn runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec
             "exomonad/host/src/actor_host/fixtures/configured_bootstrap_spec.hs",
         ),
     );
+    crate::exomonad::edit_fixture_project_config(
+        &project.path().join(".exomonad"),
+        crate::exomonad::author_scripted_model_catalog,
+    );
     let valid =
         crate::exomonad::workspace::FrozenWorkspace::capture(project.path(), valid_run.path())
             .unwrap();
@@ -541,6 +545,10 @@ fn runtime_driver_excludes_workspace_but_check_and_init_validate_configured_spec
         &tidepool_testing::fixture_source(
             "exomonad/host/src/actor_host/fixtures/invalid_configured_bootstrap_spec.hs",
         ),
+    );
+    crate::exomonad::edit_fixture_project_config(
+        &project.path().join(".exomonad"),
+        crate::exomonad::author_scripted_model_catalog,
     );
     let invalid =
         crate::exomonad::workspace::FrozenWorkspace::capture(project.path(), invalid_run.path())
@@ -602,13 +610,6 @@ async fn direct_runtime_launch_refuses_invalid_configured_spec_before_ready() {
     let configure = |config: &mut ActorHostConfig, spec: &str| {
         write_bootstrap_workspace(&config.workspace, spec);
         test_campaign::commit_workspace(&config.workspace);
-        config.workspace_inputs = Some(
-            crate::exomonad::workspace::FrozenWorkspace::capture(
-                &config.workspace,
-                &config.run_directory.path(),
-            )
-            .unwrap(),
-        );
     };
     let valid =
         hosted_test_context::HostedTestRuntime::start_configured(&settings, &provider, |config| {
@@ -1267,7 +1268,7 @@ fn actor_recovery_records_the_published_source_revision() {
     let run = tempfile::tempdir().unwrap();
     let authored = project.path().join(".exomonad/Project");
     std::fs::create_dir_all(&authored).unwrap();
-    crate::exomonad::write_fixture_project_config(
+    crate::exomonad::write_scripted_fixture_project_config(
         &project.path().join(".exomonad"),
         "gpt-6-sol",
         |project| {

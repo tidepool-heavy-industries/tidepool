@@ -7,8 +7,8 @@ use super::operation_identity_oracle::{
     line_carries_execution, physical_key, same_request,
 };
 use super::test_campaign::{
-    actor_output_origin, commit_workspace, hosted_script_provider, hosted_test_settings,
-    next_hosted_script_round, prepare_performance_traces, record_phase,
+    actor_output_origin, hosted_script_provider, hosted_test_settings, next_hosted_script_round,
+    prepare_performance_traces, record_phase,
 };
 use harness::model::{AgentPath, OperationId};
 use serde_json::{json, Value};
@@ -497,7 +497,6 @@ async fn prepared_actor_entry_late_binding_and_warm_repeat_observe_actual_work()
             ),
         )
         .unwrap();
-        commit_workspace(&config.workspace);
     })
     .await
     .expect("the shipped preparation and InitialTools owner publishes its originals");

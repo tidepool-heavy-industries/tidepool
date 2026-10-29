@@ -150,14 +150,8 @@ async fn check_frozen_static_model_selection(
                 "exomonad/host/src/actor_host/fixtures/generated_model_choices.hs",
             );
             std::fs::write(authored.join("GeneratedModelChecks.hs"), fixture).unwrap();
-            super::test_campaign::commit_workspace(&config.workspace);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
+
+            super::test_campaign::WorkspacePreparation::Authored
         },
     )
     .await;
@@ -969,14 +963,6 @@ async fn record_actor_launch_publishes_and_routes_child_reply() {
                 ),
             )
             .unwrap();
-            super::test_campaign::commit_workspace(&config.workspace);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await;
@@ -1509,14 +1495,6 @@ async fn published_introspection_example_returns_structured_declaration() {
                 project.haskell.source_roots = vec![".".into()];
                 project.haskell.modules = vec!["IntrospectionFrontDoor".into()];
             });
-            super::test_campaign::commit_workspace(&config.workspace);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await;
@@ -2280,14 +2258,13 @@ async fn configured_modules_are_available_to_resident_declarations_from_frozen_s
                 ),
             )
             .unwrap();
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
+            super::test_campaign::finalize_fixture_workspace(
+                config,
+                super::test_campaign::WorkspacePreparation::FreshScripted,
+            )
+            .unwrap();
             std::fs::write(authored.join("Project/Work.hs"), "invalid edited source").unwrap();
+            super::test_campaign::WorkspacePreparation::Supplied
         },
     )
     .await;
@@ -2379,18 +2356,6 @@ async fn workspace_campaign_with(configure: impl FnOnce(&Path)) -> TestCampaign 
                 project.models.clear();
             });
             configure(&authored);
-            crate::exomonad::edit_fixture_project_config(
-                &authored,
-                crate::exomonad::author_scripted_model_catalog,
-            );
-            super::test_campaign::commit_workspace(&config.workspace);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
         // The model-free fixture has no provider conversation to read.
         Some(Arc::new(|_, _| {

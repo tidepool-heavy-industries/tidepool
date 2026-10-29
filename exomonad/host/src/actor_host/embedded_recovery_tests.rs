@@ -407,6 +407,13 @@ fn production_recovery_process() {
             }
             config.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
         }
+        if matches!(phase.as_str(), "persona-original" | "coherent-original") {
+            super::test_campaign::finalize_fixture_workspace(
+                &mut config, super::test_campaign::WorkspacePreparation::FreshScripted,
+            ).unwrap();
+            crate::exomonad::source::SourceLayer::new(config.run_directory.path())
+                .ensure_active(config.workspace_inputs.as_ref().unwrap()).unwrap();
+        }
         let lease = HostIncarnationLease::claim(&config.run_directory).unwrap();
         let (ready, mut incoming) = mpsc::unbounded_channel();
         let transport: Arc<dyn harness::engine::ResponsesTransport> = Arc::new(RecoveryTransport {

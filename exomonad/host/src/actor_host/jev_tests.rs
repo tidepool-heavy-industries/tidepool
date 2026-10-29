@@ -196,14 +196,6 @@ pub(super) fn selected_shell_workspace(config: &mut ActorHostConfig) {
             .flake_sources
             .insert("jev-dsl".into(), vec!["core".into()]);
     });
-    super::test_campaign::commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            &config.run_directory.path(),
-        )
-        .expect("resolve the selected-shell template"),
-    );
 }
 
 #[tokio::test]
@@ -939,14 +931,6 @@ fn pinned_jev_agent_spec_workspace(config: &mut ActorHostConfig) {
     std::fs::write(authored.join("AgentSpec.hs"), AGENT_SPEC_JEV_SPEC_MODULE).unwrap();
     // `nix flake archive` reads only tracked files, and a child worktree
     // admission refuses a dirty source repository.
-    super::test_campaign::commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            &config.run_directory.path(),
-        )
-        .expect("resolve the combined pinned + authored Haskell source"),
-    );
 }
 
 async fn probe_topic(policy: &dyn exomonad_actor::ResidentToolEndpoint, topic: &str) -> String {
@@ -1182,14 +1166,6 @@ fn pinned_watchdog_workspace(config: &mut ActorHostConfig) {
     std::fs::write(authored.join("AgentSpec.hs"), WATCHDOG_SPEC_MODULE).unwrap();
     // `nix flake archive` reads only tracked files, and a child worktree
     // admission refuses a dirty source repository.
-    super::test_campaign::commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            &config.run_directory.path(),
-        )
-        .expect("resolve the combined pinned + authored Haskell source"),
-    );
 }
 
 fn watchdog_child_script(label: &str) -> String {

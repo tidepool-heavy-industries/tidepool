@@ -1,7 +1,7 @@
 //! Retained installed tools and their after-tool slot survive a live spec reload.
 
 use super::hosted_test_context::{HostedActorContext, HostedTestRuntime, ObservedInstallation};
-use super::test_campaign::{commit_workspace, dispatch_structured_tool, TestCampaign};
+use super::test_campaign::{dispatch_structured_tool, TestCampaign};
 use super::test_campaign::{
     hosted_script_provider, hosted_test_settings, next_hosted_script_round,
     COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
@@ -61,14 +61,6 @@ fn configure_supplied_spec(config: &mut super::ActorHostConfig) {
         project.haskell.spec = Some("AgentSpec.agentSpec".into());
         project.launch.embedded = config.embedded.clone();
     });
-    commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            &config.run_directory.path(),
-        )
-        .unwrap(),
-    );
 }
 
 async fn supplied_children(context: &HostedActorContext) -> Vec<ObservedInstallation> {
@@ -973,14 +965,6 @@ async fn issued_tool_snapshot_keeps_old_handler_after_spec_reload() {
                     project.haskell.modules = vec!["Project.Tools".into(), "AgentSpec".into()];
                     project.haskell.spec = Some("AgentSpec.agentSpec".into());
                 },
-            );
-            commit_workspace(&config.workspace);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
             );
         },
     )

@@ -32,13 +32,6 @@ async fn frozen_tools_dispatch_raw_and_structured_inputs_without_workbench_bindi
                     vec!["Project.Tools".into(), "ToolDispatchFixture".into()];
                 project.haskell.spec = Some("Project.Tools.agentSpec".into());
             });
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await;
@@ -232,13 +225,6 @@ async fn oversized_presented_results_preserve_semantics_and_effects_across_sync_
                 project.haskell.modules = vec!["AgentSpec".into()];
                 project.haskell.spec = Some("AgentSpec.agentSpec".into());
             });
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await;

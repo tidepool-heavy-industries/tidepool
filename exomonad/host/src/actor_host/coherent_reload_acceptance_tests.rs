@@ -362,6 +362,9 @@ fn configure_workshop_inventory(
             }
         },
     );
+}
+
+fn assert_workshop_sources(config: &super::ActorHostConfig) {
     let selected = config.workspace_inputs.as_ref().unwrap();
     assert!(selected
         .modules
@@ -408,6 +411,7 @@ async fn coherent_reload_replaces_the_notebook_and_prompts_without_rewriting_iss
     )
     .await
     .unwrap();
+    assert_workshop_sources(&host.context.config);
     host.run_scenario(|host| {
         Box::pin(async move {
             let _release_observation_on_failure = ReleaseReloadGate(observe_gate.clone());
@@ -896,6 +900,7 @@ async fn reload_supersession_history(
     )
     .await
     .unwrap();
+    assert_workshop_sources(&host.context.config);
     host.run_scenario(|host| {
         Box::pin(async move {
             let root = harness::model::AgentPath("/root".into());
@@ -1091,6 +1096,7 @@ async fn staged_reload_retains_confirmed_b_when_the_caller_reply_is_lost() {
     )
     .await
     .unwrap();
+    assert_workshop_sources(&host.context.config);
     host.run_scenario(|host| {
         Box::pin(async move {
             let _release = ReleaseReloadGate(captured.clone());
@@ -1296,6 +1302,7 @@ async fn frozen_source_reload_history(control: FrozenReloadControl) {
     )
     .await
     .unwrap();
+    assert_workshop_sources(&host.context.config);
     host.run_scenario(|host| {
         Box::pin(async move {
             let _release_on_failure = ReleaseReloadGate(captured_gate.clone());
@@ -1544,6 +1551,7 @@ async fn unsupported_force_preserves_the_original_generation_for_a_later_default
     )
     .await
     .unwrap();
+    assert_workshop_sources(&host.context.config);
     host.run_scenario(|host| {
         Box::pin(async move {
             let root = harness::model::AgentPath("/root".into());

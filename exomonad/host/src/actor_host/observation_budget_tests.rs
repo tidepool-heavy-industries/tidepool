@@ -392,14 +392,6 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
                 project.haskell.modules = vec!["AgentSpec".into()];
                 project.haskell.spec = Some("AgentSpec.agentSpec".into());
             });
-            super::test_campaign::commit_workspace(&config.workspace);
-            config.workspace_inputs = Some(
-                crate::exomonad::workspace::FrozenWorkspace::capture(
-                    &config.workspace,
-                    &config.run_directory.path(),
-                )
-                .unwrap(),
-            );
         },
     )
     .await;

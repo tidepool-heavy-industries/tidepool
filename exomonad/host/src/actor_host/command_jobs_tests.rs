@@ -3291,8 +3291,8 @@ async fn a_job_finished_before_its_watch_registers_wakes_exactly_once() {
 async fn source_named_bash_soak_retains_one_hundred_command_receipts() {
     use super::hosted_test_context::HostedTestRuntime;
     use super::test_campaign::{
-        commit_workspace, hosted_script_provider_with_envelopes, hosted_test_settings,
-        next_hosted_script_round, prepare_performance_traces, record_phase,
+        hosted_script_provider_with_envelopes, hosted_test_settings, next_hosted_script_round,
+        prepare_performance_traces, record_phase,
     };
     use harness::model::AgentPath;
     use std::collections::{BTreeSet, VecDeque};
@@ -3333,7 +3333,6 @@ async fn source_named_bash_soak_retains_one_hundred_command_receipts() {
             .unwrap();
             std::fs::create_dir_all(authored.join("state")).unwrap();
             std::fs::write(authored.join("state/command-soak-ledger"), b"").unwrap();
-            commit_workspace(&config.workspace);
         },
     )
     .await

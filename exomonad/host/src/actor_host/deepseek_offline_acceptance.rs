@@ -3,7 +3,7 @@
 use super::hosted_test_context::HostedTestRuntime;
 use super::run_auth::RunAuth;
 use super::test_campaign::{
-    actor_output_origin, commit_workspace, configure_command_path, hosted_test_settings,
+    actor_output_origin, configure_command_path, hosted_test_settings,
     retained_committed_display_text, COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
 };
 use super::*;
@@ -492,7 +492,10 @@ fn bash(round: Round, call: &str, cmd: String) {
     );
 }
 
-fn configured_workspace(config: &mut ActorHostConfig, auth: DeepSeekAuth) {
+fn configured_workspace(
+    config: &mut ActorHostConfig,
+    auth: DeepSeekAuth,
+) -> super::test_campaign::WorkspacePreparation {
     config.model = exomonad_actor::Model::DeepSeekFlash;
     config.reasoning = exomonad_actor::Reasoning::DeepSeekReasoning(
         exomonad_actor::DeepSeekReasoning::DeepSeekHigh,
@@ -558,14 +561,7 @@ fn configured_workspace(config: &mut ActorHostConfig, auth: DeepSeekAuth) {
     config.inference_auth = Some(RunAuth::DeepSeek(auth));
     config.jev = Some(Arc::new(super::test_campaign::FixtureJev));
     std::fs::write(config.workspace.join("score.rs"), INITIAL).unwrap();
-    commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            config.run_directory.path(),
-        )
-        .unwrap(),
-    );
+    super::test_campaign::WorkspacePreparation::Authored
 }
 
 #[tokio::test]

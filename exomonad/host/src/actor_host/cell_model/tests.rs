@@ -1,6 +1,5 @@
 use super::super::test_campaign::{
-    commit_workspace, committed_display_text, dispatch_haskell_script,
-    dispatch_haskell_script_result, TestCampaign,
+    committed_display_text, dispatch_haskell_script, dispatch_haskell_script_result, TestCampaign,
 };
 use super::*;
 use exomonad_actor::{Model, Reasoning};
@@ -155,7 +154,10 @@ fn fixture_catalog() -> crate::exomonad::model_catalog::InferenceConfig {
     }
 }
 
-fn configure_models(config: &mut ActorHostConfig, record: bool) {
+fn configure_models(
+    config: &mut ActorHostConfig,
+    record: bool,
+) -> super::super::test_campaign::WorkspacePreparation {
     let authored = config.workspace.join(".exomonad");
     std::fs::create_dir_all(&authored).unwrap();
     std::fs::write(
@@ -180,14 +182,7 @@ fn configure_models(config: &mut ActorHostConfig, record: bool) {
         }
         project.inference = Some(fixture_catalog());
     });
-    commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            &config.run_directory.path(),
-        )
-        .unwrap(),
-    );
+    super::super::test_campaign::WorkspacePreparation::Authored
 }
 type HeldBinding = Arc<Mutex<Option<Arc<dyn CellModelBinding>>>>;
 struct HoldingFactory {

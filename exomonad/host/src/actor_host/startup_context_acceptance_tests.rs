@@ -2,8 +2,8 @@
 
 use super::hosted_test_context::HostedTestRuntime;
 use super::test_campaign::{
-    actor_output_origin, commit_workspace, hosted_script_provider, hosted_test_settings,
-    next_hosted_script_round, COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
+    actor_output_origin, hosted_script_provider, hosted_test_settings, next_hosted_script_round,
+    COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
 };
 use exomonad_actor::{InitialContextObservation, InitialContextState, JevCallFailure};
 use harness::transport::ResponsesRequest;
@@ -52,14 +52,11 @@ fn configure_startup(config: &mut super::ActorHostConfig, entry: &str, memory: &
         project.haskell.modules = vec!["StartupSpec".into()];
         project.haskell.spec = Some(format!("StartupSpec.{entry}"));
     });
-    commit_workspace(&config.workspace);
-    config.workspace_inputs = Some(
-        crate::exomonad::workspace::FrozenWorkspace::capture(
-            &config.workspace,
-            &config.run_directory.path(),
-        )
-        .unwrap(),
-    );
+    super::test_campaign::finalize_fixture_workspace(
+        config,
+        super::test_campaign::WorkspacePreparation::FreshScripted,
+    )
+    .unwrap();
     // State is a runtime input written after the selected source is frozen.
     std::fs::write(authored.join("state/startup-memory.txt"), memory).unwrap();
 }
@@ -239,6 +236,7 @@ async fn released_root_startup_already_owns_its_source_generation() {
         move |config| {
             configure_startup(config, "agentSpec", "startup-source-owner");
             config.jev = Some(Arc::new(StartupJevGate(entered)));
+            super::test_campaign::WorkspacePreparation::Supplied
         },
         release_observer,
     ));
@@ -416,6 +414,7 @@ async fn startup_gates_queued_input_and_refreshes_exact_reference() {
         move |config| {
             configure_startup(config, "agentSpec", "runtime-memory-first");
             config.jev = Some(Arc::new(StartupJevGate(entered)));
+            super::test_campaign::WorkspacePreparation::Supplied
         },
         assembly,
     ));
@@ -705,6 +704,7 @@ async fn fresh_children_initialize_idle_and_captured_children_skip_the_hook() {
     let host = HostedTestRuntime::start_configured(&settings, &provider, move |config| {
         configure_startup(config, "absentSpec", "child-runtime-memory");
         config.jev = Some(Arc::new(StartupJevGate(entered)));
+        super::test_campaign::WorkspacePreparation::Supplied
     })
     .await
     .unwrap();
@@ -934,6 +934,7 @@ async fn startup_refusal(cancel: bool) {
             config.root_binding_path = run.join("root-binding.json");
             configure_startup(config, "agentSpec", "interrupted-startup-memory");
             config.jev = Some(Arc::new(StartupJevGate(entered)));
+            super::test_campaign::WorkspacePreparation::Supplied
         },
         assembly,
     ));
