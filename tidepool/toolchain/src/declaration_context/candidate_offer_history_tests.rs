@@ -92,7 +92,6 @@ fn candidate_availability_preserves_roles_and_historical_custody() {
         manifest_path: PathBuf::from("candidate-history-does-not-read-manifest"),
         by_owner: BTreeMap::new(),
         contextual_native_availability: vec![products[1].clone()],
-        catalog_owner: None,
         input_transport: Vec::new(),
     };
     let assert_candidate = |context: ExactDeclarationContext, historical_expected: bool| {

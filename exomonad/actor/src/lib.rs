@@ -96,8 +96,7 @@ pub use conversation::{
 // to this crate; a conversation's speaker is the
 // provider's, hence the alias.
 pub use agent_spec::preparation::{
-    BuiltinDeploymentProgram, BuiltinToolsetPolicy, ToolsetAcquisition, ToolsetProgramRecipe,
-    ToolsetProgramSelection,
+    ToolsetAcquisition, ToolsetProgramRecipe, ToolsetProgramSelection,
 };
 pub use descriptor::{ActorDescriptor, ActorPersistencePolicy};
 pub use exomonad_model::{

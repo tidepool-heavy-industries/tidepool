@@ -655,14 +655,9 @@ impl std::fmt::Debug for PreparedSourceToolset {
 fn installer_program_recipe(
     recipe: &crate::agent_spec::preparation::InstallerRecipe,
 ) -> Result<crate::ToolsetProgramRecipe, ResidentActorWorkbenchError> {
-    match &recipe.builtin {
-        Some(program) => Ok(crate::ToolsetProgramRecipe::BuiltinDeploymentProgram(
-            program.clone(),
-        )),
-        None => crate::agent_spec::preparation::durable_recipe_key(recipe)
-            .map(crate::ToolsetProgramRecipe::WorkspaceOriginal)
-            .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(format!("{error:?}"))),
-    }
+    crate::agent_spec::preparation::durable_recipe_key(recipe)
+        .map(crate::ToolsetProgramRecipe::WorkspaceOriginal)
+        .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(format!("{error:?}")))
 }
 
 fn sync_effects_supported(supported: &[exomonad_tool::ToolEffectKey]) -> bool {
@@ -670,23 +665,6 @@ fn sync_effects_supported(supported: &[exomonad_tool::ToolEffectKey]) -> bool {
         .iter()
         .filter(|effect| effect.is_invocation_only())
         .all(|effect| supported.contains(effect))
-}
-
-fn builtin_toolset_policy(
-    rule: crate::agent_spec::SpecRule,
-    effects: &[crate::ActorEffectKey],
-    supported: &[exomonad_tool::ToolEffectKey],
-) -> Option<crate::BuiltinToolsetPolicy> {
-    if rule != crate::agent_spec::SpecRule::BuiltinDefault
-        || effects != crate::ActorCapabilities::default().effect_keys()
-    {
-        return None;
-    }
-    Some(if sync_effects_supported(supported) {
-        crate::BuiltinToolsetPolicy::Workbench
-    } else {
-        crate::BuiltinToolsetPolicy::AsyncWorkbench
-    })
 }
 
 impl PreparedSourceToolset {
@@ -796,7 +774,6 @@ impl BoundActorWorkbenchSource {
         let effects = recipe.effects.clone();
         if let Some(ready) = &self.config.prepared_toolset {
             let exact_selection = match ready.selection() {
-                Some(crate::ToolsetProgramSelection::BuiltinDeploymentProgram { .. }) => true,
                 Some(crate::ToolsetProgramSelection::WorkspaceOriginal { recipe, original }) => {
                     matches!(source.prepared_entries(), Some(crate::SourceEntryStorage::CompletedOriginal { selections, .. })
                         if selections.get(&recipe) == Some(&original))
@@ -864,7 +841,7 @@ impl BoundActorWorkbenchSource {
         pinned.spec = installation.entry().map(Arc::from);
         // Metadata is resolved against immutable source with the persisted
         // entry pin. These imports are never used to locate or load the entry.
-        let (mut recipe, resolved) = pinned.installer_recipe_selected(
+        let (recipe, resolved) = pinned.installer_recipe_selected(
             &source,
             granted_effects,
             supported_effects,
@@ -874,18 +851,6 @@ impl BoundActorWorkbenchSource {
             return Err(ResidentActorWorkbenchError::ActorProtocol(
                 "recovered installer entry differs from its immutable source".into(),
             ));
-        }
-        if let crate::ToolsetAcquisition::BuiltinDeploymentProgram { program } =
-            installation.acquisition()
-        {
-            if builtin_toolset_policy(resolved.rule, &recipe.effects, supported_effects)
-                != Some(program.policy)
-            {
-                return Err(ResidentActorWorkbenchError::ActorProtocol(
-                    "recovered built-in installer does not match the actor contract".into(),
-                ));
-            }
-            recipe.source_revision = program.manifest_blake3.clone();
         }
         let effects = recipe.effects.clone();
         let prepared = self
@@ -988,41 +953,6 @@ impl ActorWorkbenchSource {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(error.to_string()))?;
         let resolved = crate::agent_spec::resolve(roots.clone(), self.spec.as_deref());
-        let builtin = if let Some(policy) = validation
-            .is_none()
-            .then(|| builtin_toolset_policy(resolved.rule, &effects, supported_effects))
-            .flatten()
-        {
-            // Observe the current deployment selection before reusing issuer-owned
-            // readiness. This reads metadata without decoding its native images.
-            crate::agent_spec::preparation::builtin_program(policy)
-                .map_err(|error| ResidentActorWorkbenchError::ActorProtocol(format!("{error:?}")))?
-        } else {
-            None
-        };
-        if let Some(program) = builtin {
-            return Ok((
-                crate::agent_spec::preparation::InstallerRecipe {
-                    source_authority: None,
-                    source_revision: program.manifest_blake3.clone(),
-                    roots: Vec::new(),
-                    preamble: String::new(),
-                    imports: String::new(),
-                    entry: match program.policy {
-                        crate::BuiltinToolsetPolicy::Workbench => {
-                            "Tidepool.Actors.Workbench.installDefaultWorkbench"
-                        }
-                        crate::BuiltinToolsetPolicy::AsyncWorkbench => {
-                            "Tidepool.Actors.Workbench.installDefaultAsyncWorkbench"
-                        }
-                    }
-                    .into(),
-                    effects,
-                    builtin: Some(program),
-                },
-                resolved,
-            ));
-        }
         let source_revision = if let Some(manifests) = source.source_manifests() {
             if manifests.len() != source.include_paths().len() {
                 return Err(ResidentActorWorkbenchError::ActorProtocol(
@@ -1084,7 +1014,6 @@ impl ActorWorkbenchSource {
             .source_imports(&imports);
         Ok((
             crate::agent_spec::preparation::InstallerRecipe {
-                builtin: None,
                 source_authority: Some(source.semantic_digest()),
                 source_revision,
                 roots,
@@ -18659,32 +18588,6 @@ pub(crate) mod request_tests {
 
     proptest::proptest! {
         #[test]
-        fn builtin_selection_preserves_override_precedence_and_exact_row(
-            removed in 0usize..exomonad_tool::DEFAULT_ACTOR_EFFECTS.len(),
-            context_support in proptest::prelude::any::<bool>(),
-        ) {
-            use crate::agent_spec::SpecRule;
-            let standard = exomonad_tool::DEFAULT_ACTOR_EFFECTS;
-            let support = if context_support {
-                exomonad_tool::ToolEffectKey::ALL.iter().copied().filter(|effect| effect.is_invocation_only()).collect::<Vec<_>>()
-            } else { Vec::new() };
-            let expected = if context_support { crate::BuiltinToolsetPolicy::Workbench }
-                else { crate::BuiltinToolsetPolicy::AsyncWorkbench };
-            proptest::prop_assert_eq!(builtin_toolset_policy(SpecRule::BuiltinDefault, standard, &support), Some(expected));
-            for rule in [SpecRule::RunModule, SpecRule::WorkspaceSpec] {
-                proptest::prop_assert_eq!(builtin_toolset_policy(rule, standard, &support), None);
-            }
-            let mut narrowed = standard.to_vec();
-            narrowed.remove(removed);
-            proptest::prop_assert_eq!(builtin_toolset_policy(SpecRule::BuiltinDefault, &narrowed, &support), None);
-            let mut reordered = standard.to_vec();
-            reordered.rotate_left(removed + 1);
-            if reordered != standard {
-                proptest::prop_assert_eq!(builtin_toolset_policy(SpecRule::BuiltinDefault, &reordered, &support), None);
-            }
-        }
-
-        #[test]
         fn source_toolset_recipe_projects_public_rows_in_requested_order(
             mask in proptest::prelude::any::<u64>(),
             context_support in proptest::prelude::any::<bool>(),
@@ -21741,9 +21644,6 @@ pub(crate) mod request_tests {
         fn include_paths(&self) -> &[PathBuf] {
             &self.paths
         }
-        fn catalog_selection(&self) -> tidepool_toolchain::toolchain::CatalogSelection {
-            tidepool_toolchain::toolchain::CatalogSelection::Acquired(None)
-        }
         fn source_revision_identity(&self) -> Option<&str> {
             self.identities.first().map(String::as_str)
         }
@@ -23795,7 +23695,6 @@ let private = Arc::new(private);
             }, StructuredInspectionKind::Type, Some(HostWorkObservation::new())).await.unwrap();
             workbench.access.with_machine(context.clone(), move |session, context, _| {
                 let original = context.source_dependency().source_lease()?.original_source().clone();
-                session.set_catalog_selection(tidepool_toolchain::toolchain::CatalogSelection::Acquired(None));
                 assert!(!session.install_inspection_world_if_current(&stale, &captured.generation_evidence().unwrap().reference, &original));
                 Ok(())
             }).await.unwrap();
@@ -25564,10 +25463,6 @@ let private = Arc::new(private);
             manifests: Vec<tidepool_toolchain::cache::SourceRootManifest>,
         }
         impl crate::RetainedSourceLayer for Snapshot {
-            fn catalog_selection(&self) -> tidepool_toolchain::toolchain::CatalogSelection {
-                tidepool_toolchain::toolchain::CatalogSelection::Acquired(None)
-            }
-
             fn identities(&self) -> &[String] {
                 &self.identity
             }
@@ -25993,10 +25888,6 @@ let private = Arc::new(private);
             entries: crate::SourceEntryStorage,
         }
         impl crate::RetainedSourceLayer for Snapshot {
-            fn catalog_selection(&self) -> tidepool_toolchain::toolchain::CatalogSelection {
-                tidepool_toolchain::toolchain::CatalogSelection::Acquired(None)
-            }
-
             fn identities(&self) -> &[String] {
                 &self.identities
             }
@@ -26264,7 +26155,7 @@ let private = Arc::new(private);
                 ));
                 assert!(matches!(
                     loaded.acquisition(),
-                    crate::ToolsetAcquisition::DeploymentOriginal { .. }
+                    crate::ToolsetAcquisition::ExistingRunOriginal { .. }
                 ));
                 assert!(!Arc::ptr_eq(&fresh.prepared, &loaded.prepared));
                 assert!(fresh
@@ -27582,9 +27473,6 @@ let private = Arc::new(private);
         }
         fn include_paths(&self) -> &[PathBuf] {
             &self.paths
-        }
-        fn catalog_selection(&self) -> tidepool_toolchain::toolchain::CatalogSelection {
-            tidepool_toolchain::toolchain::CatalogSelection::Acquired(None)
         }
         fn prepared_entries(&self) -> Option<&crate::SourceEntryStorage> {
             Some(&self.entries)

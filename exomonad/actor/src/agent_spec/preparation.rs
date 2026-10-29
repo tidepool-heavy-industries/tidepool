@@ -14,84 +14,32 @@ use tracing::{instrument::WithSubscriber, Instrument};
 use super::ResolvedSpec;
 use crate::call_timing::PreparationPhase;
 
-/// The two shipped policies share the generated standard actor row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BuiltinToolsetPolicy {
-    Workbench,
-    AsyncWorkbench,
-}
-
-impl BuiltinToolsetPolicy {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Workbench => "workbench",
-            Self::AsyncWorkbench => "async_workbench",
-        }
-    }
-
-    pub(crate) fn source_name(self) -> &'static str {
-        match self {
-            Self::Workbench => "TidepoolPreparedWorkbench.hs",
-            Self::AsyncWorkbench => "TidepoolPreparedAsyncWorkbench.hs",
-        }
-    }
-}
-
-/// Selection observations do not issue native custody. The existing production
-/// entry loader authenticates the complete original before readiness is issued.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BuiltinDeploymentProgram {
-    pub policy: BuiltinToolsetPolicy,
-    pub manifest_blake3: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToolsetProgramSelection {
-    BuiltinDeploymentProgram {
-        program: BuiltinDeploymentProgram,
-    },
     WorkspaceOriginal {
         recipe: String,
         original: uuid::Uuid,
     },
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolsetProgramRecipe {
-    BuiltinDeploymentProgram(BuiltinDeploymentProgram),
     WorkspaceOriginal(String),
 }
-
 impl ToolsetProgramSelection {
     #[must_use]
     pub fn recipe(&self) -> ToolsetProgramRecipe {
         match self {
-            Self::BuiltinDeploymentProgram { program } => {
-                ToolsetProgramRecipe::BuiltinDeploymentProgram(program.clone())
-            }
             Self::WorkspaceOriginal { recipe, .. } => {
                 ToolsetProgramRecipe::WorkspaceOriginal(recipe.clone())
             }
         }
     }
 }
-
-/// The acquisition that issued immutable installer readiness. Ready-cache
-/// hits and joined waiters retain this original provenance.
-/// Reconstructing this observation grants no source or compiler authority.
+/// The acquisition that issued immutable installer readiness.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToolsetAcquisition {
-    BuiltinDeploymentProgram {
-        program: BuiltinDeploymentProgram,
-    },
-    DeploymentOriginal {
-        recipe: String,
-        original: uuid::Uuid,
-    },
     FreshRunOriginal {
         recipe: String,
         original: uuid::Uuid,
@@ -104,41 +52,28 @@ pub enum ToolsetAcquisition {
         recipe: String,
     },
 }
-
 impl ToolsetAcquisition {
-    /// Selection metadata is derived from the issuing acquisition, never an
-    /// independent claim that compilation reused a deployment.
     #[must_use]
     pub fn completed_entry_selection(&self) -> Option<(&str, uuid::Uuid)> {
         match self {
-            Self::DeploymentOriginal { recipe, original }
-            | Self::FreshRunOriginal { recipe, original }
+            Self::FreshRunOriginal { recipe, original }
             | Self::ExistingRunOriginal { recipe, original } => Some((recipe, *original)),
-            Self::BuiltinDeploymentProgram { .. } | Self::UnretainedCompilation { .. } => None,
+            Self::UnretainedCompilation { .. } => None,
         }
     }
-
     #[must_use]
     pub fn selection(&self) -> Option<ToolsetProgramSelection> {
-        match self {
-            Self::BuiltinDeploymentProgram { program } => {
-                Some(ToolsetProgramSelection::BuiltinDeploymentProgram {
-                    program: program.clone(),
-                })
+        self.completed_entry_selection().map(|(recipe, original)| {
+            ToolsetProgramSelection::WorkspaceOriginal {
+                recipe: recipe.into(),
+                original,
             }
-            _ => self.completed_entry_selection().map(|(recipe, original)| {
-                ToolsetProgramSelection::WorkspaceOriginal {
-                    recipe: recipe.to_owned(),
-                    original,
-                }
-            }),
-        }
+        })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct InstallerRecipe {
-    pub(crate) builtin: Option<BuiltinDeploymentProgram>,
     /// Workspace programs retain their exact issuer for in-memory coalescing.
     /// Build-owned programs have no workspace source authority.
     #[serde(skip)]
@@ -539,77 +474,8 @@ impl ToolsetPreparation {
 pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    #[ignore = "requires matched named packaged entries and native catalog"]
-    fn builtin_loader_accepts_named_original_and_refuses_another_program() {
-        struct RestoreBuiltinRoot(std::ffi::OsString);
-        impl Drop for RestoreBuiltinRoot {
-            fn drop(&mut self) {
-                unsafe {
-                    std::env::set_var("TIDEPOOL_PREPARED_BUILTIN_ENTRIES", &self.0);
-                }
-            }
-        }
-        fn copy_entry(source: &std::path::Path, target: &std::path::Path) {
-            std::fs::create_dir(target).unwrap();
-            for item in std::fs::read_dir(source).unwrap() {
-                let item = item.unwrap();
-                let destination = target.join(item.file_name());
-                let kind = item.file_type().unwrap();
-                if kind.is_dir() {
-                    copy_entry(&item.path(), &destination);
-                } else {
-                    assert!(kind.is_file());
-                    std::fs::copy(item.path(), destination).unwrap();
-                }
-            }
-        }
-
-        let original_root = std::env::var_os("TIDEPOOL_PREPARED_BUILTIN_ENTRIES")
-            .expect("component regression requires the selected packaged entries");
-        let _restore = RestoreBuiltinRoot(original_root.clone());
-        let before = tidepool_extract_cmd::extract_spawn_count();
-        for policy in [
-            BuiltinToolsetPolicy::Workbench,
-            BuiltinToolsetPolicy::AsyncWorkbench,
-        ] {
-            let program = builtin_program(policy).unwrap().unwrap();
-            let loaded = load_builtin_installer(&program).unwrap();
-            assert!(loaded.ordinary_original_compile_input().is_some());
-            let mut wrong_selection = program.clone();
-            wrong_selection.manifest_blake3 = "0".repeat(64);
-            assert!(load_builtin_installer(&wrong_selection).is_err());
-        }
-
-        // Another genuinely issued program remains valid native output. Placing
-        // it under the selected policy cannot change its exact named provenance.
-        let substituted = tempfile::tempdir().unwrap();
-        copy_entry(
-            &PathBuf::from(original_root).join(BuiltinToolsetPolicy::AsyncWorkbench.name()),
-            &substituted
-                .path()
-                .join(BuiltinToolsetPolicy::Workbench.name()),
-        );
-        unsafe {
-            std::env::set_var("TIDEPOOL_PREPARED_BUILTIN_ENTRIES", substituted.path());
-        }
-        let program = builtin_program(BuiltinToolsetPolicy::Workbench)
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(load_builtin_installer(&program), Err(PreparationFailure::Source(message))
-            if message == "built-in installer differs from its declared named source")
-        );
-        assert_eq!(
-            tidepool_extract_cmd::extract_spawn_count(),
-            before,
-            "opening valid or refused originals must never submit compilation"
-        );
-    }
-
     fn recipe(entry: &str) -> InstallerRecipe {
         InstallerRecipe {
-            builtin: None,
             source_authority: Some([0; 32]),
             source_revision: "frozen source".into(),
             roots: Vec::new(),
@@ -1236,7 +1102,6 @@ pub(crate) mod tests {
                 &storage,
                 "module RetainedMissing where\n__prepared = (1 :: Int)\n",
                 OriginalAcquisition::LoadCompleted,
-                &tidepool_toolchain::toolchain::CatalogSelection::Acquired(None),
                 settlement,
             )
         });
@@ -1255,22 +1120,6 @@ fn compile_installer(
     acquisition: OriginalAcquisition,
     settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) -> Result<Arc<PreparedToolset>, PreparationFailure> {
-    if let Some(program) = &recipe.builtin {
-        let compiled = load_builtin_installer(program)?;
-        validate_nominal_artifacts(&compiled, &recipe.effects)?;
-        let entry = PreparedSourceEntry::prepare(Arc::new(compiled), registry)
-            .map_err(|error| PreparationFailure::Native(error.to_string()))?;
-        return Ok(Arc::new(PreparedToolset {
-            entry,
-            entry_name: recipe.entry,
-            resolved,
-            source_revision: recipe.source_revision,
-            acquisition: ToolsetAcquisition::BuiltinDeploymentProgram {
-                program: program.clone(),
-            },
-            _source: None,
-        }));
-    }
     let installation = super::installation_expression(&recipe.entry, &recipe.effects);
     let dispatcher_effects = installation.dispatcher_effect_row();
     let templates = resident_workbench_templates(
@@ -1296,14 +1145,7 @@ fn compile_installer(
             &installation.expression,
             &[],
         );
-        retained_installer(
-            &recipe,
-            storage,
-            &wrapper,
-            acquisition,
-            &source.catalog_selection(),
-            settlement,
-        )?
+        retained_installer(&recipe, storage, &wrapper, acquisition, settlement)?
     } else {
         (
             compile_unprepared_installer(
@@ -1339,93 +1181,86 @@ fn restore_installer(
     registry: Arc<ImageRegistry>,
 ) -> Result<Arc<PreparedToolset>, PreparationFailure> {
     use tidepool_toolchain::artifacts::{
-        load_selected_production_entry_with_catalog, FrozenEntrySources, ProductionEntrySources,
+        load_selected_production_entry, FrozenEntrySources, ProductionEntrySources,
     };
     use tidepool_toolchain::toolchain::CompilerDeploymentConfiguration;
     tidepool_extract_cmd::compiler_host_checkpoint().map_err(preparation_io_failure)?;
     let source_error =
         |error: &dyn std::fmt::Display| PreparationFailure::Source(error.to_string());
-    let compiled = match &acquisition {
-        ToolsetAcquisition::BuiltinDeploymentProgram { program } => {
-            load_builtin_installer(program)?
+    let compiled = {
+        let (key, original) = acquisition.completed_entry_selection().ok_or_else(|| {
+            PreparationFailure::Source("installer recovery has no completed original".into())
+        })?;
+        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(PreparationFailure::Source(
+                "invalid retained installer recipe selection".into(),
+            ));
         }
-        _ => {
-            let (key, original) = acquisition.completed_entry_selection().ok_or_else(|| {
-                PreparationFailure::Source("installer recovery has no completed original".into())
-            })?;
-            if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err(PreparationFailure::Source(
-                    "invalid retained installer recipe selection".into(),
-                ));
-            }
-            let Some(crate::SourceEntryStorage::CompletedOriginal {
-                directory,
-                selections,
-            }) = source.prepared_entries()
-            else {
-                return Err(PreparationFailure::Source(
-                    "installer recovery requires source-owned completed storage".into(),
-                ));
-            };
-            if selections.get(key) != Some(&original) {
-                return Err(PreparationFailure::AbsentSelection { recipe: key.into() });
-            }
-            let root = std::fs::canonicalize(directory).map_err(|error| source_error(&error))?;
-            let selected = root.join(key).join(original.to_string());
-            if std::fs::canonicalize(&selected).map_err(|error| source_error(&error))? != selected {
-                return Err(PreparationFailure::Source(
-                    "retained installer escapes its selected owner".into(),
-                ));
-            }
-            let wrapper = selected.join("Expr.hs");
-            if !std::fs::symlink_metadata(&wrapper)
-                .map_err(|error| source_error(&error))?
-                .file_type()
-                .is_file()
-            {
-                return Err(PreparationFailure::Source(
-                    "retained installer wrapper is not a regular file".into(),
-                ));
-            }
-            let output = selected.join("entry");
-            if !entry_path_present(&output)? {
-                return Err(PreparationFailure::Source(
-                    "selected completed installer is unavailable".into(),
-                ));
-            }
-            let sources = FrozenEntrySources::capture(source.include_paths(), &wrapper)
-                .map_err(preparation_auth_failure)?;
-            if sources
-                .source_revision(b"exomonad-agent-spec-ordered-source-closure-v1")
-                .map_err(|error| source_error(&error))?
-                != recipe.source_revision
-            {
-                return Err(PreparationFailure::Source(
-                    "recovered installer source closure differs from its owner".into(),
-                ));
-            }
-            let CompilerDeploymentConfiguration::Configured(authority) =
-                CompilerDeploymentConfiguration::from_env()
-                    .map_err(|error| source_error(&error))?
-            else {
-                return Err(PreparationFailure::Source(
-                    "installer recovery requires configured compiler deployment".into(),
-                ));
-            };
-            let loaded = load_selected_production_entry_with_catalog(
-                &output,
-                &authority,
-                &ProductionEntrySources::FrozenWorkspace(sources),
-                &source.catalog_selection(),
-            )
+        let Some(crate::SourceEntryStorage::CompletedOriginal {
+            directory,
+            selections,
+        }) = source.prepared_entries()
+        else {
+            return Err(PreparationFailure::Source(
+                "installer recovery requires source-owned completed storage".into(),
+            ));
+        };
+        if selections.get(key) != Some(&original) {
+            return Err(PreparationFailure::AbsentSelection { recipe: key.into() });
+        }
+        let root = std::fs::canonicalize(directory).map_err(|error| source_error(&error))?;
+        let selected = root.join(key).join(original.to_string());
+        if std::fs::canonicalize(&selected).map_err(|error| source_error(&error))? != selected {
+            return Err(PreparationFailure::Source(
+                "retained installer escapes its selected owner".into(),
+            ));
+        }
+        let wrapper = selected.join("Expr.hs");
+        if !std::fs::symlink_metadata(&wrapper)
+            .map_err(|error| source_error(&error))?
+            .file_type()
+            .is_file()
+        {
+            return Err(PreparationFailure::Source(
+                "retained installer wrapper is not a regular file".into(),
+            ));
+        }
+        let output = selected.join("entry");
+        if !entry_path_present(&output)? {
+            return Err(PreparationFailure::Source(
+                "selected completed installer is unavailable".into(),
+            ));
+        }
+        let sources = FrozenEntrySources::capture(source.include_paths(), &wrapper)
             .map_err(preparation_auth_failure)?;
-            if loaded.source_path() != wrapper {
-                return Err(PreparationFailure::Source(
-                    "recovered installer selects another wrapper".into(),
-                ));
-            }
-            CompiledTurn::from_production_entry(&loaded).map_err(preparation_auth_failure)?
+        if sources
+            .source_revision(b"exomonad-agent-spec-ordered-source-closure-v1")
+            .map_err(|error| source_error(&error))?
+            != recipe.source_revision
+        {
+            return Err(PreparationFailure::Source(
+                "recovered installer source closure differs from its owner".into(),
+            ));
         }
+        let CompilerDeploymentConfiguration::Configured(authority) =
+            CompilerDeploymentConfiguration::from_env().map_err(|error| source_error(&error))?
+        else {
+            return Err(PreparationFailure::Source(
+                "installer recovery requires configured compiler deployment".into(),
+            ));
+        };
+        let loaded = load_selected_production_entry(
+            &output,
+            &authority,
+            &ProductionEntrySources::FrozenWorkspace(sources),
+        )
+        .map_err(preparation_auth_failure)?;
+        if loaded.source_path() != wrapper {
+            return Err(PreparationFailure::Source(
+                "recovered installer selects another wrapper".into(),
+            ));
+        }
+        CompiledTurn::from_production_entry(&loaded).map_err(preparation_auth_failure)?
     };
     validate_nominal_artifacts(&compiled, &recipe.effects)?;
     let entry = PreparedSourceEntry::prepare(Arc::new(compiled), registry)
@@ -1455,9 +1290,6 @@ fn selected_original_present(
     recipe: &InstallerRecipe,
     source: &crate::CheckpointSourceLayer,
 ) -> Result<bool, PreparationFailure> {
-    if recipe.builtin.is_some() {
-        return Ok(true);
-    }
     match source.prepared_entries() {
         Some(crate::SourceEntryStorage::CompletedOriginal { .. }) => Ok(true),
         Some(crate::SourceEntryStorage::FreshCompilation {
@@ -1471,67 +1303,6 @@ fn selected_original_present(
         ),
         None => Ok(false),
     }
-}
-
-pub(crate) fn builtin_program(
-    policy: BuiltinToolsetPolicy,
-) -> Result<Option<BuiltinDeploymentProgram>, PreparationFailure> {
-    let Some(root) = std::env::var_os("TIDEPOOL_PREPARED_BUILTIN_ENTRIES") else {
-        return Ok(None);
-    };
-    let manifest = PathBuf::from(root).join(policy.name()).join("entry.json");
-    let manifest_blake3 = blake3::hash(
-        &std::fs::read(&manifest).map_err(|error| PreparationFailure::Source(error.to_string()))?,
-    )
-    .to_hex()
-    .to_string();
-    Ok(Some(BuiltinDeploymentProgram {
-        policy,
-        manifest_blake3,
-    }))
-}
-
-fn load_builtin_installer(
-    program: &BuiltinDeploymentProgram,
-) -> Result<CompiledTurn, PreparationFailure> {
-    use tidepool_toolchain::toolchain::CompilerDeploymentConfiguration;
-    let root = std::env::var_os("TIDEPOOL_PREPARED_BUILTIN_ENTRIES").ok_or_else(|| {
-        PreparationFailure::Source("selected built-in deployment is unavailable".into())
-    })?;
-    let directory = PathBuf::from(root).join(program.policy.name());
-    let current = builtin_program(program.policy)?.ok_or_else(|| {
-        PreparationFailure::Source("selected built-in deployment is unavailable".into())
-    })?;
-    if &current != program {
-        return Err(PreparationFailure::Source(
-            "selected built-in entry changed before acquisition".into(),
-        ));
-    }
-    let CompilerDeploymentConfiguration::Configured(authority) =
-        CompilerDeploymentConfiguration::from_env()
-            .map_err(|error| PreparationFailure::Source(error.to_string()))?
-    else {
-        return Err(PreparationFailure::Source(
-            "built-in installer requires configured deployment authority".into(),
-        ));
-    };
-    let sources = tidepool_toolchain::toolchain::configured_module_source_selection()
-        .map_err(|error| PreparationFailure::Source(error.to_string()))?
-        .ok_or_else(|| {
-            PreparationFailure::Source("built-in installer requires retained native sources".into())
-        })?;
-    let loaded =
-        tidepool_toolchain::artifacts::load_production_entry(&directory, &authority, &sources)
-            .map_err(preparation_auth_failure)?;
-    let named_source = sources.snapshot_root.join(program.policy.source_name());
-    let source_contents = std::fs::read_to_string(&named_source)
-        .map_err(|error| PreparationFailure::Source(error.to_string()))?;
-    if loaded.source_path() != named_source || loaded.source() != source_contents {
-        return Err(PreparationFailure::Source(
-            "built-in installer differs from its declared named source".into(),
-        ));
-    }
-    CompiledTurn::from_production_entry(&loaded).map_err(preparation_auth_failure)
 }
 
 fn entry_path_present(path: &std::path::Path) -> Result<bool, PreparationFailure> {
@@ -1627,12 +1398,11 @@ fn retained_installer(
     storage: &crate::SourceEntryStorage,
     wrapper: &str,
     acquisition: OriginalAcquisition,
-    catalog: &tidepool_toolchain::toolchain::CatalogSelection,
     settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) -> Result<(CompiledTurn, ToolsetAcquisition), PreparationFailure> {
     use tidepool_toolchain::artifacts::{
-        load_selected_production_entry_with_catalog, prepare_frozen_production_entry_with_catalog,
-        FrozenEntrySources, ProductionEntrySources,
+        load_selected_production_entry, prepare_frozen_production_entry, FrozenEntrySources,
+        ProductionEntrySources,
     };
     use tidepool_toolchain::toolchain::CompilerDeploymentConfiguration;
     let source_error =
@@ -1730,19 +1500,17 @@ fn retained_installer(
             "source owner snapshot changed before installer acquisition".into(),
         ));
     }
-    let fresh =
-        if !completed && matches!(storage, crate::SourceEntryStorage::FreshCompilation { .. }) {
-            Some(
-                prepare_frozen_production_entry_with_catalog(
-                    &sources, &original, &output, catalog, settlement,
-                )
-                .map_err(|error| {
-                    PreparationFailure::Compiler(tidepool_runtime::classify_compile(&error))
-                })?,
-            )
-        } else {
-            None
-        };
+    let fresh = if !completed
+        && matches!(storage, crate::SourceEntryStorage::FreshCompilation { .. })
+    {
+        Some(
+            prepare_frozen_production_entry(&sources, &original, &output, settlement).map_err(
+                |error| PreparationFailure::Compiler(tidepool_runtime::classify_compile(&error)),
+            )?,
+        )
+    } else {
+        None
+    };
     let loaded = match fresh {
         Some(loaded) => loaded,
         None => {
@@ -1754,11 +1522,10 @@ fn retained_installer(
                     "completed installer requires configured compiler deployment".into(),
                 ));
             };
-            let loaded = load_selected_production_entry_with_catalog(
+            let loaded = load_selected_production_entry(
                 &output,
                 &authority,
                 &ProductionEntrySources::FrozenWorkspace(sources),
-                catalog,
             )
             .map_err(preparation_auth_failure)?;
             // Confirm a previous rename that may have preceded failed parent fsync.
@@ -1771,7 +1538,7 @@ fn retained_installer(
         CompiledTurn::from_production_entry(&loaded).map_err(|error| source_error(&error))?;
     let acquisition = match storage {
         crate::SourceEntryStorage::CompletedOriginal { .. } => {
-            ToolsetAcquisition::DeploymentOriginal {
+            ToolsetAcquisition::ExistingRunOriginal {
                 recipe: key,
                 original: selected,
             }

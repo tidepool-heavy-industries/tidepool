@@ -4539,7 +4539,6 @@ fn activation_preview_keeps_original_display_with_retained_prefix_and_refuses_ex
                 budget: 512,
                 template_source: template.clone(),
             },
-            admission.catalog_selection(),
         )
         .unwrap()
     };

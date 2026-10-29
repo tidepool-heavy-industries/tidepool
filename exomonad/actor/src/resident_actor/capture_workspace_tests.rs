@@ -1006,10 +1006,6 @@ async fn forged_spec_metadata_cannot_bypass_actual_installation_and_retains_clea
 
 struct EmptyRetainedSource;
 impl crate::RetainedSourceLayer for EmptyRetainedSource {
-    fn catalog_selection(&self) -> tidepool_toolchain::toolchain::CatalogSelection {
-        tidepool_toolchain::toolchain::CatalogSelection::Acquired(None)
-    }
-
     fn identities(&self) -> &[String] {
         &[]
     }

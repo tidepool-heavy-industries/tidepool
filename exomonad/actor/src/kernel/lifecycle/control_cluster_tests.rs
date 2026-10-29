@@ -14,10 +14,6 @@ impl crate::RetainedSourceLayer for NativeSourceCapture {
     fn include_paths(&self) -> &[std::path::PathBuf] {
         &[]
     }
-
-    fn catalog_selection(&self) -> tidepool_toolchain::toolchain::CatalogSelection {
-        tidepool_toolchain::toolchain::CatalogSelection::Acquired(None)
-    }
 }
 
 #[tokio::test]

@@ -26,9 +26,6 @@ impl crate::RetainedSourceLayer for FrozenSource {
     fn include_paths(&self) -> &[std::path::PathBuf] {
         &self.paths
     }
-    fn catalog_selection(&self) -> tidepool_toolchain::toolchain::CatalogSelection {
-        tidepool_toolchain::toolchain::CatalogSelection::Acquired(None)
-    }
     fn prepared_entries(&self) -> Option<&crate::SourceEntryStorage> {
         Some(&self.entries)
     }

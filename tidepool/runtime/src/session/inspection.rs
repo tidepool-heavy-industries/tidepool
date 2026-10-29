@@ -401,7 +401,6 @@ fn render_query_error(error: &QueryError) -> String {
 /// The input inventory cannot be assembled or changed by a caller.
 #[derive(Clone, Debug)]
 pub struct AdmittedInspectionInputs {
-    catalog: tidepool_toolchain::toolchain::CatalogSelection,
     view: super::SessionCompileView,
     values: Vec<super::admission::AdmittedValueInterface>,
 }
@@ -410,13 +409,8 @@ impl AdmittedInspectionInputs {
     pub(super) fn capture(
         view: super::SessionCompileView,
         values: Vec<super::admission::AdmittedValueInterface>,
-        catalog: tidepool_toolchain::toolchain::CatalogSelection,
     ) -> Self {
-        Self {
-            view,
-            values,
-            catalog,
-        }
+        Self { view, values }
     }
 
     pub fn view(&self) -> &super::SessionCompileView {
@@ -1344,11 +1338,6 @@ fn run_inspection_batch(
         .iter()
         .map(|path| path.to_path_buf())
         .collect::<Vec<_>>();
-    let catalog = inputs
-        .map(|inputs| &inputs.catalog)
-        .cloned()
-        .unwrap_or_default()
-        .for_deployment(endpoint.deployment())?;
     let offer = match values {
         Some(values) => {
             let certificates = values
@@ -1360,8 +1349,8 @@ fn run_inspection_batch(
                 .map(|value| value.module().module_name())
                 .collect::<Vec<_>>();
             command.inject_vals(&modules);
-            tidepool_toolchain::artifacts::ModuleCandidateOffer::select_inspection_with_catalog(
-                &endpoint,
+            tidepool_toolchain::artifacts::ModuleCandidateOffer::select_inspection(
+                endpoint.identity().producer_bytes(),
                 &include,
                 temp.path(),
                 request.exact_context.clone(),
@@ -1370,38 +1359,32 @@ fn run_inspection_batch(
                     .map(|value| (value.module(), value.bytes_owned().clone()))
                     .collect(),
                 &certificates,
-                &catalog,
             )?
         }
         None => match request.exact_context.clone() {
             Some(context) if request.inject_modules.is_empty() => {
-                tidepool_toolchain::artifacts::ModuleCandidateOffer::select_inspection_with_catalog(
-                    &endpoint,
+                tidepool_toolchain::artifacts::ModuleCandidateOffer::select_inspection(
+                    endpoint.identity().producer_bytes(),
                     &include,
                     temp.path(),
                     Some(context),
                     Vec::new(),
                     &[],
-                    &catalog,
                 )?
             }
             Some(context) => {
-                tidepool_toolchain::artifacts::ModuleCandidateOffer::select_in_context_with_catalog(
-                    &endpoint,
+                tidepool_toolchain::artifacts::ModuleCandidateOffer::select_in_context(
+                    endpoint.identity().producer_bytes(),
                     &include,
                     temp.path(),
                     context,
-                    &catalog,
                 )?
             }
-            None => {
-                tidepool_toolchain::artifacts::ModuleCandidateOffer::select_admitted_with_catalog(
-                    &endpoint,
-                    &include,
-                    temp.path(),
-                    &catalog,
-                )?
-            }
+            None => tidepool_toolchain::artifacts::ModuleCandidateOffer::select_admitted(
+                &endpoint,
+                &include,
+                temp.path(),
+            )?,
         },
     };
     if let Some(root) = offer.checked_value_root() {

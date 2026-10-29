@@ -2949,7 +2949,7 @@ impl ArtifactView {
         let mut materialization_parents = BTreeSet::from([self.lease.materialization.id()]);
         let mut retain_payload = |binding: ArtifactBinding, entry: &Arc<ArtifactEntry>| {
             let retained = match payloads.get(&binding.artifact) {
-                Some(previous) => ArtifactEntry::merge_catalog_input_custody(previous, entry)?,
+                Some(previous) => ArtifactEntry::retain_identical(previous, entry)?,
                 None => Arc::clone(entry),
             };
             if payloads

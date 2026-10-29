@@ -18114,16 +18114,6 @@ impl ExactDeclarationContext {
                 continue;
             }
 
-            let canonical = match &entry.payload {
-                ArtifactPayload::Canonical(interface) => Some(interface),
-                ArtifactPayload::Original(product) => Some(product.module_interface()),
-                ArtifactPayload::Interface(..) | ArtifactPayload::PackageCode(_) => None,
-            };
-            if let Some(custody) = canonical.and_then(|canonical| canonical.catalog_input_custody())
-            {
-                acquired_inputs.insert(entry.descriptor.id, custody.transports());
-                continue;
-            }
             for (kind, bytes) in original_inputs::entry_payloads(entry) {
                 pending_inputs.insert(
                     (entry.descriptor.id, kind),
@@ -18261,17 +18251,7 @@ impl ExactDeclarationContext {
                         && graph_paths.contains_key(&graph.digest())
                         && !pending_graphs.contains_key(&graph.digest())
                     {
-                        if let Some(slice) = product
-                            .module_interface()
-                            .catalog_input_custody()
-                            .and_then(|custody| {
-                                custody
-                                    .transport(original_inputs::OriginalInputKind::Graph)
-                                    .cloned()
-                            })
-                        {
-                            graph_transports.insert(graph.digest(), slice);
-                        } else if !graph_transports.contains_key(&graph.digest()) {
+                        if !graph_transports.contains_key(&graph.digest()) {
                             pending_graphs.insert(
                                 graph.digest(),
                                 arena_builder.append(graph.bytes()).map_err(failure)?,
@@ -18571,23 +18551,12 @@ impl PreparedNativeCompilerTransport {
                         // Inherited rows own the unchanged materialized aliases. A new
                         // admission can strengthen provenance for equal bytes, so the
                         // receiving image observes the current selected payload owner.
-                        let original_origins = match &entry.payload {
-                            ArtifactPayload::Canonical(interface) => {
-                                interface.original_input_origins()
-                            }
-                            ArtifactPayload::Original(product) => {
-                                product.module_interface().original_input_origins()
-                            }
-                            ArtifactPayload::Interface(..) | ArtifactPayload::PackageCode(_) => {
-                                None
-                            }
-                        };
                         original_inputs::encode_image(
                             &image_producer,
                             &entry.descriptor.owner.unit,
                             &entry.descriptor.owner.module,
                             parts,
-                            original_origins,
+                            None,
                             &mut arenas,
                         )
                     })
@@ -38125,7 +38094,6 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
             manifest_path: root.join("unused-candidate-manifest"),
             by_owner: BTreeMap::new(),
             contextual_native_availability: configured_support.clone(),
-            catalog_owner: None,
             input_transport: Vec::new(),
         };
         let availability =

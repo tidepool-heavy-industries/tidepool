@@ -604,9 +604,6 @@ impl exomonad_actor::RetainedSourceLayer for NotebookSourceSnapshot {
     fn include_paths(&self) -> &[std::path::PathBuf] {
         &self.paths
     }
-    fn catalog_selection(&self) -> tidepool_toolchain::toolchain::CatalogSelection {
-        tidepool_toolchain::toolchain::CatalogSelection::Acquired(None)
-    }
     fn generation_evidence(&self) -> Option<&exomonad_actor::SourceGenerationEvidence> {
         Some(&self.evidence)
     }

@@ -12,7 +12,7 @@ It sits below `tidepool-runtime` and must not depend on runtime/session errors.
   inaccessible members distinct, decoding bounded and cancellation a refusal.
 - Compiler evidence owns consumed bytes and import-resolution witnesses.
   Authored dependencies retain path identity; generated source markers exclude
-  scratch-directory identity. Native candidates, deployment catalogs and retained
+  scratch-directory identity. Native candidates and retained
   entries validate that evidence through their own certified reuse boundaries.
   CPP, TH and other untracked inputs cannot authorize replay without complete
   evidence; completed source observations remain distinct from replay eligibility.
@@ -147,17 +147,10 @@ It sits below `tidepool-runtime` and must not depend on runtime/session errors.
   uses the configured direct compiler, and has no runtime cache authority.
   Export portable prepared programs and metadata only; source-bound compiler
   certificates never move into fixture resources or get restamped.
-- `build_deployment_module_package` shares build-action isolation and exports
-  authenticated module records through the existing catalog owner. A declared
-  probe and ordered targets select the cohort; deployment export never grants
-  runtime candidate publication. Schema 5 keeps original source paths and
-  proofs unchanged; product references resolve under the opened catalog's
-  canonical parent. Source retention remains the qualification owner's job.
-- Runtime retained entries may borrow only the admitted deployment catalog.
-  Persist dependencies from the certified borrowed-original roles and exact
-  native/group selection. Identity-equal freshly produced bytes remain owned
-  by the entry. Reopening authenticates that selection against its retained
-  catalog; available inventory cannot choose dependencies or replay source.
+- Retained runtime entries own their complete original dependency closure.
+  Fresh source compilation and completed-original reopening are distinct
+  operations. Reopening authenticates the recorded source snapshot, compiler
+  profile and original bytes; missing originals refuse rather than replay source.
 
 - Shared test instrumentation must preserve the full production input domain.
   An assertion that requires executable availability belongs in a named fixture

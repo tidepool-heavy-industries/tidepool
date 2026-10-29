@@ -2825,7 +2825,6 @@ fn compile_activation_renderer_inner(
             budget,
             template_source: template_source.into(),
         },
-        admission.catalog_selection(),
     )?;
     if let Some(root) = offer.checked_value_root() {
         cmd.session_root(root);

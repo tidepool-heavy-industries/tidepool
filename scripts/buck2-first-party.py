@@ -2769,64 +2769,6 @@ tidepool_buildscript_run(
                 runtime_arguments(inputs),
                 '    visibility = ["PUBLIC"],', ")", "",
             ]))
-            inputs = compiler_service_test_inputs(package_name, "toolchain_catalog_captured_inputs_test")
-            inputs.resource_env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
-            inputs.resources.append("//build/package:native_catalog")
-            rules.append("\n".join([
-                "tidepool_rust_test_cases(",
-                '    name = "toolchain_catalog_captured_inputs_test",',
-                '    case_compiler_modes = {"artifacts::module_product_tests::real_deployment_package_reuses_cohort_and_invalidates_source_shadow": "owned-resident"},',
-                f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                "    exact_tests = [",
-                '        "artifacts::module_product_tests::real_deployment_package_reuses_cohort_and_invalidates_source_shadow",',
-                "    ],", "    expected_count = 1,", "    ignored = True,",
-                "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                runtime_arguments(inputs),
-                '    visibility = ["PUBLIC"],', ")", "",
-            ]))
-            inputs = test_runtime_inputs(package_name, "toolchain_borrowed_native_recapture_test", unit=True)
-            inputs.resource_env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
-            inputs.resources.append("//build/package:native_catalog")
-            rules.append("\n".join([
-                "tidepool_rust_test_cases(",
-                '    name = "toolchain_borrowed_native_recapture_test",',
-                f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                "    exact_tests = [",
-                '        "artifact_inventory::tests::borrowed_native_original_late_recapture_preserves_issued_descendants",',
-                "    ],", "    expected_count = 1,", "    ignored = True,",
-                "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                runtime_arguments(inputs),
-                '    visibility = ["PUBLIC"],', ")", "",
-            ]))
-            inputs = compiler_service_test_inputs(package_name, "toolchain_linked_entry_reopen_test")
-            inputs.resource_env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
-            inputs.resources.append("//build/package:native_catalog")
-            rules.append("\n".join([
-                "tidepool_rust_test_cases(",
-                '    name = "toolchain_linked_entry_reopen_test",',
-                '    case_compiler_modes = {"artifacts::production_entry::source_selection_tests::linked_entry_reopens_exact_selection_in_new_process_without_source_replay": "owned-resident"},',
-                f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                "    exact_tests = [",
-                '        "artifacts::production_entry::source_selection_tests::linked_entry_reopens_exact_selection_in_new_process_without_source_replay",',
-                "    ],", "    expected_count = 1,", "    ignored = True,",
-                "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                runtime_arguments(inputs),
-                '    visibility = ["PUBLIC"],', ")", "",
-            ]))
-            inputs = test_runtime_inputs(package_name, "toolchain_native_original_recapture_test", unit=True)
-            inputs.resource_env["TIDEPOOL_COMPILER_MODULES"] = "$(location //build/package:native_catalog)/catalog.json"
-            inputs.resources.append("//build/package:native_catalog")
-            rules.append("\n".join([
-                "tidepool_rust_test_cases(",
-                '    name = "toolchain_native_original_recapture_test",',
-                f"    binary = {json.dumps(':' + unit_target['name'] + '_binary')},",
-                "    exact_tests = [",
-                '        "artifact_inventory::tests::borrowed_native_original_late_recapture_preserves_issued_descendants",',
-                "    ],", "    expected_count = 1,", "    ignored = True,",
-                "    jobs = 1,", "    timeout = 600,", "    test_rule_timeout_ms = 660000,",
-                runtime_arguments(inputs),
-                '    visibility = ["PUBLIC"],', ")", "",
-            ]))
             rules.append(toolchain_compiler_free_test_cases(":" + unit_target["name"] + "_binary"))
             rules.append(toolchain_package_occurrence_test_cases(":" + unit_target["name"] + "_binary"))
             rules.append('''runtime_executable(

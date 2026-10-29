@@ -29,30 +29,14 @@ pub(crate) fn source_identity() -> Result<String, tidepool_toolchain::cache::Sou
 
 /// Resolve a run's library roots, retaining a configured deployment's final
 /// source paths. A dev build refuses source bytes changed after its build.
-pub(crate) fn runtime_source_roots(
-    deployment: Option<&tidepool_toolchain::toolchain::NativeCatalogSourceSelection>,
-) -> Result<[PathBuf; 2], Box<dyn std::error::Error>> {
-    use tidepool_toolchain::toolchain::NativeSourceRole;
-    let roots = match deployment {
-        Some(selection) => [
-            selection.root(NativeSourceRole::Stdlib),
-            selection.root(NativeSourceRole::Actors),
-        ],
-        None => [
-            tidepool::haskell_sources::ensure_embedded_stdlib()?,
-            ensure_builtin_exomonad_haskell()?,
-        ],
-    };
+pub(crate) fn runtime_source_roots() -> Result<[PathBuf; 2], Box<dyn std::error::Error>> {
+    let roots = [
+        tidepool::haskell_sources::ensure_embedded_stdlib()?,
+        ensure_builtin_exomonad_haskell()?,
+    ];
     let expected = runtime_capture_identity(&roots)?;
     verify_runtime_capture(&roots, &expected)?;
     Ok(roots)
-}
-
-fn configured_runtime_sources() -> Result<Option<[PathBuf; 2]>, Box<dyn std::error::Error>> {
-    tidepool_toolchain::toolchain::configured_module_source_selection()?
-        .as_ref()
-        .map(|selection| runtime_source_roots(Some(selection)))
-        .transpose()
 }
 
 /// The capture must compare its copied bytes with the binary's fixed dev
@@ -137,9 +121,6 @@ fn is_actors_root(dir: &Path) -> bool {
 /// embedded bundle when this build carries one, otherwise the checkout's
 /// `bridge/haskell/actors` located on disk.
 pub fn ensure_exomonad_haskell() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if let Some([_, actors]) = configured_runtime_sources()? {
-        return Ok(actors);
-    }
     ensure_builtin_exomonad_haskell()
 }
 

@@ -2545,68 +2545,23 @@ impl ArtifactEntry {
         adopted.facts = facts;
         adopted
     }
-    fn catalog_input_custody(
-        &self,
-    ) -> Option<Arc<crate::module_candidates::deployment::CapturedCatalogInputs>> {
-        match &self.payload {
-            ArtifactPayload::Canonical(interface) => interface.catalog_input_custody(),
-            ArtifactPayload::Original(product) => {
-                product.module_interface().catalog_input_custody()
-            }
-            ArtifactPayload::Interface(_, _) | ArtifactPayload::PackageCode(_) => None,
-        }
-    }
-
     pub(crate) fn same_issuing_authority(&self, other: &Self) -> bool {
         if let (ArtifactPayload::Original(left), ArtifactPayload::Original(right)) =
             (&self.payload, &other.payload)
         {
             return left.same_admission_and_transport(right);
         }
-        match (self.catalog_input_custody(), other.catalog_input_custody()) {
-            (None, None) => true,
-            (Some(first), Some(second)) => Arc::ptr_eq(&first, &second),
-            _ => false,
-        }
+        true
     }
 
-    pub(crate) fn merge_catalog_input_custody(
+    pub(crate) fn retain_identical(
         previous: &Arc<Self>,
         entry: &Arc<Self>,
     ) -> Result<Arc<Self>, CompileError> {
         if previous != entry {
             return Err(metadata_conflict::refusal(previous, entry));
         }
-        let previous_custody = previous.catalog_input_custody();
-        let incoming_custody = entry.catalog_input_custody();
-        let Some(incoming) = incoming_custody else {
-            return Ok(Arc::clone(previous));
-        };
-        if previous_custody
-            .as_ref()
-            .is_some_and(|retained| Arc::ptr_eq(retained, &incoming))
-        {
-            return Ok(Arc::clone(previous));
-        }
-        let payload = match (&previous.payload, &entry.payload) {
-            (ArtifactPayload::Canonical(first), ArtifactPayload::Canonical(second)) => {
-                ArtifactPayload::Canonical(first.merge_catalog_input_custody(second)?)
-            }
-            (ArtifactPayload::Original(first), ArtifactPayload::Original(second)) => {
-                ArtifactPayload::Original(first.merge_catalog_input_custody(second)?)
-            }
-            _ => return Ok(Arc::clone(previous)),
-        };
-        let mut merged = (**previous).clone();
-        merged.payload = payload;
-        if previous_custody
-            .as_ref()
-            .zip(merged.catalog_input_custody().as_ref())
-            .is_some_and(|(first, second)| Arc::ptr_eq(first, second))
-        {
-            return Ok(Arc::clone(previous));
-        }
-        Ok(Arc::new(merged))
+        Ok(Arc::clone(previous))
     }
 
     fn native_requirements_for(
@@ -4366,7 +4321,7 @@ impl ArtifactInventory {
             if let Some(previous) = parent.lease.payloads.get(id) {
                 // Requirements are not part of the value payload ID. Repeated
                 // bytes cannot replace a previously issued dependency row.
-                let merged = ArtifactEntry::merge_catalog_input_custody(previous, entry)?;
+                let merged = ArtifactEntry::retain_identical(previous, entry)?;
                 if source
                     .projection()
                     .snapshot_roles()
@@ -4779,12 +4734,6 @@ impl ArtifactInventory {
                         return false;
                     };
                     existing == canonical
-                        && match canonical.catalog_input_custody() {
-                            None => true,
-                            Some(incoming) => existing
-                                .catalog_input_custody()
-                                .is_some_and(|retained| Arc::ptr_eq(&retained, &incoming)),
-                        }
                 }) {
                     implicit.push(Arc::new(ArtifactEntry::canonical(canonical.clone())));
                 }
@@ -4812,7 +4761,7 @@ impl ArtifactInventory {
                 .get(&id)
                 .or_else(|| parent_entries.get(&id).copied())
             {
-                ArtifactEntry::merge_catalog_input_custody(previous, &entry)?
+                ArtifactEntry::retain_identical(previous, &entry)?
             } else {
                 // An unrelated global vertex supplies semantic bytes, never
                 // another admission's source proof or physical custody.
@@ -7390,25 +7339,6 @@ impl ArtifactView {
     #[cfg(test)]
     pub(crate) fn retained_payload_handles(&self) -> usize {
         self.lease.payloads.len()
-    }
-
-    /// Provenance follows the selected certified payload's issuing owner.
-    pub(crate) fn original_input_origins(
-        &self,
-        id: ArtifactId,
-    ) -> Vec<crate::declaration_context::original_inputs::OwnedOriginalInputOrigins> {
-        let state = self.lease.inventory.0.lock().expect("inventory lock");
-        self.read_projection(&state)
-            .entries
-            .iter()
-            .filter(|entry| entry.descriptor.id == id)
-            .filter_map(|entry| match &entry.payload {
-                ArtifactPayload::Original(product) => Some(product.module_interface()),
-                ArtifactPayload::Canonical(interface) => Some(interface),
-                ArtifactPayload::Interface(_, _) | ArtifactPayload::PackageCode(_) => None,
-            })
-            .filter_map(|interface| interface.original_input_origins().cloned())
-            .collect()
     }
 
     fn new(lease: ViewDraft) -> Self {
@@ -10042,8 +9972,8 @@ impl ArtifactView {
         let mut issuing_payloads = BTreeMap::new();
         for (id, incoming) in &other.lease.payloads {
             if let Some(previous) = self.lease.payloads.get(id) {
-                let merged = ArtifactEntry::merge_catalog_input_custody(previous, incoming)
-                    .map_err(|mut error| {
+                let merged =
+                    ArtifactEntry::retain_identical(previous, incoming).map_err(|mut error| {
                         if let CompileError::ArtifactInventory(inventory) = &mut error {
                             if let Some(ArtifactOwnerConflictEvidence::Metadata {
                                 selected, ..
@@ -10182,9 +10112,7 @@ impl ArtifactView {
             for (id, incoming) in &incoming.payloads {
                 let previous = payloads.get(id).or_else(|| self.lease.payloads.get(id));
                 let retained = match previous {
-                    Some(previous) => {
-                        ArtifactEntry::merge_catalog_input_custody(previous, incoming)?
-                    }
+                    Some(previous) => ArtifactEntry::retain_identical(previous, incoming)?,
                     None => Arc::clone(incoming),
                 };
                 payloads.insert(*id, retained);
@@ -19433,91 +19361,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires declared compiler deployment and native catalog"]
-    fn borrowed_native_original_late_recapture_preserves_issued_descendants() {
-        let configuration = crate::toolchain::CompilerDeploymentConfiguration::from_env().unwrap();
-        let (endpoint, _, _) =
-            crate::toolchain::bind_admitted_extract_endpoint(&configuration).unwrap();
-        let package = crate::toolchain::CatalogSelection::FreshConfigured
-            .acquire()
-            .unwrap()
-            .expect("declared native catalog");
-        let scratch = tempfile::tempdir().unwrap();
-        let candidates = crate::module_candidates::select_acquired_catalog(
-            &package,
-            endpoint.identity().producer_bytes(),
-            &package.source_selection().include_roots(),
-            scratch.path(),
-        )
-        .unwrap()
-        .expect("catalog candidates");
-        let canonical = candidates
-            .by_owner
-            .iter()
-            .map(|(owner, candidate)| (owner.clone(), candidate.original_module_interface.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let protected = crate::module_candidates::ExactCandidateContext::new(
-            canonical.keys().cloned().collect(),
-            BTreeSet::new(),
-        )
-        .with_canonical_interfaces(canonical, BTreeSet::new());
-        let private = crate::module_candidates::select_with_catalog(
-            &crate::toolchain::CatalogSelection::Acquired(Some(package.clone())),
-            endpoint.identity().producer_bytes(),
-            &package.source_selection().include_roots(),
-            scratch.path(),
-            Some(&protected),
-        )
-        .unwrap()
-        .expect("protected catalog native availability");
-        let producer =
-            CanonicalProducerIdentity::from_producer_bytes(endpoint.identity().producer_bytes());
-        let product = private
-            .contextual_native_availability
-            .iter()
-            .find(|product| product.owner().module == "Tidepool.View.Types")
-            .expect("borrowed View.Types original")
-            .clone();
-        let helper = Arc::new(ArtifactEntry::original(producer.sha256(), product.clone()).unwrap());
-        assert!(helper.catalog_input_custody().is_some());
-        let interfaces = candidates
-            .by_owner
-            .values()
-            .map(|candidate| {
-                Arc::new(ArtifactEntry::canonical(
-                    candidate.original_module_interface.clone(),
-                ))
-            })
-            .collect();
-        let binder = tidepool_repr::execution_schema::SymbolIdentity {
-            unit: product.owner().unit.clone(),
-            module: product.owner().module.clone(),
-            namespace: "value".into(),
-            occurrence: "viewTree".into(),
-            record_parent: None,
-        };
-        let groups = crate::certified_products::original_available_groups(&product)
-            .unwrap()
-            .filter(|group| group.binders().contains(&binder))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            groups.len(),
-            1,
-            "one certified group owns View.Types.viewTree"
-        );
-        let helper_import = crate::certified_products::PendingImportOwner::Source {
-            owner: product.owner().clone(),
-            original_ordinal: groups[0].original_ordinal(),
-            binder,
-        };
-        check_late_native_original_recapture(
-            helper,
-            interfaces,
-            helper_import,
-            endpoint.identity().producer_bytes(),
-        );
-    }
-    #[test]
     fn independent_native_roots_keep_overlapping_exact_descendant_bindings() {
         for count in [1, 3] {
             let helper = Arc::new(issued_native_groups(
@@ -22278,7 +22121,7 @@ mod tests {
         altered.requirements.push(module("UnissuedDependency"));
         let incoming = Arc::new(altered);
         let Err(CompileError::ArtifactInventory(error)) =
-            ArtifactEntry::merge_catalog_input_custody(&original, &incoming)
+            ArtifactEntry::retain_identical(&original, &incoming)
         else {
             panic!("different requirements must refuse before merging custody")
         };

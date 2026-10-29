@@ -1870,7 +1870,6 @@ pub struct RuntimeActivationPreviewAdmission {
     view_digest: [u8; 32],
     generation: Generation,
     digest: [u8; 32],
-    catalog_selection: tidepool_toolchain::toolchain::CatalogSelection,
     scope_lease: Arc<super::RuntimeLexicalScopeLease>,
     pub(super) image_registry: Arc<ImageRegistry>,
     phase: AtomicU8,
@@ -1984,9 +1983,6 @@ impl RuntimeActivationPreviewAdmission {
         &self,
     ) -> &Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface> {
         &self.mounted.interface
-    }
-    pub fn catalog_selection(&self) -> &tidepool_toolchain::toolchain::CatalogSelection {
-        &self.catalog_selection
     }
 }
 
@@ -4567,18 +4563,6 @@ where
         Self::with_state(handlers, captured, state)
     }
 
-    /// Share `registry` with this session's machine, once it has one
-    /// (`PreparedEngine::set_image_registry`) -- a no-op before the first
-    /// turn bootstraps it, since there is no machine yet to share an image
-    /// with. The composition root that owns a run's sibling sessions is the
-    /// intended caller.
-    pub fn set_catalog_selection(
-        &mut self,
-        catalog: tidepool_toolchain::toolchain::CatalogSelection,
-    ) {
-        self.state.set_catalog_selection(catalog);
-    }
-
     pub fn set_image_registry(&mut self, registry: Arc<ImageRegistry>) {
         self.state.set_image_registry(registry);
     }
@@ -5954,7 +5938,6 @@ where
         Ok(super::AdmittedInspectionInputs::capture(
             view.clone(),
             values,
-            self.state.catalog_selection().clone(),
         ))
     }
 
@@ -9031,7 +9014,6 @@ where
             view_digest,
             generation,
             digest: *hash.finalize().as_bytes(),
-            catalog_selection: self.state.catalog_selection().clone(),
             scope_lease,
             image_registry: self.state.certified_image_registry(),
             phase: AtomicU8::new(PREVIEW_FRESH),

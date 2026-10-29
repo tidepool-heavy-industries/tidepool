@@ -324,7 +324,6 @@ pub struct PersistentSession {
     pub(super) custody_cleanup: Arc<super::resident::CustodyCleanup>,
     pub(super) source_transaction:
         Option<Arc<super::source_admission::RuntimeSourceCompilerTransaction>>,
-    catalog_selection: tidepool_toolchain::toolchain::CatalogSelection,
     admission_owner: Arc<super::admission::RuntimeAdmissionOwner>,
     pub(super) uncertain_source_scopes:
         Arc<parking_lot::Mutex<super::admission::RuntimeUnconfirmedSourceCustody>>,
@@ -359,7 +358,7 @@ pub struct PersistentSession {
     /// Immutable scoped semantics, keyed by witnesses from the mutation owners.
     /// Request counters and the ambient injection inventory are refreshed separately.
     compile_views: parking_lot::Mutex<HashMap<ScopeId, Arc<CachedCompileView>>>,
-    // Shared invalidation revision for stub/catalog inputs and resident hiding.
+    // Shared invalidation revision for stub inputs and resident hiding.
     // Zero permanently disables cached witnesses after counter exhaustion.
     compiler_input_revision: u64,
     #[cfg(test)]
@@ -629,7 +628,6 @@ impl PersistentSession {
                 &uncertain_source_scopes,
             )),
             uncertain_source_scopes,
-            catalog_selection: Default::default(),
             machine: None,
             invocation_cancel: None,
             machine_incarnation: None,
@@ -653,18 +651,6 @@ impl PersistentSession {
             stub_generations: std::collections::BTreeSet::new(),
             retired_stub_sources: Vec::new(),
         }
-    }
-
-    pub fn set_catalog_selection(
-        &mut self,
-        catalog: tidepool_toolchain::toolchain::CatalogSelection,
-    ) {
-        self.catalog_selection = catalog;
-        self.advance_compiler_input_revision();
-    }
-
-    pub fn catalog_selection(&self) -> &tidepool_toolchain::toolchain::CatalogSelection {
-        &self.catalog_selection
     }
 
     pub(super) fn admission_owner(&self) -> &Arc<super::admission::RuntimeAdmissionOwner> {
@@ -6043,15 +6029,9 @@ pub(super) mod checkpoint_scope_tests {
         );
         settled.into_outcome().action.unwrap();
         assert!(session.compile_view_key_in(scope).as_ref() == Some(&shadowed));
-        session.set_catalog_selection(Default::default());
-        let catalog = session.compile_view_key_in(scope).unwrap();
-        assert!(
-            catalog != shadowed,
-            "catalog replacement invalidates even a same-tip world"
-        );
         session.mark_stub_generation(Generation(1013));
         let stub = session.compile_view_key_in(scope).unwrap();
-        assert!(stub != catalog);
+        assert!(stub != shadowed);
         let epoch = session.prepare_public_visibility_advance(scope).unwrap();
         session.commit_public_visibility_advance(scope, epoch);
         assert!(session.compile_view_key_in(scope).as_ref() != Some(&stub));
@@ -6059,10 +6039,10 @@ pub(super) mod checkpoint_scope_tests {
         assert!(session.compile_view_key_in(child).is_none());
         session.compiler_input_revision = u64::MAX;
         assert!(session.compile_view_key_in(scope).is_some());
-        session.set_catalog_selection(Default::default());
+        session.mark_stub_generation(Generation(1014));
         assert_eq!(session.compiler_input_revision, 0);
         assert!(session.compile_view_key_in(scope).is_none());
-        session.set_catalog_selection(Default::default());
+        session.mark_stub_generation(Generation(1015));
         assert_eq!(session.compiler_input_revision, 0);
         assert!(session.compile_view_key_in(scope).is_none());
         assert_eq!(session.lib().scope_tip(scope), tip);

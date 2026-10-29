@@ -157,9 +157,6 @@ pub enum CompileFailureCause {
     CompileInput {
         failure: crate::CompileInputError,
     },
-    ModulePackage {
-        failure: ModulePackageFailure,
-    },
 }
 
 /// Diagnostic projection only; the actual SpawnError retains settlement authority.
@@ -370,69 +367,6 @@ impl From<&crate::certified_products::CertificationError> for CompilerEvidenceFa
     }
 }
 
-/// Structured projection of the package owner's refusal. I/O details remain
-/// in the human diagnostic; routing never depends on their rendered text.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ModulePackageFailure {
-    Interrupted,
-    Io {
-        path: std::path::PathBuf,
-    },
-    Format,
-    Bounds,
-    CompilerMismatch,
-    UnknownCompiler,
-    CompilerConfiguration,
-    RootMoved,
-    MutableRoot,
-    SourceAlias {
-        path: std::path::PathBuf,
-    },
-    SourceChanged,
-    ArtifactChanged {
-        path: std::path::PathBuf,
-    },
-    OpenCohort,
-    IncompleteProduct {
-        unit: String,
-        module: String,
-        availability: crate::cache::ProductAvailability,
-    },
-}
-
-impl From<&crate::toolchain::ModulePackageError> for ModulePackageFailure {
-    fn from(error: &crate::toolchain::ModulePackageError) -> Self {
-        use crate::toolchain::ModulePackageError;
-        match error {
-            ModulePackageError::Interrupted(_) => Self::Interrupted,
-            ModulePackageError::Io { path, .. } => Self::Io { path: path.clone() },
-            ModulePackageError::Format(_) => Self::Format,
-            ModulePackageError::Bounds => Self::Bounds,
-            ModulePackageError::CompilerMismatch => Self::CompilerMismatch,
-            ModulePackageError::UnknownCompiler => Self::UnknownCompiler,
-            ModulePackageError::CompilerConfiguration(_) => Self::CompilerConfiguration,
-            ModulePackageError::RootMoved => Self::RootMoved,
-            ModulePackageError::MutableRoot => Self::MutableRoot,
-            ModulePackageError::SourceAlias(path) => Self::SourceAlias { path: path.clone() },
-            ModulePackageError::SourceChanged => Self::SourceChanged,
-            ModulePackageError::ArtifactChanged(path) => {
-                Self::ArtifactChanged { path: path.clone() }
-            }
-            ModulePackageError::OpenCohort => Self::OpenCohort,
-            ModulePackageError::IncompleteProduct {
-                unit,
-                module,
-                availability,
-            } => Self::IncompleteProduct {
-                unit: unit.clone(),
-                module: module.clone(),
-                availability: *availability,
-            },
-        }
-    }
-}
-
 impl std::fmt::Display for FailureEnvelope {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.message.fmt(output)
@@ -489,9 +423,6 @@ pub fn classify_compile(err: &CompileError) -> FailureEnvelope {
             };
             FailureEnvelope::new(class, Phase::Compile, err.to_string())
         }
-        CompileError::ModulePackage(crate::toolchain::ModulePackageError::Interrupted(_)) => {
-            FailureEnvelope::new(FailureClass::Infra, Phase::Compile, err.to_string())
-        }
         // Real GHC rejections carry `Diagnostics`. This arm is reserved for a
         // malformed extractor artifact or impossible internal request shape.
         CompileError::SessionValueSelection(_)
@@ -501,8 +432,7 @@ pub fn classify_compile(err: &CompileError) -> FailureEnvelope {
         | CompileError::SourceAdmission(_)
         | CompileError::ExactImportWitness(_)
         | CompileError::ArtifactInventory(_)
-        | CompileError::CompileInput(_)
-        | CompileError::ModulePackage(_) => {
+        | CompileError::CompileInput(_) => {
             FailureEnvelope::new(FailureClass::VersionSkew, Phase::Compile, err.to_string())
         }
         // The extractor ran, exited non-zero, and its stdout parsed as a valid
@@ -659,9 +589,6 @@ fn compile_failure_cause(err: &CompileError) -> CompileFailureCause {
         },
         CompileError::CompileInput(error) => CompileFailureCause::CompileInput {
             failure: error.clone(),
-        },
-        CompileError::ModulePackage(error) => CompileFailureCause::ModulePackage {
-            failure: error.into(),
         },
         CompileError::InputRejected(_) => CompileFailureCause::InputRejected,
         CompileError::Diagnostics(_) => CompileFailureCause::SourceDiagnostics,
@@ -1035,20 +962,6 @@ mod tests {
         assert_eq!(input["cause"]["kind"], "compile_input");
         assert_eq!(input["cause"]["failure"]["kind"], "missing_package_import");
         assert_eq!(input["cause"]["failure"]["module"], "Checked");
-        let package = classify_compile(&CompileError::ModulePackage(
-            crate::toolchain::ModulePackageError::IncompleteProduct {
-                unit: "main".into(),
-                module: "Support".into(),
-                availability: crate::cache::ProductAvailability::InterfaceOnly,
-            },
-        ));
-        let package = serde_json::to_value(package).unwrap();
-        assert_eq!(package["cause"]["kind"], "module_package");
-        assert_eq!(package["cause"]["failure"]["module"], "Support");
-        assert_eq!(
-            package["cause"]["failure"]["availability"],
-            "interface_only"
-        );
     }
 
     #[test]

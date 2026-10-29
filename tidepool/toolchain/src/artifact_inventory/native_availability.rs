@@ -1310,7 +1310,7 @@ impl<'a> NativeSupportRef<'a> {
                 .get(&binding.artifact)
                 .or_else(|| entries.get(&binding.artifact))
             {
-                Some(previous) => ArtifactEntry::merge_catalog_input_custody(previous, payload)?,
+                Some(previous) => ArtifactEntry::retain_identical(previous, payload)?,
                 None => Arc::clone(payload),
             };
             incoming.insert(binding.artifact, retained);

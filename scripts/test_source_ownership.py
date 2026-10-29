@@ -140,7 +140,6 @@ TEST_ONLY_MODULES = _ownership_table("modules", (
         'tidepool/toolchain/src/declaration_context/published_source/tests.rs',
         'tidepool/toolchain/src/declaration_context/published_source/history_properties.rs',
         'tidepool/toolchain/src/module_candidates/codec_measurement.rs',
-        'tidepool/toolchain/src/module_candidates/deployment/tests/product_carry.rs',
         'tidepool/toolchain/src/module_candidates/fixture_packets.rs',
         'tidepool/toolchain/src/module_candidates/fixture_packets/codec.rs',
         'tidepool/toolchain/src/module_candidates/product_decode_observer.rs',

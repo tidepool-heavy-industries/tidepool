@@ -33,7 +33,6 @@ use crate::{
     cache, certified_products, diag, extract_module_name, module_candidates, timing, CompileError,
 };
 
-mod catalog_inventory;
 mod execution_diagnostics;
 mod failure_sources;
 pub(crate) mod invocation_output;
@@ -44,10 +43,8 @@ mod world_value_selection_tests;
 pub(crate) use execution_diagnostics::InputArtifactDiagnostics;
 pub use execution_diagnostics::{compiler_scratch_directory, CompilerDiagnosticCapture};
 pub use production_entry::{
-    build_production_entry, load_production_entry, load_selected_production_entry,
-    load_selected_production_entry_with_catalog, prepare_frozen_production_entry,
-    prepare_frozen_production_entry_with_catalog, FrozenEntrySources, ProductionEntryOutput,
-    ProductionEntrySources,
+    load_selected_production_entry, prepare_frozen_production_entry, FrozenEntrySources,
+    ProductionEntryOutput, ProductionEntrySources,
 };
 pub use selected_session_values::{SelectedSessionValueOwners, SessionValueSelectionError};
 
@@ -1228,24 +1225,6 @@ fn immutable_candidates_in_context(
     scratch: &Path,
     reserved: BTreeSet<String>,
 ) -> Result<Option<Arc<module_candidates::CandidateSet>>, CompileError> {
-    immutable_candidates_in_context_with_catalog(
-        context,
-        producer,
-        include,
-        scratch,
-        reserved,
-        &crate::toolchain::CatalogSelection::FreshConfigured,
-    )
-}
-
-fn immutable_candidates_in_context_with_catalog(
-    context: &crate::declaration_join::ExactDeclarationContext,
-    producer: &[u8],
-    include: &[PathBuf],
-    scratch: &Path,
-    reserved: BTreeSet<String>,
-    catalog: &crate::toolchain::CatalogSelection,
-) -> Result<Option<Arc<module_candidates::CandidateSet>>, CompileError> {
     let mut protected = BTreeSet::new();
     for entry in context.interface_owners() {
         protected.insert((entry.owner.unit, entry.owner.module));
@@ -1310,14 +1289,7 @@ fn immutable_candidates_in_context_with_catalog(
                 })
                 .collect(),
         );
-    Ok(module_candidates::select_with_catalog(
-        catalog,
-        producer,
-        include,
-        scratch,
-        Some(&exclusions),
-    )?
-    .map(Arc::new))
+    Ok(module_candidates::select(producer, include, scratch, Some(&exclusions))?.map(Arc::new))
 }
 
 fn private_native_availability(
@@ -1382,27 +1354,7 @@ impl ModuleCandidateOffer {
         include: &[PathBuf],
         scratch: &Path,
     ) -> Result<Self, CompileError> {
-        Self::select_admitted_with_catalog(
-            endpoint,
-            include,
-            scratch,
-            &crate::toolchain::CatalogSelection::FreshConfigured,
-        )
-    }
-
-    pub fn select_admitted_with_catalog(
-        endpoint: &crate::toolchain::AdmittedCompilerEndpoint,
-        include: &[PathBuf],
-        scratch: &Path,
-        catalog: &crate::toolchain::CatalogSelection,
-    ) -> Result<Self, CompileError> {
-        let catalog = catalog.for_deployment(endpoint.deployment())?;
-        Self::select_originals_with_catalog(
-            endpoint.identity().producer_bytes(),
-            include,
-            scratch,
-            &catalog,
-        )
+        Self::select(endpoint.identity().producer_bytes(), include, scratch)
     }
 
     pub fn select(
@@ -1410,25 +1362,8 @@ impl ModuleCandidateOffer {
         include: &[PathBuf],
         scratch: &Path,
     ) -> Result<Self, CompileError> {
-        Self::select_originals_with_catalog(
-            producer,
-            include,
-            scratch,
-            &crate::toolchain::CatalogSelection::FreshConfigured,
-        )
-    }
-
-    fn select_originals_with_catalog(
-        producer: &[u8],
-        include: &[PathBuf],
-        scratch: &Path,
-        catalog: &crate::toolchain::CatalogSelection,
-    ) -> Result<Self, CompileError> {
         Ok(Self {
-            selected: module_candidates::select_with_catalog(
-                catalog, producer, include, scratch, None,
-            )?
-            .map(Arc::new),
+            selected: module_candidates::select(producer, include, scratch, None)?.map(Arc::new),
             producer: producer.to_vec(),
             include: include.to_vec(),
             exact: None,
@@ -1444,46 +1379,12 @@ impl ModuleCandidateOffer {
         scratch: &Path,
         context: Arc<crate::declaration_context::ExactCompileContext>,
     ) -> Result<Self, CompileError> {
-        Self::select_originals_in_context_with_catalog(
-            producer,
-            include,
-            scratch,
-            context,
-            &crate::toolchain::CatalogSelection::FreshConfigured,
-        )
-    }
-
-    pub fn select_in_context_with_catalog(
-        endpoint: &crate::toolchain::AdmittedCompilerEndpoint,
-        include: &[PathBuf],
-        scratch: &Path,
-        context: Arc<crate::declaration_context::ExactCompileContext>,
-        catalog: &crate::toolchain::CatalogSelection,
-    ) -> Result<Self, CompileError> {
-        let catalog = catalog.for_deployment(endpoint.deployment())?;
-        Self::select_originals_in_context_with_catalog(
-            endpoint.identity().producer_bytes(),
-            include,
-            scratch,
-            context,
-            &catalog,
-        )
-    }
-
-    fn select_originals_in_context_with_catalog(
-        producer: &[u8],
-        include: &[PathBuf],
-        scratch: &Path,
-        context: Arc<crate::declaration_context::ExactCompileContext>,
-        catalog: &crate::toolchain::CatalogSelection,
-    ) -> Result<Self, CompileError> {
-        let selected = immutable_candidates_in_context_with_catalog(
+        let selected = immutable_candidates_in_context(
             context.declarations(),
             producer,
             include,
             scratch,
             BTreeSet::new(),
-            catalog,
         )?;
         let private =
             private_native_availability(context.declarations(), producer, selected.as_deref())?;
@@ -1527,33 +1428,6 @@ impl ModuleCandidateOffer {
         )
     }
 
-    pub fn select_inspection_with_catalog(
-        endpoint: &crate::toolchain::AdmittedCompilerEndpoint,
-        include: &[PathBuf],
-        scratch: &Path,
-        context: Option<Arc<crate::declaration_join::ExactCompileContext>>,
-        values: Vec<(tidepool_repr::SessionModule, Arc<[u8]>)>,
-        retained: &[Arc<crate::checked_cell::CheckedValueArtifact>],
-        catalog: &crate::toolchain::CatalogSelection,
-    ) -> Result<Self, CompileError> {
-        let catalog = catalog.for_deployment(endpoint.deployment())?;
-        Self::select_inspection_for_with_catalog(
-            CheckedPurpose::Inspection,
-            endpoint.identity().producer_bytes(),
-            include,
-            scratch,
-            context,
-            values,
-            retained,
-            &catalog,
-        )
-        .inspect_err(|error| {
-            tracing::debug!(target: "tidepool::artifact_inventory::ambiguity_trace",
-                stage = "inspection_offer", outcome = "error", %error,
-                "native input construction refused");
-        })
-    }
-
     /// Reload compares candidate source for every original in the retained
     /// namespace, independently of whether the inspection query uses it.
     pub fn select_reload_inspection(
@@ -1586,28 +1460,6 @@ impl ModuleCandidateOffer {
         values: Vec<(tidepool_repr::SessionModule, Arc<[u8]>)>,
         retained: &[Arc<crate::checked_cell::CheckedValueArtifact>],
     ) -> Result<Self, CompileError> {
-        Self::select_inspection_for_with_catalog(
-            purpose,
-            producer,
-            include,
-            scratch,
-            context,
-            values,
-            retained,
-            &crate::toolchain::CatalogSelection::FreshConfigured,
-        )
-    }
-
-    fn select_inspection_for_with_catalog(
-        purpose: CheckedPurpose,
-        producer: &[u8],
-        include: &[PathBuf],
-        scratch: &Path,
-        context: Option<Arc<crate::declaration_join::ExactCompileContext>>,
-        values: Vec<(tidepool_repr::SessionModule, Arc<[u8]>)>,
-        retained: &[Arc<crate::checked_cell::CheckedValueArtifact>],
-        catalog: &crate::toolchain::CatalogSelection,
-    ) -> Result<Self, CompileError> {
         let owners = values
             .iter()
             .map(|(owner, _)| owner.module_name())
@@ -1639,14 +1491,8 @@ impl ModuleCandidateOffer {
             encode_inspection_authorization_for(purpose, &owners, inputs.baseline_authorization()),
             include,
         )?;
-        let selected = immutable_candidates_in_context_with_catalog(
-            &declarations,
-            producer,
-            include,
-            scratch,
-            owners,
-            catalog,
-        )?;
+        let selected =
+            immutable_candidates_in_context(&declarations, producer, include, scratch, owners)?;
         let private = private_native_availability(&declarations, producer, selected.as_deref())?;
         crate::declaration_context::trace_native_input_roles(
             "inspection_private_fragment",
@@ -1684,10 +1530,8 @@ impl ModuleCandidateOffer {
         display_context: Arc<crate::activation_preview::OriginalDisplayContext>,
         prototype: Arc<crate::checked_cell::ExactHostBindingPrototype>,
         specification: crate::activation_preview::ActivationPreviewSpecification,
-        catalog: &crate::toolchain::CatalogSelection,
     ) -> Result<Self, CompileError> {
         use crate::activation_preview::ActivationPreviewOffer;
-        let catalog = catalog.for_deployment(endpoint.deployment())?;
         let producer = endpoint.identity().producer_bytes();
         if crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(producer)
             .sha256()
@@ -1703,13 +1547,12 @@ impl ModuleCandidateOffer {
             ));
         }
         let declarations = display_context.declarations().clone();
-        let selected = immutable_candidates_in_context_with_catalog(
+        let selected = immutable_candidates_in_context(
             &declarations,
             producer,
             include,
             scratch,
             BTreeSet::new(),
-            &catalog,
         )?;
         let offer = ActivationPreviewOffer {
             specification,
@@ -3235,7 +3078,7 @@ impl certified_products::PackageInterfaceLookup for PackageInterfaceCatalog<'_> 
 impl PackageInterfaceCatalog<'_> {
     /// Availability supports owner admission; only authenticated target imports
     /// and selected native imports transfer inherited package authority.
-    fn select(
+    pub fn select(
         &self,
         groups: &[certified_products::PendingCertifiedGroup],
         target_imports: &[certified_products::PendingImportOwner],
@@ -3463,104 +3306,6 @@ pub(crate) fn compile_authored_products(
     .and_then(CompilationOutput::into_artifacts)
 }
 
-/// Build an explicitly selected immutable source cohort at its final deployment
-/// path. The declared probe and ordered targets run under build-action isolation;
-/// only authenticated originals are exported. Schema 5 retains original source
-/// paths while allowing the complete product container to move unchanged.
-pub fn build_deployment_module_package(
-    source_path: &Path,
-    targets: &[&str],
-    source_root: &Path,
-    scratch: &Path,
-    output_root: &Path,
-) -> Result<crate::toolchain::DeploymentModulePackage, CompileError> {
-    let (authority, source_selection) =
-        prepare_deployment_module_action(source_path, targets, source_root, scratch, output_root)?;
-    compile_build_action(
-        source_path,
-        targets,
-        &source_selection.include_roots(),
-        scratch,
-        BuildActionExport::DeploymentPackage {
-            output_root,
-            source_selection: &source_selection,
-        },
-    )?;
-    Ok(crate::toolchain::DeploymentModulePackage::load(
-        &output_root.join("catalog.json"),
-        &authority,
-    )?)
-}
-
-/// Inspect actual compiler capabilities without publishing a deployment catalog.
-/// Both successful and refused transactions retain their original raw outputs.
-pub fn inspect_deployment_module_package(
-    source_path: &Path,
-    targets: &[&str],
-    source_root: &Path,
-    scratch: &Path,
-    output_root: &Path,
-) -> Result<PathBuf, CompileError> {
-    let (_, source_selection) =
-        prepare_deployment_module_action(source_path, targets, source_root, scratch, output_root)?;
-    catalog_inventory::request(
-        output_root,
-        source_path,
-        targets,
-        scratch,
-        &source_selection,
-    )?;
-    let result = compile_build_action(
-        source_path,
-        targets,
-        &source_selection.include_roots(),
-        scratch,
-        BuildActionExport::CatalogInventory {
-            output_root,
-            source_selection: &source_selection,
-        },
-    );
-    let report = catalog_inventory::outcome(output_root, &result)?;
-    result?;
-    Ok(report)
-}
-
-fn prepare_deployment_module_action(
-    source_path: &Path,
-    targets: &[&str],
-    source_root: &Path,
-    scratch: &Path,
-    output_root: &Path,
-) -> Result<
-    (
-        crate::toolchain::CompilerDeploymentAuthority,
-        module_candidates::deployment::NativeCatalogSourceSelection,
-    ),
-    CompileError,
-> {
-    let source_selection =
-        module_candidates::deployment::prepare_build_roots(source_root, output_root)?;
-    if source_path != source_selection.snapshot_root.join("TidepoolCatalog.hs") {
-        return Err(
-            crate::toolchain::ModulePackageError::Format("native catalog probe path").into(),
-        );
-    }
-    validate_build_action_request(
-        source_path,
-        targets,
-        &source_selection.include_roots(),
-        scratch,
-        output_root,
-    )?;
-    let configuration = crate::toolchain::CompilerDeploymentConfiguration::from_env()
-        .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
-    let crate::toolchain::CompilerDeploymentConfiguration::Configured(authority) = configuration
-    else {
-        return Err(crate::toolchain::ModulePackageError::UnknownCompiler.into());
-    };
-    Ok((authority, source_selection))
-}
-
 /// Authority selected by the compilation owner, independently of cache hints.
 enum CompilationPolicy<'a> {
     Runtime {
@@ -3570,7 +3315,6 @@ enum CompilationPolicy<'a> {
         source_path: &'a Path,
         output: &'a Path,
         sources: &'a ProductionEntrySources,
-        catalog: Option<Arc<crate::toolchain::DeploymentModulePackage>>,
         settlement: &'a mut dyn FnMut(tidepool_extract_cmd::CompilerTransactionClose),
     },
     Exact {
@@ -3592,45 +3336,22 @@ enum CompilationPolicy<'a> {
 
 #[derive(Clone)]
 enum BuildActionExport<'a> {
-    PreparedFixture {
-        output: &'a Path,
-    },
-    DeploymentPackage {
-        output_root: &'a Path,
-        source_selection: &'a module_candidates::deployment::NativeCatalogSourceSelection,
-    },
-    CatalogInventory {
-        output_root: &'a Path,
-        source_selection: &'a module_candidates::deployment::NativeCatalogSourceSelection,
-    },
-    ProductionEntry {
-        output_root: &'a Path,
-        source_selection: &'a ProductionEntrySources,
-    },
+    PreparedFixture { output: &'a Path },
 }
 
 /// Disposable requests release scratch on return. Original entries reserve
 /// durable custody before execution and preserve it through every failure.
 enum CompilationOutputOwner {
     Scratch(TempDir),
-    Inspection(PathBuf),
     Original {
         preparation: production_entry::EntryPreparation,
-        diagnostics: OriginalFailureDiagnostics,
     },
-}
-
-#[derive(Clone, Copy)]
-enum OriginalFailureDiagnostics {
-    Hosted,
-    BuildAction,
 }
 
 impl CompilationOutputOwner {
     fn path(&self) -> &Path {
         match self {
             Self::Scratch(directory) => directory.path(),
-            Self::Inspection(directory) => directory,
             Self::Original { preparation, .. } => preparation.raw(),
         }
     }
@@ -3652,35 +3373,11 @@ impl CompilationOutputOwner {
             Self::Scratch(directory) => {
                 retain_compiler_failure(directory.path(), command, stderr, error)
             }
-            Self::Original {
-                diagnostics: OriginalFailureDiagnostics::Hosted,
-                ..
-            } => {
+            Self::Original { .. } => {
                 if let Some(failure) = metadata_failure {
                     tracing::warn!(%failure, path = %self.path().display(), "compiler diagnostic metadata is incomplete");
                 }
                 tracing::warn!(path = %self.path().display(), "retained failed compiler artifacts");
-                error
-            }
-            Self::Inspection(_)
-            | Self::Original {
-                diagnostics: OriginalFailureDiagnostics::BuildAction,
-                ..
-            } => {
-                // Build CLIs have no tracing subscriber. A diagnostic write
-                // cannot replace the typed primary failure.
-                use std::io::Write;
-                if let Some(failure) = metadata_failure {
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "compiler diagnostic metadata is incomplete: {failure}"
-                    );
-                }
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "compiler artifacts retained at {}",
-                    self.path().display()
-                );
                 error
             }
         }
@@ -3689,7 +3386,7 @@ impl CompilationOutputOwner {
     fn begin_execution(&mut self) -> Option<production_entry::EntrySubmission> {
         match self {
             Self::Original { preparation, .. } => Some(preparation.begin_execution()),
-            Self::Scratch(_) | Self::Inspection(_) => None,
+            Self::Scratch(_) => None,
         }
     }
 
@@ -3714,7 +3411,7 @@ impl CompilationOutputOwner {
 /// The action owns its current-directory scratch and an absent output directory.
 /// This policy uses a
 /// direct configured compiler and cannot read or publish runtime module
-/// candidates, deployment catalogs or mutable runtime build products.
+/// candidates or mutable runtime build products.
 /// Only portable code and metadata are exported; source-bound authority stays
 /// in its original compiler transaction and is never relocated or restamped.
 pub fn build_prepared_fixture(
@@ -4159,68 +3856,23 @@ fn compile_invocation_inner(
     crate::host_work::checkpoint()?;
     let layout = invocation_output::InvocationOutputLayout::new(inv.targets)?;
 
-    let (session_root, exact_context, deployment_export, authored) = match &policy {
+    let (session_root, exact_context, authored) = match &policy {
         CompilationPolicy::Runtime { .. }
         | CompilationPolicy::RetainedEntry { .. }
-        | CompilationPolicy::BuildAction {
-            export:
-                BuildActionExport::PreparedFixture { .. }
-                | BuildActionExport::CatalogInventory { .. }
-                | BuildActionExport::ProductionEntry { .. },
-            ..
-        } => (None, None, None, None),
-        CompilationPolicy::Exact { context, .. } => (None, Some(Arc::clone(context)), None, None),
+        | CompilationPolicy::BuildAction { .. } => (None, None, None),
+        CompilationPolicy::Exact { context, .. } => (None, Some(Arc::clone(context)), None),
         CompilationPolicy::Authored {
             session_root,
             context,
             admission,
             ..
-        } => (Some(*session_root), context.clone(), None, Some(*admission)),
-        CompilationPolicy::BuildAction {
-            export:
-                BuildActionExport::DeploymentPackage {
-                    output_root,
-                    source_selection,
-                },
-            ..
-        } => (None, None, Some((*output_root, *source_selection)), None),
-    };
-    let inventory_export = match &policy {
-        CompilationPolicy::BuildAction {
-            export:
-                BuildActionExport::CatalogInventory {
-                    output_root,
-                    source_selection,
-                },
-            ..
-        } => Some((*output_root, *source_selection)),
-        _ => None,
+        } => (Some(*session_root), context.clone(), Some(*admission)),
     };
     let allow_candidates = matches!(&policy, CompilationPolicy::Runtime { .. });
     let mut output_owner = match &policy {
         CompilationPolicy::RetainedEntry { output, .. } => CompilationOutputOwner::Original {
             preparation: production_entry::EntryPreparation::reserve(output)?,
-            diagnostics: OriginalFailureDiagnostics::Hosted,
         },
-        CompilationPolicy::BuildAction {
-            export:
-                BuildActionExport::ProductionEntry {
-                    output_root: output,
-                    ..
-                },
-            ..
-        } => CompilationOutputOwner::Original {
-            preparation: production_entry::EntryPreparation::reserve(output)?,
-            diagnostics: OriginalFailureDiagnostics::BuildAction,
-        },
-        CompilationPolicy::BuildAction {
-            export: BuildActionExport::CatalogInventory { output_root, .. },
-            ..
-        } => {
-            let raw = output_root.join("raw");
-            std::fs::create_dir(&raw)?;
-            CompilationOutputOwner::Inspection(TempDir::new_in(raw)?.keep())
-        }
         CompilationPolicy::BuildAction { scratch, .. } => {
             CompilationOutputOwner::Scratch(TempDir::new_in(scratch)?)
         }
@@ -4263,17 +3915,7 @@ fn compile_invocation_inner(
     if let Some(root) = session_root {
         cmd.session_root(root).certify_home_products();
     }
-    if matches!(&policy, CompilationPolicy::RetainedEntry { .. })
-        || deployment_export.is_some()
-        || inventory_export.is_some()
-        || matches!(
-            &policy,
-            CompilationPolicy::BuildAction {
-                export: BuildActionExport::ProductionEntry { .. },
-                ..
-            }
-        )
-    {
+    if matches!(&policy, CompilationPolicy::RetainedEntry { .. }) {
         cmd.certify_home_products();
     }
     invocation_timing.advance("exact_input_preparation");
@@ -4344,16 +3986,6 @@ fn compile_invocation_inner(
                 output_owner.endpoint_failure(&error, None);
                 CompileAttemptError::Endpoint(error)
             })?;
-            if let Some((output, _)) = inventory_export {
-                catalog_inventory::endpoint(
-                    output,
-                    endpoint.identity().producer_bytes(),
-                    &cmd.argv(),
-                    output_owner.path(),
-                    catalog_inventory::Phase::CompilerDeploymentAdmission,
-                )
-                .map_err(CompileAttemptError::Diagnostic)?;
-            }
             let deployment = crate::toolchain::admit_bound_endpoint(&endpoint)
                 .map_err(CompileAttemptError::Deployment)?;
             if !portable && deployment.package_source_association().is_none() {
@@ -4375,22 +4007,7 @@ fn compile_invocation_inner(
                     inv.include,
                     output_owner.path(),
                 )
-                .map_err(CompileAttemptError::ModulePackage)?
-            } else if let CompilationPolicy::RetainedEntry {
-                catalog: Some(package),
-                ..
-            } = &policy
-            {
-                package
-                    .validate_deployment(&deployment)
-                    .map_err(CompileAttemptError::ModulePackage)?;
-                module_candidates::select_acquired_catalog(
-                    package,
-                    endpoint.identity().producer_bytes(),
-                    inv.include,
-                    output_owner.path(),
-                )
-                .map_err(CompileAttemptError::ModulePackage)?
+                .map_err(CompileAttemptError::Io)?
             } else {
                 None
             };
@@ -4400,16 +4017,6 @@ fn compile_invocation_inner(
             }
             let producer = endpoint.identity().producer_bytes().to_vec();
 
-            if let Some((output, _)) = inventory_export {
-                catalog_inventory::endpoint(
-                    output,
-                    &producer,
-                    &cmd.argv(),
-                    output_owner.path(),
-                    catalog_inventory::Phase::CompilerExecution,
-                )
-                .map_err(CompileAttemptError::Diagnostic)?;
-            }
             invocation_timing.advance("submission_preparation");
             let preparation = CompilerDiagnosticCapture::preparing(output_owner.path(), &cmd);
             let selected_session_values = SelectedSessionValueOwners::from_command(&cmd)
@@ -4500,7 +4107,6 @@ fn compile_invocation_inner(
             if matches!(&error, CompileAttemptError::Endpoint(error) if error.definitely_unsubmitted())
                 || matches!(&error, CompileAttemptError::Deployment(_))
                 || matches!(&error, CompileAttemptError::Diagnostic(CompileError::Io(error))
-                    | CompileAttemptError::ModulePackage(crate::toolchain::ModulePackageError::Interrupted(error))
                     if error.kind() == std::io::ErrorKind::Interrupted)
             {
                 if let CompilationOutputOwner::Original { preparation, .. } = output_owner {
@@ -4542,8 +4148,7 @@ fn compile_invocation_inner(
         "extract spawn"
     );
 
-    if inventory_export.is_some()
-        || matches!(&output_owner, CompilationOutputOwner::Original { .. })
+    if matches!(&output_owner, CompilationOutputOwner::Original { .. })
         || matches!(
             &policy,
             CompilationPolicy::BuildAction {
@@ -4567,9 +4172,6 @@ fn compile_invocation_inner(
             }))
             .map_err(|error| CompileError::ExtractFailed(error.to_string()))?,
         )?;
-        if let Some((output, _)) = inventory_export {
-            catalog_inventory::phase(output, catalog_inventory::Phase::CompilerOutputDecode)?;
-        }
     }
     let compiler_stderr = run.output.stderr.clone();
     if let CompilationPolicy::BuildAction {
@@ -4669,21 +4271,12 @@ fn compile_invocation_inner(
         })()
         .map_err(|error| output_owner.retain_failure(&cmd, &compiler_stderr, error))?;
         invocation_timing.advance("retained_entry_seal");
-        let (source_path, sources, catalog) = match &policy {
+        let (source_path, sources) = match &policy {
             CompilationPolicy::RetainedEntry {
                 source_path,
                 sources,
-                catalog,
                 ..
-            } => (*source_path, *sources, catalog.as_ref()),
-            CompilationPolicy::BuildAction {
-                source_path,
-                export:
-                    BuildActionExport::ProductionEntry {
-                        source_selection, ..
-                    },
-                ..
-            } => (*source_path, *source_selection, None),
+            } => (*source_path, *sources),
             _ => {
                 return Err(CompileError::ExtractFailed(
                     "original output owner has a different compilation policy".into(),
@@ -4693,14 +4286,8 @@ fn compile_invocation_inner(
         let CompilationOutputOwner::Original { preparation, .. } = output_owner else {
             unreachable!("original output owner was borrowed for admission")
         };
-        let original = preparation.seal(
-            admitted,
-            source_path,
-            sources,
-            &deployment,
-            inv.targets,
-            catalog,
-        )?;
+        let original =
+            preparation.seal(admitted, source_path, sources, &deployment, inv.targets)?;
         invocation_timing.finish(true);
         return Ok(CompilationOutput::Original(original));
     }
@@ -4735,9 +4322,6 @@ fn compile_invocation_inner(
         );
         let evidence_bytes =
             CompilerSidecar::Dependencies.read(output_owner.path(), &inventory_operation)?;
-        if let Some((output, _)) = inventory_export {
-            catalog_inventory::phase(output, catalog_inventory::Phase::SourceEvidenceValidation)?;
-        }
         let exact_source = exact_request
             .as_ref()
             .map(|request| {
@@ -4784,9 +4368,6 @@ fn compile_invocation_inner(
         let exact = source_admission.exact();
         let evidence = Some(source_admission.completed());
         let evidence_facts = evidence.map(|completed| &**completed);
-        if let Some((output, _)) = inventory_export {
-            catalog_inventory::phase(output, catalog_inventory::Phase::ProductCertification)?;
-        }
         let receipt = &native.receipt;
         let captured_package_interfaces =
             certified_products::PackageInterfaceCustody::from_native_output(
@@ -4831,9 +4412,6 @@ fn compile_invocation_inner(
                 &mut validation,
             )
             .map_err(compiler_evidence_failure)?;
-            if let Some((output, selection)) = inventory_export {
-                catalog_inventory::inventory(output, selection, valid, certified.data())?;
-            }
             ensure_ready_module_inventory(&receipt.modules, valid)?;
             certified
         } else {
@@ -4871,8 +4449,7 @@ fn compile_invocation_inner(
         let (fresh_products, publication) = if (!matches!(
             &policy,
             CompilationPolicy::BuildAction { .. } | CompilationPolicy::RetainedEntry { .. }
-        ) || deployment_export.is_some())
-            && (exact_request.is_none() || deployment_export.is_some())
+        )) && (exact_request.is_none())
             && evidence.is_some()
         {
             let (products, publication) = module_candidates::prepare_publication(
@@ -5019,21 +4596,6 @@ fn compile_invocation_inner(
         artifacts.producer_identity = Some(producer.as_slice().try_into().map_err(|_| {
             CompileError::ExtractFailed("bound compiler producer identity length".into())
         })?);
-        module_candidates::record_deployment_acceptance(candidate_set.as_ref(), &receipt);
-        if let Some((output_root, source_selection)) = deployment_export {
-            valid_evidence.ok_or_else(|| {
-                CompileError::ModulePackage(crate::toolchain::ModulePackageError::OpenCohort)
-            })?;
-            let publication = publication.as_ref().ok_or_else(|| {
-                CompileError::ExtractFailed("module package publication unavailable".into())
-            })?;
-            module_candidates::deployment::export(
-                output_root,
-                source_selection,
-                &deployment,
-                publication,
-            )?;
-        }
         if exact_request.is_none()
             && !matches!(
                 &policy,
@@ -5441,7 +5003,6 @@ fn retain_exact_compile_receipts(source: &Path, destination: &Path) -> std::io::
 enum CompileAttemptError {
     Endpoint(tidepool_extract_cmd::SpawnError),
     Deployment(crate::toolchain::ToolchainError),
-    ModulePackage(crate::toolchain::ModulePackageError),
     Diagnostic(CompileError),
 }
 impl CompileAttemptError {
@@ -5449,7 +5010,6 @@ impl CompileAttemptError {
         match self {
             Self::Endpoint(error) => CompileError::CompilerEndpoint(error),
             Self::Deployment(error) => CompileError::ExtractFailed(error.to_string()),
-            Self::ModulePackage(error) => CompileError::ModulePackage(error),
             Self::Diagnostic(error) => error,
         }
     }
@@ -6250,13 +5810,7 @@ mod module_product_tests {
     }
 
     fn unexecuted_offer(scratch: &Path) -> ModuleCandidateOffer {
-        ModuleCandidateOffer::select_originals_with_catalog(
-            b"unexecuted preparation",
-            &[],
-            scratch,
-            &crate::toolchain::CatalogSelection::Acquired(None),
-        )
-        .unwrap()
+        ModuleCandidateOffer::select(b"unexecuted preparation", &[], scratch).unwrap()
     }
 
     #[test]
@@ -6583,22 +6137,9 @@ mod module_product_tests {
             modules: vec![],
         };
         let mut kept_paths = Vec::new();
-        let inspection = tempfile::tempdir_in(root.path()).unwrap().keep();
         let preparation =
             production_entry::EntryPreparation::reserve(&root.path().join("entry")).unwrap();
-        let hosted =
-            production_entry::EntryPreparation::reserve(&root.path().join("hosted-entry")).unwrap();
-        for owner in [
-            CompilationOutputOwner::Inspection(inspection),
-            CompilationOutputOwner::Original {
-                preparation: hosted,
-                diagnostics: OriginalFailureDiagnostics::Hosted,
-            },
-            CompilationOutputOwner::Original {
-                preparation,
-                diagnostics: OriginalFailureDiagnostics::BuildAction,
-            },
-        ] {
+        for owner in [CompilationOutputOwner::Original { preparation }] {
             let path = owner.path().to_owned();
             std::fs::write(path.join("owned-raw-packet"), b"already retained").unwrap();
             std::fs::write(
@@ -8821,258 +8362,6 @@ mod module_product_tests {
     }
 
     #[test]
-    #[ignore = "requires matched Haskell worker and frontend"]
-    #[serial_test::serial]
-    fn real_deployment_package_reuses_cohort_and_invalidates_source_shadow() {
-        use sha2::{Digest, Sha256};
-
-        let package = crate::toolchain::configured_module_package()
-            .unwrap()
-            .expect("requires the matched native runtime catalog");
-        package.assert_no_catalog_payload_files();
-        let source_selection = package.source_selection().clone();
-        let roots = source_selection.include_roots();
-        let catalog_path =
-            PathBuf::from(std::env::var_os(crate::toolchain::ENV_COMPILER_MODULES).unwrap());
-        let catalog: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
-        let root = catalog_path.parent().unwrap();
-        let cohort: std::collections::BTreeSet<_> = catalog["modules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|module| {
-                let owner: serde_json::Value = serde_json::from_slice(
-                    &std::fs::read(root.join(module["owner"]["path"].as_str().unwrap())).unwrap(),
-                )
-                .unwrap();
-                owner["module"].as_str().unwrap().to_owned()
-            })
-            .collect();
-        assert!(cohort.contains("Tidepool.Prelude"));
-        assert!(cohort.contains("Tidepool.FilePath"));
-        let compile_cache = PathBuf::from(
-            std::env::var_os("TIDEPOOL_COMPILE_CACHE_DIR").expect("isolated runner cache"),
-        );
-        let (endpoint, _) = crate::toolchain::bind_extract_endpoint().unwrap();
-        let products = crate::paths::build_products_dir(&endpoint.identity().producer_hex());
-        assert!(products.starts_with(&compile_cache));
-        match std::fs::read_dir(&products) {
-            Ok(entries) => assert_eq!(entries.count(), 0, "no prior module products"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!(
-                "isolated product inspection {}: {error}",
-                products.display()
-            ),
-        }
-        let source = include_str!("../tests/fixtures/deployment-module-package/Consumer.hs");
-        let original = crate::artifacts::test_support::compile_targets(
-            source,
-            &["result"],
-            &roots,
-            |_, _, _| {},
-        )
-        .expect("fresh-process packaged cohort reuse");
-        let cached: std::collections::BTreeSet<_> = original
-            .certified_groups
-            .iter()
-            .filter(|group| group.origin() == ProductOrigin::Cached)
-            .map(|group| group.owner().module.clone())
-            .collect();
-        assert!(cached.contains("Tidepool.Prelude"));
-        assert!(cached.contains("Tidepool.FilePath"));
-        assert!(original
-            .certified_groups
-            .iter()
-            .all(|group| !cohort.contains(&group.owner().module)
-                || group.origin() == ProductOrigin::Cached));
-        let owners: std::collections::BTreeMap<_, _> = original
-            .certified_groups
-            .iter()
-            .filter(|group| cohort.contains(&group.owner().module))
-            .map(|group| (group.owner().module.clone(), group.owner().clone()))
-            .collect();
-        let shadow = tempfile::tempdir().unwrap();
-        std::fs::create_dir(shadow.path().join("Tidepool")).unwrap();
-        let mut changed = std::fs::read(
-            source_selection
-                .root(crate::toolchain::NativeSourceRole::Stdlib)
-                .join("Tidepool/FilePath.hs"),
-        )
-        .unwrap();
-        changed.extend_from_slice(b"\n-- higher-priority source witness\n");
-        std::fs::write(shadow.path().join("Tidepool/FilePath.hs"), &changed).unwrap();
-        let mut shadow_roots = vec![shadow.path().to_owned()];
-        shadow_roots.extend(roots);
-        let shadowed = crate::artifacts::test_support::compile_targets(
-            source,
-            &["result"],
-            &shadow_roots,
-            |_, _, _| {},
-        )
-        .unwrap();
-        let source_witness = shadowed.completed_source_evidence.as_ref().unwrap();
-        let shadow_path = shadow.path().join("Tidepool/FilePath.hs");
-        assert!(source_witness.sources.iter().any(|source| {
-            source.path == shadow_path && source.sha256 == format!("{:x}", Sha256::digest(&changed))
-        }));
-        assert!(source_witness.modules.iter().any(|module| {
-            module.unit == "main"
-                && module.module == "Tidepool.FilePath"
-                && module.source == shadow_path
-                && module.product == crate::cache::ProductAvailability::InterfaceOnly
-        }));
-        assert!(shadowed
-            .certified_groups
-            .iter()
-            .all(|group| group.owner().module != "Tidepool.FilePath"));
-        let selected = shadowed
-            .issued_output
-            .as_ref()
-            .expect("issued compiler output")
-            .compiler_inputs();
-        let roles = selected.role_projection().snapshot_roles();
-        let file_path_role = &roles[&crate::declaration_join::ExactModuleIdentity {
-            unit: "main".into(),
-            module: "Tidepool.FilePath".into(),
-        }];
-        assert!(file_path_role.original().is_none());
-        assert!(matches!(
-            &selected.issued_artifacts().metadata_snapshot().artifacts[&file_path_role.interface()]
-                .payload,
-            crate::artifact_inventory::ArtifactPayload::Canonical(_)
-        ));
-        for module in ["Tidepool.FilePath", "Tidepool.Prelude"] {
-            let issued_groups = shadowed
-                .certified_groups
-                .iter()
-                .filter(|group| group.owner().module == module)
-                .map(|group| (group.origin(), group.owner()))
-                .fold(Vec::new(), |mut issuers, issuer| {
-                    if !issuers.contains(&issuer) {
-                        issuers.push(issuer);
-                    }
-                    issuers
-                });
-            let source_witnesses = shadowed.completed_source_evidence.as_ref().map(|evidence| {
-                evidence
-                    .modules
-                    .iter()
-                    .filter(|owner| owner.module == module)
-                    .collect::<Vec<_>>()
-            });
-            eprintln!(
-                "source shadow {module}: prior_owner={:?}; issued_groups={issued_groups:?}; source_witnesses={source_witnesses:?}",
-                owners.get(module)
-            );
-        }
-        for module in ["Tidepool.Prelude"] {
-            assert!(
-                shadowed
-                    .certified_groups
-                    .iter()
-                    .any(|group| group.owner().module == module
-                        && group.origin() == ProductOrigin::Fresh),
-                "{module} and its importer must be rebuilt"
-            );
-            assert!(!shadowed
-                .certified_groups
-                .iter()
-                .any(|group| group.owner().module == module
-                    && group.origin() == ProductOrigin::Cached));
-            let selected = shadowed
-                .issued_output
-                .as_ref()
-                .expect("issued compiler output")
-                .compiler_inputs();
-            let original = shadowed
-                .recovery_products
-                .iter()
-                .find(|product| product.owner().module == module)
-                .expect("fresh source has a certified Original");
-            let original_id = crate::artifact_inventory::ArtifactEntry::original_artifact_id(
-                original.module_interface().producer_sha256(),
-                original,
-            );
-            assert!(
-                selected
-                    .role_projection()
-                    .snapshot_roles()
-                    .iter()
-                    .any(|(owner, role)| {
-                        owner.module == module && role.original() == Some(original_id)
-                    }),
-                "the completed worker, not optional availability, selects the fresh Original"
-            );
-        }
-        assert!(
-            shadowed
-                .certified_groups
-                .iter()
-                .any(|group| group.origin() == ProductOrigin::Cached
-                    && owners.get(&group.owner().module) == Some(group.owner())),
-            "an unaffected original owner survives source shadowing"
-        );
-
-        let native_shadow = tempfile::tempdir().unwrap();
-        std::fs::create_dir(native_shadow.path().join("Tidepool")).unwrap();
-        let mut native_source = changed;
-        assert!(!std::str::from_utf8(&native_source)
-            .unwrap()
-            .contains("{-# NOINLINE normalise #-}"));
-        native_source.extend_from_slice(b"\n{-# NOINLINE normalise #-}\n");
-        std::fs::write(
-            native_shadow.path().join("Tidepool/FilePath.hs"),
-            native_source,
-        )
-        .unwrap();
-        let mut native_roots = vec![native_shadow.path().to_owned()];
-        native_roots.extend(source_selection.include_roots());
-        let native = crate::artifacts::test_support::compile_targets(
-            include_str!("../tests/fixtures/deployment-module-package/NativeConsumer.hs"),
-            &["result"],
-            &native_roots,
-            |_, _, _| {},
-        )
-        .unwrap();
-        assert!(native.certified_groups.iter().any(|group| {
-            group.owner().module == "Tidepool.FilePath" && group.origin() == ProductOrigin::Fresh
-        }));
-        assert!(native.certified_groups.iter().all(|group| {
-            group.owner().module != "Tidepool.FilePath" || group.origin() != ProductOrigin::Cached
-        }));
-        let native_selection = native
-            .issued_output
-            .as_ref()
-            .expect("issued compiler output")
-            .compiler_inputs();
-        let native_original = native
-            .recovery_products
-            .iter()
-            .find(|product| product.owner().module == "Tidepool.FilePath")
-            .unwrap();
-        let native_id = crate::artifact_inventory::ArtifactEntry::original_artifact_id(
-            native_original.module_interface().producer_sha256(),
-            native_original,
-        );
-        assert_eq!(
-            native_selection.role_projection().snapshot_roles()
-                [&crate::declaration_join::ExactModuleIdentity {
-                    unit: "main".into(),
-                    module: "Tidepool.FilePath".into(),
-                }]
-                .original(),
-            Some(native_id)
-        );
-        eprintln!(
-            "deployment catalog {}: {} packaged modules, {} cached owners; shadowed FilePath type evidence, fresh Prelude and demanded FilePath Original",
-            package.catalog_identity(),
-            cohort.len(),
-            cached.len()
-        );
-    }
-
-    #[test]
     #[serial_test::serial]
     fn production_entry_ambiguous_submission_cannot_be_released_by_later_refusal() {
         use production_entry::{EntryPreparation, EntrySubmission};
@@ -10017,10 +9306,13 @@ mod module_product_tests {
         );
         let manifest_path = moved.join("entry.json");
         let original_manifest = std::fs::read(&manifest_path).unwrap();
-        let mut obsolete: serde_json::Value = serde_json::from_slice(&original_manifest).unwrap();
-        obsolete["schema"] = 1.into();
-        std::fs::write(&manifest_path, serde_json::to_vec(&obsolete).unwrap()).unwrap();
-        assert!(load_selected_production_entry(&moved, &authority, &selected).is_err());
+        for schema in 1..6 {
+            let mut obsolete: serde_json::Value =
+                serde_json::from_slice(&original_manifest).unwrap();
+            obsolete["schema"] = schema.into();
+            std::fs::write(&manifest_path, serde_json::to_vec(&obsolete).unwrap()).unwrap();
+            assert!(load_selected_production_entry(&moved, &authority, &selected).is_err());
+        }
         for field in ["producer", "worker"] {
             let mut mismatched: serde_json::Value =
                 serde_json::from_slice(&original_manifest).unwrap();
@@ -11989,18 +11281,6 @@ pub(crate) mod test_support {
         with_settlement(|recipient| {
             crate::declaration_join::certify_authored_declaration_in_context(
                 module, path, source, includes, root, context, recipient,
-            )
-        })
-    }
-    pub(crate) fn prepare_frozen_production_entry_with_catalog(
-        sources: &FrozenEntrySources,
-        scratch: &Path,
-        output: &Path,
-        catalog: &crate::toolchain::CatalogSelection,
-    ) -> Result<ProductionEntryOutput, CompileError> {
-        with_settlement(|recipient| {
-            super::prepare_frozen_production_entry_with_catalog(
-                sources, scratch, output, catalog, recipient,
             )
         })
     }

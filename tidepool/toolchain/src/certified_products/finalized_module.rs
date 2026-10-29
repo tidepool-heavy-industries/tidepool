@@ -538,7 +538,6 @@ pub(super) fn decode_envelope_with_operation(
 #[derive(Clone, Debug)]
 pub(crate) struct CertifiedModuleInterface {
     facts: Arc<CanonicalFacts>,
-    input_custody: Option<Arc<crate::module_candidates::deployment::CapturedCatalogInputs>>,
 }
 
 /// Complete immutable compiler facts. Admission custody belongs to the facade.
@@ -625,52 +624,6 @@ impl CertifiedModuleInterface {
         self
     }
 
-    pub(crate) fn with_catalog_input_custody(
-        mut self,
-        custody: Arc<crate::module_candidates::deployment::CapturedCatalogInputs>,
-    ) -> Self {
-        self.input_custody = Some(custody);
-        self
-    }
-
-    pub(crate) fn merge_catalog_input_custody(
-        &self,
-        other: &Self,
-    ) -> Result<Self, crate::CompileError> {
-        if self != other {
-            return Err(crate::CompileError::ExtractFailed(
-                "catalog custody requires identical certified inputs".into(),
-            ));
-        }
-        let custody = match (&self.input_custody, &other.input_custody) {
-            (Some(first), Some(second)) => Some(
-                crate::module_candidates::deployment::CapturedCatalogInputs::merge(first, second)?,
-            ),
-            (Some(custody), None) | (None, Some(custody)) => Some(Arc::clone(custody)),
-            (None, None) => None,
-        };
-        let mut merged = self.clone();
-        merged.input_custody = custody;
-        Ok(merged)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn without_catalog_input_custody(mut self) -> Self {
-        self.input_custody = None;
-        self
-    }
-
-    pub(crate) fn original_input_origins(
-        &self,
-    ) -> Option<&crate::declaration_context::original_inputs::OwnedOriginalInputOrigins> {
-        self.input_custody.as_ref().map(|custody| &custody.origins)
-    }
-
-    pub(crate) fn catalog_input_custody(
-        &self,
-    ) -> Option<Arc<crate::module_candidates::deployment::CapturedCatalogInputs>> {
-        self.input_custody.clone()
-    }
     pub(crate) fn origin(&self) -> CanonicalOrigin {
         self.origin.clone()
     }
@@ -1247,7 +1200,6 @@ pub(super) fn issue_interfaces(
                 origin,
                 package_interfaces: selected_packages,
             }),
-            input_custody: None,
         });
     }
     Ok(issued)
@@ -1385,7 +1337,6 @@ pub(super) fn recover_interface(
             origin,
             package_interfaces: selected_packages,
         }),
-        input_custody: None,
     })
 }
 

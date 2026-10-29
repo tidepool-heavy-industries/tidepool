@@ -5758,7 +5758,6 @@ fn candidate_availability_preserves_interface_only_with_historical_dependency() 
             manifest_path: PathBuf::from("availability-only-does-not-read-manifest"),
             by_owner: BTreeMap::new(),
             contextual_native_availability: vec![products[2].clone()],
-            catalog_owner: None,
             input_transport: Vec::new(),
         };
         let input = OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
@@ -6093,7 +6092,6 @@ fn candidate_availability_keeps_partial_same_owner_input_permissions() {
             manifest_path: PathBuf::from("partial-input-availability"),
             by_owner: BTreeMap::new(),
             contextual_native_availability: availability,
-            catalog_owner: None,
             input_transport: Vec::new(),
         };
         let input = OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
@@ -6306,7 +6304,6 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
             manifest_path: PathBuf::from("authored-reuse-custody-only"),
             by_owner: BTreeMap::new(),
             contextual_native_availability: products,
-            catalog_owner: None,
             input_transport: Vec::new(),
         };
         let received = OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
@@ -6370,7 +6367,6 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
             manifest_path: PathBuf::from("retained-authored-availability-history"),
             by_owner: BTreeMap::new(),
             contextual_native_availability: products,
-            catalog_owner: None,
             input_transport: Vec::new(),
         };
         let received = OriginalCompilerInputs::from_candidates(&history, producer, &candidates)
@@ -6789,7 +6785,6 @@ fn native_availability_preserves_ambiguity_and_explicit_selection_refuses_confli
         manifest_path: PathBuf::from("ambiguous-availability-only"),
         by_owner: BTreeMap::new(),
         contextual_native_availability: vec![first.clone()],
-        catalog_owner: None,
         input_transport: Vec::new(),
     };
     let owner = identity(first.owner().unit.as_str(), first.owner().module.as_str());
@@ -7192,7 +7187,6 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
             manifest_path: PathBuf::from("authored-winner-availability"),
             by_owner: BTreeMap::new(),
             contextual_native_availability: vec![current.clone()],
-            catalog_owner: None,
             input_transport: Vec::new(),
         };
         let received = OriginalCompilerInputs::from_candidates(&context, producer, &availability)
@@ -7285,7 +7279,6 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
             manifest_path: PathBuf::from("authored-other-availability"),
             by_owner: BTreeMap::new(),
             contextual_native_availability: vec![products[1].clone()],
-            catalog_owner: None,
             input_transport: Vec::new(),
         };
         let competing_native = entries[1].descriptor.id;
@@ -11135,7 +11128,6 @@ fn candidate_native_availability_preserves_unselected_historical_offers() {
         manifest_path: PathBuf::from("candidate-manifest-not-consumed-by-native-issuance"),
         by_owner: BTreeMap::new(),
         contextual_native_availability: vec![fresh],
-        catalog_owner: None,
         input_transport: Vec::new(),
     };
     let mut histories = 0;
@@ -11500,7 +11492,6 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
                     } else {
                         vec![native.clone()]
                     },
-                    catalog_owner: None,
                     input_transport: Vec::new(),
                 };
                 let reused =
@@ -12188,7 +12179,6 @@ fn candidate_custody_preserves_issued_availability_without_selecting_execution()
         manifest_path: PathBuf::from("candidate-native-issuance-only"),
         by_owner: BTreeMap::new(),
         contextual_native_availability: vec![fresh],
-        catalog_owner: None,
         input_transport: Vec::new(),
     };
     let assert_candidate_custody = |context: &ExactDeclarationContext| {

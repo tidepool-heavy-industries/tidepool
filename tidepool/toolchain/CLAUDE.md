@@ -31,7 +31,7 @@ missing members and inaccessible members retain distinct failures. Cancellation
 is a refusal and does not authorize worker submission.
 
 The resident compiler owns dependency-validated module reuse. Native module
-candidates, deployment catalogs and retained entries keep their own certified
+candidates and retained entries keep their own certified
 reuse boundaries. There is no separate Rust invocation-output memo: a repeated
 request enters the compiler even when an unusual zero-product result could have
 been reused without it. Matched measurements own any performance claim.
@@ -57,7 +57,7 @@ producer outcome and independent compiler-settlement evidence.
 Native build actions bind only to the authenticated compiler service owned by
 their action; portable prepared fixtures keep their direct worker. The native
 module-package CLI preserves that service's endpoint coordinates while clearing
-ambient cache and catalog selections. Build failures retain disposable-output
+ambient cache selections. Build failures retain disposable-output
 diagnostics in private producer scratch. EntryPreparation preserves original
 entry output in its reserved stage, and inspection keeps its own raw output;
 those owners report their existing paths without diagnostic copies.
@@ -186,7 +186,7 @@ pinned global database before loading packages. User databases and ambient
 compilation. Native oracle actions select that same global database explicitly.
 
 Build actions never read or publish the runtime module-candidate store,
-deployment catalog or runtime build-products directory. Production readers
+runtime build-products directory. Production readers
 validate every requested prepared program, typed-site sidecar, metadata and
 self-contained portable result before export. Native product certification stays
 on the native output path. The directory
@@ -202,87 +202,21 @@ existing failure-artifact owner preserves the raw compiler report, stderr,
 status and request; the CLI prints every typed diagnostic and source span.
 These files are diagnostic observations and cannot hydrate fixture authority.
 
-## Deployment catalog production
+## Retained runtime originals
 
 Production entries reserve an exclusive `<entry>.preparing` container beneath
-the caller's durable output parent before compiler execution. Raw outputs,
-stdout, stderr and status remain there after uncertain submission or sealing failure.
-Sealing validates the complete original through the shared loader, syncs it,
-and renames that same container to the ready path without copying artifacts.
-An unfinished identity with uncertain or completed submission refuses
-recompilation; another preparation requires a fresh identity. A typed proven
-zero-submission refusal may release only its own unused reservation, syncing
-the parent. A retry confirms the absent name before reserving it again.
-Runtime source owners retain the UUID parent. Build-action
-owners control their output-tree cleanup, so a fresh Buck action tree has fresh
-preparation custody rather than recovering a removed original.
+its caller-owned durable output parent before compiler execution. Raw outputs,
+stdout, stderr and status remain there after uncertain submission or sealing
+failure. Sealing authenticates and syncs that complete original before renaming
+the same container to its final path. An unfinished identity with uncertain or
+completed submission refuses recompilation. A proven zero-submission refusal
+may release only its own unused reservation.
 
-`build_deployment_module_package` uses that same build-action compiler policy,
-with authenticated catalog export instead of portable fixture export. Its caller
-supplies the snapshot’s `TidepoolCatalog.hs` probe, ordered targets, retained
-snapshot root, private current-directory scratch and absent output directory. Complete worker evidence and the canonical
-module-product owner admit the closed source cohort before catalog export.
-Preparing those catalog records grants no runtime candidate publication.
-
-`tidepool-module-package build` receives `--source`, repeated `--target`,
-`--source-root` and `--output-root`. The build action supplies the configured
-frontend, worker, compiler deployment manifest and GHC libdir. The CLI removes
-inherited resident/cache selection and contains temporary files in its own
-scratch. Schema 5 records `source_selection` with the canonical retained snapshot,
-ordered `StableEffects`, `Stdlib`, `Actors`, and `Jev` roles, and the complete
-Haskell source manifest including the probe. These roles resolve to `effects`,
-`lib`, `actors`, and `jev/core`; each directory must exist, without source aliases.
-The worker include list must equal these roots in order, and every catalog source
-and home dependency must belong to their union. Source selection is checked again
-after compilation before exporting compiler-issued evidence unchanged. Product
-references are relative to the opened catalog's canonical parent, so the complete container can move without rewriting its bytes. Source
-paths cannot move or alias other paths. The source guard remains separate from
-qualification's actual Nix registration, NAR and GC-root checks. Earlier catalogs
-are rejected and must be regenerated through the matched producer.
-
-`configured_module_source_selection` shares catalog schema, compiler authority,
-source manifest and alias validation without hydrating native products. The
-acquired package is retained explicitly by its workspace/session and cell admission.
-New acquisition validates the catalog, every artifact, canonical companion and
-source observation. Borrowing uses the captured original bytes and single decoded
-products until release or reload; it checks current source/import witnesses,
-package interfaces and exact declaration compatibility without reauthenticating
-the static acquired image. Catalog receiving aliases name sealed captured parts and never promise readable
-payload files. Catalog acquisition keeps one eager arena, including native Census
-and execution graphs, and creates no duplicate payload tree. Continued requests
-consume those parts strictly; selected exact-context writers and GHC mutable
-interface views remain separate materializers. Certified originals retain their
-captured custody after a run is released.
-Deployment records share a dependency proof only after every distinct physical
-evidence file authenticates its exact SHA-256 and length. Each fresh source
-validation stage walks shared proofs once, including negative import witnesses.
-Read-only bundle permissions do not replace new-acquisition checks.
-Actual Nix registration, NAR, retention and final bundle qualification remain the
-qualification owner’s independent checks.
-
-Artifact identity compares durable certified bytes. A fresh native source
-admission witness and acquired input custody belong to the issuing view, not the
-shared semantic vertex. Independent admission retains its own witness; a join
-keeps the receiving view's witness while combining compatible custody. Sparse
-view overrides include explicit absent witnesses when needed to mask another
-parent's proof. Detached selection retains those exact overrides. Tests must
-cross source-witness differences with acquired custody, rather than treating
-outer artifact equality as equality of issuing authority.
-
-`tidepool-module-package inspect` uses the same declared snapshot, probe, targets,
-direct configured endpoint and build-action source guards as `build`. It writes
-`catalog-inventory.json` only after actual product certification, with canonical
-interfaces and optional Core, native owners, native group counts, and each
-worker module’s `ProductAvailability`. Diagnostic inventory schema 2 names native
-`source_admission_sha256` separately from canonical interface `source_sha256`;
-recovery preserves canonical identity without issuing the native admission witness.
-This deliberately replaces the schema 1 native hash key. It publishes no catalog or candidates.
-`request.json`, `invocation.json`, and `outcome.json` preserve source and producer
-identity, the ordered roots, and refusal stage. Both CLI scratch and the recursive
-compiler transaction under `output-root/raw` are retained, including stdout,
-stderr, build products and dependency evidence. Raw worker flags in a refusal
-report remain explicitly unadmitted; missing canonical counts are not zeroes.
-Inspection has no internal wall timeout; its execution owner supplies one.
+Entry schema 6 carries only a frozen ordered source selection and self-contained
+original output. Native catalogs, packaged builtin entries and linked catalog
+dependencies are unsupported. Earlier entry schemas require regeneration with
+the matching reader. Completed-original reopening validates the exact source,
+compiler package profile and physical output without executing source.
 
 ## Native handoff acceptance
 

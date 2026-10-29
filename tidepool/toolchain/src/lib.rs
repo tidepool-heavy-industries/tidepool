@@ -83,9 +83,6 @@ impl From<Result<tidepool_extract_cmd::ExtractRun, tidepool_extract_cmd::SpawnEr
 /// keeps compiling unchanged.
 #[derive(Error, Debug)]
 pub enum CompileError {
-    /// Explicit immutable candidate configuration refused before compilation.
-    #[error(transparent)]
-    ModulePackage(#[from] crate::toolchain::ModulePackageError),
     #[error(transparent)]
     SessionValueSelection(#[from] crate::artifacts::SessionValueSelectionError),
     /// I/O error during file operations or process execution.

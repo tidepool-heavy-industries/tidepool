@@ -250,14 +250,6 @@ impl CertifiedRecoveryProduct {
             _ => false,
         };
         same_admission
-            && match (
-                self.module_interface.catalog_input_custody(),
-                other.module_interface.catalog_input_custody(),
-            ) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(&left, &right),
-                _ => false,
-            }
     }
 
     /// Completed-source admission for this acquisition. Recovery retains canonical
@@ -296,26 +288,6 @@ impl CertifiedRecoveryProduct {
         &self,
     ) -> Option<&Arc<crate::execution_source::CertifiedExecutionSourceGraph>> {
         self.execution_source.as_ref()
-    }
-    pub(crate) fn merge_catalog_input_custody(
-        &self,
-        other: &Self,
-    ) -> Result<Self, crate::CompileError> {
-        if !self.same_durable_artifact(other) {
-            return Err(crate::CompileError::ExtractFailed(
-                "native custody requires identical durable certified inputs".into(),
-            ));
-        }
-        let mut merged = self.clone();
-        merged.module_interface = self
-            .module_interface
-            .merge_catalog_input_custody(&other.module_interface)?;
-        Ok(merged)
-    }
-    #[cfg(test)]
-    pub(crate) fn without_catalog_input_custody(mut self) -> Self {
-        self.module_interface = self.module_interface.without_catalog_input_custody();
-        self
     }
 }
 

@@ -3,7 +3,7 @@
 //! dependency witnesses remain independent inputs to this check.
 
 use crate::artifact_inventory::SelectedOriginalGroupScope;
-use std::borrow::{Borrow, Cow};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,9 +38,7 @@ pub(crate) fn capture_independent_package_interfaces(
 }
 pub(crate) mod native_demand;
 pub(crate) use native_demand::NativeDemandPacket;
-mod entry_dependencies;
 mod finalized_module;
-pub(crate) use entry_dependencies::EntryDependencySelection;
 mod retained_core;
 pub(crate) use finalized_module::{
     CanonicalFacts, CanonicalOrigin, CanonicalSourceImport, CertifiedModuleInterface,
@@ -13763,108 +13761,12 @@ pub(crate) fn certify_products(
     )
 }
 
-/// Differences here select new binding issuance; they are not admission failures.
-#[derive(Clone, Copy, Debug)]
-enum CatalogBindingDifference {
-    Payload,
-    Canonical,
-    Recipe,
-    Groups,
-    Requirements,
-    Packages,
-}
-
 #[derive(Default)]
 struct OriginalIssuanceWork {
     inherited_reuses: u64,
-    catalog_originals: u64,
-    catalog_reuses: u64,
-    catalog_reused_product_bytes: u64,
-    catalog_payload_changes: u64,
-    catalog_canonical_changes: u64,
-    catalog_recipe_changes: u64,
-    catalog_group_changes: u64,
-    catalog_requirement_changes: u64,
-    catalog_package_changes: u64,
     new_issues: u64,
     copied_product_bytes: u64,
     encoded_certificate_bytes: u64,
-}
-
-impl OriginalIssuanceWork {
-    fn new_binding(&mut self, difference: CatalogBindingDifference) {
-        match difference {
-            CatalogBindingDifference::Payload => self.catalog_payload_changes += 1,
-            CatalogBindingDifference::Canonical => self.catalog_canonical_changes += 1,
-            CatalogBindingDifference::Recipe => self.catalog_recipe_changes += 1,
-            CatalogBindingDifference::Groups => self.catalog_group_changes += 1,
-            CatalogBindingDifference::Requirements => self.catalog_requirement_changes += 1,
-            CatalogBindingDifference::Packages => self.catalog_package_changes += 1,
-        }
-    }
-}
-
-/// Called only after current source and receipt admission. Equality earns reuse
-/// of an issued binding; a valid different selection still receives a new one.
-fn compare_catalog_original_binding<'a>(
-    original: &'a crate::recovery_artifacts::CertifiedRecoveryProduct,
-    owner: &CachedHomeOwner,
-    interface: &[u8],
-    product: &[u8],
-    package_bytes: &[u8],
-    groups: &[Arc<AuthenticatedOriginalGroup>],
-    canonical: &CertifiedModuleInterface,
-    execution_source: Option<&Arc<crate::execution_source::CertifiedExecutionSourceGraph>>,
-    requirements: &BTreeMap<(String, String), [u8; 32]>,
-    packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
-) -> Result<&'a OriginalNativeWitness, CatalogBindingDifference> {
-    if original.owner() != owner
-        || original.interface_bytes() != interface
-        || original.product_bytes() != product
-        || original.package_imports_bytes() != package_bytes
-    {
-        return Err(CatalogBindingDifference::Payload);
-    }
-    if original.module_interface() != canonical {
-        return Err(CatalogBindingDifference::Canonical);
-    }
-    let native = original.original_native();
-    if !native.matches_original(original) {
-        return Err(CatalogBindingDifference::Payload);
-    }
-    if original.execution_source() != execution_source
-        || native.execution_source_digest() != execution_source.map(|graph| graph.digest())
-    {
-        return Err(CatalogBindingDifference::Recipe);
-    }
-    let mut ordinals = BTreeSet::new();
-    if groups.len() != native.groups.len()
-        || groups.iter().any(|current| {
-            !ordinals.insert(current.group.original_ordinal())
-                || current.owner() != owner
-                || native
-                    .group(current.group.original_ordinal())
-                    .is_none_or(|issued| {
-                        issued.group() != current.group.as_ref()
-                            || issued.imports() != current.imports.as_ref()
-                    })
-        })
-    {
-        return Err(CatalogBindingDifference::Groups);
-    }
-    if &native.interface_requirements != requirements {
-        return Err(CatalogBindingDifference::Requirements);
-    }
-    // Issuance retains only packages referenced by these exact imports. Extra
-    // accepted packages do not change this original's binding.
-    if native
-        .packages
-        .iter()
-        .any(|(owner, issued)| packages.get(owner) != Some(issued))
-    {
-        return Err(CatalogBindingDifference::Packages);
-    }
-    Ok(native)
 }
 
 pub(crate) fn certify_products_with_validation(
@@ -14240,43 +14142,22 @@ pub(crate) fn certify_products_with_validation(
                 {
                     return Err(CertificationError::StaleEvidence);
                 }
-                let metadata =
-                    bundle
-                        .product
-                        .metadata_input()
-                        .ok_or(CertificationError::Mismatch(
-                            "candidate metadata acquisition",
-                        ))?;
-                use crate::module_candidates::CandidateMetadataInput;
-                let interface = match &metadata {
-                    CandidateMetadataInput::Captured(original) => {
-                        if original.owner() != &bundle.owner {
-                            return Err(CertificationError::Mismatch("candidate metadata owner"));
-                        }
-                        Cow::Borrowed(original.interface_bytes())
-                    }
-                    CandidateMetadataInput::Physical => Cow::Owned(read_bounded_with_operation(
-                        &bundle.iface_path,
-                        PACKAGE_INTERFACE_LIMIT,
-                        &validation.inventory,
-                    )?),
-                };
+                let interface = read_bounded_with_operation(
+                    &bundle.iface_path,
+                    PACKAGE_INTERFACE_LIMIT,
+                    &validation.inventory,
+                )?;
                 if sha(&interface) != accepted.skinny_iface_sha256 {
                     return Err(CertificationError::StaleEvidence);
                 }
                 drop(interface);
-                let sidecar = match metadata {
-                    CandidateMetadataInput::Captured(original) => {
-                        Cow::Borrowed(original.package_imports_bytes())
-                    }
-                    CandidateMetadataInput::Physical => Cow::Owned(read_bounded_with_operation(
-                        &bundle.package_imports_path,
-                        32 << 20,
-                        &validation.inventory,
-                    )?),
-                };
+                let sidecar = read_bounded_with_operation(
+                    &bundle.package_imports_path,
+                    32 << 20,
+                    &validation.inventory,
+                )?;
                 if hex(&sha(&sidecar)) != bundle.package_imports_sha256
-                    || sidecar.as_ref() != bundle.package_imports_bytes.as_slice()
+                    || sidecar.as_slice() != bundle.package_imports_bytes.as_slice()
                 {
                     return Err(CertificationError::StaleEvidence);
                 }
@@ -15089,34 +14970,6 @@ pub(crate) fn certify_products_with_validation(
                         .map(|proof| &proof.graph),
                     ProductOrigin::RetainedCore => None,
                 };
-                if origin == ProductOrigin::Cached {
-                    if let Some(issued) = candidates
-                        .and_then(|set| set.by_owner.get(&(owner.unit.clone(), owner.module.clone())))
-                        .filter(|bundle| bundle.owner == owner)
-                        .and_then(|bundle| bundle.product.deployment_original())
-                    {
-                        issuance_work.catalog_originals += 1;
-                        match compare_catalog_original_binding(
-                            issued, &owner, interface, product_bytes, package_bytes, &original,
-                            canonical_interface, execution_source, &accepted.interface_requirements,
-                            &receipt.packages,
-                        ) {
-                            Ok(native) => {
-                                // Preserve issuance's current package observation. Immutable
-                                // equality does not authorize a fresh filesystem selection.
-                                native.validate_package_interfaces(validation)?;
-                                issuance_work.catalog_reuses += 1;
-                                issuance_work.catalog_reused_product_bytes += product_bytes.len() as u64;
-                                // Source identity in the durable certificate alone grants no
-                                // current-source witness. This request admitted it above.
-                                let admission = OriginalSourceAdmission::admit(&owner, canonical_interface, Arc::clone(&completed_source))?;
-                                return crate::recovery_artifacts::CertifiedRecoveryProduct::from_source_admission(issued.clone(), admission)
-                                    .map_err(|_| CertificationError::Mismatch("catalog original current source"));
-                            }
-                            Err(difference) => issuance_work.new_binding(difference),
-                        }
-                    }
-                }
                 let witness = issue_home_certification_with_validation(
                     &owner,
                     &original,
@@ -15162,15 +15015,6 @@ pub(crate) fn certify_products_with_validation(
         tracing::debug!(target: "tidepool_toolchain::module_candidates",
             phase = "original_native_issuance_work",
             inherited_reuses = issuance_work.inherited_reuses,
-            catalog_originals = issuance_work.catalog_originals,
-            catalog_reuses = issuance_work.catalog_reuses,
-            catalog_reused_product_bytes = issuance_work.catalog_reused_product_bytes,
-            catalog_payload_changes = issuance_work.catalog_payload_changes,
-            catalog_canonical_changes = issuance_work.catalog_canonical_changes,
-            catalog_recipe_changes = issuance_work.catalog_recipe_changes,
-            catalog_group_changes = issuance_work.catalog_group_changes,
-            catalog_requirement_changes = issuance_work.catalog_requirement_changes,
-            catalog_package_changes = issuance_work.catalog_package_changes,
             new_issues = issuance_work.new_issues,
             copied_product_bytes = issuance_work.copied_product_bytes,
             encoded_certificate_bytes = issuance_work.encoded_certificate_bytes,
@@ -15295,69 +15139,6 @@ mod home_self_issuer_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
-
-    #[test]
-    fn catalog_original_binding_compares_exact_import_versions_and_complete_census() {
-        let child = inherited_owner("Child");
-        let original = full_native_fixture(
-            "Parent",
-            vec![
-                (
-                    7,
-                    vec![PendingImportOwner::Source {
-                        owner: child.clone(),
-                        original_ordinal: 11,
-                        binder: testing::identity("Child", "entry_11"),
-                    }],
-                ),
-                (13, vec![]),
-            ],
-            17,
-        );
-        let native = original.original_native();
-        let groups = native
-            .groups
-            .iter()
-            .map(|group| group.admitted(native).unwrap())
-            .collect::<Vec<_>>();
-        let compare = |groups: &[PendingCertifiedGroup]| {
-            compare_catalog_original_binding(
-                &original,
-                original.owner(),
-                original.interface_bytes(),
-                original.product_bytes(),
-                original.package_imports_bytes(),
-                &nominal_pending_groups(groups, &InventoryOperation::new(Default::default()))
-                    .unwrap()
-                    .0,
-                original.module_interface(),
-                original.execution_source(),
-                &native.interface_requirements,
-                &native.packages,
-            )
-        };
-        assert!(compare(&groups).is_ok());
-        let mut rebound = groups.clone();
-        let PendingImportOwner::Source { owner, .. } =
-            &mut Arc::make_mut(&mut rebound[0].imports)[0]
-        else {
-            panic!("source edge control");
-        };
-        owner.module_version = ModuleVersion([99; 32]);
-        assert!(matches!(
-            compare(&rebound),
-            Err(CatalogBindingDifference::Groups)
-        ));
-        assert!(matches!(
-            compare(&groups[..1]),
-            Err(CatalogBindingDifference::Groups)
-        ));
-        let duplicate = vec![groups[0].clone(), groups[0].clone()];
-        assert!(matches!(
-            compare(&duplicate),
-            Err(CatalogBindingDifference::Groups)
-        ));
-    }
 
     mod artifact_view_group_index_properties;
     mod complete_original_admission_properties;
@@ -21517,7 +21298,6 @@ pub(crate) mod tests {
                         } else {
                             vec![]
                         },
-                        catalog_owner: None,
                         input_transport: Vec::new(),
                     };
                     let private =
@@ -22542,7 +22322,6 @@ pub(crate) mod tests {
                     } else {
                         vec![native.clone()]
                     },
-                    catalog_owner: None,
                     input_transport: Vec::new(),
                 };
                 let reused =
@@ -22688,7 +22467,6 @@ pub(crate) mod tests {
                     manifest_path: PathBuf::from("selected-fragment-native-issuance-only"),
                     by_owner: BTreeMap::new(),
                     contextual_native_availability: vec![native.clone()],
-                    catalog_owner: None,
                     input_transport: Vec::new(),
                 };
                 OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
@@ -32631,7 +32409,6 @@ pub(crate) mod tests {
         (
             CandidateSet {
                 input_transport: Vec::new(),
-                catalog_owner: None,
                 manifest_path: root.join("unused.cbor"),
                 by_owner: BTreeMap::from([
                     (("main".into(), "A".into()), a),
