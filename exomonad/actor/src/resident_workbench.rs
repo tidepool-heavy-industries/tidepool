@@ -5550,38 +5550,6 @@ impl ResidentMachineMeasurement {
     }
 }
 
-/// The fixed nominal type and compiler recipe for an original host binding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum HostCarrierKind {
-    Json,
-}
-
-impl HostCarrierKind {
-    fn host_binding_type(self) -> HostBindingType {
-        match self {
-            HostCarrierKind::Json => HostBindingType::JSON_VALUE,
-        }
-    }
-
-    fn type_name(self) -> &'static str {
-        match self {
-            HostCarrierKind::Json => JSON_INPUT_TYPE_NAME,
-        }
-    }
-
-    fn anchor(self) -> &'static str {
-        match self {
-            HostCarrierKind::Json => JSON_INPUT_ANCHOR,
-        }
-    }
-
-    fn imports(self) -> SourceImports {
-        match self {
-            HostCarrierKind::Json => json_input_carrier_imports(),
-        }
-    }
-}
-
 /// Shared checkout boundary for every actor machine entry path. Fenced
 /// fragments and installed actor programs differ above this layer, but use
 /// exactly the same admission and settlement mechanism. Every checkout
@@ -5891,27 +5859,6 @@ impl HostInputRetirement {
 
     fn mounted_input(&self) -> &MountedHostInput {
         &self.input
-    }
-}
-
-/// A named host result whose mount remains guarded until its owned effect step
-/// accepts it. The name is presentation; the guard carries exact runtime proof.
-pub(crate) struct RetainedHostBinding {
-    name: String,
-    mounted: Option<HostInputRetirement>,
-}
-
-impl RetainedHostBinding {
-    pub(crate) fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub(crate) fn accept(&mut self) -> Result<String, ResidentActorWorkbenchError> {
-        if let Some(mounted) = self.mounted.as_mut() {
-            mounted.keep_binding()?;
-        }
-        self.mounted.take();
-        Ok(self.name.clone())
     }
 }
 
@@ -6423,10 +6370,6 @@ pub struct ResidentActorWorkbench<H, O> {
     private_execution: Option<Arc<ExecutionPrivateScope>>,
     #[cfg(test)]
     pub(crate) activation_preview_observer: Option<ActivationPublicationObserver>,
-}
-
-enum OwnedHostPayload {
-    Json(serde_json::Value),
 }
 
 /// Live execution state for one workbench item that suspended on an actor
@@ -11154,7 +11097,7 @@ where
             .access
             .with_machine(context.clone(), move |session, _, _| {
                 Ok(session
-                    .host_binding_prototype(HostCarrierKind::Json.host_binding_type(), digest)
+                    .host_binding_prototype(HostBindingType::JSON_VALUE, digest)
                     .map(|prototype| HostInputType {
                         binding: HostInputBinding::CellJson,
                         signature: Arc::new(prototype.compiler().signature().clone()),
@@ -11165,9 +11108,7 @@ where
         if retained.is_some() {
             return Ok(retained);
         }
-        let (carrier, dependencies) = self
-            .prepare_host_input(context.clone(), HostCarrierKind::Json, None)
-            .await?;
+        let (carrier, dependencies) = self.prepare_json_input(context.clone(), None).await?;
         let evidence = HostInputType {
             binding: HostInputBinding::CellJson,
             signature: Arc::new(
@@ -11181,7 +11122,7 @@ where
                 .map_err(ResidentActorWorkbenchError::Resident)?
                 .clone(),
         };
-        // prepare_host_input has settled compiler END and retained its original
+        // prepare_json_input has settled compiler END and retained its original
         // reusable prototype. This reservation has never installed a binding.
         drop(carrier);
         drop(dependencies);
@@ -11195,9 +11136,7 @@ where
         let Some(input) = &self.json_input else {
             return Ok(None);
         };
-        let (carrier, dependencies) = self
-            .prepare_host_input(context.clone(), HostCarrierKind::Json, None)
-            .await?;
+        let (carrier, dependencies) = self.prepare_json_input(context.clone(), None).await?;
         let input = self
             .mount_prepared_json_input(context.clone(), carrier, input.clone())
             .await?;
@@ -11211,15 +11150,15 @@ where
         carrier: HostCarrier,
         mount_input: serde_json::Value,
     ) -> Result<HostInputRetirement, ResidentActorWorkbenchError> {
-        self.mount_prepared_host_input(context, carrier, OwnedHostPayload::Json(mount_input), true)
+        self.mount_prepared_json_input(context, carrier, mount_input, true)
             .await
     }
 
-    async fn mount_prepared_host_input(
+    async fn mount_prepared_json_input(
         &self,
         context: crate::ActorSessionContext,
         carrier: HostCarrier,
-        payload: OwnedHostPayload,
+        payload: serde_json::Value,
         hidden: bool,
     ) -> Result<HostInputRetirement, ResidentActorWorkbenchError> {
         let mount_access = self.access.sharing();
@@ -11248,9 +11187,7 @@ where
                     .session_root()
                     .map_err(ResidentActorWorkbenchError::Resident)?
                     .to_path_buf();
-                let host_payload = match &payload {
-                    OwnedHostPayload::Json(value) => HostPayload::Json(value),
-                };
+                let host_payload = HostPayload::Json(&payload);
                 let mount = match private.as_ref() {
                     Some(execution) if hidden => {
                         HostInputMount::Private(PrivateHostInputCustody::new(
@@ -11318,10 +11255,9 @@ where
             .await
     }
 
-    async fn prepare_host_input(
+    async fn prepare_json_input(
         &self,
         context: crate::ActorSessionContext,
-        kind: HostCarrierKind,
         binding: Option<String>,
     ) -> Result<(HostCarrier, CellPreparationLease), ResidentActorWorkbenchError> {
         let authority = self.compilation_authority.clone().ok_or_else(|| {
@@ -11370,7 +11306,7 @@ where
                     residency,
                 };
                 let Some(prototype) =
-                    session.host_binding_prototype(kind.host_binding_type(), authority_digest)
+                    session.host_binding_prototype(HostBindingType::JSON_VALUE, authority_digest)
                 else {
                     return Ok((operation, None));
                 };
@@ -11447,11 +11383,10 @@ where
         }
         let cell = format!(
             "{binding} <- pure (({}) :: {})",
-            kind.anchor(),
-            kind.type_name()
+            JSON_INPUT_ANCHOR, JSON_INPUT_TYPE_NAME
         );
         let mut installer = Self::from_access(self.access.sharing(), None);
-        installer.access.source.config.workbench_imports = kind.imports();
+        installer.access.source.config.workbench_imports = json_input_carrier_imports();
         installer.access.source.config.request_evidence = None;
         installer.access.source.config.request_helper_recipe =
             tidepool_toolchain::declaration_join::RequestHelperRecipe::None;
@@ -11461,7 +11396,7 @@ where
             authority,
             CellPreparationPurpose::HostCarrier {
                 binding: binding.clone(),
-                expected: kind.host_binding_type(),
+                expected: HostBindingType::JSON_VALUE,
                 operation: operation.clone(),
             },
             None,
@@ -11512,7 +11447,7 @@ where
             reservation,
             binder.clone(),
             compiled.into_code(),
-            kind.host_binding_type(),
+            HostBindingType::JSON_VALUE,
         )
         .map_err(ResidentActorWorkbenchError::Resident)?;
         let carrier = self
@@ -18661,8 +18596,7 @@ pub(crate) mod request_tests {
                     let (workbench, context, _workbench_cleanup) = residency_frontend(&fixture,
                         !matches!(branch, HostResidencyBranch::ColdOrdinary)).await;
                     if matches!(branch, HostResidencyBranch::Reused) {
-                        drop(workbench.prepare_host_input(context.clone(), HostCarrierKind::Json,
-                            Some("residencyWarmup".into())).await.unwrap());
+                        drop(workbench.prepare_json_input(context.clone(), Some("residencyWarmup".into())).await.unwrap());
                     }
                     let baseline = observed_external_work(&fixture, &context);
                     assert_eq!(baseline, 0, "the fixture and retained prototypes own no external work");
@@ -18672,8 +18606,7 @@ pub(crate) mod request_tests {
                     let operation_probe = probe.clone();
                     let operation = tokio::spawn(async move {
                         scope.scope(PROBE.scope(operation_probe, async move {
-                            workbench.prepare_host_input(operation_context, HostCarrierKind::Json,
-                                Some("residencyCarrier".into())).await
+                            workbench.prepare_json_input(operation_context, Some("residencyCarrier".into())).await
                         })).await
                     });
                     residency_probe_reached(&probe).await;
@@ -18797,8 +18730,7 @@ pub(crate) mod request_tests {
                                     workbench.compilation_authority.clone().unwrap(),
                                     workbench.private_execution.clone().unwrap(), None).await
                                     .map(|(check, prepared)| ResidencyPrepared::Private(check, prepared)),
-                                None => workbench.prepare_host_input(operation_context, HostCarrierKind::Json,
-                                    Some("gapCarrier".into())).await
+                                None => workbench.prepare_json_input(operation_context, Some("gapCarrier".into())).await
                                     .map(|(carrier, dependencies)| ResidencyPrepared::Host(carrier, dependencies)),
                             }
                         })).await
@@ -18873,7 +18805,7 @@ pub(crate) mod request_tests {
                 )
                 .await
                 .expect("the production public mount issues its original custody");
-            let mounted = accepted.mounted.as_mut().unwrap();
+            let mounted = &mut accepted;
             assert!(matches!(
                 &mounted.custody,
                 HostInputCustody::Public {
@@ -18895,9 +18827,8 @@ pub(crate) mod request_tests {
             mounted.keep_binding().unwrap();
             assert!(mounted.with_write(|write| write.is_none()));
             let accepted_name = accepted
-                .accept()
+                .keep_named_binding_for_test()
                 .expect("repeated keep after disarm remains harmless");
-            drop(accepted);
             let accepted_identity = workbench
                 .host_binding_identity_for_test(context.clone(), &accepted_name)
                 .await;
@@ -18911,10 +18842,10 @@ pub(crate) mod request_tests {
                 .await
                 .expect("a second public mount retains independent abandonment custody");
             assert!(matches!(
-                &abandoned.mounted.as_ref().unwrap().custody,
+                &abandoned.custody,
                 HostInputCustody::Public { .. }
             ));
-            let abandoned_name = abandoned.name().to_owned();
+            let abandoned_name = abandoned.mounted_input().name.clone();
             drop(abandoned);
             workbench
                 .wait_for_host_input_retirement_for_test(context.clone(), abandoned_name)
@@ -18948,11 +18879,7 @@ pub(crate) mod request_tests {
                 .await
                 .unwrap();
             let (carrier, dependencies) = workbench
-                .prepare_host_input(
-                    context.clone(),
-                    HostCarrierKind::Json,
-                    Some("text_binding".into()),
-                )
+                .prepare_json_input(context.clone(), Some("text_binding".into()))
                 .await
                 .expect("checked JSON carrier compiles off-checkout");
             let fresh_view = workbench
@@ -18967,10 +18894,10 @@ pub(crate) mod request_tests {
                 "preparation without a write must preserve the captured view"
             );
             let mut mounted = workbench
-                .mount_prepared_host_input(
+                .mount_prepared_json_input(
                     context.clone(),
                     carrier,
-                    OwnedHostPayload::Json(serde_json::json!("text payload")),
+                    serde_json::json!("text payload"),
                     false,
                 )
                 .await
@@ -19009,11 +18936,7 @@ pub(crate) mod request_tests {
                 .await
                 .unwrap();
             let (carrier, dependencies) = workbench
-                .prepare_host_input(
-                    context.clone(),
-                    HostCarrierKind::Json,
-                    Some("text_binding".into()),
-                )
+                .prepare_json_input(context.clone(), Some("text_binding".into()))
                 .await
                 .expect("checked JSON carrier compiles off-checkout");
             workbench
@@ -19024,7 +18947,7 @@ pub(crate) mod request_tests {
                 )
                 .await
                 .expect("interloping checked carrier mounts")
-                .accept()
+                .keep_named_binding_for_test()
                 .unwrap();
             let fresh_view = workbench
                 .access
@@ -19043,18 +18966,14 @@ pub(crate) mod request_tests {
             );
             drop((carrier, dependencies));
             let (retry, dependencies) = workbench
-                .prepare_host_input(
-                    context.clone(),
-                    HostCarrierKind::Json,
-                    Some("text_binding2".into()),
-                )
+                .prepare_json_input(context.clone(), Some("text_binding2".into()))
                 .await
                 .expect("fresh checked carrier preparation succeeds");
             let mut mounted = workbench
-                .mount_prepared_host_input(
+                .mount_prepared_json_input(
                     context.clone(),
                     retry,
-                    OwnedHostPayload::Json(serde_json::json!("retry text payload")),
+                    serde_json::json!("retry text payload"),
                     false,
                 )
                 .await
@@ -19528,7 +19447,7 @@ pub(crate) mod request_tests {
             )
             .await
             .expect("first checked JSON binding")
-            .accept()
+            .keep_named_binding_for_test()
             .unwrap();
         let original = workbench
             .host_binding_identity_for_test(context.clone(), &first)
@@ -19561,12 +19480,11 @@ pub(crate) mod request_tests {
         let before_second_interface =
             tidepool_toolchain::artifacts::host_binding_interface_request_count();
         let (carrier, dependencies) = workbench
-            .prepare_host_input(
+            .prepare_json_input(
                 crate::ActorSessionContext {
                     haskell_effects_alias: dispatcher_context.haskell_effects_alias.clone(),
                     ..context.clone()
                 },
-                HostCarrierKind::Json,
                 None,
             )
             .await
@@ -19593,20 +19511,15 @@ pub(crate) mod request_tests {
             .refuse_host_payload_for_test(context.clone(), carrier)
             .await;
         let mounted = workbench
-            .mount_prepared_host_input(
+            .mount_prepared_json_input(
                 context.clone(),
                 carrier,
-                OwnedHostPayload::Json(serde_json::json!("job two")),
+                serde_json::json!("job two"),
                 false,
             )
             .await
             .unwrap();
-        let second = RetainedHostBinding {
-            name: mounted.mounted_input().name.clone(),
-            mounted: Some(mounted),
-        }
-        .accept()
-        .unwrap();
+        let second = mounted.keep_named_binding_for_test().unwrap();
         drop(dependencies);
         assert_ne!(first, second);
         let retained_fixture =
@@ -19673,13 +19586,13 @@ pub(crate) mod request_tests {
             .bind_json_for_test(private.clone(), None, serde_json::json!("accepted job"))
             .await
             .unwrap()
-            .accept()
+            .keep_named_binding_for_test()
             .unwrap();
         let mut unaccepted = workbench
             .bind_json_for_test(private.clone(), None, serde_json::json!("unaccepted job"))
             .await
             .unwrap();
-        let unaccepted_name = unaccepted.name().to_owned();
+        let unaccepted_name = unaccepted.mounted_input().name.clone();
         let original = workbench
             .access
             .with_machine(private.clone(), {
@@ -19736,13 +19649,7 @@ pub(crate) mod request_tests {
             })
             .await
             .unwrap();
-        unaccepted
-            .mounted
-            .as_mut()
-            .unwrap()
-            .retire_for_publication()
-            .await
-            .unwrap();
+        unaccepted.retire_for_publication().await.unwrap();
         workbench
             .wait_for_host_input_retirement_for_test(private.clone(), unaccepted_name.clone())
             .await;
@@ -19810,7 +19717,7 @@ pub(crate) mod request_tests {
             .await
             .expect("fresh private execution reads the published host type and checked value");
         assert!(
-            unaccepted.accept().is_err(),
+            unaccepted.keep_binding().is_err(),
             "a retired unaccepted write remains refused after successful publication"
         );
     }
@@ -19842,7 +19749,7 @@ pub(crate) mod request_tests {
                 )
                 .await
                 .expect("mount the retained JSON through its production carrier")
-                .accept()
+                .keep_named_binding_for_test()
                 .unwrap();
             let execution = workbench.private_execution.as_ref().unwrap().clone();
             let published = workbench_runner_for_test(&workbench)
@@ -19900,7 +19807,7 @@ pub(crate) mod request_tests {
                 )
                 .await
                 .unwrap();
-            let abandoned_name = abandoned.name().to_owned();
+            let abandoned_name = abandoned.mounted_input().name.clone();
             drop(abandoned);
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -19971,7 +19878,7 @@ pub(crate) mod request_tests {
                 .admit_private_cell_with_source_for_test(public, captured, source_owner)
                 .await;
             let (carrier, dependencies) = workbench
-                .prepare_host_input(private.clone(), HostCarrierKind::Json, None)
+                .prepare_json_input(private.clone(), None)
                 .await
                 .expect("prepare the hidden private JSON carrier");
             let hidden = workbench
@@ -20119,7 +20026,10 @@ pub(crate) mod request_tests {
             )
             .await
             .unwrap();
-        let names = [first.name().to_owned(), second.name().to_owned()];
+        let names = [
+            first.mounted_input().name.clone(),
+            second.mounted_input().name.clone(),
+        ];
         if reverse {
             drop(second);
             drop(first);
@@ -20137,7 +20047,7 @@ pub(crate) mod request_tests {
             .await
             .unwrap();
         let (carrier, hidden_dependencies) = workbench
-            .prepare_host_input(private.clone(), HostCarrierKind::Json, None)
+            .prepare_json_input(private.clone(), None)
             .await
             .expect("prepare the hidden operand carrier");
         let hidden = workbench
@@ -20633,7 +20543,7 @@ pub(crate) mod request_tests {
             .bind_json_for_test(private.clone(), None, serde_json::json!("prototype job"))
             .await
             .unwrap()
-            .accept()
+            .keep_named_binding_for_test()
             .unwrap();
         let before_interface =
             tidepool_toolchain::artifacts::host_binding_interface_request_count();
@@ -20646,7 +20556,7 @@ pub(crate) mod request_tests {
             before_interface + 1,
             "cancellation covers a freshly issued interface"
         );
-        let name = pending.name().to_owned();
+        let name = pending.mounted_input().name.clone();
         // Checked mounting establishes the machine incarnation. Compare
         // cancellation against that initialized public snapshot.
         let before = workbench
@@ -20659,11 +20569,7 @@ pub(crate) mod request_tests {
             .await
             .unwrap();
         assert!(
-            pending
-                .mounted
-                .as_ref()
-                .unwrap()
-                .with_write(|write| write.is_some()),
+            pending.with_write(|write| write.is_some()),
             "unaccepted effect custody remains with the exact execution-owned lease"
         );
 
@@ -20829,7 +20735,7 @@ pub(crate) mod request_tests {
                 )
                 .await
                 .unwrap()
-                .accept()
+                .keep_named_binding_for_test()
                 .unwrap();
             let refused = workbench
                 .begin_prepared_cell_item(
@@ -23901,25 +23807,26 @@ let private = Arc::new(private);
         }
     }
 
+    impl HostInputRetirement {
+        fn keep_named_binding_for_test(mut self) -> Result<String, ResidentActorWorkbenchError> {
+            self.keep_binding()?;
+            Ok(self.mounted_input().name.clone())
+        }
+    }
+
     impl ResidentActorWorkbench<frunk::HNil, tidepool_mcp::CapturedOutput> {
         async fn bind_json_for_test(
             &self,
             context: crate::ActorSessionContext,
             binding: Option<String>,
             value: serde_json::Value,
-        ) -> Result<RetainedHostBinding, ResidentActorWorkbenchError> {
-            let (carrier, dependencies) = self
-                .prepare_host_input(context.clone(), HostCarrierKind::Json, binding)
-                .await?;
+        ) -> Result<HostInputRetirement, ResidentActorWorkbenchError> {
+            let (carrier, dependencies) = self.prepare_json_input(context.clone(), binding).await?;
             let mounted = self
-                .mount_prepared_host_input(context, carrier, OwnedHostPayload::Json(value), false)
+                .mount_prepared_json_input(context, carrier, value, false)
                 .await?;
-            let name = mounted.mounted_input().name.clone();
             drop(dependencies);
-            Ok(RetainedHostBinding {
-                name,
-                mounted: Some(mounted),
-            })
+            Ok(mounted)
         }
 
         async fn host_binding_identity_for_test(
@@ -32865,7 +32772,7 @@ let execution = Arc::new(execution);
             )
             .await
             .unwrap()
-            .accept()
+            .keep_named_binding_for_test()
             .unwrap();
         workbench
             .publish_completed_cell_for_test(private)
@@ -33071,7 +32978,7 @@ let execution = Arc::new(execution);
                 )
                 .await
                 .unwrap();
-            let first_name = first.name().to_owned();
+            let first_name = first.mounted_input().name.clone();
             drop(first);
             workbench
                 .wait_for_host_input_retirement_for_test(context.clone(), first_name)
@@ -33102,10 +33009,7 @@ let execution = Arc::new(execution);
                 )
                 .await
                 .unwrap();
-            assert!(matches!(
-                &input.mounted.as_ref().unwrap().custody,
-                HostInputCustody::Public { .. }
-            ));
+            assert!(matches!(&input.custody, HostInputCustody::Public { .. }));
             runner.retire_child_session(id, false).await.unwrap();
             let owner = runner
                 .access
@@ -34092,7 +33996,7 @@ let execution = Arc::new(execution);
             .await
             .unwrap();
         let (carrier, host_dependencies) = workbench
-            .prepare_host_input(context.clone(), HostCarrierKind::Json, None)
+            .prepare_json_input(context.clone(), None)
             .await
             .expect("host JSON has its original checked interface");
         assert_eq!(
@@ -34265,7 +34169,7 @@ let execution = Arc::new(execution);
             .await
             .unwrap();
         let (carrier, host_dependencies) = workbench
-            .prepare_host_input(context.clone(), HostCarrierKind::Json, None)
+            .prepare_json_input(context.clone(), None)
             .await
             .expect("second JSON mount authenticates retained Value and Scientific owners");
         let binder = carrier.binding().unwrap();
