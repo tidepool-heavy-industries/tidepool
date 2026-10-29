@@ -303,11 +303,12 @@ async fn template_bash_scores_before_display_and_keeps_recovery() {
         );
     }
 
+    let session = response["items"][0]["value"]["session_id"].as_str().unwrap();
     commands.shorten_slice_read(3);
     let short_page = dispatch_haskell_script(
         campaign.root_installation.policy.as_ref(),
         &format!(
-            "import qualified Tidepool.Command as Cmd\npage <- Project.Shell.sectionPage (Project.Shell.outputSnapshot {binding} {} {}) (Project.Shell.SectionId 1)\n_ <- case page of {{ Left (Project.Shell.SnapshotExpired Cmd.Stdout _) -> pure (); _ -> error \"short section reread did not report expired stdout\" }}",
+            "import qualified Tidepool.Command as Cmd\nrecoveryJob <- Cmd.lookupJob (pack {session:?})\npage <- Project.Shell.sectionPage (Project.Shell.outputSnapshot recoveryJob {} {}) (Project.Shell.SectionId 1)\n_ <- case page of {{ Left (Project.Shell.SnapshotExpired Cmd.Stdout _) -> pure (); _ -> error \"short section reread did not report expired stdout\" }}",
             command_output.len(),
             "ESSENTIAL-diagnostic\n".len()
         ),
