@@ -2629,6 +2629,50 @@ fn checkpoint_capture_delivered<T>(resumed: &Result<T, ResidentActorWorkbenchErr
     resumed.is_ok() || matches!(resumed, Err(ResidentActorWorkbenchError::Delivered(_)))
 }
 
+/// The active unit owns its evidence even when no operation or binding was issued.
+fn current_unit_failure_receipt(
+    failure: &mut WorkbenchExecutionFailure,
+    failed_index: usize,
+) -> &mut WorkbenchItemReceipt {
+    let index = match failure
+        .receipts
+        .iter()
+        .rposition(|receipt| receipt.index == failed_index)
+    {
+        Some(index) => index,
+        None => {
+            let failure_layer = resident_actor_failure_layer(&failure.source);
+            failure.receipts.push(WorkbenchItemReceipt {
+                presentation: None,
+                diagnostics: Vec::new(),
+                index: failed_index,
+                kind: None,
+                span: None,
+                source_items: Vec::new(),
+                status: if failure.source.execution_failure_kind()
+                    == Some(tidepool_runtime::session::PreparedFailureKind::Cancelled)
+                {
+                    WorkbenchItemStatus::Stopped
+                } else if failure_layer == Some(WorkbenchFailureLayer::Observation) {
+                    WorkbenchItemStatus::Diagnostic
+                } else {
+                    WorkbenchItemStatus::Rejected
+                },
+                // The source owns the diagnostic; this is only the layer's framing.
+                output: failure_layer_output_hint(failure_layer),
+                value: None,
+                warnings: Vec::new(),
+                installed_bindings: Vec::new(),
+                operations: Vec::new(),
+                terminal_transfer: None,
+                failure_layer,
+            });
+            failure.receipts.len() - 1
+        }
+    };
+    &mut failure.receipts[index]
+}
+
 fn workbench_failure_after_operations(
     completed: &[WorkbenchItemReceipt],
     failed_index: usize,
@@ -2639,44 +2683,27 @@ fn workbench_failure_after_operations(
     settle_prepared_operations(&mut operations, WorkbenchOperationDisposition::Unknown);
     let failure_layer = resident_actor_failure_layer(&source);
     let recovered_bindings = source.recovered_bindings().to_vec();
-    let mut receipts = completed.to_vec();
-    if !operations.is_empty() || failure_layer.is_some() || !recovered_bindings.is_empty() {
-        receipts.push(WorkbenchItemReceipt {
-            presentation: None,
-            diagnostics: Vec::new(),
-            index: failed_index,
-            kind: None,
-            span: None,
-            source_items: Vec::new(),
-            status: if failure_layer == Some(WorkbenchFailureLayer::Observation) {
-                WorkbenchItemStatus::Diagnostic
-            } else {
-                WorkbenchItemStatus::Rejected
-            },
-            // The failure's own diagnostic lives on `source`/`detail`
-            // instead of here; this field otherwise stays empty. The one
-            // exception is a short, human-facing framing sentence for the
-            // failure layer — the one piece of the failure this item alone
-            // can say plainly, since a reader sees this receipt without
-            // necessarily reading `detail`.
-            output: failure_layer_output_hint(failure_layer),
-            value: None,
-            warnings: Vec::new(),
-            installed_bindings: recovered_bindings,
-            operations,
-            terminal_transfer: None,
-            failure_layer,
-        });
-    }
-    WorkbenchExecutionFailure {
-        receipts,
+    let cancelled = source.execution_failure_kind()
+        == Some(tidepool_runtime::session::PreparedFailureKind::Cancelled);
+    let mut failure = WorkbenchExecutionFailure {
+        receipts: completed.to_vec(),
         point: WorkbenchFailurePoint::InputUnit {
             index: failed_index,
         },
         publication: None,
         total,
         source,
+    };
+    if cancelled
+        || !operations.is_empty()
+        || failure_layer.is_some()
+        || !recovered_bindings.is_empty()
+    {
+        let receipt = current_unit_failure_receipt(&mut failure, failed_index);
+        receipt.operations = operations;
+        receipt.installed_bindings = recovered_bindings;
     }
+    failure
 }
 
 fn workbench_failure_after_unit(
@@ -2694,48 +2721,24 @@ fn workbench_failure_after_unit(
             .receipts
             .iter()
             .any(|receipt| receipt.index == failed_index && !receipt.installed_bindings.is_empty());
-    if !has_bindings {
-        return failure;
-    }
-    let layer = resident_actor_failure_layer(&failure.source);
-    let receipt_index = match failure
-        .receipts
-        .iter()
-        .rposition(|receipt| receipt.index == failed_index)
-    {
-        Some(index) => index,
-        None => {
-            failure.receipts.push(WorkbenchItemReceipt {
-                presentation: None,
-                diagnostics: Vec::new(),
-                index: failed_index,
-                kind: None,
-                span: None,
-                source_items: Vec::new(),
-                status: WorkbenchItemStatus::Stopped,
-                output: failure_layer_output_hint(layer),
-                value: None,
-                warnings: Vec::new(),
-                installed_bindings: Vec::new(),
-                operations: Vec::new(),
-                terminal_transfer: None,
-                failure_layer: layer,
-            });
-            failure.receipts.len() - 1
+    if has_bindings {
+        let had_receipt = failure
+            .receipts
+            .iter()
+            .any(|receipt| receipt.index == failed_index);
+        let receipt = current_unit_failure_receipt(&mut failure, failed_index);
+        let mut names = receipt.installed_bindings.clone();
+        names.extend_from_slice(unit_bindings);
+        merge_retained_bindings(receipt, &names);
+        if !had_receipt || receipt.failure_layer == Some(WorkbenchFailureLayer::Effect) {
+            receipt.status = WorkbenchItemStatus::Stopped;
         }
-    };
-    let receipt = &mut failure.receipts[receipt_index];
-    let mut names = receipt.installed_bindings.clone();
-    names.extend_from_slice(unit_bindings);
-    merge_retained_bindings(receipt, &names);
-    if layer == Some(WorkbenchFailureLayer::Effect) {
-        receipt.status = WorkbenchItemStatus::Stopped;
     }
     failure
 }
 
 /// Freeze one failing active unit's evidence before its cursor is released.
-/// Serial and Green failures consume the same operation buffer exactly once.
+/// Serial and Green failures consume the same evidence buffers exactly once.
 fn workbench_failure_from_active_unit(
     cursor: &mut WorkbenchCursor,
     total: usize,
@@ -2747,18 +2750,17 @@ fn workbench_failure_from_active_unit(
         total,
         source,
         std::mem::take(&mut cursor.unit.operations),
-        &cursor.unit.recovered_bindings,
+        &std::mem::take(&mut cursor.unit.recovered_bindings),
     );
-    if let Some(receipt) = failure
-        .receipts
-        .last_mut()
-        .filter(|receipt| receipt.index == cursor.index)
-    {
-        receipt.output = format!(
-            "{}\n{}",
-            render_effect_output(&cursor.unit.effect_output),
-            receipt.output
-        );
+    let output = std::mem::take(&mut cursor.unit.effect_output);
+    if !output.is_empty() {
+        let receipt = current_unit_failure_receipt(&mut failure, cursor.index);
+        let prefix = render_effect_output(&output);
+        receipt.output = if receipt.output.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}\n{}", receipt.output)
+        };
     }
     failure
 }
@@ -2849,7 +2851,7 @@ fn resident_actor_failure_layer(
                 .failure_layer()
                 .unwrap_or(WorkbenchFailureLayer::Effect),
         ),
-        ResidentActorWorkbenchError::InvocationCancelled => None,
+        ResidentActorWorkbenchError::InvocationCancelled(_) => None,
         _ => None,
     }
 }
@@ -4764,7 +4766,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         error: ResidentActorWorkbenchError,
     ) -> KernelInvocationFailure {
         match error {
-            ResidentActorWorkbenchError::InvocationCancelled => {
+            ResidentActorWorkbenchError::InvocationCancelled(_) => {
                 KernelInvocationFailure::Cancelled { actor }
             }
             error => Self::invocation_failure(actor, error),
@@ -16769,7 +16771,9 @@ mod tests {
             ));
         for error in [
             ResidentActorWorkbenchError::CompileInfrastructure(expected.clone()),
-            ResidentActorWorkbenchError::InvocationCancelled,
+            ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::Unknown,
+            ),
         ] {
             let mut request = crate::WorkbenchRequest::from_cell_input(":}");
             let mut cursor = super::WorkbenchCursor::default();
@@ -16785,7 +16789,7 @@ mod tests {
                 ResidentActorWorkbenchError::CompileInfrastructure(diagnostic) => {
                     assert_eq!(diagnostic, expected)
                 }
-                ResidentActorWorkbenchError::InvocationCancelled => {}
+                ResidentActorWorkbenchError::InvocationCancelled(_) => {}
                 _ => panic!("non-source failure changed kind"),
             }
         }

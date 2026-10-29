@@ -83,7 +83,9 @@ async fn interrupt_during_preview_with_compiler_owner(
     let second =
         (durable && matches!(interruption, Interruption::Cancellation)).then(|| parked.remove(0));
     for (unused_hole, unused_input) in parked {
-        let _ = resident.abort(unused_hole.cont_id(), "unused activation".into());
+        let _ = resident
+            .abort_continuation(unused_hole.cont_id())
+            .expect("fixture native continuation abort");
         drop(unused_input);
     }
     let handles = resident.value_handle_count();
@@ -723,7 +725,9 @@ async fn native_operation_sequence_with_compiler_owner(
         });
     let (hole, input) = parked.remove(0);
     for (hole, input) in parked {
-        let _ = resident.abort(hole.cont_id(), "unused native fixture input".into());
+        let _ = resident
+            .abort_continuation(hole.cont_id())
+            .expect("fixture native continuation abort");
         drop(input);
     }
     context.actor = fixture.actor.identity();

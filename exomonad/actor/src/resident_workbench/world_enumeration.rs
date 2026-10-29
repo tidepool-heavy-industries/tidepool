@@ -234,8 +234,12 @@ mod tests {
                 if error.kind() == std::io::ErrorKind::PermissionDenied,
         ));
         assert!(matches!(
-            unobserved_inspection_source(ResidentActorWorkbenchError::InvocationCancelled),
-            Err(ResidentActorWorkbenchError::InvocationCancelled),
+            unobserved_inspection_source(ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::Unknown
+            )),
+            Err(ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::Unknown
+            )),
         ));
     }
 

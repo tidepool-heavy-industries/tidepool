@@ -371,21 +371,55 @@ where
         ($waiting:expr) => {{
             match wait_for_observation(kernel, control, $waiting).await {
                 Ok(observation) => observation,
-                Err(reason) => {
-                    let (outcome, consumed) = environment
-                        .runner
-                        .abort_live(context.clone(), continuation, reason)
-                        .await;
-                    if consumed {
-                        if let Some(control) = control {
-                            control.acknowledge_cancellation();
+                Err(stop) => {
+                    let error = match stop {
+                        CommandObservationStop::Cancelled => {
+                            if let Some(control) = control {
+                                environment
+                                    .runner
+                                    .abort_cancelled_live(context.clone(), continuation, control)
+                                    .await
+                            } else {
+                                let abort = environment
+                                    .runner
+                                    .abort_live(context.clone(), continuation)
+                                    .await;
+                                ResidentActorWorkbenchError::ActorProtocol(
+                                    "cancelled observation has no execution control".into(),
+                                )
+                                .after_abort(abort)
+                            }
                         }
-                    }
-                    settled = match &outcome {
-                        Ok(_) => WorkbenchOperationDisposition::Committed,
-                        Err(error) => disposition_for_non_command_failure(error),
+                        CommandObservationStop::Retired(terminal) => {
+                            if let Some(control) = control {
+                                environment
+                                    .runner
+                                    .abort_retired_live(
+                                        context.clone(),
+                                        continuation,
+                                        control,
+                                        terminal,
+                                    )
+                                    .await
+                            } else {
+                                let abort = environment
+                                    .runner
+                                    .abort_live(context.clone(), continuation)
+                                    .await;
+                                ResidentActorWorkbenchError::RetiredBeforeAdmission(terminal)
+                                    .after_abort(abort)
+                            }
+                        }
+                        CommandObservationStop::UnselectedWake(reason) => {
+                            let abort = environment
+                                .runner
+                                .abort_live(context.clone(), continuation)
+                                .await;
+                            ResidentActorWorkbenchError::ActorProtocol(reason).after_abort(abort)
+                        }
                     };
-                    return outcome;
+                    settled = disposition_for_non_command_failure(&error);
+                    return Err(error);
                 }
             }
         }};
@@ -567,11 +601,17 @@ pub(super) fn waits_for_completion(request: &CommandsReq) -> bool {
     )
 }
 
+enum CommandObservationStop {
+    Cancelled,
+    Retired(crate::ActorTerminal),
+    UnselectedWake(String),
+}
+
 async fn wait_for_observation<F: std::future::Future>(
     kernel: &KernelContext,
     control: Option<&crate::WorkbenchExecutionControl>,
     waiting: F,
-) -> Result<F::Output, String> {
+) -> Result<F::Output, CommandObservationStop> {
     let Some(control) = control else {
         return Ok(waiting.await);
     };
@@ -581,16 +621,14 @@ async fn wait_for_observation<F: std::future::Future>(
             if control.claim_expiry() {
                 Ok(observation)
             } else {
-                Err(control.interruption_detail("command observation"))
+                Err(match control.cancellation_cause() {
+                    Some(_) => CommandObservationStop::Cancelled,
+                    None => CommandObservationStop::UnselectedWake(control.interruption_detail("command observation")),
+                })
             }
         }
-        _ = control.wait_for_cancellation() => {
-            Err(control.interruption_detail("command observation"))
-        }
-        terminal = kernel.wait_requested_shutdown() => {
-            control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::Retirement);
-            Err(format!("{}; observed actor retirement: {}", control.interruption_detail("command observation"), terminal.summary))
-        }
+        _ = control.wait_for_cancellation() => Err(CommandObservationStop::Cancelled),
+        terminal = kernel.wait_requested_shutdown() => Err(CommandObservationStop::Retired(terminal)),
     }
 }
 
@@ -600,6 +638,99 @@ mod retention_tests {
     use crate::resident_actor::invocation_work::tests::Fixture;
     use std::time::Duration;
     use tidepool_bridge_effects::{CommandInput, CommandSourceCapture, CommandSpec};
+
+    #[tokio::test]
+    async fn native_abort_refusals_and_unselected_waits_keep_original_outcomes() {
+        crate::resident_workbench::with_test_compiler_owner(|preparation| async move {
+            let fixture = Fixture::start().await;
+            let (mut session, mut context, source, mut parked, _root) =
+                crate::resident_workbench::request_tests::activation_session_fixture_counted(|_| {}, true);
+            context.actor = fixture.actor.identity();
+            let (hole, input) = parked.remove(0);
+            let id = hole.cont_id().to_owned();
+            session.abort_continuation(&id).unwrap();
+            let machines = Arc::new(ActorMachineRegistry::new());
+            assert!(machines.insert_idle(context.placement.session, Box::new(session)).is_none());
+            let runner = ResidentActorRunner::new(machines, source.bind_preparation(preparation));
+            let mut unavailable = context.clone();
+            unavailable.placement.session = tidepool_runtime::session::fresh_session_id();
+            let unknown_session = unavailable.placement.session;
+            let refusal_control = crate::WorkbenchExecutionControl::untracked();
+            refusal_control.arm_sleep();
+            assert!(refusal_control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::ExplicitCancellation));
+            let error = runner.abort_cancelled_live(unavailable, hole.clone(), &refusal_control).await;
+            assert!(matches!(error,
+                ResidentActorWorkbenchError::Checkout(tidepool_runtime::session::registry::CheckoutError::Unknown(actual))
+                if actual == unknown_session));
+            assert!(refusal_control.cancellation_requested());
+            let error = runner.abort_cancelled_live(context.clone(), hole, &refusal_control).await;
+            assert!(matches!(error, ResidentActorWorkbenchError::Resident(
+                ResidentError::WrongContinuation { attempted, .. }) if attempted == id));
+            assert!(refusal_control.cancellation_requested(), "refusal cannot acknowledge cancellation");
+            drop(input);
+            let (unclaimed_hole, unclaimed_input) = parked.remove(0);
+            let unclaimed_control = crate::WorkbenchExecutionControl::untracked();
+            unclaimed_control.arm_sleep();
+            let error = runner.abort_cancelled_live(context.clone(), unclaimed_hole.clone(), &unclaimed_control).await;
+            assert!(matches!(error, ResidentActorWorkbenchError::NoWinningCancellation));
+            assert_eq!(unclaimed_control.cancellation_cause(), None);
+            runner.abort_live(context.clone(), unclaimed_hole).await.unwrap();
+            drop(unclaimed_input);
+            let mut environment = fixture.environment.clone();
+            environment.runner = runner;
+
+            let (command_hole, command_input) = parked.remove(0);
+            let command_control = crate::WorkbenchExecutionControl::untracked();
+            command_control.arm_sleep();
+            assert!(command_control.claim_expiry());
+            let resolution = resolve_command(
+                &environment, &fixture.kernel, &context, command_hole,
+                CommandsReq::CommandAwaitWith("unselected-observation".into(), 0),
+                true, Some(&command_control), None,
+            ).await;
+            assert!(matches!(resolution.outcome, Err(ResidentActorWorkbenchError::ActorProtocol(_))));
+            assert_eq!(command_control.cancellation_cause(), None);
+            assert!(command_control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::ExplicitCancellation));
+            drop(command_input);
+
+            let (drain_hole, drain_input) = parked.remove(0);
+            let target = fixture.spawn_request_child().await;
+            let drain_control = crate::WorkbenchExecutionControl::untracked();
+            drain_control.arm_sleep();
+            assert!(drain_control.claim_expiry());
+            let resolution = super::super::drain_wait::await_drain(
+                environment.clone(), fixture.kernel.clone(), context.clone(),
+                drain_control.clone(), drain_hole, target,
+            ).await;
+            // This fixture behavior rejects draining. Preserve that target
+            // refusal independently of the caller's unselected wake.
+            assert_eq!(resolution.disposition, WorkbenchOperationDisposition::Rejected);
+            assert!(matches!(resolution.outcome, Err(ResidentActorWorkbenchError::ActorProtocol(_))));
+            assert_eq!(drain_control.cancellation_cause(), None);
+            assert!(drain_control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::ExplicitCancellation));
+            drop(drain_input);
+            let (retired_hole, retired_input) = parked.remove(0);
+            for (sibling, input) in parked {
+                environment.runner.abort_live(context.clone(), sibling).await.unwrap();
+                drop(input);
+            }
+            let retirement_control = crate::WorkbenchExecutionControl::untracked();
+            retirement_control.arm_sleep();
+            let claim = retirement_control.publication_decision().claim_commit().unwrap();
+            let terminal = fixture.kernel.retained_exit().request_shutdown(crate::ActorTerminal::new(
+                crate::ActorExitKind::Cancelled, "nonwinning retirement"));
+            let outcome = tokio::time::timeout(Duration::from_secs(30), super::super::clock_wait::await_sleep(
+                environment.clone(), fixture.kernel.clone(), context.clone(), retirement_control.clone(),
+                retired_hole, Duration::from_secs(300),
+            )).await.expect("retirement cannot resume a long timer as expired");
+            assert!(matches!(outcome,
+                Err(ResidentActorWorkbenchError::RetiredBeforeAdmission(actual)) if actual == terminal));
+            assert_eq!(retirement_control.cancellation_cause(), None);
+            assert!(claim.before_rename_failure());
+            drop(retired_input);
+            fixture.finish().await;
+        }).await;
+    }
 
     #[tokio::test]
     async fn run_retention_waits_for_original_backend_admission_before_publication() {

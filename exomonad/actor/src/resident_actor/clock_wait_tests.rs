@@ -97,7 +97,7 @@ async fn cancellation_wake_preserves_unacknowledged_native_cleanup() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn retirement_claims_cancellation_and_keeps_the_exact_terminal() {
+async fn retirement_selection_keeps_the_exact_terminal_for_its_native_owner() {
     let control = control();
     let retirement = RetainedActorExit::new();
     let mut wait = Box::pin(wait_sleep_event(
@@ -109,8 +109,8 @@ async fn retirement_claims_cancellation_and_keeps_the_exact_terminal() {
     let requested = terminal();
     retirement.request_shutdown(requested.clone());
     assert!(matches!(wait.await, SleepWaitEvent::Retired(observed) if observed == requested));
-    assert!(control.cancellation_requested());
-    assert!(!control.claim_expiry());
+    assert!(!control.cancellation_requested());
+    assert_eq!(control.cancellation_cause(), None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -169,6 +169,6 @@ async fn prior_retirement_wins_when_timer_expiry_is_also_ready() {
         wait_sleep_event(&control, Duration::ZERO, &owner).await,
         SleepWaitEvent::Retired(observed) if observed == terminal()
     ));
-    assert!(control.cancellation_requested());
-    assert!(!control.claim_expiry());
+    assert!(!control.cancellation_requested());
+    assert_eq!(control.cancellation_cause(), None);
 }

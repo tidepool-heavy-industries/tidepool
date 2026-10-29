@@ -5716,11 +5716,11 @@ impl ParkedHoleAbortGuard {
                     let access = ResidentMachineAccess::new(machines, source);
                     let result = access
                         .with_machine(context, move |session, _, _| {
-                            abort_owned_hole(session, cont_id.clone(), reason)
+                            abort_owned_hole(session, cont_id.clone())
                         })
                         .await;
                     if let Err(error) = result {
-                        tracing::warn!(cont_id = %cleanup_id, %error, "failed to abort an abandoned continuation");
+                        tracing::warn!(cont_id = %cleanup_id, %reason, %error, "failed to abort an abandoned continuation");
                     } else if let Some(owner) = owner {
                         ParkedHoleAbortRegistration(owner)
                             .observe(ResidentContinuationEvent::Retired(cleanup_id));
@@ -5950,8 +5950,8 @@ impl ParkedHoleAbortRegistration {
         if abandoned {
             let reason = self.0.reason.clone();
             if let Some(cont_id) = successor {
-                if let Err(error) = abort_owned_hole(session, cont_id.clone(), reason) {
-                    tracing::warn!(%cont_id, %error, "failed to abort a late continuation after its owner was dropped");
+                if let Err(error) = abort_owned_hole(session, cont_id.clone()) {
+                    tracing::warn!(%cont_id, %reason, %error, "failed to abort a late continuation after its owner was dropped");
                     (self.0.abort)(cont_id);
                 } else {
                     self.observe(ResidentContinuationEvent::Retired(cont_id));
@@ -5975,25 +5975,14 @@ fn outcome_continuation_id(outcome: &ResidentOutcome) -> Option<String> {
 fn abort_owned_hole<H, O>(
     session: &mut ResidentSession<H, O>,
     cont_id: String,
-    reason: String,
 ) -> Result<(), ResidentActorWorkbenchError>
 where
     H: DispatchEffect<O> + Send,
     O: OutputSink + Sync,
 {
-    if !session.parked_holes().contains(&cont_id.as_str()) {
-        return Ok(());
-    }
-    let outcome = session.abort(&cont_id, reason);
-    if !session.parked_holes().contains(&cont_id.as_str()) {
-        return Ok(());
-    }
-    match outcome {
-        Err(error) => Err(ResidentActorWorkbenchError::Resident(error)),
-        Ok(_) => Err(ResidentActorWorkbenchError::ActorProtocol(format!(
-            "aborting continuation {cont_id} left it parked"
-        ))),
-    }
+    session
+        .abort_continuation(&cont_id)
+        .map_err(ResidentActorWorkbenchError::Resident)
 }
 
 #[cfg(test)]
@@ -6456,7 +6445,6 @@ impl From<ResidentWorkbenchSuspension> for ResidentOutcome {
 
 fn tool_installation_request<H, O>(
     session: &mut ResidentSession<H, O>,
-    registration: &ParkedHoleAbortRegistration,
     suspension: ResidentWorkbenchSuspension,
 ) -> Result<(ResidentHole, HaskellValue), ResidentActorWorkbenchError>
 where
@@ -6466,24 +6454,20 @@ where
     match suspension {
         ResidentWorkbenchSuspension::Ask { hole, request } => Ok((hole, request)),
         ResidentWorkbenchSuspension::Deferred { hole, work, .. } => {
-            let reason = "tool installer crossed an external effect boundary before publication";
-            match session.abort(hole.cont_id(), reason.into()) {
-                Ok(settled) => registration.replace_in_checkout(session, &settled),
-                Err(abort_error) => tracing::warn!(
-                    hole = hole.cont_id(),
-                    %abort_error,
-                    "failed to abort deferred tool installation"
-                ),
-            }
+            let primary = ResidentActorWorkbenchError::ActorProtocol(
+                "tool installer crossed an external effect boundary before publication".into(),
+            );
+            let abort = session
+                .abort_continuation(hole.cont_id())
+                .map_err(ResidentActorWorkbenchError::Resident);
             drop(work);
-            Err(ResidentActorWorkbenchError::ActorProtocol(reason.into()))
+            Err(primary.after_abort(abort))
         }
     }
 }
 
 fn require_tool_installation_completion<H, O>(
     session: &mut ResidentSession<H, O>,
-    registration: &ParkedHoleAbortRegistration,
     settled: &ResidentOutcome,
 ) -> Result<(), ResidentActorWorkbenchError>
 where
@@ -6491,19 +6475,13 @@ where
     O: OutputSink + Sync,
 {
     if let Some(cont_id) = outcome_continuation_id(settled) {
-        match session.abort(
-            &cont_id,
-            "tool installer must finish after publication".into(),
-        ) {
-            Ok(outcome) => registration.replace_in_checkout(session, &outcome),
-            Err(abort_error) => tracing::warn!(
-                hole = cont_id,
-                %abort_error,
-                "failed to abort parked hole after tool installer overrun"
-            ),
-        }
-        return Err(ResidentActorWorkbenchError::ActorProtocol(
+        let primary = ResidentActorWorkbenchError::ActorProtocol(
             "tool installer did not finish after publication".into(),
+        );
+        return Err(primary.after_abort(
+            session
+                .abort_continuation(&cont_id)
+                .map_err(ResidentActorWorkbenchError::Resident),
         ));
     }
     Ok(())
@@ -8560,8 +8538,10 @@ pub enum ResidentActorWorkbenchError {
     },
     #[error("actor retired before machine admission: {0:?}")]
     RetiredBeforeAdmission(crate::ActorTerminal),
-    #[error("resident invocation cancelled")]
-    InvocationCancelled,
+    #[error("resident invocation cancelled: {0}")]
+    InvocationCancelled(crate::WorkbenchCancellationCause),
+    #[error("native cancellation requires the execution's winning cancellation")]
+    NoWinningCancellation,
     #[error(transparent)]
     CompileView(#[from] ActorCompileViewError),
     #[error("resident machine checkout failed: {0}")]
@@ -8700,6 +8680,17 @@ pub enum ResidentActorWorkbenchError {
 }
 
 impl ResidentActorWorkbenchError {
+    /// Keep an independently failed operation and a genuine native-abort failure.
+    pub(crate) fn after_abort(self, abort: Result<(), Self>) -> Self {
+        match abort {
+            Ok(()) => self,
+            Err(secondary) => Self::FinalizationAfterFailure {
+                primary: Box::new(self),
+                secondary: Box::new(secondary),
+            },
+        }
+    }
+
     pub(crate) fn publication_failure_cause(&self) -> ActorPublicationFailureCause {
         use ActorPublicationFailureCause as Cause;
         match self {
@@ -8719,7 +8710,7 @@ impl ResidentActorWorkbenchError {
             Self::PreparationAdmission(source) => source.publication_failure_cause(),
             Self::ContinuationHandoff { .. } => Cause::ContinuationHandoff,
             Self::RetiredBeforeAdmission(_) => Cause::ActorRetired,
-            Self::InvocationCancelled => Cause::InvocationCancelled,
+            Self::InvocationCancelled(_) => Cause::InvocationCancelled,
             Self::CompileView(_) => Cause::CompileView,
             Self::Checkout(_) => Cause::Checkout,
             Self::Compile(_) => Cause::Compilation,
@@ -8754,7 +8745,7 @@ impl ResidentActorWorkbenchError {
             Self::CompletedResultObservation { .. } => Cause::CompletedResultObservation,
             Self::UnavailableInterpreterSupport { .. } => Cause::InterpreterSupport,
             Self::InitialPublication { .. } => Cause::PublicationSettlement,
-            Self::ActorProtocol(_) => Cause::ActorProtocol,
+            Self::ActorProtocol(_) | Self::NoWinningCancellation => Cause::ActorProtocol,
             Self::PublicOwner(_) => Cause::PublicOwner,
             Self::Kernel(_) => Cause::Kernel,
             Self::ToolDeclaration(_) => Cause::ToolDeclaration,
@@ -8845,7 +8836,7 @@ impl ResidentActorWorkbenchError {
     ) -> Option<tidepool_runtime::session::PreparedFailureKind> {
         match self {
             Self::FinalizationAfterFailure { primary, .. } => primary.execution_failure_kind(),
-            Self::InvocationCancelled => {
+            Self::InvocationCancelled(_) => {
                 Some(tidepool_runtime::session::PreparedFailureKind::Cancelled)
             }
             Self::PublicationSettlement { failure } => failure
@@ -8939,7 +8930,7 @@ impl ResidentActorWorkbenchError {
     ) -> Option<tidepool_toolchain::failclass::FailureEnvelope> {
         match self {
             Self::FinalizationAfterFailure { primary, .. } => primary.failure_diagnostic(),
-            Self::InvocationCancelled => None,
+            Self::InvocationCancelled(_) => None,
             Self::PrivatePublication { source, .. }
             | Self::ActivationBindingCommitted { source, .. } => source.failure_diagnostic(),
             Self::Compile(error) => Some(activation_compile_diagnostic(error)),
@@ -9668,7 +9659,10 @@ where
         self.access
             .with_machine(context, move |session, _, _| {
                 for cont_id in registration.awaiting_acknowledgement() {
-                    abort_owned_hole(session, cont_id.clone(), reason.clone())?;
+                    if let Err(error) = abort_owned_hole(session, cont_id.clone()) {
+                        tracing::warn!(%cont_id, %reason, %error, "native continuation abort failed");
+                        return Err(error);
+                    }
                     registration.observe(ResidentContinuationEvent::Retired(cont_id));
                 }
                 registration.confirm_acknowledgement_in_checkout()
@@ -10276,7 +10270,7 @@ where
                 .access
                 .with_compiler_machine(compile_context, move |session, context, _, settlement| {
                     let (hole, request) = tool_installation_request(
-                        session, &resumption_registration, *outcome)?;
+                        session, *outcome)?;
                     let publication = (|| {
                         let ResidentRequest::AgentTools(
                             crate::generated::agent_tools::AgentToolsReq::AgentToolsInstallWith(
@@ -10334,16 +10328,8 @@ where
                     let (admitted, dispatch, declarations) = match publication {
                         Ok(publication) => publication,
                         Err(error) => {
-                            match session.abort(hole.cont_id(), "tool publication rejected".into())
-                            {
-                                Ok(outcome) => resumption_registration.replace_in_checkout(session, &outcome),
-                                Err(abort_error) => tracing::warn!(
-                                    hole = hole.cont_id(),
-                                    %abort_error,
-                                    "failed to abort parked hole after tool publication rejection"
-                                ),
-                            }
-                            return Err(error);
+                            return Err(error.after_abort(session.abort_continuation(hole.cont_id())
+                                .map_err(ResidentActorWorkbenchError::Resident)));
                         }
                     };
                     let settled = session
@@ -10372,7 +10358,7 @@ where
                             (settled, Some(receiver))
                         }
                     };
-                    require_tool_installation_completion(session, &resumption_registration, &settled)?;
+                    require_tool_installation_completion(session, &settled)?;
                     if let Some(pending_originals) = pending_originals {
                         // Until this succeeds, the dispatcher and its isolated
                         // installation scope remain local to this guarded task.
@@ -10508,16 +10494,11 @@ where
                 let answer = match input {
                     Ok(answer) => answer,
                     Err(error) => {
-                        if let Err(abort_error) =
-                            session.abort(hole.cont_id(), "tool invocation input rejected".into())
-                        {
-                            tracing::warn!(
-                                hole = hole.cont_id(),
-                                %abort_error,
-                                "failed to abort parked hole after tool invocation input rejection"
-                            );
-                        }
-                        return Err(error);
+                        return Err(error.after_abort(
+                            session
+                                .abort_continuation(hole.cont_id())
+                                .map_err(ResidentActorWorkbenchError::Resident),
+                        ));
                     }
                 };
                 let outcome = session.resume(hole, answer, settlement);
@@ -10582,16 +10563,11 @@ where
                 let answer = match input {
                     Ok(answer) => answer,
                     Err(error) => {
-                        if let Err(abort_error) =
-                            session.abort(hole.cont_id(), "after-tool slot input rejected".into())
-                        {
-                            tracing::warn!(
-                                hole = hole.cont_id(),
-                                %abort_error,
-                                "failed to abort parked hole after after-tool slot input rejection"
-                            );
-                        }
-                        return Err(error);
+                        return Err(error.after_abort(
+                            session
+                                .abort_continuation(hole.cont_id())
+                                .map_err(ResidentActorWorkbenchError::Resident),
+                        ));
                     }
                 };
                 let outcome = session.resume(hole, answer, settlement);
@@ -10943,7 +10919,7 @@ where
                         | ResidentOutcome::Deferred { hole, .. },
                     ) => {
                         let cleanup = session
-                            .abort(hole.cont_id(), "pure activation preview suspended".into())
+                            .abort_continuation(hole.cont_id())
                             .err();
                         return Err(committed(
                             ResidentActorWorkbenchError::ActivationPreviewSuspended { cleanup },
@@ -13879,8 +13855,8 @@ where
                         match next {
                             Ok(next) => outcome = next?,
                             Err(error) => {
-                                let _ = session.abort(hole.cont_id(), "display expansion rejected".into());
-                                return Err(error);
+                                return Err(error.after_abort(session.abort_continuation(hole.cont_id())
+                                    .map_err(ResidentActorWorkbenchError::Resident)));
                             }
                         }
                     }
@@ -14984,8 +14960,13 @@ where
                                     .operation()
                                     .to_owned();
                             let reason = format!("shutdown suspended on disallowed `{operation}`");
-                            let _ = session.abort(hole.cont_id(), reason.clone());
-                            Err(ResidentActorWorkbenchError::ActorProtocol(reason))
+                            Err(
+                                ResidentActorWorkbenchError::ActorProtocol(reason).after_abort(
+                                    session
+                                        .abort_continuation(hole.cont_id())
+                                        .map_err(ResidentActorWorkbenchError::Resident),
+                                ),
+                            )
                         })
                         .await;
                 }
@@ -15347,22 +15328,51 @@ where
         &self,
         context: crate::ActorSessionContext,
         hole: ResidentHole,
-        reason: String,
-    ) -> (Result<ResidentOutcome, ResidentActorWorkbenchError>, bool) {
-        let result = self
-            .access
+    ) -> Result<(), ResidentActorWorkbenchError> {
+        self.access
             .with_machine(context, move |session, _, _| {
-                let result = session.abort(hole.cont_id(), reason);
-                let consumed = !session.parked_holes().contains(&hole.cont_id());
-                Ok((result, consumed))
+                session
+                    .abort_continuation(hole.cont_id())
+                    .map_err(ResidentActorWorkbenchError::Resident)
             })
-            .await;
-        match result {
-            Ok((result, consumed)) => (
-                result.map_err(ResidentActorWorkbenchError::Resident),
-                consumed,
-            ),
-            Err(error) => (Err(error), false),
+            .await
+    }
+
+    /// The owning control retains the actual cancellation cause. Native refusal
+    /// never acknowledges cancellation, even if reconciliation consumed the hole.
+    pub(crate) async fn abort_cancelled_live(
+        &self,
+        context: crate::ActorSessionContext,
+        hole: ResidentHole,
+        control: &crate::WorkbenchExecutionControl,
+    ) -> ResidentActorWorkbenchError {
+        let Some(cause) = control.cancellation_cause() else {
+            return ResidentActorWorkbenchError::NoWinningCancellation;
+        };
+        match self.abort_live(context, hole).await {
+            Ok(()) => {
+                control.acknowledge_cancellation();
+                ResidentActorWorkbenchError::InvocationCancelled(cause)
+            }
+            Err(error) => error,
+        }
+    }
+
+    /// A declined cancellation retains the independently observed retirement.
+    pub(crate) async fn abort_retired_live(
+        &self,
+        context: crate::ActorSessionContext,
+        hole: ResidentHole,
+        control: &crate::WorkbenchExecutionControl,
+        terminal: crate::ActorTerminal,
+    ) -> ResidentActorWorkbenchError {
+        control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::Retirement);
+        match control.cancellation_cause() {
+            Some(_) => self.abort_cancelled_live(context, hole, control).await,
+            None => {
+                let abort = self.abort_live(context, hole).await;
+                ResidentActorWorkbenchError::RetiredBeforeAdmission(terminal).after_abort(abort)
+            }
         }
     }
 
@@ -15498,9 +15508,14 @@ where
                     Ok(response) => session
                         .resume_response_classified(hole, response, settlement)
                         .map_err(classify_resumption),
-                    Err(error) => session
-                        .abort(hole.cont_id(), error.to_string())
-                        .map_err(ResidentActorWorkbenchError::Resident),
+                    Err(error) => Err(ResidentActorWorkbenchError::Resident(ResidentError::Run(
+                        tidepool_runtime::RuntimeError::Jit(error),
+                    ))
+                    .after_abort(
+                        session
+                            .abort_continuation(hole.cont_id())
+                            .map_err(ResidentActorWorkbenchError::Resident),
+                    )),
                 }?;
                 registration.replace_in_checkout(session, &outcome);
                 Ok(outcome)
@@ -32153,9 +32168,7 @@ pub(crate) mod request_tests {
         let token = publisher
             .capture_progress_publication(&hole, RealmId::ROOT)
             .unwrap();
-        publisher
-            .abort(hole.cont_id(), "publication fixture captured".into())
-            .unwrap();
+        publisher.abort_continuation(hole.cont_id()).unwrap();
         assert_eq!(
             registry
                 .publish_progress(target, request, token, publisher_id)
@@ -32188,9 +32201,7 @@ pub(crate) mod request_tests {
         let token = publisher
             .capture_progress_publication(&hole, RealmId::ROOT)
             .unwrap();
-        publisher
-            .abort(hole.cont_id(), "publication fixture captured".into())
-            .unwrap();
+        publisher.abort_continuation(hole.cont_id()).unwrap();
         let (revision, notifications) = registry
             .publish_progress(target, request, token, publisher_id)
             .unwrap();
@@ -32221,9 +32232,7 @@ pub(crate) mod request_tests {
         let token = publisher
             .capture_progress_publication(&hole, RealmId::ROOT)
             .unwrap();
-        publisher
-            .abort(hole.cont_id(), "publication fixture captured".into())
-            .unwrap();
+        publisher.abort_continuation(hole.cont_id()).unwrap();
         assert_eq!(
             registry
                 .publish_progress(target, request, token, publisher_id)
@@ -32263,9 +32272,7 @@ pub(crate) mod request_tests {
         let token = publisher
             .capture_progress_publication(&hole, RealmId::ROOT)
             .unwrap();
-        publisher
-            .abort(hole.cont_id(), "publication fixture captured".into())
-            .unwrap();
+        publisher.abort_continuation(hole.cont_id()).unwrap();
         assert_eq!(
             no_progress
                 .publish_progress(target, request_without_progress, token, publisher_id)
@@ -32283,12 +32290,7 @@ pub(crate) mod request_tests {
             })
             .unwrap(),
         );
-        observer
-            .abort(
-                warm.cont_id(),
-                "observer installed original publication image".into(),
-            )
-            .unwrap();
+        observer.abort_continuation(warm.cont_id()).unwrap();
         let observer_handles = observer.value_handle_count();
         let observer_hole = suspend(
             tidepool_testing::with_settlement(|settlement| {
@@ -32364,7 +32366,7 @@ pub(crate) mod request_tests {
                 .access
                 .with_machine(context.clone(), move |session, _, _| {
                     session
-                        .abort(continuation.cont_id(), "source fixture captured".into())
+                        .abort_continuation(continuation.cont_id())
                         .map_err(Into::into)
                 })
                 .await
@@ -32506,7 +32508,7 @@ pub(crate) mod request_tests {
                         panic!("later publication must suspend")
                     };
                     let token = session.capture_progress_publication(&hole, RealmId::ROOT)?;
-                    session.abort(hole.cont_id(), "later publication captured".into())?;
+                    session.abort_continuation(hole.cont_id())?;
                     Ok(token)
                 },
             )
@@ -34973,12 +34975,7 @@ pub(crate) mod request_tests {
             .into_iter()
             .map(|(hole, input)| {
                 let activation_id = hole.cont_id().to_owned();
-                assert!(matches!(
-                    session.abort(&activation_id, "fixture retained original input".into()),
-                    Err(ResidentError::Run(tidepool_runtime::RuntimeError::Jit(
-                        tidepool_effect::EffectError::Handler(reason)
-                    ))) if reason == "ask aborted by caller: fixture retained original input"
-                ));
+                assert!(session.abort_continuation(&activation_id).is_ok());
                 assert!(!session.parked_holes().contains(&activation_id.as_str()));
                 input
             })
@@ -35046,7 +35043,7 @@ pub(crate) mod request_tests {
         activation_session_fixture_counted(configure, false)
     }
 
-    fn activation_session_fixture_counted(
+    pub(crate) fn activation_session_fixture_counted(
         configure: impl FnOnce(&mut tidepool_runtime::session::SessionLib),
         renderer_values: bool,
     ) -> ActivationSessionFixture {
@@ -36259,10 +36256,9 @@ pub(crate) mod request_tests {
         let inputs = parked
             .into_iter()
             .map(|(hole, input)| {
-                let _ = session.abort(
-                    hole.cont_id(),
-                    "original parent failed after capture".into(),
-                );
+                let _ = session
+                    .abort_continuation(hole.cont_id())
+                    .expect("fixture native continuation abort");
                 input
             })
             .collect();
@@ -38285,21 +38281,13 @@ pub(crate) mod request_tests {
                         assert_eq!(session.stowed_roots_count(), 1);
                         let (result, expected) = match stage {
                             InstallerDeferredStage::BeforePublication => (
-                                tool_installation_request(
-                                    session,
-                                    &checked_registration,
-                                    suspension,
-                                )
-                                .map(|_| ()),
+                                tool_installation_request(session, suspension).map(|_| ()),
                                 "external effect boundary before publication",
                             ),
                             InstallerDeferredStage::AfterPublication => {
                                 let settled = ResidentOutcome::from(suspension);
-                                let result = require_tool_installation_completion(
-                                    session,
-                                    &checked_registration,
-                                    &settled,
-                                );
+                                let result =
+                                    require_tool_installation_completion(session, &settled);
                                 drop(settled);
                                 (result, "did not finish after publication")
                             }

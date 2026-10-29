@@ -500,7 +500,9 @@ mod tests {
             ResidentActorWorkbenchError::Resident(ResidentError::Run(
                 tidepool_runtime::RuntimeError::Prepared(PreparedRuntimeError::Cancelled),
             )),
-            ResidentActorWorkbenchError::InvocationCancelled,
+            ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::Unknown,
+            ),
             ResidentActorWorkbenchError::PreparationAdmission(Arc::new(cancelled())),
             ResidentActorWorkbenchError::PrivatePublication {
                 actor: ActorRef::first(crate::ActorId(1)),

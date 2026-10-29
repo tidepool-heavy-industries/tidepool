@@ -93,12 +93,7 @@ fn retired_observer_panic_preserves_resuspended_frame_for_explicit_abort() {
 
     // Recovery uses the existing registered name and public abort operation;
     // it neither invents a hole nor silently resumes after a failed observer.
-    assert!(matches!(
-        resident.abort(&successor_name, "observer panic recovery".into()),
-        Err(ResidentError::Run(crate::RuntimeError::Jit(
-            tidepool_effect::error::EffectError::Handler(_)
-        )))
-    ));
+    assert!(resident.abort_continuation(&successor_name).is_ok());
     assert!(!resident.state.parked_ids().contains(&successor));
     assert!(!resident.parked.iter().any(|entry| entry.id == successor));
     assert_eq!(retained.strong_count(), 0);
@@ -131,15 +126,52 @@ fn retired_observer_panic_preserves_resuspended_frame_for_explicit_abort() {
     );
     assert!(resident.continuation_observer.is_none());
     assert!(!resident.state.parked_ids().contains(&unrelated_id));
-    assert!(matches!(
-        resident.abort(next.cont_id(), "sibling cleanup".into()),
-        Err(ResidentError::Run(crate::RuntimeError::Jit(
-            tidepool_effect::error::EffectError::Handler(_)
-        )))
-    ));
+    assert!(resident.abort_continuation(next.cont_id()).is_ok());
     assert_eq!(normal_events.lock().len(), 2);
     assert!(resident.state.parked_ids().is_empty());
     assert!(resident.parked.is_empty());
+}
+
+#[test]
+fn native_abort_failure_is_not_success_after_frame_reconciliation() {
+    let fixture = InputFixture::compile(
+        include_str!("fixtures/activation-input-function.hs"),
+        false,
+        SessionId(1998),
+    );
+    let mut resident = fixture.fresh();
+    let hole = fixture.start(&mut resident);
+    let sibling = fixture.start(&mut resident);
+    let frame_id = resident
+        .parked
+        .iter()
+        .find(|entry| entry.name == hole.cont_id())
+        .unwrap()
+        .id;
+    let sibling_id = resident
+        .parked
+        .iter()
+        .find(|entry| entry.name == sibling.cont_id())
+        .unwrap()
+        .id;
+    // Fault the native/resident seam while retaining the real resident record.
+    // The subsequent abort reconciles the missing frame, but its error is not Ok.
+    resident
+        .state
+        .prepared_mut()
+        .unwrap()
+        .abort_parked(frame_id)
+        .unwrap();
+    assert!(matches!(resident.abort_continuation(hole.cont_id()),
+        Err(ResidentError::Prepared(PreparedRuntimeError::Run(
+            tidepool_codegen::prepared_program::ExecutionError::UnknownContinuation(actual)
+        ))) if actual == frame_id));
+    assert!(!resident
+        .parked
+        .iter()
+        .any(|entry| entry.name == hole.cont_id()));
+    assert!(resident.state.parked_ids().contains(&sibling_id));
+    resident.abort_continuation(sibling.cont_id()).unwrap();
 }
 
 #[test]
@@ -186,7 +218,7 @@ fn abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return() {
 
     let missing = format!("{}-missing", hole.cont_id());
     assert!(matches!(
-        resident.abort(&missing, "unknown frame".into()),
+        resident.abort_continuation(&missing),
         Err(ResidentError::WrongContinuation { attempted, .. }) if attempted == missing
     ));
     assert!(resident.state.parked_ids().contains(&frame_id));
@@ -196,12 +228,7 @@ fn abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return() {
     assert!(resident.state.scope_tree().is_live(scope));
     assert!(resident.state.scope_tree().is_live(unrelated_scope));
 
-    assert!(matches!(
-        resident.abort(hole.cont_id(), "prompt lexical release".into()),
-        Err(ResidentError::Run(crate::RuntimeError::Jit(
-            tidepool_effect::error::EffectError::Handler(_)
-        )))
-    ));
+    assert!(resident.abort_continuation(hole.cont_id()).is_ok());
     // These observations do not enter checkout, count handles, or drain any
     // release queue. The engine and resident records must both have consumed
     // exactly the aborted frame before its sole owner can have dropped.
@@ -220,7 +247,7 @@ fn abort_reaps_the_lexical_owner_released_by_its_parked_frame_before_return() {
     assert!(resident.state.scope_tree().is_live(unrelated_scope));
     let live_on_return = resident.state.scope_tree().is_live(scope);
     assert!(matches!(
-        resident.abort(hole.cont_id(), "already consumed frame".into()),
+        resident.abort_continuation(hole.cont_id()),
         Err(ResidentError::WrongContinuation { attempted, pending })
             if attempted == hole.cont_id()
                 && pending.contains(&unrelated.cont_id().to_owned())
@@ -1198,15 +1225,9 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
     assert_eq!(resident.value_handle_count(), handles);
     assert_eq!(resident.outstanding_custody(), custody);
     assert_eq!(resident.parked_realm(&observation_hole), Some(realm));
-    assert!(matches!(
-        resident.abort(
-            observation_hole.cont_id(),
-            "observation-only refusal".into()
-        ),
-        Err(ResidentError::Run(crate::RuntimeError::Jit(
-            tidepool_effect::error::EffectError::Handler(_)
-        )))
-    ));
+    assert!(resident
+        .abort_continuation(observation_hole.cont_id())
+        .is_ok());
     assert_eq!(resident.parked_realm(&observation_hole), None);
     assert_eq!(resident.parked_count(), 0);
     drop(observed);
@@ -1266,12 +1287,7 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
     assert_eq!(resident.outstanding_custody(), custody);
     assert_eq!(resident.value_handle_count(), handles);
     assert_eq!(resident.parked_realm(&registration), Some(realm));
-    assert!(matches!(
-        resident.abort(registration.cont_id(), "dropped receiver capture".into()),
-        Err(ResidentError::Run(crate::RuntimeError::Jit(
-            tidepool_effect::error::EffectError::Handler(_)
-        )))
-    ));
+    assert!(resident.abort_continuation(registration.cont_id()).is_ok());
     assert_eq!(resident.parked_count(), 0);
     let registration = register(&mut resident);
     let entry = resident
@@ -1289,12 +1305,7 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
     assert_eq!(resident.parked_realm(&registration), Some(realm));
     assert_eq!(foreign.parked_count(), 0);
 
-    assert!(matches!(
-        resident.abort(registration.cont_id(), "foreign receiver refusal".into()),
-        Err(ResidentError::Run(crate::RuntimeError::Jit(
-            tidepool_effect::error::EffectError::Handler(_)
-        )))
-    ));
+    assert!(resident.abort_continuation(registration.cont_id()).is_ok());
     assert_eq!(resident.parked_count(), 0);
     let registration = register(&mut resident);
 
@@ -1321,12 +1332,7 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
         resident.capture_request_receiver_entry(&registration, site_wire, realm),
         Err(ResidentError::WrongContinuation { .. })
     ));
-    assert!(matches!(
-        resident.abort(receiver.cont_id(), "receiver capture test completed".into()),
-        Err(ResidentError::Run(crate::RuntimeError::Jit(
-            tidepool_effect::error::EffectError::Handler(_)
-        )))
-    ));
+    assert!(resident.abort_continuation(receiver.cont_id()).is_ok());
     drop(installer);
     assert_eq!(resident.outstanding_custody(), 0);
     assert_eq!(resident.parked_count(), 0);
@@ -2520,14 +2526,7 @@ fn resident_parcel_preserves_original_authenticated_request_across_sessions() {
         .collect::<std::collections::BTreeSet<_>>();
     assert!(remaining_holes.remove(activation.cont_id()));
     let parked_count = destination.parked_count();
-    assert!(matches!(
-        destination.abort(
-            activation.cont_id(),
-            "transfer qualification complete".into(),
-        ),
-        Err(ResidentError::Run(RuntimeError::Jit(EffectError::Handler(reason))))
-            if reason == "ask aborted by caller: transfer qualification complete"
-    ));
+    assert!(destination.abort_continuation(activation.cont_id()).is_ok());
     assert_eq!(
         destination
             .parked_holes()
@@ -3557,12 +3556,7 @@ fn activation_function_input_preserves_value_across_repeated_checked_mounts() {
     );
     assert_eq!(unsealed.close_realm(RealmId::ROOT), (0, 0));
     for id in owned_holes.clone() {
-        assert!(matches!(
-            unsealed.abort(&id, "release fixture-owned request".into(),),
-            Err(ResidentError::Run(RuntimeError::Jit(EffectError::Handler(
-                _
-            ))))
-        ));
+        assert!(unsealed.abort_continuation(&id).is_ok());
         assert!(owned_holes.remove(&id));
         assert_eq!(
             unsealed
@@ -9032,12 +9026,7 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
                 .unwrap(),
         );
         for hole in [submission, activation] {
-            assert!(matches!(
-                resident.abort(hole.cont_id(), "captured producer complete".into()),
-                Err(ResidentError::Run(RuntimeError::Jit(EffectError::Handler(
-                    _
-                ))))
-            ));
+            assert!(resident.abort_continuation(hole.cont_id()).is_ok());
         }
     }
     resident.settle_dropped_custody();

@@ -6,6 +6,7 @@ use std::time::Duration;
 enum SleepWaitEvent {
     Expired,
     Cancelled,
+    UnselectedWake,
     Retired(crate::ActorTerminal),
 }
 
@@ -19,22 +20,16 @@ async fn wait_sleep_event(
     tokio::pin!(timer);
     tokio::select! {
         biased;
-        terminal = retirement.wait_requested_shutdown() => {
-            if control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::Retirement) || control.cancellation_requested() {
-                SleepWaitEvent::Retired(terminal)
-            } else {
-                SleepWaitEvent::Expired
-            }
-        }
+        terminal = retirement.wait_requested_shutdown() => SleepWaitEvent::Retired(terminal),
         _ = control.wait_for_cancellation() => SleepWaitEvent::Cancelled,
         () = &mut timer => {
             match retirement.claim_before_shutdown(|| control.claim_expiry()) {
                 Ok(true) => SleepWaitEvent::Expired,
-                Ok(false) => SleepWaitEvent::Cancelled,
-                Err(terminal) => {
-                    control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::Retirement);
-                    SleepWaitEvent::Retired(terminal)
-                }
+                Ok(false) => match control.cancellation_cause() {
+                    Some(_) => SleepWaitEvent::Cancelled,
+                    None => SleepWaitEvent::UnselectedWake,
+                },
+                Err(terminal) => SleepWaitEvent::Retired(terminal),
             }
         }
     }
@@ -58,38 +53,20 @@ where
             control.finish_sleep();
             outcome
         }
-        SleepWaitEvent::Cancelled => {
-            let (outcome, consumed) = environment
-                .runner
-                .abort_live(
-                    context,
-                    continuation,
-                    control.interruption_detail("sleep"),
-                )
-                .await;
-            if consumed {
-                control.acknowledge_cancellation();
-            }
-            outcome
+        SleepWaitEvent::UnselectedWake => {
+            let primary =
+                ResidentActorWorkbenchError::ActorProtocol(control.interruption_detail("sleep"));
+            let abort = environment.runner.abort_live(context, continuation).await;
+            Err(primary.after_abort(abort))
         }
-        SleepWaitEvent::Retired(terminal) => {
-            let (outcome, consumed) = environment
-                .runner
-                .abort_live(
-                    context,
-                    continuation,
-                    format!(
-                        "{}; observed actor retirement: {}",
-                        control.interruption_detail("sleep"),
-                        terminal.summary
-                    ),
-                )
-                .await;
-            if consumed {
-                control.acknowledge_cancellation();
-            }
-            outcome
-        }
+        SleepWaitEvent::Cancelled => Err(environment
+            .runner
+            .abort_cancelled_live(context, continuation, &control)
+            .await),
+        SleepWaitEvent::Retired(terminal) => Err(environment
+            .runner
+            .abort_retired_live(context, continuation, &control, terminal)
+            .await),
     }
 }
 

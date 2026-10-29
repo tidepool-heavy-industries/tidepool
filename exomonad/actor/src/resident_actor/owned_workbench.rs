@@ -2319,9 +2319,9 @@ where
                         .execution;
                     tokio::select! {
                         biased;
-                        _ = control.wait_for_cancellation() => {
+                        cause = control.wait_for_cancellation() => {
                             execution.cancel_parent();
-                            Err(ResidentActorWorkbenchError::InvocationCancelled)
+                            Err(ResidentActorWorkbenchError::InvocationCancelled(cause))
                         }
                         ready = execution.next() => ready,
                     }

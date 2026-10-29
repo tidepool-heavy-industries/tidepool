@@ -5,6 +5,7 @@ use super::*;
 enum ExitWaitEvent {
     Observed(ActorTerminal),
     Cancelled,
+    UnselectedWake,
     Retired(ActorTerminal),
 }
 
@@ -20,7 +21,10 @@ async fn wait_exit_event(
         terminal = target.wait() => {
             match retirement.claim_before_shutdown(|| control.claim_expiry()) {
                 Ok(true) => ExitWaitEvent::Observed(terminal),
-                Ok(false) => ExitWaitEvent::Cancelled,
+                Ok(false) => match control.cancellation_cause() {
+                    Some(_) => ExitWaitEvent::Cancelled,
+                    None => ExitWaitEvent::UnselectedWake,
+                },
                 Err(terminal) => ExitWaitEvent::Retired(terminal),
             }
         }
@@ -39,7 +43,7 @@ where
     H: DispatchEffect<O> + Send + 'static,
     O: OutputSink + Sync + 'static,
 {
-    let reason = match wait_exit_event(&terminal, &control, &kernel.retained_exit()).await {
+    match wait_exit_event(&terminal, &control, &kernel.retained_exit()).await {
         ExitWaitEvent::Observed(_) => {
             let outcome = environment
                 .runner
@@ -48,24 +52,22 @@ where
             control.finish_sleep();
             return outcome;
         }
-        ExitWaitEvent::Cancelled => control.interruption_detail("awaitExit"),
-        ExitWaitEvent::Retired(terminal) => {
-            control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::Retirement);
-            format!(
-                "{}; observed actor retirement: {}",
-                        control.interruption_detail("awaitExit"),
-                terminal.summary
-            )
+        ExitWaitEvent::UnselectedWake => {
+            let primary = ResidentActorWorkbenchError::ActorProtocol(
+                control.interruption_detail("awaitExit"),
+            );
+            let abort = environment.runner.abort_live(context, continuation).await;
+            return Err(primary.after_abort(abort));
         }
-    };
-    let (outcome, consumed) = environment
-        .runner
-        .abort_live(context, continuation, reason)
-        .await;
-    if consumed {
-        control.acknowledge_cancellation();
+        ExitWaitEvent::Cancelled => Err(environment
+            .runner
+            .abort_cancelled_live(context, continuation, &control)
+            .await),
+        ExitWaitEvent::Retired(terminal) => Err(environment
+            .runner
+            .abort_retired_live(context, continuation, &control, terminal)
+            .await),
     }
-    outcome
 }
 
 #[cfg(test)]

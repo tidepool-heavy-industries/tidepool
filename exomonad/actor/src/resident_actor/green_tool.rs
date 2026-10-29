@@ -61,14 +61,10 @@ impl ToolCursor {
             Some(terminal) => Some(ResidentActorWorkbenchError::RetiredBeforeAdmission(
                 terminal,
             )),
-            None if self
+            None => self
                 .control
-                .native_cancel()
-                .load(std::sync::atomic::Ordering::Acquire) =>
-            {
-                Some(ResidentActorWorkbenchError::InvocationCancelled)
-            }
-            None => None,
+                .cancellation_cause()
+                .map(ResidentActorWorkbenchError::InvocationCancelled),
         };
         if let Some(error) = error {
             self.work.close();
@@ -315,9 +311,9 @@ where
             let execution = &mut cursor.execution;
             let completion = tokio::select! {
                 biased;
-                _ = cursor.control.wait_for_cancellation() => {
+                cause = cursor.control.wait_for_cancellation() => {
                     cursor.work.close(); execution.cancel_parent();
-                    return Err(ResidentActorWorkbenchError::InvocationCancelled);
+                    return Err(ResidentActorWorkbenchError::InvocationCancelled(cause));
                 }
                 terminal = retirement.wait_requested_shutdown() => {
                     cursor.work.close(); execution.cancel_parent();
@@ -416,7 +412,9 @@ mod tests {
 
                 checkout.restore_suspended(Vec::new());
                 (
-                    Err(ResidentActorWorkbenchError::InvocationCancelled),
+                    Err(ResidentActorWorkbenchError::InvocationCancelled(
+                        crate::WorkbenchCancellationCause::Unknown,
+                    )),
                     ToolEffectCompletion::default(),
                 )
             }),
@@ -450,8 +448,264 @@ mod tests {
         let completion = cursor.execution.next().await.unwrap();
         assert!(matches!(
             completion.result,
-            Some(Err(ResidentActorWorkbenchError::InvocationCancelled))
+            Some(Err(ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::Unknown
+            )))
         ));
         assert!(completion.attachment.is_some());
+    }
+}
+
+#[cfg(test)]
+mod cancellation_receipt_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn parked_cancellation_retains_current_unit_evidence_and_winning_cause() {
+        use crate::WorkbenchCancellationCause as Cause;
+        use WorkbenchOperationDisposition as Disposition;
+        let fixture = super::super::invocation_work::tests::Fixture::start().await;
+        for cause in [
+            Cause::DeliveredInput,
+            Cause::ProviderFailureCleanup,
+            Cause::RoundFailureCleanup,
+            Cause::ExplicitCancellation,
+            Cause::Retirement,
+            Cause::Unknown,
+        ] {
+            for evidence in 0..3 {
+                let context = ActorDescriptor::new(
+                    "cancellation evidence",
+                    crate::ActorPlacement {
+                        session: tidepool_repr::SessionId(913),
+                        resource_scope: RealmId::ROOT,
+                        lexical_scope: tidepool_codegen::scope::ScopeId::ROOT,
+                    },
+                )
+                .session_context(fixture.actor.identity());
+                let mut behavior = ResidentKernelBehavior::with_boot(
+                    ActorDescriptor::new("cancellation evidence", context.placement),
+                    fixture.environment.clone(),
+                    ResidentBoot::Workbench,
+                    Vec::new(),
+                );
+                let control = crate::WorkbenchExecutionControl::untracked();
+                let execution = control.execution_id(context.actor);
+                let reservation_owner = control.reservation_owner(context.actor).unwrap();
+                let request = WorkbenchRequest::from_cell_input("earlier\ncurrent\ntrailing")
+                    .with_execution_id(execution.clone());
+                let work = behavior
+                    .workbench_executions
+                    .lock()
+                    .begin_selecting_invocation(
+                        context.actor,
+                        &execution,
+                        &request,
+                        None,
+                        &control,
+                    );
+                let mut tool = ToolCursor::new(
+                    work.clone(),
+                    control.clone(),
+                    CheckpointPublication::Resident,
+                    None,
+                );
+                let mut green = super::super::green::GreenInvocation::default();
+                let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+                green.enqueue_frontier(
+                    Vec::new(),
+                    Box::pin(async move {
+                        let _held = held;
+                        std::future::pending().await
+                    }),
+                );
+                tool.execution = InvocationExecution::from_green(green);
+                let source = {
+                    let waiting = behavior.next_tool_frontier(&fixture.kernel, &context, &mut tool);
+                    tokio::pin!(waiting);
+                    assert!(futures_util::poll!(&mut waiting).is_pending());
+                    assert!(control.request_cancellation_with_cause(cause));
+                    // A later cleanup request cannot replace the winning attribution.
+                    assert!(!control.request_cancellation_with_cause(Cause::Unknown));
+                    waiting
+                        .await
+                        .expect_err("real parked owner observes cancellation")
+                };
+                assert!(
+                    matches!(&source, ResidentActorWorkbenchError::InvocationCancelled(actual) if *actual == cause)
+                );
+                assert_eq!(
+                    source.to_string(),
+                    format!("resident invocation cancelled: {cause}")
+                );
+                assert!(
+                    dropped.await.is_err(),
+                    "cancellation drops the actual retained frontier"
+                );
+
+                let prior = WorkbenchItemReceipt {
+                    presentation: None,
+                    diagnostics: Vec::new(),
+                    index: 0,
+                    kind: None,
+                    span: None,
+                    source_items: Vec::new(),
+                    status: WorkbenchItemStatus::Committed,
+                    output: "earlier committed output".into(),
+                    value: None,
+                    warnings: Vec::new(),
+                    installed_bindings: vec!["earlier".into()],
+                    operations: Vec::new(),
+                    terminal_transfer: None,
+                    failure_layer: None,
+                };
+                let mut cursor = WorkbenchCursor::default();
+                cursor.index = 1;
+                cursor.receipts.push(prior.clone());
+                // Seed the production buffer state after output is captured and before
+                // the parked effect settles. This is an evidence-retention component
+                // control, not an authored Console execution.
+                if evidence != 0 {
+                    cursor
+                        .unit
+                        .effect_output
+                        .push(WorkbenchEffectOutput::Explicit(
+                            "current output witness".into(),
+                        ));
+                }
+                if evidence == 2 {
+                    cursor.unit.recovered_bindings = vec!["retained".into(), "retained".into()];
+                    cursor.unit.operations = [
+                        Disposition::Committed,
+                        Disposition::Read,
+                        Disposition::Staged,
+                        Disposition::Unknown,
+                        Disposition::Prepared,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ordinal, disposition)| WorkbenchOperationReceipt {
+                        display_publication: None,
+                        display: None,
+                        id: WorkbenchOperationId {
+                            execution: execution.clone(),
+                            input_unit_index: 1,
+                            effect_ordinal: ordinal,
+                        },
+                        effect: format!("operation {ordinal}"),
+                        disposition,
+                    })
+                    .collect();
+                }
+                let mut expected_operations = cursor.unit.operations.clone();
+                for operation in &mut expected_operations {
+                    if operation.disposition == Disposition::Prepared {
+                        operation.disposition = Disposition::Unknown;
+                    }
+                }
+                let failure = workbench_failure_from_active_unit(&mut cursor, 3, source);
+                assert!(cursor.unit.operations.is_empty());
+                assert!(cursor.unit.effect_output.is_empty());
+                assert!(cursor.unit.recovered_bindings.is_empty());
+                assert_eq!(failure.receipts.len(), 2);
+                assert_eq!(failure.receipts[0], prior);
+                let current = &failure.receipts[1];
+                assert_eq!(current.status, WorkbenchItemStatus::Stopped);
+                assert_eq!(current.failure_layer, None);
+                assert_eq!(current.operations, expected_operations);
+                assert_eq!(
+                    current.output.matches("current output witness").count(),
+                    usize::from(evidence != 0)
+                );
+                if evidence == 2 {
+                    assert_eq!(current.installed_bindings, ["retained"]);
+                    assert_eq!(
+                        current
+                            .operations
+                            .iter()
+                            .map(|operation| operation.disposition)
+                            .collect::<Vec<_>>(),
+                        [
+                            Disposition::Committed,
+                            Disposition::Read,
+                            Disposition::Staged,
+                            Disposition::Unknown,
+                            Disposition::Unknown
+                        ]
+                    );
+                } else {
+                    assert!(current.operations.is_empty() && current.installed_bindings.is_empty());
+                    assert_eq!(
+                        current.output,
+                        if evidence == 1 {
+                            "current output witness"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                let expected = failure.receipts.clone();
+                let mut state = WorkbenchExecutionState {
+                    cell_span: cell_execution_span(&context, &request),
+                    request,
+                    replay_request: None,
+                    invocation: None,
+                    cursor,
+                    effects: WorkbenchEffectState {
+                        context,
+                        control: Some(control.clone()),
+                        invocation_work: work,
+                        reservation_owner,
+                        supersession: None,
+                        issued_snapshot: None,
+                        callback_scope: None,
+                        lifecycle: None,
+                        initial_context: false,
+                        display_receipt_owner: None,
+                        public_visibility: None,
+                        model: None,
+                        context_binding: None,
+                        operation: crate::kernel::WorkbenchToolOperation::Unbound(None),
+                        admitted_source: Default::default(),
+                        publication: CheckpointPublication::Resident,
+                        after_tool_active: false,
+                        terminal_transfer: None,
+                    },
+                };
+                let finalization =
+                    behavior.begin_workbench_finalization(&state, &fixture.kernel, Err(failure));
+                let finalized =
+                    settle_workbench_finalization(fixture.environment.clone(), finalization).await;
+                assert!(finalized.cleanup_confirmed);
+                let (result, notifications) =
+                    behavior.complete_workbench_finalization(&mut state, finalized);
+                assert!(notifications.is_empty());
+                let error = result.expect_err("cancelled unit cannot commit");
+                assert!(error.is_cancelled());
+                assert_eq!(error.receipts(), expected);
+                assert!(error
+                    .to_string()
+                    .contains(&format!("resident invocation cancelled: {cause}")));
+                assert!(state.cursor.after_tool.is_none() && behavior.after_tool.rows().is_empty());
+                assert!(
+                    state.effects.supersession.is_none()
+                        && control.generation_supersession().is_none()
+                );
+                let response = workbench_response(
+                    WorkbenchRunStatus::RequestCancelled,
+                    error.receipts().to_vec(),
+                    1,
+                    3,
+                    None,
+                );
+                assert_eq!(response.items[0], prior);
+                assert_eq!(response.items[1].status, WorkbenchItemStatus::Stopped);
+                assert_eq!(response.items[2].status, WorkbenchItemStatus::NotRun);
+                assert!(
+                    response.items[2].output.is_empty() && response.items[2].operations.is_empty()
+                );
+            }
+        }
+        fixture.finish().await;
     }
 }

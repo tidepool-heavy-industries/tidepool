@@ -173,24 +173,15 @@ where
                         }
                     }
                 }.await;
-                if !control.claim_expiry()
-                    && control
-                        .native_cancel()
-                        .load(std::sync::atomic::Ordering::Acquire)
-                {
-                    let (outcome, consumed) = environment
-                        .runner
-                        .abort_live(
-                            context,
-                            continuation,
-                            "human form interrupted by owner cancellation".into(),
-                        )
-                        .await;
-                    if consumed {
-                        control.acknowledge_cancellation();
+                if !control.claim_expiry() {
+                    if control.cancellation_cause().is_some() {
+                        return Err(environment
+                            .runner
+                            .abort_cancelled_live(context, continuation, &control)
+                            .await);
                     }
-                    return outcome;
                 }
+
                 let outcome = environment
                     .runner
                     .resume_value(context, continuation, result)

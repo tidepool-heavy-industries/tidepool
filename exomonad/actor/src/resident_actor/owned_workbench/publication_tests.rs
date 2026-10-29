@@ -570,7 +570,9 @@ fn active_unit_failure_keeps_receipts_and_typed_cause_through_publication_failur
         };
         cursor.unit.operations.push(operation.clone());
         let source = if cancelled {
-            ResidentActorWorkbenchError::InvocationCancelled
+            ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::Unknown,
+            )
         } else {
             ResidentActorWorkbenchError::ActorProtocol("suffix failed".into())
         };
@@ -609,7 +611,9 @@ fn active_unit_failure_keeps_receipts_and_typed_cause_through_publication_failur
         if cancelled {
             assert!(matches!(
                 *primary,
-                ResidentActorWorkbenchError::InvocationCancelled
+                ResidentActorWorkbenchError::InvocationCancelled(
+                    crate::WorkbenchCancellationCause::Unknown
+                )
             ));
         } else {
             assert!(
@@ -628,7 +632,9 @@ fn cleanup_uncertainty_keeps_typed_cancellation_and_original_receipts() {
             point: WorkbenchFailurePoint::InputUnit { index: 0 },
             publication: None,
             total: 2,
-            source: ResidentActorWorkbenchError::InvocationCancelled,
+            source: ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::Unknown,
+            ),
         }),
         ResidentActorWorkbenchError::ActorProtocol("publication refused".into()),
         WorkbenchPublicationOutcome::Rejected {
@@ -659,4 +665,45 @@ fn cleanup_uncertainty_keeps_typed_cancellation_and_original_receipts() {
     );
     assert_eq!(exit.cause, crate::CellExitCause::Cancelled);
     assert!(!exit.permits_context_commit());
+}
+
+#[test]
+fn current_unit_output_survives_ordinary_failure_without_claiming_cancellation() {
+    for observation in [false, true] {
+        let mut cursor = WorkbenchCursor::default();
+        cursor.index = 1;
+        cursor.receipts.push(receipt());
+        cursor
+            .unit
+            .effect_output
+            .push(WorkbenchEffectOutput::Explicit(
+                "ordinary output witness".into(),
+            ));
+        let source = if observation {
+            ResidentActorWorkbenchError::CompletedResultObservation {
+                detail: "cancelled is only diagnostic text here".into(),
+                recovered_bindings: Vec::new(),
+            }
+        } else {
+            ResidentActorWorkbenchError::ActorProtocol(
+                "cancelled is only diagnostic text here".into(),
+            )
+        };
+        let failure = workbench_failure_from_active_unit(&mut cursor, 3, source);
+        assert_eq!(failure.source.execution_failure_kind(), None);
+        assert_eq!(failure.receipts.len(), 2);
+        assert_eq!(failure.receipts[0], receipt());
+        let current = &failure.receipts[1];
+        assert_eq!(
+            current.status,
+            if observation {
+                WorkbenchItemStatus::Diagnostic
+            } else {
+                WorkbenchItemStatus::Rejected
+            }
+        );
+        assert_eq!(current.output.matches("ordinary output witness").count(), 1);
+        assert!(current.operations.is_empty() && current.installed_bindings.is_empty());
+        assert!(cursor.unit.effect_output.is_empty());
+    }
 }

@@ -1639,7 +1639,9 @@ mod tests {
         let completion = super::super::PublicationBodyCompletion::Observed {
             guard,
             obligations: super::super::PublicationBodyObligations::Retained,
-            outcome: Err(crate::ResidentActorWorkbenchError::InvocationCancelled),
+            outcome: Err(crate::ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::Unknown,
+            )),
         }
         .for_retirement();
         let super::super::ActorGenerationPublicationSettlement::Unpublished(mut refusal) =
@@ -1650,7 +1652,9 @@ mod tests {
         assert!(Arc::ptr_eq(&attempt, &refusal.guard.attempt));
         assert!(matches!(
             refusal.outcome().as_ref(),
-            Err(crate::ResidentActorWorkbenchError::InvocationCancelled)
+            Err(crate::ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::Unknown
+            ))
         ));
         assert_eq!(
             refusal.observation(),
@@ -1956,7 +1960,9 @@ mod tests {
         let completion = super::super::PublicationBodyCompletion::Observed {
             guard,
             obligations: super::super::PublicationBodyObligations::Retained,
-            outcome: Err(crate::ResidentActorWorkbenchError::InvocationCancelled),
+            outcome: Err(crate::ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::Unknown,
+            )),
         }
         .for_retirement();
         let super::super::ActorGenerationPublicationSettlement::Unpublished(mut refusal) =
@@ -1989,7 +1995,9 @@ mod tests {
         let _original = capture_original(&mut guard);
         let completion = super::super::PublicationBodyCompletion::Unobserved {
             guard,
-            primary: crate::ResidentActorWorkbenchError::InvocationCancelled,
+            primary: crate::ResidentActorWorkbenchError::InvocationCancelled(
+                crate::WorkbenchCancellationCause::Unknown,
+            ),
         }
         .for_retirement();
         let super::super::ActorGenerationPublicationSettlement::Settled(outcome) = completion
@@ -2051,7 +2059,9 @@ mod tests {
                         "body observed a refusal after claim".into(),
                     ))
                 } else {
-                    Err(crate::ResidentActorWorkbenchError::InvocationCancelled)
+                    Err(crate::ResidentActorWorkbenchError::InvocationCancelled(
+                        crate::WorkbenchCancellationCause::Unknown,
+                    ))
                 };
                 let completion = super::super::PublicationBodyCompletion::Observed {
                     guard,
@@ -2128,7 +2138,9 @@ mod tests {
                         cancellation_pending: false,
                     })
                 } else {
-                    Err(crate::ResidentActorWorkbenchError::InvocationCancelled)
+                    Err(crate::ResidentActorWorkbenchError::InvocationCancelled(
+                        crate::WorkbenchCancellationCause::Unknown,
+                    ))
                 };
                 let Err(error @ crate::ResidentActorWorkbenchError::PublicationSettlement { .. }) =
                     owner.complete(primary)
@@ -2283,7 +2295,9 @@ mod tests {
                     .unwrap()
                     .clone();
                 let parent_fence = parent.runtime_admission().fence().unwrap();
-                let primary = crate::ResidentActorWorkbenchError::InvocationCancelled;
+                let primary = crate::ResidentActorWorkbenchError::InvocationCancelled(
+                    crate::WorkbenchCancellationCause::Unknown,
+                );
                 let error = if body_observed {
                     let _claim = decision.claim_commit().unwrap();
                     match owner.complete(Err(primary)) {
@@ -2304,7 +2318,9 @@ mod tests {
                 };
                 assert!(matches!(
                     failure.outcome.as_ref(),
-                    Err(crate::ResidentActorWorkbenchError::InvocationCancelled)
+                    Err(crate::ResidentActorWorkbenchError::InvocationCancelled(
+                        crate::WorkbenchCancellationCause::Unknown
+                    ))
                 ));
                 assert!(
                     matches!(failure.settlement,

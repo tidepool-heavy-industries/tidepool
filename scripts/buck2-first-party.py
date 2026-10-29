@@ -2246,6 +2246,7 @@ tidepool_buildscript_run(
                         "resident_workbench::request_tests::scope_live_closure_survives_body_realm_retirement",
                         "resident_workbench::request_tests::green_callback_uses_issued_parent_item_after_parent_return",
                         "resident_workbench::request_tests::public_host_input_acceptance_and_abandonment_preserve_owned_bindings",
+                        "resident_actor::commands::retention_tests::native_abort_refusals_and_unselected_waits_keep_original_outcomes",
                         "resident_workbench::request_tests::reconstructed_public_host_cleanup_observes_existing_child_teardown",
                         "resident_workbench::request_tests::reconstructed_parked_abort_observes_existing_child_teardown",
                         "resident_workbench::request_tests::retiring_a_child_session_defers_then_completes_once_custody_clears",

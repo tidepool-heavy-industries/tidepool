@@ -213,7 +213,7 @@ where
                 .await
             {
                 Ok(candidate) => candidate,
-                Err(ResidentActorWorkbenchError::InvocationCancelled) => {
+                Err(ResidentActorWorkbenchError::InvocationCancelled(_)) => {
                     return Ok(ReloadPreparationOutcome::Settled(
                         SrReloadOutcome::ReloadCancelled(previous),
                     ));

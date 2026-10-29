@@ -290,13 +290,14 @@ async fn response_publication_refuses_missing_wrong_and_duplicate_settlement() {
     );
     requests.fail_reply_settlement(reply.claim, "publication refusal fixture complete");
     drop(input);
-    let _ = resident.abort(
-        continuation.cont_id(),
-        "publication refusal fixture complete".into(),
-    );
+    let _ = resident
+        .abort_continuation(continuation.cont_id())
+        .expect("fixture native continuation abort");
     for (hole, input) in parked {
         drop(input);
-        let _ = resident.abort(hole.cont_id(), "unused publication fixture".into());
+        let _ = resident
+            .abort_continuation(hole.cont_id())
+            .expect("fixture native continuation abort");
     }
     drop(behavior);
     fixture.finish().await;

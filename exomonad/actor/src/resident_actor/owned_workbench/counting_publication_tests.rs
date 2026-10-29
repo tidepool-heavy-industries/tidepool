@@ -394,7 +394,9 @@ async fn activation_metadata_history(preparation: crate::CompilerPreparationClie
     let recovery = recovery.unwrap();
     let mut inputs = Vec::new();
     for (hole, input) in parked {
-        let _ = session.abort(hole.cont_id(), "retain original activation input".into());
+        let _ = session
+            .abort_continuation(hole.cont_id())
+            .expect("fixture native continuation abort");
         inputs.push(input);
     }
     let input = inputs.remove(0);

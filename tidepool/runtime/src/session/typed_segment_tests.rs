@@ -1824,10 +1824,8 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
                 assert_eq!(session.observed(), [1, 2]);
             }
             Scenario::Abort => {
-                let aborted = session
-                    .resident
-                    .abort(hole.cont_id(), "retire checked owner".into());
-                assert!(matches!(aborted, Err(ResidentError::Run(_))));
+                let aborted = session.resident.abort_continuation(hole.cont_id());
+                assert!(aborted.is_ok());
                 assert_eq!(session.observed(), [1]);
                 assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 0);
                 assert!(session
@@ -1919,10 +1917,7 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
                 assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 0);
                 // Refusal leaves the continuation parked; explicit retirement
                 // must release its captured owner without executing it.
-                assert!(session
-                    .resident
-                    .abort(hole.cont_id(), "retire refused owner".into())
-                    .is_err());
+                assert!(session.resident.abort_continuation(hole.cont_id()).is_ok());
             }
         }
         drop(hole);

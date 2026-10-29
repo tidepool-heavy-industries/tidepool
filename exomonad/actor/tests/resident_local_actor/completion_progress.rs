@@ -24,7 +24,7 @@ async fn submit_ack(fixture: &ConcurrentResident, key: &str) -> ResidentCellCall
 #[tokio::test]
 #[ignore = "requires the dedicated rooted notebook contract execution group"]
 async fn parked_cell_does_not_block_another_calls_acknowledgement_or_control() {
-    let markers = ["completion-A"];
+    let markers = ["completion-A", "completion-cancel"];
     let mut fixture = ConcurrentResident::new(194, &markers).await;
     fixture
         .read("completion-seed", "x <- pure (0 :: Int)")
@@ -125,5 +125,119 @@ async fn parked_cell_does_not_block_another_calls_acknowledgement_or_control() {
         .expect("A acknowledgement follows actual A settlement")
         .expect("A ack task")
         .expect("A ack accepted");
+    let mut cancelled = fixture.spawn_cell(
+        markers[1],
+        format!(
+            "{}\nif True then error \"cancelled suffix must not run\" else pure ()",
+            include_str!("shadow_cell.hs")
+                .replace("OLD_BINDING", "cancelledOld")
+                .replace("MARKER", markers[1])
+                .replace("RESULT_VALUE", "99")
+        ),
+    );
+    let cancelled_execution = fixture.wait_started(markers[1], &mut cancelled).await;
+    let mut cancellation = fixture.policy.cancel_workbench_boxed(
+        ConcurrentResident::cell_context(markers[1]),
+        exomonad_actor::WorkbenchCancellationCause::ExplicitCancellation,
+    );
+    let initial = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(cancellation.as_mut(), cx))
+    })
+    .await;
+    // wait_started retained this call's exact control. The endpoint's first poll
+    // admits cancellation there before awaiting terminal cleanup. Its backend
+    // can now settle without holding the cleanup being tested.
+    fixture.release(markers[1]);
+    let cancellation = match initial {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => {
+            tokio::time::timeout(std::time::Duration::from_secs(30), cancellation)
+                .await
+                .expect("active cancellation reaches terminal cleanup")
+        }
+    }
+    .expect("active cancellation reply");
+    let exomonad_actor::WorkbenchCancellationOutcome::Cancelled {
+        execution,
+        reply: Err(retained),
+    } = cancellation
+    else {
+        panic!("active cancellation must retain its terminal failure: {cancellation:?}")
+    };
+    assert_eq!(execution.as_str(), cancelled_execution);
+    assert!(
+        matches!(&retained,
+            exomonad_actor::KernelInvocationFailure::Workbench(failure)
+                if failure.execution_failure_kind == Some(tidepool_runtime::session::PreparedFailureKind::Cancelled)
+        ),
+        "{retained:?}"
+    );
+    assert!(
+        retained
+            .to_string()
+            .contains("resident invocation cancelled: explicit cancellation"),
+        "{retained:?}"
+    );
+    assert!(!retained
+        .to_string()
+        .contains("cancelled suffix must not run"));
+    let receipts = retained.receipts();
+    assert_eq!(
+        receipts.len(),
+        2,
+        "only the prefix and actual current unit ran: {retained:?}"
+    );
+    assert_eq!(receipts[1].index, 1);
+    assert_eq!(
+        receipts[1].status,
+        tidepool_runtime::session::WorkbenchItemStatus::Stopped
+    );
+    let returned = ConcurrentResident::settle(cancelled).await.unwrap_err();
+    assert!(
+        matches!(returned, exomonad_actor::ResidentToolError::Invocation(actual) if actual == retained)
+    );
+
+    let next = fixture
+        .read(
+            "completion-after-cancel",
+            "afterCancellation <- pure (41 :: Int)",
+        )
+        .await;
+    assert_eq!(
+        next["items"][0]["installedBindings"],
+        serde_json::json!(["afterCancellation"])
+    );
+    fixture
+        .check_value(
+            "completion-after-cancel-value",
+            "afterCancellation + 1 == 42 && b == 42",
+        )
+        .await;
+    let ordinary = ConcurrentResident::settle(fixture.spawn_cell(
+        "completion-ordinary-failure",
+        "if (41 :: Int) == 42 then pure () else error \"ordinary failure witness\"".into(),
+    ))
+    .await
+    .unwrap_err();
+    let exomonad_actor::ResidentToolError::Invocation(ordinary) = ordinary else {
+        panic!("ordinary authored failure stays an invocation failure")
+    };
+    let exomonad_actor::KernelInvocationFailure::Workbench(failure) = &ordinary else {
+        panic!("ordinary failure must have settled workbench evidence: {ordinary:?}")
+    };
+    assert_ne!(
+        failure.execution_failure_kind,
+        Some(tidepool_runtime::session::PreparedFailureKind::Cancelled)
+    );
+    assert!(
+        ordinary.to_string().contains("ordinary failure witness"),
+        "{ordinary:?}"
+    );
+    fixture
+        .check_value(
+            "completion-after-ordinary-error",
+            "afterCancellation == 41 && b == 42",
+        )
+        .await;
     fixture.shutdown(&markers).await;
 }

@@ -10548,17 +10548,11 @@ where
         self.reenter(&id, ResidentResumeInput::Response(answer), None, settlement)
     }
 
-    /// Abort the suspended turn WITHOUT running the continuation — the ask
-    /// itself fails (byte-identically to the engine's stowed-abort path). Same
-    /// validate-before-consume as [`Self::resume`]. Keyed by the raw
-    /// continuation id (not a [`ResidentHole`]) — an abort never materializes
-    /// a bind regardless of the hole's own kind, so it carries no obligation
-    /// to preserve.
-    pub fn abort(
-        &mut self,
-        cont_id: &str,
-        reason: String,
-    ) -> Result<ResidentOutcome, ResidentError> {
+    /// Abort the suspended turn without entering its continuation. Validate the
+    /// exact parked entry before consuming it. Success confirms native frame
+    /// abortion and that reconciliation/reaping ran; resource cleanup obligations
+    /// remain with their owners. Refusals and native failures retain their errors.
+    pub fn abort_continuation(&mut self, cont_id: &str) -> Result<(), ResidentError> {
         let Some(entry) = self.parked.iter().find(|entry| entry.name == cont_id) else {
             return Err(ResidentError::WrongContinuation {
                 attempted: cont_id.to_string(),
@@ -10574,9 +10568,7 @@ where
         // the eval entry's drain. Reap that queued custody before returning.
         self.settle_dropped_custody();
         aborted??;
-        Err(ResidentError::Run(RuntimeError::Jit(EffectError::Handler(
-            format!("ask aborted by caller: {reason}"),
-        ))))
+        Ok(())
     }
 
     fn reenter(

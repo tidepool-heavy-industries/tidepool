@@ -888,3 +888,19 @@ async fn closed_settlement_channel_preserves_notice_for_a_new_publication_channe
     assert!(!registry.has_settlement_notifications());
     assert!(receive.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn an_unselected_wake_without_cancellation_does_not_invent_a_cause() {
+    let fixture = Fixture::new_native();
+    assert!(fixture.control.claim_expiry());
+    fixture.complete();
+    assert!(matches!(
+        fixture.wait().await,
+        WatchWaitEvent::UnselectedWake
+    ));
+    assert_eq!(fixture.control.cancellation_cause(), None);
+    assert!(!fixture
+        .control
+        .native_cancel()
+        .load(std::sync::atomic::Ordering::Acquire));
+}

@@ -48,6 +48,7 @@ impl Drop for TransientWatchLease {
 enum WatchWaitEvent {
     Resume(Result<WatchObservation, ReplyError>),
     Cancelled,
+    UnselectedWake,
     Retired(crate::ActorTerminal),
 }
 
@@ -78,7 +79,10 @@ async fn wait_watch_event(
                     });
                     WatchWaitEvent::Resume(observation)
                 }
-                Ok(false) => WatchWaitEvent::Cancelled,
+                Ok(false) => match control.cancellation_cause() {
+                    Some(_) => WatchWaitEvent::Cancelled,
+                    None => WatchWaitEvent::UnselectedWake,
+                },
                 Err(terminal) => WatchWaitEvent::Retired(terminal),
             }
         }
@@ -120,39 +124,24 @@ where
             control.finish_sleep();
             outcome
         }
-        WatchWaitEvent::Cancelled => {
-            let (outcome, consumed) = environment
+        WatchWaitEvent::UnselectedWake => {
+            let primary = ResidentActorWorkbenchError::ActorProtocol(
+                control.interruption_detail("awaitWatch"),
+            );
+            let abort = environment
                 .runner
-                .abort_live(
-                    context,
-                    poll.continuation,
-                    control.interruption_detail("awaitWatch"),
-                )
+                .abort_live(context, poll.continuation)
                 .await;
-            if consumed {
-                control.acknowledge_cancellation();
-            }
-            outcome
+            Err(primary.after_abort(abort))
         }
-        WatchWaitEvent::Retired(terminal) => {
-            control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::Retirement);
-            let (outcome, consumed) = environment
-                .runner
-                .abort_live(
-                    context,
-                    poll.continuation,
-                    format!(
-                        "{}; observed actor retirement: {}",
-                        control.interruption_detail("awaitWatch"),
-                        terminal.summary
-                    ),
-                )
-                .await;
-            if consumed {
-                control.acknowledge_cancellation();
-            }
-            outcome
-        }
+        WatchWaitEvent::Cancelled => Err(environment
+            .runner
+            .abort_cancelled_live(context, poll.continuation, &control)
+            .await),
+        WatchWaitEvent::Retired(terminal) => Err(environment
+            .runner
+            .abort_retired_live(context, poll.continuation, &control, terminal)
+            .await),
     }
 }
 

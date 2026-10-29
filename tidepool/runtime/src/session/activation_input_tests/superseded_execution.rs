@@ -1075,9 +1075,7 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
             .is_err(),
         "a rejected return still owns its affine completion"
     );
-    assert!(resident
-        .abort(sibling_hole.cont_id(), "retired sibling".into())
-        .is_err());
+    assert!(resident.abort_continuation(sibling_hole.cont_id()).is_ok());
     assert!(resident.parked_holes().is_empty());
     resident
         .settle_superseded_private_execution(&first, &proof)
@@ -1116,9 +1114,7 @@ fn source_retirement_without_selected_return_does_not_authorize_capture() {
             .is_err(),
         "a rejected return must be aborted before private retirement"
     );
-    assert!(resident
-        .abort(hole.cont_id(), "no selected return".into())
-        .is_err());
+    assert!(resident.abort_continuation(hole.cont_id()).is_ok());
     assert!(resident.parked_holes().is_empty());
     assert!(matches!(
         resident
@@ -1272,12 +1268,7 @@ fn source_retirement_contender_wins_before_reentry_without_consuming_hole() {
         resident.settle_superseded_private_execution(&execution, &proof),
         Err(SessionError::WorldCellPublicationIncomplete)
     ));
-    assert!(matches!(
-        resident.abort(hole.cont_id(), "retirement won reentry admission".into()),
-        Err(ResidentError::Run(crate::RuntimeError::Jit(
-            EffectError::Handler(_)
-        )))
-    ));
+    assert!(resident.abort_continuation(hole.cont_id()).is_ok());
     assert!(resident.parked_holes().is_empty());
     resident
         .settle_superseded_private_execution(&execution, &proof)
@@ -1393,9 +1384,7 @@ fn stale_scope_callback_refuses_before_body_and_disposes_custody() {
         .unwrap()
         .unwrap();
     let retained = resident.outstanding_custody();
-    assert!(resident
-        .abort(parent.cont_id(), "invalidate immediate parent".into())
-        .is_err());
+    assert!(resident.abort_continuation(parent.cont_id()).is_ok());
     let before = resident.state.parked_ids();
     let error = resident
         .run_scoped_child_entry(callback, 17, RealmId::fresh(), &mut |_| {})
@@ -1498,12 +1487,7 @@ fn green_child_runs_in_completed_parent_window_but_cannot_capture_reload() {
             assert!(execution
                 .capture_checked_return_owner(&resident.state)
                 .is_err());
-            assert!(resident
-                .abort(
-                    second.cont_id(),
-                    "later reservation rejects stale child".into()
-                )
-                .is_err());
+            assert!(resident.abort_continuation(second.cont_id()).is_ok());
         } else {
             let outcome = resident.resume_classified(second, (), &mut |_| {}).unwrap();
             let done = child_hole(&resident, outcome, "AsyncDoneWith");
@@ -1707,9 +1691,7 @@ fn stale_child_cannot_resume_or_issue_a_descendant_after_immediate_parent_retire
         .run_scoped_child_entry(callback, 74, second_realm, &mut |_| {})
         .unwrap();
     let nested = child_hole(&resident, outcome, "ScopeRunWith");
-    assert!(resident
-        .abort(middle.cont_id(), "invalidate immediate parent".into())
-        .is_err());
+    assert!(resident.abort_continuation(middle.cont_id()).is_ok());
     let before = resident.state.parked_ids();
     let custody = resident.outstanding_custody();
     assert!(
@@ -1820,9 +1802,7 @@ fn child_post_native_refusal_releases_result_and_unclassified_frame_custody() {
         assert!(execution
             .capture_checked_return_owner(&resident.state)
             .is_err());
-        assert!(resident
-            .abort(parent.cont_id(), "retired root cleanup".into())
-            .is_err());
+        assert!(resident.abort_continuation(parent.cont_id()).is_ok());
         resident.close_realm(realm);
         resident
             .settle_superseded_private_execution(&execution, &proof)
@@ -1906,9 +1886,7 @@ fn stale_green_requester_cannot_capture_a_later_parked_root() {
         Err(ResidentResumeError::Rejected(_))
     ));
     assert_eq!(resident.state.parked_ids(), before);
-    assert!(resident
-        .abort(child.cont_id(), "stale child cleanup".into())
-        .is_err());
+    assert!(resident.abort_continuation(child.cont_id()).is_ok());
     resident.close_realm(child_realm);
 }
 

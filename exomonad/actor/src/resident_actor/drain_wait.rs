@@ -56,7 +56,7 @@ where
     O: OutputSink + Sync + 'static,
 {
     let mut disposition = WorkbenchOperationDisposition::Unknown;
-    let reason = match wait_drain_event(&target, &control, &kernel.retained_exit()).await {
+    match wait_drain_event(&target, &control, &kernel.retained_exit()).await {
         DrainWaitEvent::Settled { result, deliver } => {
             disposition = drain_disposition(&result);
             if deliver {
@@ -75,41 +75,42 @@ where
                     supersession: None,
                 };
             }
-            control.interruption_detail("drainActor")
+            let error = if control.cancellation_cause().is_some() {
+                environment
+                    .runner
+                    .abort_cancelled_live(context, continuation, &control)
+                    .await
+            } else {
+                let abort = environment.runner.abort_live(context, continuation).await;
+                ResidentActorWorkbenchError::ActorProtocol(
+                    control.interruption_detail("drainActor"),
+                )
+                .after_abort(abort)
+            };
+            commands::CommandResolution::settled(disposition, Err(error))
         }
-        DrainWaitEvent::Cancelled => control.interruption_detail("drainActor"),
-        DrainWaitEvent::Retired(terminal) => {
-            control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::Retirement);
-            format!(
-                "{}; observed actor retirement: {}",
-                control.interruption_detail("drainActor"),
-                terminal.summary
-            )
-        }
+        DrainWaitEvent::Cancelled => commands::CommandResolution::settled(
+            disposition,
+            Err(environment
+                .runner
+                .abort_cancelled_live(context, continuation, &control)
+                .await),
+        ),
+        DrainWaitEvent::Retired(terminal) => commands::CommandResolution::settled(
+            disposition,
+            Err(environment
+                .runner
+                .abort_retired_live(context, continuation, &control, terminal)
+                .await),
+        ),
         DrainWaitEvent::RetiredAfterSettlement { result, terminal } => {
-            disposition = drain_disposition(&result);
-            control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::Retirement);
-            format!(
-                "{}; observed actor retirement: {}",
-                control.interruption_detail("drainActor"),
-                terminal.summary
+            commands::CommandResolution::settled(
+                drain_disposition(&result),
+                Err(environment
+                    .runner
+                    .abort_retired_live(context, continuation, &control, terminal)
+                    .await),
             )
         }
-    };
-    // Dropping an accepted drain waiter does not withdraw its target fence.
-    // Only an observed acknowledgement settles that operation's receipt.
-    let (outcome, consumed) = environment
-        .runner
-        .abort_live(context, continuation, reason)
-        .await;
-    if consumed {
-        control.acknowledge_cancellation();
-    }
-    commands::CommandResolution {
-        disposition,
-        outcome,
-        started_job: None,
-        retained_job_binding: None,
-        supersession: None,
     }
 }
