@@ -1688,6 +1688,18 @@ def facade_test_cases(binary):
     }
     service_host_resources = [resource for resource in host_resources
                               if resource != "//build/package:compiler_deployment"] + [service_deployment]
+    stateful_paths = {
+        **service_host_paths,
+        "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
+        "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location //bridge/mcp:effects_generated)",
+        "TIDEPOOL_RECIPE_WORKSPACE": "$(location //exomonad/examples/workspace:facade_test_sources)/.exomonad",
+        "EXOMONAD_OFFLINE_RUSTC": "$(exe toolchains//:rustc)",
+        "EXOMONAD_OFFLINE_CC": "$(exe toolchains//:cc)",
+    }
+    stateful_resources = sorted(set(service_host_resources + [
+        "//bridge/mcp:effects_generated", "//exomonad/examples/workspace:facade_test_sources",
+        "toolchains//:rustc", "toolchains//:cc",
+    ]))
     browser_resources = host_resources + [
         "//build/testing/browser:driver_bundle",
         "toolchains//:browser_test_closure",
@@ -1704,6 +1716,18 @@ def facade_test_cases(binary):
                                + ["//bridge/atomic-write:directory_fault_shared", "toolchains//:rustc", "toolchains//:cc"]))
     prefix = "actor_host::m1_host_tests::"
     groups = [
+        ("facade_stateful_lifecycle_tests", [
+            "actor_host::tests::record_actor_dispatches_typed_routes_and_commits_state",
+            "actor_host::tests::record_actor_sleep_keeps_mailbox_handlers_sequential",
+            "actor_host::tests::stateful_actor_drains_accepted_messages_into_its_retained_exit",
+            "actor_host::tests::stateful_handler_failure_after_effect_retires_without_replay",
+            "actor_host::tests::lifecycle_sources_capture_live_and_retained_exit",
+            "actor_host::tests::actor_sources_capture_current_then_deliver_every_publication_and_settlement",
+            "actor_host::fresh_child_tests::fresh_context_typed_exit_retains_callable_value",
+            "actor_host::embedded_agent_spec_tests::public_replace_spec_pins_admitted_handler_and_refuses_changed_surface",
+            "actor_host::source_reload_tests::a_reloaded_module_starts_a_fresh_notebook_and_preserves_issued_bindings",
+            "actor_host::documentation_tests::stateful_recipe_controls_keep_sources_and_use_explicit_fresh_starts",
+        ], host_env, stateful_paths, stateful_resources, True, False, 600),
         ("facade_root_declaration_recovery_test", [
             "actor_host::root_declaration_recovery::tests::cold_root_readback_requires_the_exact_persisted_actor_incarnation",
         ], host_env, service_host_paths, service_host_resources, True, False, 900),
@@ -1887,6 +1911,7 @@ def facade_test_cases(binary):
             lines.extend(["    exact_tests = [", render_strings(tests, 8), "    ],",
                           f"    expected_count = {len(tests)},"])
         if name in (
+            "facade_stateful_lifecycle_tests",
             "facade_root_startup_source_test",
             "facade_root_declaration_recovery_test",
             "facade_introspection_service_test",
