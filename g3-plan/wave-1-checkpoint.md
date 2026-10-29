@@ -41,6 +41,11 @@ zero failures and exit 0. Each case confirmed compiler and process cleanup. Its
 report explicitly leaves separate hosted-runtime cleanup observation unclaimed.
 This component result does not qualify the live Persona workflow.
 
+The two pending compiler-environment controls also pass at `d0f1456004`, including
+the final tmux argv-order fixture correction. Both executed through the production
+host test target; the report is in
+`compiler-environment/joined-d0-closeout` under the evidence directory below.
+
 Private operator evidence is retained under
 `/srv/swarm/evidence/inanna/persona-reliability-wave-20261029`:
 
@@ -71,14 +76,17 @@ checkpoint investigation did not review all intervening commits.
 Harness pin `1893773e14b02b3015d99ba63114decfd3223949` is publicly advertised on
 `fix/compaction-qualified-model-input-20261019`. Shared-workspace pin
 `c72b1a8f134811c0cb6d115ff62d7a789b2924c1` matches the gitlink and generated source
-descriptor, but no canonical advertised ref contained it at inspection. Publish
-that exact dependency first, then recheck remote identities and integration status
-before pushing Tidepool main. Local checkout remotes are not public delivery.
+descriptor. That exact dependency is now published on the canonical
+`exomonad-default-workspace` repository's `delivery/persona-reliability-20261029`
+branch. The active implementation changes both dependencies; publish their final
+reviewed revisions and recheck matched pins before pushing Tidepool main.
 
-The next acceptance work is the malformed outer-input repair and refusal/
-continuation controls, joined focused controls, the deterministic 100-command
-history, actual coding/helper/reload task, strict same-run restart and observed
-normal stop. Preserve exact effects and never replay uncertain work. Structural
-fixture-owner/catalogue WIP remains isolated and uncompiled; it is not part of
-this checkpoint. Broader historical matrices and portable release qualification
-remain deferred.
+The active reliability wave replaces the outer tool envelope with direct function
+arguments and owner-settled refusals, bounds native command presentation, and
+consolidates fixture preparation and test resources. Candidate component checks
+pass; these changes are not yet joined or qualified as one runtime. Early main
+publication requires the joined refusal, subsequent-call and cancellation checks.
+The full coding/helper/reload task, deterministic 100-command history, strict
+same-run restart and observed normal stop remain local core acceptance gates.
+Preserve exact effects and never replay uncertain work. Broader historical
+matrices and portable release qualification remain deferred.

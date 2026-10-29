@@ -9,11 +9,12 @@ completed. No complete coding workflow or 100-command soak is accepted.
 
 ## Early main checkpoint
 
-Publish a coherent development checkpoint before the remaining reliability work.
-This shares the Exomonad/Persona design and integrated source; it does not declare
-local core acceptance. Keep component results, joined execution and actual Persona
-workflow evidence distinct. Preserve protected WIP and isolated uncompiled
-structural fixture/catalogue work outside this checkpoint.
+Publish a coherent development checkpoint after the shared function-result contract,
+malformed-call survival and subsequent-call controls pass on the joined runtime.
+Include the native presentation and fixture/resource changes needed by those checks.
+This shares the Exomonad/Persona design and working core boundaries; it does not
+declare local core acceptance. Keep component results, joined execution and actual
+Persona workflow evidence distinct. Preserve unrelated protected WIP.
 
 Before publication, verify the exact Harness and shared-workspace pins from their
 canonical remotes, compile affected production/test consumers and execute the
