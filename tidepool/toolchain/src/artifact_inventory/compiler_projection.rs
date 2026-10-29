@@ -10567,8 +10567,12 @@ mod tests {
             ));
             let another = Arc::new(ArtifactEntry::canonical(
                 crate::certified_products::fixture_module_interface(
-                    producer, "types", "AnotherAdded", BTreeMap::from([(
-                        ("types".into(), "Required".into()), required.descriptor.interface_sha256,
+                    producer,
+                    "types",
+                    "AnotherAdded",
+                    BTreeMap::from([(
+                        ("types".into(), "Required".into()),
+                        required.descriptor.interface_sha256,
                     )]),
                 ),
             ));
@@ -10616,21 +10620,37 @@ mod tests {
                 .unwrap()
                 .type_interfaces_for_owners(vec![added.descriptor.owner.clone()])
                 .unwrap();
-            let other_projected = source.selected_interfaces().unwrap()
-                .type_interfaces_for_owners(vec![another.descriptor.owner.clone()]).unwrap();
+            let other_projected = source
+                .selected_interfaces()
+                .unwrap()
+                .type_interfaces_for_owners(vec![another.descriptor.owner.clone()])
+                .unwrap();
             let baseline_inventory = ArtifactInventory::default();
-            let receiver = Arc::new(ArtifactEntry::original(producer,
-                crate::certified_products::fixture_finalized_product(
-                    crate::certified_products::tests::original_groups_fixture(
-                        "ReceiverNative", vec![(0, vec![])], 1, &BTreeMap::new(),
-                    ), producer,
-                )).unwrap());
-            let baseline_projection = CompilerInputProjection::from_issued_entries(&[receiver.clone()]).unwrap();
+            let receiver = Arc::new(
+                ArtifactEntry::original(
+                    producer,
+                    crate::certified_products::fixture_finalized_product(
+                        crate::certified_products::tests::original_groups_fixture(
+                            "ReceiverNative",
+                            vec![(0, vec![])],
+                            1,
+                            &BTreeMap::new(),
+                        ),
+                        producer,
+                    ),
+                )
+                .unwrap(),
+            );
+            let baseline_projection =
+                CompilerInputProjection::from_issued_entries(&[receiver.clone()]).unwrap();
             let baseline = CompilerSourceSupport::from_selected_issuance(
                 baseline_projection,
-                baseline_inventory.admit_shared(&baseline_inventory.empty_view(), vec![receiver]).unwrap(),
+                baseline_inventory
+                    .admit_shared(&baseline_inventory.empty_view(), vec![receiver])
+                    .unwrap(),
                 &mut validation,
-            ).unwrap();
+            )
+            .unwrap();
             assert!(!baseline.native_offers.is_empty());
             let observation = HostWorkObservation::new();
             let (changed, owners) = observation
