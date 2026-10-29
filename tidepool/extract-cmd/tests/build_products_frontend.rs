@@ -519,7 +519,7 @@ fn configured_startup_controls(modes: &[&str], persistent: bool) {
         if persistent {
             command.args(tidepool_extract_cmd::owned_daemon_serve_arguments(
                 &owner,
-                &directory.join("compiler.sock"),
+                &temporary.path().join("compiler.sock"),
                 &directory.join(format!("{mode}.log")),
                 mode,
                 1,

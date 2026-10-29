@@ -690,6 +690,7 @@ fn owned_daemon_serve(args: &[OsString]) -> Result<u8, FrontendError> {
         )
     })?;
     let mut config = parse_daemon(options)?;
+    std::os::unix::net::SocketAddr::from_pathname(&config.socket).map_err(FrontendError::Io)?;
     if !config.socket.is_absolute()
         || !config
             .log_path
@@ -1917,6 +1918,29 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock,
             "an unobserved service epoch cannot select an external STOP target"
+        );
+    }
+    #[test]
+    fn owned_persistent_socket_refuses_oversize_before_issuing_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = directory.path().join("owner");
+        let socket = PathBuf::from(format!("/tmp/{}", "socket".repeat(32)));
+        let arguments = crate::owned_daemon_serve_arguments(
+            &owner,
+            &socket,
+            &directory.path().join("compiler.log"),
+            "oversize",
+            1,
+            None,
+            Default::default(),
+        );
+        assert!(matches!(
+            owned_daemon_serve(&arguments[1..]),
+            Err(FrontendError::Io(_))
+        ));
+        assert!(
+            !owner.exists(),
+            "invalid socket cannot issue an owner or acquire roots"
         );
     }
     #[test]
