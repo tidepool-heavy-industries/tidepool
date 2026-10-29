@@ -5831,6 +5831,7 @@ impl HostInputRetirement {
         }
     }
 
+    #[cfg(test)]
     fn keep_binding(&mut self) -> Result<(), ResidentActorWorkbenchError> {
         if let HostInputCustody::Private { lease, .. } = &self.custody {
             lease
@@ -19583,6 +19584,10 @@ pub(crate) mod request_tests {
             .await
             .unwrap();
         let unaccepted_name = unaccepted.mounted_input().name.clone();
+        let unaccepted_lease = match &unaccepted.custody {
+            HostInputCustody::Private { lease, .. } => lease.lease.clone(),
+            _ => panic!("private mount owns its original acceptance lease"),
+        };
         let original = workbench
             .access
             .with_machine(private.clone(), {
@@ -19707,7 +19712,7 @@ pub(crate) mod request_tests {
             .await
             .expect("fresh private execution reads the published host type and checked value");
         assert!(
-            unaccepted.keep_binding().is_err(),
+            unaccepted_lease.lock().accept().is_err(),
             "a retired unaccepted write remains refused after successful publication"
         );
     }

@@ -2525,7 +2525,7 @@ async fn flat_output_pending_is_distinct_from_empty_and_failure() {
                         .as_array()
                         .unwrap()
                         .len(),
-                    1
+                    0
                 );
                 let session = output
                     .split("session_id: ")

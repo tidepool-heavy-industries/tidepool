@@ -17204,7 +17204,7 @@ mod tests {
 
     #[test]
     fn completed_observation_failure_keeps_recovered_bindings_and_classification() {
-        let recovered = vec!["commandJob".to_owned()];
+        let recovered = vec!["observedValue".to_owned()];
         let source = ResidentActorWorkbenchError::CompletedResultObservation {
             detail: "presenter result exceeded observation budget".into(),
             recovered_bindings: Vec::new(),
@@ -17218,7 +17218,7 @@ mod tests {
                 input_unit_index: 0,
                 effect_ordinal: 0,
             },
-            effect: "retain command job binding".into(),
+            effect: "display value".into(),
             disposition: WorkbenchOperationDisposition::Committed,
         };
         let failure = workbench_failure_after_unit(&[], 0, 1, source, vec![operation], &recovered);
@@ -17236,7 +17236,7 @@ mod tests {
         assert!(receipt.output.contains("effects committed"));
         assert!(receipt
             .output
-            .contains("private bindings (discarded unless this cell publishes): commandJob"));
+            .contains("private bindings (discarded unless this cell publishes): observedValue"));
         assert_eq!(
             receipt.operations[0].disposition,
             WorkbenchOperationDisposition::Committed
@@ -17244,8 +17244,8 @@ mod tests {
     }
 
     #[test]
-    fn displayed_receipt_failure_keeps_committed_command_binding_recovery() {
-        let recovered = vec!["commandJob".to_owned()];
+    fn displayed_receipt_failure_keeps_committed_value_binding_recovery() {
+        let recovered = vec!["observedValue".to_owned()];
         let source = ResidentActorWorkbenchError::CompletedResultObservation {
             detail: "command observation receipt: displayed-page bookkeeping failed".into(),
             recovered_bindings: recovered.clone(),
@@ -17259,7 +17259,7 @@ mod tests {
                 input_unit_index: 0,
                 effect_ordinal: 0,
             },
-            effect: "retain command job binding".into(),
+            effect: "display value".into(),
             disposition: WorkbenchOperationDisposition::Committed,
         };
         let failure = workbench_failure_after_unit(&[], 0, 1, source, vec![operation], &recovered);
@@ -17277,7 +17277,7 @@ mod tests {
         assert!(receipt.output.contains("effects committed"));
         assert!(receipt
             .output
-            .contains("private bindings (discarded unless this cell publishes): commandJob"));
+            .contains("private bindings (discarded unless this cell publishes): observedValue"));
         assert_eq!(
             receipt.operations[0].disposition,
             WorkbenchOperationDisposition::Committed
