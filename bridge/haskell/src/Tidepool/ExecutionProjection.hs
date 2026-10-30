@@ -191,6 +191,8 @@ data ProjectionError
   | NativeInventoryProjectionError NativeInventoryError
   | InvalidPreparedIdentity Text
   | InvalidPreparedRepresentation Text
+  | MissingSelectedHomeModuleProduct ModuleOwnerKey
+  | MissingSelectedHomeGroupProduct ModuleOwnerKey GroupOrdinal
   | InvalidPreparedLayout Text
   | MissingPreparedEntry SymbolIdentity
   | MissingPreparedTop SymbolIdentity
@@ -1109,16 +1111,17 @@ projectPreparedPackageProjection env hostBindings targetName context homeProduct
           -- Recovered HOME availability can include imported native owners.
           -- Only reached current groups consume an issued HOME product.
           if Set.null selected then pure [] else do
+            let owner = ModuleOwnerKey
+                  (Text.pack (unitString (moduleUnit (pmModule prepared))))
+                  (Text.pack (moduleNameString (moduleName (pmModule prepared))))
             groups <- maybe
-              (Left (InvalidPreparedRepresentation "selected HOME module lacks its issued original product"))
+              (Left (MissingSelectedHomeModuleProduct owner))
               Right (Map.lookup (pmModule prepared) homeProducts)
             rows <- forM (Set.toAscList selected) (\ordinal -> do
               group <- maybe
-                (Left (InvalidPreparedRepresentation "selected HOME group lacks its issued original product"))
+                (Left (MissingSelectedHomeGroupProduct owner (groupOrdinal ordinal)))
                 Right (Map.lookup ordinal groups)
-              let key = ( Text.pack (unitString (moduleUnit (pmModule prepared)))
-                        , Text.pack (moduleNameString (moduleName (pmModule prepared)))
-                        , fromIntegral ordinal )
+              let key = (ownerUnit owner, ownerModule owner, fromIntegral ordinal)
               let (unit,name,ordinalKey) = key
                   identities =
                     [ globalIdentity global

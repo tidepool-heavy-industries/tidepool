@@ -86,6 +86,7 @@ import Tidepool.ExecutionProjection
 import Tidepool.ExecutionEncode (projectedGroupEncodingInput, projectedGroupEncodingBytes)
 import Tidepool.ExecutionSchema
   ( Architecture(..), Endianness(..), Group(..), HeapBinding(..)
+  , ModuleOwnerKey(..), groupOrdinal
   , GlobalDecl(..), HeapRhs(..), SymbolIdentity(..), ConstructorIdentity(..), TypeIdentity(..), TypeVersion(..), TargetDescriptor(..)
   , TopBinding(..), WireProgram(..), ProjectedGroup(..), ConstructorDecl(..) )
 import Tidepool.FatIface
@@ -1233,13 +1234,17 @@ scenario = do
           fromIntegral selectedOrdinal) (originalExternalHomeGroups demanded))
         "HOME demand control did not select its genuine target group"
       _ <- either (fail . show) pure (pairWith homeProducts demanded)
-      let missingModule = pairWith (Map.delete selectedOwner homeProducts) demanded
+      let selectedOwnerKey = ModuleOwnerKey
+            (Text.pack (unitString (moduleUnit selectedOwner)))
+            (Text.pack (moduleNameString (moduleName selectedOwner)))
+          missingModule = pairWith (Map.delete selectedOwner homeProducts) demanded
           missingGroup = pairWith (Map.adjust (Map.delete selectedOrdinal) selectedOwner homeProducts) demanded
       assert (case missingModule of
-          Left (InvalidPreparedRepresentation "selected HOME module lacks its issued original product") -> True
+          Left (MissingSelectedHomeModuleProduct owner) -> owner == selectedOwnerKey
           _ -> False) "selected HOME module absence was treated as unused availability"
       assert (case missingGroup of
-          Left (InvalidPreparedRepresentation "selected HOME group lacks its issued original product") -> True
+          Left (MissingSelectedHomeGroupProduct owner ordinal) ->
+            (owner,ordinal) == (selectedOwnerKey,groupOrdinal selectedOrdinal)
           _ -> False) "selected HOME group absence was treated as unused availability"
       let exports = Set.fromList [identity | product <- packageTargetGroups paired
             , identity <- projectedBinders (projectedGroupEncodingInput (projectedPackageEncoding product))]
