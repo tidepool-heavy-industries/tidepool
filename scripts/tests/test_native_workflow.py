@@ -207,6 +207,30 @@ class NativeWorkflowTests(unittest.TestCase):
             workflow.main(['test-native', '//pkg:unit'])
         buck.assert_not_called()
 
+    def test_production_binary_cannot_be_used_as_a_test_family_or_alias(self):
+        packages = copy.deepcopy(ROSTER)
+        packages["example"]["binaries"]["tool"] = {
+            "build": "//pkg:tool", "test_build": "//pkg:tool_tests_binary",
+            "test": "//pkg:tool_tests"}
+        for collision in ("binary", "family", "alias"):
+            data = self.metadata(packages)
+            entry = data["execution_families"]["//pkg:tool_tests_binary"]
+            if collision == "binary":
+                data["execution_families"]["//pkg:tool"] = data["execution_families"].pop("//pkg:tool_tests_binary")
+                entry["contract"]["binary"] = "//pkg:tool"
+            elif collision == "family":
+                entry["targets"]["default"]["target"] = "root//pkg:tool"
+            else:
+                entry["aliases"]["//pkg:tool"] = {"family": "default", "tests": ["suite::case"]}
+            commands = (["test-bin", "example", "tool"], ["test-native", "//pkg:tool_tests"])
+            for command in commands:
+                with self.subTest(collision=collision, command=command), \
+                     patch.object(workflow, "roster", return_value=data), \
+                     patch.object(workflow, "buck") as buck, \
+                     self.assertRaisesRegex(ValueError, "names a production binary"):
+                    workflow.main([*command, "--exact", "suite::case", "--expected-count", "1"])
+                buck.assert_not_called()
+
     def invoke(self, arguments, result=0):
         with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), patch.object(workflow, "buck", return_value=result) as buck:
             status = workflow.main(arguments)

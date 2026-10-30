@@ -1787,7 +1787,7 @@
       "targets": {
         "ordinary": {
           "disposition": "ordinary",
-          "target": "//exomonad/host:exomonad"
+          "target": "//exomonad/host:exomonad_unit_tests"
         }
       }
     },
@@ -1887,7 +1887,7 @@
       "targets": {
         "ordinary": {
           "disposition": "ordinary",
-          "target": "//exomonad/jev-integration:jev-integration"
+          "target": "//exomonad/jev-integration:jev-integration_unit_tests"
         }
       }
     },
@@ -3292,7 +3292,7 @@
       "targets": {
         "ordinary": {
           "disposition": "ordinary",
-          "target": "//tidepool/prepared-corpus:prepared-corpus"
+          "target": "//tidepool/prepared-corpus:prepared-corpus_unit_tests"
         }
       }
     },
@@ -4015,7 +4015,7 @@
       "targets": {
         "ordinary": {
           "disposition": "ordinary",
-          "target": "//tidepool/toolchain:prepared-fixture"
+          "target": "//tidepool/toolchain:prepared-fixture_unit_tests"
         }
       }
     },

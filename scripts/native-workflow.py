@@ -62,9 +62,14 @@ def canonical_label(label):
 def family_registry(data):
     """Validate generated projections without inventing test identities."""
     registry = {}
+    production_binaries = {canonical_label(target["build"])
+                           for package in data["packages"].values()
+                           for target in package["binaries"].values()}
     selected_targets = set()
     alias_targets = set()
     for binary, entry in data["execution_families"].items():
+        if canonical_label(binary) in production_binaries:
+            raise ValueError(f"{binary}: test executable names a production binary")
         contract = execution_contract.validate_contract(entry["contract"])
         if contract["binary"] != binary or set(entry["targets"]) != set(contract["families"]):
             raise ValueError(f"{binary}: incomplete canonical family targets")
@@ -72,11 +77,15 @@ def family_registry(data):
             if target["disposition"] != contract["families"][name]["disposition"]:
                 raise ValueError(f"{binary}/{name}: family disposition disagrees with contract")
             label = canonical_label(target["target"])
+            if label in production_binaries:
+                raise ValueError(f"{label}: execution family target names a production binary")
             if label in selected_targets or label in alias_targets:
                 raise ValueError(f"duplicate canonical family target {label!r}")
             selected_targets.add(label)
         for label, alias in entry.get("aliases", {}).items():
             normalized = canonical_label(label)
+            if normalized in production_binaries:
+                raise ValueError(f"{label}: execution alias names a production binary")
             if normalized in selected_targets or normalized in alias_targets:
                 raise ValueError(f"duplicate family or alias target {label!r}")
             alias_targets.add(normalized)

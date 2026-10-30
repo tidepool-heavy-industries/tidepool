@@ -285,6 +285,34 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         rule = self.rule(directory, binary + "_execution_contract", "test_execution_contract")
         return json.loads(rule["requirements_json"])
 
+    def test_binary_families_select_emitted_test_rules_instead_of_production_binaries(self):
+        # A partial fixture graph does not publish the complete workspace roster.
+        # Capture the generator's real projections without adding a production hook.
+        generator = self.root / "scripts/buck2-first-party.py"
+        generator.write_text(generator.read_text() + '''
+(ROOT / "test-roster.json").write_text(json.dumps({
+    "packages": NATIVE_TARGETS, "execution_families": FAMILY_ROSTER,
+}))
+''')
+        result = self.generate("--package", "exomonad-host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        roster = json.loads((self.root / "test-roster.json").read_text())
+        checked = 0
+        for package in roster["packages"].values():
+            for target in package["binaries"].values():
+                if "test_build" not in target:
+                    continue
+                entry = roster["execution_families"][target["test_build"]]
+                self.assertEqual(len(entry["targets"]), 1)
+                family = next(iter(entry["targets"].values()))
+                self.assertEqual(family["target"], target["test"])
+                self.assertNotEqual(family["target"], target["build"])
+                directory, name = family["target"].removeprefix("//").split(":")
+                emitted = self.rule(directory, name, "tidepool_rust_isolated_test")
+                self.assertEqual(target["test_build"], f"//{directory}:{emitted['name']}_binary")
+                checked += 1
+        self.assertGreater(checked, 0)
+
     def family_for_rule(self, directory, group):
         label = group["execution_contract"].removeprefix(":")
         contract = json.loads(self.rule(directory, label, "test_execution_contract")["requirements_json"])

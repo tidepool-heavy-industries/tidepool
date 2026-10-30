@@ -1281,7 +1281,7 @@ def unit_execution_setup(package, directory, binary, target):
     return execution_family_arguments(binary, family_name, family)
 
 
-def homogeneous_execution_setup(package, directory, binary, target, unit=False):
+def homogeneous_execution_setup(package, directory, binary, target, *, execution_target, unit=False):
     if package == "exomonad-host" and target == "host_protocol_acceptance":
         inputs = RuntimeInputs(resource_env={
             "EXOMONAD_TEST_RUNTIME_BUNDLE": "$(location //build/package:local_runtime)",
@@ -1291,7 +1291,7 @@ def homogeneous_execution_setup(package, directory, binary, target, unit=False):
         # 240s history and public stop before the runner's runaway safeguard.
         family = TestFamily(CompilerOwnership.NONE, inputs, {"all": True}, delegated=True, timeout=900)
         label = register_families(package, directory, binary, {"ordinary": family})
-        FAMILY_BASE_TARGETS.add((label, target))
+        FAMILY_BASE_TARGETS.add((label, execution_target))
         return execution_family_arguments(binary, "ordinary", family) + f"\n    jobs = 1,\n    timeout = {family.timeout},\n    test_rule_timeout_ms = {14_400_000},"
     inputs = test_runtime_inputs(package, target, unit=unit)
     compiler = CompilerOwnership.PORTABLE if inputs.haskell_worker else CompilerOwnership.NONE
@@ -1311,7 +1311,7 @@ def homogeneous_execution_setup(package, directory, binary, target, unit=False):
             "process_helpers": TestFamily(CompilerOwnership.ROOTED, rooted, {"modules": ["rooted_controls::process_helpers"]}, FamilyDisposition.SUPPORT),
         }
         label = register_families(package, directory, binary, families)
-        FAMILY_BASE_TARGETS.add((label, target))
+        FAMILY_BASE_TARGETS.add((label, execution_target))
         return "    execution_contract = " + json.dumps(":" + contract_label(binary)) + ","
     if package == "tidepool-extract-cmd" and target == "build_products_frontend":
         families = {
@@ -1319,7 +1319,7 @@ def homogeneous_execution_setup(package, directory, binary, target, unit=False):
             "process_helpers": TestFamily(CompilerOwnership.NONE, inputs, {"modules": ["process_helpers"]}, FamilyDisposition.SUPPORT),
         }
         label = register_families(package, directory, binary, families)
-        FAMILY_BASE_TARGETS.add((label, target))
+        FAMILY_BASE_TARGETS.add((label, execution_target))
         return "    execution_contract = " + json.dumps(":" + contract_label(binary)) + ","
     if package == "exomonad-node" and target == "overlay_rotation":
         families = {
@@ -1328,14 +1328,14 @@ def homogeneous_execution_setup(package, directory, binary, target, unit=False):
             "measurements": TestFamily(CompilerOwnership.NONE, inputs, {"modules": ["measurements"]}, FamilyDisposition.MANUAL),
         }
         label = register_families(package, directory, binary, families)
-        FAMILY_BASE_TARGETS.add((label, target))
+        FAMILY_BASE_TARGETS.add((label, execution_target))
         return "    execution_contract = " + json.dumps(":" + contract_label(binary)) + ","
     family = TestFamily(compiler, inputs, {"all": True},
                         FamilyDisposition.MANUAL if package == "tidepool-extract-cmd" and target == "retained_fingerprint" else FamilyDisposition.ORDINARY,
                         package == "exomonad-node" and target == "command_resources")
     families = {"ordinary": family}
     label = register_families(package, directory, binary, families)
-    FAMILY_BASE_TARGETS.add((label, target))
+    FAMILY_BASE_TARGETS.add((label, execution_target))
     return execution_family_arguments(binary, "ordinary", family)
 
 
@@ -1717,7 +1717,7 @@ tidepool_buildscript_run(
             continue
         binary_name = target["name"] + "_bin" if libraries and target["name"] == libraries[0]["name"] else GENERATED_BIN_NAMES.get(target["name"], target["name"])
         deps = dev_deps + ([":" + libraries[0]["name"]] if libraries else [])
-        extra = homogeneous_execution_setup(package_name, CURRENT_DIR, ":" + binary_name + "_unit_tests_binary", target["name"])
+        extra = homogeneous_execution_setup(package_name, CURRENT_DIR, ":" + binary_name + "_unit_tests_binary", target["name"], execution_target=binary_name + "_unit_tests")
         if package_name in {"tidepool", "exomonad-host"}:
             extra += '\n    compile_env = {"OUT_DIR": "$(location :tidepool_build_script_run[out_dir])"},'
         rules.append(render_rule("tidepool_rust_isolated_test", binary_name + "_unit_tests", target, package, deps, dev_named, extra, features=package_features, test_target=True))
@@ -1765,7 +1765,7 @@ tidepool_buildscript_run(
             protocol_package["dependencies"] = [dependency for dependency in package["dependencies"]
                 if dependency["name"] in {"axum", "futures-util", "reqwest", "serde_json", "tempfile", "tokio", "toml", "uuid"}]
             deps, target_named = dependency_sets(protocol_package, enabled_dependencies, forwarded_features, include_dev=True)
-        extra = homogeneous_execution_setup(package_name, CURRENT_DIR, ":" + target["name"] + "_binary", target["name"], unit=False)
+        extra = homogeneous_execution_setup(package_name, CURRENT_DIR, ":" + target["name"] + "_binary", target["name"], execution_target=target["name"], unit=False)
         rules.append(
             render_rule(
                 "tidepool_rust_isolated_test",
