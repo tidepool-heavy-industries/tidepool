@@ -16195,7 +16195,7 @@ mod tests {
                 .unwrap();
             match notice {
                 crate::LocalResidentDeployment::ModelNotice(ref delivery)
-                    if matches!(delivery.notice(), crate::ModelNotice::Watch(notification)) =>
+                    if matches!(delivery.notice(), crate::ModelNotice::Watch(_)) =>
                 {
                     let crate::ModelNotice::Watch(notification) = delivery.notice().clone() else {
                         unreachable!("notice kind matched above")
@@ -16213,10 +16213,7 @@ mod tests {
                     .unwrap();
             match settlement {
                 crate::LocalResidentDeployment::ModelNotice(ref delivery)
-                    if matches!(
-                        delivery.notice(),
-                        crate::ModelNotice::Settlement(notification)
-                    ) =>
+                    if matches!(delivery.notice(), crate::ModelNotice::Settlement(_)) =>
                 {
                     let crate::ModelNotice::Settlement(notification) = delivery.notice().clone()
                     else {

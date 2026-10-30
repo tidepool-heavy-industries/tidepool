@@ -34,7 +34,7 @@ pub(super) fn admit_model_notice(
     use exomonad_actor::ModelNoticeRefusal;
     let owner = delivery.owner();
     if binding.native_actor != owner
-        || binding.identity.incarnation != owner.incarnation.0.to_string()
+        || binding.identity().incarnation != owner.incarnation.0.to_string()
     {
         delivery.rejected(ModelNoticeRefusal::WrongIncarnation);
         return Err(ModelNoticeRefusal::WrongIncarnation);

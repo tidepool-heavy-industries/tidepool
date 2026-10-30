@@ -2470,10 +2470,7 @@ async fn next_project_activation(
                         Ok(WorkerArrival::Ready(activation))
                     }
                     LocalResidentDeployment::ModelNotice(ref delivery)
-                        if matches!(
-                            delivery.notice(),
-                            exomonad_actor::ModelNotice::Watch(notification)
-                        ) =>
+                        if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(_)) =>
                     {
                         let exomonad_actor::ModelNotice::Watch(notification) =
                             delivery.notice().clone()

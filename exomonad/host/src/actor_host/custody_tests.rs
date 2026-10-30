@@ -526,7 +526,6 @@ pub(super) async fn inherited_response_scenario(
             move |event| match event {
                 LocalResidentDeployment::ModelNotice(ref delivery)
             if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification) if notification.owner == root_id) => {
-                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
 
                     Ok(())
 
@@ -953,7 +952,7 @@ async fn custody_precedes_first_bootstrap_worktree_use_for_two_siblings() {
                         // a settlement notice to its owner. Delivery during
                         // shutdown is best-effort, so the count is not asserted.
                         LocalResidentDeployment::ModelNotice(ref delivery)
-            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(_)) => {
                 let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
 
                             assert_eq!(notification.owner, root, "settlement notice owner");

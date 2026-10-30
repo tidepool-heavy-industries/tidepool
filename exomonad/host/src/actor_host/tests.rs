@@ -1950,7 +1950,7 @@ async fn notification_admission_and_poll_preserve_typed_request_bindings() {
             Duration::from_secs(120),
             move |event| match event {
                 LocalResidentDeployment::ModelNotice(ref delivery)
-            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(_)) => {
                 let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
 
                     assert_eq!(notification.owner, owner_actor);
@@ -2279,7 +2279,7 @@ async fn settlement_notice_carries_a_structured_reply_whole_within_budget() {
             Duration::from_secs(120),
             move |event| match event {
                 LocalResidentDeployment::ModelNotice(ref delivery)
-            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(_)) => {
                 let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
 
                     let preview = notification.reply_preview.as_deref().unwrap_or_default();
@@ -3329,7 +3329,7 @@ async fn settlement_notice_carries_a_readable_reply_preview() {
             Duration::from_secs(120),
             move |event| match event {
                 LocalResidentDeployment::ModelNotice(ref delivery)
-            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(_)) => {
                 let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
 
                     assert_eq!(notification.owner, owner_actor);
@@ -3399,7 +3399,7 @@ async fn settlement_notice_carries_a_readable_reply_preview_for_text() {
             Duration::from_secs(120),
             move |event| match event {
                 LocalResidentDeployment::ModelNotice(ref delivery)
-            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(_)) => {
                 let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
 
                     assert_eq!(notification.owner, owner_actor);

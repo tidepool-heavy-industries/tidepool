@@ -3355,7 +3355,7 @@ case report of
                             LocalResidentDeployment::ModelNotice(ref delivery)
                                 if matches!(
                                     delivery.notice(),
-                                    exomonad_actor::ModelNotice::Watch(notification)
+                                    exomonad_actor::ModelNotice::Watch(_)
                                 ) =>
                             {
                                 let exomonad_actor::ModelNotice::Watch(notification) =
@@ -3480,13 +3480,12 @@ async fn a_job_finished_before_its_watch_registers_wakes_exactly_once() {
     assert!(campaign
         .observe_deployment(Duration::from_millis(500), |event| match event {
             LocalResidentDeployment::ModelNotice(ref delivery)
-            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification)) => {
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(_)) => {
                 let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
                 Ok(notification)
             },
             LocalResidentDeployment::ModelNotice(ref delivery)
-            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
-                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(_)) => {
                 Err(event)
             },
             other => Err(other),

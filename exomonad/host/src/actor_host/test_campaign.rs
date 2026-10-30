@@ -815,7 +815,6 @@ impl TestCampaign {
                 LocalResidentDeployment::ModelNotice(ref delivery)
             if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification) if notification.owner == owner
                         && notification.transition == exomonad_actor::WatchTransition::Ready) => {
-                let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
 
                     Ok(())
 
