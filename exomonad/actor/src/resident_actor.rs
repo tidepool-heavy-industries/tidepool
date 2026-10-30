@@ -6347,7 +6347,7 @@ where
                 let operation: futures_util::future::BoxFuture<
                     'static,
                     commands::CommandResolution,
-                > = independent_effects::validate_spec(
+                > = Self::independent_validate_spec(
                     runner,
                     workbench,
                     context,
@@ -6371,7 +6371,7 @@ where
                         } else {
                             WorkbenchOperationDisposition::Rejected
                         };
-                        independent_effects::resume_observation(
+                        Self::independent_resume_observation(
                             runner,
                             context,
                             continuation,
@@ -6437,7 +6437,7 @@ where
                         )
                     })
                     .and_then(|record| record.displays.lock().reserve_rich_slot());
-                independent_effects::rich_view(
+                Self::independent_rich_view(
                     environment,
                     context,
                     continuation,
@@ -6476,26 +6476,19 @@ where
             ResidentActorBoundary::DisplayAllowanceGranted {
                 continuation,
                 allowance,
-            } => independent_effects::display_allowance(
-                environment,
-                context,
-                continuation,
-                allowance,
-            ),
+            } => Self::independent_display_value(environment, context, continuation, allowance),
             ResidentActorBoundary::DisplayPublished {
                 continuation,
                 identity,
-            } => {
-                independent_effects::display_published(environment, context, continuation, identity)
-            }
+            } => Self::independent_display_value(environment, context, continuation, identity),
             ResidentActorBoundary::DisplayExpanded { continuation, keys } => {
-                independent_effects::display_expanded(environment, context, continuation, keys)
+                Self::independent_display_value(environment, context, continuation, keys)
             }
             ResidentActorBoundary::Console { continuation, text } => {
-                independent_effects::console(environment, context, continuation, text)
+                Self::independent_console(environment, context, continuation, text)
             }
             ResidentActorBoundary::ActorLocalContext(continuation) => {
-                independent_effects::actor_local_context(
+                Self::independent_actor_local_context(
                     environment,
                     context,
                     continuation,
@@ -6518,57 +6511,48 @@ where
                     source,
                 );
             }
-            ResidentActorBoundary::ActorContext(continuation) => {
-                independent_effects::actor_context(
-                    environment,
-                    context,
-                    continuation,
-                    descriptor,
-                    bound_worktree,
-                    observation,
-                )
-            }
+            ResidentActorBoundary::ActorContext(continuation) => Self::independent_actor_context(
+                environment,
+                context,
+                continuation,
+                descriptor,
+                bound_worktree,
+                observation,
+            ),
             ResidentActorBoundary::AgentInspect(inspection) => {
-                independent_effects::agent_inspect(environment, kernel, context, inspection)
+                Self::independent_agent_inspect(environment, kernel, context, inspection)
             }
             ResidentActorBoundary::Introspection {
                 continuation,
                 query,
                 kind,
-            } => {
-                independent_effects::introspection(environment, context, continuation, query, kind)
-            }
+            } => Self::independent_introspection(environment, context, continuation, query, kind),
             ResidentActorBoundary::CompilerQuery {
                 continuation,
                 query,
-            } => independent_effects::compiler_query(environment, context, continuation, query),
+            } => Self::independent_compiler_query(environment, context, continuation, query),
             ResidentActorBoundary::WorldScopeBindings {
                 continuation,
                 expected,
-            } => independent_effects::world_scope_bindings(
-                environment,
-                context,
-                continuation,
-                expected,
-            ),
+            } => {
+                Self::independent_world_scope_bindings(environment, context, continuation, expected)
+            }
             ResidentActorBoundary::InspectResult {
                 continuation,
                 reference,
-            } => independent_effects::inspect_result(environment, context, continuation, reference),
+            } => Self::independent_inspect_result(environment, context, continuation, reference),
             ResidentActorBoundary::ReflectConversation {
                 continuation,
                 count,
-            } => {
-                independent_effects::reflect_conversation(environment, context, continuation, count)
-            }
+            } => Self::independent_reflect_conversation(environment, context, continuation, count),
             ResidentActorBoundary::AgentList(continuation) => {
-                independent_effects::agent_list(environment, kernel, context, continuation)
+                Self::independent_agent_list(environment, kernel, context, continuation)
             }
             ResidentActorBoundary::AgentShareObservation {
                 continuation,
                 recipient,
                 scope,
-            } => independent_effects::agent_share_observation(
+            } => Self::independent_agent_share_observation(
                 environment,
                 kernel,
                 context,
@@ -6577,14 +6561,14 @@ where
                 scope,
             ),
             ResidentActorBoundary::ResponsePoll(poll) => {
-                independent_effects::response_poll(environment, context, poll)
+                Self::independent_response_poll(environment, context, poll)
             }
             ResidentActorBoundary::WatchResponsePoll {
                 continuation,
                 watch,
                 path,
                 node,
-            } => independent_effects::watch_response_poll(
+            } => Self::independent_watch_response_poll(
                 environment,
                 context,
                 continuation,
@@ -6593,13 +6577,13 @@ where
                 node,
             ),
             ResidentActorBoundary::ProgressPoll(poll) => {
-                independent_effects::progress_poll(environment, context, poll)
+                Self::independent_progress_poll(environment, context, poll)
             }
             ResidentActorBoundary::RequestUpdate {
                 continuation,
                 request,
                 message,
-            } => independent_effects::request_update(
+            } => Self::independent_request_update(
                 environment,
                 context,
                 continuation,
@@ -6609,20 +6593,18 @@ where
             ResidentActorBoundary::RequestUpdatePoll {
                 continuation,
                 update,
-            } => {
-                independent_effects::request_update_poll(environment, context, continuation, update)
-            }
+            } => Self::independent_request_update_poll(environment, context, continuation, update),
             ResidentActorBoundary::ReplyPoll(poll) => {
-                independent_effects::reply_poll(environment, context, poll)
+                Self::independent_reply_poll(environment, context, poll)
             }
             ResidentActorBoundary::RouteList(continuation) => {
-                independent_effects::route_list(environment, context, continuation)
+                Self::independent_route_list(environment, context, continuation)
             }
             ResidentActorBoundary::RoutePoll(poll) => {
-                independent_effects::route_poll(environment, context, poll)
+                Self::independent_route_poll(environment, context, poll)
             }
             ResidentActorBoundary::WatchPoll(poll) => {
-                independent_effects::watch_poll(environment, context, poll)
+                Self::independent_watch_poll(environment, context, poll)
             }
             ResidentActorBoundary::WatchProgressPoll {
                 continuation,
@@ -6630,7 +6612,7 @@ where
                 path,
                 request,
                 after,
-            } => independent_effects::watch_progress_poll(
+            } => Self::independent_watch_progress_poll(
                 environment,
                 context,
                 continuation,
@@ -6643,7 +6625,7 @@ where
                 continuation,
                 watch,
                 path,
-            } => independent_effects::watch_decision_poll(
+            } => Self::independent_watch_decision_poll(
                 environment,
                 context,
                 continuation,
@@ -6655,7 +6637,7 @@ where
                 watch,
                 path,
                 job,
-            } => independent_effects::command_report_poll(
+            } => Self::independent_command_report_poll(
                 environment,
                 context,
                 continuation,
@@ -6664,10 +6646,10 @@ where
                 job,
             ),
             ResidentActorBoundary::WatchRelease(release) => {
-                independent_effects::watch_release(environment, context, ephemeral_work, release)
+                Self::independent_watch_release(environment, context, ephemeral_work, release)
             }
             ResidentActorBoundary::WatchForget(forget) => {
-                independent_effects::watch_forget(environment, context, forget)
+                Self::independent_watch_forget(environment, context, forget)
             }
             other => return Box::pin(std::future::ready(Err(other))),
         };
@@ -9931,7 +9913,7 @@ where
                                         .fragment
                                         .take()
                                         .expect("publication retains its original fragment"),
-                                    operation: native_operations::resume_tool_presentation(
+                                    operation: Self::native_resume_tool_presentation(
                                         runner,
                                         context,
                                         continuation,
@@ -10002,7 +9984,7 @@ where
                                                 .fragment
                                                 .take()
                                                 .expect("scope retains parent fragment"),
-                                            operation: native_operations::resume_scope_rejection(runner, context, continuation, detail),
+                                            operation: Self::native_resume_scope_rejection(runner, context, continuation, detail),
                                         },
                                     );
                                         return Ok(FragmentAdvance::ParkNative);
@@ -10739,7 +10721,7 @@ where
             }
             if !cursor.preparation_done {
                 if let Some(cell_source) = request.cell_source() {
-                    let prepared = native_operations::prepare_cell(
+                    let prepared = Self::native_prepare_cell(
                         workbench,
                         context.clone(),
                         cell_source.to_owned(),

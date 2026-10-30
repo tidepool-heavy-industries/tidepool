@@ -259,13 +259,15 @@ where
         arguments: serde_json::Value,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(native_operations::resume_tool_invocation(
-                self.environment,
-                self.context.clone(),
-                hole,
-                name,
-                arguments,
-            ))
+            .drive(
+                ResidentKernelBehavior::<H, O>::native_resume_tool_invocation(
+                    self.environment,
+                    self.context.clone(),
+                    hole,
+                    name,
+                    arguments,
+                ),
+            )
             .await
     }
     pub(super) async fn finish_scope(
@@ -290,7 +292,7 @@ where
         realm: RealmId,
     ) -> Result<ResidentActorBoundary, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(native_operations::capture_boundary(
+            .drive(ResidentKernelBehavior::<H, O>::native_capture_boundary(
                 self.environment,
                 self.context.clone(),
                 outcome,
@@ -303,7 +305,7 @@ where
         hole: ResidentHole,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(native_operations::resume_unit(
+            .drive(ResidentKernelBehavior::<H, O>::native_resume_unit(
                 self.environment,
                 self.context.clone(),
                 hole,
@@ -316,12 +318,14 @@ where
         error: crate::ReplyError,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(native_operations::resume_reply_rejection(
-                self.environment,
-                self.context.clone(),
-                hole,
-                error,
-            ))
+            .drive(
+                ResidentKernelBehavior::<H, O>::native_resume_reply_rejection(
+                    self.environment,
+                    self.context.clone(),
+                    hole,
+                    error,
+                ),
+            )
             .await
     }
     pub(super) async fn resolve_command(
@@ -333,7 +337,7 @@ where
         work: Option<&InvocationWork>,
     ) -> commands::CommandResolution {
         self.invocation
-            .drive(native_operations::resolve_command(
+            .drive(ResidentKernelBehavior::<H, O>::native_resolve_command(
                 behavior,
                 kernel,
                 &self.context,
@@ -350,12 +354,14 @@ where
     ) -> Result<command_presentation::PreparedCommandPresentation, ResidentActorWorkbenchError>
     {
         self.invocation
-            .drive(native_operations::prepare_command_presentation(
-                self.environment,
-                &self.context,
-                request,
-                permitted,
-            ))
+            .drive(
+                ResidentKernelBehavior::<H, O>::native_prepare_command_presentation(
+                    self.environment,
+                    &self.context,
+                    request,
+                    permitted,
+                ),
+            )
             .await
     }
     pub(super) async fn resume_value<T: tidepool_bridge::ToHaskell + Send + 'static>(
@@ -364,7 +370,7 @@ where
         value: T,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(native_operations::resume_value(
+            .drive(ResidentKernelBehavior::<H, O>::native_resume_value(
                 self.environment,
                 self.context.clone(),
                 hole,
@@ -380,7 +386,7 @@ where
         work: Arc<InvocationWork>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(native_operations::run_scope_callback(
+            .drive(ResidentKernelBehavior::<H, O>::native_run_scope_callback(
                 self.environment,
                 self.context.clone(),
                 callback,
@@ -396,7 +402,7 @@ where
         request: owned_workbench::WorkbenchFragmentRequest,
     ) -> Result<owned_workbench::WorkbenchFragmentAdvance, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(native_operations::advance_fragment(
+            .drive(ResidentKernelBehavior::<H, O>::native_advance_fragment(
                 self.environment,
                 self.context.clone(),
                 workbench,
@@ -414,7 +420,7 @@ where
     ) -> Result<(ResidentActorBoundary, Option<WorkbenchDisplayOutput>), ResidentActorWorkbenchError>
     {
         self.invocation
-            .drive(native_operations::prepare_display(
+            .drive(ResidentKernelBehavior::<H, O>::native_prepare_display(
                 self.environment,
                 &self.context,
                 execution,
@@ -434,7 +440,7 @@ where
         boundary: ResidentActorBoundary,
     ) -> commands::CommandResolution {
         self.invocation
-            .drive(native_operations::resolve_effect(
+            .drive(ResidentKernelBehavior::<H, O>::native_resolve_effect(
                 behavior,
                 kernel,
                 &self.context,

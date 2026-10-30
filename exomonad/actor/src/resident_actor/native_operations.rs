@@ -6,264 +6,214 @@
 use super::*;
 use futures_util::future::BoxFuture;
 
-#[inline(never)]
-pub(super) fn resume_tool_invocation<'a, H, O>(
-    environment: &'a ResidentEnvironment<H, O>,
-    context: ActorSessionContext,
-    hole: ResidentHole,
-    name: String,
-    arguments: serde_json::Value,
-) -> BoxFuture<'a, Result<ResidentOutcome, ResidentActorWorkbenchError>>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    Box::pin(
-        environment
-            .runner
-            .resume_tool_invocation(context, hole, name, arguments),
-    )
-}
-
-#[inline(never)]
-pub(super) fn capture_boundary<'a, H, O>(
-    environment: &'a ResidentEnvironment<H, O>,
-    context: ActorSessionContext,
-    outcome: ResidentOutcome,
-    realm: RealmId,
-) -> BoxFuture<'a, Result<ResidentActorBoundary, ResidentActorWorkbenchError>>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    let runner = environment.boundary_runner();
-    Box::pin(async move { runner.capture_boundary(context, outcome, realm).await })
-}
-
-#[inline(never)]
-pub(super) fn resume_unit<'a, H, O>(
-    environment: &'a ResidentEnvironment<H, O>,
-    context: ActorSessionContext,
-    hole: ResidentHole,
-) -> BoxFuture<'a, Result<ResidentOutcome, ResidentActorWorkbenchError>>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    Box::pin(environment.runner.resume_unit(context, hole))
-}
-
-#[inline(never)]
-pub(super) fn resume_reply_rejection<'a, H, O>(
-    environment: &'a ResidentEnvironment<H, O>,
-    context: ActorSessionContext,
-    hole: ResidentHole,
-    error: crate::ReplyError,
-) -> BoxFuture<'a, Result<ResidentOutcome, ResidentActorWorkbenchError>>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    Box::pin(
-        environment
-            .runner
-            .resume_reply_rejection(context, hole, error),
-    )
-}
-
-#[inline(never)]
-pub(super) fn resolve_command<'a, H, O>(
-    behavior: &'a mut ResidentKernelBehavior<H, O>,
-    kernel: &'a KernelContext,
-    context: &'a ActorSessionContext,
-    hole: ResidentHole,
-    request: crate::generated::commands::CommandsReq,
-    work: Option<&'a InvocationWork>,
-) -> BoxFuture<'a, commands::CommandResolution>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    Box::pin(behavior.resolve_command(kernel, context, hole, request, work))
-}
-
-#[inline(never)]
-pub(super) fn prepare_command_presentation<'a, H, O>(
-    environment: &'a ResidentEnvironment<H, O>,
-    context: &'a ActorSessionContext,
-    request: command_presentation::CommandPresentationRequest,
-    permitted: bool,
-) -> BoxFuture<
-    'a,
-    Result<command_presentation::PreparedCommandPresentation, ResidentActorWorkbenchError>,
->
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    Box::pin(command_presentation::prepare(
-        &environment.commands,
-        context,
-        request,
-        permitted,
-    ))
-}
-
-#[inline(never)]
-pub(super) fn resume_value<'a, H, O, T>(
-    environment: &'a ResidentEnvironment<H, O>,
-    context: ActorSessionContext,
-    hole: ResidentHole,
-    value: T,
-) -> BoxFuture<'a, Result<ResidentOutcome, ResidentActorWorkbenchError>>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-    T: tidepool_bridge::ToHaskell + Send + 'static,
-{
-    Box::pin(environment.runner.resume_value(context, hole, value))
-}
-
-#[inline(never)]
-pub(super) fn run_scope_callback<'a, H, O>(
-    environment: &'a ResidentEnvironment<H, O>,
-    context: ActorSessionContext,
-    callback: RootCustody,
-    realm: RealmId,
-    token: i64,
-    work: Arc<InvocationWork>,
-) -> BoxFuture<'a, Result<ResidentOutcome, ResidentActorWorkbenchError>>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    Box::pin(
-        environment
-            .runner
-            .run_owned_scope_callback(context, callback, realm, token, work),
-    )
-}
-
-#[inline(never)]
-pub(super) fn advance_fragment<'a, H, O>(
-    environment: &'a ResidentEnvironment<H, O>,
-    context: ActorSessionContext,
-    workbench: &'a crate::ResidentActorWorkbench<H, O>,
-    request: owned_workbench::WorkbenchFragmentRequest,
-) -> BoxFuture<'a, Result<owned_workbench::WorkbenchFragmentAdvance, ResidentActorWorkbenchError>>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    let runner = environment.boundary_runner();
-    Box::pin(async move {
-        owned_workbench::advance_fragment(workbench, &runner, context, request).await
-    })
-}
-
-#[inline(never)]
-pub(super) fn prepare_display<'a, H, O>(
-    environment: &'a ResidentEnvironment<H, O>,
-    context: &'a ActorSessionContext,
-    execution: crate::request::sources::CallbackExecution,
-    boundary: ResidentActorBoundary,
-    allowance: i64,
-    operation: Option<WorkbenchOperationId>,
-    receipt: Option<DisplayReceiptSubmission<'a>>,
-) -> BoxFuture<
-    'a,
-    Result<(ResidentActorBoundary, Option<WorkbenchDisplayOutput>), ResidentActorWorkbenchError>,
->
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    Box::pin(prepare_actor_display_boundary(
-        environment,
-        context,
-        execution,
-        boundary,
-        allowance,
-        operation,
-        receipt,
-    ))
-}
-
-#[inline(never)]
-pub(super) fn resolve_effect<'a, H, O>(
-    behavior: &'a mut ResidentKernelBehavior<H, O>,
-    kernel: &'a KernelContext,
-    context: &'a ActorSessionContext,
-    owner: CurrentEffectOwner<'a>,
-    ancestry: &'a crate::CallAncestry,
-    boundary: ResidentActorBoundary,
-) -> BoxFuture<'a, commands::CommandResolution>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    Box::pin(behavior.resolve_effect_resolution(kernel, context, owner, ancestry, boundary))
-}
-
-#[inline(never)]
-pub(super) fn prepare_cell<'a, H, O>(
-    workbench: &'a crate::ResidentActorWorkbench<H, O>,
-    context: ActorSessionContext,
-    source: String,
-) -> BoxFuture<
-    'a,
-    Result<(tidepool_runtime::session::CellCheck, PreparedCell), ResidentActorWorkbenchError>,
->
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    Box::pin(workbench.prepare_cell(context, source))
-}
-
-#[inline(never)]
-pub(super) fn resume_tool_presentation<H, O>(
-    runner: ResidentActorRunner<H, O>,
-    context: ActorSessionContext,
-    continuation: ResidentHole,
-) -> BoxFuture<'static, Result<ResidentOutcome, ResidentActorWorkbenchError>>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    Box::pin(async move { runner.resume_tool_presentation(context, continuation).await })
-}
-
-#[inline(never)]
-pub(super) fn resume_scope_rejection<H, O>(
-    runner: ResidentActorRunner<H, O>,
-    context: ActorSessionContext,
-    continuation: ResidentHole,
-    detail: String,
-) -> BoxFuture<'static, Result<ResidentOutcome, ResidentActorWorkbenchError>>
-where
-    H: DispatchEffect<O> + Send + 'static,
-    O: OutputSink + Sync + 'static,
-{
-    Box::pin(async move {
-        runner
-            .resume_value(
-                context,
-                continuation,
-                (
-                    Err::<(), _>(tidepool_bridge_effects::ScopeFailure::ScopeRejected(detail)),
-                    Ok::<(), tidepool_bridge_effects::CleanupError>(()),
-                ),
-            )
-            .await
-    })
-}
-
 impl<H, O> ResidentKernelBehavior<H, O>
 where
     H: DispatchEffect<O> + Send + 'static,
     O: OutputSink + Sync + 'static,
 {
+    #[inline(never)]
+    pub(super) fn native_resume_tool_invocation<'a>(
+        environment: &'a ResidentEnvironment<H, O>,
+        context: ActorSessionContext,
+        hole: ResidentHole,
+        name: String,
+        arguments: serde_json::Value,
+    ) -> BoxFuture<'a, Result<ResidentOutcome, ResidentActorWorkbenchError>> {
+        Box::pin(
+            environment
+                .runner
+                .resume_tool_invocation(context, hole, name, arguments),
+        )
+    }
+
+    #[inline(never)]
+    pub(super) fn native_capture_boundary<'a>(
+        environment: &'a ResidentEnvironment<H, O>,
+        context: ActorSessionContext,
+        outcome: ResidentOutcome,
+        realm: RealmId,
+    ) -> BoxFuture<'a, Result<ResidentActorBoundary, ResidentActorWorkbenchError>> {
+        let runner = environment.boundary_runner();
+        Box::pin(async move { runner.capture_boundary(context, outcome, realm).await })
+    }
+
+    #[inline(never)]
+    pub(super) fn native_resume_unit<'a>(
+        environment: &'a ResidentEnvironment<H, O>,
+        context: ActorSessionContext,
+        hole: ResidentHole,
+    ) -> BoxFuture<'a, Result<ResidentOutcome, ResidentActorWorkbenchError>> {
+        Box::pin(environment.runner.resume_unit(context, hole))
+    }
+
+    #[inline(never)]
+    pub(super) fn native_resume_reply_rejection<'a>(
+        environment: &'a ResidentEnvironment<H, O>,
+        context: ActorSessionContext,
+        hole: ResidentHole,
+        error: crate::ReplyError,
+    ) -> BoxFuture<'a, Result<ResidentOutcome, ResidentActorWorkbenchError>> {
+        Box::pin(
+            environment
+                .runner
+                .resume_reply_rejection(context, hole, error),
+        )
+    }
+
+    #[inline(never)]
+    pub(super) fn native_resolve_command<'a>(
+        behavior: &'a mut ResidentKernelBehavior<H, O>,
+        kernel: &'a KernelContext,
+        context: &'a ActorSessionContext,
+        hole: ResidentHole,
+        request: crate::generated::commands::CommandsReq,
+        work: Option<&'a InvocationWork>,
+    ) -> BoxFuture<'a, commands::CommandResolution> {
+        Box::pin(behavior.resolve_command(kernel, context, hole, request, work))
+    }
+
+    #[inline(never)]
+    pub(super) fn native_prepare_command_presentation<'a>(
+        environment: &'a ResidentEnvironment<H, O>,
+        context: &'a ActorSessionContext,
+        request: command_presentation::CommandPresentationRequest,
+        permitted: bool,
+    ) -> BoxFuture<
+        'a,
+        Result<command_presentation::PreparedCommandPresentation, ResidentActorWorkbenchError>,
+    > {
+        Box::pin(command_presentation::prepare(
+            &environment.commands,
+            context,
+            request,
+            permitted,
+        ))
+    }
+
+    #[inline(never)]
+    pub(super) fn native_resume_value<'a, T>(
+        environment: &'a ResidentEnvironment<H, O>,
+        context: ActorSessionContext,
+        hole: ResidentHole,
+        value: T,
+    ) -> BoxFuture<'a, Result<ResidentOutcome, ResidentActorWorkbenchError>>
+    where
+        T: tidepool_bridge::ToHaskell + Send + 'static,
+    {
+        Box::pin(environment.runner.resume_value(context, hole, value))
+    }
+
+    #[inline(never)]
+    pub(super) fn native_run_scope_callback<'a>(
+        environment: &'a ResidentEnvironment<H, O>,
+        context: ActorSessionContext,
+        callback: RootCustody,
+        realm: RealmId,
+        token: i64,
+        work: Arc<InvocationWork>,
+    ) -> BoxFuture<'a, Result<ResidentOutcome, ResidentActorWorkbenchError>> {
+        Box::pin(
+            environment
+                .runner
+                .run_owned_scope_callback(context, callback, realm, token, work),
+        )
+    }
+
+    #[inline(never)]
+    pub(super) fn native_advance_fragment<'a>(
+        environment: &'a ResidentEnvironment<H, O>,
+        context: ActorSessionContext,
+        workbench: &'a crate::ResidentActorWorkbench<H, O>,
+        request: owned_workbench::WorkbenchFragmentRequest,
+    ) -> BoxFuture<'a, Result<owned_workbench::WorkbenchFragmentAdvance, ResidentActorWorkbenchError>>
+    {
+        let runner = environment.boundary_runner();
+        Box::pin(async move {
+            owned_workbench::advance_fragment(workbench, &runner, context, request).await
+        })
+    }
+
+    #[inline(never)]
+    pub(super) fn native_prepare_display<'a>(
+        environment: &'a ResidentEnvironment<H, O>,
+        context: &'a ActorSessionContext,
+        execution: crate::request::sources::CallbackExecution,
+        boundary: ResidentActorBoundary,
+        allowance: i64,
+        operation: Option<WorkbenchOperationId>,
+        receipt: Option<DisplayReceiptSubmission<'a>>,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            (ResidentActorBoundary, Option<WorkbenchDisplayOutput>),
+            ResidentActorWorkbenchError,
+        >,
+    > {
+        Box::pin(prepare_actor_display_boundary(
+            environment,
+            context,
+            execution,
+            boundary,
+            allowance,
+            operation,
+            receipt,
+        ))
+    }
+
+    #[inline(never)]
+    pub(super) fn native_resolve_effect<'a>(
+        behavior: &'a mut ResidentKernelBehavior<H, O>,
+        kernel: &'a KernelContext,
+        context: &'a ActorSessionContext,
+        owner: CurrentEffectOwner<'a>,
+        ancestry: &'a crate::CallAncestry,
+        boundary: ResidentActorBoundary,
+    ) -> BoxFuture<'a, commands::CommandResolution> {
+        Box::pin(behavior.resolve_effect_resolution(kernel, context, owner, ancestry, boundary))
+    }
+
+    #[inline(never)]
+    pub(super) fn native_prepare_cell<'a>(
+        workbench: &'a crate::ResidentActorWorkbench<H, O>,
+        context: ActorSessionContext,
+        source: String,
+    ) -> BoxFuture<
+        'a,
+        Result<(tidepool_runtime::session::CellCheck, PreparedCell), ResidentActorWorkbenchError>,
+    > {
+        Box::pin(workbench.prepare_cell(context, source))
+    }
+
+    #[inline(never)]
+    pub(super) fn native_resume_tool_presentation(
+        runner: ResidentActorRunner<H, O>,
+        context: ActorSessionContext,
+        continuation: ResidentHole,
+    ) -> BoxFuture<'static, Result<ResidentOutcome, ResidentActorWorkbenchError>> {
+        Box::pin(async move { runner.resume_tool_presentation(context, continuation).await })
+    }
+
+    #[inline(never)]
+    pub(super) fn native_resume_scope_rejection(
+        runner: ResidentActorRunner<H, O>,
+        context: ActorSessionContext,
+        continuation: ResidentHole,
+        detail: String,
+    ) -> BoxFuture<'static, Result<ResidentOutcome, ResidentActorWorkbenchError>> {
+        Box::pin(async move {
+            runner
+                .resume_value(
+                    context,
+                    continuation,
+                    (
+                        Err::<(), _>(tidepool_bridge_effects::ScopeFailure::ScopeRejected(detail)),
+                        Ok::<(), tidepool_bridge_effects::CleanupError>(()),
+                    ),
+                )
+                .await
+        })
+    }
+
     #[inline(never)]
     pub(super) fn workbench_status<'a>(
         &'a mut self,
