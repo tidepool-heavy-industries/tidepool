@@ -119,8 +119,14 @@ pub struct PreparedPublishedSourceWorld {
 /// The same proposal after its actual compiler transaction has settled.
 pub struct CompletedPublishedSourceWorld {
     pending: PendingPublishedSourceOriginals,
-    world: super::CompletedCompilerWorld,
+    world: Arc<super::CompletedCompilerWorld>,
     settlement: SourcePublicationSettlement,
+}
+
+impl CompletedPublishedSourceWorld {
+    pub fn compiler_world(&self) -> &Arc<super::CompletedCompilerWorld> {
+        &self.world
+    }
 }
 
 enum SourcePublicationSettlement {
@@ -162,11 +168,11 @@ pub fn finish_admitted_published_source_world(
     Ok(CompletedPublishedSourceWorld {
         pending: prepared.pending,
         settlement: prepared.settlement,
-        world: super::CompletedCompilerWorld {
+        world: Arc::new(super::CompletedCompilerWorld {
             association: prepared.world.association,
             custody: prepared.world.custody,
             cancellation,
-        },
+        }),
     })
 }
 
@@ -326,14 +332,21 @@ impl PersistentSession {
     ) -> Result<super::PublicManifestCommit, SessionError> {
         let original = completed.world.custody.original_source.clone();
         let target = completed.world.custody.target.clone();
-        super::RuntimeOriginalSource::with_sources_and_targets(
-            [original],
-            [target],
-            |sources, _| {
-                super::RuntimeSourceAdmission::with_open_admissions(
-                    sources.iter().map(|source| source.source_admission()),
-                    || self.commit_source_world_open(completed, publication),
-                )
+        let world = completed.world.world().clone();
+        target.with_compiler_world_admission(
+            &world,
+            super::admission::CompilerWorldAdmission::Install,
+            |_| {
+                super::RuntimeOriginalSource::with_sources_and_targets(
+                    [original],
+                    [target.clone()],
+                    |sources, _| {
+                        super::RuntimeSourceAdmission::with_open_admissions(
+                            sources.iter().map(|source| source.source_admission()),
+                            || self.commit_source_world_open(completed, publication),
+                        )
+                    },
+                )?
             },
         )?
     }
@@ -512,7 +525,7 @@ impl PersistentSession {
             .tips
             .get_mut(&scope)
             .expect("source context installed")
-            .inspection_world = Some(world.association);
+            .inspection_world = Some(world.association.clone());
         self.commit_public_visibility_advance(scope, epoch);
         let result = if let Some(receipt) = receipt {
             match receipt.installed_blocking() {
