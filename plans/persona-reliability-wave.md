@@ -129,6 +129,12 @@ compiler preparation. Only that operation's settled completion can publish its
 context, selected sources, visibility epoch and World together. Preserve existing
 durable store failure and cancellation distinctions.
 
+Fresh notebook imports of modules that executed compile-time quotations remain
+unsupported under the current source policy. An available compiled Original does
+not authorize replay or bypass source qualification. Preserve compiled tool use;
+test the refused import without quotation replay or changes to prior public state.
+Safe quotation reuse is outside this Persona tranche.
+
 Bootstrap is a distinct admitted phase: native installation can advance its
 bindings before source publication. Carry immutable compiler-issued selections
 request-locally, then stage the snapshot-bound proposal at actual bootstrap
