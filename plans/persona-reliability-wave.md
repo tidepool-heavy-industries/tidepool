@@ -34,6 +34,14 @@ New installation evidence must distinguish this contract. Legacy hosted resume
 refuses before reclaim or dispatch; inspection and cleanup remain available.
 Generic Harness native/background functionality for other consumers is retained.
 
+Attention subscriptions are explicit and independent of waiting. Ordinary start
+plus Await is silent; background work or an explicit watch requests its own
+terminal notice. Awaiting, inspecting, or settling a cell never silently cancels
+that registration. Multiple explicit subscriptions may produce multiple notices;
+each identifies the same retained work. A foreign observer cannot consume the
+owner's notice. Removing a subscription does not cancel the work or transfer its
+lifetime. Exactly-once inference is not promised.
+
 ## Work ownership and deletion gates
 
 | Assignment | Boundary | Required deletion / completion |
@@ -148,6 +156,55 @@ qualification uses the retained Persona workspace, not a replacement fixture.
 The local runtime owns the compiler and runtime resources; there is no separate
 descriptor or operator preparation step. Remove obsolete FrozenOperator
 launch scripts and migrate useful report checks; preserve historical cleanup debt.
+
+## Async completion consolidation under review
+
+The supported agent workflow is start once, retain a typed handle, compose or
+repeat observations, and receive explicitly requested attention through the
+existing actor inbox. Work ownership, immutable completion, output availability,
+and delivery acknowledgement remain distinct. Cancellation of observation does
+not itself cancel someone else's work; invocation and actor lifetime still own
+their resource cleanup. A command outcome must survive failed output collection
+or presentation.
+
+There are three current unbounded consumers: `Cmd.await` through
+`CommandWaitWith`, generic Await through a retained command-report snapshot, and
+named Bash through `RenderCommandObservation(-1)`. The report path collects
+output before publishing readiness. Model-facing settlement/watch notices are
+currently removed from the registry into an event channel that the running host
+ignores; successful channel publication does not establish inbox acceptance.
+
+| Alternative | Benefit | Cost / limitation |
+|---|---|---|
+| Common existing report gate | Smallest payload migration; deletes direct terminal waits | Every waiter inherits output-report collection and its bounded page scans |
+| Immutable terminal completion, explicit report/output projections (recommended) | One completion publication and repeatable Await; output work is not a readiness prerequisite | Migrate protocol, immutable watch payloads, authored callers and generated consumers together |
+| Separate terminal and report readiness | Preserves two distinct timing contracts | Retains two meanings of completion; justified only by a demonstrated consumer need |
+
+The recommended direction publishes terminal outcome and cleanup facts once.
+Ready snapshots never receive later report enrichment. Retained terminal
+snapshots survive source-request release and actor retirement. An explicitly
+captured report retains its data; a later uncaptured output read may return typed
+unavailable. Do not infer an output lease from a job identifier.
+
+After migration, delete `CommandWaitWith`, unbounded waiting inside the renderer,
+and implicit watch/wait takeover of automatic notification policy, including
+`claim_transient_watch_wake`. Keep convenience functions only as compositions of
+the common wait and explicit projections. Finite status observation remains
+observational. Keep distinct per-job and per-subscription identities where their
+lifetimes differ; deleting a boolean must not lose the event it protected.
+
+Model-facing notices use the existing inbox/delivery owner with explicit
+acceptance and uncertainty. Replace the silently discardable observer handoff;
+do not add another notification registry, infer delivery from a channel send, or
+promise recovery of running commands across host restart.
+
+Required controls include silent wait and notifying background work through every
+terminal consumer; Await followed by failure/cancellation with the independent
+notice intact; overlapping and foreign observers; completion while report
+collection is blocked; output failure without outcome loss; retained snapshots
+after source release; and actual inbox/provider delivery with exact incarnation,
+notice identity and refusal/uncertainty evidence. The public Persona history must
+observe the completion notice, independent notebook progress and confirmed stop.
 
 ## Publication and current evidence
 
