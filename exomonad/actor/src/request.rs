@@ -6419,16 +6419,47 @@ mod tests {
         let outcome = registry.cleanup_campaign_metadata(owner, &targets);
         assert_eq!(outcome.forgotten_watches, vec![watch]);
         assert!(!registry.retains_watch(owner, watch));
-        let delivery = registry
-            .next_model_notice_delivery()
-            .expect("issued notice survives metadata release");
-        assert!(
-            matches!(delivery.notice(), crate::ModelNotice::Watch(notice)
-            if notifications.iter().any(|original| original == notice))
+        let offers =
+            std::iter::from_fn(|| registry.next_model_notice_delivery()).collect::<Vec<_>>();
+        assert_eq!(
+            offers.len(),
+            2,
+            "request and named watch register independent attention"
         );
+        assert_eq!(
+            offers
+                .iter()
+                .map(|offer| offer.key())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            2,
+            "each subscription owns a distinct event identity"
+        );
+        let offered_watches = offers
+            .iter()
+            .filter_map(|offer| match offer.notice() {
+                crate::ModelNotice::Watch(notice) => Some(notice.clone()),
+                crate::ModelNotice::Settlement(_) => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            offered_watches, notifications,
+            "forget preserves the exact issued watch event"
+        );
+        let settlements = offers
+            .iter()
+            .filter_map(|offer| match offer.notice() {
+                crate::ModelNotice::Settlement(notice) => Some(notice),
+                crate::ModelNotice::Watch(_) => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(settlements.len(), 1);
+        assert_eq!(settlements[0].owner, owner);
+        assert_eq!(settlements[0].request, request);
+        assert_eq!(settlements[0].transition, SettlementTransition::Ready);
         assert!(
             registry.next_model_notice_delivery().is_none(),
-            "observations cannot remint the offer"
+            "observations cannot remint either offer"
         );
     }
 
