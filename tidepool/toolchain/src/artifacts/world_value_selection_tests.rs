@@ -616,10 +616,15 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         crate::declaration_context::borrowed_type_admission_control_count() > controls_before,
         "the visible prior-request declaration must execute exact, omitted, and changed TYPE admission controls"
     );
-    for (body, use_operand, expected_compiler_rows) in [
-        ("(1 :: Int)", true, 0),
-        ("(input :: Int)", true, 1),
-        ("(supplied :: Int)", false, 1),
+    enum InputFixture {
+        AvailableOperand,
+        ImportedOperand,
+        VisibleBinding,
+    }
+    for (body, input, expected_compiler_rows) in [
+        ("(1 :: Int)", InputFixture::AvailableOperand, 0),
+        ("(input :: Int)", InputFixture::ImportedOperand, 1),
+        ("(supplied :: Int)", InputFixture::VisibleBinding, 1),
     ] {
         let (prepared, admission) = settle(|| {
             let visible = world.with_visible_host_bindings(
@@ -634,14 +639,33 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
                     ),
                 ],
             )?;
-            let checked = prepare_checked(
-                &endpoint,
-                if use_operand { &world } else { visible.world() },
-                &source,
-                body,
-                use_operand.then(|| Arc::clone(&operand)),
-                &[],
-            )?;
+            let checked = match input {
+                InputFixture::AvailableOperand => prepare_checked_with_template(
+                    &endpoint,
+                    &world,
+                    &source,
+                    body.into(),
+                    Some(Arc::clone(&operand)),
+                    &[],
+                    include_str!("../../tests/fixtures/world-native/CellTemplate.hs").into(),
+                ),
+                InputFixture::ImportedOperand => prepare_checked(
+                    &endpoint,
+                    &world,
+                    &source,
+                    body,
+                    Some(Arc::clone(&operand)),
+                    &[],
+                ),
+                InputFixture::VisibleBinding => {
+                    prepare_checked(&endpoint, visible.world(), &source, body, None, &[])
+                }
+            }?;
+            assert_eq!(
+                checked.reservation().plan().operand().is_some(),
+                !matches!(input, InputFixture::VisibleBinding),
+                "unused operand remains available in the actual request"
+            );
             assert_eq!(checked.stages().len(), 1);
             let stage = &checked.stages()[0];
             assert_eq!(stage.compiler_rows().len(), expected_compiler_rows);
