@@ -22154,13 +22154,15 @@ pub(crate) mod request_tests {
                     runner.settle_notebook_native(native.clone()).await.is_err(),
                     "an earlier cleanup wake cannot acknowledge a claimed payload"
                 );
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
                 let waiting = async move {
                     let _claim = claim;
+                    entered_tx.send(()).unwrap();
                     std::future::pending::<()>().await;
                 };
                 if polled {
                     let task = tokio::spawn(waiting);
-                    tokio::task::yield_now().await;
+                    entered_rx.await.unwrap();
                     task.abort();
                     assert!(task.await.unwrap_err().is_cancelled());
                 } else {
