@@ -305,7 +305,7 @@ use crate::session::prepared::tests::{assert_isolated_apply_support, assert_no_t
 use crate::session::{
     insert_preamble_imports, resident_workbench_templates,
     turn::{self, run_turn, CompiledTurn, TurnRequest, TurnResult},
-    ModuleEnv, SessionCompileView, SessionId,
+    ModuleEnv, PublicManifestCommit, SessionCompileView, SessionId,
 };
 use std::borrow::Cow;
 use std::collections::BTreeSet;
