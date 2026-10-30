@@ -5149,11 +5149,13 @@ mod normalized_dependency_tests {
             .prepare_compilation(&scratch.path().join("receiving-consumer"), producer_bytes)
             .unwrap();
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        assert!(certified_request
-            .compiler_inputs()
-            .native_availability(hidden_id)
-            .is_some_and(|mode| mode.permits(7) && !mode.permits(9)),
-            "the historical dependency stays available without direct execution permission");
+        assert!(
+            certified_request
+                .compiler_inputs()
+                .native_availability(hidden_id)
+                .is_some_and(|mode| mode.permits(7) && !mode.permits(9)),
+            "the historical dependency stays available without direct execution permission"
+        );
         let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
             certified_request.compiler_inputs(),
             &validation.inventory,

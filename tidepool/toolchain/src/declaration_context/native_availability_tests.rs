@@ -9597,7 +9597,8 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
             // custody independently preserves proof scopes without selecting groups.
             let support = baseline
                 .retain_normalized_availability(
-                    &available.native_availability()
+                    &available
+                        .native_availability()
                         .for_compiler_roles(baseline.compiler_roles(), available.artifacts())
                         .unwrap(),
                 )
