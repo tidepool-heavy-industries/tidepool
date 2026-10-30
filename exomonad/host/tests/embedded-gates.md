@@ -11,6 +11,16 @@ No live provider credentials are used.
 | Warm production cells | `actor_host::m1_host_tests::warm_cell_performance::production_engine_store_warm_display_cells_50` | Fifty source-backed displays across ten workloads through the production HTTP/Engine/Store host, exact original operations and exclusive daemon request attribution. |
 | Active cancellation | `actor_host::m1_host_tests::cancel_performance::production_engine_store_active_cancellation_50` | Fifty production interrupts of exact armed native Sleep calls, actual retained owner acknowledgment and separate durable output/round cleanup timings. |
 
+The separate `//exomonad/host:host_protocol_acceptance` family exercises the
+public runtime bundle CLI, loopback provider HTTP and protected operator HTTP.
+It links no host implementation and starts no outer compiler; `local_runtime`
+owns the run's compiler, sources, tools and assets. Its command-progress and
+refusal history retains the original private scenario until the public
+replacement has executed successfully. Lifecycle reports distinguish input
+admission and provider inclusion from confirmed public stop and physical
+cleanup. Runtime and source parcels are execution resources, so driver edits
+relink only the small protocol executable.
+
 The native test targets and counted runner own executable selections, resources
 and deadlines. This guide describes the M2 behaviors; it does not define an
 executable cohort or record their acceptance.

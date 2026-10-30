@@ -1282,6 +1282,17 @@ def unit_execution_setup(package, directory, binary, target):
 
 
 def homogeneous_execution_setup(package, directory, binary, target, unit=False):
+    if package == "exomonad-host" and target == "host_protocol_acceptance":
+        inputs = RuntimeInputs(resource_env={
+            "EXOMONAD_TEST_RUNTIME_BUNDLE": "$(location //build/package:local_runtime)",
+            "EXOMONAD_PERSONA_SEED": "$(location //exomonad/examples/persona:seed)",
+        }, resources=["//build/package:local_runtime", "//exomonad/examples/persona:seed"])
+        # Public init owns a 420s startup budget. Leave time for the bounded
+        # 240s history and public stop before the runner's runaway safeguard.
+        family = TestFamily(CompilerOwnership.NONE, inputs, {"all": True}, delegated=True, timeout=900)
+        label = register_families(package, directory, binary, {"ordinary": family})
+        FAMILY_BASE_TARGETS.add((label, target))
+        return execution_family_arguments(binary, "ordinary", family) + f"\n    jobs = 1,\n    timeout = {family.timeout},\n    test_rule_timeout_ms = {14_400_000},"
     inputs = test_runtime_inputs(package, target, unit=unit)
     compiler = CompilerOwnership.PORTABLE if inputs.haskell_worker else CompilerOwnership.NONE
     if (package == "exomonad-actor" and target == "actor") or (package == "tidepool-runtime" and target == "session"):
@@ -1746,6 +1757,14 @@ tidepool_buildscript_run(
         rules.append(compile_fail_cases(package, libraries[0]))
     for target in selected_tests:
         deps = dev_deps + ([":" + libraries[0]["name"]] if libraries else [])
+        target_named = dev_named
+        if package_name == "exomonad-host" and target["name"] == "host_protocol_acceptance":
+            # This public protocol driver consumes the runtime bundle as data;
+            # it never links the host implementation or its private test modules.
+            protocol_package = dict(package)
+            protocol_package["dependencies"] = [dependency for dependency in package["dependencies"]
+                if dependency["name"] in {"axum", "futures-util", "reqwest", "serde_json", "tempfile", "tokio", "toml", "uuid"}]
+            deps, target_named = dependency_sets(protocol_package, enabled_dependencies, forwarded_features, include_dev=True)
         extra = homogeneous_execution_setup(package_name, CURRENT_DIR, ":" + target["name"] + "_binary", target["name"], unit=False)
         rules.append(
             render_rule(
@@ -1754,7 +1773,7 @@ tidepool_buildscript_run(
                 target,
                 package,
                 deps,
-                dev_named,
+                target_named,
                 extra,
                 package_features,
             )

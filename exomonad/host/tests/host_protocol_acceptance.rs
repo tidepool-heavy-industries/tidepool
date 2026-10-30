@@ -1,0 +1,281 @@
+//! Acceptance through the delivered CLI, provider HTTP and protected operator HTTP.
+//! This executable imports no host implementation or test-only admission API.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
+
+#[path = "support/host_protocol/operator_client.rs"]
+mod operator_client;
+#[path = "support/host_protocol/provider_http.rs"]
+mod provider_http;
+#[path = "support/host_protocol/workspace_inputs.rs"]
+mod workspace_inputs;
+
+use futures_util::FutureExt;
+use provider_http::Provider;
+use serde_json::{json, Value};
+use std::{panic::AssertUnwindSafe, time::Duration};
+use workspace_inputs::Workspace;
+
+fn text(value: &Value) -> String {
+    value["items"]
+        .as_array()
+        .expect("provider-visible presented items")
+        .iter()
+        .filter_map(|item| item["output"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value) {
+    let operator = operator_client::Operator::from_started(started).await;
+    let operation = operator
+        .input("Exercise public Persona command progress and refusal recovery.")
+        .await;
+    let round = provider.next().await;
+    let advertised = round.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        advertised,
+        std::collections::HashSet::from([
+            "bash",
+            "cancel_command",
+            "edit_file",
+            "haskell",
+            "preview_edit",
+            "read_file",
+            "read_output",
+            "reload",
+            "write_file",
+            "write_stdin",
+            // Native policy and Engine append these to the authored Persona row.
+            "status",
+            "yield",
+        ])
+    );
+    let input = round.body["input"].to_string();
+    for memory in [
+        "public-protocol-persona-memory",
+        "public-protocol-human-memory",
+        "public-protocol-curiosity-memory",
+    ] {
+        assert!(
+            input.contains(memory),
+            "actual first provider request includes the complete authored seed: {}",
+            round.body
+        );
+    }
+    let gate = workspace.path.join("release-command");
+    let effect = workspace.path.join("command-effect");
+    // Paths originate in tempfile's fixed ASCII prefix, with no shell metacharacters.
+    let command = format!("printf started > command-started; while ! test -f '{}'; do sleep 0.05; done; printf '%s\\n' public-command-complete >> '{}'; printf '%s\\n' public-command-complete", gate.display(), effect.display());
+    round.call(
+        "public-launch",
+        "bash",
+        json!({
+            "cmd":command,"workdir":null,"environment":null,"memory_mib":128,
+            "tty":false,"stdin":false,"yield_time_ms":null,"max_output_bytes":null,
+            "focus":null,"background":true,"intent":"retain a gated background job while continuing"
+        }),
+    );
+    let round = provider.next().await;
+    let launch = round.output("public-launch");
+    let rendered = text(&launch);
+    let job = rendered
+        .lines()
+        .find_map(|line| line.strip_prefix("session_id: "))
+        .expect("real native presentation carries its job identifier")
+        .to_owned();
+    assert!(rendered.contains("terminal: no"), "{launch}");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !workspace.path.join("command-started").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("actual command starts before independent progress is tested");
+    assert!(!effect.exists());
+    round.call(
+        "public-progress",
+        "haskell",
+        json!({"source":"publicProtocolValue <- pure (41 :: Int)\ndisplay publicProtocolValue"}),
+    );
+    let round = provider.next().await;
+    let progress = round.output("public-progress");
+    assert!(
+        operator
+            .display_text(
+                &progress,
+                &std::fs::read_to_string(workspace.root.join("browser-secret")).unwrap()
+            )
+            .await
+            == "41",
+        "the real notebook result reaches the next provider request: {progress}"
+    );
+    assert!(
+        !effect.exists(),
+        "independent notebook progress precedes command release"
+    );
+    assert_eq!(
+        round.output("public-launch"),
+        launch,
+        "completed launch is never replayed or replaced"
+    );
+    round.raw_call("public-invalid", "bash", "[]".into());
+    let round = provider.next().await;
+    let refusal = round.output("public-invalid");
+    assert!(
+        refusal["error"].is_string(),
+        "malformed arguments complete with a provider-visible failure: {refusal}"
+    );
+    assert!(!effect.exists());
+    round.call(
+        "public-after-refusal",
+        "haskell",
+        json!({"source":"display (publicProtocolValue + 1 == (42 :: Int))"}),
+    );
+    let round = provider.next().await;
+    let recovered = round.output("public-after-refusal");
+    assert!(
+        operator
+            .display_text(
+                &recovered,
+                &std::fs::read_to_string(workspace.root.join("browser-secret")).unwrap()
+            )
+            .await
+            == "True",
+        "the same retained notebook survives refusal: {recovered}"
+    );
+    assert_eq!(round.output("public-launch"), launch);
+    assert!(!effect.exists());
+    round.finish();
+    std::fs::write(&gate, "release").unwrap();
+    let round = provider.next().await;
+    let messages = round.body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["type"] == "message"
+                && item.to_string().contains(&job)
+                && item.to_string().contains("public-command-complete")
+        })
+        .count();
+    assert_eq!(
+        messages, 1,
+        "completion is one separate notice: {}",
+        round.body
+    );
+    assert_eq!(round.output("public-launch"), launch);
+    round.call(
+        "public-read",
+        "read_output",
+        json!({"session_id":job,"stream":"Stdout","offset":0,"max_output_bytes":4096}),
+    );
+    let round = provider.next().await;
+    let page = text(&round.output("public-read"));
+    let expected = "public-command-complete\n";
+    assert_eq!(page, format!("session_id: {job}\nstdout · bytes 0..{} of {} · EOF\n{expected}\nDecoded payload: {} bytes shown · 0 omitted", expected.len(), expected.len(), expected.len()), "the exact job retains its own complete stdout");
+    assert_eq!(
+        std::fs::read_to_string(&effect).unwrap(),
+        "public-command-complete\n",
+        "command effect occurs exactly once"
+    );
+    let status = operator.input_status(operation).await;
+    assert_eq!(
+        status["operationId"],
+        operation.to_string(),
+        "exact admission remains inspectable: {status}"
+    );
+    assert_eq!(status["state"], "input_admitted", "{status}");
+    assert_eq!(status["receipt"]["outcome"], "admitted", "{status}");
+    assert_eq!(
+        status["inputObservation"]["state"], "included",
+        "the actual provider request consumed this exact admitted input: {status}"
+    );
+    round.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_persona_command_progress_and_refusal_recovery() {
+    let mut provider = Provider::start().await;
+    let workspace = Workspace::prepare(&provider.endpoint).await;
+    let start_report = workspace.root.join("started.json");
+    let session = format!("protocol-{}", uuid::Uuid::new_v4());
+    let init = workspace
+        .command(
+            &["init", "--session", &session, "--no-attach"],
+            Some(&start_report),
+        )
+        .await;
+    // This file is issued by public init before launch. It reconciles startup
+    // even if decoding or asserting the separate CLI report fails.
+    let issued_run = std::fs::read_to_string(
+        workspace
+            .path
+            .join(".exomonad/sessions")
+            .join(&session)
+            .join("run-id"),
+    );
+    let mut expected_run_root = None;
+    let scenario = AssertUnwindSafe(async {
+        let report = Workspace::report(&init, &start_report);
+        let started = &report["result"]["value"];
+        expected_run_root = Some(started["run_root"].clone());
+        assert_eq!(started["kind"], "started");
+        assert_eq!(
+            started["status"]["phase"]["state"], "embedded_ready",
+            "{started}"
+        );
+        assert_eq!(
+            issued_run.as_ref().unwrap().trim(),
+            started["run_id"].as_str().unwrap()
+        );
+        tokio::time::timeout(
+            Duration::from_secs(240),
+            history(&workspace, &mut provider, started),
+        )
+        .await
+        .expect("bounded protocol history leaves time for public cleanup");
+    })
+    .catch_unwind()
+    .await;
+    let run = issued_run
+        .expect("init must retain its issued run coordinate; workspace retained on refusal");
+    let run = run.trim();
+    let stop_report = workspace.root.join("stopped.json");
+    let stopped = workspace
+        .cli(&["stop", "--run-id", run], Some(&stop_report))
+        .await
+        .unwrap();
+    let stopped = &stopped["result"]["value"];
+    assert_eq!(stopped["kind"], "stopped");
+    assert_eq!(stopped["run_id"], run);
+    if let Some(expected_root) = expected_run_root {
+        assert_eq!(stopped["run_root"], expected_root);
+    }
+    for stage in [
+        "host_service_stopped",
+        "host_lease_released",
+        "compiler_retired",
+        "tmux_removed",
+    ] {
+        assert_eq!(
+            stopped["cleanup"][stage], true,
+            "exact public stop confirms {stage}: {stopped}"
+        );
+    }
+    assert!(stopped["cleanup"]["compiler_owner"].as_str().is_some());
+    provider.finish().await;
+    if let Some(artifact) = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
+        let artifact = std::path::PathBuf::from(artifact);
+        std::fs::copy(&start_report, artifact.join("public-started.json")).unwrap();
+        std::fs::copy(&stop_report, artifact.join("public-stopped.json")).unwrap();
+    }
+    if let Err(panic) = scenario {
+        std::panic::resume_unwind(panic);
+    }
+    std::fs::remove_dir_all(&workspace.root).unwrap();
+}

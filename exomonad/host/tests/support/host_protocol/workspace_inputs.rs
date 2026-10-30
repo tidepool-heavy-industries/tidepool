@@ -1,0 +1,202 @@
+//! Source-only authored workspace, created through the bundle's public CLI.
+use serde_json::Value;
+use std::io::Write;
+use std::{
+    fs,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub struct Workspace {
+    pub root: PathBuf,
+    pub path: PathBuf,
+    pub executable: PathBuf,
+    pub state: PathBuf,
+    git: PathBuf,
+}
+fn copy_tree(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let target = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            assert!(entry.file_type().unwrap().is_file());
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+impl Workspace {
+    pub async fn prepare(endpoint: &str) -> Self {
+        let temporary = tempfile::Builder::new().prefix("hp-").tempdir().unwrap();
+        let root = temporary.keep();
+        eprintln!(
+            "public protocol workspace retained until confirmed cleanup: {}",
+            root.display()
+        );
+        let path = root.join("work");
+        let state = root.join("state");
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(&state).unwrap();
+        let bundle = PathBuf::from(
+            std::env::var_os("EXOMONAD_TEST_RUNTIME_BUNDLE")
+                .expect("declared matched runtime bundle"),
+        );
+        let executable = bundle.join("bin/exomonad");
+        let record: Value = serde_json::from_slice(
+            &fs::read(bundle.join("share/exomonad/runtime-inputs.json")).unwrap(),
+        )
+        .unwrap();
+        let git = PathBuf::from(record["runtime_tools"].as_str().unwrap()).join("bin/git");
+        assert!(executable.is_file());
+        let workspace = Self {
+            root,
+            path,
+            executable,
+            state,
+            git,
+        };
+        workspace.git(&["init", "--quiet"]);
+        // An existing project flake belongs to its author. The selected history
+        // has no external Haskell source, so public new needs no network lock.
+        fs::write(
+            workspace.path.join("flake.nix"),
+            "{ outputs = { self }: {}; }\n",
+        )
+        .unwrap();
+        workspace.cli(&["new"], None).await;
+        let seed = PathBuf::from(
+            std::env::var_os("EXOMONAD_PERSONA_SEED").expect("declared Persona source parcel"),
+        );
+        copy_tree(&seed.join(".exomonad"), &workspace.path.join(".exomonad"));
+        let authored = workspace.path.join(".exomonad");
+        fs::write(authored.join("AgentSpec.hs"), "{-# LANGUAGE FlexibleContexts, NoMonomorphismRestriction #-}\nmodule AgentSpec (agentSpec) where\nimport qualified Persona.Spec as Persona\nagentSpec = Persona.runtimeSpec\n").unwrap();
+        let key = workspace.root.join("provider-key");
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&key)
+            .unwrap();
+        writeln!(file, "{}", super::provider_http::KEY).unwrap();
+        let secret = workspace.root.join("browser-secret");
+        fs::write(&secret, "public-protocol-session-secret-32-bytes").unwrap();
+        let q = |path: &Path| toml::Value::String(path.to_string_lossy().into_owned()).to_string();
+        let config = format!(
+            r#"[defaults]
+model = {{ backend = "deepseek", model = "deepseek-flash" }}
+reasoning = {{ backend = "deepseek", effort = "high" }}
+[haskell]
+source_roots = [".", "workspace"]
+modules = ["AgentSpec", "Persona.FileTools", "Persona.Patch", "Persona.Memory", "Persona.Spec", "Persona.Orientation", "Persona.Context"]
+spec = "AgentSpec.agentSpec"
+[prompts]
+base = "prompts/base.md"
+agent = "prompts/agent.md"
+api_guide = "prompts/api-guide.md"
+[launch.embedded]
+listen = "127.0.0.1:0"
+public_origin_scheme = "http"
+credential_file = {key}
+session_secret_file = {secret}
+provider = "deepseek"
+concurrent_jobs = 2
+[inference]
+profile = "offline"
+[inference.providers.offline]
+backend = "deepseek"
+endpoint = {endpoint}
+credential_file = {key}
+[inference.models.primary]
+provider = "offline"
+model = "deepseek-flash"
+allowed_efforts = ["high"]
+effort = "high"
+[inference.profiles.offline]
+default = "primary"
+allowed = ["primary"]
+"#,
+            key = q(&key),
+            secret = q(&secret),
+            endpoint = toml::Value::String(endpoint.into())
+        );
+        fs::write(authored.join("config.toml"), config).unwrap();
+        let memory = authored.join("state/memory");
+        fs::create_dir_all(&memory).unwrap();
+        fs::write(memory.join("persona.md"), "public-protocol-persona-memory").unwrap();
+        fs::write(memory.join("human.md"), "public-protocol-human-memory").unwrap();
+        fs::write(
+            memory.join("curiosities.md"),
+            "public-protocol-curiosity-memory",
+        )
+        .unwrap();
+        workspace.git(&["add", "."]);
+        workspace.git(&[
+            "-c",
+            "user.name=Protocol fixture",
+            "-c",
+            "user.email=protocol@invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "Authored public protocol workspace",
+        ]);
+        workspace
+    }
+    fn git(&self, args: &[&str]) {
+        let output = Command::new(&self.git)
+            .current_dir(&self.path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    pub async fn command(&self, args: &[&str], report: Option<&Path>) -> std::process::Output {
+        let mut command = Command::new(&self.executable);
+        command
+            .current_dir(&self.path)
+            .args(args)
+            .env("XDG_STATE_HOME", &self.state);
+        if let Some(report) = report {
+            command.arg("--report").arg(report);
+        }
+        tokio::task::spawn_blocking(move || command.output().unwrap())
+            .await
+            .unwrap()
+    }
+    pub fn report(output: &std::process::Output, path: &Path) -> Value {
+        let value: Value =
+            serde_json::from_slice(&fs::read(path).expect("CLI writes typed lifecycle report"))
+                .unwrap();
+        assert!(
+            output.status.success(),
+            "CLI: report={value}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["kind"], "exomonad-lifecycle");
+        assert_eq!(value["result"]["outcome"], "succeeded", "{value}");
+        value
+    }
+    pub async fn cli(&self, args: &[&str], report: Option<&Path>) -> Option<Value> {
+        let output = self.command(args, report).await;
+        match report {
+            Some(path) => Some(Self::report(&output, path)),
+            None => {
+                assert!(
+                    output.status.success(),
+                    "CLI {args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                None
+            }
+        }
+    }
+}

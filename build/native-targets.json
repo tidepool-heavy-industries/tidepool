@@ -1832,6 +1832,37 @@
         }
       }
     },
+    "//exomonad/host:host_protocol_acceptance_binary": {
+      "aliases": {},
+      "contract": {
+        "binary": "//exomonad/host:host_protocol_acceptance_binary",
+        "families": {
+          "ordinary": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "delegated",
+            "members": {
+              "all": true
+            },
+            "resource_env": [
+              "EXOMONAD_PERSONA_SEED",
+              "EXOMONAD_TEST_RUNTIME_BUNDLE",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ],
+            "service_slice": "tidepool-completion-build.slice"
+          }
+        },
+        "schema": 1
+      },
+      "targets": {
+        "ordinary": {
+          "disposition": "ordinary",
+          "target": "//exomonad/host:host_protocol_acceptance"
+        }
+      }
+    },
     "//exomonad/jev-integration:jev-integration_unit_tests_binary": {
       "aliases": {},
       "contract": {
@@ -4492,6 +4523,10 @@
         "exomonad_workspace_check": {
           "test": "//exomonad/host:exomonad_workspace_check",
           "test_build": "//exomonad/host:exomonad_workspace_check_binary"
+        },
+        "host_protocol_acceptance": {
+          "test": "//exomonad/host:host_protocol_acceptance",
+          "test_build": "//exomonad/host:host_protocol_acceptance_binary"
         }
       },
       "libraries": {

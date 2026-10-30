@@ -1161,6 +1161,32 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertEqual(group["resource_env"]["EXOMONAD_NIX_BIN"],
                          "$(location toolchains//:exomonad_runtime_tools)/bin/nix")
 
+    def test_public_protocol_driver_uses_one_bundle_without_outer_compiler(self):
+        metadata = json.loads(self.metadata.read_text())
+        facade = next(package for package in metadata["packages"] if package["name"] == "exomonad-host")
+        facade["targets"].append({
+            "name": "host_protocol_acceptance", "kind": ["test"], "edition": "2021",
+            "src_path": str(self.root / "exomonad/host/tests/host_protocol_acceptance.rs"),
+        })
+        self.metadata.write_text(json.dumps(metadata))
+        self.write("exomonad/host/tests/host_protocol_acceptance.rs", '#[path = "support/host_protocol/provider_http.rs"] mod provider_http;\n#[test] fn public_history() {}\n')
+        self.write("exomonad/host/tests/support/host_protocol/provider_http.rs", "pub struct Provider;\n")
+        result = self.generate("--package", "exomonad-host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        group = self.rule("exomonad/host", "host_protocol_acceptance", "tidepool_rust_isolated_test")
+        family = self.family_for_rule("exomonad/host", group)
+        self.assertEqual(family["compiler"], "none")
+        self.assertEqual(family["isolation"], "delegated")
+        self.assertEqual(set(group["resources"]), {"//build/package:local_runtime", "//exomonad/examples/persona:seed"})
+        self.assertEqual(group["resource_env"], {
+            "EXOMONAD_TEST_RUNTIME_BUNDLE": "$(location //build/package:local_runtime)",
+            "EXOMONAD_PERSONA_SEED": "$(location //exomonad/examples/persona:seed)",
+        })
+        self.assertNotIn(":exomonad_host", group.get("deps", []))
+        self.assertEqual(group["timeout"], 900)
+        self.assertEqual(group["jobs"], 1)
+        self.assertIn("exomonad/host/tests/support/host_protocol/provider_http.rs", group["required_test_modules"])
+
     def test_workspace_check_declares_the_compiler_used_by_its_child_cli(self):
         metadata = json.loads(self.metadata.read_text())
         facade = next(package for package in metadata["packages"] if package["name"] == "exomonad-host")
