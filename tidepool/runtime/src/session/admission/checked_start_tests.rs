@@ -157,12 +157,11 @@ fn run_value(
         panic!("real checked binding")
     };
     if reservation.item().kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Expression {
-        let lift = reservation.item().expression_lift().unwrap().unwrap();
+        assert!(reservation.item().expression_lift().unwrap().is_some());
         session.run_observation_with_sites(
             compiled.code(),
             &bound[0],
             reservation.generation(),
-            lift == tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful,
             report,
         )
     } else {

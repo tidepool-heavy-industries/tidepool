@@ -3512,7 +3512,9 @@ fn expression_captures_remain_private_across_publication_and_recovery() {
         );
         drop(execution);
         drop(cleanup);
-        resident.retire_scope(private);
+        // A normal owner entry drains dropped scope leases; no explicit
+        // retirement can hide a retained capture lease in this history.
+        drop(resident.retain_lexical_scope(public).unwrap());
         if expected_writes.is_empty() {
             assert_eq!(
                 resident.persistent_roots_count(),

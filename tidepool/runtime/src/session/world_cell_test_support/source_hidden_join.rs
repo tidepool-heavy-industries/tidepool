@@ -428,7 +428,6 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
                 compiled.code(),
                 &bound[0],
                 reservation.generation(),
-                false,
                 report,
             )
         },
@@ -472,7 +471,6 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
                 compiled.code(),
                 &bound[0],
                 reservation.generation(),
-                false,
                 report,
             )
         },

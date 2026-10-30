@@ -528,7 +528,6 @@ fn execute_semantic_cell(
                                 compiled.code(),
                                 &bound[0],
                                 reservation.generation(),
-                                false,
                                 report,
                             )
                         } else if bound.is_empty() {
@@ -1773,7 +1772,6 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
                         compiled.code(),
                         &bound[0],
                         reservation.generation(),
-                        true,
                         report,
                     );
                 }

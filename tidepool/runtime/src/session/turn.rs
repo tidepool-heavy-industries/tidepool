@@ -5389,44 +5389,53 @@ mod tests {
             cell: CheckedHomeCell,
         ) -> Vec<Arc<tidepool_toolchain::checked_cell::CheckedValueArtifact>> {
             let source = cell.admission.compiler_preparation_source();
-            let executed = resident.with_source_compiler_transaction(
-                source.clone(), tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                crate::CompilerTransactionCancellation::new(), None, |_| {},
-                |resident, settlement| {
-            let prefix = resident
-                .begin_cell_program(cell.program)
-                .unwrap()
-                .expect("fixture must execute a nonempty checked program");
-            let mut artifacts = Vec::new();
-            for index in 0..cell.checked.items.len() {
-                let item = cell.checked.checked_item(index).unwrap();
-                let kind = item.kind();
-                let expression_lift = item.expression_lift().unwrap();
-                let declaration =
-                    kind == tidepool_toolchain::checked_cell::CheckedItemKind::Declaration;
-                let reservation = resident.admit_checked_item(prefix.clone(), item).unwrap();
-                if declaration {
-                    resident.adopt_checked_declaration(reservation).unwrap();
-                    assert_eq!(prefix.snapshot().compiler_prefix().next_item(), index + 1);
-                    continue;
-                }
-                let TurnResult::Bind {
-                    bound, compiled, ..
-                } = consume_cell_program_item(reservation.clone()).unwrap()
-                else {
-                    panic!("the checked fixture must compile a native bind");
-                };
-                artifacts.push(
-                    compiled
-                        .certification
-                        .as_ref()
-                        .unwrap()
-                        .checked_execution()
-                        .unwrap()
-                        .value_interface_certificate()
-                        .unwrap(),
-                );
-                let outcome = match bound.as_slice() {
+            let executed = resident
+                .with_source_compiler_transaction(
+                    source.clone(),
+                    tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                    crate::CompilerTransactionCancellation::new(),
+                    None,
+                    |_| {},
+                    |resident, settlement| {
+                        let prefix = resident
+                            .begin_cell_program(cell.program)
+                            .unwrap()
+                            .expect("fixture must execute a nonempty checked program");
+                        let mut artifacts = Vec::new();
+                        for index in 0..cell.checked.items.len() {
+                            let item = cell.checked.checked_item(index).unwrap();
+                            let kind = item.kind();
+                            assert_eq!(item.expression_lift().unwrap().is_some(),
+                    kind == tidepool_toolchain::checked_cell::CheckedItemKind::Expression);
+                            let declaration = kind
+                                == tidepool_toolchain::checked_cell::CheckedItemKind::Declaration;
+                            let reservation =
+                                resident.admit_checked_item(prefix.clone(), item).unwrap();
+                            if declaration {
+                                resident.adopt_checked_declaration(reservation).unwrap();
+                                assert_eq!(
+                                    prefix.snapshot().compiler_prefix().next_item(),
+                                    index + 1
+                                );
+                                continue;
+                            }
+                            let TurnResult::Bind {
+                                bound, compiled, ..
+                            } = consume_cell_program_item(reservation.clone()).unwrap()
+                            else {
+                                panic!("the checked fixture must compile a native bind");
+                            };
+                            artifacts.push(
+                                compiled
+                                    .certification
+                                    .as_ref()
+                                    .unwrap()
+                                    .checked_execution()
+                                    .unwrap()
+                                    .value_interface_certificate()
+                                    .unwrap(),
+                            );
+                            let outcome = match bound.as_slice() {
                     [binder]
                         if kind
                             == tidepool_toolchain::checked_cell::CheckedItemKind::Expression =>
@@ -5435,10 +5444,6 @@ mod tests {
                             compiled.code(),
                             binder,
                             reservation.generation(),
-                            expression_lift
-                                == Some(
-                                    tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful,
-                                ),
                          settlement)
                     }
                     [binder] => resident.run_bind_with_sites(
@@ -5455,21 +5460,21 @@ mod tests {
                      settlement),
                 }
                 .unwrap();
-                assert!(
-                    matches!(
-                        outcome,
-                        crate::session::ResidentOutcome::Completed { .. }
-                            | crate::session::ResidentOutcome::BindingsCommitted { .. }
-                    ),
-                    "native completion: {outcome:?}"
-                );
-                let visible = resident
-                    .public_visibility_snapshot_in(
-                        cell.admission.private_execution().unwrap().private_scope(),
-                    )
-                    .unwrap();
-                for binder in &bound {
-                    assert!(
+                            assert!(
+                                matches!(
+                                    outcome,
+                                    crate::session::ResidentOutcome::Completed { .. }
+                                        | crate::session::ResidentOutcome::BindingsCommitted { .. }
+                                ),
+                                "native completion: {outcome:?}"
+                            );
+                            let visible = resident
+                                .public_visibility_snapshot_in(
+                                    cell.admission.private_execution().unwrap().private_scope(),
+                                )
+                                .unwrap();
+                            for binder in &bound {
+                                assert!(
                         visible
                             .bindings
                             .iter()
@@ -5478,20 +5483,24 @@ mod tests {
                         "item {index} completed without its exact private binding {}: {outcome:?}",
                         binder.name,
                     );
-                }
-                assert_eq!(prefix.snapshot().compiler_prefix().next_item(), index + 1);
-            }
-            assert_eq!(
-                artifacts.len(),
-                cell.checked
-                    .items
-                    .iter()
-                    .filter(|item| matches!(item.verdict.kind, TurnKind::Bind | TurnKind::Expr))
-                    .count()
-            );
-            artifacts
-                },
-            ).unwrap();
+                            }
+                            assert_eq!(prefix.snapshot().compiler_prefix().next_item(), index + 1);
+                        }
+                        assert_eq!(
+                            artifacts.len(),
+                            cell.checked
+                                .items
+                                .iter()
+                                .filter(|item| matches!(
+                                    item.verdict.kind,
+                                    TurnKind::Bind | TurnKind::Expr
+                                ))
+                                .count()
+                        );
+                        artifacts
+                    },
+                )
+                .unwrap();
             assert!(matches!(
                 executed.close(),
                 crate::CompilerTransactionClose::Clean
@@ -7790,7 +7799,6 @@ mod tests {
                             compiled.code(),
                             &bound[0],
                             reservation.generation(),
-                            false,
                             settlement,
                         )
                     },

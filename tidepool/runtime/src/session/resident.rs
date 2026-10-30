@@ -10091,10 +10091,8 @@ where
         code: TurnCode<'_>,
         binder: &BoundBinder,
         gen: Generation,
-        effectful: bool,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
-        let _ = effectful;
         self.run_binding_with_sites(
             "actor_observation",
             code,
@@ -12774,13 +12772,7 @@ mod authored_publication_tests {
         let first_name = bound[0].name.clone();
         let generation = reservation.generation();
         source_action(&mut resident, &original, |resident, report| {
-            resident.run_observation_with_sites(
-                compiled.code(),
-                &bound[0],
-                generation,
-                true,
-                report,
-            )
+            resident.run_observation_with_sites(compiled.code(), &bound[0], generation, report)
         })
         .unwrap();
         let held = prefix.snapshot();
@@ -12808,7 +12800,6 @@ mod authored_publication_tests {
                     compiled.code(),
                     &bound[0],
                     reservation.generation(),
-                    true,
                     report,
                 )
             })

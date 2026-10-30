@@ -911,10 +911,16 @@ impl PersistentSession {
                         .surface,
                 }
             },
-            _completed_values: completed_values
-                .values()
-                .map(|value| value.proof.clone())
-                .collect(),
+            _completed_values: match binding_policy {
+                super::BindingPublicationPolicy::ExactPromotion => completed_values
+                    .values()
+                    .map(|value| value.proof.clone())
+                    .collect(),
+                super::BindingPublicationPolicy::ActivationInput => write_ids
+                    .iter()
+                    .filter_map(|id| completed_values.get(id).map(|value| value.proof.clone()))
+                    .collect(),
+            },
             write_ids,
             source_keys,
             head_replacements,

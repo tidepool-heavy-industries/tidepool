@@ -340,8 +340,6 @@ impl CheckedExecution {
                 compiled.code(),
                 &binder,
                 reservation.generation(),
-                reservation.item().expression_lift().unwrap()
-                    == Some(tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful),
                 report,
             )
         })
@@ -1890,10 +1888,6 @@ fn closing_one_realm_notifies_exact_retirement_and_preserves_sibling() {
                         compiled.code(),
                         &binder,
                         reservation.generation(),
-                        reservation.item().expression_lift().unwrap()
-                            == Some(
-                                tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful,
-                            ),
                         report,
                     )
                 })

@@ -677,10 +677,6 @@ fn run_return_item(
                 compiled.code(),
                 &bound[0],
                 admission.generation(),
-                matches!(
-                    admission.item().expression_lift().unwrap(),
-                    Some(tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful)
-                ),
                 settlement,
             )
         }

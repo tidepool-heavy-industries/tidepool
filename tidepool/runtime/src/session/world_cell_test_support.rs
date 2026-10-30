@@ -567,11 +567,11 @@ where
                             tidepool_toolchain::checked_cell::CheckedItemKind::Expression
                         );
                         resident.run_observation_with_sites(
-                        compiled.code(), &bound[0], reservation.generation(),
-                        item.expression_lift().unwrap() == Some(
-                            tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful,
-                        ), report,
-                    )
+                            compiled.code(),
+                            &bound[0],
+                            reservation.generation(),
+                            report,
+                        )
                     }
                 })
                 .unwrap();

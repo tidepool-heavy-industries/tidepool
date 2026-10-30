@@ -912,8 +912,6 @@ fn public_package_expression_cell(
                 compiled.code(),
                 binder,
                 reservation.generation(),
-                *expected_lift
-                    == tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful,
                 settlement,
             )
         })

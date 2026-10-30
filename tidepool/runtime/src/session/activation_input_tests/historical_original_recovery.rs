@@ -555,7 +555,6 @@ fn execute_historical_cell(
                         compiled.code(),
                         &bound[0],
                         reservation.generation(),
-                        false,
                         settlement,
                     )
                 }

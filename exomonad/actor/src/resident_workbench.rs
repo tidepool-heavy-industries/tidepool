@@ -12480,7 +12480,7 @@ where
     O: OutputSink + Sync,
 {
     let display = match capture {
-        ReadyCapture::Expression(_) => WorkbenchDisplay::Expression,
+        ReadyCapture::Expression => WorkbenchDisplay::Expression,
         ReadyCapture::Authored if bound.is_empty() => WorkbenchDisplay::Discard,
         ReadyCapture::Authored => WorkbenchDisplay::Binding { binders: bound },
     };
@@ -12508,19 +12508,9 @@ where
             compiled.into_code(),
             settlement,
         ),
-        [binder] if matches!(capture, ReadyCapture::Expression(_)) => session
-            .run_observation_with_sites(
-                compiled.into_code(),
-                binder,
-                generation,
-                matches!(
-                    capture,
-                    ReadyCapture::Expression(
-                        tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful
-                    )
-                ),
-                settlement,
-            ),
+        [binder] if matches!(capture, ReadyCapture::Expression) => {
+            session.run_observation_with_sites(compiled.into_code(), binder, generation, settlement)
+        }
         [binder] => session.run_bind_with_sites(
             "actor_interactive_bind",
             compiled.into_code(),
@@ -17333,7 +17323,7 @@ fn unexpected_boundary(
 
 enum ReadyCapture {
     Authored,
-    Expression(tidepool_toolchain::checked_cell::CheckedExpressionLift),
+    Expression,
 }
 
 struct ReadyBlock {
@@ -17737,7 +17727,7 @@ fn consume_admitted_cell_item(
         };
     let capture = match reservation.item().kind() {
         tidepool_toolchain::checked_cell::CheckedItemKind::Expression => {
-            let lift = reservation
+            reservation
                 .item()
                 .expression_lift()
                 .map_err(ResidentActorWorkbenchError::Compile)?
@@ -17746,7 +17736,7 @@ fn consume_admitted_cell_item(
                         "checked expression lacks lift".into(),
                     )
                 })?;
-            ReadyCapture::Expression(lift)
+            ReadyCapture::Expression
         }
         _ => ReadyCapture::Authored,
     };
