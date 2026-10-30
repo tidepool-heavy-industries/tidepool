@@ -334,7 +334,9 @@ pub(crate) struct ReachableBlocks {
 pub(crate) struct FrontierWork {
     pub(crate) link_visits: u64,
     pub(crate) unlink_visits: u64,
+    /// Submitted verification input, including rejection before digest computation.
     pub(crate) verified_bytes: u64,
+    /// Submitted decode input, including rejection during budget admission.
     pub(crate) decoded_bytes: u64,
     pub(crate) issued_scope_leaves: u64,
     pub(crate) issued_scope_bytes: u64,
@@ -352,13 +354,13 @@ impl FrontierWork {
     fn record_verify(&mut self, bytes: usize) {
         use crate::host_work::{record_host_work, HostWorkCounter};
         self.verified_bytes = self.verified_bytes.saturating_add(bytes as u64);
-        record_host_work(HostWorkCounter::FrontierVerifiedByte, bytes as u64);
+        record_host_work(HostWorkCounter::FrontierVerificationInputByte, bytes as u64);
     }
 
     fn record_decode(&mut self, bytes: usize) {
         use crate::host_work::{record_host_work, HostWorkCounter};
         self.decoded_bytes = self.decoded_bytes.saturating_add(bytes as u64);
-        record_host_work(HostWorkCounter::FrontierDecodedByte, bytes as u64);
+        record_host_work(HostWorkCounter::FrontierDecodeInputByte, bytes as u64);
     }
 }
 

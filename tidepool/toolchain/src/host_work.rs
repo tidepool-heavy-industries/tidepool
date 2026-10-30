@@ -77,8 +77,12 @@ pub enum HostWorkCounter {
     CompletedBinderVisit,
     CellStageVisit,
     ValueCapture,
-    FrontierVerifiedByte,
-    FrontierDecodedByte,
+    /// Input bytes submitted to verification, including unsupported CID refusals;
+    /// this is not a count of bytes actually hashed.
+    FrontierVerificationInputByte,
+    /// Input bytes submitted to decoding, including pre-decode budget refusals;
+    /// this is not a count of successfully decoded bytes.
+    FrontierDecodeInputByte,
     FrontierIssuedScopeLeaf,
     FrontierIssuedScopeByte,
     /// Diagnostic budget: distinct phase aggregates omitted after 256 keys.
@@ -151,8 +155,8 @@ impl HostWorkCounter {
         Self::CompletedBinderVisit,
         Self::CellStageVisit,
         Self::ValueCapture,
-        Self::FrontierVerifiedByte,
-        Self::FrontierDecodedByte,
+        Self::FrontierVerificationInputByte,
+        Self::FrontierDecodeInputByte,
         Self::FrontierIssuedScopeLeaf,
         Self::FrontierIssuedScopeByte,
         Self::PhaseAggregateOverflow,

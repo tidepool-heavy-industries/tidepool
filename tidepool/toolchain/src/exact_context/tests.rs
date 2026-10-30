@@ -2174,8 +2174,17 @@ fn frontier_work_records_failed_hash_and_decode_attempts_separately() {
     let body: Arc<[u8]> = Arc::from(&[0xff][..]); // Invalid standalone CBOR break.
     let valid_cid = Cid::new_v1(DAG_CBOR, Code::Blake2b256.digest(&body));
     let wrong_cid = Cid::new_v1(DAG_CBOR, Code::Blake2b256.digest(b"different"));
+    let unsupported_cid = Cid::new_v1(0x55, Code::Blake2b256.digest(&body));
+    assert!(matches!(
+        verify_block(&unsupported_cid, &body),
+        Err(SnapshotError::UnsupportedCid(_))
+    ));
     for projected in [false, true] {
-        for (cid, expected_decode) in [(wrong_cid, 0), (valid_cid, body.len() as u64)] {
+        for (cid, expected_decode) in [
+            (wrong_cid, 0),
+            (unsupported_cid, 0),
+            (valid_cid, body.len() as u64),
+        ] {
             let packet = StagedBlocks {
                 blocks: vec![(cid, Arc::clone(&body))],
                 ..Default::default()
@@ -2198,16 +2207,48 @@ fn frontier_work_records_failed_hash_and_decode_attempts_separately() {
             });
             let work = observation.snapshot();
             assert_eq!(
-                work.get(HostWorkCounter::FrontierVerifiedByte),
+                work.get(HostWorkCounter::FrontierVerificationInputByte),
                 body.len() as u64
             );
             assert_eq!(
-                work.get(HostWorkCounter::FrontierDecodedByte),
+                work.get(HostWorkCounter::FrontierDecodeInputByte),
                 expected_decode
             );
             assert_eq!(work.get(HostWorkCounter::FrontierIssuedScopeLeaf), 0);
         }
     }
+    // Valid CBOR, but its 1024 decoded array slots exceed this operation's
+    // budget. Submitted decode input is counted even though allocation refuses.
+    let mut array = vec![0x99, 0x04, 0x00];
+    array.extend(std::iter::repeat_n(0, 1024));
+    let cid = Cid::new_v1(DAG_CBOR, Code::Blake2b256.digest(&array));
+    let len = array.len() as u64;
+    let packet = StagedBlocks {
+        blocks: vec![(cid, Arc::from(array))],
+        ..Default::default()
+    };
+    let observation = HostWorkObservation::new();
+    observation.scope(|| {
+        let operation =
+            InventoryOperation::new(tidepool_repr::execution_schema::InventoryDecodeLimits {
+                max_work: 4096,
+                ..Default::default()
+            });
+        assert!(matches!(
+            ReachableBlocks::default().project_roots(&packet, vec![cid], &operation),
+            Err(SnapshotProjectionError::Operation(
+                tidepool_repr::execution_schema::ParseError::LimitExceeded("work")
+            ))
+        ));
+    });
+    let work = observation.snapshot();
+    assert_eq!(
+        work.get(HostWorkCounter::FrontierVerificationInputByte),
+        len
+    );
+    assert_eq!(work.get(HostWorkCounter::FrontierDecodeInputByte), len);
+    assert_eq!(work.get(HostWorkCounter::FrontierIssuedScopeLeaf), 0);
+
     let mut saturated = FrontierWork {
         verified_bytes: u64::MAX,
         decoded_bytes: u64::MAX,
