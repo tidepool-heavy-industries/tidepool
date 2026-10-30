@@ -43,11 +43,11 @@ Frontends own command meaning, execution
 settlement, presentation, provider loops, and lifecycle policy.
 
 An admitted cell publishes its declarations and authored bindings together on
-successful completion. Authenticated Expression items keep their synthetic
-captures private; their checked interfaces, native completion context and exact
-custody still advance until terminal cleanup. Neither binding names nor a frontend
-flag determine publication. Failure or cancellation before publication publishes
-no cell names.
+successful completion. Authenticated Expression items issue no capture bindings,
+value interfaces or retained result roots. Their native entry, source custody and
+ordered World completion still require the ordinary runtime checks. Neither
+binding names nor a frontend flag determine publication. Failure or cancellation
+before publication publishes no cell names.
 Neither failure nor rejection rolls back earlier external effects; preserve effect receipts rather than
 inferring that a missing binding means nothing happened. Exact transport
 retries return retained receipts, while newly submitted source is new intent.
