@@ -9,7 +9,7 @@ use tidepool_toolchain::declaration_join::{
     DeclarationExport, ExactModuleIdentity, ExportIdentity,
 };
 
-use super::lexical_projection::{issue_projection, DeclarationProjectionBaseline};
+use super::lexical_projection::{issue_projection, CapturedDeclarationBasis};
 use super::{CertifiedDeclarationProjection, ExportItem, SessionCompileView};
 
 #[derive(Clone, Debug)]
@@ -17,7 +17,7 @@ enum ExportAuthority {
     Empty,
     Legacy,
     Certified {
-        baseline: Arc<DeclarationProjectionBaseline>,
+        baseline: Arc<CapturedDeclarationBasis>,
         exports: Vec<DeclarationExport>,
         includes: Vec<PathBuf>,
     },
@@ -59,7 +59,7 @@ impl ExactExportSurface {
     pub(super) fn certified(
         session: SessionId,
         source: Option<SessionModule>,
-        baseline: DeclarationProjectionBaseline,
+        baseline: CapturedDeclarationBasis,
         mut exports: Vec<DeclarationExport>,
         includes: Vec<PathBuf>,
     ) -> Result<Self, crate::CompileError> {
@@ -123,13 +123,19 @@ impl ExactExportSurface {
         } = &self.authority
         {
             admit().map_err(super::SessionError::SourceAdmission)?;
+            let declared = baseline
+                .declaration()
+                .ok_or(super::SessionError::StaleStagedDeclaration)?;
+            let basis = baseline.resolve(includes, settlement)?;
             let projection = issue_projection(
-                &baseline.context,
-                &baseline.owner,
-                &baseline.surface,
+                basis
+                    .context()
+                    .ok_or(super::SessionError::StaleStagedDeclaration)?,
+                &declared.owner,
+                basis.surface(),
                 exports,
-                &baseline.instances,
-                &baseline.families,
+                basis.instances(),
+                basis.families(),
                 includes,
                 view.session_root(),
                 settlement,

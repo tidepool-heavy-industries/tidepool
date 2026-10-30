@@ -1347,7 +1347,7 @@ impl StagedDeclaration {
 /// checkout that is released immediately after.
 #[derive(Clone, Debug)]
 pub struct DeclarationCandidateRender {
-    projection_baseline: Option<lexical_projection::DeclarationProjectionBaseline>,
+    projection_basis: Option<lexical_projection::CapturedDeclarationBasis>,
     exact_context:
         Option<std::sync::Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
     session_id: SessionId,
@@ -2446,12 +2446,12 @@ impl SessionLib {
                 })
         };
         if let Some(exports) = declarations.filter(|exports| !exports.is_empty()) {
-            let baseline = lexical_projection::DeclarationProjectionBaseline::capture(
-                self,
-                self.scope_tip(scope),
-            )
-            .map_err(|_| ExactExportError::UncertifiedExports)?
-            .ok_or(ExactExportError::UncertifiedExports)?;
+            let baseline =
+                lexical_projection::CapturedDeclarationBasis::capture_private(self, scope)
+                    .map_err(|_| ExactExportError::UncertifiedExports)?;
+            if baseline.declaration().is_none() {
+                return Err(ExactExportError::UncertifiedExports);
+            }
             ExactExportSurface::certified(
                 self.id,
                 self.current_module_in(scope),
@@ -2763,7 +2763,7 @@ impl SessionLib {
         let generation = log.push(turn.clone());
         let rendered = render::render_module_with_vals(&log, generation, &self.env, import_modules);
         DeclarationCandidateRender {
-            projection_baseline: None,
+            projection_basis: None,
             exact_context: self.current_exact_context_in(scope),
             session_id: self.id,
             root: self.root.clone(),
@@ -2800,11 +2800,8 @@ impl SessionLib {
             assert_eq!(candidate.generation, reserved);
             candidate.base_generation = reserved;
             candidate.reserved = true;
-            candidate.projection_baseline =
-                lexical_projection::DeclarationProjectionBaseline::capture(
-                    self,
-                    candidate.base_tip,
-                )?;
+            candidate.projection_basis =
+                Some(lexical_projection::CapturedDeclarationBasis::capture_private(self, scope)?);
         }
         Ok(candidate)
     }
@@ -3577,8 +3574,11 @@ pub fn validate_declaration_candidate(
         };
         match certified {
             Ok(certified) => Some(lexical_projection::prepare_authored_projection(
-                candidate.projection_baseline.as_ref(),
-                candidate.exact_context.as_ref(),
+                &candidate
+                    .projection_basis
+                    .as_ref()
+                    .ok_or(SessionError::StaleStagedDeclaration)?
+                    .resolve(&includes, settlement)?,
                 candidate.generation,
                 Arc::new(certified),
                 &candidate.turn.retracts,

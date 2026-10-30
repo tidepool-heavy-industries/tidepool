@@ -101,12 +101,12 @@ impl InitialDeclarationFacades {
 /// A captured declaration owner. Initial compiler context and declared receipts
 /// are distinct states; neither artifact availability nor a caller-supplied
 /// inventory can create their selected facts.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct CapturedDeclarationBasis {
     kind: CapturedDeclarationBasisKind,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum CapturedDeclarationBasisKind {
     Initial {
         context: Option<Arc<ExactDeclarationContext>>,
@@ -221,6 +221,9 @@ pub(super) struct DeclarationBasis {
 impl DeclarationBasis {
     pub(super) fn context(&self) -> Option<&Arc<ExactDeclarationContext>> {
         self.context.as_ref()
+    }
+    pub(super) fn surface(&self) -> &AdmittedDeclarationSurface {
+        &self.surface
     }
     pub(super) fn exports(&self) -> &[DeclarationExport] {
         &self.exports

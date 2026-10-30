@@ -4647,17 +4647,17 @@ impl RuntimeCellAdmission {
             )
             .entered();
             let includes = item.include_paths();
-            if basis.is_none() {
-                basis = Some(
-                    self.declarations
-                        .basis
-                        .as_ref()
-                        .ok_or(SessionError::StaleStagedDeclaration)?
-                        .resolve(includes, settlement)?,
-                );
-            }
+            let prior = match basis.take() {
+                Some(prior) => prior,
+                None => self
+                    .declarations
+                    .basis
+                    .as_ref()
+                    .ok_or(SessionError::StaleStagedDeclaration)?
+                    .resolve(includes, settlement)?,
+            };
             let projection = super::lexical_projection::prepare_authored_projection(
-                basis.as_ref().expect("resolved declaration basis"),
+                &prior,
                 generation,
                 evidence.clone(),
                 &[],

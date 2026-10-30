@@ -24,7 +24,7 @@ use super::{
     SessionError, SessionLib, StagedPublicManifest,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct DeclarationTip {
     pub(super) generation: Generation,
     pub(super) owner: ExactModuleIdentity,
