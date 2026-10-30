@@ -403,7 +403,7 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
     .expect("operand from the actual checked execution owner");
 
     for used in [false, true] {
-        let (prepared, admission) = settle(|| {
+        let ((prepared, selection), admission) = settle(|| {
             let values = &[(51, "currentSelection"), (52, "laterSelection")];
             let checked = if used {
                 prepare_checked(
@@ -441,8 +441,9 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
                 usize::from(used),
                 "only the original used operand is a compiler TYPE selection"
             );
-            assert_physical_selection(&checked, Some(operand.as_ref()))?;
-            prepare_world_cell_program(checked)
+            let selection = assert_physical_selection(&checked, Some(operand.as_ref()))?
+                .expect("actual operand selection expectation");
+            Ok((prepare_world_cell_program(checked)?, selection))
         });
         let program = prepared
             .seal(&admission)
@@ -511,6 +512,10 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
                 })
         });
         assert_eq!(requires_operand, used);
+        assert_eq!(
+            requires_operand, selection.runtime_demanded,
+            "native imports agree with runtime demand independently of compiler TYPE selection"
+        );
     }
 
     // An explicit operand already places its TYPE in the request primary.
@@ -2184,10 +2189,17 @@ fn prepare_checked_with_template(
     })
 }
 
+struct OperandSelectionExpectation {
+    owner: crate::declaration_join::ExactModuleIdentity,
+    artifact: crate::artifact_inventory::ArtifactId,
+    compiler_selected: bool,
+    runtime_demanded: bool,
+}
+
 fn assert_physical_selection(
     checked: &Arc<CheckedWorldCellProgram>,
     operand: Option<&CompilerWorldCellOperand>,
-) -> Result<(), CompileError> {
+) -> Result<Option<OperandSelectionExpectation>, CompileError> {
     let produced_owners = [51, 52].map(|generation| crate::declaration_join::ExactModuleIdentity {
         unit: "main".into(),
         module: tidepool_repr::SessionModule::val(tidepool_repr::Generation(generation))
@@ -2298,7 +2310,12 @@ fn assert_physical_selection(
             compiler_selected,
             "only a compiler-selected operand is emitted as a captured value"
         );
-        (owner, artifact, demanded)
+        OperandSelectionExpectation {
+            owner,
+            artifact,
+            compiler_selected,
+            runtime_demanded: demanded,
+        }
     });
     let relative = PathBuf::from("item-0");
     let path = checked
@@ -2409,20 +2426,22 @@ fn assert_physical_selection(
     ));
     let current = physical.current_interface(51)?.artifact_id();
     let later = physical.current_interface(52)?.artifact_id();
-    if let Some((owner, artifact, demanded)) = &input {
+    if let Some(selection) = &input {
         assert_eq!(
-            certified.source_selection().interface_only_artifact(owner),
-            Some(*artifact),
-            "item projection preserves held operand TYPE availability"
+            certified
+                .source_selection()
+                .interface_only_artifact(&selection.owner),
+            selection.compiler_selected.then_some(selection.artifact),
+            "item projection preserves only compiler-selected operand TYPE"
         );
         assert_eq!(
             certified
                 .data()
                 .value_interfaces
                 .iter()
-                .any(|interface| interface.artifact_id() == *artifact),
-            *demanded,
-            "item output and held input availability remain distinct"
+                .any(|interface| interface.artifact_id() == selection.artifact),
+            selection.compiler_selected,
+            "item output and compiler-selected input remain distinct"
         );
     }
     assert!(certified
@@ -2503,7 +2522,7 @@ fn assert_physical_selection(
             .map(|role| role.interface()),
         Some(later)
     );
-    Ok(())
+    Ok(input)
 }
 
 fn assert_item_prefix_keeps_closed_indexes(
