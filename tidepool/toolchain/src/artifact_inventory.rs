@@ -8707,7 +8707,13 @@ impl ArtifactView {
         // A/B/A sequence before last-wins physical row selection.
         let physical =
             crate::declaration_context::RetainedArtifactMaterialization::capture_custody(
-                &selected.lease.materialization.fixed,
+                &selected
+                    .lease
+                    .materialization
+                    .fixed
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
                 &selected
                     .lease
                     .payloads
