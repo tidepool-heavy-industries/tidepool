@@ -289,9 +289,10 @@ fn recovered_complete_snapshot_authenticates_before_retaining_immutable_owners()
         .selection_snapshot()
         .scopes
         .iter()
-        .find(|(scope, _)| !snapshot.scopes.contains_key(scope))
+        .find(|(scope, _)| !snapshot.scopes.contains_key(*scope))
+        .map(|(scope, proof)| (*scope, proof.clone()))
         .unwrap();
-    snapshot.scopes.insert(*extra_scope, extra.clone());
+    snapshot.scopes.insert(extra_scope, extra.clone());
     let receiving = ArtifactInventory::default();
     let recovered = receiving
         .recover_selection(
@@ -305,7 +306,7 @@ fn recovered_complete_snapshot_authenticates_before_retaining_immutable_owners()
     let mut raw = extra.proof().as_ref().clone();
     raw.nodes.clear();
     malformed.scopes.insert(
-        *extra_scope,
+        extra_scope,
         ImmutableScopeProofRef::from_issued(Arc::new(raw)),
     );
     assert!(recovered
@@ -316,17 +317,17 @@ fn recovered_complete_snapshot_authenticates_before_retaining_immutable_owners()
         .lock()
         .unwrap()
         .selection_plans
-        .contains_key(extra_scope));
+        .contains_key(&extra_scope));
     let restored = recovered
         .recover_snapshot_scope_custody(&Arc::new(snapshot))
         .unwrap();
     assert!(std::ptr::eq(
         extra.direct_ancestors(),
-        receiving.0.lock().unwrap().selection_plans[extra_scope].direct_ancestors()
+        receiving.0.lock().unwrap().selection_plans[&extra_scope].direct_ancestors()
     ));
     assert!(std::ptr::eq(
         extra.direct_ancestors(),
-        restored.selection_snapshot().scopes[extra_scope].direct_ancestors()
+        restored.selection_snapshot().scopes[&extra_scope].direct_ancestors()
     ));
     assert_eq!(restored.artifact_ids(), live.artifact_ids());
     drop(extended);
