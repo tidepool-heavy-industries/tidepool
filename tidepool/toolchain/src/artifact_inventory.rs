@@ -8687,9 +8687,98 @@ impl ArtifactView {
                 Vec::new(),
             );
             let selected = custody.retain_projected_materializations(selected)?;
+            retained.validate_issued_merge(&selected)?;
+            retained = retained.merge_validated_namespace(&selected, BTreeMap::new())?;
+        }
+        // Fragments already carry only custody roots and locally selected file
+        // owners. Assemble their validated union before projecting physical
+        // custody once, preserving contribution order and file eligibility.
+        let selected = retained.inventory().retain(
+            Vec::new(),
+            retained.custody_roots().to_vec(),
+            Vec::new(),
+            Vec::new(),
+        );
+        retained.retain_projected_materializations(selected)
+    }
+
+    #[cfg(test)]
+    fn retain_native_availability_custody_sequential(
+        &self,
+        availability: &crate::declaration_context::RequestNativeAvailability,
+    ) -> Result<Self, CompileError> {
+        let contributions = availability.custody_contributions();
+        let mut retained = self.inventory().empty_view();
+        for (id, contribution) in contributions {
+            crate::host_work::checkpoint()?;
+            let custody = Self::from_custody(Arc::clone(contribution.offer().custody_lease()));
+            let state = custody.lease.inventory.0.lock().expect("inventory lock");
+            let owned = &custody.read_projection(&state).nodes;
+            let binding = custody.resolve_binding(id, owned)?;
+            let mut nodes = BTreeSet::from([InventoryNodeKey::Artifact(binding)]);
+            for group in contribution.original_groups(id) {
+                let node = InventoryNodeKey::Group(group);
+                if !owned.contains(&node) {
+                    return Err(failure(
+                        "issued native permission lost its exact acquired Group",
+                    ));
+                }
+                nodes.insert(node);
+            }
+            drop(state);
+            let selected = custody.lease.inventory.retain(
+                Vec::new(),
+                nodes.into_iter().collect(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let selected = custody.retain_projected_materializations(selected)?;
             retained = retained.retain_custody(&selected)?;
         }
         Ok(retained)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_native_availability_custody_matches_sequential(
+        &self,
+        availability: &crate::declaration_context::RequestNativeAvailability,
+    ) -> (usize, (usize, usize, usize)) {
+        let expected = self
+            .retain_native_availability_custody_sequential(availability)
+            .unwrap();
+        let actual = self
+            .retain_native_availability_custody(availability)
+            .unwrap();
+        assert_eq!(actual.selection_snapshot(), expected.selection_snapshot());
+        assert_eq!(
+            actual.capture_graph_selection(),
+            expected.capture_graph_selection()
+        );
+        assert!(actual.roots().is_empty());
+        assert!(actual.namespace().is_empty());
+        assert_eq!(
+            actual.lease.payloads.keys().collect::<Vec<_>>(),
+            expected.lease.payloads.keys().collect::<Vec<_>>()
+        );
+        for (id, payload) in &actual.lease.payloads {
+            assert!(
+                Arc::ptr_eq(payload, &expected.lease.payloads[id]),
+                "batching changed an acquired payload owner"
+            );
+        }
+        let mut actual_files = Vec::new();
+        let mut expected_files = Vec::new();
+        actual
+            .collect_materializations(&mut actual_files, &mut BTreeSet::new())
+            .unwrap();
+        expected
+            .collect_materializations(&mut expected_files, &mut BTreeSet::new())
+            .unwrap();
+        let physical = crate::declaration_context::RetainedArtifactMaterialization::assert_same_custody_input_owners(
+            &actual_files, &expected_files, &actual.metadata_snapshot(),
+            &actual.selected_native_binding_rows().1.into_iter().collect(),
+        );
+        (availability.custody_contributions().len(), physical)
     }
 
     /// Preserve exact support nodes even when they were dependencies of the
@@ -10752,6 +10841,62 @@ mod tests {
                 ),]
             )
             .is_err());
+        }
+    }
+
+    #[test]
+    fn native_availability_custody_batch_preserves_sequential_selection() {
+        for count in [0, 1, 4] {
+            let inventory = ArtifactInventory::default();
+            let common = Arc::new(entry_in_unit("fixture", "BatchShared", Vec::new()));
+            let mut entries = (0..count)
+                .map(|index| {
+                    Arc::new(issued_native_groups(
+                        &format!("BatchCustody{index}"),
+                        vec![(7, Vec::new()), (19, Vec::new())],
+                        &[common.as_ref()],
+                        &BTreeMap::new(),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            if count > 0 {
+                entries.push(Arc::clone(&common));
+            }
+            let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+            let source = crate::declaration_context::issue_fixture_compiler_support(
+                CompilerInputProjection::from_issued_entries(&entries).unwrap(),
+                inventory
+                    .admit_shared(&inventory.empty_view(), entries)
+                    .unwrap(),
+                &mut validation,
+            )
+            .unwrap();
+            let (contributions, _) = source
+                .artifacts()
+                .assert_native_availability_custody_matches_sequential(
+                    source.native_availability(),
+                );
+            if count > 1 {
+                assert!(contributions >= 2);
+                let artifacts = source.artifacts();
+                let before = artifacts.inventory().metrics().graph_visits;
+                let old = artifacts
+                    .retain_native_availability_custody_sequential(source.native_availability())
+                    .unwrap();
+                let sequential_visits = artifacts.inventory().metrics().graph_visits - before;
+                let before = artifacts.inventory().metrics().graph_visits;
+                let batched = artifacts
+                    .retain_native_availability_custody(source.native_availability())
+                    .unwrap();
+                let batched_visits = artifacts.inventory().metrics().graph_visits - before;
+                assert!(batched_visits < sequential_visits,
+                    "deferred projection must remove graph work: batch {batched_visits}, sequential {sequential_visits}");
+                assert!(batched.lease.payloads.contains_key(&common.descriptor.id));
+                assert_eq!(batched.selection_snapshot(), old.selection_snapshot());
+            }
+            if count == 0 {
+                assert_eq!(contributions, 0);
+            }
         }
     }
 

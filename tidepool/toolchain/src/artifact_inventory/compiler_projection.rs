@@ -1837,10 +1837,20 @@ impl SupportDraft {
         mut self,
         availability_source: &ArtifactView,
     ) -> Result<Self, CompileError> {
-        let native_custody =
-            availability_source.retain_native_availability_custody(&self.native_availability)?;
-        self.artifacts = self.artifacts.retain_custody(&native_custody)?;
-        self.retain_completion_custody()
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "products.runtime_custody",
+            "availability_custody",
+        );
+        let result = (|| {
+            let native_custody = availability_source
+                .retain_native_availability_custody(&self.native_availability)?;
+            timing.advance("receiving_custody");
+            self.artifacts = self.artifacts.retain_custody(&native_custody)?;
+            timing.advance("completion_custody");
+            self.retain_completion_custody()
+        })();
+        timing.finish(result.is_ok());
+        result
     }
 
     /// Completed targets retain their actually acquired groups. Source support

@@ -7475,6 +7475,14 @@ mod module_product_tests {
                         crate::compiler_world::native_demand::assert_captured_stage_input_refusals(
                             &checked,
                         );
+                        let initial = checked.native_demand_completion().initial_inputs();
+                        let (contributions, (rows, groups, _)) = initial
+                            .artifacts()
+                            .assert_native_availability_custody_matches_sequential(
+                                &initial.private_native_availability(),
+                            );
+                        assert!(contributions >= 2 && rows > 0 && groups > 0,
+                            "real mixed World must exercise multiple physical native contributions: {contributions}, rows {rows}, groups {groups}");
                     }
                     let prepared = prepare_world_cell_program(Arc::clone(&checked))?;
                     Ok::<_, CompileError>((prepared, checked, origin))

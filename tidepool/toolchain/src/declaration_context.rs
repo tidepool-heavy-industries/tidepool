@@ -8502,6 +8502,41 @@ impl RetainedArtifactMaterialization {
         Ok(inputs)
     }
 
+    #[cfg(test)]
+    pub(crate) fn assert_same_custody_input_owners(
+        actual: &[Arc<Self>],
+        expected: &[Arc<Self>],
+        metadata: &crate::artifact_inventory::RetainedArtifactMetadata,
+        groups: &BTreeSet<crate::artifact_inventory::NativeGroupBinding>,
+    ) -> (usize, usize, usize) {
+        let actual = Self::select_custody_facts(actual, &metadata.artifacts, groups).unwrap();
+        let expected = Self::select_custody_facts(expected, &metadata.artifacts, groups).unwrap();
+        macro_rules! same_owners {
+            ($field:ident) => {{
+                assert_eq!(
+                    actual.$field.keys().collect::<Vec<_>>(),
+                    expected.$field.keys().collect::<Vec<_>>()
+                );
+                for (key, owner) in &actual.$field {
+                    assert!(
+                        Arc::ptr_eq(owner, expected.$field[key]),
+                        "{} selected another physical owner",
+                        stringify!($field)
+                    );
+                }
+            }};
+        }
+        same_owners!(rows);
+        same_owners!(package_rows);
+        same_owners!(groups);
+        same_owners!(graph_paths);
+        (
+            actual.rows.len() + actual.package_rows.len(),
+            actual.groups.len(),
+            actual.graph_paths.len(),
+        )
+    }
+
     /// Opaque availability retains physical files, not compilation cache history.
     /// Checked available groups remain distinct from executable request roots.
     pub(crate) fn capture_custody(
