@@ -296,10 +296,17 @@ pub struct MaterializationMetrics {
 #[derive(Clone, Debug, Default)]
 pub struct StagedBlocks {
     blocks: Vec<(Cid, Arc<[u8]>)>,
+    scope_leaves: std::collections::BTreeMap<Cid, EncodedScopeLeaf>,
     metrics: MaterializationMetrics,
 }
 
 impl StagedBlocks {
+    fn issued_scope_leaf(&self, cid: &Cid, bytes: &Arc<[u8]>) -> bool {
+        self.scope_leaves
+            .get(cid)
+            .is_some_and(|leaf| Arc::ptr_eq(&leaf.bytes, bytes))
+    }
+
     pub fn blocks(&self) -> &[(Cid, Arc<[u8]>)] {
         &self.blocks
     }
@@ -329,6 +336,26 @@ pub(crate) struct FrontierWork {
     pub(crate) unlink_visits: u64,
     pub(crate) verified_bytes: u64,
     pub(crate) decoded_bytes: u64,
+    pub(crate) issued_scope_leaves: u64,
+    pub(crate) issued_scope_bytes: u64,
+}
+
+impl FrontierWork {
+    fn record_scope_leaf(&mut self, bytes: usize) {
+        use crate::host_work::{record_host_work, HostWorkCounter};
+        self.issued_scope_leaves += 1;
+        self.issued_scope_bytes += bytes as u64;
+        record_host_work(HostWorkCounter::FrontierIssuedScopeLeaf, 1);
+        record_host_work(HostWorkCounter::FrontierIssuedScopeByte, bytes as u64);
+    }
+
+    fn record_raw_block(&mut self, bytes: usize) {
+        use crate::host_work::{record_host_work, HostWorkCounter};
+        self.verified_bytes += bytes as u64;
+        self.decoded_bytes += bytes as u64;
+        record_host_work(HostWorkCounter::FrontierVerifiedByte, bytes as u64);
+        record_host_work(HostWorkCounter::FrontierDecodedByte, bytes as u64);
+    }
 }
 
 /// The named roots that define a compiler world's semantic frontier.
@@ -340,7 +367,7 @@ pub(crate) struct SemanticRoots {
     pub(crate) lexical: Cid,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ReachableBlock {
     bytes: Arc<[u8]>,
     children: Arc<[Cid]>,
@@ -380,7 +407,7 @@ impl ReachableBlocks {
         let mut next = self.clone();
         next.work = FrontierWork::default();
         for root in &roots {
-            next.retain(*root, &pending)?;
+            next.retain(*root, &pending, staged)?;
         }
         for root in &self.roots {
             next.release(*root)?;
@@ -466,18 +493,23 @@ impl ReachableBlocks {
                     }
                     .into());
                 }
-                operation.charge(bytes.len())?;
-                work.staged_hash_bytes += bytes.len() as u64;
-                verify_block(&cid, bytes)?;
-                let value = operation.decode_value(bytes, operation.limits().max_bytes)?;
-                let capacity = tag_capacity(&value);
-                operation.reserve::<Cid>(capacity)?;
-                let mut children = Vec::with_capacity(capacity);
-                snapshot_links(&value, &mut children)?;
+                let children = if staged.issued_scope_leaf(&cid, bytes) {
+                    next.work.record_scope_leaf(bytes.len());
+                    Vec::new()
+                } else {
+                    operation.charge(bytes.len())?;
+                    work.staged_hash_bytes += bytes.len() as u64;
+                    verify_block(&cid, bytes)?;
+                    let value = operation.decode_value(bytes, operation.limits().max_bytes)?;
+                    let capacity = tag_capacity(&value);
+                    operation.reserve::<Cid>(capacity)?;
+                    let mut children = Vec::with_capacity(capacity);
+                    snapshot_links(&value, &mut children)?;
+                    next.work.record_raw_block(bytes.len());
+                    children
+                };
                 work.new_blocks += 1;
                 work.new_bytes += bytes.len() as u64;
-                next.work.verified_bytes += bytes.len() as u64;
-                next.work.decoded_bytes += bytes.len() as u64;
                 (Arc::clone(bytes), Arc::from(children))
             };
             for child in children.iter() {
@@ -502,6 +534,7 @@ impl ReachableBlocks {
         &mut self,
         cid: Cid,
         staged: &std::collections::BTreeMap<Cid, &Arc<[u8]>>,
+        packet: &StagedBlocks,
     ) -> Result<(), SnapshotError> {
         self.work.link_visits = self.work.link_visits.saturating_add(1);
         if let Some(block) = self.blocks.get_mut(&cid) {
@@ -512,16 +545,19 @@ impl ReachableBlocks {
             return Ok(());
         }
         let bytes = staged.get(&cid).ok_or(SnapshotError::MissingBlock(cid))?;
-        self.work.verified_bytes = self.work.verified_bytes.saturating_add(bytes.len() as u64);
-        verify_block(&cid, bytes)?;
-        self.work.decoded_bytes = self.work.decoded_bytes.saturating_add(bytes.len() as u64);
-        let value: ciborium::value::Value =
-            ciborium::de::from_reader(&bytes[..]).map_err(malformed)?;
         let mut children = Vec::new();
-        snapshot_links(&value, &mut children)?;
+        if packet.issued_scope_leaf(&cid, bytes) {
+            self.work.record_scope_leaf(bytes.len());
+        } else {
+            verify_block(&cid, bytes)?;
+            let value: ciborium::value::Value =
+                ciborium::de::from_reader(&bytes[..]).map_err(malformed)?;
+            snapshot_links(&value, &mut children)?;
+            self.work.record_raw_block(bytes.len());
+        }
         // Preserve edge multiplicity, including identical child CIDs.
         for child in &children {
-            self.retain(*child, staged)?;
+            self.retain(*child, staged, packet)?;
         }
         self.blocks.insert(
             cid,
@@ -609,6 +645,7 @@ pub struct Materializer<'a, BS: Blockstore> {
         MaterializedMap<ArtifactId, NativeAvailabilitySnapshotFacts, NativeAvailabilityCodec>,
     >,
     scopes: std::collections::BTreeMap<ArtifactSelectionId, MaterializedScope>,
+    scope_leaves: std::collections::BTreeMap<Cid, EncodedScopeLeaf>,
     selections: std::collections::BTreeMap<usize, MaterializedSelection>,
     publication_native: std::collections::BTreeMap<usize, (Arc<PublicationNativeFacts>, Cid)>,
     publication_native_base: Option<Arc<PublicationNativeFacts>>,
@@ -637,6 +674,7 @@ impl<'a, BS: Blockstore> Materializer<'a, BS> {
             selection_base: None,
             native_availability_base: None,
             scopes: Default::default(),
+            scope_leaves: Default::default(),
             selections: Default::default(),
             publication_native: Default::default(),
             publication_native_base: None,
@@ -721,19 +759,32 @@ impl<'a, BS: Blockstore> Materializer<'a, BS> {
     }
 
     pub fn finish(self) -> Result<StagedBlocks, SnapshotError> {
-        struct Collector(RefCell<Vec<(Cid, Arc<[u8]>)>>);
-        impl Blockstore for Collector {
+        struct Collector<'a> {
+            blocks: RefCell<Vec<(Cid, Arc<[u8]>)>>,
+            scope_leaves: &'a std::collections::BTreeMap<Cid, EncodedScopeLeaf>,
+        }
+        impl Blockstore for Collector<'_> {
             fn get(&self, _: &Cid) -> anyhow::Result<Option<Vec<u8>>> {
                 Ok(None)
             }
             fn put_keyed(&self, cid: &Cid, bytes: &[u8]) -> anyhow::Result<()> {
-                self.0.borrow_mut().push((*cid, Arc::from(bytes)));
+                if !self.scope_leaves.contains_key(cid) {
+                    self.blocks.borrow_mut().push((*cid, Arc::from(bytes)));
+                }
                 Ok(())
             }
         }
-        let collected = Collector(RefCell::new(Vec::new()));
+        let collected = Collector {
+            blocks: RefCell::new(Vec::new()),
+            scope_leaves: &self.scope_leaves,
+        };
         self.pending.copy_to(&collected).map_err(storage_error)?;
-        let mut blocks = collected.0.into_inner();
+        let mut blocks = collected.blocks.into_inner();
+        blocks.extend(
+            self.scope_leaves
+                .values()
+                .map(|leaf| (leaf.cid, Arc::clone(&leaf.bytes))),
+        );
         blocks.sort_by_key(|(cid, _)| *cid);
         let metrics = MaterializationMetrics {
             blocks: blocks.len() as u64,
@@ -743,12 +794,19 @@ impl<'a, BS: Blockstore> Materializer<'a, BS> {
             cid_validation_bytes: self.cid_validation_bytes.get(),
             changed_entries: self.changed_entries,
         };
-        Ok(StagedBlocks { blocks, metrics })
+        Ok(StagedBlocks {
+            blocks,
+            scope_leaves: self.scope_leaves,
+            metrics,
+        })
     }
 }
 
 impl<BS: Blockstore> Blockstore for Materializer<'_, BS> {
     fn get(&self, cid: &Cid) -> anyhow::Result<Option<Vec<u8>>> {
+        if let Some(leaf) = self.scope_leaves.get(cid) {
+            return Ok(Some(leaf.bytes.to_vec()));
+        }
         match self.pending.get(cid)? {
             Some(bytes) => Ok(Some(bytes)),
             None => {
@@ -1093,7 +1151,33 @@ pub struct ImmutableScopeProofRef(Arc<ScopeFact>);
 struct ScopeFact {
     proof: Arc<ScopeProofV3>,
     direct_ancestors: std::collections::BTreeSet<ArtifactSelectionId>,
-    encoded: OnceLock<(Cid, Arc<[u8]>)>,
+    encoded: OnceLock<ScopeEncoding>,
+}
+
+/// Issued only by the typed scope serializer. ScopeProofV3 contains exact
+/// binding identifiers and dependency labels, never DAG-CBOR CID links. This
+/// receipt authenticates bytes/link absence, not the proof's inventory claims.
+#[derive(Clone, Debug)]
+struct EncodedScopeLeaf {
+    cid: Cid,
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Debug)]
+enum ScopeEncoding {
+    Issued(EncodedScopeLeaf),
+    /// Recovery checked integrity and decoded typed data, but does not issue
+    /// the serializer's leaf receipt for arbitrary incoming wire bytes.
+    Recovered(Cid, Arc<[u8]>),
+}
+
+impl ScopeEncoding {
+    fn parts(&self) -> (&Cid, &Arc<[u8]>) {
+        match self {
+            Self::Issued(leaf) => (&leaf.cid, &leaf.bytes),
+            Self::Recovered(cid, bytes) => (cid, bytes),
+        }
+    }
 }
 
 impl ImmutableScopeProofRef {
@@ -1113,16 +1197,24 @@ impl ImmutableScopeProofRef {
     pub(crate) fn direct_ancestors(&self) -> &std::collections::BTreeSet<ArtifactSelectionId> {
         &self.0.direct_ancestors
     }
-    fn encoded(&self) -> Result<&(Cid, Arc<[u8]>), SnapshotError> {
+    fn encoded(&self) -> Result<(&Cid, &Arc<[u8]>), SnapshotError> {
         if let Some(encoded) = self.0.encoded.get() {
-            return Ok(encoded);
+            return Ok(encoded.parts());
         }
         let bytes: Arc<[u8]> = fvm_ipld_encoding::to_vec(self.proof().as_ref())
             .map_err(malformed)?
             .into();
         let cid = Cid::new_v1(DAG_CBOR, Code::Blake2b256.digest(&bytes));
-        let _ = self.0.encoded.set((cid, bytes));
-        Ok(self.0.encoded.get().expect("scope fact initialized"))
+        let _ = self
+            .0
+            .encoded
+            .set(ScopeEncoding::Issued(EncodedScopeLeaf { cid, bytes }));
+        Ok(self
+            .0
+            .encoded
+            .get()
+            .expect("scope fact initialized")
+            .parts())
     }
 }
 
@@ -1376,7 +1468,10 @@ impl SnapshotValueCodec<ImmutableScopeProofRef> for ScopeProofCodec {
         // The inventory authenticates complete scope identities and ancestry
         // before these decoded facts become live compiler custody.
         let proof = ImmutableScopeProofRef::from_issued(Arc::new(proof));
-        let _ = proof.0.encoded.set((cid, bytes.into()));
+        let _ = proof
+            .0
+            .encoded
+            .set(ScopeEncoding::Recovered(cid, bytes.into()));
         store.scopes.borrow_mut().insert(cid, proof.clone());
         Ok(proof)
     }
@@ -1424,7 +1519,23 @@ impl<BS: Blockstore> Materializer<'_, BS> {
             return Ok(receipt.cid);
         }
         let (cid, bytes) = value.encoded()?;
-        self.put_keyed(cid, bytes).map_err(storage_error)?;
+        match value.0.encoded.get().expect("scope fact initialized") {
+            ScopeEncoding::Issued(leaf) => {
+                add_bytes(&self.offered_bytes, bytes.len());
+                // The issuing receipt does not authenticate another store's
+                // existing bytes. Keep that store boundary's refusal intact.
+                if let Some(existing) = self.base.get(cid).map_err(storage_error)? {
+                    add_bytes(&self.cid_validation_bytes, existing.len());
+                    verify_block(cid, &existing)?;
+                } else {
+                    // Carry the issuing allocation directly; do not copy it
+                    // through the raw blockstore or reconstruct trust from an
+                    // equal CID. Existing base blocks need no staged duplicate.
+                    self.scope_leaves.insert(*cid, leaf.clone());
+                }
+            }
+            ScopeEncoding::Recovered(_, _) => self.put_keyed(cid, bytes).map_err(storage_error)?,
+        }
         self.scopes.insert(
             selection,
             MaterializedScope {
@@ -2512,7 +2623,7 @@ impl PublicationNativeFacts {
             timing.advance("assemble_facts");
             let metrics = staged.metrics();
             let work = frontier.work();
-            tracing::debug!(target:"exomonad_harness::timing", changed_entries=metrics.changed_entries,serialized_bytes=metrics.serialized_bytes,offered_bytes=metrics.offered_bytes,cid_validation_bytes=metrics.cid_validation_bytes,link_visits=work.link_visits,unlink_visits=work.unlink_visits,"native fact root maintained");
+            tracing::debug!(target:"exomonad_harness::timing", changed_entries=metrics.changed_entries,serialized_bytes=metrics.serialized_bytes,offered_bytes=metrics.offered_bytes,cid_validation_bytes=metrics.cid_validation_bytes,link_visits=work.link_visits,unlink_visits=work.unlink_visits,frontier_verified_bytes=work.verified_bytes,frontier_decoded_bytes=work.decoded_bytes,issued_scope_leaves=work.issued_scope_leaves,issued_scope_bytes=work.issued_scope_bytes,"native fact root maintained");
             #[cfg(test)]
             NATIVE_FACT_WORK.with(|counter| {
                 let mut total = counter.get();
@@ -3287,7 +3398,7 @@ mod projection_tests {
                 .project_roots(&staged, vec![*projected.cid()], &operation)
                 .unwrap();
             assert!(fw.reused_blocks > 0 && fw.reused_bytes > 4096);
-            let proof_cid = facts[&0].encoded().unwrap().0;
+            let proof_cid = *facts[&0].encoded().unwrap().0;
             assert!(Arc::ptr_eq(
                 &selected.blocks[&proof_cid].bytes,
                 &frontier.blocks[&proof_cid].bytes
@@ -3492,6 +3603,7 @@ mod projection_tests {
         let staged = StagedBlocks {
             blocks: vec![(nodes[0], Arc::from(vec![0u8; 65_536]))],
             metrics: Default::default(),
+            scope_leaves: Default::default(),
         };
         let work_limited = InventoryOperation::new(InventoryDecodeLimits {
             max_work: 16_384,

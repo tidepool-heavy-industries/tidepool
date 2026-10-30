@@ -1951,11 +1951,220 @@ fn reachable_blocks_count_duplicate_edges_and_release_obsolete_fork_paths() {
             &StagedBlocks {
                 blocks: vec![],
                 metrics: Default::default(),
+                scope_leaves: Default::default(),
             },
             vec![],
         )
         .unwrap();
     assert!(empty.blocks.is_empty());
+}
+
+// This oracle inspects the actual CBOR tree independently of snapshot_links.
+// Any tag invalidates the typed serializer's link-free contract, including a
+// future schema field that starts encoding a CID.
+fn assert_scope_wire_has_no_tags(value: &ciborium::value::Value) {
+    use ciborium::value::Value;
+    match value {
+        Value::Tag(_, _) => panic!("scope serializer emitted a CBOR tag"),
+        Value::Array(values) => values.iter().for_each(assert_scope_wire_has_no_tags),
+        Value::Map(values) => {
+            for (key, value) in values {
+                assert_scope_wire_has_no_tags(key);
+                assert_scope_wire_has_no_tags(value);
+            }
+        }
+        _ => (),
+    }
+}
+
+fn scope_leaf_fixture(size: u8) -> ImmutableScopeProofRef {
+    use crate::artifact_inventory::{ArtifactDependency, NativeGroupBinding, NativeGroupIssuer};
+    let selection = ArtifactSelectionId([size; 32]);
+    let nodes = (0..size)
+        .flat_map(|index| {
+            let artifact = ArtifactId([index; 32]);
+            [
+                ArtifactBindingNode::Artifact(ArtifactBinding {
+                    artifact,
+                    selection,
+                }),
+                ArtifactBindingNode::Group(NativeGroupBinding {
+                    binding: NativeGroupIssuer::from_observation(artifact, selection),
+                    original_ordinal: u32::from(index),
+                }),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let foreign = ArtifactBindingNode::Artifact(ArtifactBinding {
+        artifact: ArtifactId([255; 32]),
+        selection: ArtifactSelectionId([254; 32]),
+    });
+    let labels = [
+        ArtifactDependency::Interface,
+        ArtifactDependency::PackageCodeImport { global_index: 42 },
+        ArtifactDependency::NativeGroup {
+            dependent_ordinal: 1,
+            required_ordinal: 2,
+        },
+        ArtifactDependency::NativeBinding {
+            dependent_ordinal: 3,
+            generation: 4,
+            namespace: "value".into(),
+            occurrence: "λ\0scope".into(),
+            record_parent: Some("Parent".into()),
+        },
+    ];
+    let dependencies = nodes
+        .iter()
+        .flat_map(|node| labels.iter().map(|label| (*node, foreign, label.clone())))
+        .collect();
+    ImmutableScopeProofRef::from_issued(Arc::new(ScopeProofV3 {
+        selection,
+        nodes,
+        dependencies,
+    }))
+}
+
+#[test]
+fn issued_scope_leaf_frontiers_match_raw_cold_roots_counts_and_release() {
+    use tidepool_repr::execution_schema::InventoryOperation;
+    for size in [0, 1, 32] {
+        let proof = scope_leaf_fixture(size);
+        let (cid, bytes) = proof.encoded().unwrap();
+        let cid = *cid;
+        verify_block(&cid, bytes).unwrap();
+        let decoded: ciborium::value::Value = ciborium::de::from_reader(&bytes[..]).unwrap();
+        assert_scope_wire_has_no_tags(&decoded);
+        let weak = Arc::downgrade(bytes);
+        let store = MemoryBlockstore::new();
+        let mut writer = Materializer::new(&store);
+        assert_eq!(writer.materialize_scope(&proof).unwrap(), cid);
+        // Independent equal owners must establish equality before sharing the
+        // first receipt; equal CIDs alone never select its proof body.
+        let independent =
+            ImmutableScopeProofRef::from_issued(Arc::new(proof.proof().as_ref().clone()));
+        assert!(!Arc::ptr_eq(&proof.0, &independent.0));
+        assert_eq!(writer.materialize_scope(&independent).unwrap(), cid);
+        let parent = writer
+            .materialize_value(&("parent", vec![cid, cid]))
+            .unwrap();
+        let staged = writer.finish().unwrap();
+        let raw = StagedBlocks {
+            blocks: staged
+                .blocks
+                .iter()
+                .map(|(key, body)| (*key, Arc::from(body.as_ref())))
+                .collect(),
+            ..Default::default()
+        };
+        let roots = vec![parent, cid, parent];
+        let fast = ReachableBlocks::default()
+            .replace_roots(&staged, roots.clone())
+            .unwrap();
+        let cold = ReachableBlocks::default()
+            .replace_roots(&raw, roots.clone())
+            .unwrap();
+        assert_eq!(fast.roots, cold.roots);
+        assert_eq!(fast.blocks, cold.blocks);
+        assert_eq!(fast.blocks[&cid].incoming, 3);
+        assert_eq!(fast.work.issued_scope_leaves, 1);
+        assert_eq!(fast.work.issued_scope_bytes, bytes.len() as u64);
+        assert_eq!(cold.work.issued_scope_leaves, 0);
+        assert_eq!(
+            cold.work.decoded_bytes - fast.work.decoded_bytes,
+            bytes.len() as u64
+        );
+        assert_eq!(
+            cold.work.verified_bytes - fast.work.verified_bytes,
+            bytes.len() as u64
+        );
+        assert!(Arc::ptr_eq(&fast.blocks[&cid].bytes, bytes));
+        let (projected, _) = ReachableBlocks::default()
+            .project_roots(
+                &staged,
+                roots.clone(),
+                &InventoryOperation::new(Default::default()),
+            )
+            .unwrap();
+        assert_eq!(projected.blocks, cold.blocks);
+        assert_eq!(projected.work.issued_scope_leaves, 1);
+        let next = fast.replace_roots(&staged, vec![cid]).unwrap();
+        let cold_next = cold.replace_roots(&raw, vec![cid]).unwrap();
+        assert_eq!(next.blocks, cold_next.blocks);
+        let empty = next
+            .replace_roots(&StagedBlocks::default(), vec![])
+            .unwrap();
+        assert!(empty.blocks.is_empty());
+        drop((proof, independent, staged, fast, projected, next));
+        assert!(
+            weak.upgrade().is_none(),
+            "released frontier must not retain its old scope owner"
+        );
+    }
+}
+
+#[test]
+fn scope_leaf_receipt_does_not_authenticate_raw_recovered_or_replaced_bytes() {
+    use tidepool_repr::execution_schema::InventoryOperation;
+    let proof = scope_leaf_fixture(3);
+    let store = MemoryBlockstore::new();
+    let mut writer = Materializer::new(&store);
+    let cid = writer.materialize_scope(&proof).unwrap();
+    // Generic writes cannot alter an issued allocation or overwrite its proof.
+    writer.put_keyed(&cid, proof.encoded().unwrap().1).unwrap();
+    assert!(writer.put_keyed(&cid, b"wrong generic bytes").is_err());
+    let staged = writer.finish().unwrap();
+    assert_eq!(staged.blocks.len(), 1);
+    install(&store, staged.clone());
+    let recovered = ScopeProofCodec::decode(&SnapshotHydrator::new(&store), cid).unwrap();
+    assert!(matches!(
+        recovered.0.encoded.get(),
+        Some(ScopeEncoding::Recovered(..))
+    ));
+    let empty = MemoryBlockstore::new();
+    let mut recovered_writer = Materializer::new(&empty);
+    recovered_writer.materialize_scope(&recovered).unwrap();
+    let recovered_staged = recovered_writer.finish().unwrap();
+    assert!(recovered_staged.scope_leaves.is_empty());
+    let cold = ReachableBlocks::default()
+        .replace_roots(&recovered_staged, vec![cid])
+        .unwrap();
+    assert!(cold.work.decoded_bytes > 0);
+    assert_eq!(cold.work.issued_scope_leaves, 0);
+    // Same CID and same body in a different allocation still use raw admission.
+    let mut replaced = staged.clone();
+    replaced.blocks[0].1 = Arc::from(replaced.blocks[0].1.as_ref());
+    let raw = ReachableBlocks::default()
+        .replace_roots(&replaced, vec![cid])
+        .unwrap();
+    assert_eq!(raw.work.issued_scope_leaves, 0);
+    assert_eq!(raw.blocks, cold.blocks);
+    let wrong_cid = Cid::new_v1(DAG_CBOR, Code::Blake2b256.digest(b"wrong CID"));
+    let mut forged = staged.clone();
+    forged.blocks[0].0 = wrong_cid;
+    assert!(
+        matches!(ReachableBlocks::default().replace_roots(&forged, vec![wrong_cid]), Err(SnapshotError::Integrity(found)) if found == wrong_cid)
+    );
+    // Keeping a real receipt beside forged raw bytes cannot bless the bytes.
+    replaced.blocks[0].1 = Arc::from(&b"forged scope bytes"[..]);
+    assert!(
+        matches!(ReachableBlocks::default().replace_roots(&replaced, vec![cid]), Err(SnapshotError::Integrity(found)) if found == cid)
+    );
+    assert!(
+        matches!(ReachableBlocks::default().project_roots(&replaced, vec![cid], &InventoryOperation::new(Default::default())), Err(SnapshotProjectionError::Snapshot(SnapshotError::Integrity(found))) if found == cid)
+    );
+    let missing = Cid::new_v1(DAG_CBOR, Code::Blake2b256.digest(b"missing child"));
+    let mut writer = Materializer::new(&empty);
+    let parent = writer.materialize_value(&vec![cid, missing]).unwrap();
+    writer.materialize_scope(&proof).unwrap();
+    let packet = writer.finish().unwrap();
+    let initial = ReachableBlocks::default()
+        .replace_roots(&staged, vec![cid])
+        .unwrap();
+    assert!(
+        matches!(initial.replace_roots(&packet, vec![parent]), Err(SnapshotError::MissingBlock(found)) if found == missing)
+    );
+    assert_eq!(initial.blocks[&cid].incoming, 1);
 }
 
 #[test]
@@ -2022,6 +2231,7 @@ fn reachable_frontier_missing_child_does_not_change_existing_or_fork() {
             .cloned()
             .collect(),
         metrics: Default::default(),
+        scope_leaves: Default::default(),
     };
     assert!(matches!(initial.replace_roots(&incomplete, vec![nodes[3]]),
         Err(SnapshotError::MissingBlock(cid)) if cid == nodes[2]));
@@ -2048,6 +2258,7 @@ fn reachable_frontier_refuses_malformed_cid_link_shapes() {
         let staged = StagedBlocks {
             blocks: vec![(cid, body.into())],
             metrics: Default::default(),
+            scope_leaves: Default::default(),
         };
         assert!(ReachableBlocks::default()
             .replace_roots(&staged, vec![cid])

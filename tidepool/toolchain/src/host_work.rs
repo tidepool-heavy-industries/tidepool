@@ -77,6 +77,10 @@ pub enum HostWorkCounter {
     CompletedBinderVisit,
     CellStageVisit,
     ValueCapture,
+    FrontierVerifiedByte,
+    FrontierDecodedByte,
+    FrontierIssuedScopeLeaf,
+    FrontierIssuedScopeByte,
     /// Diagnostic budget: distinct phase aggregates omitted after 256 keys.
     PhaseAggregateOverflow,
 }
@@ -147,6 +151,10 @@ impl HostWorkCounter {
         Self::CompletedBinderVisit,
         Self::CellStageVisit,
         Self::ValueCapture,
+        Self::FrontierVerifiedByte,
+        Self::FrontierDecodedByte,
+        Self::FrontierIssuedScopeLeaf,
+        Self::FrontierIssuedScopeByte,
         Self::PhaseAggregateOverflow,
     ];
 }
