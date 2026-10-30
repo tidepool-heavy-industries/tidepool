@@ -39,7 +39,11 @@ mod published_source;
 #[cfg(test)]
 mod recovery_test_fixture;
 pub use lexical_projection::CertifiedDeclarationProjection;
-pub use published_source::PendingPublishedSourceOriginals;
+pub use published_source::{
+    finish_admitted_published_source_world, run_admitted_published_source_world,
+    AdmittedPublishedSourceWorld, CompletedPublishedSourceWorld, PendingPublishedSourceOriginals,
+    PreparedPublishedSourceWorld,
+};
 pub mod inspection;
 mod paired_publication;
 pub mod persistent;

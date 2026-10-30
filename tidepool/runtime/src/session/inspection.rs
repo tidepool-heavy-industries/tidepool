@@ -633,9 +633,9 @@ pub struct CompletedInspectionWorld<A = tidepool_toolchain::compiler_world::Worl
 /// A compiler world acquired for one captured runtime base, without a query.
 /// Its source relationship stays owned by the runtime throughout compiler END.
 pub struct PreparedCompilerWorld {
-    association: std::sync::Arc<InspectionWorldAssociation>,
+    pub(super) association: std::sync::Arc<InspectionWorldAssociation>,
     pub(super) custody: InspectionWorldCustody,
-    origin: crate::CompilerTransactionOrigin,
+    pub(super) origin: crate::CompilerTransactionOrigin,
 }
 
 /// Only the matching settled compiler owner can issue an installable world.

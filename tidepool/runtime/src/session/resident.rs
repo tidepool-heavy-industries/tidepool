@@ -5808,6 +5808,58 @@ where
             })
     }
 
+    pub fn capture_published_source_world(
+        &mut self,
+        pending: super::PendingPublishedSourceOriginals,
+        source: &super::GenerationArtifactReference,
+        original_source: &Arc<super::RuntimeOriginalSource>,
+    ) -> Result<super::AdmittedPublishedSourceWorld, SessionError> {
+        let residency = self.acquire_session_residency();
+        self.state.capture_published_source_world(
+            pending,
+            source,
+            original_source,
+            residency,
+            |id| self.hidden_host_bindings.contains_key(&id),
+        )
+    }
+
+    pub fn capture_published_source_bootstrap_world(
+        &mut self,
+        scope: ScopeId,
+        selections: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        bootstrap: Option<super::DurablePublicBootstrap>,
+        source: &super::GenerationArtifactReference,
+        original_source: &Arc<super::RuntimeOriginalSource>,
+    ) -> Result<super::AdmittedPublishedSourceWorld, SessionError> {
+        let residency = self.acquire_session_residency();
+        self.state.capture_published_source_bootstrap_world(
+            scope,
+            selections,
+            bootstrap,
+            source,
+            original_source,
+            residency,
+            |id| self.hidden_host_bindings.contains_key(&id),
+        )
+    }
+
+    pub fn commit_published_source_world(
+        &mut self,
+        completed: super::CompletedPublishedSourceWorld,
+        publication: &Arc<super::PublicationDecision>,
+    ) -> Result<super::PublicManifestCommit, SessionError> {
+        self.state
+            .commit_published_source_world(completed, publication)
+    }
+
+    pub fn publish_source_bootstrap_world(
+        &mut self,
+        completed: super::CompletedPublishedSourceWorld,
+    ) -> Result<super::PublicManifestCommit, SessionError> {
+        self.state.publish_source_bootstrap_world(completed)
+    }
+
     /// Issue finite work custody while holding the actual resident machine.
     pub fn acquire_session_residency(&mut self) -> ResidentSessionResidency {
         ResidentSessionResidency(CustodyLease::new(Arc::clone(&self.custody_cleanup)))

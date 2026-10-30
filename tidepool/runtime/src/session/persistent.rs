@@ -221,6 +221,12 @@ pub struct DurablePublicBootstrap {
     context: Option<Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
 }
 
+impl DurablePublicBootstrap {
+    pub(super) fn owner(&self) -> &RecoveryPublicOwner {
+        &self.owner
+    }
+}
+
 /// Complete checked binding publication prepared by this session owner.
 /// Fields stay private so a caller cannot replace its entries, row or epoch.
 pub(super) struct PreparedCheckedBindings {
@@ -1824,9 +1830,7 @@ impl PersistentSession {
         hidden: impl Fn(tidepool_repr::SessionVarId) -> bool,
     ) -> Result<super::inspection::AdmittedInspectionWorld, SessionError> {
         residency.validate_for(self)?;
-        use super::inspection::{
-            AdmittedInspectionWorld, InspectionWorldBase, InspectionWorldInputs,
-        };
+        use super::inspection::{AdmittedInspectionWorld, InspectionWorldInputs};
         let key = self
             .compile_view_key_in(scope)
             .ok_or(SessionError::StaleStagedDeclaration)?;
@@ -1850,6 +1854,33 @@ impl PersistentSession {
                 observation: None,
             });
         }
+        self.capture_compiler_world_with_context(
+            scope,
+            source,
+            original_source,
+            residency,
+            hidden,
+            key,
+            self.lib().current_exact_context_in(scope),
+        )
+    }
+
+    /// Capture actual bindings and lexical selections against an owner-selected
+    /// primary context. Prospective publication must never borrow the old World.
+    pub(super) fn capture_compiler_world_with_context(
+        &self,
+        scope: ScopeId,
+        source: &super::GenerationArtifactReference,
+        original_source: &Arc<super::RuntimeOriginalSource>,
+        residency: super::ResidentSessionResidency,
+        hidden: impl Fn(tidepool_repr::SessionVarId) -> bool,
+        key: CompileViewKey,
+        primary: Option<Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
+    ) -> Result<super::inspection::AdmittedInspectionWorld, SessionError> {
+        residency.validate_for(self)?;
+        use super::inspection::{
+            AdmittedInspectionWorld, InspectionWorldBase, InspectionWorldInputs,
+        };
         tidepool_toolchain::timing::record_host_work(
             tidepool_toolchain::timing::HostWorkCounter::ColdBootstrap,
             1,
@@ -1928,7 +1959,7 @@ impl PersistentSession {
                 ),
             },
             inputs: InspectionWorldInputs::Cold {
-                primary: self.lib().current_exact_context_in(scope),
+                primary,
                 bindings,
                 lexical,
             },
@@ -3260,7 +3291,7 @@ impl PersistentSession {
         })
     }
 
-    fn recovery_source_instances(
+    pub(super) fn recovery_source_instances(
         &self,
         keys: impl IntoIterator<Item = SourceLeaseKey>,
     ) -> Result<Vec<super::recovery::RecoveryPublicSourceInstance>, SessionError> {
@@ -3932,12 +3963,10 @@ impl PersistentSession {
         })
     }
 
-    /// Publish native bootstrap's actual binding/source view under its original
-    /// public owner. Declaration publication remains the declaration owner.
-    pub fn publish_durable_public_bootstrap(
-        &mut self,
-        bootstrap: DurablePublicBootstrap,
-    ) -> Result<PublicManifestCommit, SessionError> {
+    pub(super) fn validate_durable_public_bootstrap(
+        &self,
+        bootstrap: &DurablePublicBootstrap,
+    ) -> Result<super::PublicVisibilitySnapshot, SessionError> {
         let scope = bootstrap.initial.scope;
         let current = self
             .public_visibility_snapshot_in(scope)
@@ -3969,6 +3998,27 @@ impl PersistentSession {
         if surface.declaration_root != tip {
             return Err(SessionError::WrongPublicManifestTicket);
         }
+        Ok(current)
+    }
+
+    /// Publish native bootstrap's actual binding/source view under its original
+    /// public owner. Declaration publication remains the declaration owner.
+    pub fn publish_durable_public_bootstrap(
+        &mut self,
+        bootstrap: DurablePublicBootstrap,
+    ) -> Result<PublicManifestCommit, SessionError> {
+        let current = self.validate_durable_public_bootstrap(&bootstrap)?;
+        let scope = current.scope;
+        let lib = self.lib();
+        let state = lib
+            .durable_graph
+            .as_ref()
+            .ok_or(SessionError::WrongPublicManifestTicket)?;
+        let surface = state
+            .graph
+            .surface(&bootstrap.owner)
+            .map_err(|error| super::recovery::graph_error(&state.path, error))?
+            .ok_or(SessionError::WrongPublicManifestTicket)?;
         let context = lib.current_exact_context_in(scope);
         let same_context = match (&context, &bootstrap.context) {
             (None, None) => true,
