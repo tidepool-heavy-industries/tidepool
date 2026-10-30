@@ -1273,12 +1273,15 @@ impl<'a> NativeSupportRef<'a> {
                 .snapshot
                 .scopes
                 .get(&scope)
-                .ok_or_else(|| failure("demanded closure lacks issued scope"))?
-                .proof();
-            pending.extend(proof.scope_dependencies());
-            scopes.insert(scope, Arc::clone(proof));
+                .ok_or_else(|| failure("demanded closure lacks issued scope"))?;
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::ScopeProofCachedAncestorVisit,
+                proof.direct_ancestors().len() as u64,
+            );
+            pending.extend(proof.direct_ancestors().iter().copied());
+            scopes.insert(scope, proof.clone());
         }
-        let prepared = scope_proof::prepare_install(state, scopes.into_values())?;
+        let prepared = scope_proof::prepare_issued_install(state, scopes.into_values())?;
         scope_proof::install(state, prepared);
         if admitted_closure(state, [InventoryNodeKey::Group(issued.binding)].into_iter())
             .iter()
@@ -3872,6 +3875,80 @@ mod normalized_dependency_tests {
             };
             assert_eq!(group.binding.artifact(), offer.original());
             assert!(matches!(causes.as_ref(), [NativeSourceCause::Current]));
+            // Target admission consumes this actual issued offer repeatedly.
+            // Its immutable proof owner must survive that acquisition boundary.
+            let mut expected = BTreeSet::from([InventoryNodeKey::Group(*group)]);
+            loop {
+                let before = expected.len();
+                let children = offer
+                    .custody_snapshot()
+                    .scopes
+                    .values()
+                    .flat_map(|proof| proof.proof().dependencies.iter())
+                    .filter(|(from, _, _)| expected.contains(from))
+                    .map(|(_, to, _)| *to)
+                    .collect::<Vec<_>>();
+                expected.extend(children);
+                if expected.len() == before {
+                    break;
+                }
+            }
+            let facts_before = offer.snapshot_facts();
+            let observation = crate::host_work::HostWorkObservation::new();
+            scope_proof::take_ancestry_edge_visits();
+            observation.scope(|| {
+                let mut state = inventory.0.lock().unwrap();
+                for _ in 0..3 {
+                    let mut incoming = BTreeMap::new();
+                    let admitted = retain_target_group(
+                        &mut state,
+                        &physical,
+                        *group,
+                        offer.clone(),
+                        RetainedTargetOrigin::CurrentStage,
+                        &mut incoming,
+                    )
+                    .unwrap();
+                    assert_eq!(admitted.issued.closure, expected);
+                    assert_eq!(admitted.issued.binding, *group);
+                    assert!(admitted.offer.same_issuance(offer));
+                    assert!(incoming
+                        .keys()
+                        .all(|id| expected.iter().any(|node| node.artifact() == *id)));
+                }
+                let foreign = NativeGroupBinding {
+                    binding: NativeGroupIssuer {
+                        selection: ArtifactSelectionId([0xff; 32]),
+                        ..group.binding
+                    },
+                    ..*group
+                };
+                assert!(
+                    retain_target_group(
+                        &mut state,
+                        &physical,
+                        foreign,
+                        offer.clone(),
+                        RetainedTargetOrigin::CurrentStage,
+                        &mut BTreeMap::new(),
+                    )
+                    .is_err(),
+                    "equal artifact and ordinal cannot replace the exact issuer"
+                );
+            });
+            assert_eq!(
+                scope_proof::take_ancestry_edge_visits(),
+                0,
+                "repeated target acquisition must transfer its issued ancestor index"
+            );
+            assert_eq!(
+                observation
+                    .snapshot()
+                    .get(crate::host_work::HostWorkCounter::ScopeProofDependencyEdgeVisit),
+                0
+            );
+            assert_eq!(offer.snapshot_facts(), facts_before);
+
             let contribution = Arc::new(
                 offer
                     .contribution_for(&BTreeSet::from([offer.original()]))
