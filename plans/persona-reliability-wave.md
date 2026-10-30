@@ -157,7 +157,7 @@ The local runtime owns the compiler and runtime resources; there is no separate
 descriptor or operator preparation step. Remove obsolete FrozenOperator
 launch scripts and migrate useful report checks; preserve historical cleanup debt.
 
-## Async completion consolidation under review
+## Async completion consolidation
 
 The supported agent workflow is start once, retain a typed handle, compose or
 repeat observations, and receive explicitly requested attention through the
@@ -174,17 +174,18 @@ output before publishing readiness. Model-facing settlement/watch notices are
 currently removed from the registry into an event channel that the running host
 ignores; successful channel publication does not establish inbox acceptance.
 
-| Alternative | Benefit | Cost / limitation |
-|---|---|---|
-| Common existing report gate | Smallest payload migration; deletes direct terminal waits | Every waiter inherits output-report collection and its bounded page scans |
-| Immutable terminal completion, explicit report/output projections (recommended) | One completion publication and repeatable Await; output work is not a readiness prerequisite | Migrate protocol, immutable watch payloads, authored callers and generated consumers together |
-| Separate terminal and report readiness | Preserves two distinct timing contracts | Retains two meanings of completion; justified only by a demonstrated consumer need |
-
-The recommended direction publishes terminal outcome and cleanup facts once.
+The accepted implementation publishes terminal outcome and cleanup facts once,
+through the existing shared Await and retained watch snapshots. Output collection
+is explicit and never delays readiness. Migrate protocol, authored callers,
+generated consumers, and every unbounded command observation together.
 Ready snapshots never receive later report enrichment. Retained terminal
 snapshots survive source-request release and actor retirement. An explicitly
 captured report retains its data; a later uncaptured output read may return typed
 unavailable. Do not infer an output lease from a job identifier.
+
+Terminal presentation consumes the carried completion value and attaches bounded
+output or its typed refusal. It never discards that value and resamples live job
+status. Finite observation may report later cleanup progress as a separate fact.
 
 After migration, delete `CommandWaitWith`, unbounded waiting inside the renderer,
 and implicit watch/wait takeover of automatic notification policy, including
@@ -205,6 +206,12 @@ collection is blocked; output failure without outcome loss; retained snapshots
 after source release; and actual inbox/provider delivery with exact incarnation,
 notice identity and refusal/uncertainty evidence. The public Persona history must
 observe the completion notice, independent notebook progress and confirmed stop.
+
+The native owner migrates completion publication and snapshots. The Haskell owner
+migrates convenience functions and authored consumers to shared Await. The delivery
+owner replaces the existing notice transfer with inbox acceptance, preserving
+pending or unconfirmed custody on refusal. Independent review checks the joined
+boundaries before the public protocol history and real Persona qualification.
 
 ## Publication and current evidence
 
