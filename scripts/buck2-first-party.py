@@ -1173,6 +1173,7 @@ def unit_families(package, target):
         owned = ["agent_spec", "cell_context", "cell_model", "command_jobs", "conversation", "forms", "initial_context", "initial_context_properties", "interactive_session", "jev", "kernel", "local_actor", "mount", "recovery", "request", "request_effect", "request_reply_tool", "resident_actor", "resident_interactive", "resident_tools", "resident_workbench", "runtime_observation", "start", "termination"]
         pure_cases = [
             "resident_actor::command_settlement::tests::terminal_readiness_precedes_capture_and_retains_cleanup_snapshot",
+            "resident_actor::command_settlement::tests::settlement_starter_survives_an_already_claimed_owner_notice",
             "recovery::tests::observed_read_leaves_a_live_journal_and_its_torn_tail_untouched",
             "resident_actor::owned_workbench::model_tests::closed_notebook_realm_cleanup_preserves_forward_and_entry_fences",
         ]

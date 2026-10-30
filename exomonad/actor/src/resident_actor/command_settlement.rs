@@ -2,10 +2,10 @@
 //!
 //! `CommandJobs` owns the job; `RequestRegistry` owns settlement. Joining them
 //! here lets a finished job wake its owner through the same settlement notice,
-//! watch and route paths as a child's reply. Every start also records
-//! the source the command started at: a short `git` probe runs through the
-//! same job owner, in the same directory, and the command itself is released
-//! to its backend only after the probe has answered or its bound expired.
+//! watch and route paths as a child's reply. When requested, a short `git`
+//! probe records the source through the same job owner, in the same directory.
+//! The command is released to its backend after that probe has answered or
+//! its bound expired. Ordinary starts do not run the probe.
 //!
 //! The checkout is not guarded while a job runs: the recorded commit is where
 //! the command started, not proof that the tree stayed there. Settlement is
@@ -229,14 +229,12 @@ impl CommandSettlements {
                 return Err(error);
             }
         };
-        if notify_owner && !self.jobs.claim_owner_notice(job)? {
-            if let Some(start) = start {
-                dispatch_backend(&self.deployments, start.command);
-            }
-            return Ok(request);
-        }
+        // Notice ownership and settlement production are independent. Another
+        // observer may claim the notice after this caller reserves the request;
+        // the caller that armed it must still start its only producer.
+        let notice_claimed = notify_owner && self.jobs.claim_owner_notice(job)?;
         if !armed {
-            if notify_owner {
+            if notice_claimed {
                 match self.requests.notify_command_owner(request) {
                     Some(_) => {
                         drop(publish_request_notifications(
@@ -246,7 +244,7 @@ impl CommandSettlements {
                     }
                     None => return self.rearm(job, start, true),
                 }
-            } else if !self.requests.hold_command(request) {
+            } else if !notify_owner && !self.requests.hold_command(request) {
                 // A released record is rearmed from the retained completion for
                 // a later watch on that same completed job.
                 return self.rearm(job, start, false);
@@ -699,6 +697,85 @@ mod tests {
                 Err(CommandError::CommandUnavailable("output released".into()))
             })
         }
+    }
+
+    #[tokio::test]
+    async fn settlement_starter_survives_an_already_claimed_owner_notice() {
+        use crate::request::{WatchObservation, WatchRequirement};
+        let mut fixture = super::super::invocation_work::tests::Fixture::start().await;
+        let owner = fixture.actor.identity();
+        let jobs = fixture.environment.commands.clone();
+        let registry = fixture.environment.requests.clone();
+        let settlements = CommandSettlements::new(&fixture.environment);
+        let (job, command) = jobs
+            .start(
+                &fixture.kernel,
+                CommandSpec {
+                    argv: vec!["settlement-producer".into()],
+                    directory: None,
+                    environment: Vec::new(),
+                    memory: 64 * 1024 * 1024,
+                    input: CommandInput::ClosedInput,
+                    source_capture: CommandSourceCapture::NoCapture,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // Establish the losing claimant's state deterministically: a competing
+        // observer already owns the notice, but this caller must arm settlement.
+        assert!(jobs.claim_owner_notice(&job).unwrap());
+        let request = settlements
+            .arm(
+                &job,
+                true,
+                Some(CommandStart {
+                    probe: None,
+                    command,
+                }),
+            )
+            .unwrap();
+        let watch = registry
+            .register_transient_watch(
+                owner,
+                crate::request::test_readiness_groups(vec![vec![(
+                    request,
+                    WatchRequirement::Response {
+                        allow_failure: false,
+                    },
+                )]]),
+            )
+            .unwrap();
+        let Some(LocalResidentDeployment::CommandBackend(start)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fixture.deployments.recv(),
+        )
+        .await
+        .expect("the losing notice claimant must dispatch the admitted backend") else {
+            panic!("one real backend admission");
+        };
+        start.supply(Ok(Arc::new(CaptureBackend {
+            reads: 0.into(),
+            allow_read: false.into(),
+            cleanup: parking_lot::Mutex::new(CommandCleanup::CommandClean),
+        })));
+        let ready = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            registry.await_watch(owner, watch),
+        )
+        .await
+        .expect("notice ownership must not discard the sole settlement producer")
+        .unwrap();
+        assert!(matches!(ready, WatchObservation::Ready(_)));
+        let completion = jobs.completion(&job).unwrap().unwrap();
+        assert_eq!(completion.result.outcome, CommandOutcome::CommandExited(7));
+        assert_eq!(
+            registry.observe_watch_command(watch, &job).unwrap(),
+            Some(completion)
+        );
+        assert_eq!(settlements.arm(&job, true, None).unwrap(), request);
+        assert!(!jobs.claim_owner_notice(&job).unwrap());
+        fixture.finish().await;
     }
 
     #[tokio::test]
