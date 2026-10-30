@@ -88,7 +88,9 @@ fn restore_recorded_rows(
         crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
     let (_scratch, inventory) = acquire_recovery_inventory(context);
     let mut snapshot = context.snapshot();
-    snapshot.roles = rows.iter().cloned().collect();
+    crate::exact_context::edit_snapshot_native_maps(&mut snapshot, |maps| {
+        maps.roles = rows.iter().cloned().collect()
+    });
     let selection = context.artifact_view().capture_graph_selection();
     let artifacts = inventory
         .authenticate_recorded_graph_selection(&selection, snapshot.recorded_rows())?
@@ -98,8 +100,8 @@ fn restore_recorded_rows(
         crate::artifact_inventory::CompilerSourceSupport::authenticate_recorded_rows(
             artifacts,
             snapshot.recorded_rows(),
-            &snapshot.offers,
-            &snapshot.native_availability,
+            snapshot.offers(),
+            snapshot.native_availability(),
             &mut offer_validation,
         )?,
     );

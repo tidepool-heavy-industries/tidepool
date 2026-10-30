@@ -225,13 +225,13 @@ pub(super) fn restored_snapshot(
     let store = fvm_ipld_blockstore::MemoryBlockstore::default();
     let mut writer = crate::exact_context::Materializer::new(&store);
     let snapshot = context.snapshot();
-    for (original, row) in &snapshot.native_availability {
+    for (original, row) in snapshot.native_availability() {
         for contribution in row.contributions.values() {
-            if !snapshot.offers.contains_key(&contribution.offer) {
+            if !snapshot.offers().contains_key(&contribution.offer) {
                 let alternatives = row
                     .contributions
                     .values()
-                    .filter(|other| snapshot.offers.contains_key(&other.offer))
+                    .filter(|other| snapshot.offers().contains_key(&other.offer))
                     .map(|other| {
                         serde_json::json!({
                             "offer": hex(&other.offer),
@@ -241,7 +241,7 @@ pub(super) fn restored_snapshot(
                     })
                     .collect::<Vec<_>>();
                 let offers = snapshot
-                    .offers
+                    .offers()
                     .iter()
                     .map(|(id, offer)| {
                         serde_json::json!({
@@ -361,8 +361,9 @@ fn publication_reopening_refuses_missing_type_namespace_with_retained_custody() 
         }),
     );
     let mut snapshot = changed.snapshot();
-    snapshot.native_fact_owner = None;
-    snapshot.roles.remove(&helper.descriptor.owner);
+    crate::exact_context::edit_snapshot_native_maps(&mut snapshot, |maps| {
+        maps.roles.remove(&helper.descriptor.owner)
+    });
     snapshot.selection =
         Arc::new(crate::exact_context::ExactSelectionSnapshot::from_graph_selection(&graph));
     let store = fvm_ipld_blockstore::MemoryBlockstore::default();
@@ -648,10 +649,10 @@ fn published_source_narrowing_preserves_native_dependency_custody() {
             assert!(!helper_row.permits(*unused));
             let snapshot = context.snapshot();
             assert_eq!(
-                snapshot.offers.keys().copied().collect::<BTreeSet<_>>(),
+                snapshot.offers().keys().copied().collect::<BTreeSet<_>>(),
                 expected_offers
             );
-            assert!(snapshot.native_availability.values().all(|row| row
+            assert!(snapshot.native_availability().values().all(|row| row
                 .contributions
                 .values()
                 .all(|contribution| expected_offers.contains(&contribution.offer))));

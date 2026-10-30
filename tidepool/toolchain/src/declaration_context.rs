@@ -7200,8 +7200,8 @@ impl RecoveredArtifactInventory {
             crate::artifact_inventory::CompilerSourceSupport::authenticate_recorded_rows(
                 artifacts,
                 snapshot.recorded_rows(),
-                &snapshot.offers,
-                &snapshot.native_availability,
+                snapshot.offers(),
+                snapshot.native_availability(),
                 validation,
             )?;
         let mut context = ExactDeclarationContext::from_facts(DeclarationContextFacts {
@@ -16886,9 +16886,7 @@ impl ExactDeclarationContext {
     pub fn snapshot(&self) -> crate::exact_context::ExactContextSnapshot {
         let native = self.owner.facts.compiler_support.native_fact_owner();
         crate::exact_context::ExactContextSnapshot {
-            native_fact_owner: Some(Arc::clone(native)),
-            native_availability: native.native_availability.clone(),
-            offers: native.offers.clone(),
+            native_fact_owner: Arc::clone(native),
             producer: self.owner.facts.producer,
             selection: self
                 .owner
@@ -16897,7 +16895,6 @@ impl ExactDeclarationContext {
                 .artifacts()
                 .selection_snapshot()
                 .clone(),
-            roles: self.owner.facts.compiler_support.recorded_rows().clone(),
             lexical: self.owner.facts.lexical.clone(),
             source_scope: self.source_scope().snapshot.clone(),
             native_components: self
@@ -16930,8 +16927,8 @@ impl ExactDeclarationContext {
                 "restored compiler context differs from exact snapshot",
             ));
         }
-        if self.snapshot().native_availability != snapshot.native_availability
-            || self.snapshot().offers != snapshot.offers
+        if self.snapshot().native_availability() != snapshot.native_availability()
+            || self.snapshot().offers() != snapshot.offers()
             || self.owner.facts.compiler_support.recorded_rows() != snapshot.recorded_rows()
         {
             return Err(failure(
@@ -17290,7 +17287,7 @@ impl ExactDeclarationContext {
             text(hex(&sha2::Sha256::digest(
                 serde_json::to_vec(&(
                     self.snapshot()
-                        .native_availability
+                        .native_availability()
                         .iter()
                         .map(|(id, fact)| {
                             let owner = &fact.owner;
@@ -23303,21 +23300,23 @@ mod tests {
             "durable role facts include complete proof availability"
         );
         let mut next = context.snapshot();
-        let crate::exact_context::RecordedCompilerRow::Original {
-            provenance: crate::exact_context::RecordedOriginalProvenance::Published(birth),
-            ..
-        } = next.roles.get_mut(&root).unwrap()
-        else {
-            unreachable!()
-        };
-        let CompilerInputRole::PublishedSourceOriginal {
-            selection: recorded_selection,
-            ..
-        } = &changed_role
-        else {
-            unreachable!()
-        };
-        birth.selection = recorded_selection.clone();
+        crate::exact_context::edit_snapshot_native_maps(&mut next, |maps| {
+            let crate::exact_context::RecordedCompilerRow::Original {
+                provenance: crate::exact_context::RecordedOriginalProvenance::Published(birth),
+                ..
+            } = maps.roles.get_mut(&root).unwrap()
+            else {
+                unreachable!()
+            };
+            let CompilerInputRole::PublishedSourceOriginal {
+                selection: recorded_selection,
+                ..
+            } = &changed_role
+            else {
+                unreachable!()
+            };
+            birth.selection = recorded_selection.clone();
+        });
         let store = MemoryBlockstore::new();
         let mut materializer = Materializer::new(&store);
         let base = materializer
@@ -24403,14 +24402,23 @@ mod tests {
             .recorded_rows()
             .get(&root)
             .expect("the receiving request issued its published-root row");
-        assert_eq!(request_row.interface(), birth.roles[&root].interface());
-        assert_eq!(request_row.original(), birth.roles[&root].original());
-        assert_eq!(request_row.publication(), birth.roles[&root].publication());
+        assert_eq!(
+            request_row.interface(),
+            birth.recorded_rows()[&root].interface()
+        );
+        assert_eq!(
+            request_row.original(),
+            birth.recorded_rows()[&root].original()
+        );
+        assert_eq!(
+            request_row.publication(),
+            birth.recorded_rows()[&root].publication()
+        );
         assert!(matches!(request_row.native_choices(),
             Some(crate::exact_context::RecordedNativeChoices::Issued { groups }) if groups.is_empty()));
         assert_ne!(
             request_row.native_choices(),
-            birth.roles[&root].native_choices()
+            birth.recorded_rows()[&root].native_choices()
         );
         let expected_rows =
             std::iter::once((root.clone(), request_row.clone())).collect::<imbl::OrdMap<_, _>>();
@@ -24422,8 +24430,8 @@ mod tests {
         );
         assert_eq!(current.source_scope, birth.source_scope);
         assert_eq!(current.lexical, birth.lexical);
-        assert_eq!(current.offers, birth.offers);
-        assert_eq!(current.native_availability, birth.native_availability);
+        assert_eq!(current.offers(), birth.offers());
+        assert_eq!(current.native_availability(), birth.native_availability());
         assert_eq!(current.native_components, birth.native_components);
         assert_eq!(current.native_closures, birth.native_closures);
         assert_eq!(
@@ -24447,7 +24455,10 @@ mod tests {
             store.put_keyed(&cid, &bytes).unwrap();
         }
         let recorded = hydrate_context(&store, written.root()).unwrap();
-        assert_eq!(recorded.snapshot().roles, context.snapshot().roles);
+        assert_eq!(
+            recorded.snapshot().recorded_rows(),
+            context.snapshot().recorded_rows()
+        );
         let root = fixture.helper.descriptor.owner.clone();
         let original_role = publication
             .context()
@@ -25527,18 +25538,18 @@ mod tests {
                         }
                         let observed_facts = context.snapshot();
                         proptest::prop_assert_eq!(
-                            &observed_facts.native_availability,
-                            &expected_facts.native_availability,
+                            observed_facts.native_availability(),
+                            expected_facts.native_availability(),
                             "reimport preserves native permission facts",
                         );
                         proptest::prop_assert_eq!(
-                            &observed_facts.offers,
-                            &expected_facts.offers,
+                            observed_facts.offers(),
+                            expected_facts.offers(),
                             "reimport preserves retained native offers",
                         );
                         proptest::prop_assert_eq!(
-                            &observed_facts.roles,
-                            &expected_facts.roles,
+                            observed_facts.recorded_rows(),
+                            expected_facts.recorded_rows(),
                             "reimport preserves exact published rows and native choices",
                         );
                         proptest::prop_assert_eq!(
@@ -27253,7 +27264,7 @@ mod tests {
             template_imports: None,
         });
         let snapshot = context.snapshot();
-        let recorded = &snapshot.native_availability[&child];
+        let recorded = &snapshot.native_availability()[&child];
         assert_eq!(
             recorded
                 .contributions
@@ -27264,7 +27275,7 @@ mod tests {
         );
         assert!(old_offers
             .difference(&new_offers)
-            .all(|offer| !snapshot.offers.contains_key(offer)));
+            .all(|offer| !snapshot.offers().contains_key(offer)));
         use fvm_ipld_blockstore::Blockstore;
         let store = fvm_ipld_blockstore::MemoryBlockstore::default();
         let mut writer = crate::exact_context::Materializer::new(&store);
@@ -27274,10 +27285,10 @@ mod tests {
         }
         let decoded = crate::exact_context::hydrate_context(&store, written.root()).unwrap();
         assert_eq!(
-            decoded.snapshot().native_availability,
-            snapshot.native_availability
+            decoded.snapshot().native_availability(),
+            snapshot.native_availability()
         );
-        assert_eq!(decoded.snapshot().offers, snapshot.offers);
+        assert_eq!(decoded.snapshot().offers(), snapshot.offers());
 
         // The same narrowed rows are refused when the demand owner has issued
         // no delta for them: echoed facts alone are not permission.

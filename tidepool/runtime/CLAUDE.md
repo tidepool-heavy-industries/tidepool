@@ -90,7 +90,10 @@ Initial notebook facade imports are selected once from issued declaration
 projections before World birth or durable publication. The scope retains their
 exact interface bindings and derives imports from those selections. Recovery
 authenticates the recorded selections against the stored context; available
-interfaces never select imports. Changing the selection requires a new scope.
+interfaces never select imports. Changing the selection requires a new scope. A first authored declaration
+may reuse its inherited stored initial context as a serialization baseline after
+the graph checks store owner, domain, lineage and receipt identity. That receipt
+does not create a semantic declaration parent.
 Installation creates fresh runtime execution observations and still resolves
 current lexical domains, generations, bindings and snapshots. Static plans
 must not retain runtime provenance or renderer owners: a renderer can retain its

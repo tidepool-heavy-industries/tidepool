@@ -20,6 +20,7 @@ use tidepool_toolchain::exact_context::{
 pub(crate) struct ContextMaterializationWork {
     pub(crate) attempted: u64,
     pub(crate) completed: u64,
+    pub(crate) with_baseline: u64,
     // Packet metrics cover completed attempts. When attempted != completed,
     // any additional byte work from failed attempts remains unknown.
     pub(crate) changed_entries: u64,
@@ -471,6 +472,17 @@ impl RecoveryGraph {
                 .contexts
                 .get(root)
                 .is_some_and(|owned| Arc::ptr_eq(owned, context))
+    }
+
+    pub(crate) fn stored_context_baseline(
+        &self,
+        context: &ScopedCompilerContext,
+    ) -> Option<ContextRoot> {
+        let ScopedCompilerContext::Stored(stored) = context else {
+            return None;
+        };
+        self.owns_context_receipt(&stored.origin, &stored.materialized)
+            .then(|| stored.materialized.root().clone())
     }
 
     pub(crate) fn stage_compiler_context(
@@ -1020,7 +1032,10 @@ impl RecoveryGraphCandidate {
         let base = previous.map(|root| self.graph.context(root)).transpose()?;
         let mut materializer = Materializer::new(&self.graph);
         #[cfg(test)]
-        record_context_materialization(|work| work.attempted += 1);
+        record_context_materialization(|work| {
+            work.attempted += 1;
+            work.with_baseline += u64::from(base.is_some());
+        });
         let context =
             Arc::new(materializer.materialize_context(base.as_deref(), &context.snapshot())?);
         let packet = materializer.finish()?;
@@ -1403,6 +1418,8 @@ mod tests {
         assert_eq!(root, a_root);
         assert!(Arc::ptr_eq(again_a.exact(), captured_a.exact()));
         assert_eq!(graph.public_owners().count(), 4);
+        assert_eq!(graph.stored_context_baseline(&a), Some(a_root.clone()));
+        assert!(graph.stored_context_baseline(&new_a).is_none());
 
         let (_other_directory, other) = fixture();
         let ((other, copied, other_root), foreign) =
@@ -1411,13 +1428,36 @@ mod tests {
         assert_eq!(other_root, a_root);
         assert!(Arc::ptr_eq(copied.exact(), a.exact()));
         assert!(!other.store.shares_owner(&graph.store));
+        assert!(other.stored_context_baseline(&a).is_none());
 
         let independently_opened = Arc::new(RunRecoveryStore::open(graph.store.path()).unwrap());
         let reopened = load_domain_graph(independently_opened, RecoveryDomainId::Root).unwrap();
+        assert!(reopened.stored_context_baseline(&a).is_none());
         let ((_, _, reopened_root), reopening) =
             observe_context_materialization(|| publish_scoped_context(&reopened, &a, 5));
         assert_eq!((reopening.attempted, reopening.completed), (1, 1));
         assert_eq!(reopened_root, a_root);
+    }
+
+    #[test]
+    fn stored_context_reuse_refuses_replaced_database_before_admission() {
+        let (_directory, base) = fixture();
+        let (graph, stored, root) = publish_scoped_context(&base, &new_scoped_context(), 1);
+        assert_eq!(graph.stored_context_baseline(&stored), Some(root.clone()));
+        std::fs::rename(
+            graph.store.path(),
+            graph.store.path().with_extension("retained"),
+        )
+        .unwrap();
+        let _replacement = RunRecoveryStore::create(graph.store.path()).unwrap();
+        let (result, work) = observe_context_materialization(|| {
+            graph.stage_compiler_context(graph.store.path().parent().unwrap(), &stored, Some(&root))
+        });
+        assert!(
+            matches!(result, Err(crate::session::SessionError::RecoveryStore(error))
+            if error.kind == crate::session::recovery_store::StoreErrorKind::Integrity)
+        );
+        assert_eq!(work, ContextMaterializationWork::default());
     }
 
     #[test]

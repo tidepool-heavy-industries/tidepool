@@ -681,7 +681,7 @@ mod tests {
             context.artifact_view().capture_graph_selection(),
             before_graph
         );
-        assert_eq!(after.native_availability, before.native_availability);
+        assert_eq!(after.native_availability(), before.native_availability());
         assert_eq!(after.recorded_rows(), before.recorded_rows());
         assert_eq!(
             context.artifact_view().selected_native_groups(),
@@ -803,7 +803,7 @@ mod tests {
             matches!(error, CompileError::CompilerEvidence(error) if matches!(error.as_ref(), CertificationError::Mismatch("SOURCE dependency owner is outside admitted source scope")))
         );
         let after = context.snapshot();
-        assert_eq!(after.native_availability, before.native_availability);
+        assert_eq!(after.native_availability(), before.native_availability());
         assert_eq!(after.recorded_rows(), before.recorded_rows());
         assert_eq!(
             context.artifact_view().capture_graph_selection(),

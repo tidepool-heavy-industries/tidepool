@@ -1080,23 +1080,25 @@ fn context10_decodes_shared_publication_records_without_acquired_owners() {
         module: "Owner".into(),
     };
     let mut first = ExactContextSnapshot::empty();
-    first.roles.insert(
-        owner.clone(),
-        RecordedCompilerRow::Original {
-            interface: ArtifactId([1; 32]),
-            original: ArtifactId([2; 32]),
-            provenance: RecordedOriginalProvenance::Published(RecordedPublicationBirth {
-                source_revision: "recorded revision".into(),
-                original_input_identity: "recorded input".into(),
-                selection: crate::artifact_inventory::ExactArtifactSelection::from_snapshot(
-                    Arc::new(ExactSelectionSnapshot::default()),
-                ),
-                selection_sha256: [3; 32],
-                native_facts,
-            }),
-            native_choices: RecordedNativeChoices::Unissued,
-        },
-    );
+    edit_snapshot_native_maps(&mut first, |maps| {
+        maps.roles.insert(
+            owner.clone(),
+            RecordedCompilerRow::Original {
+                interface: ArtifactId([1; 32]),
+                original: ArtifactId([2; 32]),
+                provenance: RecordedOriginalProvenance::Published(RecordedPublicationBirth {
+                    source_revision: "recorded revision".into(),
+                    original_input_identity: "recorded input".into(),
+                    selection: crate::artifact_inventory::ExactArtifactSelection::from_snapshot(
+                        Arc::new(ExactSelectionSnapshot::default()),
+                    ),
+                    selection_sha256: [3; 32],
+                    native_facts,
+                }),
+                native_choices: RecordedNativeChoices::Unissued,
+            },
+        )
+    });
     let mut second = first.clone();
     second.producer = [4; 32];
     let mut writer = Materializer::new(&store);
@@ -1189,9 +1191,11 @@ fn recorded_publication_full_proof_changes_incremental_row_leaf() {
         "record equality includes complete encoded proof facts"
     );
     let mut first = ExactContextSnapshot::empty();
-    first.roles.insert(owner.clone(), first_row);
+    edit_snapshot_native_maps(&mut first, |maps| {
+        maps.roles.insert(owner.clone(), first_row)
+    });
     let mut second = first.clone();
-    second.roles.insert(owner, second_row);
+    edit_snapshot_native_maps(&mut second, |maps| maps.roles.insert(owner, second_row));
     let store = MemoryBlockstore::new();
     let mut writer = Materializer::new(&store);
     let base = writer.materialize_context(None, &first).unwrap();
@@ -1314,18 +1318,22 @@ fn native_offer_classes_round_trip_and_change_context_identity() {
             },
             body,
         };
-        snapshot.offers.insert(fact.identity().unwrap(), fact);
+        edit_snapshot_native_maps(&mut snapshot, |maps| {
+            maps.offers.insert(fact.identity().unwrap(), fact)
+        });
     }
     let mut reordered = snapshot.clone();
-    reordered.offers = snapshot
-        .offers
-        .values()
-        .rev()
-        .cloned()
-        .chain(snapshot.offers.values().cloned())
-        .map(|fact| (fact.identity().unwrap(), fact))
-        .collect();
-    assert_eq!(reordered.offers.len(), 3);
+    edit_snapshot_native_maps(&mut reordered, |maps| {
+        maps.offers = snapshot
+            .offers()
+            .values()
+            .rev()
+            .cloned()
+            .chain(snapshot.offers().values().cloned())
+            .map(|fact| (fact.identity().unwrap(), fact))
+            .collect();
+    });
+    assert_eq!(reordered.offers().len(), 3);
     let mut canonical = Materializer::new(&store);
     let reordered_receipt = canonical.materialize_context(None, &reordered).unwrap();
     install(&store, canonical.finish().unwrap());
@@ -1334,7 +1342,7 @@ fn native_offer_classes_round_trip_and_change_context_identity() {
     install(&store, materializer.finish().unwrap());
     assert_eq!(receipt.root(), reordered_receipt.root());
     let restored = hydrate_context(&store, receipt.root()).unwrap();
-    assert_eq!(restored.snapshot().offers, snapshot.offers);
+    assert_eq!(restored.snapshot().offers(), snapshot.offers());
     let offered_selections = restored
         .snapshot()
         .native_offers()
@@ -1360,12 +1368,12 @@ fn native_offer_classes_round_trip_and_change_context_identity() {
     );
     let mut changed = snapshot.clone();
     let full = changed
-        .offers
+        .offers()
         .iter()
         .find(|(_, fact)| matches!(fact.body, NativeOfferSnapshotBody::Full(_)))
         .map(|(key, _)| *key)
         .unwrap();
-    changed.offers.remove(&full);
+    edit_snapshot_native_maps(&mut changed, |maps| maps.offers.remove(&full));
     let mut materializer = Materializer::new(&store);
     let changed = materializer
         .materialize_context(Some(&restored), &changed)
@@ -1376,7 +1384,7 @@ fn native_offer_classes_round_trip_and_change_context_identity() {
         hydrate_context(&store, changed.root())
             .unwrap()
             .snapshot()
-            .offers
+            .offers()
             .len(),
         2
     );
@@ -1396,18 +1404,21 @@ fn recorded_original_choices_distinguish_empty_from_unissued_without_authority()
         native_choices,
     };
     let mut snapshot = ExactContextSnapshot::empty();
-    snapshot
-        .roles
-        .insert(owner.clone(), row(RecordedNativeChoices::Unissued));
+    edit_snapshot_native_maps(&mut snapshot, |maps| {
+        maps.roles
+            .insert(owner.clone(), row(RecordedNativeChoices::Unissued));
+    });
     let mut writer = Materializer::new(&store);
     let unissued = writer.materialize_context(None, &snapshot).unwrap();
     install(&store, writer.finish().unwrap());
-    snapshot.roles.insert(
-        owner.clone(),
-        row(RecordedNativeChoices::Issued {
-            groups: OrdMap::new(),
-        }),
-    );
+    edit_snapshot_native_maps(&mut snapshot, |maps| {
+        maps.roles.insert(
+            owner.clone(),
+            row(RecordedNativeChoices::Issued {
+                groups: OrdMap::new(),
+            }),
+        )
+    });
     let mut writer = Materializer::new(&store);
     let empty = writer
         .materialize_context(Some(&unissued), &snapshot)
@@ -1415,8 +1426,8 @@ fn recorded_original_choices_distinguish_empty_from_unissued_without_authority()
     let packet = writer.finish().unwrap();
     assert_eq!(
         packet.metrics().changed_entries,
-        1,
-        "native choices change only their owning row leaf"
+        0,
+        "the native owner already encoded the changed row"
     );
     install(&store, packet);
     assert_ne!(unissued.root(), empty.root());
@@ -1490,22 +1501,24 @@ fn availability_wire_snapshot(
         })
         .collect();
     let mut snapshot = ExactContextSnapshot::empty();
-    snapshot.offers.insert(offer_id, offer);
-    snapshot.native_availability.insert(
-        original,
-        NativeAvailabilitySnapshotFacts {
+    edit_snapshot_native_maps(&mut snapshot, |maps| maps.offers.insert(offer_id, offer));
+    edit_snapshot_native_maps(&mut snapshot, |maps| {
+        maps.native_availability.insert(
             original,
-            owner: tidepool_repr::execution_schema::CachedHomeOwner {
-                unit: "fixture".into(),
-                module: "AvailabilityWire".into(),
-                module_version: tidepool_repr::execution_schema::ModuleVersion([3; 32]),
-                skinny_iface_sha256: [4; 32],
-                product_sha256: [5; 32],
+            NativeAvailabilitySnapshotFacts {
+                original,
+                owner: tidepool_repr::execution_schema::CachedHomeOwner {
+                    unit: "fixture".into(),
+                    module: "AvailabilityWire".into(),
+                    module_version: tidepool_repr::execution_schema::ModuleVersion([3; 32]),
+                    skinny_iface_sha256: [4; 32],
+                    product_sha256: [5; 32],
+                },
+                mode,
+                contributions,
             },
-            mode,
-            contributions,
-        },
-    );
+        )
+    });
     snapshot
 }
 
@@ -1532,8 +1545,8 @@ fn normalized_availability_wire_preserves_modes_membership_and_unchanged_sharing
         install(&store, writer.finish().unwrap());
         let reopened = hydrate_context(&store, receipt.root()).unwrap();
         assert_eq!(
-            reopened.snapshot().native_availability,
-            snapshot.native_availability
+            reopened.snapshot().native_availability(),
+            snapshot.native_availability()
         );
         let mut writer = Materializer::new(&store);
         let same = writer
@@ -1556,19 +1569,21 @@ fn normalized_availability_wire_preserves_modes_membership_and_unchanged_sharing
 
     let subset = availability_wire_snapshot(NativeTransportMode::IssuedGroups, Some(nodes));
     let mut full = subset.clone();
-    full.native_availability
-        .get_mut(&ArtifactId([1; 32]))
-        .unwrap()
-        .mode = NativeTransportMode::Full;
+    edit_snapshot_native_maps(&mut full, |maps| {
+        maps.native_availability
+            .get_mut(&ArtifactId([1; 32]))
+            .unwrap()
+            .mode = NativeTransportMode::Full;
+    });
     let mut writer = Materializer::new(&store);
     let subset_row = NativeAvailabilityCodec::encode(
         &mut writer,
-        &subset.native_availability[&ArtifactId([1; 32])],
+        &subset.native_availability()[&ArtifactId([1; 32])],
     )
     .unwrap();
     let full_row = NativeAvailabilityCodec::encode(
         &mut writer,
-        &full.native_availability[&ArtifactId([1; 32])],
+        &full.native_availability()[&ArtifactId([1; 32])],
     )
     .unwrap();
     install(&store, writer.finish().unwrap());
@@ -1582,46 +1597,252 @@ fn normalized_availability_wire_preserves_modes_membership_and_unchanged_sharing
     );
 }
 
+// Malformed transport is constructed below the issued native-fact boundary.
+fn write_raw_native_context(
+    store: &MemoryBlockstore,
+    snapshot: &ExactContextSnapshot,
+    maps: &PublicationNativeMaps,
+) -> ContextRoot {
+    let mut writer = Materializer::new(store);
+    let valid = writer.materialize_context(None, snapshot).unwrap();
+    install(store, writer.finish().unwrap());
+    let mut descriptor: ContextDescriptor = read_value(store, valid.root().cid()).unwrap();
+    let mut writer = Materializer::new(store);
+    descriptor.roles = writer
+        .materialize_map_with::<_, _, CompilerRowCodec>(None, &maps.roles)
+        .unwrap()
+        .root;
+    descriptor.offers = writer
+        .materialize_map_with::<_, _, NativeOfferCodec>(None, &maps.offers)
+        .unwrap()
+        .root;
+    descriptor.native_availability = writer
+        .materialize_map_with::<_, _, NativeAvailabilityCodec>(None, &maps.native_availability)
+        .unwrap()
+        .root;
+    let root = ContextRoot(writer.materialize_value(&descriptor).unwrap());
+    install(store, writer.finish().unwrap());
+    root
+}
+
+#[test]
+fn context_adopts_native_maps_and_stages_newly_nested_descriptor() {
+    let store = MemoryBlockstore::new();
+    let mut initial = availability_wire_snapshot(NativeTransportMode::IssuedGroups, Some(vec![]));
+    let owner = ExactModuleIdentity {
+        unit: "fixture".into(),
+        module: "Initial".into(),
+    };
+    edit_snapshot_native_maps(&mut initial, |maps| {
+        maps.roles.insert(
+            owner.clone(),
+            RecordedCompilerRow::InterfaceOnly {
+                interface: ArtifactId([6; 32]),
+            },
+        );
+    });
+    let native_root = initial.native_fact_owner.commitment();
+    let mut writer = Materializer::new(&store);
+    let initial_root = writer
+        .materialize_context(None, &initial)
+        .unwrap()
+        .root()
+        .clone();
+    install(&store, writer.finish().unwrap());
+    assert!(
+        store.get(&native_root).unwrap().is_none(),
+        "a context stores map roots, not its native descriptor"
+    );
+    drop(initial);
+    let initial = hydrate_context(&store, &initial_root).unwrap();
+    let mut next = initial.snapshot().clone();
+    let birth = Arc::clone(&next.native_fact_owner);
+    edit_snapshot_native_maps(&mut next, |maps| {
+        maps.roles.insert(
+            owner.clone(),
+            RecordedCompilerRow::Original {
+                interface: ArtifactId([6; 32]),
+                original: ArtifactId([7; 32]),
+                provenance: RecordedOriginalProvenance::Published(RecordedPublicationBirth {
+                    source_revision: "revision".into(),
+                    original_input_identity: "input".into(),
+                    selection: crate::artifact_inventory::ExactArtifactSelection::from_snapshot(
+                        Arc::new(ExactSelectionSnapshot::default()),
+                    ),
+                    selection_sha256: [8; 32],
+                    native_facts: birth,
+                }),
+                native_choices: RecordedNativeChoices::Unissued,
+            },
+        );
+    });
+    let observation = crate::host_work::HostWorkObservation::new();
+    let mut writer = Materializer::new(&store);
+    let next_context = observation
+        .scope(|| writer.materialize_context(Some(&initial), &next))
+        .unwrap();
+    let packet = writer.finish().unwrap();
+    assert_eq!(
+        packet.metrics().changed_entries,
+        0,
+        "native rows are already encoded by their issuer"
+    );
+    assert_eq!(
+        observation
+            .snapshot()
+            .get(crate::host_work::HostWorkCounter::RecoveryNativeMapReceiptAdoption),
+        3
+    );
+    assert!(
+        packet.blocks.iter().any(|(cid, _)| *cid == native_root),
+        "new provenance must stage the formerly absent descriptor"
+    );
+    install(&store, packet);
+    let decoded = hydrate_context(&store, next_context.root()).unwrap();
+    assert_eq!(decoded.recorded_rows(), next.recorded_rows());
+    assert_eq!(decoded.snapshot().offers(), next.offers());
+    let cold_root = write_raw_native_context(&store, &next, &next.native_fact_owner.maps);
+    assert_eq!(
+        &cold_root,
+        next_context.root(),
+        "raw codec recomputation is canonical"
+    );
+    let mut writer = Materializer::new(&store);
+    writer.materialize_context(Some(&decoded), &next).unwrap();
+    assert_eq!(
+        writer.finish().unwrap().metrics(),
+        MaterializationMetrics::default()
+    );
+
+    // Issued source bytes are not destination presence: another store needs the whole frontier.
+    let other = MemoryBlockstore::new();
+    let mut writer = Materializer::new(&other);
+    let copied = writer.materialize_context(None, &next).unwrap();
+    install(&other, writer.finish().unwrap());
+    assert_eq!(copied.root(), next_context.root());
+    assert_eq!(
+        hydrate_context(&other, copied.root())
+            .unwrap()
+            .recorded_rows(),
+        next.recorded_rows()
+    );
+    struct Missing<'a>(&'a MemoryBlockstore, Cid);
+    impl Blockstore for Missing<'_> {
+        fn get(&self, cid: &Cid) -> anyhow::Result<Option<Vec<u8>>> {
+            if *cid == self.1 {
+                Ok(None)
+            } else {
+                self.0.get(cid)
+            }
+        }
+        fn put_keyed(&self, _: &Cid, _: &[u8]) -> anyhow::Result<()> {
+            unreachable!("cold reader cannot write")
+        }
+    }
+    assert!(
+        matches!(hydrate_context(&Missing(&other, native_root), copied.root()),
+        Err(SnapshotError::MissingBlock(cid)) if cid == native_root)
+    );
+    other.put_keyed(&native_root, &[0]).unwrap();
+    let mut writer = Materializer::new(&other);
+    assert!(
+        matches!(writer.materialize_context(None, &next), Err(SnapshotError::Integrity(cid)) if cid == native_root)
+    );
+    assert!(hydrate_context(&other, copied.root()).is_err());
+}
+
+#[test]
+fn context_hydration_refuses_noncanonical_native_map_layout() {
+    let store = MemoryBlockstore::new();
+    let mut snapshot = ExactContextSnapshot::empty();
+    let owner = ExactModuleIdentity {
+        unit: "fixture".into(),
+        module: "Layout".into(),
+    };
+    edit_snapshot_native_maps(&mut snapshot, |maps| {
+        maps.roles.insert(
+            owner.clone(),
+            RecordedCompilerRow::InterfaceOnly {
+                interface: ArtifactId([9; 32]),
+            },
+        )
+    });
+    let mut writer = Materializer::new(&store);
+    let valid = writer.materialize_context(None, &snapshot).unwrap();
+    install(&store, writer.finish().unwrap());
+    let mut descriptor: ContextDescriptor = read_value(&store, valid.root().cid()).unwrap();
+    let mut writer = Materializer::new(&store);
+    let leaf = CompilerRowCodec::encode(&mut writer, &snapshot.recorded_rows()[&owner]).unwrap();
+    let mut alternate: Hamt<_, Cid> = Hamt::new_with_config(
+        &writer,
+        Config {
+            min_data_depth: 1,
+            ..HAMT_CONFIG
+        },
+    );
+    alternate
+        .set(BytesKey(owner.encode_key().unwrap()), leaf)
+        .unwrap();
+    let alternate_root = SnapshotMapRoot(alternate.flush().unwrap());
+    assert_ne!(alternate_root, descriptor.roles);
+    drop(alternate);
+    install(&store, writer.finish().unwrap());
+    let decoded =
+        hydrate_map_with::<ExactModuleIdentity, RecordedCompilerRow, CompilerRowCodec, _>(
+            &store,
+            &alternate_root,
+        )
+        .unwrap();
+    assert_eq!(
+        decoded.facts(),
+        snapshot.recorded_rows(),
+        "alternate layout still decodes the same facts"
+    );
+    descriptor.roles = alternate_root;
+    let mut writer = Materializer::new(&store);
+    let changed = ContextRoot(writer.materialize_value(&descriptor).unwrap());
+    install(&store, writer.finish().unwrap());
+    assert!(
+        matches!(hydrate_context(&store, &changed), Err(SnapshotError::Malformed(message)) if message == "context native map roots are not canonical")
+    );
+    assert!(hydrate_context(&store, valid.root()).is_ok());
+}
+
 #[test]
 fn normalized_availability_hydration_refuses_broken_structural_references() {
     let store = MemoryBlockstore::new();
     for wrong_row_key in [false, true] {
-        let mut snapshot =
-            availability_wire_snapshot(NativeTransportMode::IssuedGroups, Some(vec![]));
+        let snapshot = availability_wire_snapshot(NativeTransportMode::IssuedGroups, Some(vec![]));
+        let mut maps = snapshot.native_fact_owner.maps.clone();
         if wrong_row_key {
-            let row = snapshot
+            let row = maps
                 .native_availability
                 .remove(&ArtifactId([1; 32]))
                 .unwrap();
-            snapshot
-                .native_availability
-                .insert(ArtifactId([99; 32]), row);
+            maps.native_availability.insert(ArtifactId([99; 32]), row);
         } else {
-            snapshot.offers.clear();
+            maps.offers.clear();
         }
-        let mut writer = Materializer::new(&store);
-        let receipt = writer.materialize_context(None, &snapshot).unwrap();
-        install(&store, writer.finish().unwrap());
+        let root = write_raw_native_context(&store, &snapshot, &maps);
         let expected = if wrong_row_key {
             "native availability key differs from original"
         } else {
             "native availability references a missing offer"
         };
-        assert!(matches!(hydrate_context(&store, receipt.root()),
+        assert!(matches!(hydrate_context(&store, &root),
             Err(SnapshotError::Malformed(message)) if message == expected));
     }
-    let mut snapshot = availability_wire_snapshot(NativeTransportMode::IssuedGroups, Some(vec![]));
-    let row = snapshot
+    let snapshot = availability_wire_snapshot(NativeTransportMode::IssuedGroups, Some(vec![]));
+    let mut maps = snapshot.native_fact_owner.maps.clone();
+    let row = maps
         .native_availability
         .get_mut(&ArtifactId([1; 32]))
         .unwrap();
     let fact = row.contributions.values().next().unwrap().clone();
     row.contributions = OrdMap::new();
     row.contributions.insert([99; 32], fact);
-    let mut writer = Materializer::new(&store);
-    let receipt = writer.materialize_context(None, &snapshot).unwrap();
-    install(&store, writer.finish().unwrap());
-    assert!(matches!(hydrate_context(&store, receipt.root()),
+    let root = write_raw_native_context(&store, &snapshot, &maps);
+    assert!(matches!(hydrate_context(&store, &root),
         Err(SnapshotError::Malformed(message)) if message == "native contribution key differs from fact identity"));
 
     let mut writer = Materializer::new(&store);
@@ -1790,19 +2011,21 @@ fn normalized_dependency_rows_reference_distinct_root_offer_issuers() {
         assert!(contribution.reachable.iter().any(|node| matches!(node,
             ArtifactBindingNode::Artifact(binding) if binding.artifact == hidden_entry.descriptor.id)));
         contributions.insert(contribution.identity().unwrap(), contribution);
-        snapshot.offers.insert(offer_id, facts);
+        edit_snapshot_native_maps(&mut snapshot, |maps| maps.offers.insert(offer_id, facts));
     }
     assert_eq!(observed, std::collections::BTreeSet::from([7, 9]));
     assert_eq!(contributions.len(), 2);
-    snapshot.native_availability.insert(
-        hidden_entry.descriptor.id,
-        NativeAvailabilitySnapshotFacts {
-            original: hidden_entry.descriptor.id,
-            owner: hidden.owner().clone(),
-            mode: NativeTransportMode::IssuedGroups,
-            contributions,
-        },
-    );
+    edit_snapshot_native_maps(&mut snapshot, |maps| {
+        maps.native_availability.insert(
+            hidden_entry.descriptor.id,
+            NativeAvailabilitySnapshotFacts {
+                original: hidden_entry.descriptor.id,
+                owner: hidden.owner().clone(),
+                mode: NativeTransportMode::IssuedGroups,
+                contributions,
+            },
+        )
+    });
     let store = MemoryBlockstore::new();
     let mut writer = Materializer::new(&store);
     let receipt = writer.materialize_context(None, &snapshot).unwrap();
@@ -1811,8 +2034,8 @@ fn normalized_dependency_rows_reference_distinct_root_offer_issuers() {
         hydrate_context(&store, receipt.root())
             .unwrap()
             .snapshot()
-            .native_availability,
-        snapshot.native_availability
+            .native_availability(),
+        snapshot.native_availability()
     );
 }
 
@@ -1820,7 +2043,7 @@ fn normalized_dependency_rows_reference_distinct_root_offer_issuers() {
 fn accumulating_availability_encodes_only_the_added_membership() {
     let store = MemoryBlockstore::new();
     let mut snapshot = availability_wire_snapshot(NativeTransportMode::IssuedGroups, None);
-    let offer = *snapshot.offers.keys().next().unwrap();
+    let offer = *snapshot.offers().keys().next().unwrap();
     let mut writer = Materializer::new(&store);
     let mut previous = writer.materialize_context(None, &snapshot).unwrap();
     install(&store, writer.finish().unwrap());
@@ -1836,12 +2059,19 @@ fn accumulating_availability_encodes_only_the_added_membership() {
                 })
                 .collect(),
         };
-        snapshot
-            .native_availability
-            .get_mut(&ArtifactId([1; 32]))
-            .unwrap()
-            .contributions
-            .insert(fact.identity().unwrap(), fact);
+        take_native_fact_work();
+        edit_snapshot_native_maps(&mut snapshot, |maps| {
+            maps.native_availability
+                .get_mut(&ArtifactId([1; 32]))
+                .unwrap()
+                .contributions
+                .insert(fact.identity().unwrap(), fact);
+        });
+        let owner_work = take_native_fact_work();
+        assert_eq!(
+            owner_work.changed_entries, 10,
+            "the native owner encodes only eight memberships, one contribution and one row"
+        );
         let mut writer = Materializer::new(&store);
         let next = writer
             .materialize_context(Some(&previous), &snapshot)
@@ -1849,16 +2079,22 @@ fn accumulating_availability_encodes_only_the_added_membership() {
         let packet = writer.finish().unwrap();
         assert_eq!(
             packet.metrics().changed_entries,
-            10,
-            "only eight new membership entries, one contribution and one row are encoded"
+            0,
+            "the context reuses the native owner's encoded membership delta"
+        );
+        assert!(owner_work.serialized_bytes < 8192, "{owner_work:?}");
+        assert!(
+            packet.metrics().serialized_bytes < 1024,
+            "{:?}",
+            packet.metrics()
         );
         install(&store, packet);
         assert_eq!(
             hydrate_context(&store, next.root())
                 .unwrap()
                 .snapshot()
-                .native_availability,
-            snapshot.native_availability
+                .native_availability(),
+            snapshot.native_availability()
         );
         previous = next;
     }
@@ -2480,7 +2716,7 @@ fn offer_reference_fixture() -> (
     NativeAvailabilitySnapshotFacts,
 ) {
     let snapshot = availability_wire_snapshot(NativeTransportMode::IssuedGroups, None);
-    let template = snapshot.offers.values().next().unwrap();
+    let template = snapshot.offers().values().next().unwrap();
     let offers = (0..4u8)
         .map(|index| {
             let mut offer = template.clone();
@@ -2492,7 +2728,7 @@ fn offer_reference_fixture() -> (
     (
         offers,
         snapshot
-            .native_availability
+            .native_availability()
             .values()
             .next()
             .unwrap()

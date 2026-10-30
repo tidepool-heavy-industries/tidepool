@@ -6337,7 +6337,7 @@ impl CompilerSourceSupport {
         snapshot: &crate::exact_context::ExactContextSnapshot,
     ) -> Result<Self, CompileError> {
         let mut projection = self.projection.clone();
-        projection.bind_snapshot_roles(&snapshot.roles)?;
+        projection.bind_snapshot_roles(snapshot.recorded_rows())?;
         let mut artifacts = self.artifacts.clone();
         artifacts.bind_selection_snapshot_baseline(snapshot.selection().clone())?;
         let mut draft = self.reopen();

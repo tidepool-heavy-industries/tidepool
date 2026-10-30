@@ -2568,6 +2568,15 @@ impl PublicationNativeFacts {
         ))
     }
 
+    /// The descriptor is the only frontier block not reachable from these
+    /// three map roots. A context stores the maps, whereas provenance stores
+    /// the descriptor too. Derive the baseline from the roots actually used.
+    fn map_blocks(&self) -> OrdMap<Cid, ReachableBlock> {
+        let mut blocks = self.receipt.frontier.blocks.clone();
+        blocks.remove(&self.receipt.root);
+        blocks
+    }
+
     pub(crate) fn commitment(&self) -> Cid {
         self.receipt.root
     }
@@ -2662,22 +2671,40 @@ impl PublicationNativeFacts {
 
 /// Exact compiler facts. Source-instance authority remains with the live
 /// declaration/transaction owner and is deliberately absent from this snapshot.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ExactContextSnapshot {
-    pub(crate) native_fact_owner: Option<Arc<PublicationNativeFacts>>,
+    pub(crate) native_fact_owner: Arc<PublicationNativeFacts>,
     pub(crate) producer: [u8; 32],
     pub(crate) selection: Arc<ExactSelectionSnapshot>,
-    pub(crate) roles: OrdMap<ExactModuleIdentity, RecordedCompilerRow>,
     pub(crate) lexical: ExactLexicalSnapshot,
     pub(crate) source_scope: ExactLexicalSnapshot,
-    pub(crate) offers: OrdMap<[u8; 32], NativeOfferSnapshotFacts>,
-    pub(crate) native_availability: OrdMap<ArtifactId, NativeAvailabilitySnapshotFacts>,
     pub(crate) native_components: NativeComponentRecords,
     pub(crate) native_closures: NativeAcquiredClosureRecords,
 }
+impl Default for ExactContextSnapshot {
+    fn default() -> Self {
+        Self {
+            native_fact_owner: PublicationNativeFacts::maintain(
+                None,
+                PublicationNativeMaps {
+                    roles: OrdMap::new(),
+                    offers: OrdMap::new(),
+                    native_availability: OrdMap::new(),
+                },
+            )
+            .expect("empty native facts are closed"),
+            producer: Default::default(),
+            selection: Default::default(),
+            lexical: Default::default(),
+            source_scope: Default::default(),
+            native_components: Default::default(),
+            native_closures: Default::default(),
+        }
+    }
+}
 impl ExactContextSnapshot {
     pub(crate) fn native_offers(&self) -> impl Iterator<Item = &NativeOfferSnapshotFacts> {
-        self.offers.values()
+        self.offers().values()
     }
     pub fn empty() -> Self {
         Self::default()
@@ -2725,11 +2752,32 @@ impl ExactContextSnapshot {
         self.selection.binding_dependencies()
     }
     pub(crate) fn recorded_rows(&self) -> &OrdMap<ExactModuleIdentity, RecordedCompilerRow> {
-        &self.roles
+        &self.native_fact_owner.roles
+    }
+    pub(crate) fn offers(&self) -> &OrdMap<[u8; 32], NativeOfferSnapshotFacts> {
+        &self.native_fact_owner.offers
+    }
+    pub(crate) fn native_availability(
+        &self,
+    ) -> &OrdMap<ArtifactId, NativeAvailabilitySnapshotFacts> {
+        &self.native_fact_owner.native_availability
     }
     pub fn lexical(&self) -> Vec<ExactLexicalNode> {
         self.lexical.to_vec()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn edit_snapshot_native_maps<T>(
+    snapshot: &mut ExactContextSnapshot,
+    edit: impl FnOnce(&mut PublicationNativeMaps) -> T,
+) -> T {
+    let mut maps = snapshot.native_fact_owner.maps.clone();
+    let result = edit(&mut maps);
+    snapshot.native_fact_owner =
+        PublicationNativeFacts::maintain(Some(&snapshot.native_fact_owner), maps)
+            .expect("fixture native facts remain closed");
+    result
 }
 
 /// Durable row facts never contain acquired input owners or source authority.
@@ -2966,6 +3014,39 @@ struct NativeFactReceipt {
     frontier: ReachableBlocks,
 }
 impl<BS: Blockstore> Materializer<'_, BS> {
+    /// The actual previous context supplies the destination-store baseline.
+    /// An issued frontier supplies bytes, not proof that another store has them.
+    /// Contexts reference map roots directly; provenance also needs its descriptor.
+    fn materialize_native_map_blocks(
+        &self,
+        facts: &PublicationNativeFacts,
+    ) -> Result<(), SnapshotError> {
+        let previous = self
+            .publication_native_base
+            .as_ref()
+            .map(|base| base.map_blocks())
+            .unwrap_or_default();
+        let next = facts.map_blocks();
+        for change in previous.diff(&next) {
+            if let DiffItem::Add(cid, block)
+            | DiffItem::Update {
+                new: (cid, block), ..
+            } = change
+            {
+                crate::host_work::record_host_work(
+                    crate::host_work::HostWorkCounter::RecoveryNativeMapBlockOffer,
+                    1,
+                );
+                crate::host_work::record_host_work(
+                    crate::host_work::HostWorkCounter::RecoveryNativeMapByteOffer,
+                    block.bytes.len() as u64,
+                );
+                self.put_keyed(cid, &block.bytes).map_err(storage_error)?;
+            }
+        }
+        Ok(())
+    }
+
     fn materialize_publication_native(
         &mut self,
         facts: &Arc<PublicationNativeFacts>,
@@ -2974,20 +3055,7 @@ impl<BS: Blockstore> Materializer<'_, BS> {
         if let Some((_, cid)) = self.publication_native.get(&key) {
             return Ok(*cid);
         }
-        let empty = OrdMap::new();
-        let previous = self
-            .publication_native_base
-            .as_ref()
-            .map_or(&empty, |base| &base.receipt.frontier.blocks);
-        for change in previous.diff(&facts.receipt.frontier.blocks) {
-            if let DiffItem::Add(cid, block)
-            | DiffItem::Update {
-                new: (cid, block), ..
-            } = change
-            {
-                self.put_keyed(cid, &block.bytes).map_err(storage_error)?;
-            }
-        }
+        self.materialize_native_map_blocks(facts)?;
         // A context references the three map roots directly, so its native-domain
         // descriptor itself need not have been present in the base store.
         let descriptor = facts
@@ -3110,15 +3178,19 @@ impl<BS: Blockstore> Materializer<'_, BS> {
         next: &ExactContextSnapshot,
     ) -> Result<DecodedContext, SnapshotError> {
         self.publication_native_base =
-            base.and_then(|base| base.snapshot.native_fact_owner.clone());
+            base.map(|base| Arc::clone(&base.snapshot.native_fact_owner));
         self.selection_base = base.map(|base| base.selection.clone());
         self.native_availability_base = base.map(|base| base.native_availability.clone());
         let selection =
             self.materialize_selection(base.map(|base| &base.selection), &next.selection)?;
-        let roles = self.materialize_map_with::<_, _, CompilerRowCodec>(
-            base.map(|base| &base.roles),
-            &next.roles,
-        )?;
+        self.materialize_native_map_blocks(&next.native_fact_owner)?;
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::RecoveryNativeMapReceiptAdoption,
+            3,
+        );
+        let roles = next.native_fact_owner.receipt.roles.clone();
+        let offers = next.native_fact_owner.receipt.offers.clone();
+        let native_availability = next.native_fact_owner.receipt.native_availability.clone();
         let lexical = self.materialize_map_with::<_, _, LexicalFactCodec>(
             base.map(|base| &base.lexical),
             &next.lexical.facts,
@@ -3126,14 +3198,6 @@ impl<BS: Blockstore> Materializer<'_, BS> {
         let source_scope = self.materialize_map_with::<_, _, LexicalFactCodec>(
             base.map(|base| &base.source_scope),
             &next.source_scope.facts,
-        )?;
-        let offers = self.materialize_map_with::<_, _, NativeOfferCodec>(
-            base.map(|base| &base.offers),
-            &next.offers,
-        )?;
-        let native_availability = self.materialize_map_with::<_, _, NativeAvailabilityCodec>(
-            base.map(|base| &base.native_availability),
-            &next.native_availability,
         )?;
         let native_components = self.materialize_map_with::<_, _, NativeComponentRecordCodec>(
             base.map(|base| &base.native_components),
@@ -3274,21 +3338,24 @@ fn hydrate_context_with<BS: Blockstore>(
         store,
         &descriptor.native_closures,
     )?;
-    let native_fact_owner = Some(PublicationNativeFacts::maintain(
+    let native_fact_owner = PublicationNativeFacts::maintain(
         None,
         PublicationNativeMaps {
             roles: roles.facts.clone(),
             offers: offers.facts.clone(),
             native_availability: native_availability.facts.clone(),
         },
-    )?);
+    )?;
+    if native_fact_owner.receipt.roles.root != roles.root
+        || native_fact_owner.receipt.offers.root != offers.root
+        || native_fact_owner.receipt.native_availability.root != native_availability.root
+    {
+        return Err(malformed("context native map roots are not canonical"));
+    }
     let snapshot = ExactContextSnapshot {
         native_fact_owner,
         producer: descriptor.producer,
         selection: selection.snapshot.clone(),
-        roles: roles.facts.clone(),
-        offers: offers.facts.clone(),
-        native_availability: native_availability.facts.clone(),
         native_components: native_components.facts.clone(),
         native_closures: native_closures.facts.clone(),
         lexical: ExactLexicalSnapshot {
@@ -3707,11 +3774,11 @@ mod projection_tests {
             }
         };
         let mut snapshot = ExactContextSnapshot::empty();
-        snapshot.offers.insert(key, before);
+        edit_snapshot_native_maps(&mut snapshot, |maps| maps.offers.insert(key, before));
         let mut writer = Materializer::new(&store);
         let base = writer.materialize_context(None, &snapshot).unwrap();
         install(writer.finish().unwrap());
-        snapshot.offers.insert(key, after);
+        edit_snapshot_native_maps(&mut snapshot, |maps| maps.offers.insert(key, after));
         let mut writer = Materializer::new(&store);
         let incremental = writer.materialize_context(Some(&base), &snapshot).unwrap();
         install(writer.finish().unwrap());
@@ -3720,7 +3787,7 @@ mod projection_tests {
         assert_ne!(incremental.root(), base.root());
         assert_eq!(incremental.root(), cold.root());
         let decoded = hydrate_context(&store, incremental.root()).unwrap();
-        assert_eq!(decoded.snapshot().offers, snapshot.offers);
+        assert_eq!(decoded.snapshot().offers(), snapshot.offers());
     }
 
     #[test]

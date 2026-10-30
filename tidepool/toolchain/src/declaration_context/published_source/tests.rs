@@ -507,15 +507,16 @@ fn check_publication_foreign_native_scopes(fixture: &CompiledPublicationFixture)
         held.artifact_view().select_issued(vec![root.descriptor.id], &foreign_selection)
             .unwrap_or_else(|error| panic!("{name} foreign DATA selection must authenticate before SOURCE refusal: {error:?}"));
         let mut snapshot = held.snapshot();
-        snapshot.native_fact_owner = None;
-        let crate::exact_context::RecordedCompilerRow::Original {
-            provenance: crate::exact_context::RecordedOriginalProvenance::Published(birth),
-            ..
-        } = snapshot.roles.get_mut(&root.descriptor.owner).unwrap()
-        else {
-            unreachable!()
-        };
-        birth.selection = foreign_selection;
+        crate::exact_context::edit_snapshot_native_maps(&mut snapshot, |maps| {
+            let crate::exact_context::RecordedCompilerRow::Original {
+                provenance: crate::exact_context::RecordedOriginalProvenance::Published(birth),
+                ..
+            } = maps.roles.get_mut(&root.descriptor.owner).unwrap()
+            else {
+                unreachable!()
+            };
+            birth.selection = foreign_selection;
+        });
         let mut writer = crate::exact_context::Materializer::new(&store);
         let mutated = writer.materialize_context(None, &snapshot).unwrap();
         for (cid, bytes) in writer.finish().unwrap().into_blocks() {
@@ -1379,7 +1380,7 @@ fn nested_publication_digest_cannot_change_recovered_source_or_native_selection(
         .finish()
         .unwrap();
     let snapshot = context.snapshot();
-    let birth = snapshot.roles[&root].publication().unwrap();
+    let birth = snapshot.recorded_rows()[&root].publication().unwrap();
     let original_nested_digest = birth.native_facts.roles[&helper]
         .publication()
         .unwrap()
@@ -1418,19 +1419,20 @@ fn nested_publication_digest_cannot_change_recovered_source_or_native_selection(
     // while all acquisitions, native permissions, lexical rows and source rows
     // remain those of the actual issuer. Rebuild content addressing honestly.
     let mut altered = recorded.snapshot().clone();
-    let outer = publication(altered.roles.get_mut(&root).unwrap());
-    let mut nested_rows = outer.native_facts.roles.clone();
-    publication(nested_rows.get_mut(&helper).unwrap()).selection_sha256[0] ^= 1;
-    outer.native_facts = PublicationNativeFacts::maintain(
-        None,
-        PublicationNativeMaps {
-            roles: nested_rows,
-            offers: outer.native_facts.offers.clone(),
-            native_availability: outer.native_facts.native_availability.clone(),
-        },
-    )
-    .unwrap();
-    altered.native_fact_owner = None;
+    crate::exact_context::edit_snapshot_native_maps(&mut altered, |maps| {
+        let outer = publication(maps.roles.get_mut(&root).unwrap());
+        let mut nested_rows = outer.native_facts.roles.clone();
+        publication(nested_rows.get_mut(&helper).unwrap()).selection_sha256[0] ^= 1;
+        outer.native_facts = PublicationNativeFacts::maintain(
+            None,
+            PublicationNativeMaps {
+                roles: nested_rows,
+                offers: outer.native_facts.offers.clone(),
+                native_availability: outer.native_facts.native_availability.clone(),
+            },
+        )
+        .unwrap();
+    });
     let unframed = encode(&altered);
     assert!(
         inventory
@@ -1444,9 +1446,9 @@ fn nested_publication_digest_cannot_change_recovered_source_or_native_selection(
     // the intermediate support is never presented as a finished context.
     let support = crate::artifact_inventory::CompilerSourceSupport::authenticate_recorded_rows(
         context.artifact_view().clone(),
-        &altered.roles,
-        &altered.offers,
-        &altered.native_availability,
+        altered.recorded_rows(),
+        altered.offers(),
+        altered.native_availability(),
         &mut offer_validation,
     )
     .unwrap();
@@ -1458,7 +1460,9 @@ fn nested_publication_digest_cannot_change_recovered_source_or_native_selection(
     let digest = unfinished
         .published_selection_sha256(&root, &facts)
         .unwrap();
-    publication(altered.roles.get_mut(&root).unwrap()).selection_sha256 = digest;
+    crate::exact_context::edit_snapshot_native_maps(&mut altered, |maps| {
+        publication(maps.roles.get_mut(&root).unwrap()).selection_sha256 = digest
+    });
     let reframed = encode(&altered);
     let restored = inventory
         .context_for_expected_snapshot(reframed.root(), &reframed)

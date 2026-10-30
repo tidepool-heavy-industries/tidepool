@@ -3040,7 +3040,10 @@ impl SessionLib {
                 .map_err(|error| recovery::graph_error(&state.path, error))?
                 .map(|node| node.context_root.clone())
         } else {
-            None
+            // The inherited initial context can already have committed
+            // representation custody without a declaration parent.
+            self.current_scoped_compiler_context_in(staged.scope)
+                .and_then(|context| state.graph.stored_context_baseline(&context))
         };
         let (graph, prepared_context) = state.graph.stage_compiler_context(
             root,

@@ -89,6 +89,11 @@ pub enum HostWorkCounter {
     RecoveryPendingBlockHit,
     /// Block reads delegated to the recovery store after the pending-map lookup.
     RecoveryStoredBlockRead,
+    /// Encoded native maps carried from their immutable issuing owner.
+    RecoveryNativeMapReceiptAdoption,
+    /// Native map frontier blocks and bytes offered to the destination store.
+    RecoveryNativeMapBlockOffer,
+    RecoveryNativeMapByteOffer,
     /// Diagnostic budget: distinct phase aggregates omitted after 256 keys.
     PhaseAggregateOverflow,
 }
@@ -165,6 +170,9 @@ impl HostWorkCounter {
         Self::FrontierIssuedScopeByte,
         Self::RecoveryPendingBlockHit,
         Self::RecoveryStoredBlockRead,
+        Self::RecoveryNativeMapReceiptAdoption,
+        Self::RecoveryNativeMapBlockOffer,
+        Self::RecoveryNativeMapByteOffer,
         Self::PhaseAggregateOverflow,
     ];
 }

@@ -281,6 +281,13 @@ ordered occurrence choices through the linked owner before returning usable code
 Decoded records grant no source claim, runtime instance or execution progress.
 Older context versions require regeneration and are refused before child hydration.
 
+A snapshot's one native-fact owner supplies its roles, offers, availability and
+encoded map receipts. Context materialization transfers their verified map-root
+frontier instead of encoding those maps again. Destination presence comes only
+from the actual previous context receipt; the owner's top descriptor is not
+stored by a context unless reachable as nested provenance. Cold reconstruction
+must reproduce the recorded native map roots before supplying a later baseline.
+
 Compiler transport combines authenticated body availability while retaining each
 offer's exact issued graph. Equal payload IDs and ordinals can belong to distinct
 issuance scopes; transport neither selects nor collapses those bindings. Full

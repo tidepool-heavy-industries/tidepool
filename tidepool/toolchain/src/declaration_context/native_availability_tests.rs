@@ -124,9 +124,9 @@ fn restore_fixture_support_in_view(
     let artifacts = view.retain_custody(issued.artifact_view())?;
     let recovered = crate::artifact_inventory::CompilerSourceSupport::authenticate_recorded_rows(
         artifacts,
-        &snapshot.roles,
-        &snapshot.offers,
-        &snapshot.native_availability,
+        snapshot.recorded_rows(),
+        snapshot.offers(),
+        snapshot.native_availability(),
         &mut offer_validation,
     )?;
     assert!(
@@ -9757,7 +9757,10 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
             .context_for_expected_snapshot(receipt.root(), &receipt)
             .unwrap();
         assert!(restored.artifact_view().selected_native_groups().is_empty());
-        assert_eq!(restored.snapshot().roles, snapshot.roles);
+        assert_eq!(
+            restored.snapshot().recorded_rows(),
+            snapshot.recorded_rows()
+        );
         assert!(restored
             .compiler_input_roles()
             .iter()
@@ -9769,8 +9772,8 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
             snapshot.selection().as_ref()
         );
         assert_eq!(
-            restored.snapshot().native_availability,
-            snapshot.native_availability
+            restored.snapshot().native_availability(),
+            snapshot.native_availability()
         );
         assert_eq!(
             recorded_native_choices(&restored.snapshot()),
@@ -12521,9 +12524,9 @@ fn candidate_custody_preserves_issued_availability_without_selecting_execution()
     let mismatched_issuer =
         crate::artifact_inventory::CompilerSourceSupport::authenticate_recorded_rows(
             context.artifact_view().clone(),
-            &snapshot.roles,
-            &snapshot.offers,
-            &snapshot.native_availability,
+            snapshot.recorded_rows(),
+            snapshot.offers(),
+            snapshot.native_availability(),
             &mut offer_validation,
         );
     assert!(matches!(&mismatched_issuer, Err(CompileError::ExtractFailed(detail))
@@ -13381,9 +13384,10 @@ fn recovery_interface_projection_preserves_native_availability_modes() {
             after.graph_selection().unwrap(),
             before.graph_selection().unwrap()
         );
-        assert_eq!(after.roles, before.roles);
+        assert_eq!(after.recorded_rows(), before.recorded_rows());
         assert_eq!(
-            after.offers, before.offers,
+            after.offers(),
+            before.offers(),
             "interface inspection cannot issue native availability"
         );
         assert_eq!(after.lexical, before.lexical);
@@ -13616,8 +13620,8 @@ fn retained_template_capture_preserves_normalized_input_modes_with_broader_proof
                 "equal template evidence cannot erase different recorded compiler support"
             );
             assert_ne!(
-                exported.snapshot().native_availability,
-                prior_context.snapshot().native_availability
+                exported.snapshot().native_availability(),
+                prior_context.snapshot().native_availability()
             );
         }
         previous = Some((evidence.clone(), exported.clone()));
@@ -13697,18 +13701,19 @@ fn retained_template_capture_preserves_normalized_input_modes_with_broader_proof
             .context_for_expected_snapshot(committed.root(), &acquired)
             .unwrap();
         assert_eq!(
-            reopened.snapshot().native_availability,
-            snapshot.native_availability
+            reopened.snapshot().native_availability(),
+            snapshot.native_availability()
         );
         if ordinals == fixture.own_ordinals {
             // The real writer/acquired-root boundary can retain a narrower
             // grant with exactly the same payloads, proofs, roles and demand.
             let mut limited = snapshot.clone();
-            limited
-                .native_availability
-                .get_mut(&entry.descriptor.id)
-                .unwrap()
-                .mode = NativeTransportMode::IssuedGroups;
+            crate::exact_context::edit_snapshot_native_maps(&mut limited, |maps| {
+                maps.native_availability
+                    .get_mut(&entry.descriptor.id)
+                    .unwrap()
+                    .mode = NativeTransportMode::IssuedGroups;
+            });
             let mut writer = Materializer::new(&store);
             let limited_root = writer.materialize_context(None, &limited).unwrap();
             for (cid, bytes) in writer.finish().unwrap().into_blocks() {
@@ -13722,10 +13727,13 @@ fn retained_template_capture_preserves_normalized_input_modes_with_broader_proof
                 limited_context.snapshot().selection,
                 reopened.snapshot().selection
             );
-            assert_eq!(limited_context.snapshot().roles, reopened.snapshot().roles);
             assert_eq!(
-                limited_context.snapshot().offers,
-                reopened.snapshot().offers
+                limited_context.snapshot().recorded_rows(),
+                reopened.snapshot().recorded_rows()
+            );
+            assert_eq!(
+                limited_context.snapshot().offers(),
+                reopened.snapshot().offers()
             );
             assert_eq!(
                 recorded_native_choices(&limited_context.snapshot()),
@@ -13746,11 +13754,12 @@ fn retained_template_capture_preserves_normalized_input_modes_with_broader_proof
         }
         if ordinals != fixture.own_ordinals {
             let mut widened = snapshot.clone();
-            widened
-                .native_availability
-                .get_mut(&entry.descriptor.id)
-                .unwrap()
-                .mode = NativeTransportMode::Full;
+            crate::exact_context::edit_snapshot_native_maps(&mut widened, |maps| {
+                maps.native_availability
+                    .get_mut(&entry.descriptor.id)
+                    .unwrap()
+                    .mode = NativeTransportMode::Full;
+            });
             let mut writer = Materializer::new(&store);
             let substituted = writer.materialize_context(None, &widened).unwrap();
             for (cid, bytes) in writer.finish().unwrap().into_blocks() {

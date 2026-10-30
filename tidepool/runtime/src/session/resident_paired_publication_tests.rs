@@ -496,12 +496,35 @@ fn initial_family_publication(start: FamilyPublicationStart) {
     }
     let before_execution = resident.public_visibility_snapshot_in(public).unwrap();
     let execution = begin_execution(&mut resident, &public_source, &owner);
-    let original = execute_cell(
-        &mut resident,
-        &public_source,
-        &recipe,
-        &execution,
-        "answer :: Int\nanswer = 42",
+    let initial_graph = crate::session::recovery_test_fixture::graph(resident.state.lib());
+    let initial_context = resident
+        .state
+        .lib()
+        .current_scoped_compiler_context_in(public)
+        .unwrap();
+    assert!(initial_graph
+        .stored_context_baseline(&initial_context)
+        .is_some());
+    assert_eq!(resident.state.lib().scope_tip(public), Generation(0));
+    let (original, first_work) = recovery::observe_context_materialization(|| {
+        execute_cell(
+            &mut resident,
+            &public_source,
+            &recipe,
+            &execution,
+            "answer :: Int\nanswer = 42",
+        )
+    });
+    assert_eq!(first_work.attempted, 1, "{first_work:?}");
+    assert_eq!(
+        first_work.with_baseline, 1,
+        "first declaration uses inherited stored context"
+    );
+    let authored_graph = crate::session::recovery_test_fixture::graph(resident.state.lib());
+    assert_eq!(
+        authored_graph.node(original).unwrap().unwrap().parent,
+        None,
+        "representation reuse does not create a declaration parent"
     );
     let authored = resident
         .state
@@ -603,6 +626,55 @@ fn initial_family_publication(start: FamilyPublicationStart) {
             );
         }
     }
+    let bootstrap = resident
+        .begin_durable_public_bootstrap(owner.clone(), public)
+        .unwrap();
+    let (_, unchanged) = recovery::observe_context_materialization(|| {
+        resident
+            .state
+            .publish_durable_public_bootstrap(bootstrap)
+            .unwrap()
+    });
+    assert_eq!(unchanged, recovery::ContextMaterializationWork::default());
+    let execution = begin_execution(&mut resident, &public_source, &owner);
+    let (changed, changed_work) = recovery::observe_context_materialization(|| {
+        execute_cell(
+            &mut resident,
+            &public_source,
+            &recipe,
+            &execution,
+            "nextAnswer :: Int\nnextAnswer = answer + 1",
+        )
+    });
+    assert_eq!(changed_work.attempted, 1, "{changed_work:?}");
+    assert_eq!(changed_work.with_baseline, 1);
+    let intent = resident.freeze_private_execution(&execution).unwrap();
+    let publication = certify_declarations(&mut resident, &public_source, owner.clone(), intent);
+    assert!(matches!(
+        resident
+            .attempt_public_manifest(publication.stage().unwrap(), &PublicationDecision::new())
+            .map(crate::session::settled_manifest_attempt)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    let graph = crate::session::recovery_test_fixture::graph(resident.state.lib());
+    assert!(graph.node(changed).unwrap().unwrap().parent.is_some());
+    let surface = graph.surface(&owner).unwrap().unwrap();
+    let root = surface.context_root.as_ref().unwrap();
+    let expected = graph.context(root).unwrap();
+    // Reopen through a new store owner, with no resident graph/decoded receipts.
+    let cold_store = super::recovery_store::RunRecoveryStore::open(recovery.store.path()).unwrap();
+    let actual = tidepool_toolchain::exact_context::hydrate_context(&cold_store, root).unwrap();
+    assert_eq!(actual.root(), expected.root());
+    assert_eq!(
+        actual.snapshot().producer_sha256(),
+        expected.snapshot().producer_sha256()
+    );
+    assert_eq!(
+        actual.snapshot().graph_selection().unwrap(),
+        expected.snapshot().graph_selection().unwrap()
+    );
+    assert_eq!(actual.snapshot().lexical(), expected.snapshot().lexical());
 }
 
 #[test]
