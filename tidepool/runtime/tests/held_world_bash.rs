@@ -186,7 +186,7 @@ fn bash_controls(shadow_provider: bool) {
                             &binder.name,
                             compiled.code(),
                             binder,
-                            reservation.generation(),
+                            reservation.value_generation().unwrap(),
                             report,
                         )
                         .unwrap();
