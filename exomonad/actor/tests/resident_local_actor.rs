@@ -288,13 +288,15 @@ async fn supply_command_until_started(
                         backend.clone();
                     request.supply(Ok(backend));
                 }
-                Some(LocalResidentDeployment::WatchChanged { notification }) => {
-                    assert_eq!(notification.owner, owner);
-                    assert_eq!(notification.current, exomonad_actor::WatchStateProjection::Ready);
-                }
-                Some(LocalResidentDeployment::SettlementChanged { notification }) => {
-                    assert_command_settlement(&notification, owner, &backend);
-                }
+                Some(LocalResidentDeployment::ModelNotice(delivery)) => match delivery.notice() {
+                    exomonad_actor::ModelNotice::Watch(notification) => {
+                        assert_eq!(notification.owner, owner);
+                        assert_eq!(notification.current, exomonad_actor::WatchStateProjection::Ready);
+                    }
+                    exomonad_actor::ModelNotice::Settlement(notification) => {
+                        assert_command_settlement(notification, owner, &backend);
+                    }
+                },
                 Some(other) => panic!("unexpected deployment while awaiting command start: {}", other.kind()),
                 None => panic!("resident forest closed before starting the command"),
             }
@@ -970,12 +972,14 @@ impl ConcurrentResident {
                         > = supplied.clone();
                         request.supply(Ok(backend));
                     }
-                    LocalResidentDeployment::WatchChanged { notification } => {
-                        assert_eq!(notification.owner, owner);
-                    }
-                    LocalResidentDeployment::SettlementChanged { notification } => {
-                        assert_command_settlement(&notification, owner, &supplied);
-                    }
+                    LocalResidentDeployment::ModelNotice(delivery) => match delivery.notice() {
+                        exomonad_actor::ModelNotice::Watch(notification) => {
+                            assert_eq!(notification.owner, owner)
+                        }
+                        exomonad_actor::ModelNotice::Settlement(notification) => {
+                            assert_command_settlement(notification, owner, &supplied)
+                        }
+                    },
                     LocalResidentDeployment::Retired { actor: retired, .. } => {
                         assert_eq!(retired, owner);
                         break;
@@ -2084,16 +2088,18 @@ async fn resident_await_watch_case(case: WatchCase) {
             .await
             .expect("actor retirement is published")
         {
-            LocalResidentDeployment::WatchChanged { notification } => {
-                assert_eq!(notification.owner, actor.identity());
-                assert_eq!(
-                    notification.current,
-                    exomonad_actor::WatchStateProjection::Ready
-                );
-            }
-            LocalResidentDeployment::SettlementChanged { notification } => {
-                assert_command_settlement(&notification, actor.identity(), &command_backend);
-            }
+            LocalResidentDeployment::ModelNotice(delivery) => match delivery.notice() {
+                exomonad_actor::ModelNotice::Watch(notification) => {
+                    assert_eq!(notification.owner, actor.identity());
+                    assert_eq!(
+                        notification.current,
+                        exomonad_actor::WatchStateProjection::Ready
+                    );
+                }
+                exomonad_actor::ModelNotice::Settlement(notification) => {
+                    assert_command_settlement(notification, actor.identity(), &command_backend);
+                }
+            },
             LocalResidentDeployment::Retired { actor: retired, .. } => {
                 assert_eq!(retired, actor.identity());
                 break;
