@@ -1794,10 +1794,18 @@ impl SupportDraft {
     /// native facts. Selected rows already contain the final exact acquisitions;
     /// their recorded projection is synchronized by close, not used here.
     fn retain_normalized_availability(
-        mut self,
+        self,
         incoming: &crate::declaration_context::RequestNativeAvailability,
     ) -> Result<Self, CompileError> {
-        match self.native_availability.merge(incoming)? {
+        let merged = self.native_availability.merge(incoming)?;
+        self.with_normalized_availability(merged)
+    }
+
+    fn with_normalized_availability(
+        mut self,
+        merged: crate::declaration_context::NativeAvailabilityMerge,
+    ) -> Result<Self, CompileError> {
+        match merged {
             // An equal row transfers no additional custody.
             crate::declaration_context::NativeAvailabilityMerge::Unchanged(_) => Ok(self),
             crate::declaration_context::NativeAvailabilityMerge::Changed(rows) => {
@@ -5520,6 +5528,18 @@ impl CompilerSourceSupport {
         &self,
     ) -> &crate::declaration_context::RequestNativeAvailability {
         &self.native_availability
+    }
+
+    pub(crate) fn retain_normalized_availability(
+        &self,
+        incoming: &crate::declaration_context::RequestNativeAvailability,
+    ) -> Result<Self, CompileError> {
+        match self.native_availability.merge(incoming)? {
+            crate::declaration_context::NativeAvailabilityMerge::Unchanged(_) => Ok(self.clone()),
+            changed @ crate::declaration_context::NativeAvailabilityMerge::Changed(_) => {
+                self.reopen().with_normalized_availability(changed)?.close()
+            }
+        }
     }
 
     fn restore_native_code_records(
@@ -9899,10 +9919,7 @@ mod tests {
                 &mut timing,
             )?
             .close()?;
-            let result = intermediate
-                .reopen()
-                .retain_normalized_availability(right.native_availability())?
-                .close();
+            let result = intermediate.retain_normalized_availability(right.native_availability());
             timing.finish(result.is_ok());
             result
         }
