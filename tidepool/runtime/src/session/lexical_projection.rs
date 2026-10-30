@@ -122,14 +122,13 @@ impl CapturedDeclarationBasis {
         lib: &SessionLib,
         scope: tidepool_codegen::scope::ScopeId,
     ) -> Result<Self, SessionError> {
+        let context = lib.current_exact_context_in(scope);
         let kind = match super::paired_publication::tip(lib, lib.scope_tip(scope))? {
             Some(tip) => CapturedDeclarationBasisKind::Declared {
-                context: tip.context.clone(),
                 tip,
+                context: context.ok_or(SessionError::StaleStagedDeclaration)?,
             },
-            None => CapturedDeclarationBasisKind::Initial {
-                context: lib.current_exact_context_in(scope),
-            },
+            None => CapturedDeclarationBasisKind::Initial { context },
         };
         Ok(Self { kind })
     }
@@ -179,8 +178,9 @@ impl CapturedDeclarationBasis {
                 inspect_family_closure(context.as_ref(), includes, settlement)?,
             ),
             CapturedDeclarationBasisKind::Declared { tip, context } => {
-                // A live public context can have acquired interfaces since its
-                // declaration receipt. That receipt certifies only its own context.
+                // A scope can acquire interfaces after its declaration receipt,
+                // including source selections inherited at private birth. The
+                // receipt certifies only its own context.
                 let families = if context.same_authenticated_context(&tip.context) {
                     tip.families.clone()
                 } else {
