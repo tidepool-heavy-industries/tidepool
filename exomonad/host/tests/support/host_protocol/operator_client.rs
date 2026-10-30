@@ -107,10 +107,34 @@ impl Operator {
             )
             .append_pair("after", &(sequence - 1).to_string())
             .append_pair("limit", "1");
+        // The delivered host uses browser sessions, independently of Harness's
+        // optional bearer API. Obtain the opaque cookie through public login.
+        let origin = format!("http://{}", self.browser_address);
+        let login = self
+            .browser
+            .post(format!("{origin}/api/session"))
+            .header(reqwest::header::ORIGIN, &origin)
+            .json(&json!({"secret":secret.trim()}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .expect("public browser login issues a session cookie")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
         let page: Value = self
             .browser
             .get(url)
-            .bearer_auth(secret)
+            .header(reqwest::header::ORIGIN, &origin)
+            .header(reqwest::header::COOKIE, cookie)
             .send()
             .await
             .unwrap()
