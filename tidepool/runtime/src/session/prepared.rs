@@ -757,11 +757,20 @@ enum NativeProgramCode {
 impl std::fmt::Debug for NativeProgramCode {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Dependency { code } => formatter
-                .debug_struct("Dependency")
-                .field("code", &code.code().id())
-                .field("member", &code.code().member())
-                .finish(),
+            Self::Dependency { code } => {
+                let home = match code.code().body() {
+                    tidepool_repr::native_code::NativeCodeBody::Home(home) => {
+                        Some((home.owner(), home.original_ordinal(), home.binders()))
+                    }
+                    tidepool_repr::native_code::NativeCodeBody::Package(_) => None,
+                };
+                formatter
+                    .debug_struct("Dependency")
+                    .field("code", &code.code().id())
+                    .field("member", &code.code().member())
+                    .field("home", &home)
+                    .finish()
+            }
             Self::Invocation { _target: target } => formatter
                 .debug_struct("Invocation")
                 .field("closure", target.closure().identity())

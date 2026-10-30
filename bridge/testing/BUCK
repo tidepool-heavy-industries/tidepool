@@ -176,6 +176,7 @@ filegroup(
         "exomonad/actor/src/resident_actor/green_runtime_expression_reverse.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f677265656e5f72756e74696d655f65787072657373696f6e5f726576657273652e6873",
         "exomonad/actor/src/resident_actor/green_runtime_expression_single.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f677265656e5f72756e74696d655f65787072657373696f6e5f73696e676c652e6873",
         "exomonad/actor/src/resident_actor/green_runtime_failure.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f677265656e5f72756e74696d655f6661696c7572652e6873",
+        "exomonad/actor/src/resident_actor/green_runtime_open_close.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f677265656e5f72756e74696d655f6f70656e5f636c6f73652e6873",
         "exomonad/actor/src/resident_actor/green_runtime_parent_cancel.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f677265656e5f72756e74696d655f706172656e745f63616e63656c2e6873",
         "exomonad/actor/src/resident_actor/green_runtime_reverse.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f677265656e5f72756e74696d655f726576657273652e6873",
         "exomonad/actor/src/resident_actor/green_runtime_setup.hs": "//exomonad/actor:haskell_test_fixture_7372632f7265736964656e745f6163746f722f677265656e5f72756e74696d655f73657475702e6873",

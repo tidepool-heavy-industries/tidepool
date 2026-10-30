@@ -59,6 +59,7 @@
     "exomonad/actor/src/resident_actor/green_runtime_expression_reverse.hs",
     "exomonad/actor/src/resident_actor/green_runtime_expression_single.hs",
     "exomonad/actor/src/resident_actor/green_runtime_failure.hs",
+    "exomonad/actor/src/resident_actor/green_runtime_open_close.hs",
     "exomonad/actor/src/resident_actor/green_runtime_parent_cancel.hs",
     "exomonad/actor/src/resident_actor/green_runtime_reverse.hs",
     "exomonad/actor/src/resident_actor/green_runtime_setup.hs",

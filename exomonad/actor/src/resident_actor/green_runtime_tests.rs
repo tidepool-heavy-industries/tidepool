@@ -413,6 +413,25 @@ async fn compiled_green_parent_cancellation_releases_both_pending_native_forms()
 }
 
 #[tokio::test]
+async fn compiled_form_open_and_close_preserve_non_json_static_replies() {
+    let fixture = Fixture::new(750, Scenario::Single).await;
+    let actor = fixture.parent().await;
+    assert_true(
+        fixture
+            .execute(&actor, include_str!("green_runtime_open_close.hs"), None)
+            .await,
+    );
+    assert!(fixture.host.state.lock().awaited.is_empty());
+    assert!(fixture.host.state.lock().committed.is_empty());
+    assert_eq!(
+        fixture.host.state.lock().closed,
+        BTreeSet::from(["non-json".to_string()])
+    );
+    fixture.assert_live_leases_released();
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn compiled_single_form_uses_original_non_green_frontier() {
     let fixture = Fixture::new(748, Scenario::Single).await;
     let actor = fixture.parent().await;

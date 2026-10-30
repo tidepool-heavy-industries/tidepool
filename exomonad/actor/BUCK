@@ -427,6 +427,7 @@ rust_filegroup(
         "src/resident_actor/green_runtime_expression_reverse.hs": "exomonad/actor/src/resident_actor/green_runtime_expression_reverse.hs",
         "src/resident_actor/green_runtime_expression_single.hs": "exomonad/actor/src/resident_actor/green_runtime_expression_single.hs",
         "src/resident_actor/green_runtime_failure.hs": "exomonad/actor/src/resident_actor/green_runtime_failure.hs",
+        "src/resident_actor/green_runtime_open_close.hs": "exomonad/actor/src/resident_actor/green_runtime_open_close.hs",
         "src/resident_actor/green_runtime_parent_cancel.hs": "exomonad/actor/src/resident_actor/green_runtime_parent_cancel.hs",
         "src/resident_actor/green_runtime_reverse.hs": "exomonad/actor/src/resident_actor/green_runtime_reverse.hs",
         "src/resident_actor/green_runtime_setup.hs": "exomonad/actor/src/resident_actor/green_runtime_setup.hs",
@@ -2201,6 +2202,7 @@ filegroup(
         "exomonad/actor/src/resident_actor/green_runtime_expression_reverse.hs": "src/resident_actor/green_runtime_expression_reverse.hs",
         "exomonad/actor/src/resident_actor/green_runtime_expression_single.hs": "src/resident_actor/green_runtime_expression_single.hs",
         "exomonad/actor/src/resident_actor/green_runtime_failure.hs": "src/resident_actor/green_runtime_failure.hs",
+        "exomonad/actor/src/resident_actor/green_runtime_open_close.hs": "src/resident_actor/green_runtime_open_close.hs",
         "exomonad/actor/src/resident_actor/green_runtime_parent_cancel.hs": "src/resident_actor/green_runtime_parent_cancel.hs",
         "exomonad/actor/src/resident_actor/green_runtime_reverse.hs": "src/resident_actor/green_runtime_reverse.hs",
         "exomonad/actor/src/resident_actor/green_runtime_setup.hs": "src/resident_actor/green_runtime_setup.hs",
@@ -2633,6 +2635,13 @@ export_file(
     name = "haskell_test_fixture_7372632f7265736964656e745f6163746f722f677265656e5f72756e74696d655f6661696c7572652e6873",
     src = "src/resident_actor/green_runtime_failure.hs",
     out = "green_runtime_failure.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f7265736964656e745f6163746f722f677265656e5f72756e74696d655f6f70656e5f636c6f73652e6873",
+    src = "src/resident_actor/green_runtime_open_close.hs",
+    out = "green_runtime_open_close.hs",
     visibility = ["PUBLIC"],
 )
 
