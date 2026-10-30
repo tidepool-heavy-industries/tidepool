@@ -35359,6 +35359,7 @@ let execution = Arc::new(execution);
     #[tokio::test]
     async fn green_callback_uses_issued_parent_item_after_parent_return() {
         with_test_compiler_owner(|preparation_client| async move {
+            let mut callback_ran_before_cleanup = false;
             for cleanup_before_child in [false, true] {
             let (session, context, mut source, _root) = host_mount_fixture_with_effects(
                 |_| {},
@@ -35370,6 +35371,7 @@ let execution = Arc::new(execution);
                 .extend_text("Tidepool.Duration (milliseconds)");
             let machines = Arc::new(ActorMachineRegistry::new());
             machines.insert_idle(context.placement.session, Box::new(session));
+            let public_context = context.clone();
             let workbench = ResidentActorWorkbench::new(
                 machines,
                 source.bind_preparation(preparation_client.clone()),
@@ -35426,6 +35428,7 @@ let execution = Arc::new(execution);
                 .unwrap();
             assert!(matches!(parent, ResidentOutcome::Completed { .. }));
             if cleanup_before_child {
+                assert!(callback_ran_before_cleanup);
                 assert!(matches!(
                     workbench
                         .settle_item(context.clone(), *fragment, parent)
@@ -35435,7 +35438,7 @@ let execution = Arc::new(execution);
                 ));
                 drop(_dependencies);
                 workbench.publish_completed_cell_for_test(context.clone()).await.unwrap();
-                workbench.access.with_machine(context, move |session, _, _| {
+                workbench.access.with_machine(public_context, move |session, _, _| {
                     let before = session.parked_holes().into_iter().map(str::to_owned).collect::<Vec<_>>();
                     let error = session.run_scoped_child_entry(callback, 73, RealmId::fresh(), &mut |_| {})
                         .expect_err("terminal private cleanup must refuse the retained callback");
@@ -35480,6 +35483,7 @@ let execution = Arc::new(execution);
                     ..
                 })
             ));
+            callback_ran_before_cleanup = true;
             runner
                 .close_realm(context.clone(), body_realm)
                 .await
