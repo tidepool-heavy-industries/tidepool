@@ -3044,12 +3044,14 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
             runScope (pure ()) $ \compiler -> do
               reference <- scopedEnsureWorld compiler
                 (ExactInputsRequest (worldInputsIdentity facts) (CompleteExactInputs packetPath)) >>= requireReady
-              (outcome,diagnostics) <- captureDiagnostics $ try $ do
-                let expressionRecipe = WorldCellRecipe "(1 :: Int)" operandTemplate []
-                expressionArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity facts)
-                  reference expressionRecipe operand (rootB </> (label ++ "-expression.cbor")))]
-                _ <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest expressionArgs) >=> finishCompletion)
-                  runBoundWorldCellPlan
+              -- Parser planning correlates the operand seal without granting
+              -- its module to a compiler consumer, even on a warm World.
+              let expressionRecipe = WorldCellRecipe "(1 :: Int)" operandTemplate []
+              expressionArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity facts)
+                reference expressionRecipe operand (rootB </> (label ++ "-expression.cbor")))]
+              _ <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest expressionArgs) >=> finishCompletion)
+                runBoundWorldCellPlan
+              (outcome,diagnostics) <- captureDiagnostics $ try $
                 compileDeclaration compiler facts reference rootB operandTemplate operand label 151
                   "operandProbe = (1 :: Int)"
               case (accepted,outcome) of
@@ -3057,10 +3059,10 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 (True,Left failure) -> hPutStrLn stderr diagnostics >> fail (label ++ ": " ++ show (failure :: SomeException))
                 (False,Right _) -> fail (label ++ " borrowed another operand's lexical authority")
                 (False,Left failure)
-                  | fromException failure == Just WorldCellUnavailable
-                      && "import frontend lacks its admitted selected module" `isInfixOf` diagnostics
-                      && operandModule `isInfixOf` diagnostics ->
-                      hPutStrLn stderr (label ++ ": exact selected interface unavailable")
+                  | fromException failure == Just WorldCellUnsupported
+                      && "world input acquisition rejected: world cell demand" `isInfixOf` diagnostics
+                      && ("Could not find module ‘" ++ operandModule ++ "’") `isInfixOf` diagnostics ->
+                      hPutStrLn stderr (label ++ ": native declaration lacks its selected operand interface")
                   | otherwise -> hPutStrLn stderr diagnostics >> fail (label ++ ": " ++ show failure)
               scopedRunGhc compiler $ do
                 environment <- getSession
@@ -3068,9 +3070,9 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 case found of
                   Found {} -> liftIO (fail (label ++ ": operation leaked its operand into caller Finder"))
                   _ -> pure ()
-          -- The imported operand must survive name planning as well as actual
-          -- compilation. Source qualification must not downsweep the generated
-          -- operand/prefix imports as ordinary workspace files.
+          -- Request admission captures the selected operand before compilation.
+          -- Source qualification must not downsweep generated operand/prefix
+          -- imports as ordinary workspace files.
           let sourceRoot = rootB </> "operand-source"
           createDirectory sourceRoot
           sourceFiles <- forM names $ \name -> do
