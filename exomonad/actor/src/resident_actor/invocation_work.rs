@@ -131,7 +131,6 @@ pub(super) struct InvocationCleanup {
     workers: Vec<InvocationWorkerCleanup>,
     requests: Vec<InvocationRequestCleanup>,
     failures: Vec<String>,
-    settlement_notifications_pending: bool,
     scopes: Vec<(i64, InvocationCleanup)>,
 }
 
@@ -192,9 +191,6 @@ impl InvocationCleanup {
             if !close.is_confirmed() {
                 details.push(format!("compiler close: {close:?}"));
             }
-        }
-        if self.settlement_notifications_pending {
-            details.push("settlement notices remain queued for publication".into());
         }
         for command in &self.commands {
             if let Some(error) = &command.failure {
@@ -1475,32 +1471,22 @@ impl InvocationWork {
                 )),
             }
         }
-        let mut watch_notifications = Vec::new();
         for watch in watches {
             match environment
                 .requests
                 .release_transient_watch(self.owner, watch)
             {
-                Ok(notifications) => {
-                    self.release_transient_watch_membership(watch);
-                    watch_notifications.extend(notifications);
-                }
+                Ok(_) => self.release_transient_watch_membership(watch),
                 Err(error) if error != crate::ReplyError::Stale => cleanup
                     .failures
                     .push(format!("transient watch {} release: {error:?}", watch.0)),
                 Err(_) => self.release_transient_watch_membership(watch),
             }
         }
-        if tokio::time::timeout(
-            RELEASE_WAIT,
-            publish_request_notifications(&environment.requests, &environment.deployments),
-        )
-        .await
-        .is_err()
-        {
-            cleanup.settlement_notifications_pending =
-                environment.requests.has_pending_model_notices();
-        }
+        drop(publish_request_notifications(
+            &environment.requests,
+            &environment.deployments,
+        ));
         let unresolved = {
             let state = self.state.lock();
             for child in &state.workers {

@@ -581,11 +581,10 @@ where
             }
             let outcome = match released {
                 Ok(_) => {
-                    publish_request_notifications(
+                    drop(publish_request_notifications(
                         &environment.requests,
                         &environment.deployments,
-                    )
-                    .await;
+                    ));
                     Ok(())
                 }
                 Err(error) => Err(error),

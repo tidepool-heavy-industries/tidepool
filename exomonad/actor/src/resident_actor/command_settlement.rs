@@ -241,11 +241,10 @@ impl CommandSettlements {
                     Some(notifications) => {
                         let settlements = self.clone();
                         tokio::spawn(async move {
-                            publish_request_notifications(
+                            drop(publish_request_notifications(
                                 &settlements.requests,
                                 &settlements.deployments,
-                            )
-                            .await;
+                            ));
                         });
                     }
                     None => return self.rearm(job, start, true),
@@ -292,8 +291,10 @@ impl CommandSettlements {
         if notify_owner {
             let settlements = self.clone();
             tokio::spawn(async move {
-                publish_request_notifications(&settlements.requests, &settlements.deployments)
-                    .await;
+                drop(publish_request_notifications(
+                    &settlements.requests,
+                    &settlements.deployments,
+                ));
             });
         }
         Ok(request)
@@ -395,7 +396,10 @@ impl CommandSettlements {
         }
         self.requests
             .settle_command(request, text, revision, completion);
-        publish_request_notifications(&self.requests, &self.deployments).await;
+        drop(publish_request_notifications(
+            &self.requests,
+            &self.deployments,
+        ));
     }
 
     async fn probe(&self, probe: &str) -> Option<CommandSource> {

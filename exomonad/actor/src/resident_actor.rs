@@ -3411,7 +3411,10 @@ where
         let (aborted, notifications) = environment
             .requests
             .abort_unsubmitted(context.actor, &reservation_owner);
-        publish_request_notifications(&environment.requests, &environment.deployments).await;
+        drop(publish_request_notifications(
+            &environment.requests,
+            &environment.deployments,
+        ));
         if !aborted.is_empty() {
             tracing::debug!(actor = ?context.actor, requests = ?aborted, "aborted unpublished request reservations after rejected workbench input");
         }
@@ -4855,8 +4858,10 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         &self,
         _notifications: impl IntoIterator<Item = crate::request::WatchNotification>,
     ) {
-        publish_request_notifications(&self.environment.requests, &self.environment.deployments)
-            .await;
+        drop(publish_request_notifications(
+            &self.environment.requests,
+            &self.environment.deployments,
+        ));
     }
 
     fn publish_request_cancellation(
@@ -5644,7 +5649,7 @@ where
         tokio::spawn(async move {
             tokio::time::sleep_until(deadline.due_monotonic()).await;
             let (cancellation, notifications) = requests.deadline_request(owner, request);
-            publish_request_notifications(&requests, &deployments).await;
+            drop(publish_request_notifications(&requests, &deployments));
             if let Some(notification) = cancellation {
                 // best-effort: deployment observer channel may have no listener.
                 deployments
@@ -12510,11 +12515,10 @@ where
                             .environment
                             .requests
                             .abort_unsubmitted(actor, &owner);
-                        publish_request_notifications(
+                        drop(publish_request_notifications(
                             &behavior.environment.requests,
                             &behavior.environment.deployments,
-                        )
-                        .await;
+                        ));
                     }
                 }
                 let completion = crate::OwnedActorCompletion::new(move |behavior: &mut Self| {
@@ -15418,7 +15422,7 @@ async fn publish_request_retirement(
     terminal: &ActorTerminal,
 ) {
     requests.actor_stopped(actor, terminal);
-    publish_request_notifications(requests, deployments).await;
+    drop(publish_request_notifications(requests, deployments));
 }
 
 /// The one publication path for registry-issued independent attention notices. The resident actor calls it after each

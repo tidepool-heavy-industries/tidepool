@@ -2004,46 +2004,33 @@ async fn blocked_settlement_notice_does_not_prevent_invocation_cancellation() {
             .unwrap();
     }
 
-    let first = {
-        let cleanup = work.cleanup(&fixture.environment, &fixture.kernel);
-        tokio::pin!(cleanup);
-        assert!(futures_util::poll!(cleanup.as_mut()).is_pending());
-        let mut completed = None;
-        for _ in 0..4 {
-            tokio::time::advance(RELEASE_WAIT).await;
-            if let std::task::Poll::Ready(result) = futures_util::poll!(cleanup.as_mut()) {
-                completed = Some(result);
-                break;
-            }
-            if backend.cancel_entered.available_permits() > 0 {
-                break;
-            }
-        }
-        backend
-            .cancel_entered
-            .try_acquire()
-            .expect("a blocked notice flush must not delay command cancellation")
-            .forget();
+    let release = async {
+        backend.cancel_entered.acquire().await.unwrap().forget();
         assert_eq!(backend.cancellations.load(Ordering::Relaxed), 1);
-        assert!(fixture.environment.requests.has_pending_model_notices());
-
-        if let Some(completed) = completed {
-            completed
-        } else {
-            backend.finish.add_permits(1);
-            tokio::time::advance(RELEASE_WAIT * 2).await;
-            tokio::time::timeout(Duration::from_secs(1), &mut cleanup)
-                .await
-                .unwrap()
-        }
+        backend.finish.add_permits(1);
     };
-    assert!(first.settlement_notifications_pending);
+    let (cleanup, ()) = tokio::join!(work.cleanup(&fixture.environment, &fixture.kernel), release);
+    assert_eq!(
+        cleanup.uncertainty(),
+        None,
+        "attention debt does not retain physical cleanup"
+    );
+    assert_eq!(work.cleanup_observation().unwrap().uncertainty(), None);
     assert!(fixture.environment.requests.has_pending_model_notices());
-
-    while fixture.deployments.try_recv().is_ok() {}
-    let retried = work.cleanup(&fixture.environment, &fixture.kernel).await;
-    assert!(!retried.settlement_notifications_pending);
-    assert!(!fixture.environment.requests.has_pending_model_notices());
+    for _ in 0..DEPLOYMENT_CHANNEL_CAPACITY {
+        fixture.deployments.recv().await.unwrap();
+    }
+    let LocalResidentDeployment::ModelNotice(delivery) = fixture.deployments.recv().await.unwrap()
+    else {
+        panic!("retained notice")
+    };
+    assert_eq!(delivery.outcome(), crate::ModelNoticeOutcome::Offered);
+    assert_eq!(
+        work.cleanup(&fixture.environment, &fixture.kernel)
+            .await
+            .uncertainty(),
+        None
+    );
     fixture.finish().await;
 }
 
@@ -2879,7 +2866,7 @@ async fn invocation_cleanup_rolls_back_unsubmitted_and_detached_original_reserva
 }
 
 #[tokio::test(start_paused = true)]
-async fn interrupted_unsubmitted_rollback_notice_retries_original_watch_transition_once() {
+async fn blocked_rollback_notice_survives_confirmed_invocation_cleanup() {
     let mut fixture = Fixture::start().await;
     let owner = fixture.actor.identity();
     let target = ActorRef::first(crate::ActorId(owner.id.0 + 100));
@@ -2909,19 +2896,13 @@ async fn interrupted_unsubmitted_rollback_notice_retries_original_watch_transiti
             .try_send(filler.clone())
             .is_ok());
     }
-    let mut first_cleanup = Box::pin(work.cleanup(&fixture.environment, &fixture.kernel));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(1), &mut first_cleanup)
-            .await
-            .is_err(),
-        "full rollback notice admission must wait"
-    );
+    fixture.cleanup(&work).await;
     assert_eq!(
         requests.observe_response(owner, request),
         Err(crate::ReplyError::Stale)
     );
     assert!(requests.has_pending_model_notices());
-    assert!(work.cleanup_observation().is_none());
+    assert_eq!(work.cleanup_observation().unwrap().uncertainty(), None);
     assert_eq!(
         subscription.wait().await,
         Ok(crate::request::WatchObservation::Unavailable {
@@ -2929,7 +2910,6 @@ async fn interrupted_unsubmitted_rollback_notice_retries_original_watch_transiti
             failure: crate::ResponseFailure::Released,
         })
     );
-    drop(first_cleanup);
     for _ in 0..DEPLOYMENT_CHANNEL_CAPACITY {
         let LocalResidentDeployment::Retired { actor, .. } =
             fixture.deployments.try_recv().unwrap()
@@ -2941,9 +2921,9 @@ async fn interrupted_unsubmitted_rollback_notice_retries_original_watch_transiti
 
     fixture.cleanup(&work).await;
 
-    let LocalResidentDeployment::ModelNotice(delivery) = fixture.deployments.try_recv().unwrap()
+    let LocalResidentDeployment::ModelNotice(delivery) = fixture.deployments.recv().await.unwrap()
     else {
-        panic!("retry must deliver the original rollback notice")
+        panic!("retained publisher must offer the original rollback notice")
     };
     let crate::ModelNotice::Watch(notification) = delivery.notice() else {
         panic!("watch transition")

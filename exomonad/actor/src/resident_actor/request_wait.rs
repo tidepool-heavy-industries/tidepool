@@ -38,7 +38,7 @@ impl Drop for TransientWatchLease {
             if let Some(deployments) = self.deployments.clone() {
                 let requests = Arc::clone(&self.requests);
                 tokio::spawn(async move {
-                    publish_request_notifications(&requests, &deployments).await;
+                    drop(publish_request_notifications(&requests, &deployments));
                 });
             }
         }
