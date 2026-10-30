@@ -196,7 +196,7 @@ async fn interrupt_during_preview_with_compiler_owner(
     // This fixture invokes the resident method directly after configuring the
     // real owner, so retain the exact handle that production start installs.
     behavior.lifecycle = Some(fixture.kernel.lifecycle().clone());
-    behavior.spawn_source = Some(boot_source);
+    behavior.spawn_source = Some(boot_source.clone());
     behavior
         .select_initial_configuration(&context)
         .await
@@ -275,6 +275,7 @@ async fn interrupt_during_preview_with_compiler_owner(
             .await
             .unwrap();
         let issued = installation
+            .installation
             .prepared_tools
             .as_ref()
             .expect("genuine installer issued its handler lease");
@@ -282,10 +283,13 @@ async fn interrupt_during_preview_with_compiler_owner(
             .toolset_acquisition()
             .expect("genuine installer retains its source acquisition")
             .clone();
-        assert_eq!(installation.toolset_acquisition(), Some(&acquisition));
+        assert_eq!(
+            installation.installation.toolset_acquisition(),
+            Some(&acquisition)
+        );
         // The observer envelope keeps the exact origin after handler custody
         // leaves the envelope, without retaining the transferred lease.
-        let mut observation = installation.clone();
+        let mut observation = installation.installation.clone();
         let transferred = observation.prepared_tools.take().unwrap();
         assert_eq!(
             observation.toolset_acquisition(),
@@ -314,31 +318,35 @@ async fn interrupt_during_preview_with_compiler_owner(
             (!already_installed && !genuine_preparation).then(|| PreparedInteractivePublication {
                 owner,
                 bootstrap: bootstrap.take(),
-                installation: LocalResidentInstallation {
-                    prepared_tools: None,
-                    prepared_prompts: None,
-                    toolset_acquisition: None,
-                    actor: fixture.actor.clone(),
-                    label: descriptor.display_label().into_owned(),
-                    policy: Arc::new(crate::ResidentInteractivePolicy::local(
-                        fixture.actor.clone(),
-                    )),
-                    initial_user_message: None,
-                    fresh_context_seed: None,
-                    spawn_admission: None,
-                    launch_worktrees: Vec::new(),
-                    worktree_custody: None,
-                    capabilities: descriptor.capabilities().clone(),
-                    reasoning: None,
-                    model: None,
-                    instructions: None,
-                    creator: None,
-                    checkpoint_boundary: None,
-                    checkpoint: None,
-                    checkpoint_attachment: None,
-                    supervisor_parent: None,
-                    context_parent: None,
-                    runtime_observation: behavior.runtime_observation.clone(),
+                installation: PreparedInteractiveInstallation {
+                    source: boot_source.clone(),
+                    source_originals: Vec::new(),
+                    installation: LocalResidentInstallation {
+                        prepared_tools: None,
+                        prepared_prompts: None,
+                        toolset_acquisition: None,
+                        actor: fixture.actor.clone(),
+                        label: descriptor.display_label().into_owned(),
+                        policy: Arc::new(crate::ResidentInteractivePolicy::local(
+                            fixture.actor.clone(),
+                        )),
+                        initial_user_message: None,
+                        fresh_context_seed: None,
+                        spawn_admission: None,
+                        launch_worktrees: Vec::new(),
+                        worktree_custody: None,
+                        capabilities: descriptor.capabilities().clone(),
+                        reasoning: None,
+                        model: None,
+                        instructions: None,
+                        creator: None,
+                        checkpoint_boundary: None,
+                        checkpoint: None,
+                        checkpoint_attachment: None,
+                        supervisor_parent: None,
+                        context_parent: None,
+                        runtime_observation: behavior.runtime_observation.clone(),
+                    },
                 },
             })
         });

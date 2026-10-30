@@ -28050,7 +28050,7 @@ let private = Arc::new(private);
                 })
                 .await
                 .expect("the first installation borrows its actual public bootstrap ticket");
-            let first = Arc::new(if generation_replacement.is_some() {
+            let first_prepared = if generation_replacement.is_some() {
                 workbench
                     .install_tools_action(
                         context.clone(),
@@ -28062,13 +28062,39 @@ let private = Arc::new(private);
                     )
                     .await
                     .unwrap()
-                    .tools
             } else {
                 workbench
                     .prepare_tools(context.clone(), 1, vec![])
                     .await
                     .unwrap()
-            });
+            };
+            let first = Arc::new(first_prepared.tools);
+            let unchanged = workbench
+                .access
+                .with_machine(context.clone(), |session, context, _| {
+                    Ok(session
+                        .public_visibility_snapshot_in(context.placement.lexical_scope)
+                        .unwrap())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                unchanged, first_bootstrap_snapshot,
+                "installer preparation does not publish source or visibility"
+            );
+            let committed = workbench
+                .access
+                .publish_source_bootstrap_world(
+                    context.clone(),
+                    Some(first_bootstrap),
+                    first_prepared.source_originals,
+                )
+                .await
+                .expect("first source and World publish through their own bootstrap");
+            assert!(matches!(
+                committed,
+                tidepool_runtime::session::PublicManifestCommit::Durable
+            ));
             if generation_replacement == Some(crate::ActorPersistencePolicy::Ephemeral)
                 && publication_failure.is_none()
             {
@@ -28136,36 +28162,9 @@ let private = Arc::new(private);
                 assert_eq!(
                     initial_originals[0].context().semantic_sha256(),
                     public_selection.context().semantic_sha256(),
-                    "ordinary installation carries the exact completed original before bootstrap publication"
+                    "atomic bootstrap retains the exact completed original"
                 );
             }
-            workbench
-                .access
-                .with_machine(context.clone(), move |session, _, _| {
-                    let current = session
-                        .public_visibility_snapshot_in(first_bootstrap_snapshot.scope)
-                        .expect("the first installation retains its actual public scope");
-                    session.publish_durable_public_bootstrap(first_bootstrap).map_err(|error| {
-                            eprintln!(
-                                "first bootstrap ticket refusal: {error:?}; initial machine={:?} scope={:?} epoch={} tip={:?} bindings={} sources={}; current machine={:?} scope={:?} epoch={} tip={:?} bindings={} sources={}",
-                                first_bootstrap_snapshot.machine_incarnation,
-                                first_bootstrap_snapshot.scope,
-                                first_bootstrap_snapshot.epoch,
-                                first_bootstrap_snapshot.declaration_tip,
-                                first_bootstrap_snapshot.bindings.len(),
-                                first_bootstrap_snapshot.source_instances.len(),
-                                current.machine_incarnation,
-                                current.scope,
-                                current.epoch,
-                                current.declaration_tip,
-                                current.bindings.len(),
-                                current.source_instances.len(),
-                            );
-                            ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
-                        })
-                })
-                .await
-                .expect("the first installation publishes only its own bootstrap ticket");
             let installed_view = workbench
                 .access
                 .with_machine(context.clone(), |session, context, _| {
@@ -28270,7 +28269,7 @@ let private = Arc::new(private);
                 })
                 .await
                 .unwrap();
-            let second = Arc::new(if generation_replacement.is_some() {
+            let second_prepared = if generation_replacement.is_some() {
                 workbench
                     .install_tools_action(
                         context.clone(),
@@ -28282,24 +28281,27 @@ let private = Arc::new(private);
                     )
                     .await
                     .unwrap()
-                    .tools
             } else {
                 workbench
                     .prepare_tools(context.clone(), 2, vec![])
                     .await
                     .unwrap()
-            });
-            workbench
+            };
+            let second = Arc::new(second_prepared.tools);
+            let committed = workbench
                 .access
-                .with_machine(context.clone(), move |session, _, _| {
-                    session
-                        .publish_durable_public_bootstrap(second_bootstrap)
-                        .map_err(|error| {
-                            ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
-                        })
-                })
+                .publish_source_bootstrap_world(
+                    context.clone(),
+                    Some(second_bootstrap),
+                    second_prepared.source_originals,
+                )
                 .await
-                .unwrap();
+                .expect("second source publication consumes its own bootstrap");
+            assert!(matches!(
+                committed,
+                tidepool_runtime::session::PublicManifestCommit::Durable
+            ));
+            let stale_reference = source_reference.clone();
             workbench
                 .access
                 .with_machine(context.clone(), move |session, context, _| {
@@ -28307,11 +28309,13 @@ let private = Arc::new(private);
                         .compile_view_in(context.placement.lexical_scope)
                         .unwrap();
                     assert!(matches!(
-                        session.publish_source_originals(stale_installation),
-                        Err(ResidentError::Session(
-                            tidepool_runtime::session::SessionError::TransitionRefused(
-                                tidepool_runtime::session::SessionTransitionReason::PublicBaselineChanged
-                            )
+                        session.capture_published_source_world(
+                            stale_installation,
+                            &stale_reference,
+                            context.source_dependency().source_lease()?.original_source(),
+                        ),
+                        Err(tidepool_runtime::session::SessionError::TransitionRefused(
+                            tidepool_runtime::session::SessionTransitionReason::PublicBaselineChanged
                         ))
                     ));
                     let after = session.compile_view_in(context.placement.lexical_scope).unwrap();
@@ -29830,7 +29834,9 @@ let execution = Arc::new(execution);
                 .await
                 .unwrap();
             let before = tidepool_extract_cmd::extract_spawn_count();
-        let first = Arc::new(workbench.prepare_explicit_tools(context.clone(), 1, vec![], installer.clone()).await.unwrap());
+        let first_prepared = workbench.prepare_explicit_tools(context.clone(), 1, vec![], installer.clone()).await.unwrap();
+            assert!(first_prepared.source_originals.is_empty());
+            let first = Arc::new(first_prepared.tools);
             assert!(installer.published_source_original_selections().is_empty(),
                 "ordinary captured binding retains private provenance without public source selection");
             let public_before = workbench.access.with_machine(context.clone(), |session, context, _| {
@@ -30075,7 +30081,7 @@ let execution = Arc::new(execution);
 
             // The same captured application value is accepted only by public
             // spawn preparation and yields both the tool lease and receiver.
-            let (tools, receiver) = workbench
+            let prepared = workbench
                 .prepare_explicit_application(
                     context.clone(),
                     1,
@@ -30084,6 +30090,9 @@ let execution = Arc::new(execution);
                 )
                 .await
                 .expect("one registered receiver completes application preparation");
+            assert!(prepared.source_originals.is_empty());
+            let tools = prepared.tools;
+            let receiver = prepared.receiver.unwrap();
             assert!(tools.resolved_spec().is_none());
             let receiver_scope = receiver.scope.scope();
             let receiver_scope_lease = Arc::downgrade(&receiver.scope);
@@ -30182,6 +30191,8 @@ let execution = Arc::new(execution);
                 .prepare_explicit_tools(context.clone(), 5, vec![], installer.clone())
                 .await
                 .expect("original retained installer remains callable after refusals");
+            assert!(tools.source_originals.is_empty());
+            let tools = tools.tools;
             let lease = InstalledToolLease::new(
                 context.actor,
                 crate::CheckpointSourceLayer::default(),
@@ -30254,13 +30265,15 @@ let execution = Arc::new(execution);
                 workbench
                     .prepare_tools(context.clone(), 1, vec![])
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .tools,
             );
             let second = Arc::new(
                 workbench
                     .prepare_tools(context.clone(), 2, vec![])
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .tools,
             );
             assert!(!Arc::ptr_eq(&first.dispatch, &second.dispatch));
             let expected = InstalledToolLease::new(
@@ -30389,6 +30402,8 @@ let execution = Arc::new(execution);
             .prepare_tools(context.clone(), 1, vec![])
             .await
             .unwrap();
+        assert!(tools.source_originals.is_empty());
+        let tools = tools.tools;
         assert!(!tools.endpoints.is_empty());
         let installation_scope = tools._installation_scope.scope();
         assert_ne!(installation_scope, context.placement.lexical_scope);
@@ -35863,17 +35878,6 @@ let execution = Arc::new(execution);
             .all(|(left, right)| left.kind == right.kind && left.source == right.source));
         assert_eq!(producer_fixture.templates.len(), templates.len());
         let producer = &producer_fixture.compiled;
-        let original = session
-            .stage_published_source_originals_in(
-                context.placement.lexical_scope,
-                Arc::clone(&producer_fixture.original),
-            )
-            .unwrap();
-        session.publish_source_originals(original).unwrap();
-        eprintln!(
-            "activation fixture producer preparation: {:?}",
-            producer_started.elapsed()
-        );
         // This owner-cluster fixture explicitly bootstraps its real World before
         // private setup; it does not qualify a cold first authored cell.
         let fixture_reference = fixture_sources
@@ -35882,13 +35886,14 @@ let execution = Arc::new(execution);
             .reference
             .clone();
         let admitted_world = session
-            .capture_inspection_world_in(
+            .capture_published_source_bootstrap_world(
                 context.placement.lexical_scope,
+                vec![Arc::clone(&producer_fixture.original)],
+                None,
                 &fixture_reference,
                 fixture_source.original_source(),
             )
             .unwrap();
-        assert!(admitted_world.needs_source_capture());
         let dependency = context.source_dependency().clone();
         let compiler_work = crate::capabilities::CompilerOwnerScope::current()
             .unwrap()
@@ -35898,7 +35903,7 @@ let execution = Arc::new(execution);
         let compiler_work = compiler_work.for_resident_work(admitted_world);
         let settled_world = compiler_work.run_source_compiler_phase(
             &dependency, tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-            |owner, admitted, _| tidepool_runtime::session::run_admitted_compiler_world(
+            |owner, admitted, _| tidepool_runtime::session::run_admitted_published_source_world(
                 owner, admitted,
                 || fixture_sources.capture_compiler_sources().map_err(|error| match error {
                     crate::SourceInspectionError::Unavailable(detail) => tidepool_runtime::session::WorldInspectionError::SourceUnavailable(detail),
@@ -35908,14 +35913,20 @@ let execution = Arc::new(execution);
         ).unwrap();
         assert!(settled_world.close().resources_retired());
         let completed_world =
-            tidepool_runtime::session::finish_admitted_compiler_world(settled_world).unwrap();
+            tidepool_runtime::session::finish_admitted_published_source_world(settled_world)
+                .unwrap();
         fixture_setup(&mut session, &fixture_source, |session| {
-            assert!(session.install_compiler_world_if_current(
-                &completed_world,
-                &fixture_reference,
-                fixture_source.original_source(),
+            assert!(matches!(
+                session
+                    .publish_source_bootstrap_world(completed_world)
+                    .unwrap(),
+                tidepool_runtime::session::PublicManifestCommit::Ephemeral
             ));
         });
+        eprintln!(
+            "activation fixture producer preparation: {:?}",
+            producer_started.elapsed()
+        );
         let receiver_started = std::time::Instant::now();
         let previous_context = session.run_context();
         let execution = Arc::new(fixture_setup(&mut session, &fixture_source, |session| {
@@ -36573,7 +36584,13 @@ let execution = Arc::new(execution);
             let runner = workbench_runner_for_test(&workbench);
             assert!(matches!(
                 runner
-                    .publish_public_bootstrap(context.clone(), owner.clone(), bootstrap)
+                    .publish_public_bootstrap(
+                        context.clone(),
+                        owner.clone(),
+                        bootstrap,
+                        Vec::new(),
+                        crate::RetainedActorExit::default(),
+                    )
                     .await
                     .unwrap(),
                 tidepool_runtime::session::PublicManifestCommit::Durable

@@ -245,7 +245,12 @@ impl GenerationSupport {
             Some(&authority),
         )
         .unwrap();
-        let tools = runner
+        let public_owner = actor.lifecycle().public_owner(None, false).await.unwrap();
+        let bootstrap = runner
+            .begin_public_bootstrap(context.clone(), public_owner.clone())
+            .await
+            .unwrap();
+        let prepared = runner
             .compiler_scope(
                 crate::resident_workbench::CompilerCloseOwner::ActorLifecycle(
                     actor.terminal().clone(),
@@ -255,10 +260,26 @@ impl GenerationSupport {
                 runner
                     .application_workbench()
                     .with_compilation_authority(compilation)
-                    .prepare_tools(context, 1, Vec::new()),
+                    .prepare_tools(context.clone(), 1, Vec::new()),
             )
             .await
             .unwrap();
+        let commit = runner
+            .publish_public_bootstrap(
+                context,
+                public_owner,
+                bootstrap,
+                prepared.source_originals,
+                actor.terminal().clone(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            commit,
+            tidepool_runtime::session::PublicManifestCommit::Durable
+                | tidepool_runtime::session::PublicManifestCommit::Ephemeral
+        ));
+        let tools = prepared.tools;
         let expected = state.current().unwrap();
         state
             .install_bootstrap(
