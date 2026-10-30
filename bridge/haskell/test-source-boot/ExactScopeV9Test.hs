@@ -360,10 +360,13 @@ candidateCanonicalChecks manifest candidateManifest = do
     refuseWire (TList (replace 1 (TString version) fields))
   refuseWire (TList (take 6 fields))
   candidateRows <- values (fields !! 4)
-  firstRow <- row 16 (head candidateRows)
+  -- The production decoder above owns the complete current candidate shape.
+  -- These mutations consume only the canonical descriptor under test.
+  firstRow <- values (head candidateRows)
   moduleRole <- row 5 (firstRow !! 15)
   let changedRow value = TList (replace 4 (TList (value : tail candidateRows)) fields)
   refuseWire (changedRow (TList (take 14 firstRow)))
+  refuseWire (changedRow (TList (take 16 firstRow)))
   forM_ [TNull,TList [TString "join"],TList [TString "value"]
       ,TList (replace 3 TNull moduleRole),TList (replace 4 TNull moduleRole)] $ \invalid ->
     refuseWire (changedRow (TList (replace 15 invalid firstRow)))

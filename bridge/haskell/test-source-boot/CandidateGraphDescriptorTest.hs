@@ -28,8 +28,6 @@ candidateGraphDescriptorChecks scopePath candidatePath = do
   bytes <- BS.readFile candidatePath
   fresh <- readModuleCandidates candidatePath >>= either fail pure
   fields <- decode bytes >>= values
-  nativeRows <- values (fields !! 4)
-  mapM_ (row 16) nativeRows
   parcel <- row 2 (fields !! 5)
   descriptors <- values (head parcel)
   (graphSha, graphPath) <- case descriptors of
