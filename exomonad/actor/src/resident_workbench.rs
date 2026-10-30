@@ -17003,13 +17003,24 @@ where
     ) -> Result<(), ResidentActorWorkbenchError> {
         // Realm retirement releases existing custody after forward admission
         // closes. Host checkout retains the execution owner's exact entry fence.
+        let slot_owner = SLOT_CONTINUATION_OWNER.try_with(Clone::clone).ok();
         self.access
             .with_host_machine(
                 context.actor.to_string(),
                 context.placement.session,
                 max_wait.into(),
                 move |session, _| {
-                    let _ = session.close_realm(realm);
+                    let close = |session: &mut ResidentSession<H, O>| {
+                        let _ = session.close_realm(realm);
+                    };
+                    if let Some(owner) = slot_owner {
+                        session.with_continuation_observer(
+                            Arc::new(move |event| owner.observe(event)),
+                            close,
+                        );
+                    } else {
+                        close(session);
+                    }
                     Ok(())
                 },
             )
@@ -39660,6 +39671,66 @@ let execution = Arc::new(execution);
             exact_cleanup_acknowledgement_allows_a_later_native_fragment_with_compiler_owner(
                 preparation_client.clone(),
             )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn realm_cleanup_notifies_current_slot_owner_of_retired_frames() {
+        with_test_compiler_owner(|preparation| async move {
+            let (machines, mut context, source, _root) = actor_registry_fixture();
+            context.haskell_effects_alias = "'[Exomonad.Notifications, Exomonad.ActorContext]".into();
+            let workbench = ResidentActorWorkbench::new(
+                machines.clone(),
+                source.bind_preparation(preparation),
+                None,
+            );
+            let (workbench, context, _workbench_cleanup) = workbench
+                .admit_private_cell_for_test(context)
+                .await
+                .unwrap();
+            let guard = ParkedHoleAbortGuard::with_latest(
+                &workbench.access,
+                context.clone(),
+                None,
+                "owned realm cleanup".into(),
+            );
+            let registration = guard.registration();
+            let (block, _) = suspending_fragment();
+            let step = registration
+                .scope(workbench.begin_cell_for_test(context.clone(), block))
+                .await
+                .expect("real native fragment parks under the slot owner");
+            let ResidentWorkbenchStep::Running { fragment, outcome } = step else {
+                panic!("fixture must retain a native continuation");
+            };
+            let id = outcome.continuation_id().to_owned();
+            assert!(registration.awaiting_acknowledgement().contains(&id));
+            registration
+                .scope(
+                    workbench
+                        .boundary_runner()
+                        .close_realm(context.clone(), context.placement.resource_scope),
+                )
+                .await
+                .expect("realm cleanup retires the parked fragment");
+            assert!(
+                machines
+                    .peek(context.placement.session, |session| !session
+                        .parked_holes()
+                        .contains(&id.as_str()))
+                    .unwrap(),
+                "native close removes the actual parked frame"
+            );
+            assert!(
+                registration.awaiting_acknowledgement().is_empty(),
+                "native close also acknowledges retirement to the owning slot"
+            );
+            assert!(matches!(
+                &*registration.0.state.lock(),
+                ParkedHoleState::Owned(ids) if ids.is_empty()
+            ));
+            drop((fragment, outcome, guard));
         })
         .await;
     }
