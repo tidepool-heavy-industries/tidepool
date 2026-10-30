@@ -29748,7 +29748,7 @@ let execution = Arc::new(execution);
                 std::fs::read_to_string(quotation_input.with_extension("executions")).unwrap(),
                 ordinary_executions
             );
-            workbench.access.with_machine(context, move |session, _, _| {
+            workbench.access.with_compiler_machine(context, move |session, _, _, _| {
             let entry = session.prepare_startup_entry(compiled.code())?;
             assert!(entry.compile_input_identity().is_none(), "changed untracked quotation output cannot authorize durable successor continuity");
             Ok(())
