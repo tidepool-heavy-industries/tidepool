@@ -240,6 +240,8 @@ pub enum CommandPresentation {
     #[haskell(module = "Tidepool.Effects.Core")]
     CommandVisible(String, i64),
     #[haskell(module = "Tidepool.Effects.Core")]
+    CommandCompleted(CommandCompletion, i64),
+    #[haskell(module = "Tidepool.Effects.Core")]
     CommandQuiet,
 }
 

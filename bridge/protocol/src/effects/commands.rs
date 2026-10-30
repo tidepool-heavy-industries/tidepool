@@ -304,6 +304,7 @@ pub fn commands() -> Effect {
                 "CommandPresentation",
                 vec![
                     ("CommandVisible", vec![HsType::Text, HsType::Int]),
+                    ("CommandCompleted", vec![named("CommandCompletion"), HsType::Int]),
                     ("CommandQuiet", vec![]),
                 ],
             ),

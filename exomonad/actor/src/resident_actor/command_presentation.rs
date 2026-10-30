@@ -61,6 +61,48 @@ pub(super) async fn prepare(
         named_tool,
         display_remaining,
     } = request;
+    if let CommandPresentation::CommandCompleted(completion, bytes) = presentation {
+        if completion.job != job {
+            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                "command completion belongs to another job".into(),
+            ));
+        }
+        if bytes == 0 {
+            return Ok(PreparedCommandPresentation {
+                job,
+                presentation: CommandPresentation::CommandQuiet,
+                displayed_pages: None,
+            });
+        }
+        let rendered = super::commands::render::render(
+            jobs,
+            context.actor,
+            &job,
+            tidepool_bridge_effects::CommandRenderRequest::RenderCommandCompletion(
+                completion, bytes,
+            ),
+        )
+        .await
+        .map_err(|error| {
+            ResidentActorWorkbenchError::ActorProtocol(format!(
+                "command presentation rejected: {error:?}"
+            ))
+        })?;
+        let tidepool_bridge_effects::RenderedCommand::RenderedObservation(view) = rendered else {
+            unreachable!("terminal renderer returns an observation");
+        };
+        return Ok(PreparedCommandPresentation {
+            job,
+            presentation: CommandPresentation::CommandVisible(
+                crate::workbench_display::bounded_output(
+                    &view.text,
+                    usize::try_from(bytes).unwrap_or(0).min(display_remaining),
+                ),
+                bytes,
+            ),
+            displayed_pages: None,
+        });
+    }
     if summarize && matches!(presentation, CommandPresentation::CommandVisible(_, _)) {
         let status = jobs.status(context.actor, &job).await;
         let output = jobs.output(context.actor, &job, 0).await;
@@ -95,6 +137,9 @@ pub(super) async fn prepare(
             .min(65536)
             .min(display_remaining),
         CommandPresentation::CommandQuiet => 0,
+        CommandPresentation::CommandCompleted(_, _) => {
+            unreachable!("terminal presentation handled above")
+        }
     };
     let pages =
         if matches!(presentation, CommandPresentation::CommandVisible(_, _)) && limit >= 1024 {

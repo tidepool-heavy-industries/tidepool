@@ -714,7 +714,7 @@ mod tests {
     async fn terminal_readiness_precedes_capture_and_retains_cleanup_snapshot() {
         use crate::request::{WatchObservation, WatchRequirement};
         use std::sync::atomic::Ordering;
-        let mut fixture = super::super::invocation_work_tests::Fixture::start().await;
+        let mut fixture = super::super::invocation_work::tests::Fixture::start().await;
         let owner = fixture.actor.identity();
         let jobs = fixture.environment.commands.clone();
         let registry = fixture.environment.requests.clone();

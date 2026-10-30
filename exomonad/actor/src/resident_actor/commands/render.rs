@@ -6,7 +6,7 @@ use tidepool_bridge_effects::{
     CommandRenderRequest, CommandStatus, CommandStream, RenderedCommand,
 };
 
-pub(super) async fn render(
+pub(in crate::resident_actor) async fn render(
     jobs: &crate::command_jobs::CommandJobs,
     owner: ActorRef,
     key: &str,
@@ -471,6 +471,70 @@ mod tests {
             .await,
             Err(CommandError::CommandInvalid(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn completed_presentation_preserves_terminal_without_live_job_or_output_receipt() {
+        let jobs = crate::command_jobs::CommandJobs::default();
+        let owner = ActorRef::first(crate::ActorId(1));
+        let context = crate::ActorDescriptor::new(
+            "presentation",
+            crate::ActorPlacement {
+                session: tidepool_repr::SessionId(1),
+                resource_scope: tidepool_codegen::suspension::RealmId::fresh(),
+                lexical_scope: tidepool_codegen::scope::ScopeId::ROOT,
+            },
+        )
+        .session_context(owner);
+        let completion = tidepool_bridge_effects::CommandCompletion {
+            job: "released-job".into(),
+            command: vec!["false".into()],
+            source: None,
+            result: CommandResult {
+                outcome: CommandOutcome::CommandExited(7),
+                cleanup: CommandCleanup::CommandClean,
+            },
+        };
+        for budget in [0, 1024] {
+            let prepared = crate::resident_actor::command_presentation::prepare(
+                &jobs,
+                &context,
+                crate::resident_actor::command_presentation::CommandPresentationRequest {
+                    job: completion.job.clone(),
+                    presentation: tidepool_bridge_effects::CommandPresentation::CommandCompleted(
+                        completion.clone(),
+                        budget,
+                    ),
+                    summarize: true,
+                    named_tool: false,
+                    display_remaining: 1024,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+            let mut fragment =
+                crate::resident_workbench::ResidentWorkbenchFragment::empty_for_test();
+            let mut remaining = 1024;
+            let mut output = Vec::new();
+            prepared
+                .apply(
+                    &jobs,
+                    owner,
+                    &mut fragment,
+                    &mut remaining,
+                    &mut output,
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            if budget == 0 {
+                assert!(output.is_empty());
+            } else {
+                assert!(
+                    matches!(&output[..], [crate::resident_actor::WorkbenchEffectOutput::AutomaticCommand(text)] if text.contains("exit 7"))
+                );
+            }
+        }
     }
 
     #[tokio::test]

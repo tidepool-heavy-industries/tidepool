@@ -4,7 +4,7 @@ use crate::generated::commands::CommandsReq;
 use crate::request::ResourceCleanupOwner;
 use tidepool_bridge_effects::CommandError;
 
-mod render;
+pub(super) mod render;
 
 /// Effects retain owner settlement separately from their Haskell continuation.
 pub(super) struct CommandResolution {
@@ -459,18 +459,13 @@ where
             CommandsReq::CommandRenderWith(id, request) => {
                 answer!(observe!(render::render(&jobs, owner, &id, request)))
             }
-            CommandsReq::CommandPresentWith(id, _) => {
+            CommandsReq::CommandPresentWith(_, _) => {
                 if !permitted {
                     settled = WorkbenchOperationDisposition::Rejected;
                     return Err(ResidentActorWorkbenchError::ActorProtocol(
                         "command presentation is not authorized".into(),
                     ));
                 }
-                jobs.status(owner, &id).await.map_err(|error| {
-                    ResidentActorWorkbenchError::ActorProtocol(format!(
-                        "command presentation rejected: {error:?}"
-                    ))
-                })?;
                 settled = WorkbenchOperationDisposition::Committed;
                 environment
                     .runner
