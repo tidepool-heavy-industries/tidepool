@@ -14,7 +14,7 @@ import Tidepool.WorldImportBasis
 import Tidepool.Identity (nameSymbolIdentity)
 
 import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, evaluate, bracket, bracket_, bracketOnError, onException, fromException, throwIO, try, finally, mask)
-import Control.Concurrent (forkIO, forkFinally, killThread, myThreadId, throwTo, newEmptyMVar, putMVar, takeMVar, readMVar, threadDelay)
+import Control.Concurrent (ThreadId, forkIO, forkFinally, killThread, myThreadId, throwTo, newEmptyMVar, putMVar, takeMVar, readMVar, threadDelay)
 import Control.Monad (filterM, (>=>), foldM, forM, forM_, unless, void, when)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString as BS
@@ -2535,6 +2535,16 @@ withRetainedCountFault = withDiagnosticCountFault "original_inputs.retained_enco
 withDiagnosticCountFault :: String -> IORef Bool -> IO () -> IO a -> IO a
 withDiagnosticCountFault counter = withDiagnosticWriteFault ("tidepool-count name=" ++ counter ++ " ")
 
+-- A Make worker marker cancels the request whose bracket owns worker
+-- settlement. Killing only the marker thread can strand Make's result wait.
+-- The callback must neither join nor wait for that cancelled request.
+cancelCompilerRequestFromWorker :: ThreadId -> IO ()
+cancelCompilerRequestFromWorker requestOwner = do
+  worker <- myThreadId
+  when (worker == requestOwner)
+    (fail "compiler worker cancellation marker ran on the request owner")
+  throwTo requestOwner ThreadKilled
+
 withDiagnosticWriteFault :: String -> IORef Bool -> IO () -> IO a -> IO a
 withDiagnosticWriteFault marker fired fault action = mask $ \restore -> do
   oldEncoding <- hGetEncoding stderr
@@ -5025,10 +5035,12 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                     completed <- prepareWorldCell request >>= either (fail . show) pure
                     mapM_ (commitPreparedWorldDependencies request) completed
           fired <- newIORef False
+          requestOwner <- myThreadId
+          let frontendMarker = "tidepool-canonical-frontend module=WorldCancellationNames"
           ((interrupted,poisoned),cancelledLog) <- captureDiagnostics $ runScope (pure ()) $ \compiler -> do
             acquire compiler
-            interrupted <- try (withDiagnosticCountFault "world.cell.source_frontends.main:WorldCancellationNames" fired
-              (throwIO ThreadKilled) (issueCancellation compiler)) :: IO (Either AsyncException ())
+            interrupted <- try (withDiagnosticWriteFault frontendMarker fired
+              (cancelCompilerRequestFromWorker requestOwner) (issueCancellation compiler)) :: IO (Either AsyncException ())
             poisoned <- try (scopedRunGhc compiler (pure ())) :: IO (Either CompilerTransactionFailure ())
             pure (interrupted,poisoned)
           hPutStrLn stderr cancelledLog
@@ -5049,7 +5061,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
           let nativeCause = "injected native load failure at WorldCancellationNames frontend"
           (nativeFailure,nativeLog) <- captureDiagnostics $ runScope (pure ()) $ \compiler -> do
             acquire compiler
-            try (withDiagnosticCountFault "world.cell.source_frontends.main:WorldCancellationNames" nativeFired
+            try (withDiagnosticWriteFault frontendMarker nativeFired
               (throwIO (NativeReplyCorrupt nativeCause)) (issueCancellation compiler))
               :: IO (Either SomeException ())
           hPutStrLn stderr nativeLog
@@ -5611,13 +5623,7 @@ canonicalLoadFailureTransport = withTiming $ withScratch $ \work -> do
   cancellationFired <- newIORef False
   cancelled <- try $ withDiagnosticWriteFault
     "tidepool-canonical-frontend module=CanonicalDependency"
-    cancellationFired (do
-      worker <- myThreadId
-      when (worker == requestOwner)
-        (fail "dependency cancellation marker ran on the request owner")
-      -- Cancel the request awaiting Make, whose bracket owns worker settlement.
-      -- The callback must not join or wait for the cancelled request.
-      throwTo requestOwner ThreadKilled) compile
+    cancellationFired (cancelCompilerRequestFromWorker requestOwner) compile
   cancellationReached <- readIORef cancellationFired
   unless (cancellationReached && either (== ThreadKilled) (const False) cancelled)
     (fail "dependency frontend request cancellation lost ThreadKilled")
