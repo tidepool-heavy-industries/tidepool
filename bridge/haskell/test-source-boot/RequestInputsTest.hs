@@ -4672,9 +4672,12 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                     then any capturedByDeclaration (referencesAt 1)
                                     else null inputRefs)
                                   (fail "World execution inputs lost their actual native closure or original capture stage")
-                                when (label == "discard-input") $
-                                  unless (length (compilerReferencesAt 2) == 1
-                                      && null inputRefs)
+                                when (label == "discard-input") $ do
+                                  let exactCheckedInput = case compilerReferencesAt 2 of
+                                        [TList [TList [TInt 1,TInt 0,TInt 2],TString "discardedBaseStage"
+                                          ,_,_,_,TInt 91,TBytes _]] -> True
+                                        _ -> False
+                                  unless (exactCheckedInput && null inputRefs)
                                     (fail "discarded expression lost its checked input or acquired runtime demand")
                                 when (label == "mixed") $ do
                                   let direct entry = case entry of
