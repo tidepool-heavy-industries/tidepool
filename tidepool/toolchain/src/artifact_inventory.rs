@@ -11911,10 +11911,51 @@ mod tests {
             );
             check_raw_scope_transport(&snapshot);
             check_raw_scope_transport(widened.selection_snapshot());
+            // A proof-only scope is still authenticated data: matching its
+            // claimed identity must not admit different immutable proof bytes.
+            let required_scopes = snapshot
+                .graph_selection()
+                .unwrap()
+                .selections
+                .iter()
+                .map(|proof| proof.selection)
+                .collect::<BTreeSet<_>>();
+            let extra_scope = *snapshot
+                .scopes
+                .keys()
+                .find(|scope| !required_scopes.contains(*scope))
+                .unwrap();
+            let mut forged_snapshot = snapshot.clone();
+            let mut forged_proof = forged_snapshot.scopes[&extra_scope]
+                .proof()
+                .as_ref()
+                .clone();
+            assert!(!forged_proof.nodes.is_empty());
+            forged_proof.nodes.pop();
+            forged_snapshot.scopes.insert(
+                extra_scope,
+                crate::exact_context::ImmutableScopeProofRef::from_issued(Arc::new(forged_proof)),
+            );
+            let mut forged = original.snapshot_facts();
+            let forged_selection = match &mut forged.body {
+                NativeOfferSnapshotBody::Empty(selection)
+                | NativeOfferSnapshotBody::Partial(selection)
+                | NativeOfferSnapshotBody::Full(selection) => selection,
+            };
+            *forged_selection = ExactArtifactSelection::from_snapshot(Arc::new(forged_snapshot));
+            assert!(
+                forged.restore(&widened, &mut offer_validation).is_err(),
+                "an unselected same-ID proof with changed bytes must refuse in every offer mode"
+            );
             *selection = ExactArtifactSelection::from_snapshot(Arc::new(snapshot));
             let restored = facts.restore(&widened, &mut offer_validation).unwrap();
             check_raw_scope_transport(restored.custody_snapshot());
             assert_eq!(restored.snapshot_facts(), facts);
+            assert_eq!(
+                restored.custody_snapshot().retained_nodes().unwrap(),
+                original.custody_snapshot().retained_nodes().unwrap(),
+                "proof-only scope retention does not widen acquired nodes"
+            );
             assert_eq!(restored.is_full(), original.is_full());
             assert_eq!(
                 restored.issued_group_carriers().unwrap(),

@@ -3000,14 +3000,18 @@ impl IssuedNativeOffer {
             | NativeOfferSnapshotBody::Full(selection) => selection,
         };
         let snapshot = selection.snapshot();
-        if snapshot
-            .scopes
-            .keys()
-            .any(|scope| !source.lease.selection.scopes.contains_key(scope))
-        {
-            return Err(failure(
-                "recovered native offer scope is outside acquisition custody",
-            ));
+        // Recorded facts retain complete atomic proofs, including scopes that
+        // do not select a payload. Authenticate those bytes against the actual
+        // acquired owner before retaining them through restoration.
+        for (scope, proof) in &snapshot.scopes {
+            let acquired = source.lease.selection.scopes.get(scope).ok_or_else(|| {
+                failure("recovered native offer scope is outside acquisition custody")
+            })?;
+            if proof != acquired {
+                return Err(failure(
+                    "recovered native offer scope differs from its acquired proof",
+                ));
+            }
         }
         let graph = snapshot
             .graph_selection()
@@ -3131,6 +3135,12 @@ impl IssuedNativeOffer {
         }
         custody_selection.roots.clear();
         custody_selection.namespace.clear();
+        if matches!(&facts.body, NativeOfferSnapshotBody::Empty(_)) {
+            // Empty offers record their facts through custody, whereas Full and
+            // Partial bodies retain the supplied selection directly. Preserve
+            // the authenticated proof record without adding nodes or payloads.
+            custody_selection.scopes = snapshot.scopes.clone();
+        }
         let lease = ViewLease::from_issued_draft(
             ViewDraft {
                 roots: vec![],
