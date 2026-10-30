@@ -3427,7 +3427,7 @@ fn expression_captures_remain_private_across_publication_and_recovery() {
         ),
     ] {
         let before_roots = resident.persistent_roots_count();
-        let decision = Arc::new(PublicationDecision::new());
+        let decision = PublicationDecision::new();
         let mut cleanup = source_action_with_original(
             &mut resident,
             source.original_source().clone(),
