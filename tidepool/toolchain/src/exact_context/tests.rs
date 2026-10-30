@@ -2168,6 +2168,63 @@ fn scope_leaf_receipt_does_not_authenticate_raw_recovered_or_replaced_bytes() {
 }
 
 #[test]
+fn frontier_work_records_failed_hash_and_decode_attempts_separately() {
+    use crate::host_work::{HostWorkCounter, HostWorkObservation};
+    use tidepool_repr::execution_schema::InventoryOperation;
+    let body: Arc<[u8]> = Arc::from(&[0xff][..]); // Invalid standalone CBOR break.
+    let valid_cid = Cid::new_v1(DAG_CBOR, Code::Blake2b256.digest(&body));
+    let wrong_cid = Cid::new_v1(DAG_CBOR, Code::Blake2b256.digest(b"different"));
+    for projected in [false, true] {
+        for (cid, expected_decode) in [(wrong_cid, 0), (valid_cid, body.len() as u64)] {
+            let packet = StagedBlocks {
+                blocks: vec![(cid, Arc::clone(&body))],
+                ..Default::default()
+            };
+            let observation = HostWorkObservation::new();
+            observation.scope(|| {
+                if projected {
+                    assert!(ReachableBlocks::default()
+                        .project_roots(
+                            &packet,
+                            vec![cid],
+                            &InventoryOperation::new(Default::default())
+                        )
+                        .is_err());
+                } else {
+                    assert!(ReachableBlocks::default()
+                        .replace_roots(&packet, vec![cid])
+                        .is_err());
+                }
+            });
+            let work = observation.snapshot();
+            assert_eq!(
+                work.get(HostWorkCounter::FrontierVerifiedByte),
+                body.len() as u64
+            );
+            assert_eq!(
+                work.get(HostWorkCounter::FrontierDecodedByte),
+                expected_decode
+            );
+            assert_eq!(work.get(HostWorkCounter::FrontierIssuedScopeLeaf), 0);
+        }
+    }
+    let mut saturated = FrontierWork {
+        verified_bytes: u64::MAX,
+        decoded_bytes: u64::MAX,
+        issued_scope_leaves: u64::MAX,
+        issued_scope_bytes: u64::MAX,
+        ..Default::default()
+    };
+    saturated.record_verify(1);
+    saturated.record_decode(1);
+    saturated.record_scope_leaf(1);
+    assert_eq!(saturated.verified_bytes, u64::MAX);
+    assert_eq!(saturated.decoded_bytes, u64::MAX);
+    assert_eq!(saturated.issued_scope_leaves, u64::MAX);
+    assert_eq!(saturated.issued_scope_bytes, u64::MAX);
+}
+
+#[test]
 fn current_block_frontier_materializes_only_changed_hamt_paths() {
     let empty = ReachableBlocks::default();
     // A corpus larger than a single HAMT fanout separates bounded path

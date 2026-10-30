@@ -343,17 +343,21 @@ pub(crate) struct FrontierWork {
 impl FrontierWork {
     fn record_scope_leaf(&mut self, bytes: usize) {
         use crate::host_work::{record_host_work, HostWorkCounter};
-        self.issued_scope_leaves += 1;
-        self.issued_scope_bytes += bytes as u64;
+        self.issued_scope_leaves = self.issued_scope_leaves.saturating_add(1);
+        self.issued_scope_bytes = self.issued_scope_bytes.saturating_add(bytes as u64);
         record_host_work(HostWorkCounter::FrontierIssuedScopeLeaf, 1);
         record_host_work(HostWorkCounter::FrontierIssuedScopeByte, bytes as u64);
     }
 
-    fn record_raw_block(&mut self, bytes: usize) {
+    fn record_verify(&mut self, bytes: usize) {
         use crate::host_work::{record_host_work, HostWorkCounter};
-        self.verified_bytes += bytes as u64;
-        self.decoded_bytes += bytes as u64;
+        self.verified_bytes = self.verified_bytes.saturating_add(bytes as u64);
         record_host_work(HostWorkCounter::FrontierVerifiedByte, bytes as u64);
+    }
+
+    fn record_decode(&mut self, bytes: usize) {
+        use crate::host_work::{record_host_work, HostWorkCounter};
+        self.decoded_bytes = self.decoded_bytes.saturating_add(bytes as u64);
         record_host_work(HostWorkCounter::FrontierDecodedByte, bytes as u64);
     }
 }
@@ -499,13 +503,14 @@ impl ReachableBlocks {
                 } else {
                     operation.charge(bytes.len())?;
                     work.staged_hash_bytes += bytes.len() as u64;
+                    next.work.record_verify(bytes.len());
                     verify_block(&cid, bytes)?;
+                    next.work.record_decode(bytes.len());
                     let value = operation.decode_value(bytes, operation.limits().max_bytes)?;
                     let capacity = tag_capacity(&value);
                     operation.reserve::<Cid>(capacity)?;
                     let mut children = Vec::with_capacity(capacity);
                     snapshot_links(&value, &mut children)?;
-                    next.work.record_raw_block(bytes.len());
                     children
                 };
                 work.new_blocks += 1;
@@ -549,11 +554,12 @@ impl ReachableBlocks {
         if packet.issued_scope_leaf(&cid, bytes) {
             self.work.record_scope_leaf(bytes.len());
         } else {
+            self.work.record_verify(bytes.len());
             verify_block(&cid, bytes)?;
+            self.work.record_decode(bytes.len());
             let value: ciborium::value::Value =
                 ciborium::de::from_reader(&bytes[..]).map_err(malformed)?;
             snapshot_links(&value, &mut children)?;
-            self.work.record_raw_block(bytes.len());
         }
         // Preserve edge multiplicity, including identical child CIDs.
         for child in &children {
