@@ -3134,14 +3134,16 @@ runHeldWorldCellPlanning producer universe baseEnv timing attempt
         -- Oversize observations use cold reconstruction; this bounds optional
         -- typed/encoded/observed facts, not heap overhead, GHC residency, or
         -- accepted request size. Force before publishing dependency additions.
-        _ <- timeDetailPhase timing "world_cell" "plan_retention" (liftIO (evaluate retainedSize))
+        observedSize <- if reusable
+          then Just <$> timeDetailPhase timing "world_cell" "plan_retention" (liftIO (evaluate retainedSize))
+          else pure Nothing
         commit
-        liftIO (emitCount timing "world.cell.plan_retention_bytes" retainedSize)
-        if reusable && retainedSize <= 8 * 1024 * 1024
-          then liftIO $ do
+        liftIO (mapM_ (emitCount timing "world.cell.plan_retention_bytes") observedSize)
+        case observedSize of
+          Just size | size <= 8 * 1024 * 1024 -> liftIO $ do
             retainWorldCellPlan world (RetainedWorldCellPlan bytes selected inputs)
             emitCount timing "world.cell.plan_retained" 1
-          else liftIO $ do
+          _ -> liftIO $ do
             clearWorldCellPlan world
             emitCount timing "world.cell.plan_retention_skipped" 1
         pure bytes
