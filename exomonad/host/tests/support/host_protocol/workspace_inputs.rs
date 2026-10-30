@@ -96,6 +96,8 @@ spec = "AgentSpec.agentSpec"
 base = "prompts/base.md"
 agent = "prompts/agent.md"
 api_guide = "prompts/api-guide.md"
+[launch]
+systemd_slice = "tidepool-completion-build.slice"
 [launch.embedded]
 listen = "127.0.0.1:0"
 public_origin_scheme = "http"

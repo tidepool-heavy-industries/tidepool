@@ -242,8 +242,33 @@ async fn public_persona_command_progress_and_refusal_recovery() {
     })
     .catch_unwind()
     .await;
-    let run = issued_run
-        .expect("init must retain its issued run coordinate; workspace retained on refusal");
+    let start_report_retention = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT")
+        .map(|artifact| {
+            std::fs::copy(
+                &start_report,
+                std::path::PathBuf::from(artifact).join("public-started.json"),
+            )
+        })
+        .transpose();
+    if let Err(error) = &start_report_retention {
+        eprintln!(
+            "init report remains at {}: artifact retention failed: {error}",
+            start_report.display()
+        );
+    }
+    let run = match issued_run {
+        Ok(run) => run,
+        Err(error) => {
+            eprintln!(
+                "issued run coordinate could not be observed: {error}; cleanup ownership is unconfirmed; workspace and init report retained at {}",
+                workspace.root.display()
+            );
+            if let Err(panic) = scenario {
+                std::panic::resume_unwind(panic);
+            }
+            panic!("successful init did not expose its issued run coordinate: {error}");
+        }
+    };
     let run = run.trim();
     let stop_report = workspace.root.join("stopped.json");
     let stopped = workspace
@@ -271,11 +296,11 @@ async fn public_persona_command_progress_and_refusal_recovery() {
     provider.finish().await;
     if let Some(artifact) = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
         let artifact = std::path::PathBuf::from(artifact);
-        std::fs::copy(&start_report, artifact.join("public-started.json")).unwrap();
         std::fs::copy(&stop_report, artifact.join("public-stopped.json")).unwrap();
     }
     if let Err(panic) = scenario {
         std::panic::resume_unwind(panic);
     }
+    start_report_retention.expect("retain init report after confirmed public cleanup");
     std::fs::remove_dir_all(&workspace.root).unwrap();
 }
