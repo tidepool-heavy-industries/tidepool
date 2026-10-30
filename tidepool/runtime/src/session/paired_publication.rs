@@ -690,7 +690,11 @@ impl PersistentSession {
                         if !proof.matches(entry) {
                             return Err(super::SessionTransitionReason::PreparedValueChanged.into());
                         }
-                        writes.push(*id);
+                        if proof.proof.publication_role()
+                            == super::admission::PrivateValuePublicationRole::PublicBinding
+                        {
+                            writes.push(*id);
+                        }
                     }
                 }
                 (writes, super::BindingPublicationPolicy::ExactPromotion)
@@ -907,9 +911,9 @@ impl PersistentSession {
                         .surface,
                 }
             },
-            _completed_values: write_ids
-                .iter()
-                .filter_map(|id| completed_values.get(id).map(|proof| proof.proof.clone()))
+            _completed_values: completed_values
+                .values()
+                .map(|value| value.proof.clone())
                 .collect(),
             write_ids,
             source_keys,

@@ -6544,13 +6544,7 @@ impl ResidentWorkbenchFragment {
     }
 
     pub(crate) fn summarizes_bound_commands(&self) -> bool {
-        matches!(
-            &self.display,
-            WorkbenchDisplay::Binding {
-                captured: false,
-                ..
-            }
-        )
+        matches!(&self.display, WorkbenchDisplay::Binding { .. })
     }
 
     /// Charge streamed output and explicit display pages to the same
@@ -6667,11 +6661,9 @@ impl ToolDispatchError {
 }
 
 enum WorkbenchDisplay {
-    Binding {
-        binders: Vec<BoundBinder>,
-        // Captured bare results retain a thunk and do not summarize authored commands.
-        captured: bool,
-    },
+    Binding { binders: Vec<BoundBinder> },
+    // Retain the capture without forcing or advertising its internal binder.
+    Expression,
     Discard,
     Tool,
     ToolDispatch,
@@ -12221,14 +12213,14 @@ where
                                 return Ok(ResidentWorkbenchStep::Rejected(diagnostic));
                             }
                         };
-                        let ReadyBlock { bound, compiled, generation, observation } = ready;
+                        let ReadyBlock { bound, compiled, generation, capture } = ready;
                         begin_ready_bind_in_checkout(
                             session,
                             context,
                             bound,
                             compiled,
                             generation,
-                            observation,
+                            capture,
                             settlement,
                         )
                     })
@@ -12480,20 +12472,17 @@ fn finish_bind_step<H, O>(
     context: &crate::ActorSessionContext,
     bound: Vec<BoundBinder>,
     warnings: Vec<String>,
-    captured: bool,
+    capture: ReadyCapture,
     outcome: Result<ResidentOutcome, ResidentError>,
 ) -> Result<ResidentWorkbenchStep, ResidentActorWorkbenchError>
 where
     H: DispatchEffect<O> + Send,
     O: OutputSink + Sync,
 {
-    let display = if bound.is_empty() {
-        WorkbenchDisplay::Discard
-    } else {
-        WorkbenchDisplay::Binding {
-            binders: bound,
-            captured,
-        }
+    let display = match capture {
+        ReadyCapture::Expression(_) => WorkbenchDisplay::Expression,
+        ReadyCapture::Authored if bound.is_empty() => WorkbenchDisplay::Discard,
+        ReadyCapture::Authored => WorkbenchDisplay::Binding { binders: bound },
     };
     start_fragment_settlement(session, context, display, warnings, outcome)
 }
@@ -12504,7 +12493,7 @@ fn begin_ready_bind_in_checkout<H, O>(
     bound: Vec<BoundBinder>,
     compiled: CompiledTurn,
     generation: tidepool_repr::Generation,
-    observation: Option<(String, Option<bool>)>,
+    capture: ReadyCapture,
     settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) -> Result<ResidentWorkbenchStep, ResidentActorWorkbenchError>
 where
@@ -12519,16 +12508,19 @@ where
             compiled.into_code(),
             settlement,
         ),
-        [binder] if observation.is_some() => session.run_observation_with_sites(
-            compiled.into_code(),
-            binder,
-            generation,
-            observation
-                .as_ref()
-                .and_then(|(_, effectful)| *effectful)
-                .unwrap_or(false),
-            settlement,
-        ),
+        [binder] if matches!(capture, ReadyCapture::Expression(_)) => session
+            .run_observation_with_sites(
+                compiled.into_code(),
+                binder,
+                generation,
+                matches!(
+                    capture,
+                    ReadyCapture::Expression(
+                        tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful
+                    )
+                ),
+                settlement,
+            ),
         [binder] => session.run_bind_with_sites(
             "actor_interactive_bind",
             compiled.into_code(),
@@ -12545,14 +12537,7 @@ where
         ),
     };
     tracing::info!(target: "exomonad_actor::workbench_phase", phase = "native_item_bootstrap_completed", "workbench phase");
-    finish_bind_step(
-        session,
-        context,
-        bound,
-        warnings,
-        observation.is_some(),
-        outcome,
-    )
+    finish_bind_step(session, context, bound, warnings, capture, outcome)
 }
 
 fn declaration_receipt(binders: &[String], prologue_only: bool, generation: u64) -> String {
@@ -12654,7 +12639,9 @@ fn settle_superseded_fragment(
             })?;
             render_tool_fragment_result(&fragment.display, result, &[])?
         }
-        WorkbenchDisplay::Binding { .. } | WorkbenchDisplay::Discard => (String::new(), None),
+        WorkbenchDisplay::Binding { .. }
+        | WorkbenchDisplay::Expression
+        | WorkbenchDisplay::Discard => (String::new(), None),
     };
     if !receipt.is_empty() {
         fragment.output.push(receipt);
@@ -12729,6 +12716,7 @@ where
                     binders.iter().map(|binder| binder.name.clone()).collect()
                 }
                 WorkbenchDisplay::Discard
+                | WorkbenchDisplay::Expression
                 | WorkbenchDisplay::Tool
                 | WorkbenchDisplay::ToolDispatch => Vec::new(),
             };
@@ -12741,7 +12729,7 @@ where
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-                WorkbenchDisplay::Discard => String::new(),
+                WorkbenchDisplay::Discard | WorkbenchDisplay::Expression => String::new(),
                 WorkbenchDisplay::Tool | WorkbenchDisplay::ToolDispatch => {
                     let (text, value) = render_tool_fragment_result(
                         &fragment.display,
@@ -12779,6 +12767,7 @@ where
                         .join(", "),
                 ),
                 WorkbenchDisplay::Discard
+                | WorkbenchDisplay::Expression
                 | WorkbenchDisplay::Tool
                 | WorkbenchDisplay::ToolDispatch => None,
             };
@@ -12788,6 +12777,7 @@ where
                     binders.into_iter().map(|binder| binder.name).collect()
                 }
                 WorkbenchDisplay::Discard
+                | WorkbenchDisplay::Expression
                 | WorkbenchDisplay::Tool
                 | WorkbenchDisplay::ToolDispatch => Vec::new(),
             };
@@ -17341,11 +17331,16 @@ fn unexpected_boundary(
     ))
 }
 
+enum ReadyCapture {
+    Authored,
+    Expression(tidepool_toolchain::checked_cell::CheckedExpressionLift),
+}
+
 struct ReadyBlock {
     bound: Vec<BoundBinder>,
     compiled: CompiledTurn,
     generation: tidepool_repr::Generation,
-    observation: Option<(String, Option<bool>)>,
+    capture: ReadyCapture,
 }
 
 pub(crate) struct PreparedCellItem {
@@ -17740,26 +17735,21 @@ fn consume_admitted_cell_item(
                 ));
             }
         };
-    let observation = reservation
-        .observation_name()
-        .map(|name| {
-            use tidepool_toolchain::checked_cell::CheckedExpressionLift;
-            let item = reservation.item();
-            let effectful = match item
+    let capture = match reservation.item().kind() {
+        tidepool_toolchain::checked_cell::CheckedItemKind::Expression => {
+            let lift = reservation
+                .item()
                 .expression_lift()
                 .map_err(ResidentActorWorkbenchError::Compile)?
-            {
-                Some(CheckedExpressionLift::Pure) => false,
-                Some(CheckedExpressionLift::Effectful) => true,
-                None => {
-                    return Err(ResidentActorWorkbenchError::ActorProtocol(
-                        "checked observation lacks lift".into(),
-                    ))
-                }
-            };
-            Ok((name.to_owned(), Some(effectful)))
-        })
-        .transpose()?;
+                .ok_or_else(|| {
+                    ResidentActorWorkbenchError::ActorProtocol(
+                        "checked expression lacks lift".into(),
+                    )
+                })?;
+            ReadyCapture::Expression(lift)
+        }
+        _ => ReadyCapture::Authored,
+    };
     let TurnResult::Bind {
         bound, compiled, ..
     } = result
@@ -17772,7 +17762,7 @@ fn consume_admitted_cell_item(
         bound,
         compiled,
         generation: reservation.generation(),
-        observation,
+        capture,
     })))
 }
 
@@ -38246,6 +38236,41 @@ let execution = Arc::new(execution);
     }
 
     #[tokio::test]
+    async fn bare_expressions_preserve_lazy_results_without_binding_receipts() {
+        with_test_compiler_owner(|preparation_client| async move {
+            let (machines, public, source, _root) = actor_registry_fixture();
+            let workbench = ResidentActorWorkbench::new(machines, source.bind_preparation(preparation_client), None);
+            let (workbench, private, _cleanup) = workbench.admit_private_cell_for_test(public.clone()).await.unwrap();
+            let text = "(41 :: Int)\npure (42 :: Int)\n(error \"must remain lazy\" :: Int)\nobservation0 <- pure (43 :: Int)";
+            let (checked, prepared) = workbench.prepare_cell(private.clone(), text.into()).await.unwrap();
+            let PreparedCell { items, dependencies } = prepared;
+            assert_eq!(items.len(), 4);
+            for (index, item) in items.into_iter().enumerate() {
+                let step = workbench.begin_prepared_cell_item(private.clone(), ParsedBlock {
+                    ordinal: index + 1, total: 4, source: checked.items[index].source.clone(),
+                }, item).await.unwrap();
+                let ResidentWorkbenchStep::Committed { output, value, installed_bindings, .. } = step else {
+                    panic!("expression must complete without demanding the result");
+                };
+                assert!(value.is_none());
+                if index < 3 {
+                    assert!(output.is_empty(), "synthetic capture leaked into output: {output}");
+                    assert!(installed_bindings.is_empty());
+                } else {
+                    assert_eq!(installed_bindings, ["observation0"]);
+                    assert_eq!(output, "[bound observation0]");
+                }
+            }
+            drop(dependencies);
+            workbench.publish_completed_cell_for_test(private).await.unwrap();
+            workbench.access.with_machine(public, |session, context, _| {
+                assert_eq!(session.binding_names_in(context.placement.lexical_scope), ["observation0"]);
+                Ok(())
+            }).await.unwrap();
+        }).await;
+    }
+
+    #[tokio::test]
     async fn whole_cell_installs_bindings_before_and_after_native_bootstrap() {
         with_test_compiler_owner(
             whole_cell_installs_bindings_before_and_after_native_bootstrap_with_preparation_client,
@@ -39692,15 +39717,10 @@ let execution = Arc::new(execution);
                                         bound,
                                         compiled,
                                         generation,
-                                        observation,
+                                        capture,
                                     } = *ready;
                                     let step = begin_ready_bind_in_checkout(
-                                        session,
-                                        context,
-                                        bound,
-                                        compiled,
-                                        generation,
-                                        observation,
+                                        session, context, bound, compiled, generation, capture,
                                         settlement,
                                     )?;
                                     let ResidentWorkbenchStep::Running { outcome, .. } = &step

@@ -416,7 +416,7 @@ async fn resident_captured_source_retains_the_parked_job_for_a_later_cell() {
         let later = fixture
             .read(
                 "captured-job-later",
-                &format!("_ <- Cmd.await {job}\npure (42 :: Int)"),
+                &format!("_ <- Cmd.await {job}\ncapturedJobValue <- pure (42 :: Int)\npure capturedJobValue"),
             )
             .await;
         assert_eq!(
@@ -427,15 +427,9 @@ async fn resident_captured_source_retains_the_parked_job_for_a_later_cell() {
             later["items"][0]["operations"][0]["disposition"], "committed",
             "{later:?}"
         );
-        let observation = later["items"][1]["installedBindings"][0]
-            .as_str()
-            .expect("the later expression returns its installed observation binding");
-        fixture
-            .check_value(
-                "captured-job-value",
-                &format!("{observation} () == (42 :: Int)"),
-            )
-            .await;
+        assert_eq!(later["items"][1]["installedBindings"], serde_json::json!(["capturedJobValue"]));
+        assert_eq!(later["items"][2]["installedBindings"], serde_json::json!([]));
+        fixture.check_value("captured-job-value", "capturedJobValue == (42 :: Int)").await;
         assert_eq!(
             fixture
                 .backend
@@ -1720,8 +1714,8 @@ async fn resident_await_watch_case(case: WatchCase) {
             .await
             .expect("ready watch resumes promptly into the same cell");
         }
-        // A primary cell retains its result binding after the watch resumes;
-        // the structured tool owns its JSON result.
+        // The resumed expression retains its effect receipts; structured tools
+        // additionally return their semantic JSON result.
         let settled = tokio::time::timeout(
             std::time::Duration::from_secs(if primary { 600 } else { 5 }),
             settled_call,
@@ -2053,28 +2047,11 @@ async fn resident_await_watch_case(case: WatchCase) {
 
     if primary {
         if let Some(settled) = &settled {
-            let observation = settled["items"][0]["installedBindings"]
-                .as_array()
-                .and_then(|bindings| bindings.first())
-                .and_then(serde_json::Value::as_str)
-                .expect("the completed cell installs its result observation");
-            let verified = policy
-                .dispatch_json_boxed(ToolInvocation {
-                    context: Some(ToolInvocationContext::external(
-                        "await-watch-test".into(),
-                        "turn-verified".into(),
-                        "verify-observation".into(),
-                        Some("verify-observation".into()),
-                        None,
-                    )),
-                    name: exomonad_actor::HASKELL_TOOL.into(),
-                    arguments: ToolArguments::Raw(format!(
-                        "if {observation} () then pure () else error \"watch result changed\""
-                    )),
-                })
-                .await
-                .expect("evaluate the completed watch result");
-            assert_eq!(verified["status"], "committed", "{verified:?}");
+            assert_eq!(
+                settled["items"][0]["installedBindings"],
+                serde_json::json!([]),
+                "resumed bare expressions do not publish capture names: {settled:?}"
+            );
         }
     }
     forest.shutdown().await;

@@ -542,7 +542,26 @@ pub(super) enum CertifiedPrivateValueProof {
     HostInterface(Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrivateValuePublicationRole {
+    PublicBinding,
+    InternalExpressionCapture,
+}
+
 impl CertifiedPrivateValueProof {
+    pub(super) fn publication_role(&self) -> PrivateValuePublicationRole {
+        match self {
+            Self::Execution(proof)
+                if proof.item().kind()
+                    == tidepool_toolchain::checked_cell::CheckedItemKind::Expression =>
+            {
+                PrivateValuePublicationRole::InternalExpressionCapture
+            }
+            Self::Execution(_) | Self::HostInterface(_) => {
+                PrivateValuePublicationRole::PublicBinding
+            }
+        }
+    }
     fn generation(&self) -> u64 {
         match self {
             Self::Execution(proof) => proof.generation(),
@@ -6371,9 +6390,7 @@ impl PersistentSession {
             let mut bindings = completed
                 .iter()
                 .filter(|(_, value)| {
-                    !matches!(&value.proof, CertifiedPrivateValueProof::Execution(proof)
-                        if proof.item().kind()
-                            == tidepool_toolchain::checked_cell::CheckedItemKind::Expression)
+                    value.proof.publication_role() == PrivateValuePublicationRole::PublicBinding
                 })
                 .map(|(id, value)| DiscardedPrivateBinding {
                     id: *id,

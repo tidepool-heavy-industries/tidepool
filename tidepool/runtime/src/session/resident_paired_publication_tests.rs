@@ -3372,3 +3372,162 @@ proptest::proptest! {
         cold.context(&node.context_root).unwrap();
     }
 }
+
+#[test]
+fn expression_captures_remain_private_across_publication_and_recovery() {
+    tidepool_testing::eval_harness::require_extract();
+    let root = tempfile::tempdir().unwrap();
+    let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    let mut lib = SessionLib::open(
+        SessionId(4490),
+        root.path(),
+        ModuleEnv::standalone_default(),
+    )
+    .unwrap()
+    .with_validation_include(recipe.include.clone());
+    let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
+    tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
+        .unwrap();
+    let mut resident =
+        ResidentSession::unbootstrapped(frunk::HNil, QuietOutput, 1024 * 1024, Some(lib));
+    let source = resident.mint_notebook_scope_with_lease(None).unwrap();
+    let public = source.scope();
+    let owner = RecoveryPublicOwner::new(
+        &tidepool_repr::ActorPath::parse("root/expressions").unwrap(),
+        1,
+    )
+    .unwrap();
+    resident
+        .initialize_durable_public_scope(owner.clone(), public)
+        .unwrap();
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: public,
+            ..SessionRunContext::ROOT
+        })
+        .unwrap();
+    bootstrap_world_for(&mut resident, &recipe, &source);
+
+    for (cell, expected) in [
+        ("(41 :: Int)", vec![]),
+        ("pure (42 :: Int)", vec![]),
+        ("error \"must remain lazy\" :: Int", vec![]),
+        (
+            "observation0 <- pure (43 :: Int)\n(observation0 + 1 :: Int)",
+            vec!["observation0"],
+        ),
+        (
+            "reused <- pure (observation0 + 2 :: Int)\npure reused",
+            vec!["observation0", "reused"],
+        ),
+    ] {
+        let before_roots = resident.persistent_roots_count();
+        let decision = Arc::new(PublicationDecision::new());
+        let mut cleanup = source_action_with_original(
+            &mut resident,
+            source.original_source().clone(),
+            |resident, _| {
+                resident.begin_notebook_private_execution(public, Some(&owner), decision.clone())
+            },
+        )
+        .unwrap();
+        let execution = cleanup.admission().clone();
+        let (_, _, prefix) =
+            execute_fixture_cell_for(&mut resident, &source, &recipe, &execution, cell);
+        let private = execution.private_scope();
+        let private_ids = resident
+            .public_visibility_snapshot_in(private)
+            .unwrap()
+            .bindings;
+        let intent = resident.freeze_private_execution(&execution).unwrap();
+        let expected_writes = if cell.contains("observation0 <-") {
+            vec!["observation0"]
+        } else if cell.contains("reused <-") {
+            vec!["reused"]
+        } else {
+            vec![]
+        };
+        let writes = intent
+            .native_write_ids()
+            .iter()
+            .map(|id| resident.state.bindings().get(*id).unwrap().name.0.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(writes, expected_writes);
+        let ExecutionPublication::Bindings(base) =
+            restage_execution(&mut resident, &source, owner.clone(), intent.clone())
+        else {
+            panic!("binding-only execution");
+        };
+        assert!(matches!(
+            resident
+                .attempt_public_manifest(base.stage().unwrap(), &decision)
+                .map(crate::session::settled_manifest_attempt)
+                .unwrap(),
+            PublicManifestCommit::Durable
+        ));
+        let public_names = resident
+            .public_visibility_snapshot_in(public)
+            .unwrap()
+            .bindings
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        assert_eq!(public_names, expected);
+        let world_names = resident.state.lib().tips[&public]
+            .inspection_world
+            .as_ref()
+            .unwrap()
+            .world
+            .restoration()
+            .binding_names()
+            .map(|name| name.occurrence)
+            .collect::<Vec<_>>();
+        assert_eq!(world_names, expected);
+        let cold = recovery::load_domain_graph(
+            Arc::new(crate::session::RunRecoveryStore::open(recovery.store.path()).unwrap()),
+            crate::session::RecoveryDomainId::Root,
+        )
+        .unwrap();
+        let cold_surface = cold.surface(&owner).unwrap().unwrap();
+        assert_eq!(
+            cold_surface
+                .bindings
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        drop(prefix);
+        drop(intent);
+        assert_eq!(
+            resident
+                .close_notebook_private_execution(&mut cleanup)
+                .unwrap(),
+            crate::session::PrivateExecutionCleanupProgress::Ready
+        );
+        drop(execution);
+        drop(cleanup);
+        resident.retire_scope(private);
+        if expected_writes.is_empty() {
+            assert_eq!(
+                resident.persistent_roots_count(),
+                before_roots,
+                "expression cleanup must release its private roots"
+            );
+        }
+        assert!(resident.compile_view_in(private).is_none());
+        for (name, id) in private_ids {
+            if !expected.contains(&name.as_str()) {
+                assert!(
+                    resident.state.bindings().get(id).is_none(),
+                    "private capture remained rooted: {name}"
+                );
+            }
+        }
+    }
+}
