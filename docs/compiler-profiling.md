@@ -80,6 +80,16 @@ parents. Retain the enclosing invocation/cell spans when grouping them. A phase
 boundary does not itself identify the work count: use the owning operation's
 counters, not graph traversals added just to measure graph size.
 
+`recovery.store` separates synchronous `ensure_ready` and `get_block` calls.
+Each interval includes request submission, owner queueing, storage work and the
+reply wait; it is not an exclusive SQLite or filesystem timer. The phase count
+records calls, and an error remains an error even when its reply arrived normally.
+`RecoveryPendingBlockHit` and `RecoveryStoredBlockRead` distinguish the graph's
+pending-memory and store routes after the existing readiness check succeeds.
+The latter counts attempted reads, including missing blocks. These observations
+do not remove readiness checks or change store liveness policy. They nest inside
+materialization or recovery and must not be added to those enclosing durations.
+
 The `harness-performance-persona` cohort is a scripted, prepared-workspace
 13-cell workload. Its name does not establish execution of an authored
 `Persona.Spec`. Use it for matched workload comparisons and retain separate

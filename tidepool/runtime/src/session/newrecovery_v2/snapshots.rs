@@ -425,8 +425,16 @@ impl Blockstore for RecoveryGraph {
     fn get(&self, cid: &Cid) -> anyhow::Result<Option<Vec<u8>>> {
         self.store.ensure_ready()?;
         if let Some(bytes) = self.pending.get(cid) {
+            tidepool_toolchain::host_work::record_host_work(
+                tidepool_toolchain::host_work::HostWorkCounter::RecoveryPendingBlockHit,
+                1,
+            );
             return Ok(Some(bytes.to_vec()));
         }
+        tidepool_toolchain::host_work::record_host_work(
+            tidepool_toolchain::host_work::HostWorkCounter::RecoveryStoredBlockRead,
+            1,
+        );
         self.store.get(cid)
     }
     fn put_keyed(&self, _: &Cid, _: &[u8]) -> anyhow::Result<()> {

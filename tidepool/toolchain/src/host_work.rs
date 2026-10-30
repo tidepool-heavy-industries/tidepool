@@ -85,6 +85,10 @@ pub enum HostWorkCounter {
     FrontierDecodeInputByte,
     FrontierIssuedScopeLeaf,
     FrontierIssuedScopeByte,
+    /// Pending immutable blocks read after the recovery store's readiness check.
+    RecoveryPendingBlockHit,
+    /// Block reads delegated to the recovery store after the pending-map lookup.
+    RecoveryStoredBlockRead,
     /// Diagnostic budget: distinct phase aggregates omitted after 256 keys.
     PhaseAggregateOverflow,
 }
@@ -159,6 +163,8 @@ impl HostWorkCounter {
         Self::FrontierDecodeInputByte,
         Self::FrontierIssuedScopeLeaf,
         Self::FrontierIssuedScopeByte,
+        Self::RecoveryPendingBlockHit,
+        Self::RecoveryStoredBlockRead,
         Self::PhaseAggregateOverflow,
     ];
 }

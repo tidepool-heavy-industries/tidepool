@@ -765,7 +765,11 @@ impl RunRecoveryStore {
         }
     }
     pub(crate) fn get_block(&self, cid: Cid) -> anyhow::Result<Option<Vec<u8>>> {
-        match self.request(Operation::Get { cid }) {
+        let timing = tidepool_toolchain::timing::InvocationTiming::start_scoped(
+            "recovery.store",
+            "get_block",
+        );
+        let result = match self.request(Operation::Get { cid }) {
             Err(error) => Err(anyhow::Error::new(error)),
             Ok(Response {
                 value: Value::Get(value),
@@ -775,7 +779,9 @@ impl RunRecoveryStore {
                 value
             }
             Ok(_) => unreachable!("typed native response differs from request"),
-        }
+        };
+        timing.finish(result.is_ok());
+        result
     }
     pub(crate) fn create_domain(
         &self,
@@ -886,7 +892,11 @@ impl RunRecoveryStore {
         }
     }
     pub fn ensure_ready(&self) -> Result<(), StoreError> {
-        match self.request(Operation::Check {}) {
+        let timing = tidepool_toolchain::timing::InvocationTiming::start_scoped(
+            "recovery.store",
+            "ensure_ready",
+        );
+        let result = match self.request(Operation::Check {}) {
             Err(error) => Err(error),
             Ok(Response {
                 value: Value::Check(value),
@@ -896,7 +906,9 @@ impl RunRecoveryStore {
                 value
             }
             Ok(_) => unreachable!("typed native response differs from request"),
-        }
+        };
+        timing.finish(result.is_ok());
+        result
     }
     pub(crate) fn commit_publication(
         &self,
