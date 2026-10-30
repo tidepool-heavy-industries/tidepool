@@ -7876,12 +7876,17 @@ tidepool-reuse-error: witness failed\n";
                 "request",
                 b"tidepool-validation {\"schema\":1}\n",
             );
+            let summary = b"tidepool-compiler-summary {\"schema\":1,\"owner\":\"WorldReceipt\",\"outcome\":\"returned\",\"wall_ns\":17,\"phases\":{}}\n";
+            log_compile_timing("minimal", "request", summary);
+            assert!(diagnostic_stderr(summary).is_empty());
             tracing::debug!(target: RAW_COMPILER_DETAIL_TARGET, detail = "large payload",
                 "worker timing detail");
         });
         let output = trace.text();
         assert!(output.contains("compiler request started"));
         assert!(output.contains("tidepool-validation"));
+        assert!(output.contains("tidepool-compiler-summary"));
+        assert!(output.contains("WorldReceipt"));
         assert!(!output.contains("worker timing detail"));
         assert!(!output.contains("large payload"));
     }

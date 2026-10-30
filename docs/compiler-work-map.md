@@ -230,6 +230,13 @@ implementations are inspected through the completed target's
   observations preserve the already-held compatible HMI owner before considering
   a fresh finalized observation; this source policy has no independent execution
   claim here.
+- **Passive prepared modules:** both optimization selections classify admitted
+  candidates and canonical World originals before entering module preparation.
+  Observing those retained owners does not reinstall the phase environment.
+  Residual memo reuse and actual Make/frontend work keep `cpBeforeModule`,
+  SOURCE/boot knots and the existing after-load and completion revalidation.
+  `PhasePreparationWork` records passive observations separately from checked
+  and Make preparations on the prepared result, independently of logging.
 - **Source-scope separation:** [SourceLexicalScope](../tidepool/toolchain/src/declaration_context.rs)
   carries admitted source permission independently of the broader original
   compiler/instance adjacency. Output-issued `OriginalExecutionEvidence` owns

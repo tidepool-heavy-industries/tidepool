@@ -40,6 +40,25 @@ records without that ID are not inferred to belong to the call. Sequential phase
 totals and nested aggregates describe different coverage: do not sum inclusive
 parent and child durations. Fine-grained DEBUG spans remain opt-in.
 
+The Haskell worker's `tidepool-compiler-summary` records are enabled by
+`TIDEPOOL_TIMING_SUMMARY=1` or `TIDEPOOL_TIMING=1` and retained by the minimal
+host profile. A closed set of operation owners and phase keys bounds each
+aggregate independently of module count. Records carry worker PID, invocation
+identity, monotonic interval, process CPU and available RTS deltas; phases are
+inclusive, including native callback waits. `returned` means the operation
+returned normally, not that its typed result was successful. Synchronous errors
+retain partial measurements; cancellation can leave no terminal summary.
+Compare the union of recorded intervals with physical request service time;
+missing coverage is not zero work. Keep compiler and host clocks and CPU scopes
+explicit when correlating records.
+
+Passive candidate/canonical observations and actual phase preparations have
+separate counters. The prepared result also carries its structural preparation
+counts when logging is disabled. Declaration aggregates distinguish setup,
+body, forced receipt encoding, writing and scope release. These complement the
+existing detailed timings; neither their nested phases nor host callback waits
+should be added to their enclosing operation.
+
 The report separates compiler endpoint-submission, transaction-wrapper and
 physical-span observations using
 the producer's recorded execution layer. Their inclusive durations overlap;

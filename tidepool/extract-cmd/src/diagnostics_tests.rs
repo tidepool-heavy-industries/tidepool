@@ -32,6 +32,26 @@ fn emitted_prefixes(source: &str) -> BTreeSet<String> {
     found
 }
 
+fn daemon_emitted_prefixes(source: &str) -> BTreeSet<String> {
+    let (production, _) = source
+        .split_once("\n#[cfg(test)]\nmod tests {")
+        .expect("daemon test module must be excluded from emitter discovery");
+    emitted_prefixes(production)
+}
+
+#[test]
+fn emitter_discovery_does_not_treat_daemon_test_inputs_as_producers() {
+    let source = concat!(
+        "let emitted = \"tidepool-build-products owner=live\";\n",
+        "#[cfg(test)]\nmod tests {\n",
+        "let input = \"tidepool-test-only {}\";\n}",
+    );
+    assert_eq!(
+        daemon_emitted_prefixes(source),
+        BTreeSet::from(["tidepool-build-products ".to_string()])
+    );
+}
+
 #[test]
 fn prefix_scanner_does_not_admit_rendered_source_errors() {
     assert!(emitted_prefixes("\"tidepool-reuse-error: witness failed\"").is_empty());
@@ -54,7 +74,7 @@ fn machine_stderr_prefixes_match_the_emitters() {
     let mut emitted = emitted_prefixes(timing);
     emitted.extend(emitted_prefixes(logging));
     emitted.extend(emitted_prefixes(ghc_pipeline));
-    emitted.extend(emitted_prefixes(include_str!("daemon.rs")));
+    emitted.extend(daemon_emitted_prefixes(include_str!("daemon.rs")));
 
     let declared: BTreeSet<String> = MACHINE_STDERR_PREFIXES
         .iter()
