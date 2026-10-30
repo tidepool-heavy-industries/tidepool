@@ -3893,28 +3893,80 @@ mod normalized_dependency_tests {
                     break;
                 }
             }
+            let expected_payloads = expected
+                .iter()
+                .filter_map(|node| match node {
+                    InventoryNodeKey::Artifact(binding) => Some(binding.artifact),
+                    InventoryNodeKey::Group(_) => None,
+                })
+                .collect::<BTreeSet<_>>();
+            assert!(!expected_payloads.is_empty());
+            let mut expected_scopes = expected
+                .iter()
+                .map(|node| node.selection())
+                .collect::<BTreeSet<_>>();
+            loop {
+                let before = expected_scopes.len();
+                let ancestors = expected_scopes
+                    .iter()
+                    .flat_map(|scope| {
+                        offer.custody_snapshot().scopes[scope]
+                            .proof()
+                            .dependencies
+                            .iter()
+                            .map(|(_, target, _)| target.selection())
+                    })
+                    .collect::<Vec<_>>();
+                expected_scopes.extend(ancestors);
+                if expected_scopes.len() == before {
+                    break;
+                }
+            }
+            let receiver = ArtifactInventory::default();
+            let receiving = receiver.empty_view();
             let facts_before = offer.snapshot_facts();
             let observation = crate::host_work::HostWorkObservation::new();
             scope_proof::take_ancestry_edge_visits();
             observation.scope(|| {
-                let mut state = inventory.0.lock().unwrap();
+                let mut state = receiver.0.lock().unwrap();
+                assert!(state.selection_plans.is_empty());
                 for _ in 0..3 {
                     let mut incoming = BTreeMap::new();
                     let admitted = retain_target_group(
                         &mut state,
-                        &physical,
+                        &receiving,
                         *group,
                         offer.clone(),
-                        RetainedTargetOrigin::CurrentStage,
+                        RetainedTargetOrigin::HistoricalInput,
                         &mut incoming,
                     )
                     .unwrap();
                     assert_eq!(admitted.issued.closure, expected);
                     assert_eq!(admitted.issued.binding, *group);
                     assert!(admitted.offer.same_issuance(offer));
-                    assert!(incoming
-                        .keys()
-                        .all(|id| expected.iter().any(|node| node.artifact() == *id)));
+                    assert_eq!(
+                        incoming.keys().copied().collect::<BTreeSet<_>>(),
+                        expected_payloads,
+                        "actual acquisition must transfer every closure payload"
+                    );
+                    for (id, payload) in &incoming {
+                        assert!(Arc::ptr_eq(payload, &offer.custody_lease().payloads[id]));
+                    }
+                    assert_eq!(
+                        state
+                            .selection_plans
+                            .keys()
+                            .copied()
+                            .collect::<BTreeSet<_>>(),
+                        expected_scopes,
+                        "the previously empty receiver must install every required scope"
+                    );
+                    for scope in &expected_scopes {
+                        assert!(Arc::ptr_eq(
+                            state.selection_plans[scope].proof(),
+                            offer.custody_snapshot().scopes[scope].proof()
+                        ));
+                    }
                 }
                 let foreign = NativeGroupBinding {
                     binding: NativeGroupIssuer {
@@ -3926,10 +3978,10 @@ mod normalized_dependency_tests {
                 assert!(
                     retain_target_group(
                         &mut state,
-                        &physical,
+                        &receiving,
                         foreign,
                         offer.clone(),
-                        RetainedTargetOrigin::CurrentStage,
+                        RetainedTargetOrigin::HistoricalInput,
                         &mut BTreeMap::new(),
                     )
                     .is_err(),
