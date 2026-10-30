@@ -2,6 +2,11 @@ use super::*;
 use tidepool_runtime::session::ResidentError;
 
 #[tokio::test]
+async fn first_interactive_request_prepares_public_source_before_private_activation() {
+    interrupt_during_preview(false, Interruption::None, true, false).await;
+}
+
+#[tokio::test]
 async fn cancellation_during_original_preview_refuses_initial_provider_installation() {
     interrupt_during_preview(false, Interruption::Cancellation, true, false).await;
 }
@@ -38,6 +43,7 @@ async fn durable_fatal_preview_preserves_original_public_surface() {
 
 #[derive(Clone, Copy)]
 enum Interruption {
+    None,
     Cancellation,
     TerminalRequest,
     ActorRetirement,
@@ -376,7 +382,7 @@ async fn interrupt_during_preview_with_compiler_owner(
                     },
                 );
             }
-            Interruption::FatalPreview => {}
+            Interruption::None | Interruption::FatalPreview => {}
             Interruption::ActorRetirement => {
                 fixture
                     .kernel
@@ -393,10 +399,23 @@ async fn interrupt_during_preview_with_compiler_owner(
         release.send(()).unwrap();
         mounted
     };
+    let activation_context = if matches!(interruption, Interruption::None) {
+        let deployment = descriptor
+            .clone()
+            .with_source_dependency(context.source_dependency().clone())
+            .session_context(context.actor);
+        assert!(matches!(
+            deployment.source_layer,
+            crate::ActorSourceRoots::Deployment(_)
+        ));
+        deployment
+    } else {
+        context.clone()
+    };
     let (parked, (binding, module, certificate, interface)) = {
         let park = behavior.park_interactive(
             &fixture.kernel,
-            &context,
+            &activation_context,
             crate::ResidentInteractiveSession {
                 request,
                 hole,
@@ -416,7 +435,57 @@ async fn interrupt_during_preview_with_compiler_owner(
         };
         (park.await, mounted)
     };
+    if matches!(interruption, Interruption::None) {
+        assert!(matches!(parked.unwrap(), InteractivePark::Parked));
+        assert!(behavior.policy_installed);
+        assert!(behavior.installed_tools.current().is_some());
+        assert!(matches!(&behavior.standing,
+            ResidentStanding::Interactive(awaiting) if awaiting.request.request == request_id));
+        assert!(behavior.outstanding_interactive.is_some());
+        assert!(fixture.environment.actors.lock()[&context.actor].interactive_policy_installed);
+        let mut receipt = machines
+            .checkout_run(context.placement.session)
+            .unwrap()
+            .detach();
+        let resident = receipt.machine();
+        assert_eq!(
+            resident
+                .current_binding_in(context.placement.lexical_scope, "sessionInput")
+                .unwrap()
+                .0,
+            binding,
+            "the initial request publishes its exact original input"
+        );
+        let selected = resident
+            .compile_view_in(context.placement.lexical_scope)
+            .unwrap()
+            .exact_declaration_context()
+            .unwrap()
+            .published_source_original_selections()
+            .unwrap();
+        assert!(
+            !selected.is_empty(),
+            "the initial public surface retains its issued source originals"
+        );
+        let tools = behavior.installed_tools.current().unwrap();
+        assert_eq!(tools.actor(), context.actor);
+        assert!(tools.tools().is_some());
+        assert!(
+            staged_tools.lock().is_some(),
+            "the first request ran real policy preparation"
+        );
+        resident.close_realm(context.placement.resource_scope);
+        let holes = resident
+            .parked_holes()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        receipt.restore_suspended(holes);
+        fixture.finish().await;
+        return;
+    }
     match interruption {
+        Interruption::None => unreachable!("successful activation handled above"),
         Interruption::Cancellation => assert!(
             matches!(parked.unwrap(), InteractivePark::Cancelled(actual) if actual == request_id)
         ),
