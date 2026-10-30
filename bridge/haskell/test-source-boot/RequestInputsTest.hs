@@ -14,7 +14,7 @@ import Tidepool.WorldImportBasis
 import Tidepool.Identity (nameSymbolIdentity)
 
 import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, bracket, bracketOnError, onException, fromException, throwIO, try, finally, mask)
-import Control.Concurrent (forkIO, forkFinally, killThread, newEmptyMVar, putMVar, takeMVar, readMVar, threadDelay)
+import Control.Concurrent (forkIO, forkFinally, killThread, myThreadId, throwTo, newEmptyMVar, putMVar, takeMVar, readMVar, threadDelay)
 import Control.Monad ((>=>), foldM, forM, forM_, unless, void, when)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString as BS
@@ -5465,7 +5465,20 @@ canonicalLoadFailureTransport = withTiming $ withScratch $ \work -> do
   check (InterfaceInputMissing ("main", "ExactFailureOwner"))
     (== InterfaceInputMissing ("main", "ExactFailureOwner"))
   check UnclassifiedLoadFault (== UnclassifiedLoadFault)
-  check ThreadKilled (== ThreadKilled)
+  requestOwner <- myThreadId
+  cancellationFired <- newIORef False
+  cancelled <- try $ withDiagnosticWriteFault
+    "tidepool-canonical-frontend module=CanonicalDependency"
+    cancellationFired (do
+      worker <- myThreadId
+      when (worker == requestOwner)
+        (fail "dependency cancellation marker ran on the request owner")
+      -- Cancel the request awaiting Make, whose bracket owns worker settlement.
+      -- The callback must not join or wait for the cancelled request.
+      throwTo requestOwner ThreadKilled) compile
+  cancellationReached <- readIORef cancellationFired
+  unless (cancellationReached && either (== ThreadKilled) (const False) cancelled)
+    (fail "dependency frontend request cancellation lost ThreadKilled")
   let diagnosticFailure :: Exception failure => IO () -> (failure -> Bool) -> IO ()
       diagnosticFailure reportFailure matches = do
         frontendFired <- newIORef False
