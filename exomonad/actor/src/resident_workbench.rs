@@ -28730,6 +28730,18 @@ let private = Arc::new(private);
                         .unwrap();
                     assert_eq!(prepared.installation_work, expected_work);
                     let next_scope = prepared.candidate.scope.scope();
+                    let prepared_source = (descriptor.persistence_policy()
+                        == crate::ActorPersistencePolicy::Ephemeral)
+                        .then(|| {
+                            next_installation
+                                .tools
+                                .as_ref()
+                                .unwrap()
+                                ._source_original
+                                .as_ref()
+                                .unwrap()
+                                .clone()
+                        });
                     workbench
                         .access
                         .with_machine(context.clone(), move |session, context, _| {
@@ -28749,11 +28761,21 @@ let private = Arc::new(private);
                                     before.reachable_values()
                                 )
                             );
-                            assert!(session
-                                .compile_view_in(next_scope)
-                                .unwrap()
-                                .exact_declaration_context()
-                                .is_none());
+                            let candidate_view = session.compile_view_in(next_scope).unwrap();
+                            match prepared_source {
+                                Some(expected) => {
+                                    let selected = candidate_view
+                                        .exact_declaration_context()
+                                        .unwrap()
+                                        .published_source_original_selections()
+                                        .unwrap();
+                                    assert_eq!(selected.len(), 1);
+                                    assert!(selected[0].same_authenticated_selection(&expected));
+                                }
+                                None => {
+                                    assert!(candidate_view.exact_declaration_context().is_none())
+                                }
+                            }
                             Ok(())
                         })
                         .await
