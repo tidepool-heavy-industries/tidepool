@@ -35,6 +35,7 @@ import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getModificationTime, getPermissions, getTemporaryDirectory, listDirectory, makeAbsolute, removeFile, removeDirectory, setPermissions, Permissions(..))
 import System.Posix.Files (createSymbolicLink)
 import System.FilePath ((</>), takeDirectory, makeRelative, takeExtension, dropExtension, pathSeparator)
+import System.IO.Error (isDoesNotExistError)
 import System.IO (hClose, hFlush, hGetLine, hPutStrLn, openTempFile, Handle, stderr, stdin, stdout, utf8, BufferMode(NoBuffering), hGetEncoding, hGetBuffering, hSetEncoding, hSetBuffering, hSetBinaryMode)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Foreign.C.String (CString, withCString)
@@ -6080,9 +6081,13 @@ retainedCompilationPublication = withTiming $ withScratch $ \work -> do
         ++ " observed_files=" ++ show (length [() | line <- lines diagnostics
               , "tidepool-count name=hash_bytes.observed_file." `isPrefixOf` line]))
       check env current = do
-        fresh <- revalidateSourceSelectedOriginals selected
+        freshness <- try (revalidateSourceSelectedOriginals selected) :: IO (Either IOException Bool)
         let selectedUnchanged = all (\path -> Map.lookup path current == Map.lookup path originals) selectedPaths
-        unless (fresh == selectedUnchanged)
+            selectedMissing = any (\source -> Map.lookup (dependencySourcePath source) current == Just Nothing)
+              (dependencySources (selectedOriginalEvidence selected))
+        unless (case freshness of
+            Left failure -> selectedMissing && isDoesNotExistError failure
+            Right fresh -> not selectedMissing && fresh == selectedUnchanged)
           (fail "native completion source freshness disagreed with its captured bytes and ordered negative lookups")
         before <- receipts
         (result,diagnostics) <- captureDiagnostics
