@@ -4653,6 +4653,10 @@ impl RequestCompilerInputs {
         roots: NativeRootDemand<'_>,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<DemandNativeInputs, DemandNativeInputsError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "products.demanded_native_inputs",
+            "select_roots",
+        );
         crate::host_work::checkpoint().map_err(CompileError::from)?;
         if !Arc::ptr_eq(&self.source_support, demand.source_support())
             || !Arc::ptr_eq(&self.metadata.retained, &demand.metadata().retained)
@@ -4841,6 +4845,7 @@ impl RequestCompilerInputs {
                 direct.insert(id);
             }
         }
+        timing.advance("qualify_availability");
         let availability = self.native_selection.availability.for_compiler_roots(
             demand.compiler_roles(),
             self.artifacts(),
@@ -4848,6 +4853,7 @@ impl RequestCompilerInputs {
             budget,
             &mut work,
         )?;
+        timing.advance("validate_namespace");
         for row in availability.rows() {
             budget.checkpoint()?;
             crate::artifact_inventory::validate_consumed_native_namespace(
@@ -4856,6 +4862,7 @@ impl RequestCompilerInputs {
             )?;
         }
         availability.validate_role_coverage(demand.compiler_roles())?;
+        timing.advance("permission_delta");
         let mut changed = BTreeMap::new();
         for row in availability.rows() {
             let id = row.original.descriptor.id;
@@ -4871,7 +4878,7 @@ impl RequestCompilerInputs {
             }
         }
         let permission_delta = IssuedNativePermissionDelta::issue(Arc::clone(self), changed);
-        Ok(DemandNativeInputs {
+        let inputs = DemandNativeInputs {
             cold: Arc::clone(self),
             demand,
             native_selection: SelectedNativeInputs {
@@ -4880,7 +4887,9 @@ impl RequestCompilerInputs {
             },
             permission_delta,
             work,
-        })
+        };
+        timing.finish(true);
+        Ok(inputs)
     }
 }
 
@@ -13301,6 +13310,10 @@ impl WorldProgramContinuation {
         produced: &crate::checked_cell::ProducedValueTypeInterfaces,
         validation: &mut PackageInterfaceValidation,
     ) -> Result<DemandedWorldCompilerInputs, CompileError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "products.world_stage.inputs",
+            "checked_types",
+        );
         let initial = Arc::clone(&prepared.initial);
         if !Arc::ptr_eq(products.operation(), initial.operation()) {
             return Err(failure(
@@ -13316,15 +13329,18 @@ impl WorldProgramContinuation {
         let checked_types = checked_values.selected_type_interfaces(&operation)?;
         // Visible checked values own TYPE inputs separately from the World's
         // primary declaration/source namespace. Only this stage borrows them.
+        timing.advance("type_interfaces");
         let stage_primary = if checked_types.is_empty() {
             self.primary.clone()
         } else {
             self.primary.with_type_interfaces(&checked_types)?.primary
         };
         let stage_inputs = stage_primary.inputs();
+        timing.advance("prefix_inputs");
         let demand = decoded.prefix_inputs(stage_inputs)?;
         // Prefix source/TYPE projection carries no new executable choice.
         // The empty owner belongs to that prefix, separately from initial.
+        timing.advance("certify_receipt_groups");
         let prefix_groups = demand.certify_receipt_groups(
             &ReceiptNativeInputDemand {
                 sources: Vec::new(),
@@ -13333,6 +13349,7 @@ impl WorldProgramContinuation {
             &[],
             validation,
         )?;
+        timing.advance("original_bindings");
         let metadata = receipt
             .modules
             .iter()
@@ -13346,6 +13363,7 @@ impl WorldProgramContinuation {
                 metadata,
             )
             .map_err(compiler_evidence_failure)?;
+        timing.advance("project_world_stage_inputs");
         let support = stage_inputs.source_support.project_world_stage_inputs(
             &demand.demand,
             &demand.native_selection.availability,
@@ -13358,6 +13376,7 @@ impl WorldProgramContinuation {
             produced,
             &operation,
         )?;
+        timing.advance("assemble");
         let groups = match initial.selection() {
             Some(selection) => Arc::clone(selection.selected_groups()),
             None => {
@@ -13397,6 +13416,7 @@ impl WorldProgramContinuation {
             products,
             produced,
         );
+        timing.finish(true);
         Ok(inputs)
     }
 
@@ -14718,6 +14738,10 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         &self,
         cold: &Arc<RequestCompilerInputs>,
     ) -> Result<DemandNativeInputs, CompileError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "products.world_stage.prefix_inputs",
+            "collect_roots",
+        );
         let operation = self.program.validation().inventory.as_ref();
         let charge = |result: Result<(), tidepool_repr::execution_schema::ParseError>| {
             result.map_err(|error| compiler_evidence_failure(error.into()))
@@ -14814,12 +14838,17 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
                 }
             }
         }
+        timing.advance("demanded_compiler_projection");
         let demand = cold.demanded_compiler_projection(&roots, operation)?;
-        cold.demanded_native_inputs(demand, &BTreeSet::new(), operation)
+        timing.advance("demanded_native_inputs");
+        let result = cold
+            .demanded_native_inputs(demand, &BTreeSet::new(), operation)
             .map_err(|error| match error {
                 DemandNativeInputsError::Compiler(error) => error,
                 other => failure(format!("world prefix compiler inputs refused: {other}")),
-            })
+            });
+        timing.finish(result.is_ok());
+        result
     }
 
     /// Issue segment original products from this already-decoded world source
