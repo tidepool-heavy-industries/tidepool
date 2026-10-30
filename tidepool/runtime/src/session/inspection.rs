@@ -599,7 +599,7 @@ pub enum WorldInspectionError {
     SourceUnreadable(String),
     #[error(transparent)]
     Runtime(#[from] crate::RuntimeError),
-    #[error("compiler world observation close is unconfirmed")]
+    #[error("{}", .close.failure_message(.primary.as_deref().map(|error| error as &dyn std::fmt::Display)))]
     CompilerClose {
         primary: Option<Box<WorldInspectionError>>,
         close: crate::CompilerTransactionClose,

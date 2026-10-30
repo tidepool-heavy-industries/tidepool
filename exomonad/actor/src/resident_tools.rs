@@ -72,7 +72,8 @@ pub(crate) use operation_settlement::{HostedOperationWeak, ProviderFinalization}
 
 /// Attribution belongs to the transition that wins cancellation. It grants
 /// neither request acceptance, native cleanup acknowledgment nor recovery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkbenchCancellationCause {
     DeliveredInput,
     ProviderFailureCleanup,
@@ -576,10 +577,10 @@ impl WorkbenchExecutionControl {
                 // An exited actor carries actual display settlements through
                 // the receipt-bearing failure. A displayless owner still seals
                 // its admission while preserving the original failure class.
-                let exited = match &reply {
-                    Err(crate::KernelInvocationFailure::ActorExited(actor)) => Some(*actor),
-                    _ => None,
-                };
+                let exited = reply
+                    .as_ref()
+                    .err()
+                    .and_then(|failure| failure.exited_actor());
                 if let Some(actor) = exited {
                     let mut projected = Err(crate::KernelInvocationFailure::Failed {
                         actor,
@@ -600,6 +601,14 @@ impl WorkbenchExecutionControl {
             }
             if let Some(supersession) = self.generation_supersession.get() {
                 retain_committed_generation_operation(&mut reply, supersession.operation());
+            }
+            if let (Err(failure), Some(cause)) = (&mut reply, self.cancellation_cause.get()) {
+                if failure.cancellation_cause().is_none() {
+                    *failure = crate::KernelInvocationFailure::WithCancellation {
+                        source: Box::new(failure.clone()),
+                        cause: *cause,
+                    };
+                }
             }
             *current = Some(reply.clone());
             true
@@ -784,10 +793,12 @@ impl WorkbenchExecutionControl {
                 _ => WorkbenchCancellationOutcome::PublicationSettled { execution, reply },
             };
         }
-        if matches!(
-            &reply,
-            Err(crate::KernelInvocationFailure::CleanupUnconfirmed { .. })
-        ) {
+        if reply.as_ref().err().is_some_and(|failure| {
+            matches!(
+                failure.without_cancellation(),
+                crate::KernelInvocationFailure::CleanupUnconfirmed { .. }
+            )
+        }) {
             return WorkbenchCancellationOutcome::Unconfirmed { execution };
         }
         if matches!(
@@ -1788,7 +1799,11 @@ impl ResidentToolClient {
                 let reply = control.settle_reply(Err(self.actor.unavailable_invocation(
                     "admitted workbench reply was lost; cleanup remains unconfirmed",
                 )));
-                if matches!(&reply, Err(crate::KernelInvocationFailure::ActorExited(_))) {
+                if reply
+                    .as_ref()
+                    .err()
+                    .is_some_and(|failure| failure.exited_actor().is_some())
+                {
                     return Err(ResidentToolError::Unavailable(
                         "the actor stopped before settling the workbench invocation".into(),
                     ));
@@ -1947,6 +1962,29 @@ mod tests {
             output_schema: None,
             kind,
         }
+    }
+
+    #[test]
+    fn settled_failure_retains_winning_cancellation_cause_without_changing_failure() {
+        let control = WorkbenchExecutionControl::untracked();
+        assert!(control.request_cancellation_with_cause(WorkbenchCancellationCause::DeliveredInput));
+        assert!(!control.request_cancellation_with_cause(WorkbenchCancellationCause::Retirement));
+        let actor = crate::ActorRef::first(crate::ActorId(7));
+        let reply = control.settle_reply(Err(crate::KernelInvocationFailure::Cancelled { actor }));
+        let failure = reply.unwrap_err();
+        assert_eq!(
+            failure.cancellation_cause(),
+            Some(WorkbenchCancellationCause::DeliveredInput)
+        );
+        assert!(failure.is_cancelled());
+        assert!(failure.receipts().is_empty());
+        assert_eq!(control.terminal_reply().unwrap().unwrap_err(), failure);
+        // An unobserved cancellation does not acquire a guessed initiator.
+        let control = WorkbenchExecutionControl::untracked();
+        let failure = control
+            .settle_reply(Err(crate::KernelInvocationFailure::Cancelled { actor }))
+            .unwrap_err();
+        assert_eq!(failure.cancellation_cause(), None);
     }
 
     #[test]
@@ -2507,7 +2545,15 @@ mod tests {
             if cleanup_failed_first {
                 control.settle(failure.clone());
                 control.settle(terminal_reply());
-                assert_eq!(control.settled().await, failure);
+                let settled = control.settled().await.unwrap_err();
+                assert_eq!(
+                    settled.without_cancellation(),
+                    failure.as_ref().unwrap_err()
+                );
+                assert_eq!(
+                    settled.cancellation_cause(),
+                    Some(WorkbenchCancellationCause::Unknown)
+                );
                 assert!(matches!(
                     control.cancellation_outcome(
                         WorkbenchExecutionId::from_digest([6; 16]),

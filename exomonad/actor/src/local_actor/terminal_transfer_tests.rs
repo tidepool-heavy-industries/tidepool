@@ -77,6 +77,7 @@ impl KernelBehavior for CompletionProbe {
                             diagnostic: Some(tidepool_toolchain::failclass::FailureEnvelope {
                                 class: tidepool_toolchain::failclass::FailureClass::UserHaskell,
                                 phase: tidepool_toolchain::failclass::Phase::Compile,
+                                compiler_close: None,
                                 cause: Some(tidepool_toolchain::failclass::CompileFailureCause::SourceDiagnostics),
                                 message: "typed carrier control".into(),
                             }),

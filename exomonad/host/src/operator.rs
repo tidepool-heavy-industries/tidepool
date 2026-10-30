@@ -663,10 +663,18 @@ where
     // Ractor now owns the request, including when this response future is dropped.
     let response = match receive.await {
         Ok(Ok(result)) => bounded_response(map_result(result)),
-        Ok(Err(KernelInvocationFailure::Workbench(failure))) => {
-            bounded_response(map_failure(failure))
+        Ok(Err(mut failure)) => {
+            // Cancellation attribution does not change the operation's response shape.
+            while let KernelInvocationFailure::WithCancellation { source, .. } = failure {
+                failure = *source;
+            }
+            match failure {
+                KernelInvocationFailure::Workbench(failure) => {
+                    bounded_response(map_failure(failure))
+                }
+                failure => invocation_error(failure),
+            }
         }
-        Ok(Err(e)) => invocation_error(e),
         Err(e) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",

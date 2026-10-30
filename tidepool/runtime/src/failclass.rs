@@ -358,11 +358,18 @@ impl RuntimeError {
                     .as_ref()
                     .map_or_else(RuntimeFailureFacts::empty, |error| error.failure_facts());
                 facts.requires_recovery |= !close.resources_retired();
-                facts.diagnostic = Some(FailureEnvelope::new(
-                    FailureClass::Runtime,
-                    Phase::Compile,
-                    self.to_string(),
-                ));
+                let message = facts.diagnostic.as_ref().map_or_else(
+                    || self.to_string(),
+                    |primary| close.failure_message(Some(&primary.message)),
+                );
+                let mut diagnostic =
+                    FailureEnvelope::new(FailureClass::Runtime, Phase::Compile, message);
+                diagnostic.cause = facts
+                    .diagnostic
+                    .as_ref()
+                    .and_then(|primary| primary.cause.clone());
+                diagnostic.compiler_close = Some(close.diagnostic());
+                facts.diagnostic = Some(diagnostic);
                 facts.forbid_fallback()
             }
             Self::SourceAdmission(error) => RuntimeFailureFacts {
@@ -402,6 +409,9 @@ impl crate::session::CellCheckFailure {
         // The check owns its phase even when admission or native session state refused it.
         facts.layer = Some(crate::session::WorkbenchFailureLayer::Compile);
         if let Some(close) = &self.compiler_close {
+            if let Some(diagnostic) = &mut facts.diagnostic {
+                diagnostic.compiler_close = Some(close.diagnostic());
+            }
             facts.requires_recovery |= !close.resources_retired();
             if !matches!(
                 close,
@@ -424,11 +434,18 @@ impl crate::session::WorldInspectionError {
                     .as_ref()
                     .map_or_else(RuntimeFailureFacts::empty, |error| error.failure_facts());
                 facts.requires_recovery |= !close.resources_retired();
-                facts.diagnostic = Some(FailureEnvelope::new(
-                    FailureClass::Infra,
-                    Phase::Compile,
-                    self.to_string(),
-                ));
+                let message = facts.diagnostic.as_ref().map_or_else(
+                    || self.to_string(),
+                    |primary| close.failure_message(Some(&primary.message)),
+                );
+                let mut diagnostic =
+                    FailureEnvelope::new(FailureClass::Infra, Phase::Compile, message);
+                diagnostic.cause = facts
+                    .diagnostic
+                    .as_ref()
+                    .and_then(|primary| primary.cause.clone());
+                diagnostic.compiler_close = Some(close.diagnostic());
+                facts.diagnostic = Some(diagnostic);
                 facts.forbid_fallback()
             }
             Self::UnsupportedSource
@@ -710,6 +727,94 @@ mod tests {
         });
         assert!(error.failure_facts().requires_recovery());
         assert_eq!(error.failure_facts().fallback(), FailureFallback::Forbidden);
+    }
+
+    #[test]
+    fn world_close_retains_primary_diagnostic_without_relaxing_recovery_or_fallback() {
+        use tidepool_extract_cmd::{
+            CompilerTransactionClose as Close, CompilerTransactionCloseEvidence,
+            CompilerTransactionCloseReason, CompilerTransactionRetirement,
+        };
+        for retired in [false, true] {
+            let evidence = CompilerTransactionCloseEvidence::new(
+                CompilerTransactionCloseReason::FailedRequest,
+                CompilerTransactionRetirement::DaemonUnobserved { disconnect: None },
+            );
+            let close = if retired {
+                Close::Retired(evidence)
+            } else {
+                Close::Unconfirmed(evidence)
+            };
+            for present in [false, true] {
+                let primary = present.then(|| {
+                    Box::new(crate::session::WorldInspectionError::from(
+                        CompileError::Diagnostics(vec![tidepool_toolchain::diag::ExtractDiag {
+                            span: None,
+                            severity: tidepool_toolchain::diag::DiagnosticSeverity::Error,
+                            message: "Couldn't match expected type Int with Bool".into(),
+                        }]),
+                    ))
+                });
+                let error = crate::session::WorldInspectionError::CompilerClose {
+                    primary,
+                    close: close.clone(),
+                };
+                let facts = error.failure_facts();
+                assert_eq!(facts.fallback(), FailureFallback::Forbidden);
+                assert!(facts.requires_recovery());
+                let diagnostic = facts.diagnostic().unwrap();
+                assert_eq!(diagnostic.class, FailureClass::Infra);
+                assert_eq!(
+                    diagnostic.cause,
+                    present.then_some(
+                        tidepool_toolchain::failclass::CompileFailureCause::SourceDiagnostics
+                    )
+                );
+                assert_eq!(diagnostic.compiler_close, Some(close.diagnostic()));
+                if present {
+                    assert!(diagnostic
+                        .message
+                        .starts_with("Couldn't match expected type Int with Bool"));
+                }
+                assert!(diagnostic
+                    .message
+                    .ends_with("compiler close remains unconfirmed"));
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_close_preserves_the_primary_compiler_message() {
+        let primary = RuntimeError::Compile(CompileError::Diagnostics(vec![
+            tidepool_toolchain::diag::ExtractDiag {
+                span: None,
+                severity: tidepool_toolchain::diag::DiagnosticSeverity::Error,
+                message: "Actual GHC refusal with λ and a source position".into(),
+            },
+        ]));
+        let close = tidepool_extract_cmd::CompilerTransactionClose::Unconfirmed(
+            tidepool_extract_cmd::CompilerTransactionCloseEvidence::new(
+                tidepool_extract_cmd::CompilerTransactionCloseReason::FailedRequest,
+                tidepool_extract_cmd::CompilerTransactionRetirement::DaemonUnobserved {
+                    disconnect: None,
+                },
+            ),
+        );
+        let error = RuntimeError::CompilerClose {
+            primary: Some(Box::new(primary)),
+            close,
+        };
+        let facts = error.failure_facts();
+        let diagnostic = facts.diagnostic().unwrap();
+        assert!(diagnostic
+            .message
+            .starts_with("Actual GHC refusal with λ and a source position"));
+        assert_eq!(
+            diagnostic.cause,
+            Some(tidepool_toolchain::failclass::CompileFailureCause::SourceDiagnostics)
+        );
+        assert!(facts.requires_recovery());
+        assert_eq!(facts.fallback(), FailureFallback::Forbidden);
     }
 
     #[test]

@@ -431,6 +431,254 @@ impl CompilerTransactionClose {
     }
 }
 
+/// Bounded reporting facts, never a compiler settlement or publication permit.
+/// Input custody and recursively retained closes remain with their original owner.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompilerCloseDiagnostic {
+    pub kind: CompilerCloseKind,
+    pub resources_retired: bool,
+    pub reason: Option<CompilerCloseReasonDiagnostic>,
+    pub retirement: Option<CompilerRetirementDiagnostic>,
+    pub earlier_closes: usize,
+    pub earlier_unconfirmed: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompilerCloseKind {
+    NotStarted,
+    Clean,
+    Retired,
+    Unconfirmed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompilerCloseReasonDiagnostic {
+    AdmissionAborted {
+        phase: CompilerTransactionClosePhase,
+    },
+    AdmissionFailed {
+        phase: CompilerTransactionClosePhase,
+        error: CompilerIoDiagnostic,
+    },
+    FailedRequest,
+    Abandoned,
+    Cancelled,
+    EndFailed {
+        phase: CompilerTransactionClosePhase,
+        error: CompilerIoDiagnostic,
+    },
+    FrontendExitUnsuccessful,
+    FrontendRetirementUnconfirmed,
+    FrontendReportedFailure,
+}
+
+impl CompilerCloseReasonDiagnostic {
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::AdmissionAborted { .. } => "admission_aborted",
+            Self::AdmissionFailed { .. } => "admission_failed",
+            Self::FailedRequest => "failed_request",
+            Self::Abandoned => "abandoned",
+            Self::Cancelled => "cancelled",
+            Self::EndFailed { .. } => "end_failed",
+            Self::FrontendExitUnsuccessful => "frontend_exit_unsuccessful",
+            Self::FrontendRetirementUnconfirmed => "frontend_retirement_unconfirmed",
+            Self::FrontendReportedFailure => "frontend_reported_failure",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompilerIoDiagnostic {
+    pub kind: String,
+    pub raw_os_error: Option<i32>,
+}
+impl CompilerIoDiagnostic {
+    fn from_io(error: &io::Error) -> Self {
+        Self {
+            kind: format!("{:?}", error.kind()),
+            raw_os_error: error.raw_os_error(),
+        }
+    }
+    fn from_cause(error: &CompilerIoCause) -> Self {
+        Self {
+            kind: format!("{:?}", error.kind),
+            raw_os_error: error.raw_os_error,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompilerWorkerDiagnostic {
+    Reaped {
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    },
+    WaitUnconfirmed {
+        error: CompilerIoDiagnostic,
+    },
+}
+impl CompilerWorkerDiagnostic {
+    fn exit(status: &std::process::ExitStatus) -> Self {
+        use std::os::unix::process::ExitStatusExt;
+        Self::Reaped {
+            exit_code: status.code(),
+            signal: status.signal(),
+        }
+    }
+    fn worker(worker: &CompilerWorkerRetirement) -> Self {
+        match worker {
+            CompilerWorkerRetirement::Reaped(status) => Self::exit(status),
+            CompilerWorkerRetirement::WaitUnconfirmed(error) => Self::WaitUnconfirmed {
+                error: CompilerIoDiagnostic::from_cause(error),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompilerRetirementDiagnostic {
+    DaemonUnobserved {
+        disconnect_error: Option<CompilerIoDiagnostic>,
+    },
+    DaemonEndAcknowledged {
+        epoch: [u8; 32],
+        admission_id: u64,
+    },
+    DaemonObserved {
+        epoch: [u8; 32],
+        admission_id: u64,
+        worker_slot: u32,
+        worker: CompilerWorkerDiagnostic,
+        termination_error: Option<CompilerIoDiagnostic>,
+        failure: CompilerIoDiagnostic,
+    },
+    Direct {
+        frontend: CompilerWorkerDiagnostic,
+        worker: Option<CompilerWorkerDiagnostic>,
+    },
+}
+
+impl CompilerTransactionClose {
+    pub fn diagnostic(&self) -> CompilerCloseDiagnostic {
+        let (kind, evidence) = match self {
+            Self::NotStarted => (CompilerCloseKind::NotStarted, None),
+            Self::Clean => (CompilerCloseKind::Clean, None),
+            Self::Retired(evidence) => (CompilerCloseKind::Retired, Some(evidence)),
+            Self::Unconfirmed(evidence) => (CompilerCloseKind::Unconfirmed, Some(evidence)),
+        };
+        let mut summary = CompilerCloseDiagnostic {
+            kind,
+            resources_retired: self.resources_retired(),
+            reason: None,
+            retirement: None,
+            earlier_closes: 0,
+            earlier_unconfirmed: 0,
+        };
+        if let Some(evidence) = evidence {
+            use CompilerTransactionCloseReason as Reason;
+            summary.reason = Some(match &evidence.reason {
+                Reason::AdmissionAborted(phase) => {
+                    CompilerCloseReasonDiagnostic::AdmissionAborted { phase: *phase }
+                }
+                Reason::AdmissionFailed(error) => CompilerCloseReasonDiagnostic::AdmissionFailed {
+                    phase: error.phase,
+                    error: CompilerIoDiagnostic::from_io(&error.source),
+                },
+                Reason::EndFailed(error) => CompilerCloseReasonDiagnostic::EndFailed {
+                    phase: error.phase,
+                    error: CompilerIoDiagnostic::from_io(&error.source),
+                },
+                Reason::FailedRequest => CompilerCloseReasonDiagnostic::FailedRequest,
+                Reason::Abandoned => CompilerCloseReasonDiagnostic::Abandoned,
+                Reason::Cancelled => CompilerCloseReasonDiagnostic::Cancelled,
+                Reason::FrontendExitUnsuccessful => {
+                    CompilerCloseReasonDiagnostic::FrontendExitUnsuccessful
+                }
+                Reason::FrontendRetirementUnconfirmed => {
+                    CompilerCloseReasonDiagnostic::FrontendRetirementUnconfirmed
+                }
+                Reason::FrontendReportedFailure => {
+                    CompilerCloseReasonDiagnostic::FrontendReportedFailure
+                }
+            });
+            summary.retirement = Some(match &evidence.retirement {
+                CompilerTransactionRetirement::DaemonUnobserved { disconnect } => {
+                    CompilerRetirementDiagnostic::DaemonUnobserved {
+                        disconnect_error: disconnect
+                            .as_ref()
+                            .and_then(|result| result.as_ref().err())
+                            .map(|error| CompilerIoDiagnostic::from_io(&error.source)),
+                    }
+                }
+                CompilerTransactionRetirement::DaemonEndAcknowledged(ack) => {
+                    CompilerRetirementDiagnostic::DaemonEndAcknowledged {
+                        epoch: ack.epoch,
+                        admission_id: ack.admission_id,
+                    }
+                }
+                CompilerTransactionRetirement::DaemonObserved(retirement) => {
+                    CompilerRetirementDiagnostic::DaemonObserved {
+                        epoch: retirement.epoch,
+                        admission_id: retirement.admission_id,
+                        worker_slot: retirement.worker_slot,
+                        worker: CompilerWorkerDiagnostic::worker(&retirement.worker),
+                        termination_error: retirement
+                            .termination
+                            .as_ref()
+                            .err()
+                            .map(CompilerIoDiagnostic::from_cause),
+                        failure: CompilerIoDiagnostic::from_cause(&retirement.failure),
+                    }
+                }
+                CompilerTransactionRetirement::Direct(retirement) => {
+                    CompilerRetirementDiagnostic::Direct {
+                        frontend: match &retirement.exit {
+                            Ok(status) => CompilerWorkerDiagnostic::exit(status),
+                            Err(error) => CompilerWorkerDiagnostic::WaitUnconfirmed {
+                                error: CompilerIoDiagnostic::from_io(&error.source),
+                            },
+                        },
+                        worker: retirement
+                            .worker_report
+                            .as_ref()
+                            .map(|report| CompilerWorkerDiagnostic::worker(&report.worker)),
+                    }
+                }
+            });
+            let mut pending: Vec<_> = evidence.earlier.iter().collect();
+            while let Some(close) = pending.pop() {
+                summary.earlier_closes += 1;
+                summary.earlier_unconfirmed += usize::from(!close.resources_retired());
+                if let Self::Retired(evidence) | Self::Unconfirmed(evidence) = close {
+                    pending.extend(&evidence.earlier);
+                }
+            }
+        }
+        summary
+    }
+
+    /// Action failure and physical retirement remain independent observations.
+    pub fn failure_message(&self, primary: Option<&dyn std::fmt::Display>) -> String {
+        let close = match self {
+            Self::NotStarted => "compiler transaction was not started",
+            Self::Clean => "compiler transaction closed cleanly",
+            Self::Retired(_) if self.resources_retired() => {
+                "compiler action retired; resources confirmed retired"
+            }
+            Self::Retired(_) | Self::Unconfirmed(_) => "compiler close remains unconfirmed",
+        };
+        match primary {
+            Some(primary) => format!("{primary}; {close}"),
+            None => close.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompilerTransactionCloseEvidence {
     pub reason: CompilerTransactionCloseReason,
@@ -516,7 +764,8 @@ pub enum CompilerTransactionCloseReason {
     FrontendReportedFailure,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CompilerTransactionClosePhase {
     IdentityHandshake,
     BeginHandshake,
@@ -4819,6 +5068,65 @@ mod tests {
         assert!(
             retirement.exit.is_ok(),
             "refusal must retain actual reap evidence"
+        );
+    }
+
+    #[test]
+    fn close_diagnostic_distinguishes_action_retirement_from_earlier_uncertainty() {
+        let confirmed = CompilerTransactionClose::Retired(CompilerTransactionCloseEvidence::new(
+            CompilerTransactionCloseReason::FailedRequest,
+            CompilerTransactionRetirement::DaemonEndAcknowledged(DaemonEndAcknowledgement {
+                epoch: [7; 32],
+                admission_id: 19,
+            }),
+        ));
+        let primary = "actual compiler refusal";
+        assert_eq!(
+            confirmed.failure_message(Some(&primary)),
+            "actual compiler refusal; compiler action retired; resources confirmed retired"
+        );
+        let diagnostic = confirmed.diagnostic();
+        assert!(diagnostic.resources_retired);
+        assert_eq!(diagnostic.kind, CompilerCloseKind::Retired);
+        assert!(matches!(
+            diagnostic.reason,
+            Some(CompilerCloseReasonDiagnostic::FailedRequest)
+        ));
+        assert!(matches!(
+            diagnostic.retirement,
+            Some(CompilerRetirementDiagnostic::DaemonEndAcknowledged {
+                admission_id: 19,
+                ..
+            })
+        ));
+        let CompilerTransactionClose::Retired(mut evidence) = confirmed else {
+            unreachable!()
+        };
+        evidence.earlier.push(CompilerTransactionClose::Unconfirmed(
+            CompilerTransactionCloseEvidence::new(
+                CompilerTransactionCloseReason::AdmissionAborted(
+                    CompilerTransactionClosePhase::BeginHandshake,
+                ),
+                CompilerTransactionRetirement::DaemonUnobserved { disconnect: None },
+            ),
+        ));
+        // Even an unnormalized retained observation cannot hide earlier uncertainty.
+        let uncertain = CompilerTransactionClose::Retired(evidence);
+        let diagnostic = uncertain.diagnostic();
+        assert!(!diagnostic.resources_retired);
+        assert_eq!(
+            (diagnostic.earlier_closes, diagnostic.earlier_unconfirmed),
+            (1, 1)
+        );
+        assert_eq!(
+            uncertain.failure_message(Some(&primary)),
+            "actual compiler refusal; compiler close remains unconfirmed"
+        );
+        let bytes = serde_json::to_vec(&diagnostic).unwrap();
+        assert!(bytes.len() < 1536);
+        assert_eq!(
+            serde_json::from_slice::<CompilerCloseDiagnostic>(&bytes).unwrap(),
+            diagnostic
         );
     }
 

@@ -56,7 +56,14 @@ impl CellExit {
         } else {
             match result {
                 Err(error) if error.is_cancelled() => CellExitCause::Cancelled,
-                Err(crate::KernelInvocationFailure::Rejected { .. }) => CellExitCause::Rejected,
+                Err(error)
+                    if matches!(
+                        error.without_cancellation(),
+                        crate::KernelInvocationFailure::Rejected { .. }
+                    ) =>
+                {
+                    CellExitCause::Rejected
+                }
                 Err(_) => CellExitCause::Failed,
                 Ok(step) => {
                     let response = match step {

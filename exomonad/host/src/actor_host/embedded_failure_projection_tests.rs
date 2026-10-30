@@ -69,9 +69,9 @@ fn error(
             total: receipts.len() + 1,
             receipts,
             publication: Some(publication),
-            detail,
+            detail: detail.clone(),
             diagnostic: Some(tidepool_toolchain::failclass::classify_compile(
-                &tidepool_toolchain::CompileError::ExtractFailed("retained owner missing".into()),
+                &tidepool_toolchain::CompileError::ExtractFailed(detail),
             )),
         },
     ))
@@ -560,4 +560,265 @@ fn unconfirmed_cancellation_preserves_valueless_native_failure() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn primary_close_and_cancellation_survive_every_receipt_projection() {
+    use tidepool_extract_cmd::{
+        CompilerTransactionClose, CompilerTransactionCloseEvidence, CompilerTransactionCloseReason,
+        CompilerTransactionRetirement,
+    };
+    let operation = origin();
+    for (items, output_bytes, operations) in [(1, 0, 1), (1, 10_000, 1), (20, 10_000, 20)] {
+        let receipts = (0..items)
+            .map(|index| {
+                receipt(
+                    index,
+                    "x".repeat(output_bytes),
+                    &vec![Disposition::Committed; operations],
+                )
+            })
+            .collect();
+        let mut error = error(
+            receipts,
+            "primary λ refusal".into(),
+            Publication::NotPublished {
+                reason: tidepool_runtime::session::WorkbenchNotPublishedReason::Failed,
+            },
+        );
+        let ResidentToolError::Invocation(exomonad_actor::KernelInvocationFailure::Workbench(
+            failure,
+        )) = &mut error
+        else {
+            unreachable!()
+        };
+        let diagnostic = failure.diagnostic.as_mut().unwrap();
+        diagnostic.message = "primary λ refusal".into();
+        let close = CompilerTransactionClose::Unconfirmed(CompilerTransactionCloseEvidence::new(
+            CompilerTransactionCloseReason::FailedRequest,
+            CompilerTransactionRetirement::DaemonUnobserved { disconnect: None },
+        ));
+        diagnostic.compiler_close = Some(close.diagnostic());
+        let ResidentToolError::Invocation(source) = error else {
+            unreachable!()
+        };
+        let error = ResidentToolError::Invocation(
+            exomonad_actor::KernelInvocationFailure::WithCancellation {
+                source: Box::new(source),
+                cause: exomonad_actor::WorkbenchCancellationCause::DeliveredInput,
+            },
+        );
+        let failure = provider_tool_error(error, Some(&operation)).into_tool_failure();
+        check_failure(&failure, &operation);
+        assert!(failure.message().contains("primary λ refusal"));
+        assert!(!failure.message().contains("Original operation:"));
+        let metadata = failure.metadata().unwrap();
+        assert_eq!(metadata["cause"]["kind"], "extractor_contract");
+        assert_eq!(metadata["compilerClose"]["kind"], "unconfirmed");
+        assert_eq!(metadata["compilerClose"]["resources_retired"], false);
+        assert_eq!(metadata["cancellationCause"], "delivered_input");
+        assert_eq!(metadata["publication"]["status"], "notPublished");
+        if items == 20 {
+            assert_eq!(metadata["itemsOmitted"], 20);
+            assert!(metadata.get("items").is_none());
+        } else if output_bytes > 0 {
+            assert_eq!(metadata["itemsReduced"], true);
+        } else {
+            assert!(metadata.get("itemsReduced").is_none());
+        }
+    }
+}
+
+#[test]
+fn oversized_primary_details_keep_category_and_close_without_guessing_cancellation() {
+    use tidepool_toolchain::failclass::CompileFailureCause;
+    let mut operation = origin();
+    operation.request = harness::model::RequestId("unbounded".repeat(4096));
+    let mut error = error(
+        vec![],
+        "refusal".into(),
+        Publication::Published {
+            bindings: vec!["large".repeat(4096)],
+        },
+    );
+    let ResidentToolError::Invocation(exomonad_actor::KernelInvocationFailure::Workbench(failure)) =
+        &mut error
+    else {
+        unreachable!()
+    };
+    let diagnostic = failure.diagnostic.as_mut().unwrap();
+    diagnostic.cause = Some(CompileFailureCause::IncompleteOriginalExecution {
+        target: tidepool_toolchain::declaration_join::ExactModuleIdentity {
+            unit: "unit".into(),
+            module: "Module".repeat(4096),
+        },
+        missing_owners: Vec::new(),
+    });
+    diagnostic.compiler_close =
+        Some(tidepool_extract_cmd::CompilerTransactionClose::Clean.diagnostic());
+    diagnostic.message = "λ".repeat(10_000);
+    let failure = provider_tool_error(error, Some(&operation)).into_tool_failure();
+    assert!(failure.message().len() <= TOOL_ERROR_MESSAGE_BYTE_BUDGET);
+    let metadata = failure
+        .metadata()
+        .expect("mandatory diagnostic survives omitted optional data");
+    assert_eq!(metadata["cause"]["kind"], "incomplete_original_execution");
+    assert_eq!(metadata["cause"]["detailOmitted"], true);
+    assert_eq!(metadata["compilerClose"]["kind"], "clean");
+    assert_eq!(metadata["originalOperationOmitted"], true);
+    assert!(metadata.get("cancellationCause").is_none());
+    assert_eq!(metadata["publication"]["status"], "published");
+}
+
+#[test]
+fn combined_escaped_details_cannot_evict_the_mandatory_failure_core() {
+    use tidepool_extract_cmd::*;
+    use tidepool_toolchain::failclass::CompileFailureCause;
+    for io_kind in ["Interrupted".to_owned(), "\0".repeat(5000)] {
+        let operation = origin();
+        let mut error = error(
+            (0..20)
+                .map(|index| {
+                    receipt(
+                        index,
+                        "output".repeat(2000),
+                        &vec![Disposition::Committed; 20],
+                    )
+                })
+                .collect(),
+            "primary refusal".into(),
+            Publication::RecoveryRequired {
+                detail: "\0".repeat(512),
+            },
+        );
+        let ResidentToolError::Invocation(exomonad_actor::KernelInvocationFailure::Workbench(
+            failure,
+        )) = &mut error
+        else {
+            unreachable!()
+        };
+        let diagnostic = failure.diagnostic.as_mut().unwrap();
+        diagnostic.cause = Some(CompileFailureCause::IncompleteOriginalExecution {
+            target: tidepool_toolchain::declaration_join::ExactModuleIdentity {
+                unit: "main".into(),
+                module: "M".repeat(3800),
+            },
+            missing_owners: Vec::new(),
+        });
+        let io = CompilerIoDiagnostic {
+            kind: io_kind.clone(),
+            raw_os_error: Some(4),
+        };
+        diagnostic.compiler_close = Some(CompilerCloseDiagnostic {
+            kind: CompilerCloseKind::Retired,
+            resources_retired: true,
+            reason: Some(CompilerCloseReasonDiagnostic::FailedRequest),
+            retirement: Some(CompilerRetirementDiagnostic::DaemonObserved {
+                epoch: [255; 32],
+                admission_id: u64::MAX,
+                worker_slot: u32::MAX,
+                worker: CompilerWorkerDiagnostic::Reaped {
+                    exit_code: None,
+                    signal: Some(9),
+                },
+                termination_error: Some(io.clone()),
+                failure: io,
+            }),
+            earlier_closes: usize::MAX,
+            earlier_unconfirmed: 0,
+        });
+        let ResidentToolError::Invocation(source) = error else {
+            unreachable!()
+        };
+        let failure = provider_tool_error(
+            ResidentToolError::Invocation(
+                exomonad_actor::KernelInvocationFailure::WithCancellation {
+                    source: Box::new(source),
+                    cause: exomonad_actor::WorkbenchCancellationCause::Unknown,
+                },
+            ),
+            Some(&operation),
+        )
+        .into_tool_failure();
+        check_failure(&failure, &operation);
+        let metadata = failure.metadata().unwrap();
+        assert_eq!(metadata["cause"]["kind"], "incomplete_original_execution");
+        assert_eq!(
+            metadata["cause"]["target"]["module"]
+                .as_str()
+                .unwrap()
+                .len(),
+            3800
+        );
+        assert_eq!(metadata["compilerClose"]["kind"], "retired");
+        assert_eq!(metadata["compilerClose"]["resources_retired"], true);
+        assert_eq!(
+            metadata["compilerClose"]["reason"]["kind"],
+            "failed_request"
+        );
+        assert_eq!(metadata["cancellationCause"], "unknown");
+        assert_eq!(metadata["publication"]["status"], "recoveryRequired");
+        assert_eq!(metadata["publication"]["detailOmitted"], true);
+        assert_eq!(metadata["itemsOmitted"], 20);
+        assert_eq!(
+            metadata["compilerClose"]["detailOmitted"]
+                .as_bool()
+                .unwrap_or(false),
+            io_kind.len() > 100
+        );
+    }
+}
+
+#[test]
+fn failure_trace_uses_the_same_core_and_exact_correlation_without_private_detail() {
+    #[derive(Clone)]
+    struct Writer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let writer = Writer(Arc::clone(&bytes));
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    let operation = origin();
+    tracing::subscriber::with_default(subscriber, || {
+        let failure = provider_tool_error(
+            error(
+                Vec::new(),
+                "PRIVATE_SOURCE_SECRET".into(),
+                Publication::NotPublished {
+                    reason: tidepool_runtime::session::WorkbenchNotPublishedReason::Failed,
+                },
+            ),
+            Some(&operation),
+        )
+        .into_tool_failure();
+        assert_eq!(
+            failure.metadata().unwrap()["cause"]["kind"],
+            "extractor_contract"
+        );
+    });
+    let bytes = bytes.lock().unwrap();
+    let event: Value = serde_json::from_slice(&bytes).unwrap();
+    let fields = &event["fields"];
+    assert_eq!(fields["failure_schema"], 1);
+    assert_eq!(fields["observation_stage"], "provider_failure_projection");
+    assert_eq!(fields["request_id"], "original-request");
+    assert_eq!(fields["call_id"], "original-call");
+    assert_eq!(fields["run_id"], "projection-run");
+    assert_eq!(fields["cause_kind"], "extractor_contract");
+    assert_eq!(fields["failure_class"], "version-skew");
+    assert!(fields.get("cancellation_cause").is_none());
+    assert!(!std::str::from_utf8(&bytes)
+        .unwrap()
+        .contains("PRIVATE_SOURCE_SECRET"));
 }

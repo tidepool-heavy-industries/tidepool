@@ -55,10 +55,11 @@ fn serialize_failure_diagnostic<S: serde::Serializer>(
     let Some(diagnostic) = diagnostic else {
         return serializer.serialize_none();
     };
-    let mut state = serializer.serialize_struct("ActorFailureDiagnostic", 4)?;
+    let mut state = serializer.serialize_struct("ActorFailureDiagnostic", 5)?;
     state.serialize_field("class", &diagnostic.class)?;
     state.serialize_field("phase", &diagnostic.phase)?;
     state.serialize_field("cause", &diagnostic.cause)?;
+    state.serialize_field("compiler_close", &diagnostic.compiler_close)?;
     state.serialize_field("message", &diagnostic.message)?;
     state.end()
 }
@@ -72,6 +73,7 @@ fn deserialize_failure_diagnostic<'de, D: serde::Deserializer<'de>>(
         class: tidepool_toolchain::failclass::FailureClass,
         phase: tidepool_toolchain::failclass::Phase,
         cause: Option<tidepool_toolchain::failclass::CompileFailureCause>,
+        compiler_close: Option<tidepool_extract_cmd::CompilerCloseDiagnostic>,
         message: String,
     }
     let fields = Option::<Fields>::deserialize(deserializer)?;
@@ -80,6 +82,7 @@ fn deserialize_failure_diagnostic<'de, D: serde::Deserializer<'de>>(
             class: fields.class,
             phase: fields.phase,
             cause: fields.cause,
+            compiler_close: fields.compiler_close,
             message: fields.message,
         }
     })))
@@ -3277,6 +3280,7 @@ mod tests {
             Some(FailureEnvelope {
                 class: FailureClass::VersionSkew,
                 phase: Phase::Compile,
+                compiler_close: None,
                 cause: Some(cause.clone()),
                 message: "native group admission refused".into(),
             }),
@@ -3302,6 +3306,7 @@ mod tests {
         let original = FailureEnvelope {
             class: FailureClass::UserHaskell,
             phase: Phase::Compile,
+            compiler_close: None,
             cause: Some(CompileFailureCause::SourceDiagnostics),
             message: format!(
                 "FailureOrigin.hs:4:9\n{}\nmissingChildFailureOrigin",

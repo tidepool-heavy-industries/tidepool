@@ -141,6 +141,12 @@ pub type KernelCallReply = Result<MailboxValue, KernelCallFailure>;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KernelInvocationFailure {
+    /// Cancellation attribution does not alter the failure, its receipts or cleanup facts.
+    #[error("{source}")]
+    WithCancellation {
+        source: Box<KernelInvocationFailure>,
+        cause: crate::WorkbenchCancellationCause,
+    },
     /// Independent completed-effect evidence cannot replace the original
     /// continuation/actor failure or imply that cleanup completed.
     #[error("{source}")]
@@ -193,6 +199,35 @@ pub enum KernelInvocationFailure {
 }
 
 impl KernelInvocationFailure {
+    pub(crate) fn without_cancellation(&self) -> &Self {
+        let mut failure = self;
+        while let Self::WithCancellation { source, .. } = failure {
+            failure = source;
+        }
+        failure
+    }
+
+    pub(crate) fn exited_actor(&self) -> Option<ActorRef> {
+        match self {
+            Self::ActorExited(actor) => Some(*actor),
+            Self::WithCancellation { source, .. } => source.exited_actor(),
+            _ => None,
+        }
+    }
+
+    pub fn cancellation_cause(&self) -> Option<crate::WorkbenchCancellationCause> {
+        match self {
+            Self::WithCancellation { cause, .. } => Some(*cause),
+            Self::WithReceipts { source, .. }
+            | Self::RequestReplyRefused { source, .. }
+            | Self::TerminalTransferFailed { source, .. } => source.cancellation_cause(),
+            Self::CleanupUnconfirmed { source, .. } => source
+                .as_ref()
+                .and_then(|source| source.cancellation_cause()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_cancelled(&self) -> bool {
         match self {
             Self::Cancelled { .. } => true,
@@ -205,7 +240,8 @@ impl KernelInvocationFailure {
             }
             Self::TerminalTransferFailed { source, .. }
             | Self::RequestReplyRefused { source, .. }
-            | Self::WithReceipts { source, .. } => source.is_cancelled(),
+            | Self::WithReceipts { source, .. }
+            | Self::WithCancellation { source, .. } => source.is_cancelled(),
             _ => false,
         }
     }
@@ -220,9 +256,9 @@ impl KernelInvocationFailure {
             Self::RequestReplyRefused {
                 request, refusal, ..
             } => Some((*request, refusal)),
-            Self::TerminalTransferFailed { source, .. } | Self::WithReceipts { source, .. } => {
-                source.request_reply_refusal()
-            }
+            Self::TerminalTransferFailed { source, .. }
+            | Self::WithReceipts { source, .. }
+            | Self::WithCancellation { source, .. } => source.request_reply_refusal(),
             _ => None,
         }
     }
@@ -237,7 +273,8 @@ impl KernelInvocationFailure {
             Self::Workbench(failure) => failure.diagnostic.as_ref(),
             Self::TerminalTransferFailed { source, .. }
             | Self::RequestReplyRefused { source, .. }
-            | Self::WithReceipts { source, .. } => source.failure_diagnostic(),
+            | Self::WithReceipts { source, .. }
+            | Self::WithCancellation { source, .. } => source.failure_diagnostic(),
             _ => None,
         }
     }
@@ -255,7 +292,8 @@ impl KernelInvocationFailure {
             | Self::CleanupUnconfirmed { receipts, .. }
             | Self::WithReceipts { receipts, .. } => receipts,
             Self::TerminalTransferFailed { source, .. }
-            | Self::RequestReplyRefused { source, .. } => source.receipts(),
+            | Self::RequestReplyRefused { source, .. }
+            | Self::WithCancellation { source, .. } => source.receipts(),
             Self::ActorExited(_) | Self::Cancelled { .. } => &[],
         }
     }
@@ -267,7 +305,8 @@ impl KernelInvocationFailure {
             Self::CleanupUnconfirmed { publication, .. } => publication.as_ref(),
             Self::TerminalTransferFailed { source, .. }
             | Self::RequestReplyRefused { source, .. }
-            | Self::WithReceipts { source, .. } => source.publication(),
+            | Self::WithReceipts { source, .. }
+            | Self::WithCancellation { source, .. } => source.publication(),
             _ => None,
         }
     }
@@ -282,7 +321,8 @@ impl KernelInvocationFailure {
             | Self::CleanupUnconfirmed { receipts, .. }
             | Self::WithReceipts { receipts, .. } => Some(receipts),
             Self::TerminalTransferFailed { source, .. }
-            | Self::RequestReplyRefused { source, .. } => source.receipts_mut(),
+            | Self::RequestReplyRefused { source, .. }
+            | Self::WithCancellation { source, .. } => source.receipts_mut(),
             Self::ActorExited(_) | Self::Cancelled { .. } => None,
         }
     }

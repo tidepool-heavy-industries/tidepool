@@ -1367,27 +1367,38 @@ fn write_invocation_summary(
     use std::fmt::Write;
 
     match failure {
-        Failure::WithReceipts { source, .. } => write_invocation_summary(out, source),
+        Failure::WithReceipts { source, .. } | Failure::WithCancellation { source, .. } => {
+            write_invocation_summary(out, source)
+        }
         Failure::RequestReplyRefused {
             request,
             refusal,
             source,
         } => {
-            write!(out, "request {request:?} reply refused: {refusal}; ")?;
-            write_invocation_summary(out, source)
+            write_invocation_summary(out, source)?;
+            write!(out, "\nRequest {request:?} reply refused: {refusal}")
         }
         Failure::ActorExited(actor) => write!(out, "actor {actor} has exited"),
         Failure::Cancelled { actor } => write!(out, "actor {actor} invocation was cancelled"),
         Failure::Rejected { actor, detail, .. } => {
-            write!(out, "actor {actor} rejected the invocation: {detail}")
+            write!(out, "{detail}\nActor {actor} rejected the invocation")
         }
         Failure::Failed { actor, detail, .. } => {
-            write!(out, "actor {actor} invocation failed: {detail}")
+            write!(out, "{detail}\nActor {actor} invocation failed")
         }
-        Failure::CleanupUnconfirmed { actor, detail, .. } => {
+        Failure::CleanupUnconfirmed {
+            source,
+            actor,
+            detail,
+            ..
+        } => {
+            if let Some(source) = source {
+                write_invocation_summary(out, source)?;
+                writeln!(out)?;
+            }
             write!(
                 out,
-                "actor {actor} invocation cleanup remains unconfirmed: {detail}"
+                "Actor {actor} invocation cleanup remains unconfirmed: {detail}"
             )
         }
         Failure::TerminalTransferFailed {
@@ -1395,36 +1406,45 @@ fn write_invocation_summary(
             request,
             source,
         } => {
+            write_invocation_summary(out, source)?;
             write!(
                 out,
-                "actor {actor} accepted request {request:?}, but its terminal transfer failed: "
-            )?;
-            write_invocation_summary(out, source)
+                "\nActor {actor} accepted request {request:?}, but its terminal transfer failed"
+            )
         }
         Failure::Workbench(failure) => {
+            write!(
+                out,
+                "{}\n",
+                failure
+                    .diagnostic
+                    .as_ref()
+                    .map_or(failure.detail.as_str(), |diagnostic| diagnostic
+                        .message
+                        .as_str())
+            )?;
             use tidepool_runtime::session::WorkbenchFailurePoint as Point;
             match failure.point {
                 Point::InputUnit { index } => write!(
                     out,
-                    "actor {} workbench input unit {} of {} failed: {}",
+                    "Actor {} workbench input unit {} of {} failed",
                     failure.actor,
                     index + 1,
-                    failure.total,
-                    failure.detail
+                    failure.total
                 ),
                 Point::Publication {
                     completed_input_units,
                 } => write!(
                     out,
-                    "actor {} workbench publication failed after {} completed input units: {}",
-                    failure.actor, completed_input_units, failure.detail
+                    "Actor {} workbench publication failed after {} completed input units",
+                    failure.actor, completed_input_units
                 ),
                 Point::Finalization {
                     completed_input_units,
                 } => write!(
                     out,
-                    "actor {} workbench finalization failed after {} completed input units: {}",
-                    failure.actor, completed_input_units, failure.detail
+                    "Actor {} workbench finalization failed after {} completed input units",
+                    failure.actor, completed_input_units
                 ),
             }
         }
@@ -1433,7 +1453,7 @@ fn write_invocation_summary(
 
 fn bounded_tool_error_message(
     error: &ResidentToolError,
-    operation: Option<&OperationId>,
+    _operation: Option<&OperationId>,
 ) -> String {
     use std::fmt::Write;
 
@@ -1449,32 +1469,11 @@ fn bounded_tool_error_message(
         limit: TOOL_ERROR_MESSAGE_BYTE_BUDGET - OMITTED.len() - provider_framing_bytes,
         omitted: false,
     };
-    if let Some(operation) = operation {
-        // Bound correlation independently so an unusual identity cannot consume
-        // the failure summary. The exact identity belongs to metadata.
-        let mut identity = BoundedErrorMessage {
-            text: String::new(),
-            limit: 512,
-            omitted: false,
-        };
-        let _ = write!(identity, "{operation:?}");
-        let _ = writeln!(
-            out,
-            "Original operation: {}{}",
-            identity.text,
-            if identity.omitted {
-                " [identity abbreviated]"
-            } else {
-                ""
-            }
-        );
-        out.omitted |= identity.omitted;
-    }
     if let ResidentToolError::Invocation(failure) = error {
-        if let Some(publication) = failure.publication() {
-            let _ = writeln!(out, "{}", workbench_publication_context(publication));
-        }
         let _ = write_invocation_summary(&mut out, failure);
+        if let Some(publication) = failure.publication() {
+            let _ = write!(out, "\n{}", workbench_publication_context(publication));
+        }
         out.omitted |= failure
             .receipts()
             .iter()
@@ -1570,11 +1569,9 @@ fn reduced_publication_metadata(
         Some(Publication::Published { bindings }) => {
             json!({"status": "published", "bindingsOmitted": bindings.len()})
         }
-        Some(Publication::Rejected { detail }) => {
-            json!({"status": "rejected", "detail": exomonad_actor::bound_workbench_display(detail, 512)})
-        }
-        Some(Publication::RecoveryRequired { detail }) => {
-            json!({"status": "recoveryRequired", "detail": exomonad_actor::bound_workbench_display(detail, 512)})
+        Some(Publication::Rejected { .. }) => json!({"status": "rejected", "detailOmitted": true}),
+        Some(Publication::RecoveryRequired { .. }) => {
+            json!({"status": "recoveryRequired", "detailOmitted": true})
         }
     }
 }
@@ -1615,6 +1612,121 @@ fn receipt_values_fit_projection(
     true
 }
 
+fn failure_metadata_fits(metadata: &Value) -> bool {
+    ToolFailure::with_metadata("", metadata.clone())
+        .metadata_omitted()
+        .is_none()
+}
+
+fn reduced_close_metadata(close: &tidepool_extract_cmd::CompilerCloseDiagnostic) -> Value {
+    json!({
+        "kind": close.kind, "resources_retired": close.resources_retired,
+        "reason": close.reason.as_ref().map(|reason| json!({"kind": reason.category()})),
+        "earlier_closes": close.earlier_closes, "earlier_unconfirmed": close.earlier_unconfirmed,
+        "detailOmitted": true,
+    })
+}
+
+fn failure_metadata_core(
+    invocation: Option<&exomonad_actor::KernelInvocationFailure>,
+    diagnostic: Option<&tidepool_toolchain::failclass::FailureEnvelope>,
+    operation: Option<&OperationId>,
+) -> Value {
+    let mut core = json!({
+        "publication": reduced_publication_metadata(invocation.and_then(|failure| failure.publication())),
+        "operationOutcomes": operation_outcome_counts(invocation),
+    });
+    if let Some(diagnostic) = diagnostic {
+        core["class"] = json!(diagnostic.class);
+        core["phase"] = json!(diagnostic.phase);
+        if let Some(cause) = &diagnostic.cause {
+            let detail = bounded_failure_metadata_with_budget(cause, 4096);
+            core["cause"] =
+                detail.unwrap_or_else(|| json!({"kind": cause.category(), "detailOmitted": true}));
+            // Recursive semantic causes may exceed the provider's depth limit.
+            if !failure_metadata_fits(&core) {
+                core["cause"] = json!({"kind": cause.category(), "detailOmitted": true});
+            }
+        }
+        if let Some(close) = &diagnostic.compiler_close {
+            core["compilerClose"] = bounded_failure_metadata_with_budget(close, 1536)
+                .unwrap_or_else(|| reduced_close_metadata(close));
+        }
+    }
+    if let Some(cause) = invocation.and_then(|failure| failure.cancellation_cause()) {
+        core["cancellationCause"] = json!(cause);
+    }
+    if invocation.is_some_and(|failure| failure.request_reply_refusal().is_some()) {
+        core["requestReplyRefusalOmitted"] = json!(true);
+    }
+    // Test the assembled mandatory core, including the largest final markers.
+    // Escaped strings and nested causes share the provider's byte/depth budget.
+    add_failure_recovery(&mut core, None);
+    core["itemsOmitted"] = json!(usize::MAX);
+    core["applicationValuesOmitted"] = json!(true);
+    if !failure_metadata_fits(&core) {
+        if let Some(close) = diagnostic.and_then(|diagnostic| diagnostic.compiler_close.as_ref()) {
+            core["compilerClose"] = reduced_close_metadata(close);
+        }
+    }
+    if !failure_metadata_fits(&core) {
+        if let Some(cause) = diagnostic.and_then(|diagnostic| diagnostic.cause.as_ref()) {
+            core["cause"] = json!({"kind": cause.category(), "detailOmitted": true});
+        }
+    }
+    core.as_object_mut().unwrap().remove("itemsOmitted");
+    core.as_object_mut()
+        .unwrap()
+        .remove("applicationValuesOmitted");
+    // Correlation strings are optional. They cannot evict cause or settlement facts.
+    if let Some(operation) = operation {
+        if let Some(value) = bounded_failure_metadata_with_budget(operation, 4096) {
+            let mut with_operation = core.clone();
+            with_operation["originalOperation"] = value;
+            // Leave space for final omission markers even at the metadata boundary.
+            with_operation["itemsOmitted"] = json!(usize::MAX);
+            with_operation["applicationValuesOmitted"] = json!(true);
+            if failure_metadata_fits(&with_operation) {
+                with_operation
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("itemsOmitted");
+                with_operation
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("applicationValuesOmitted");
+                return with_operation;
+            }
+        }
+        core["originalOperationOmitted"] = json!(true);
+    }
+    core
+}
+
+fn trace_failure_projection(core: &Value, operation: Option<&OperationId>) {
+    let operation = operation.filter(|_| core.get("originalOperation").is_some());
+    let run = operation.and_then(|operation| match &operation.origin {
+        ConversationIdentity::Embedded { run, .. } => Some(run.as_str()),
+        _ => None,
+    });
+    tracing::warn!(
+        target: "tidepool::host_dynamic_tools",
+        failure_schema = 1u64,
+        observation_stage = "provider_failure_projection",
+        request_id = operation.map(|operation| operation.request.0.as_str()),
+        call_id = operation.map(|operation| operation.call.0.as_str()),
+        run_id = run,
+        failure_class = core["class"].as_str(),
+        failure_phase = core["phase"].as_str(),
+        cause_kind = core["cause"]["kind"].as_str(),
+        compiler_close_kind = core["compilerClose"]["kind"].as_str(),
+        compiler_resources_retired = core["compilerClose"]["resources_retired"].as_bool(),
+        compiler_close_reason = core["compilerClose"]["reason"]["kind"].as_str(),
+        cancellation_cause = core["cancellationCause"].as_str(),
+        "resident tool dispatch failed"
+    );
+}
+
 fn provider_tool_error(error: ResidentToolError, operation: Option<&OperationId>) -> ProviderError {
     let diagnostic = match &error {
         ResidentToolError::Invocation(failure) => failure.failure_diagnostic(),
@@ -1625,77 +1737,50 @@ fn provider_tool_error(error: ResidentToolError, operation: Option<&OperationId>
         _ => None,
     };
     let message = bounded_tool_error_message(&error, operation);
-    let mut metadata = diagnostic
-        .map(|diagnostic| {
-            bounded_failure_metadata(diagnostic)
-                .unwrap_or_else(|| json!({"class": diagnostic.class, "phase": diagnostic.phase, "diagnosticOmitted": true}))
-        })
-        .unwrap_or_else(|| json!({}));
+    // This core is preserved unchanged through every optional-detail reduction.
+    let core = failure_metadata_core(invocation, diagnostic, operation);
+    trace_failure_projection(&core, operation);
+    let mut metadata = core.clone();
     if let Some(invocation) = invocation {
         add_request_reply_refusal(&mut metadata, invocation);
-        metadata["publication"] = bounded_failure_metadata(&invocation.publication())
-            .unwrap_or_else(|| reduced_publication_metadata(invocation.publication()));
+        if let Some(publication) = bounded_failure_metadata(&invocation.publication()) {
+            metadata["publication"] = publication;
+        }
         metadata["items"] = if receipt_values_fit_projection(invocation.receipts()) {
             bounded_failure_metadata(invocation.receipts()).unwrap_or(Value::Null)
         } else {
             Value::Null
         };
     }
-    add_failure_recovery(&mut metadata, operation);
-    let failure = if diagnostic.is_some() || invocation.is_some() {
-        let full = ToolFailure::with_metadata(message.clone(), metadata.clone());
-        if full.metadata_omitted().is_none() && metadata["items"].is_array() {
-            full
-        } else {
-            // Preserve committed operation identities before reducing large output payloads.
-            metadata["items"] = json!(invocation
-                .map(|failure| failure
-                    .receipts()
-                    .iter()
-                    .take(16)
-                    .map(|item| json!({
-                        "index": item.index, "status": item.status,
-                        "terminalTransfer": item.terminal_transfer,
-                        "operations": item.operations.iter().take(16).map(|operation| json!({
-                            "id": operation.id, "effect": exomonad_actor::bound_workbench_display(&operation.effect, 128),
-                            "disposition": operation.disposition,
-                        })).collect::<Vec<_>>(),
-                        "operationsOmitted": item.operations.len().saturating_sub(16),
-                    }))
-                    .collect::<Vec<_>>())
-                .unwrap_or_default());
-            metadata["itemsReduced"] = json!(true);
-            metadata["applicationValuesOmitted"] = json!(true);
-            metadata["itemsOmitted"] =
-                json!(invocation.map_or(0, |failure| failure.receipts().len().saturating_sub(16)));
-            metadata["operationOutcomes"] = operation_outcome_counts(invocation);
-            let reduced = ToolFailure::with_metadata(message.clone(), metadata);
-            if reduced.metadata_omitted().is_none() {
-                reduced
-            } else {
-                let publication = reduced_publication_metadata(
-                    invocation.and_then(|failure| failure.publication()),
-                );
-                let mut metadata = json!({
-                    "publication": publication,
-                    "itemsOmitted": invocation.map_or(0, |failure| failure.receipts().len()),
-                    "applicationValuesOmitted": true,
-                    "diagnosticOmitted": diagnostic.is_some(),
-                    "operationOutcomes": operation_outcome_counts(invocation),
-                });
-                if let Some(diagnostic) = diagnostic {
-                    metadata["class"] = json!(diagnostic.class);
-                    metadata["phase"] = json!(diagnostic.phase);
-                }
-                if invocation.is_some_and(|failure| failure.request_reply_refusal().is_some()) {
-                    metadata["requestReplyRefusalOmitted"] = json!(true);
-                }
-                add_failure_recovery(&mut metadata, operation);
-                ToolFailure::with_metadata(message, metadata)
-            }
-        }
+    let full = ToolFailure::with_metadata(message.clone(), metadata.clone());
+    let failure = if full.metadata_omitted().is_none() && metadata["items"].is_array() {
+        full
     } else {
-        ToolFailure::with_metadata(message, metadata)
+        metadata = core.clone();
+        metadata["items"] = json!(invocation
+            .map(|failure| failure.receipts().iter().take(16).map(|item| json!({
+                "index": item.index, "status": item.status,
+                "terminalTransfer": item.terminal_transfer,
+                "operations": item.operations.iter().take(16).map(|operation| json!({
+                    "id": operation.id, "effect": exomonad_actor::bound_workbench_display(&operation.effect, 128),
+                    "disposition": operation.disposition,
+                })).collect::<Vec<_>>(),
+                "operationsOmitted": item.operations.len().saturating_sub(16),
+            })).collect::<Vec<_>>()).unwrap_or_default());
+        metadata["itemsReduced"] = json!(true);
+        metadata["applicationValuesOmitted"] = json!(true);
+        metadata["itemsOmitted"] =
+            json!(invocation.map_or(0, |failure| failure.receipts().len().saturating_sub(16)));
+        let reduced = ToolFailure::with_metadata(message.clone(), metadata);
+        if reduced.metadata_omitted().is_none() {
+            reduced
+        } else {
+            let mut metadata = core;
+            metadata["itemsOmitted"] =
+                json!(invocation.map_or(0, |failure| failure.receipts().len()));
+            metadata["applicationValuesOmitted"] = json!(true);
+            ToolFailure::with_metadata(message, metadata)
+        }
     };
     // A typed unit receipt or publication outcome is native evidence even when
     // execution produced no application value (for example after an effect).
@@ -1724,7 +1809,13 @@ fn add_request_reply_refusal(
             refusal: &'a exomonad_actor::RequestReplyAdmissionError,
         }
         match bounded_failure_metadata(&Receipt { request, refusal }) {
-            Some(value) => metadata["requestReplyRefusal"] = value,
+            Some(value) => {
+                metadata["requestReplyRefusal"] = value;
+                metadata
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("requestReplyRefusalOmitted");
+            }
             None => metadata["requestReplyRefusalOmitted"] = json!(true),
         }
     }

@@ -111,6 +111,8 @@ pub struct FailureEnvelope {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<CompileFailureCause>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compiler_close: Option<tidepool_extract_cmd::CompilerCloseDiagnostic>,
 }
 
 /// Compiler-owned diagnostic category; it grants no compilation authority.
@@ -157,6 +159,36 @@ pub enum CompileFailureCause {
     CompileInput {
         failure: crate::CompileInputError,
     },
+}
+
+impl CompileFailureCause {
+    /// The existing wire discriminant when optional diagnostic detail is omitted.
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::Io => "io",
+            Self::CompilerEndpoint => "compiler_endpoint",
+            Self::NativeDemandRefused { .. } => "native_demand_refused",
+            Self::CompilerPublication { .. } => "compiler_publication",
+            Self::CompilerCloseUnconfirmed => "compiler_close_unconfirmed",
+            Self::CompilerActionRetired => "compiler_action_retired",
+            Self::ExtractorContract => "extractor_contract",
+            Self::IncompleteOriginalExecution { .. } => "incomplete_original_execution",
+            Self::LexicalGraph { .. } => "lexical_graph",
+            Self::InputRejected => "input_rejected",
+            Self::SourceDiagnostics => "source_diagnostics",
+            Self::WorkerFailure => "worker_failure",
+            Self::MalformedDiagnostics => "malformed_diagnostics",
+            Self::WireDecode => "wire_decode",
+            Self::PreparedArtifact => "prepared_artifact",
+            Self::MissingOutput => "missing_output",
+            Self::TypedSites => "typed_sites",
+            Self::UnsupportedIo => "unsupported_io",
+            Self::ConstructorIdentity => "constructor_identity",
+            Self::CompilerEvidence { .. } => "compiler_evidence",
+            Self::ArtifactInventory { .. } => "artifact_inventory",
+            Self::CompileInput { .. } => "compile_input",
+        }
+    }
 }
 
 /// Diagnostic projection only; the actual SpawnError retains settlement authority.
@@ -409,6 +441,7 @@ impl FailureEnvelope {
             phase,
             message,
             cause: None,
+            compiler_close: None,
         }
     }
 }
@@ -532,6 +565,18 @@ pub fn classify_compile(err: &CompileError) -> FailureEnvelope {
         }
     };
     envelope.cause = Some(compile_failure_cause(err));
+    use tidepool_extract_cmd::CompilerTransactionClose as Close;
+    envelope.compiler_close = match err {
+        CompileError::CompilerCloseUnconfirmed(error) => Some(error.close.diagnostic()),
+        CompileError::CompilerPreparationCloseUnconfirmed(evidence) => {
+            Some(Close::Unconfirmed((**evidence).clone()).diagnostic())
+        }
+        CompileError::CompilerActionRetired(error) => Some(error.close.diagnostic()),
+        CompileError::CompilerPreparationRetired(evidence) => {
+            Some(Close::Retired((**evidence).clone()).diagnostic())
+        }
+        _ => envelope.compiler_close,
+    };
     envelope
 }
 

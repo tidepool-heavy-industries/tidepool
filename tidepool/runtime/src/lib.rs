@@ -95,7 +95,7 @@ pub enum RuntimeError {
     SourceAdmission(#[from] session::SourceAdmissionError),
     #[error(transparent)]
     Session(#[from] session::SessionError),
-    #[error("compiler preparation did not close cleanly: {close:?}; action: {primary:?}")]
+    #[error("{}", .close.failure_message(.primary.as_deref().map(|error| error as &dyn std::fmt::Display)))]
     CompilerClose {
         primary: Option<Box<RuntimeError>>,
         close: CompilerTransactionClose,
