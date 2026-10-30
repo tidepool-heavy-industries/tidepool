@@ -999,6 +999,7 @@ fn recovery_validation_error(
         | CertificationError::UnsupportedVersion { .. }
         | CertificationError::Receipt(_)
         | CertificationError::Mismatch(_)
+        | CertificationError::ContextRootMismatch
         | CertificationError::SourceOutsideCompilerSelection { .. }
         | CertificationError::RetainedCoreReplacesNativeOwner { .. }
         | CertificationError::DuplicateSourceBinder(_)
