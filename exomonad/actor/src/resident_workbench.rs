@@ -1224,9 +1224,11 @@ enum ToolInstallationPurpose {
     RequestReplyTools,
 }
 
-struct PreparedToolInstallation {
-    tools: ResidentWorkbenchTools,
-    receiver: Option<PreparedRequestReceiver>,
+pub(crate) struct PreparedToolInstallation {
+    pub(crate) tools: ResidentWorkbenchTools,
+    pub(crate) receiver: Option<PreparedRequestReceiver>,
+    pub(crate) source_originals:
+        Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
 }
 
 /// Code and values retained by the installation's real producer.
@@ -1838,7 +1840,7 @@ impl ActorGeneration {
     }
 }
 
-enum PreparedGenerationCommit<D = tidepool_runtime::session::PreparedNotebookGenerationWithWorld> {
+enum PreparedGenerationCommit {
     Restored {
         selected: tidepool_runtime::session::ActiveNotebookGeneration,
         readiness: Arc<tidepool_runtime::session::RuntimeDurablePublicReadiness>,
@@ -1847,7 +1849,22 @@ enum PreparedGenerationCommit<D = tidepool_runtime::session::PreparedNotebookGen
         id: tidepool_runtime::session::NotebookGenerationId,
     },
     Durable {
-        prepared: D,
+        prepared: tidepool_runtime::session::PreparedNotebookGenerationWithWorld,
+        selected: tidepool_runtime::session::ActiveNotebookGeneration,
+    },
+}
+
+enum PreparingGenerationCommit {
+    Restored {
+        selected: tidepool_runtime::session::ActiveNotebookGeneration,
+        readiness: Arc<tidepool_runtime::session::RuntimeDurablePublicReadiness>,
+    },
+    Ephemeral {
+        id: tidepool_runtime::session::NotebookGenerationId,
+        source: Option<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+    },
+    Durable {
+        prepared: tidepool_runtime::session::PreparedNotebookGeneration,
         selected: tidepool_runtime::session::ActiveNotebookGeneration,
     },
 }
@@ -1925,7 +1942,7 @@ struct PreparingActorGeneration {
     installation: InstalledToolLease,
     context: crate::ActorSessionContext,
     scope: Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
-    commit: PreparedGenerationCommit<tidepool_runtime::session::PreparedNotebookGeneration>,
+    commit: PreparingGenerationCommit,
     public_owner: crate::resident_actor::PreparedWorkbenchGenerationOwner,
     #[cfg(test)]
     installation_work: InstallationObservationWork,
@@ -4621,12 +4638,8 @@ where
                             installation_work = observed.work;
                         }
                         installation = observed.lease;
-                        if let Some(selection) = source {
-                            let pending = session
-                                .stage_published_source_originals_in(scope.scope(), selection)?;
-                            session.publish_source_originals(pending)?;
-                        }
-                        PreparedGenerationCommit::Ephemeral {
+                        PreparingGenerationCommit::Ephemeral {
+                            source,
                             id: expected
                                 .as_ref()
                                 .map_or(
@@ -4671,7 +4684,7 @@ where
                                 installation_work = observed.work;
                             }
                             installation = observed.lease;
-                            PreparedGenerationCommit::Restored {
+                            PreparingGenerationCommit::Restored {
                                 selected,
                                 readiness,
                             }
@@ -4697,19 +4710,19 @@ where
                                 )
                                 .map_err(ResidentError::Session)?;
                             let selected = prepared.selection();
-                            PreparedGenerationCommit::Durable { prepared, selected }
+                            PreparingGenerationCommit::Durable { prepared, selected }
                         }
                     }
                 };
                 let native_owner = match &commit {
-                    PreparedGenerationCommit::Ephemeral { .. } => None,
-                    PreparedGenerationCommit::Restored { selected, .. } => Some(&selected.owner),
-                    PreparedGenerationCommit::Durable { prepared, .. } => Some(prepared.owner()),
+                    PreparingGenerationCommit::Ephemeral { .. } => None,
+                    PreparingGenerationCommit::Restored { selected, .. } => Some(&selected.owner),
+                    PreparingGenerationCommit::Durable { prepared, .. } => Some(prepared.owner()),
                 };
                 let generation = match &commit {
-                    PreparedGenerationCommit::Ephemeral { id, .. } => *id,
-                    PreparedGenerationCommit::Restored { selected, .. }
-                    | PreparedGenerationCommit::Durable { selected, .. } => selected.generation(),
+                    PreparingGenerationCommit::Ephemeral { id, .. } => *id,
+                    PreparingGenerationCommit::Restored { selected, .. }
+                    | PreparingGenerationCommit::Durable { selected, .. } => selected.generation(),
                 };
                 let dependency = if unpublished.is_some() {
                     match context.source_dependency() {
@@ -4767,48 +4780,77 @@ where
 
     async fn complete_actor_generation_world(
         &self,
-        preparing: PreparingActorGeneration,
+        mut preparing: PreparingActorGeneration,
     ) -> Result<PreparedActorGeneration, ResidentActorWorkbenchError> {
-        let source = preparing.installation.source().clone();
-        let reference = source
-            .generation_evidence()
-            .ok_or_else(|| {
-                ResidentActorWorkbenchError::ActorProtocol(
-                    "candidate compiler world lacks its frozen source evidence".into(),
-                )
-            })?
-            .reference
-            .clone();
-        let context = preparing.context.clone();
-        let capture_reference = reference.clone();
-        let (preparing, admitted) = self
-            .access
-            .with_compiler_machine(context.clone(), move |session, _, _, _| {
-                let admitted = match &preparing.commit {
-                    PreparedGenerationCommit::Durable { prepared, .. } => session
-                        .capture_notebook_generation_world(
-                            prepared,
-                            preparing.scope.original_source(),
-                        )
-                        .map_err(ResidentError::Session)?,
-                    _ => session
-                        .capture_inspection_world_in(
-                            preparing.scope.scope(),
-                            &capture_reference,
-                            preparing.scope.original_source(),
-                        )
-                        .map_err(ResidentError::Session)?,
-                };
-                Ok((preparing, admitted))
-            })
-            .await?;
-        let dependency = context.source_dependency().clone();
-        let work = crate::capabilities::CompilerOwnerScope::current()?
-            .with_source_dependency(&dependency)
-            .admit_work()?;
-        let work = work.for_resident_work(admitted);
-        let mut cancel_on_drop = CancelCompilerTransactionOnDrop(Some(work.control()));
-        let completed = crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
+        let source_selection = match &mut preparing.commit {
+            PreparingGenerationCommit::Ephemeral { source, .. } => source.take(),
+            _ => None,
+        };
+        let (preparing, compiler_world) = if let Some(selection) = source_selection {
+            let completed = self
+                .access
+                .prepare_source_bootstrap_world(preparing.context.clone(), None, vec![selection])
+                .await?;
+            let compiler_world = completed.compiler_world().clone();
+            let commit = self
+                .access
+                .with_compiler_machine(preparing.context.clone(), move |session, _, _, _| {
+                    session
+                        .publish_source_bootstrap_world(completed)
+                        .map_err(ResidentError::Session)
+                        .map_err(ResidentActorWorkbenchError::Resident)
+                })
+                .await?;
+            if !matches!(
+                commit,
+                tidepool_runtime::session::PublicManifestCommit::Ephemeral
+            ) {
+                return Err(ResidentActorWorkbenchError::ActorProtocol(format!(
+                    "ephemeral generation source was not published: {commit:?}",
+                )));
+            }
+            (preparing, compiler_world)
+        } else {
+            let source = preparing.installation.source().clone();
+            let reference = source
+                .generation_evidence()
+                .ok_or_else(|| {
+                    ResidentActorWorkbenchError::ActorProtocol(
+                        "candidate compiler world lacks its frozen source evidence".into(),
+                    )
+                })?
+                .reference
+                .clone();
+            let context = preparing.context.clone();
+            let capture_reference = reference.clone();
+            let (preparing, admitted) = self
+                .access
+                .with_compiler_machine(context.clone(), move |session, _, _, _| {
+                    let admitted = match &preparing.commit {
+                        PreparingGenerationCommit::Durable { prepared, .. } => session
+                            .capture_notebook_generation_world(
+                                prepared,
+                                preparing.scope.original_source(),
+                            )
+                            .map_err(ResidentError::Session)?,
+                        _ => session
+                            .capture_inspection_world_in(
+                                preparing.scope.scope(),
+                                &capture_reference,
+                                preparing.scope.original_source(),
+                            )
+                            .map_err(ResidentError::Session)?,
+                    };
+                    Ok((preparing, admitted))
+                })
+                .await?;
+            let dependency = context.source_dependency().clone();
+            let work = crate::capabilities::CompilerOwnerScope::current()?
+                .with_source_dependency(&dependency)
+                .admit_work()?;
+            let work = work.for_resident_work(admitted);
+            let mut cancel_on_drop = CancelCompilerTransactionOnDrop(Some(work.control()));
+            let completed = crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
             let settled = work.run_source_compiler_phase(
                 &dependency,
                 tidepool_toolchain::artifacts::CompileWorkload::Foreground,
@@ -4822,27 +4864,32 @@ where
             tidepool_runtime::session::finish_admitted_compiler_world(settled)
                 .map_err(ResidentActorWorkbenchError::WorldInspection)
         })).await.map_err(ResidentActorWorkbenchError::Join)??;
-        cancel_on_drop.0 = None;
-        let compiler_world = Arc::new(completed);
-        if matches!(
-            &preparing.commit,
-            PreparedGenerationCommit::Restored { .. } | PreparedGenerationCommit::Ephemeral { .. }
-        ) {
-            let install = compiler_world.clone();
-            let original = preparing.scope.original_source().clone();
-            self.access
-                .with_compiler_machine(context, move |session, _, _, _| {
-                    if !session.install_compiler_world_if_current(&install, &reference, &original) {
-                        return Err(ResidentActorWorkbenchError::ActorProtocol(
-                            "candidate compiler world changed before installation".into(),
-                        ));
-                    }
-                    Ok(())
-                })
-                .await?;
-        }
+            cancel_on_drop.0 = None;
+            let compiler_world = Arc::new(completed);
+            if matches!(
+                &preparing.commit,
+                PreparingGenerationCommit::Restored { .. }
+                    | PreparingGenerationCommit::Ephemeral { .. }
+            ) {
+                let install = compiler_world.clone();
+                let original = preparing.scope.original_source().clone();
+                self.access
+                    .with_compiler_machine(context, move |session, _, _, _| {
+                        if !session
+                            .install_compiler_world_if_current(&install, &reference, &original)
+                        {
+                            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                                "candidate compiler world changed before installation".into(),
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+            (preparing, compiler_world)
+        };
         let commit = match preparing.commit {
-            PreparedGenerationCommit::Durable { prepared, selected } => {
+            PreparingGenerationCommit::Durable { prepared, selected } => {
                 PreparedGenerationCommit::Durable {
                     prepared: prepared
                         .with_compiler_world(compiler_world.clone())
@@ -4850,14 +4897,14 @@ where
                     selected,
                 }
             }
-            PreparedGenerationCommit::Restored {
+            PreparingGenerationCommit::Restored {
                 selected,
                 readiness,
             } => PreparedGenerationCommit::Restored {
                 selected,
                 readiness,
             },
-            PreparedGenerationCommit::Ephemeral { id } => {
+            PreparingGenerationCommit::Ephemeral { id, .. } => {
                 PreparedGenerationCommit::Ephemeral { id }
             }
         };
@@ -10008,7 +10055,7 @@ where
         granted_effects: Vec<exomonad_tool::ActorEffectKey>,
     ) -> futures_util::future::BoxFuture<
         'a,
-        Result<ResidentWorkbenchTools, ResidentActorWorkbenchError>,
+        Result<PreparedToolInstallation, ResidentActorWorkbenchError>,
     > {
         self.prepare_source_tools(
             context,
@@ -10094,13 +10141,17 @@ where
         'a,
         Result<ResidentWorkbenchTools, ResidentActorWorkbenchError>,
     > {
-        self.prepare_source_tools(
-            context,
-            install,
-            granted_effects,
-            ToolInstallationPurpose::CandidateTools,
-            Some(validation),
-        )
+        Box::pin(async move {
+            self.prepare_source_tools(
+                context,
+                install,
+                granted_effects,
+                ToolInstallationPurpose::CandidateTools,
+                Some(validation),
+            )
+            .await
+            .map(|installation| installation.tools)
+        })
     }
 
     fn prepare_source_tools<'a>(
@@ -10112,7 +10163,7 @@ where
         validation: Option<SourceImports>,
     ) -> futures_util::future::BoxFuture<
         'a,
-        Result<ResidentWorkbenchTools, ResidentActorWorkbenchError>,
+        Result<PreparedToolInstallation, ResidentActorWorkbenchError>,
     > {
         let span = tracing::info_span!(target: "exomonad_actor::workbench_phase", "agent_spec_prepare", actor = %context.actor, install);
         Box::pin(
@@ -10134,7 +10185,6 @@ where
                     purpose,
                 )
                 .await
-                .map(|installation| installation.tools)
             }
             .instrument(span),
         )
@@ -10150,9 +10200,9 @@ where
         installer: Arc<RootCustody>,
     ) -> futures_util::future::BoxFuture<
         'a,
-        Result<ResidentWorkbenchTools, ResidentActorWorkbenchError>,
+        Result<PreparedToolInstallation, ResidentActorWorkbenchError>,
     > {
-        self.prepare_explicit_tools_for(
+        self.prepare_explicit_installation(
             context,
             install,
             granted_effects,
@@ -10252,8 +10302,7 @@ where
         install: u64,
         granted_effects: Vec<crate::ActorEffectKey>,
         installer: Arc<RootCustody>,
-    ) -> Result<(ResidentWorkbenchTools, PreparedRequestReceiver), ResidentActorWorkbenchError>
-    {
+    ) -> Result<PreparedToolInstallation, ResidentActorWorkbenchError> {
         let prepared = self
             .prepare_explicit_installation(
                 context,
@@ -10263,12 +10312,12 @@ where
                 ToolInstallationPurpose::SpawnApplication,
             )
             .await?;
-        let receiver = prepared.receiver.ok_or_else(|| {
+        prepared.receiver.as_ref().ok_or_else(|| {
             ResidentActorWorkbenchError::ActorProtocol(
                 "public spawn installer did not register its request receiver".into(),
             )
         })?;
-        Ok((prepared.tools, receiver))
+        Ok(prepared)
     }
 
     fn prepare_explicit_installation<'a>(
@@ -10394,7 +10443,7 @@ where
             .installed_effect_support()
             .to_vec();
         let handler_effect_support = self.access.handler_effect_support.clone();
-        let (step, pending_originals, source_original) = registration
+        let (step, source_originals, source_original) = registration
             .scope(self.access.with_compiler_machine(compile_context.clone(), {
                 let prepared = code.prepared().cloned();
                 let installer = match &code {
@@ -10410,18 +10459,22 @@ where
                     }
                 };
                 move |session, context, _, settlement| {
-                    let pending_originals = if matches!(
+                    let source_originals = if matches!(
                         purpose,
                         ToolInstallationPurpose::InitialTools
                             | ToolInstallationPurpose::SpawnApplication
-                    ) && !selections.is_empty()
-                    {
-                        Some(session.stage_published_source_original_selections_in(
-                            public_scope,
-                            selections,
-                        )?)
+                    ) {
+                        if !selections.is_empty() {
+                            // Check compatibility before the installer executes. Publication
+                            // captures its actual baseline after native bootstrap settles.
+                            drop(session.stage_published_source_original_selections_in(
+                                public_scope,
+                                selections.clone(),
+                            )?);
+                        }
+                        selections
                     } else {
-                        None
+                        Vec::new()
                     };
                     let (outcome, warnings) = match (prepared, source_startup, installer) {
                         (Some(prepared), Some(entry), None) => (
@@ -10448,7 +10501,7 @@ where
                         warnings,
                         outcome,
                     )?;
-                    Ok((step, pending_originals, public_original))
+                    Ok((step, source_originals, public_original))
                 }
             }))
             .await?;
@@ -10560,11 +10613,6 @@ where
                         }
                     };
                     require_tool_installation_completion(session, &settled)?;
-                    if let Some(pending_originals) = pending_originals {
-                        // Until this succeeds, the dispatcher and its isolated
-                        // installation scope remain local to this guarded task.
-                        session.publish_source_originals(pending_originals)?;
-                    }
                     if let Some(prepared) = code.prepared() {
                         tracing::info!(target: "exomonad_actor::workbench_phase", actor = %context.actor, session = %context.placement.session, phase = "toolset_installed", installation_scope = ?(context.placement.session, installation_scope.scope()), source_revision = %prepared.source_revision, acquisition = ?prepared.acquisition, "actor phase");
                     } else {
@@ -10584,6 +10632,7 @@ where
                             install,
                         },
                         receiver,
+                        source_originals,
                     })
                 }))
                 .await;
@@ -13254,23 +13303,21 @@ where
         context: crate::ActorSessionContext,
         owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
         bootstrap: Option<tidepool_runtime::session::DurablePublicBootstrap>,
+        source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        retirement: crate::RetainedActorExit,
     ) -> Result<tidepool_runtime::session::PublicManifestCommit, ResidentActorWorkbenchError> {
         if !owner.matches_context(&context) {
             return Err(ResidentActorWorkbenchError::ActorProtocol(
                 "bootstrap publication requires its original public owner".into(),
             ));
         }
-        let Some(bootstrap) = bootstrap else {
-            return Ok(tidepool_runtime::session::PublicManifestCommit::Durable);
-        };
-        self.access
-            .with_machine(context, move |session, _, _| {
-                session
-                    .publish_durable_public_bootstrap(bootstrap)
-                    .map_err(|error| {
-                        ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
-                    })
-            })
+        self.compiler_scope(CompilerCloseOwner::ActorLifecycle(retirement))
+            .with_source_dependency(context.source_dependency())
+            .scope(self.access.publish_source_bootstrap_world(
+                context.clone(),
+                bootstrap,
+                source_originals,
+            ))
             .await
     }
 
@@ -17399,6 +17446,86 @@ where
     H: DispatchEffect<O> + Send + 'static,
     O: OutputSink + Sync + 'static,
 {
+    async fn prepare_source_bootstrap_world(
+        &self,
+        context: crate::ActorSessionContext,
+        bootstrap: Option<tidepool_runtime::session::DurablePublicBootstrap>,
+        source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+    ) -> Result<tidepool_runtime::session::CompletedPublishedSourceWorld, ResidentActorWorkbenchError>
+    {
+        let source = public_module_query_source(&context.source_layer)
+            .map_err(|_| ActorCompileViewError::UnownedSourceLayer)?;
+        let capture_source = source.clone();
+        let admitted = self
+            .with_compiler_machine(context.clone(), move |session, context, _, _| {
+                let evidence = capture_source.generation_evidence().ok_or_else(|| {
+                    ResidentActorWorkbenchError::ActorProtocol(
+                        "source publication lacks retained source evidence".into(),
+                    )
+                })?;
+                let original = context
+                    .source_dependency()
+                    .source_lease()?
+                    .original_source()
+                    .clone();
+                session
+                    .capture_published_source_bootstrap_world(
+                        context.placement.lexical_scope,
+                        source_originals,
+                        bootstrap,
+                        &evidence.reference,
+                        &original,
+                    )
+                    .map_err(ResidentError::Session)
+                    .map_err(ResidentActorWorkbenchError::Resident)
+            })
+            .await?;
+        let dependency = context.source_dependency().clone();
+        let work = crate::capabilities::CompilerOwnerScope::current()?
+            .with_source_dependency(&dependency)
+            .admit_work()?;
+        let work = work.for_resident_work(admitted);
+        let mut cancel_on_drop = CancelCompilerTransactionOnDrop(Some(work.control()));
+        let completed = crate::call_timing::timed_compile(spawn_blocking_in_span(move || {
+            let settled = work.run_source_compiler_phase(
+                &dependency,
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                |owner, admitted, _| tidepool_runtime::session::run_admitted_published_source_world(
+                    owner,
+                    admitted,
+                    || source.capture_compiler_sources().map_err(|error| match error {
+                        crate::SourceInspectionError::Unavailable(detail) =>
+                            tidepool_runtime::session::WorldInspectionError::SourceUnavailable(detail),
+                        crate::SourceInspectionError::Unreadable(detail) =>
+                            tidepool_runtime::session::WorldInspectionError::SourceUnreadable(detail),
+                    }),
+                ),
+            ).map_err(ResidentActorWorkbenchError::from)?;
+            tidepool_runtime::session::finish_admitted_published_source_world(settled)
+                .map_err(ResidentActorWorkbenchError::WorldInspection)
+        })).await.map_err(ResidentActorWorkbenchError::Join)??;
+        cancel_on_drop.0 = None;
+        Ok(completed)
+    }
+
+    async fn publish_source_bootstrap_world(
+        &self,
+        context: crate::ActorSessionContext,
+        bootstrap: Option<tidepool_runtime::session::DurablePublicBootstrap>,
+        source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+    ) -> Result<tidepool_runtime::session::PublicManifestCommit, ResidentActorWorkbenchError> {
+        let completed = self
+            .prepare_source_bootstrap_world(context.clone(), bootstrap, source_originals)
+            .await?;
+        self.with_compiler_machine(context, move |session, _, _, _| {
+            session
+                .publish_source_bootstrap_world(completed)
+                .map_err(ResidentError::Session)
+                .map_err(ResidentActorWorkbenchError::Resident)
+        })
+        .await
+    }
+
     /// Capture under checkout, acquire under compiler ownership, then install
     /// against the same public/source base before admitting private execution.
     async fn with_compiler_world<ResultValue>(

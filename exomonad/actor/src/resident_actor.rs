@@ -3032,12 +3032,16 @@ impl ChildExitObservations {
     }
 }
 
-/// All actor-local resident state. No field mirrors runnable/parked lifecycle;
-/// `standing` is the actual Haskell continuation currently owned by the actor.
+/// Source selections remain request-local until their bootstrap World publishes.
+struct PreparedInteractiveInstallation {
+    installation: LocalResidentInstallation,
+    source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+}
+
 struct PreparedInteractivePublication {
     owner: Arc<WorkbenchPublicOwner>,
     bootstrap: Option<tidepool_runtime::session::DurablePublicBootstrap>,
-    installation: LocalResidentInstallation,
+    installation: PreparedInteractiveInstallation,
 }
 
 /// Completed initialization preparation, handed across the phase boundary.
@@ -8075,16 +8079,16 @@ where
                     "request presentation was rejected: {error:?}"
                 ))
             })?;
-        let installed_tools = prepared
+        let mut installed_tools = prepared
             .as_ref()
-            .and_then(|prepared| prepared.installation.prepared_tools.clone())
+            .and_then(|prepared| prepared.installation.installation.prepared_tools.clone())
             .or_else(|| self.installed_tools.current());
         let activation_source = match &installed_tools {
             Some(lease) => lease.source().clone(),
             None => self.freeze_installed_source(context.actor)?,
         };
         let already_installed = self.policy_installed;
-        let (owner, bootstrap, prepared_installation) = match prepared {
+        let (owner, bootstrap, mut prepared_installation) = match prepared {
             Some(prepared) => (
                 prepared.owner,
                 prepared.bootstrap,
@@ -8100,10 +8104,36 @@ where
                 (owner, bootstrap, None)
             }
         };
-        // Application-native bootstrap has its own completed surface. Request
-        // preparation begins only after that exact durable owner is admissible.
-        self.publish_application_surface(kernel, context, owner.clone(), bootstrap)
-            .await?;
+        if prepared_installation.is_none()
+            && !self.policy_installed
+            && presentation.cancellation.is_none()
+        {
+            let prepared = self
+                .prepare_interactive_policy_from_source(
+                    kernel,
+                    context,
+                    None,
+                    activation_source.clone(),
+                )
+                .await?;
+            installed_tools = prepared.installation.prepared_tools.clone();
+            prepared_installation = Some(prepared);
+        }
+        let source_originals = prepared_installation
+            .as_mut()
+            .map(|prepared| std::mem::take(&mut prepared.source_originals))
+            .unwrap_or_default();
+        // The selected source and its World publish before the activation's
+        // private execution captures that public basis.
+        self.publish_application_surface(
+            kernel,
+            context,
+            owner.clone(),
+            bootstrap,
+            source_originals,
+        )
+        .await?;
+        let prepared_installation = prepared_installation.map(|prepared| prepared.installation);
         if presentation.cancellation.is_some() {
             drop(hole);
             drop(input);
@@ -8256,15 +8286,6 @@ where
                                 });
                             Some(installation)
                         }
-                        None if !self.policy_installed => Some(
-                            self.prepare_interactive_policy_from_source(
-                                kernel,
-                                &private_context,
-                                Some(request_message.clone()),
-                                activation_source.clone(),
-                            )
-                            .await?,
-                        ),
                         None => None,
                     };
                     let request_id = request.request;
@@ -8692,9 +8713,19 @@ where
         prepared: PreparedInteractivePublication,
     ) -> futures_util::future::BoxFuture<'a, Result<(), ResidentActorWorkbenchError>> {
         let future = async move {
-            self.publish_application_surface(kernel, context, prepared.owner, prepared.bootstrap)
-                .await?;
-            self.commit_interactive_installation(kernel, context, prepared.installation)
+            let PreparedInteractiveInstallation {
+                installation,
+                source_originals,
+            } = prepared.installation;
+            self.publish_application_surface(
+                kernel,
+                context,
+                prepared.owner,
+                prepared.bootstrap,
+                source_originals,
+            )
+            .await?;
+            self.commit_interactive_installation(kernel, context, installation)
                 .await
         };
         Box::pin(future)
@@ -8719,6 +8750,7 @@ where
         context: &ActorSessionContext,
         owner: Arc<WorkbenchPublicOwner>,
         bootstrap: Option<tidepool_runtime::session::DurablePublicBootstrap>,
+        source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
     ) -> Result<(), ResidentActorWorkbenchError> {
         self.check_application_readiness(kernel, context).await?;
         if !self
@@ -8733,10 +8765,17 @@ where
         let commit = self
             .environment
             .runner
-            .publish_public_bootstrap(context.clone(), Arc::clone(&owner), bootstrap)
+            .publish_public_bootstrap(
+                context.clone(),
+                Arc::clone(&owner),
+                bootstrap,
+                source_originals,
+                kernel.retained_exit(),
+            )
             .await?;
         match commit {
-            tidepool_runtime::session::PublicManifestCommit::Durable => {}
+            tidepool_runtime::session::PublicManifestCommit::Durable
+            | tidepool_runtime::session::PublicManifestCommit::Ephemeral => {}
             tidepool_runtime::session::PublicManifestCommit::Refused { error }
             | tidepool_runtime::session::PublicManifestCommit::RecoveryRequired { error } => {
                 return Err(ResidentActorWorkbenchError::Resident(
@@ -8767,7 +8806,7 @@ where
         kernel: &KernelContext,
         context: &ActorSessionContext,
         initial_user_message: Option<String>,
-    ) -> Result<LocalResidentInstallation, ResidentActorWorkbenchError> {
+    ) -> Result<PreparedInteractiveInstallation, ResidentActorWorkbenchError> {
         self.environment
             .runner
             .adopt_final_source_scope(context.clone())
@@ -8793,7 +8832,7 @@ where
         context: &ActorSessionContext,
         initial_user_message: Option<String>,
         source: crate::CheckpointSourceLayer,
-    ) -> Result<LocalResidentInstallation, ResidentActorWorkbenchError> {
+    ) -> Result<PreparedInteractiveInstallation, ResidentActorWorkbenchError> {
         let actor = kernel
             .resolve(context.actor)
             .await
@@ -8838,9 +8877,9 @@ where
                     Arc::clone(installer),
                 ))
                 .await
-                .map(|(tools, receiver)| {
-                    self.prepared_request_receiver = Some(receiver);
-                    tools
+                .map(|mut prepared| {
+                    self.prepared_request_receiver = prepared.receiver.take();
+                    prepared
                 }),
             None if matches!(
                 self.initial_configuration,
@@ -8864,6 +8903,13 @@ where
                         &recovered,
                     ))
                     .await
+                    .map(
+                        |tools| crate::resident_workbench::PreparedToolInstallation {
+                            tools,
+                            receiver: None,
+                            source_originals: Vec::new(),
+                        },
+                    )
             }
             None => {
                 compiler_owner
@@ -8883,7 +8929,12 @@ where
             success = compiled_tools.is_ok(),
             "agent spec preparation"
         );
-        let compiled_tools = Arc::new(compiled_tools?);
+        let crate::resident_workbench::PreparedToolInstallation {
+            tools,
+            source_originals,
+            ..
+        } = compiled_tools?;
+        let compiled_tools = Arc::new(tools);
         self.explicit_installer.take();
         #[cfg(test)]
         if let Some(observer) = &self.activation_preview_observer {
@@ -8934,29 +8985,32 @@ where
                 (Some(lease), attachment)
             });
         let checkpoint_attachment = checkpoint_attachment;
-        Ok(LocalResidentInstallation {
-            toolset_acquisition: prepared_tools.toolset_acquisition().cloned(),
-            prepared_tools: Some(prepared_tools),
-            prepared_prompts: prompts,
-            actor,
-            label: self.descriptor.display_label().into_owned(),
-            policy,
-            initial_user_message,
-            fresh_context_seed: self.fresh_context_seed.clone(),
-            spawn_admission: self.spawn_admission.clone(),
-            launch_worktrees: self.launch_worktrees.clone(),
-            worktree_custody: self.worktree_custody.for_actor(context.actor),
-            capabilities: self.descriptor.capabilities().clone(),
-            reasoning: self.descriptor.reasoning(),
-            model: self.descriptor.model().cloned(),
-            instructions: self.descriptor.instructions().map(str::to_owned),
-            creator: self.descriptor.creator(),
-            checkpoint_boundary: self.descriptor.checkpoint_boundary().cloned(),
-            checkpoint,
-            checkpoint_attachment,
-            supervisor_parent: self.descriptor.supervisor_parent(),
-            context_parent: self.descriptor.context_parent(),
-            runtime_observation: self.runtime_observation.clone(),
+        Ok(PreparedInteractiveInstallation {
+            source_originals,
+            installation: LocalResidentInstallation {
+                toolset_acquisition: prepared_tools.toolset_acquisition().cloned(),
+                prepared_tools: Some(prepared_tools),
+                prepared_prompts: prompts,
+                actor,
+                label: self.descriptor.display_label().into_owned(),
+                policy,
+                initial_user_message,
+                fresh_context_seed: self.fresh_context_seed.clone(),
+                spawn_admission: self.spawn_admission.clone(),
+                launch_worktrees: self.launch_worktrees.clone(),
+                worktree_custody: self.worktree_custody.for_actor(context.actor),
+                capabilities: self.descriptor.capabilities().clone(),
+                reasoning: self.descriptor.reasoning(),
+                model: self.descriptor.model().cloned(),
+                instructions: self.descriptor.instructions().map(str::to_owned),
+                creator: self.descriptor.creator(),
+                checkpoint_boundary: self.descriptor.checkpoint_boundary().cloned(),
+                checkpoint,
+                checkpoint_attachment,
+                supervisor_parent: self.descriptor.supervisor_parent(),
+                context_parent: self.descriptor.context_parent(),
+                runtime_observation: self.runtime_observation.clone(),
+            },
         })
     }
 
@@ -9104,7 +9158,11 @@ where
             let installation = self
                 .prepare_interactive_policy(kernel, context, None)
                 .await?;
-            self.publish_application_surface(kernel, context, owner, bootstrap)
+            let PreparedInteractiveInstallation {
+                installation,
+                source_originals,
+            } = installation;
+            self.publish_application_surface(kernel, context, owner, bootstrap, source_originals)
                 .await?;
             let receiver = self.prepared_request_receiver.take().ok_or_else(|| {
                 ResidentActorWorkbenchError::ActorProtocol(
@@ -9365,7 +9423,7 @@ where
                 installation,
             })
         } else {
-            self.publish_application_surface(kernel, context, public_owner, bootstrap)
+            self.publish_application_surface(kernel, context, public_owner, bootstrap, Vec::new())
                 .await?;
             None
         };

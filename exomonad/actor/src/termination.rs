@@ -444,6 +444,11 @@ pub(crate) trait ResidentCompilerWork {
     fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency;
 }
 
+impl ResidentCompilerWork for tidepool_runtime::session::AdmittedPublishedSourceWorld {
+    fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
+        self.residency()
+    }
+}
 impl ResidentCompilerWork for tidepool_runtime::session::AdmittedInspectionWorld {
     fn residency(&self) -> &tidepool_runtime::session::ResidentSessionResidency {
         self.residency()
