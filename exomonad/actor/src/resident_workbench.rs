@@ -17001,11 +17001,14 @@ where
         realm: RealmId,
         max_wait: impl Into<Option<Duration>>,
     ) -> Result<(), ResidentActorWorkbenchError> {
+        // Realm retirement releases existing custody after forward admission
+        // closes. Host checkout retains the execution owner's exact entry fence.
         self.access
-            .with_machine_wait(
-                context,
-                MachineCheckoutAdmission::Wait(max_wait.into()),
-                move |session, _, _| {
+            .with_host_machine(
+                context.actor.to_string(),
+                context.placement.session,
+                max_wait.into(),
+                move |session, _| {
                     let _ = session.close_realm(realm);
                     Ok(())
                 },
