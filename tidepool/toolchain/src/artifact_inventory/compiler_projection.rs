@@ -9773,6 +9773,45 @@ mod tests {
         assert_eq!(source.native_fact_owner.commitment(), source_root);
         assert_eq!(interfaces.artifacts.capture_graph_selection(), before);
 
+        // A strict template subset removes sibling roles and availability;
+        // the broader baseline must not preserve those facts in the result.
+        let subset = source
+            .selected_interfaces()
+            .unwrap()
+            .support_for_owners(vec![entries[0].descriptor.owner.clone()])
+            .unwrap();
+        assert!(subset.selected.rows.len() < source.selected.rows.len());
+        let narrowed = subset.retain_template_availability(&source).unwrap();
+        let cold_subset = PublicationNativeFacts::maintain(
+            None,
+            PublicationNativeMaps {
+                roles: narrowed.projection.recorded_roles.clone(),
+                offers: narrowed.native_offer_facts.clone(),
+                native_availability: narrowed.native_availability.persistent_facts().clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            narrowed.native_fact_owner.commitment(),
+            cold_subset.commitment()
+        );
+        assert_eq!(narrowed.native_fact_owner.roles, cold_subset.roles);
+        assert_eq!(narrowed.native_fact_owner.offers, cold_subset.offers);
+        assert_eq!(
+            narrowed.native_fact_owner.native_availability,
+            cold_subset.native_availability
+        );
+        assert_eq!(narrowed.projection, subset.projection);
+        assert!(narrowed.native_fact_owner.roles.len() < source.native_fact_owner.roles.len());
+        assert!(
+            narrowed.native_availability.rows().count() < source.native_availability.rows().count()
+        );
+        for (owner, row) in narrowed.selected.iter() {
+            assert!(row.original().is_none());
+            assert_eq!(row.interface().0, subset.selected[owner].interface().0);
+        }
+        assert!(narrowed.artifacts.selected_native_groups().is_empty());
+
         // Equal payloads from a separately issued graph cannot borrow these
         // selected TYPE bindings through the fact-maintenance baseline.
         let mut foreign_entries = entries;
