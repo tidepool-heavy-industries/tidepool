@@ -3035,6 +3035,7 @@ impl ChildExitObservations {
 /// Source selections remain request-local until their bootstrap World publishes.
 struct PreparedInteractiveInstallation {
     installation: LocalResidentInstallation,
+    source: crate::CheckpointSourceLayer,
     source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
 }
 
@@ -8119,6 +8120,10 @@ where
             installed_tools = prepared.installation.prepared_tools.clone();
             prepared_installation = Some(prepared);
         }
+        let publication_context = match &prepared_installation {
+            Some(prepared) => context.clone().with_issued_source(&prepared.source)?,
+            None => context.clone(),
+        };
         let source_originals = prepared_installation
             .as_mut()
             .map(|prepared| std::mem::take(&mut prepared.source_originals))
@@ -8127,7 +8132,7 @@ where
         // private execution captures that public basis.
         self.publish_application_surface(
             kernel,
-            context,
+            &publication_context,
             owner.clone(),
             bootstrap,
             source_originals,
@@ -8715,11 +8720,13 @@ where
         let future = async move {
             let PreparedInteractiveInstallation {
                 installation,
+                source,
                 source_originals,
             } = prepared.installation;
+            let publication_context = context.clone().with_issued_source(&source)?;
             self.publish_application_surface(
                 kernel,
-                context,
+                &publication_context,
                 prepared.owner,
                 prepared.bootstrap,
                 source_originals,
@@ -8946,7 +8953,7 @@ where
         }
         let declarations = compiled_tools.surface();
         let prepared_tools =
-            crate::InstalledToolLease::new(context.actor, source, Some(compiled_tools))
+            crate::InstalledToolLease::new(context.actor, source.clone(), Some(compiled_tools))
                 .with_source_dependency(context.source_dependency());
         let policy: Arc<dyn ResidentToolEndpoint> =
             Arc::new(crate::ResidentInteractivePolicy::local_with_installation(
@@ -8986,6 +8993,7 @@ where
             });
         let checkpoint_attachment = checkpoint_attachment;
         Ok(PreparedInteractiveInstallation {
+            source,
             source_originals,
             installation: LocalResidentInstallation {
                 toolset_acquisition: prepared_tools.toolset_acquisition().cloned(),
@@ -9160,10 +9168,18 @@ where
                 .await?;
             let PreparedInteractiveInstallation {
                 installation,
+                source,
                 source_originals,
             } = installation;
-            self.publish_application_surface(kernel, context, owner, bootstrap, source_originals)
-                .await?;
+            let publication_context = context.clone().with_issued_source(&source)?;
+            self.publish_application_surface(
+                kernel,
+                &publication_context,
+                owner,
+                bootstrap,
+                source_originals,
+            )
+            .await?;
             let receiver = self.prepared_request_receiver.take().ok_or_else(|| {
                 ResidentActorWorkbenchError::ActorProtocol(
                     "public spawn completed tools without its request receiver".into(),

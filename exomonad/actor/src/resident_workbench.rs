@@ -13311,6 +13311,20 @@ where
                 "bootstrap publication requires its original public owner".into(),
             ));
         }
+        if source_originals.is_empty() {
+            let Some(bootstrap) = bootstrap else {
+                return Ok(tidepool_runtime::session::PublicManifestCommit::Ephemeral);
+            };
+            return self
+                .access
+                .with_machine(context, move |session, _, _| {
+                    session
+                        .publish_durable_public_bootstrap(bootstrap)
+                        .map_err(ResidentError::Session)
+                        .map_err(ResidentActorWorkbenchError::Resident)
+                })
+                .await;
+        }
         self.compiler_scope(CompilerCloseOwner::ActorLifecycle(retirement))
             .with_source_dependency(context.source_dependency())
             .scope(self.access.publish_source_bootstrap_world(
