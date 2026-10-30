@@ -107,6 +107,9 @@ enum Cause {
         code: i32,
         message: String,
     },
+    CheckObservationFailed {
+        message: String,
+    },
     Other {
         message: String,
     },
@@ -138,6 +141,7 @@ struct Failure {
     cleanup: Cleanup,
     status_publication_error: Option<String>,
     completed_action: Option<Success>,
+    observation_error: Option<String>,
 }
 impl Failure {
     fn observe(error: &HostCommandError) -> Self {
@@ -196,6 +200,7 @@ impl Failure {
                     cleanup: cleanup_failure(cleanup, None),
                     status_publication_error: None,
                     completed_action: None,
+                    observation_error: None,
                 },
                 None => Self::other(error.to_string()),
             },
@@ -207,6 +212,7 @@ impl Failure {
             cleanup: Cleanup::NotRequested,
             status_publication_error: None,
             completed_action: None,
+            observation_error: None,
         }
     }
     fn other(message: String) -> Self {
@@ -474,22 +480,29 @@ fn unconfirmed_check(
     worker: &Path,
     error: Box<dyn std::error::Error>,
 ) -> Result<(), HostCommandError> {
-    let action = read_worker_report(worker)
-        .map(|report| report.result)
-        .unwrap_or_else(|_| ResultObservation::Failed {
-            failure: Failure::other(error.to_string()),
-        });
-    let observed = Report {
+    let action = read_worker_report(worker).ok().map(|report| report.result);
+    let mut failure = match action {
+        Some(ResultObservation::Failed { failure }) => failure,
+        action => {
+            let mut failure = Failure::cause(Cause::CheckObservationFailed {
+                message: error.to_string(),
+            });
+            if let Some(ResultObservation::Succeeded { value }) = action {
+                failure.completed_action = Some(value);
+            }
+            failure
+        }
+    };
+    failure.observation_error = Some(error.to_string());
+    failure.cleanup = Cleanup::CompilerUnconfirmed {
+        compiler_owner: owner.into(),
+        message: error.to_string(),
+    };
+    let observed: Report<Success> = Report {
         schema: 1,
         kind: "exomonad-lifecycle".into(),
         operation: Operation::Check,
-        result: reconcile_check(
-            action,
-            owner,
-            Err(std::io::Error::other(error.to_string())),
-            false,
-            None,
-        ),
+        result: ResultObservation::Failed { failure },
     };
     if let Err(source) = sink.publish(&observed) {
         return Err(HostCommandError::ReportPublication(Box::new(
@@ -735,5 +748,46 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn unconfirmed_check_observer_does_not_fabricate_a_frontend_exit() {
+        let directory = tempfile::tempdir().unwrap();
+        let worker = directory.path().join("worker.json");
+        let output = directory.path().join("public.json");
+        let checked = Success::Checked {
+            workspace: "/authored".into(),
+            source_identity: "actual checked source".into(),
+            recipes: false,
+            recipe: None,
+            compiler_owner: None,
+            compiler_retired: None,
+        };
+        ReportSink::reserve(&worker)
+            .unwrap()
+            .finish(Operation::Check, Ok(checked))
+            .unwrap();
+        assert!(unconfirmed_check(
+            ReportSink::reserve(&output).unwrap(),
+            directory.path(),
+            &worker,
+            std::io::Error::other("wait observer lost").into()
+        )
+        .is_err());
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        assert_eq!(
+            report["result"]["primary"]["kind"],
+            "check_observation_failed"
+        );
+        assert!(report["result"]["primary"].get("code").is_none());
+        assert_eq!(
+            report["result"]["completed_action"]["source_identity"],
+            "actual checked source"
+        );
+        assert_eq!(report["result"]["observation_error"], "wait observer lost");
+        assert_eq!(
+            report["result"]["cleanup"]["outcome"],
+            "compiler_unconfirmed"
+        );
     }
 }

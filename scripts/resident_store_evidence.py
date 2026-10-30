@@ -70,4 +70,3 @@ def provider_store_evidence(store_path: Path, expected_schema: int) -> dict:
         "responses_usage_events": usage_count,
         "files": files,
     }
-
