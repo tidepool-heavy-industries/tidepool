@@ -442,8 +442,7 @@ impl PersistentSession {
                             session: lib.id.0,
                             variable: id.raw(),
                         },
-                    })
-                    .collect(),
+                    }),
                 self.recovery_source_instances(pending.admitted.source_instances.iter().cloned())?,
             );
             let mut candidate = graph.candidate();
