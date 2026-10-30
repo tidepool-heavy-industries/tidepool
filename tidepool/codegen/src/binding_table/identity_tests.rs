@@ -291,7 +291,7 @@ fn witnesses_follow_owner_mutations_without_invalidating_frozen_siblings() {
     let hidden = table.scope_witness(&tree, child);
     table.remove_current_in(child, "answer");
     assert_eq!(table.scope_witness(&tree, child), hidden);
-    let alias = entry("page", 4);
+    let alias = alias_entry(&table, "page", 4, first);
     table.bind_alias_in(parent, alias, first).unwrap();
     let dependency_before = table.scope_witness(&tree, child);
     assert!(table.retain_scope_dependencies(&tree, parent, child));

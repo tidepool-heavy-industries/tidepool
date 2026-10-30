@@ -11,6 +11,17 @@ fn entry(name: &str, generation: u64) -> BindingEntry {
     super::promotion_tests::entry(name, generation)
 }
 
+fn alias_entry(
+    table: &BindingTable,
+    name: &str,
+    generation: u64,
+    source: SessionVarId,
+) -> BindingEntry {
+    let mut alias = entry(name, generation);
+    alias.value.handle = table.get(source).unwrap().value.handle;
+    alias
+}
+
 fn visible(table: &BindingTable, tree: &ScopeTree, scope: ScopeId) -> Vec<(String, SessionVarId)> {
     table
         .iter_current_in(tree, scope)
@@ -37,7 +48,11 @@ fn declaration_hidden_custody_survives_guard_retirement_and_publication_without_
     let mut table = BindingTable::new();
     let dependency = table.bind_in(private, entry("dependency", 200)).unwrap();
     let input = table
-        .bind_alias_in(private, entry("hidden_input", 201), dependency)
+        .bind_alias_in(
+            private,
+            alias_entry(&table, "hidden_input", 201, dependency),
+            dependency,
+        )
         .unwrap()
         .0;
     let guard = table.acquire_leases([input]);
@@ -780,7 +795,7 @@ fn prepared_declaration_projection_matches_committed_observation_and_name_histor
                 }
                 let local = table.bind_in(target, entry("answer", 2)).unwrap();
                 let alias = table
-                    .bind_alias_in(target, entry("alias", 3), local)
+                    .bind_alias_in(target, alias_entry(&table, "alias", 3, local), local)
                     .unwrap()
                     .0;
                 let unrelated = table.bind_in(outside, entry("unrelated", 4)).unwrap();
@@ -925,7 +940,7 @@ fn prepared_declaration_projection_refuses_revision_exhaustion_before_commit() {
         let mut table = BindingTable::new();
         let source = table.bind_in(scope, entry("source", 1)).unwrap();
         let id = table
-            .bind_alias_in(scope, entry("value", 2), source)
+            .bind_alias_in(scope, alias_entry(&table, "value", 2, source), source)
             .unwrap()
             .0;
         let mut origin = table
@@ -980,7 +995,7 @@ fn declaration_prepare_cancel_and_commit_preserve_exact_observation_history() {
     table.seed_scope(&tree, root, child);
     let first = table.bind_in(child, entry("first", 2)).unwrap();
     let second = table
-        .bind_alias_in(child, entry("answer", 3), first)
+        .bind_alias_in(child, alias_entry(&table, "answer", 3, first), first)
         .unwrap()
         .0;
     let owner = CachedHomeOwner {
@@ -1044,7 +1059,7 @@ fn promotion_shadowing_keeps_hidden_dependency_custody_without_install_allocatio
     let mut table = BindingTable::new();
     let root = table.bind_in(source, entry("root", 1)).unwrap();
     let alias = table
-        .bind_alias_in(source, entry("answer", 2), root)
+        .bind_alias_in(source, alias_entry(&table, "answer", 2, root), root)
         .unwrap()
         .0;
     let before = table.scope_snapshot(&tree, target).unwrap();
@@ -1102,9 +1117,9 @@ fn exact_visibility_query_tracks_frozen_and_promoted_identities() {
         Ok(false)
     );
     assert_eq!(table.is_binding_visible_in(&tree, sibling, other), Ok(true));
-    let alias_entry = entry("alias", 703);
-    let alias = alias_entry.id;
-    table.bind_alias_in(owner, alias_entry, original).unwrap();
+    let alias_binding = alias_entry(&table, "alias", 703, original);
+    let alias = alias_binding.id;
+    table.bind_alias_in(owner, alias_binding, original).unwrap();
     table.remove_current_in(owner, "x");
     assert_eq!(
         table.is_binding_visible_in(&tree, owner, original),
@@ -1328,7 +1343,11 @@ fn prepared_detached_capture_cancellation_and_install_preserve_exact_future_tip(
     let hidden = table.bind_in(parent, entry("answer", 1)).unwrap();
     let dependency = table.bind_in(parent, entry("dependency", 2)).unwrap();
     let observation = table
-        .bind_alias_in(parent, entry("observation", 3), dependency)
+        .bind_alias_in(
+            parent,
+            alias_entry(&table, "observation", 3, dependency),
+            dependency,
+        )
         .unwrap()
         .0;
     table.seed_detached_scope(&tree, parent, older);
