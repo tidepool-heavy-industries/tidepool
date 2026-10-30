@@ -1,5 +1,92 @@
 use super::*;
 
+pub(super) fn model_notice_message(delivery: &exomonad_actor::ModelNoticeDelivery) -> String {
+    use exomonad_actor::ModelNotice;
+    let owner = delivery.owner();
+    let coordinates = format!(
+        "owner: {}:{}\nnotice: {}\n",
+        owner.id.0,
+        owner.incarnation.0,
+        delivery.key()
+    );
+    match delivery.notice() {
+        ModelNotice::Settlement(notice) => {
+            let mut text = match &notice.command_job {
+                Some(job) => format!("Command completion\njob: {job}\n{coordinates}"),
+                None => format!("Request completion\nrequest: {}\nlabel: {}\n{coordinates}", notice.request.0, notice.label),
+            };
+            match &notice.transition {
+                exomonad_actor::SettlementTransition::Ready => {
+                    text.push_str(notice.reply_preview.as_deref().unwrap_or("The retained result is ready."));
+                }
+                exomonad_actor::SettlementTransition::Unavailable(reason) => text.push_str(&format!("Unavailable: {reason:?}")),
+            }
+            text
+        }
+        ModelNotice::Watch(notice) => format!("Watch completion\nwatch: {}\nlabel: {}\n{coordinates}state: {:?}\nRead the retained selected result with pollWatch.", notice.watch.0, notice.label, notice.current),
+    }
+}
+
+fn admit_model_notice(
+    delivery: &exomonad_actor::ModelNoticeDelivery,
+    binding: &embedded_harness::EmbeddedActorBinding,
+) -> Result<(), exomonad_actor::ModelNoticeRefusal> {
+    use exomonad_actor::ModelNoticeRefusal;
+    let owner = delivery.owner();
+    if binding.native_actor != owner
+        || binding.identity.incarnation != owner.incarnation.0.to_string()
+    {
+        delivery.rejected(ModelNoticeRefusal::WrongIncarnation);
+        return Err(ModelNoticeRefusal::WrongIncarnation);
+    }
+    let context = DeliveryProvenance::ModelNotice {
+        model_notice: ModelNoticeProvenance {
+            schema: ModelNoticeProvenanceVersion::V1,
+            owner,
+            key: delivery.key().to_owned(),
+        },
+    };
+    delivery.admit_to_inbox(binding.inbox_key.clone(), || {
+        match binding.admit_if_live(|| {
+            binding.inbox.publish_tracked_once(
+                DurableActorEvent::Text(model_notice_message(delivery)),
+                context,
+            )
+        }) {
+            None => Err(ModelNoticeRefusal::Unavailable),
+            Some(Ok(row)) => Ok(row.sequence),
+            Some(Err(
+                error @ exomonad_node::InboxError::UncertainWrite { .. }
+                | error @ exomonad_node::InboxError::Poisoned,
+            )) => Err(ModelNoticeRefusal::UncertainWrite(error.to_string())),
+            Some(Err(error)) => Err(ModelNoticeRefusal::StorageFailure(error.to_string())),
+        }
+    })
+}
+
+pub(super) fn schedule_model_notice_delivery(
+    delivery: exomonad_actor::ModelNoticeDelivery,
+    binding: &embedded_harness::EmbeddedActorBinding,
+    notifications: &mut JoinSet<(ActorRef, Result<(), String>)>,
+) {
+    let target = delivery.owner();
+    let binding = binding.clone();
+    notifications.spawn(async move {
+        let admitted_binding = binding.clone();
+        let result = tidepool_runtime::spawn_blocking_in_span(move || {
+            admit_model_notice(&delivery, &admitted_binding)
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result.map_err(|error| format!("{error:?}")));
+        let result = match result {
+            Ok(()) => deliver_embedded_notifications(target, binding).await,
+            Err(error) => Err(error),
+        };
+        (target, result)
+    });
+}
+
 pub(super) fn schedule_embedded_notification_send(
     command: Arc<exomonad_actor::NotificationSend>,
     binding: &embedded_harness::EmbeddedActorBinding,
@@ -124,11 +211,7 @@ async fn deliver_embedded_notifications_locked(
             return Err("embedded notification inbox contains an untracked row".into());
         };
 
-        let DeliveryProvenance::Notification {
-            sender,
-            target: row_target,
-        } = context;
-        if row_target != target {
+        if context.target() != target || binding.native_actor != target {
             return Err("embedded notification row targets another incarnation".into());
         }
         let evidence = match binding
@@ -141,12 +224,7 @@ async fn deliver_embedded_notifications_locked(
                 return Err("embedded notification receipt is no longer retained".into());
             }
         };
-        if evidence.context
-            != (DeliveryProvenance::Notification {
-                sender,
-                target: row_target,
-            })
-        {
+        if evidence.context != context {
             return Err("embedded notification receipt provenance changed".into());
         }
         if matches!(
@@ -159,12 +237,7 @@ async fn deliver_embedded_notifications_locked(
             return Ok(());
         }
 
-        let operation_id = embedded_notification_operation_id(
-            &binding.inbox_key,
-            envelope.sequence,
-            sender,
-            target,
-        );
+        let operation_id = context.operation_id(&binding.inbox_key, envelope.sequence);
         if matches!(
             observer
                 .input_observation_by_operation(&operation_id)
@@ -181,18 +254,12 @@ async fn deliver_embedded_notifications_locked(
             } else if evidence.phase == DeliveryPhase::InFlight {
                 binding
                     .inbox
-                    .confirm_admitted(
-                        envelope.sequence,
-                        &DeliveryProvenance::Notification { sender, target },
-                    )
+                    .confirm_admitted(envelope.sequence, &context)
                     .map_err(|error| error.to_string())?;
             }
             binding
                 .inbox
-                .confirm_presented_exact(
-                    envelope.sequence,
-                    &DeliveryProvenance::Notification { sender, target },
-                )
+                .confirm_presented_exact(envelope.sequence, &context)
                 .map_err(|error| error.to_string())?;
             continue;
         }
@@ -222,7 +289,7 @@ async fn deliver_embedded_notifications_locked(
         };
 
         let DurableActorEvent::Text(message) = envelope.payload;
-        let sender_label = format!("actor:{}:{}", sender.id.0, sender.incarnation.0);
+        let sender_label = context.sender_label();
         let input = conversation
             .input(&operation_id, &sender_label, &message)
             .await
@@ -236,10 +303,7 @@ async fn deliver_embedded_notifications_locked(
         } else {
             binding
                 .inbox
-                .confirm_admitted(
-                    envelope.sequence,
-                    &DeliveryProvenance::Notification { sender, target },
-                )
+                .confirm_admitted(envelope.sequence, &context)
                 .map_err(|error| error.to_string())?;
         }
         if matches!(
@@ -250,10 +314,7 @@ async fn deliver_embedded_notifications_locked(
         ) {
             binding
                 .inbox
-                .confirm_presented_exact(
-                    envelope.sequence,
-                    &DeliveryProvenance::Notification { sender, target },
-                )
+                .confirm_presented_exact(envelope.sequence, &context)
                 .map_err(|error| error.to_string())?;
             continue;
         }

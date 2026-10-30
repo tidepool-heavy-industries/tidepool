@@ -760,11 +760,7 @@ async fn cancelled_full_channel_publication_preserves_restored_command_notice_on
     let (deployments, mut receive) = mpsc::channel(1);
     assert!(deployments.try_send(channel_filler(owner)).is_ok());
 
-    let mut publication = Box::pin(publish_request_notifications(
-        &registry,
-        &deployments,
-        Vec::new(),
-    ));
+    let mut publication = Box::pin(publish_request_notifications(&registry, &deployments));
     assert!(matches!(
         futures_util::poll!(&mut publication),
         Poll::Pending
@@ -778,7 +774,7 @@ async fn cancelled_full_channel_publication_preserves_restored_command_notice_on
 
     tokio::time::timeout(
         Duration::from_secs(2),
-        publish_request_notifications(&registry, &deployments, Vec::new()),
+        publish_request_notifications(&registry, &deployments),
     )
     .await
     .expect("independent publisher and retry must complete without duplicate delivery");
@@ -804,7 +800,7 @@ async fn cancelled_full_channel_publication_preserves_restored_command_notice_on
     assert!(deployments.try_send(channel_filler(owner)).is_ok());
     tokio::time::timeout(
         Duration::from_secs(2),
-        publish_request_notifications(&registry, &deployments, Vec::new()),
+        publish_request_notifications(&registry, &deployments),
     )
     .await
     .expect("an empty notice queue must not wait for channel capacity");
@@ -823,16 +819,8 @@ async fn competing_settlement_publishers_preserve_fifo_without_duplicates_or_emp
     let second_request = restore_command_notice(&registry, owner, "second-job", true);
     let (deployments, mut receive) = mpsc::channel(1);
     assert!(deployments.try_send(channel_filler(owner)).is_ok());
-    let mut first = Box::pin(publish_request_notifications(
-        &registry,
-        &deployments,
-        Vec::new(),
-    ));
-    let mut second = Box::pin(publish_request_notifications(
-        &registry,
-        &deployments,
-        Vec::new(),
-    ));
+    let mut first = Box::pin(publish_request_notifications(&registry, &deployments));
+    let mut second = Box::pin(publish_request_notifications(&registry, &deployments));
     assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
     assert!(matches!(futures_util::poll!(&mut second), Poll::Pending));
     let drain = async {
@@ -874,11 +862,11 @@ async fn closed_settlement_channel_preserves_notice_for_a_new_publication_channe
     let request = restore_command_notice(&registry, owner, "retained-job", true);
     let (closed, receive) = mpsc::channel(1);
     drop(receive);
-    publish_request_notifications(&registry, &closed, Vec::new()).await;
+    publish_request_notifications(&registry, &closed).await;
     assert!(registry.has_settlement_notifications());
 
     let (deployments, mut receive) = mpsc::channel(1);
-    publish_request_notifications(&registry, &deployments, Vec::new()).await;
+    publish_request_notifications(&registry, &deployments).await;
     assert!(matches!(
         receive.recv().await,
         Some(LocalResidentDeployment::SettlementChanged { notification })

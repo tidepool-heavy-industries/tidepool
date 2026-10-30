@@ -2039,7 +2039,7 @@ async fn command_skill_examples_execute_in_the_resident_workbench() {
                             LocalResidentDeployment::WatchChanged { notification }
                                 if notification.label == "check-done" =>
                             {
-                                Ok(notification)
+                                Ok(notification.into_notification())
                             }
                             other => Err(other),
                         },
@@ -2949,7 +2949,7 @@ async fn command_settlement(campaign: &mut TestCampaign) -> exomonad_actor::Sett
                 LocalResidentDeployment::SettlementChanged { notification }
                     if notification.command_job.is_some() =>
                 {
-                    Ok(notification)
+                    Ok(notification.into_notification())
                 }
                 other => Err(other),
             },
@@ -3021,7 +3021,7 @@ async fn structured_bash_explicit_yield_retains_owned_job_without_completion_not
                         .observe_deployment(Duration::from_millis(100), |event| match event {
                             LocalResidentDeployment::SettlementChanged { notification }
                                 if notification.command_job.is_some() =>
-                                Ok(notification),
+                                Ok(notification.into_notification()),
                             other => Err(other),
                         })
                         .await
@@ -3086,7 +3086,7 @@ async fn structured_bash_default_waits_until_terminal_without_completion_notice(
                         .observe_deployment(Duration::from_millis(100), |event| match event {
                             LocalResidentDeployment::SettlementChanged { notification }
                                 if notification.command_job.is_some() =>
-                                Ok(notification),
+                                Ok(notification.into_notification()),
                             other => Err(other),
                         })
                         .await
@@ -3283,7 +3283,10 @@ async fn background_bash_returns_at_once_and_its_notice_carries_the_source() {
                 assert_eq!(command.specs.lock()[0].argv[4], "cargo test -p crate --lib");
                 assert_eq!(notice.command_job.as_deref(), Some(job.as_str()));
                 assert_eq!(notice.target_revision.as_deref(), Some(commit));
-                let preview = notice.reply_preview.expect("settled command report");
+                let preview = notice
+                    .reply_preview
+                    .clone()
+                    .expect("settled command report");
                 assert!(preview.contains("running 3 tests"), "{preview}");
             })
         })
@@ -3342,7 +3345,7 @@ case report of
                     campaign
                         .observe_deployment(Duration::from_millis(100), |event| match event {
                             LocalResidentDeployment::WatchChanged { notification } =>
-                                Ok(notification),
+                                Ok(notification.into_notification()),
                             other => Err(other),
                         })
                         .await
@@ -3394,7 +3397,7 @@ async fn watched_command_jobs_wake_once_with_a_typed_report() {
                 LocalResidentDeployment::WatchChanged { notification }
                     if notification.label == "check-done" =>
                 {
-                    Ok(notification)
+                    Ok(notification.into_notification())
                 }
                 other => Err(other),
             },
@@ -3410,7 +3413,7 @@ async fn watched_command_jobs_wake_once_with_a_typed_report() {
     assert!(settlement.command_job.is_some());
     assert!(campaign
         .observe_deployment(Duration::from_millis(100), |event| match event {
-            LocalResidentDeployment::SettlementChanged { notification } => Ok(notification),
+            LocalResidentDeployment::SettlementChanged { notification } => Ok(notification.into_notification()),
             other => Err(other),
         })
         .await
@@ -3453,7 +3456,7 @@ async fn a_job_finished_before_its_watch_registers_wakes_exactly_once() {
                 LocalResidentDeployment::WatchChanged { notification }
                     if notification.label == label =>
                 {
-                    Ok(notification)
+                    Ok(notification.into_notification())
                 }
                 other => Err(other),
             })
@@ -3461,7 +3464,7 @@ async fn a_job_finished_before_its_watch_registers_wakes_exactly_once() {
     }
     assert!(campaign
         .observe_deployment(Duration::from_millis(500), |event| match event {
-            LocalResidentDeployment::WatchChanged { notification } => Ok(notification),
+            LocalResidentDeployment::WatchChanged { notification } => Ok(notification.into_notification()),
             LocalResidentDeployment::SettlementChanged { notification } =>
                 Err(LocalResidentDeployment::SettlementChanged { notification }),
             other => Err(other),

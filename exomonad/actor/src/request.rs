@@ -751,8 +751,17 @@ struct WatchDependency {
     node: usize,
 }
 
+struct ModelNoticeEpoch(uuid::Uuid);
+
+impl Default for ModelNoticeEpoch {
+    fn default() -> Self {
+        Self(uuid::Uuid::new_v4())
+    }
+}
+
 #[derive(Default)]
 struct RequestStateTable {
+    model_notice_epoch: ModelNoticeEpoch,
     next_request: u64,
     next_reply_claim: u64,
     received_requests: HashMap<ActorRef, u64>,
@@ -763,7 +772,7 @@ struct RequestStateTable {
     cleaning: std::collections::HashSet<ActorRef>,
     requests: HashMap<RequestId, RequestRecord>,
     watches: std::collections::BTreeMap<WatchId, WatchRecord>,
-    settlement_notifications: VecDeque<SettlementNotification>,
+    model_notices: VecDeque<Arc<crate::notification::ModelNoticeState>>,
 }
 
 enum RequestAdmission {
@@ -1885,22 +1894,52 @@ impl RequestRegistry {
     }
 
     pub(crate) fn has_settlement_notifications(&self) -> bool {
-        !self.state.lock().settlement_notifications.is_empty()
+        let notices = self
+            .state
+            .lock()
+            .model_notices
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        notices
+            .iter()
+            .any(|notice| notice.outcome() == crate::ModelNoticeOutcome::Pending)
     }
 
-    /// Called by the serialized publisher only after reserving channel capacity.
-    /// Claim and permit delivery must have no intervening suspension point.
-    pub(crate) fn take_next_settlement_notification(&self) -> Option<SettlementNotification> {
-        self.state.lock().settlement_notifications.pop_front()
+    /// Offer state and inbox I/O never execute under the request-state lock.
+    /// The queue retains offered/refused/unconfirmed custody until acceptance.
+    pub(crate) fn next_model_notice_delivery(&self) -> Option<crate::ModelNoticeDelivery> {
+        let notices = self
+            .state
+            .lock()
+            .model_notices
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let accepted = notices
+            .iter()
+            .filter(|notice| matches!(notice.outcome(), crate::ModelNoticeOutcome::Accepted(_)))
+            .map(|notice| notice.key().to_owned())
+            .collect::<std::collections::HashSet<_>>();
+        self.state
+            .lock()
+            .model_notices
+            .retain(|notice| !accepted.contains(notice.key()));
+        notices.iter().find_map(|notice| notice.offer())
     }
 
     #[cfg(test)]
     pub(crate) fn take_settlement_notifications(&self) -> Vec<SettlementNotification> {
-        self.state
-            .lock()
-            .settlement_notifications
-            .drain(..)
-            .collect()
+        let mut state = self.state.lock();
+        let mut settlements = Vec::new();
+        state.model_notices.retain(|notice| match notice.notice() {
+            crate::ModelNotice::Settlement(value) => {
+                settlements.push(value.clone());
+                false
+            }
+            crate::ModelNotice::Watch(_) => true,
+        });
+        settlements
     }
 
     /// Remove request identities which never crossed the admission commit.
@@ -3385,7 +3424,6 @@ fn wake_watch_waiters(watch: &mut WatchRecord) {
 
 fn queue_settlement_notifications(state: &mut RequestStateTable) {
     let mut settlements = Vec::new();
-    let watches = &state.watches;
     for (request, record) in &mut state.requests {
         record.publish_source_closure();
         if record.owner_state != OwnerState::Observing
@@ -3404,29 +3442,6 @@ fn queue_settlement_notifications(state: &mut RequestStateTable) {
                 OwnerState::Observing | OwnerState::Abandoned => None,
             };
             if let Some(transition) = transition {
-                let (subscribed, named) = watches
-                    .values()
-                    .filter(|watch| {
-                        watch.owner == record.owner
-                            && watch.dependencies.iter().any(|dependency| {
-                                dependency.request == *request
-                                    && matches!(
-                                        dependency.requirement,
-                                        WatchRequirement::Response { .. }
-                                    )
-                            })
-                    })
-                    .fold((false, false), |(_, named), watch| {
-                        (true, named || !watch.transient)
-                    });
-                if subscribed {
-                    // A named watch emits its retained wake below. A direct
-                    // wait claims only after its cancellation gate chooses resume.
-                    if named {
-                        record.settlement_notified = true;
-                    }
-                    continue;
-                }
                 record.settlement_notified = true;
                 // The preview describes a successful reply specifically; an
                 // `Unavailable` settlement keeps today's guidance-only text.
@@ -3462,25 +3477,56 @@ fn queue_settlement_notifications(state: &mut RequestStateTable) {
     ) in settlements
     {
         let sequence = next_event_sequence(state, owner);
-        state
-            .settlement_notifications
-            .push_back(SettlementNotification {
-                owner,
-                request,
-                label,
-                transition,
-                reply_preview,
-                target_path,
-                target_revision,
-                command_job,
-                occurred_at_unix_ms: unix_time_ms(),
-                sequence,
-                watermark: sequence,
-            });
+        state.queue_model_notice(crate::ModelNotice::Settlement(SettlementNotification {
+            owner,
+            request,
+            label,
+            transition,
+            reply_preview,
+            target_path,
+            target_revision,
+            command_job,
+            occurred_at_unix_ms: unix_time_ms(),
+            sequence,
+            watermark: sequence,
+        }));
     }
 }
 
 impl RequestStateTable {
+    fn model_notice_key(&self, notice: &crate::ModelNotice) -> String {
+        let owner = notice.owner();
+        match notice {
+            crate::ModelNotice::Settlement(notice) => match &notice.command_job {
+                Some(job) => format!("command:{}:{}:{job}", owner.id.0, owner.incarnation.0),
+                None => format!(
+                    "request:{}:{}:{}:{}",
+                    self.model_notice_epoch.0, owner.id.0, owner.incarnation.0, notice.request.0
+                ),
+            },
+            crate::ModelNotice::Watch(notice) => format!(
+                "watch:{}:{}:{}:{}:{}",
+                self.model_notice_epoch.0,
+                owner.id.0,
+                owner.incarnation.0,
+                notice.watch.0,
+                notice.sequence.0
+            ),
+        }
+    }
+
+    fn queue_model_notice(&mut self, notice: crate::ModelNotice) {
+        let key = self.model_notice_key(&notice);
+        if !self
+            .model_notices
+            .iter()
+            .any(|pending| pending.key() == key)
+        {
+            self.model_notices
+                .push_back(crate::notification::ModelNoticeState::new(key, notice));
+        }
+    }
+
     fn reevaluate_watches(&mut self) -> Vec<WatchNotification> {
         for record in self.requests.values_mut() {
             // A pending target still owes native settlement after its owner
@@ -3514,6 +3560,9 @@ impl RequestStateTable {
             let sequence = next_event_sequence(self, notification.owner);
             notification.sequence = sequence;
             notification.watermark = sequence;
+        }
+        for notification in &notifications {
+            self.queue_model_notice(crate::ModelNotice::Watch(notification.clone()));
         }
         notifications
     }

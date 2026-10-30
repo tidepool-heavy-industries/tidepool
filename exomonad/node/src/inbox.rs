@@ -79,6 +79,21 @@ pub struct ReceiptEvidence<R> {
     pub phase: DeliveryPhase,
 }
 
+/// Durable acceptance of one tracked publication. Deduplication lasts while
+/// its receipt is retained; callers keep their transfer acknowledgement beyond
+/// that bounded window and never recreate authority from serialized context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackedPublication {
+    pub sequence: u64,
+    pub newly_published: bool,
+}
+
+enum PublicationResult<T, R> {
+    Published(DurableEnvelope<T, R>),
+    AlreadyTracked(u64),
+    SupersededRevision,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceiptLookup<R> {
     Retained(ReceiptEvidence<R>),
@@ -405,6 +420,30 @@ where
             .ok_or_else(|| InboxError::Corrupt("tracked publication was deduplicated".into()))
     }
 
+    /// Context must identify one immutable event, not merely its sender. This
+    /// reuses receipt evidence, including acknowledged rows after compaction;
+    /// it creates no permanent per-event watermark or additional delivery log.
+    pub fn publish_tracked_once(
+        &self,
+        payload: T,
+        context: R,
+    ) -> Result<TrackedPublication, InboxError> {
+        self.publish_inner_deduplicated(payload, None, Some(context), None, true)
+            .and_then(|result| match result {
+                PublicationResult::Published(row) => Ok(TrackedPublication {
+                    sequence: row.sequence,
+                    newly_published: true,
+                }),
+                PublicationResult::AlreadyTracked(sequence) => Ok(TrackedPublication {
+                    sequence,
+                    newly_published: false,
+                }),
+                PublicationResult::SupersededRevision => Err(InboxError::Corrupt(
+                    "unversioned tracked publication was superseded".into(),
+                )),
+            })
+    }
+
     /// Retire the tracked front row `sequence`, whose native input was
     /// withdrawn, and queue its payload and provenance again as a new tracked
     /// row at the back of the queue. The retired sequence becomes `Withdrawn`
@@ -482,8 +521,38 @@ where
         context: Option<R>,
         redelivery: Option<Redelivery>,
     ) -> Result<Option<DurableEnvelope<T, R>>, InboxError> {
+        self.publish_inner_deduplicated(payload, publication, context, redelivery, false)
+            .and_then(|result| match result {
+                PublicationResult::Published(row) => Ok(Some(row)),
+                PublicationResult::SupersededRevision => Ok(None),
+                PublicationResult::AlreadyTracked(_) => Err(InboxError::Corrupt(
+                    "publication without receipt dedup selected an old receipt".into(),
+                )),
+            })
+    }
+
+    fn publish_inner_deduplicated(
+        &self,
+        payload: T,
+        publication: Option<PublicationStamp>,
+        context: Option<R>,
+        redelivery: Option<Redelivery>,
+        deduplicate_receipt: bool,
+    ) -> Result<PublicationResult<T, R>, InboxError> {
         let mut state = lock_state(&self.state);
         healthy(&state)?;
+        if deduplicate_receipt {
+            if let Some(context) = &context {
+                if let Some((sequence, _)) = state
+                    .checkpoint
+                    .receipts
+                    .iter()
+                    .find(|(_, evidence)| evidence.context == *context)
+                {
+                    return Ok(PublicationResult::AlreadyTracked(*sequence));
+                }
+            }
+        }
         if publication.as_ref().is_some_and(|stamp| {
             state
                 .checkpoint
@@ -491,7 +560,7 @@ where
                 .get(&stamp.stream)
                 .is_some_and(|revision| *revision >= stamp.revision)
         }) {
-            return Ok(None);
+            return Ok(PublicationResult::SupersededRevision);
         }
         let next_sequence = state
             .next_sequence
@@ -545,7 +614,7 @@ where
             );
         }
         state.pending.push_back(envelope.clone());
-        Ok(Some(envelope))
+        Ok(PublicationResult::Published(envelope))
     }
 
     /// Legacy whole-queue delivery fails closed before exposing tracked payloads.

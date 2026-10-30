@@ -7,6 +7,256 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::ActorRef;
+use std::sync::Arc;
+
+/// Immutable registry events. Constructing this observation does not issue a
+/// delivery offer or authorize admission to an actor inbox.
+#[derive(Clone, Debug)]
+pub enum ModelNotice {
+    Watch(crate::request::WatchNotification),
+    Settlement(crate::request::SettlementNotification),
+}
+
+impl ModelNotice {
+    pub fn owner(&self) -> ActorRef {
+        match self {
+            Self::Watch(notice) => notice.owner,
+            Self::Settlement(notice) => notice.owner,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelNoticeRefusal {
+    Unavailable,
+    WrongIncarnation,
+    ReceiptMismatch,
+    StorageFailure(String),
+    UncertainWrite(String),
+    Dropped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelNoticeAdmission {
+    pub owner: ActorRef,
+    pub key: String,
+    pub inbox: String,
+    pub sequence: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelNoticeOutcome {
+    Pending,
+    Offered,
+    Accepted(ModelNoticeAdmission),
+    Rejected(ModelNoticeRefusal),
+    Unconfirmed(ModelNoticeRefusal),
+}
+
+/// The original registry queue retains this state through host handoff. It
+/// contains no host, inbox, executable actor handle or retry callback.
+pub(crate) struct ModelNoticeState {
+    key: String,
+    notice: ModelNotice,
+    outcome: Mutex<ModelNoticeOutcome>,
+}
+
+impl ModelNoticeState {
+    pub(crate) fn new(key: String, notice: ModelNotice) -> Arc<Self> {
+        Arc::new(Self {
+            key,
+            notice,
+            outcome: Mutex::new(ModelNoticeOutcome::Pending),
+        })
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+    pub(crate) fn notice(&self) -> &ModelNotice {
+        &self.notice
+    }
+    pub(crate) fn outcome(&self) -> ModelNoticeOutcome {
+        self.outcome.lock().clone()
+    }
+
+    pub(crate) fn offer(self: &Arc<Self>) -> Option<ModelNoticeDelivery> {
+        let mut outcome = self.outcome.lock();
+        if *outcome != ModelNoticeOutcome::Pending {
+            return None;
+        }
+        *outcome = ModelNoticeOutcome::Offered;
+        Some(ModelNoticeDelivery {
+            offer: Arc::new(ModelNoticeOffer {
+                state: self.clone(),
+            }),
+        })
+    }
+}
+
+struct ModelNoticeOffer {
+    state: Arc<ModelNoticeState>,
+}
+
+impl Drop for ModelNoticeOffer {
+    fn drop(&mut self) {
+        let mut outcome = self.state.outcome.lock();
+        if *outcome == ModelNoticeOutcome::Offered {
+            *outcome = ModelNoticeOutcome::Unconfirmed(ModelNoticeRefusal::Dropped);
+        }
+    }
+}
+
+/// Clones share one registry-issued transfer, never a second subscription.
+/// Accepted custody remains observable for this offer's whole lifetime, even
+/// after the inbox's bounded receipt evidence has been evicted. Offers and
+/// command/request settlement are process-local; serialized observations cannot
+/// recreate an offer after restart.
+#[derive(Clone)]
+pub struct ModelNoticeDelivery {
+    offer: Arc<ModelNoticeOffer>,
+}
+
+impl ModelNoticeDelivery {
+    pub fn key(&self) -> &str {
+        self.offer.state.key()
+    }
+    pub fn notice(&self) -> &ModelNotice {
+        self.offer.state.notice()
+    }
+    pub fn owner(&self) -> ActorRef {
+        self.notice().owner()
+    }
+    pub fn outcome(&self) -> ModelNoticeOutcome {
+        self.offer.state.outcome()
+    }
+
+    /// Serialize the entire acceptance attempt, including synchronous durable
+    /// publication. A delayed clone cannot pass an earlier Offered check and
+    /// publish after the bounded inbox receipt has been evicted.
+    pub fn admit_to_inbox(
+        &self,
+        inbox: String,
+        publish: impl FnOnce() -> Result<u64, ModelNoticeRefusal>,
+    ) -> Result<(), ModelNoticeRefusal> {
+        let mut outcome = self.offer.state.outcome.lock();
+        match &*outcome {
+            ModelNoticeOutcome::Accepted(previous) => {
+                return if previous.owner == self.owner()
+                    && previous.key == self.key()
+                    && previous.inbox == inbox
+                {
+                    Ok(())
+                } else {
+                    Err(ModelNoticeRefusal::ReceiptMismatch)
+                }
+            }
+            ModelNoticeOutcome::Rejected(reason) | ModelNoticeOutcome::Unconfirmed(reason) => {
+                return Err(reason.clone())
+            }
+            ModelNoticeOutcome::Pending => return Err(ModelNoticeRefusal::ReceiptMismatch),
+            ModelNoticeOutcome::Offered => {}
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(publish)) {
+            Ok(Ok(sequence)) if sequence > 0 && !inbox.is_empty() => {
+                *outcome = ModelNoticeOutcome::Accepted(ModelNoticeAdmission {
+                    owner: self.owner(),
+                    key: self.key().to_owned(),
+                    inbox,
+                    sequence,
+                });
+                Ok(())
+            }
+            Ok(Ok(_)) => {
+                *outcome = ModelNoticeOutcome::Unconfirmed(ModelNoticeRefusal::ReceiptMismatch);
+                Err(ModelNoticeRefusal::ReceiptMismatch)
+            }
+            Ok(Err(reason)) => {
+                *outcome = match &reason {
+                    ModelNoticeRefusal::UncertainWrite(_) | ModelNoticeRefusal::Dropped => {
+                        ModelNoticeOutcome::Unconfirmed(reason.clone())
+                    }
+                    _ => ModelNoticeOutcome::Rejected(reason.clone()),
+                };
+                Err(reason)
+            }
+            Err(panic) => {
+                *outcome = ModelNoticeOutcome::Unconfirmed(ModelNoticeRefusal::Dropped);
+                drop(outcome);
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    pub fn rejected(&self, reason: ModelNoticeRefusal) {
+        let mut outcome = self.offer.state.outcome.lock();
+        if *outcome == ModelNoticeOutcome::Offered {
+            *outcome = ModelNoticeOutcome::Rejected(reason);
+        }
+    }
+
+    pub fn unconfirmed(&self, reason: ModelNoticeRefusal) {
+        let mut outcome = self.offer.state.outcome.lock();
+        if *outcome == ModelNoticeOutcome::Offered {
+            *outcome = ModelNoticeOutcome::Unconfirmed(reason);
+        }
+    }
+}
+
+impl std::fmt::Debug for ModelNoticeDelivery {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModelNoticeDelivery")
+            .field("key", &self.key())
+            .field("notice", self.notice())
+            .field("outcome", &self.outcome())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WatchNoticeDelivery(pub(crate) ModelNoticeDelivery);
+
+impl std::ops::Deref for WatchNoticeDelivery {
+    type Target = crate::request::WatchNotification;
+    fn deref(&self) -> &Self::Target {
+        match self.0.notice() {
+            ModelNotice::Watch(notice) => notice,
+            _ => unreachable!("watch offer kind issued by registry"),
+        }
+    }
+}
+
+impl WatchNoticeDelivery {
+    pub fn into_delivery(self) -> ModelNoticeDelivery {
+        self.0
+    }
+    pub fn into_notification(self) -> crate::request::WatchNotification {
+        (*self).clone()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SettlementNoticeDelivery(pub(crate) ModelNoticeDelivery);
+
+impl std::ops::Deref for SettlementNoticeDelivery {
+    type Target = crate::request::SettlementNotification;
+    fn deref(&self) -> &Self::Target {
+        match self.0.notice() {
+            ModelNotice::Settlement(notice) => notice,
+            _ => unreachable!("settlement offer kind issued by registry"),
+        }
+    }
+}
+
+impl SettlementNoticeDelivery {
+    pub fn into_delivery(self) -> ModelNoticeDelivery {
+        self.0
+    }
+    pub fn into_notification(self) -> crate::request::SettlementNotification {
+        (*self).clone()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, tidepool_bridge_derive::ToHaskell)]
 pub enum NotificationError {

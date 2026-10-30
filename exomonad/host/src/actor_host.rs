@@ -77,7 +77,7 @@ use delivery::{admit_notification, observe_notification_receipt};
 
 use delivery::{
     observe_embedded_notification, schedule_embedded_notification_drain,
-    schedule_embedded_notification_send,
+    schedule_embedded_notification_send, schedule_model_notice_delivery,
 };
 
 #[cfg(test)]
@@ -1307,10 +1307,86 @@ struct BoundWorkspace {
 
 type ActorInbox = DurableInbox<DurableActorEvent, DeliveryProvenance>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 enum DeliveryProvenance {
     Notification { sender: ActorRef, target: ActorRef },
+    ModelNotice { model_notice: ModelNoticeProvenance },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelNoticeProvenance {
+    schema: ModelNoticeProvenanceVersion,
+    owner: ActorRef,
+    key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum ModelNoticeProvenanceVersion {
+    #[serde(rename = "model_notice_v1")]
+    V1,
+}
+
+// Legacy actor notifications retain their original representation. Strict
+// disjoint decoding prevents a mixed row from being accepted as the old kind.
+impl<'de> Deserialize<'de> for DeliveryProvenance {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Notification {
+            sender: ActorRef,
+            target: ActorRef,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Model {
+            model_notice: ModelNoticeProvenance,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Notification(Notification),
+            Model(Model),
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Notification(value) => Self::Notification {
+                sender: value.sender,
+                target: value.target,
+            },
+            Repr::Model(value) => Self::ModelNotice {
+                model_notice: value.model_notice,
+            },
+        })
+    }
+}
+
+impl DeliveryProvenance {
+    fn target(&self) -> ActorRef {
+        match self {
+            Self::Notification { target, .. } => *target,
+            Self::ModelNotice { model_notice } => model_notice.owner,
+        }
+    }
+    fn sender_label(&self) -> String {
+        match self {
+            Self::Notification { sender, .. } => {
+                format!("actor:{}:{}", sender.id.0, sender.incarnation.0)
+            }
+            Self::ModelNotice { .. } => "runtime:model-notice".into(),
+        }
+    }
+    fn operation_id(&self, inbox: &str, sequence: u64) -> String {
+        match self {
+            Self::Notification { sender, target } => {
+                delivery::embedded_notification_operation_id(inbox, sequence, *sender, *target)
+            }
+            Self::ModelNotice { model_notice } => format!(
+                "model-notice:{inbox}:{}:{}:{sequence}:{}",
+                model_notice.owner.id.0, model_notice.owner.incarnation.0, model_notice.key
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3985,6 +4061,7 @@ fn open_embedded_actor_binding(
         incarnation: actor.incarnation.0.to_string(),
     };
     Ok(embedded_harness::EmbeddedActorBinding::pending(
+        actor,
         identity,
         Arc::new(inbox),
         inbox_key,

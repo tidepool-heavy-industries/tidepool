@@ -2663,7 +2663,6 @@ where
                                 publish_request_notifications(
                                     &environment.requests,
                                     &environment.deployments,
-                                    notifications,
                                 )
                                 .await;
                             })

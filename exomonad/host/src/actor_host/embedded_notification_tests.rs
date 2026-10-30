@@ -247,6 +247,7 @@ async fn production_engine_advances_queued_notifications_and_reconciles_inclusio
     let mut wrong_identity = conversation.identity().clone();
     wrong_identity.actor = harness::model::AgentPath("/different".into());
     let wrong_binding = embedded_harness::EmbeddedActorBinding::new(
+        actor,
         wrong_identity,
         Arc::clone(&binding.inbox),
         binding.inbox_key.clone(),

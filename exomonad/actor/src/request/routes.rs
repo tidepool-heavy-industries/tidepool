@@ -237,7 +237,7 @@ impl RequestRegistry {
         };
         let label = record.label.clone();
         let sequence = super::next_event_sequence(&mut state, owner);
-        Some(WatchNotification {
+        let notification = WatchNotification {
             owner,
             watch,
             label,
@@ -249,7 +249,9 @@ impl RequestRegistry {
             occurred_at_unix_ms: super::unix_time_ms(),
             sequence,
             watermark: sequence,
-        })
+        };
+        state.queue_model_notice(crate::ModelNotice::Watch(notification.clone()));
+        Some(notification)
     }
 
     pub(crate) fn list_routes(&self, owner: ActorRef) -> Vec<WatchId> {

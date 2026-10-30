@@ -226,10 +226,10 @@ pub enum LocalResidentDeployment {
         notice: ChildExitNotice,
     },
     WatchChanged {
-        notification: crate::request::WatchNotification,
+        notification: crate::WatchNoticeDelivery,
     },
     SettlementChanged {
-        notification: crate::request::SettlementNotification,
+        notification: crate::SettlementNoticeDelivery,
     },
     RequestCancellation {
         notification: crate::RequestCancellationNotification,
@@ -3419,12 +3419,7 @@ where
         let (aborted, notifications) = environment
             .requests
             .abort_unsubmitted(context.actor, &reservation_owner);
-        publish_request_notifications(
-            &environment.requests,
-            &environment.deployments,
-            notifications,
-        )
-        .await;
+        publish_request_notifications(&environment.requests, &environment.deployments).await;
         if !aborted.is_empty() {
             tracing::debug!(actor = ?context.actor, requests = ?aborted, "aborted unpublished request reservations after rejected workbench input");
         }
@@ -4878,12 +4873,8 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         &self,
         notifications: impl IntoIterator<Item = crate::request::WatchNotification>,
     ) {
-        publish_request_notifications(
-            &self.environment.requests,
-            &self.environment.deployments,
-            notifications,
-        )
-        .await;
+        publish_request_notifications(&self.environment.requests, &self.environment.deployments)
+            .await;
     }
 
     fn publish_request_cancellation(
@@ -5671,33 +5662,7 @@ where
         tokio::spawn(async move {
             tokio::time::sleep_until(deadline.due_monotonic()).await;
             let (cancellation, notifications) = requests.deadline_request(owner, request);
-            for notification in notifications {
-                // Same discipline as `publish_watch_notifications`: this is
-                // the sole path a deadline's watch transition reaches the
-                // owning actor's inbox through, so a full channel must wait
-                // rather than silently drop it.
-                let owner = notification.owner;
-                let watch = notification.watch;
-                match deployments
-                    .send(LocalResidentDeployment::WatchChanged { notification })
-                    .await
-                {
-                    Ok(()) => tracing::info!(
-                        actor = ?owner,
-                        watch = ?watch,
-                        kind = "watch_changed",
-                        outcome = "sent",
-                        "publishing deadline watch notice"
-                    ),
-                    Err(_closed) => tracing::warn!(
-                        actor = ?owner,
-                        watch = ?watch,
-                        kind = "watch_changed",
-                        outcome = "closed",
-                        "publishing deadline watch notice: deployment observer channel has no consumer"
-                    ),
-                }
-            }
+            publish_request_notifications(&requests, &deployments).await;
             if let Some(notification) = cancellation {
                 // best-effort: deployment observer channel may have no listener.
                 deployments
@@ -12566,7 +12531,6 @@ where
                         publish_request_notifications(
                             &behavior.environment.requests,
                             &behavior.environment.deployments,
-                            notifications,
                         )
                         .await;
                     }
@@ -15493,7 +15457,7 @@ async fn publish_request_retirement(
     terminal: &ActorTerminal,
 ) {
     let notifications = requests.actor_stopped(actor, terminal);
-    publish_request_notifications(requests, deployments, notifications).await;
+    publish_request_notifications(requests, deployments).await;
 }
 
 /// The one publication path for request-registry notices: watch transitions,
@@ -15503,15 +15467,13 @@ async fn publish_request_retirement(
 pub(crate) fn publish_request_notifications(
     requests: &Arc<RequestRegistry>,
     deployments: &mpsc::Sender<LocalResidentDeployment>,
-    notifications: impl IntoIterator<Item = crate::request::WatchNotification>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let requests = Arc::clone(requests);
     let deployments = deployments.clone();
-    let notifications = notifications.into_iter().collect::<Vec<_>>();
     // Cancellation of a publisher detaches this task. The task keeps custody
     // of watch transitions until bounded publication completes.
     let publication = tokio::spawn(async move {
-        deliver_request_notifications(&requests, &deployments, notifications).await;
+        deliver_request_notifications(&requests, &deployments).await;
     });
     async move {
         if let Err(error) = publication.await {
@@ -15523,72 +15485,36 @@ pub(crate) fn publish_request_notifications(
 async fn deliver_request_notifications(
     requests: &RequestRegistry,
     deployments: &mpsc::Sender<LocalResidentDeployment>,
-    notifications: Vec<crate::request::WatchNotification>,
 ) {
-    for notification in notifications {
-        // A watch forgotten by campaign cleanup keeps no state to poll.
-        // Delivering a transition for it would send its owner to
-        // `pollWatch`, which can only answer `WatchUnavailable
-        // (WatchRejected ReplyStale)` — a notice about nothing.
-        if !requests.retains_watch(notification.owner, notification.watch) {
-            continue;
-        }
-        let owner = notification.owner;
-        let watch = notification.watch;
-        match deployments
-            .send(LocalResidentDeployment::WatchChanged { notification })
-            .await
-        {
-            Ok(()) => tracing::info!(
-                actor = ?owner,
-                watch = ?watch,
-                kind = "watch_changed",
-                outcome = "sent",
-                "publishing watch notice"
-            ),
-            Err(_closed) => tracing::warn!(
-                actor = ?owner,
-                watch = ?watch,
-                kind = "watch_changed",
-                outcome = "closed",
-                "publishing watch notice: deployment observer channel has no consumer"
-            ),
-        }
-    }
-    if !requests.has_settlement_notifications() {
-        return;
-    }
+    // Notifications are enqueued by their registry transition before any
+    // publisher can be cancelled. These returned observations cannot mint a
+    // second offer or resurrect a transferred subscription.
     let _publication = requests.lock_settlement_publication().await;
     while requests.has_settlement_notifications() {
-        // Keep the exact notice in the registry while capacity is unavailable.
-        // The publication lock prevents another publisher from claiming it
-        // between reservation and this synchronous send.
         let permit = match deployments.reserve().await {
             Ok(permit) => permit,
             Err(_closed) => {
                 tracing::warn!(
-                    kind = "settlement_changed",
-                    outcome = "closed",
-                    "publishing settlement notice: deployment observer channel has no consumer"
+                    "model notice remains pending: deployment channel closed before handoff"
                 );
                 break;
             }
         };
-        let Some(notification) = requests.take_next_settlement_notification() else {
+        let Some(delivery) = requests.next_model_notice_delivery() else {
             break;
         };
-        let owner = notification.owner;
-        let request = notification.request;
-        let preview_len = notification.reply_preview.as_ref().map(String::len);
-        permit.send(LocalResidentDeployment::SettlementChanged { notification });
-        tracing::info!(
-            actor = ?owner,
-            request = ?request,
-            kind = "settlement_changed",
-            preview_len,
-            outcome = "sent",
-            "publishing settlement notice"
-        );
+        let owner = delivery.owner();
+        let key = delivery.key().to_owned();
+        let event = match delivery.notice() {
+            crate::ModelNotice::Watch(_) => LocalResidentDeployment::WatchChanged {
+                notification: crate::WatchNoticeDelivery(delivery),
+            },
+            crate::ModelNotice::Settlement(_) => LocalResidentDeployment::SettlementChanged {
+                notification: crate::SettlementNoticeDelivery(delivery),
+            },
+        };
+        permit.send(event);
+        tracing::info!(actor = ?owner, notice = %key, "model notice offered to inbox owner");
     }
 }
 

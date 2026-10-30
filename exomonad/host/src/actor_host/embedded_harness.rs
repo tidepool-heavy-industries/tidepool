@@ -653,6 +653,7 @@ impl Drop for EmbeddedRoundLease {
 /// read-only observer survives retirement; `live` fences new input admission.
 #[derive(Clone)]
 pub(super) struct EmbeddedActorBinding {
+    pub(super) native_actor: ActorRef,
     identity: HostIdentity,
     conversation: Arc<Mutex<BoundConversation>>,
     observer: Arc<Mutex<Option<Arc<harness::embedding::InputObserver>>>>,
@@ -687,11 +688,13 @@ pub(super) enum ConversationAttachError {
 
 impl EmbeddedActorBinding {
     pub(super) fn pending(
+        native_actor: ActorRef,
         identity: HostIdentity,
         inbox: Arc<super::ActorInbox>,
         inbox_key: String,
     ) -> Self {
         Self {
+            native_actor,
             identity,
             conversation: Arc::new(Mutex::new(BoundConversation::Pending {
                 conversation: None,
@@ -706,12 +709,13 @@ impl EmbeddedActorBinding {
 
     #[cfg(test)]
     pub(super) fn new(
+        native_actor: ActorRef,
         identity: HostIdentity,
         inbox: Arc<super::ActorInbox>,
         inbox_key: String,
         conversation: Option<Arc<Conversation>>,
     ) -> Self {
-        let binding = Self::pending(identity, inbox, inbox_key);
+        let binding = Self::pending(native_actor, identity, inbox, inbox_key);
         if let Some(conversation) = conversation {
             binding.set_conversation(conversation).unwrap();
         }
@@ -726,6 +730,18 @@ impl EmbeddedActorBinding {
                 .expect("embedded conversation lock poisoned"),
             BoundConversation::Retired
         )
+    }
+
+    pub(super) fn admit_if_live<T>(&self, admit: impl FnOnce() -> T) -> Option<T> {
+        let state = self
+            .conversation
+            .lock()
+            .expect("embedded conversation lock poisoned");
+        if matches!(*state, BoundConversation::Retired) {
+            None
+        } else {
+            Some(admit())
+        }
     }
 
     pub(super) fn mark_retired(&self) {

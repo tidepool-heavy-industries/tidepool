@@ -922,10 +922,22 @@ pub(super) async fn run_interactive_applications(
                     LocalResidentDeployment::ChildExited { .. } => {}
 
 
-                    LocalResidentDeployment::WatchChanged { .. } => {}
+                    LocalResidentDeployment::WatchChanged { notification } => {
+                        let delivery = notification.into_delivery();
+                        match embedded_binding(&application_owners, delivery.owner()) {
+                            Some(binding) => schedule_model_notice_delivery(delivery, &binding, &mut notifications),
+                            None => delivery.rejected(exomonad_actor::ModelNoticeRefusal::Unavailable),
+                        }
+                    }
 
 
-                    LocalResidentDeployment::SettlementChanged { .. } => {}
+                    LocalResidentDeployment::SettlementChanged { notification } => {
+                        let delivery = notification.into_delivery();
+                        match embedded_binding(&application_owners, delivery.owner()) {
+                            Some(binding) => schedule_model_notice_delivery(delivery, &binding, &mut notifications),
+                            None => delivery.rejected(exomonad_actor::ModelNoticeRefusal::Unavailable),
+                        }
+                    }
 
 
                     LocalResidentDeployment::RequestCancellation { .. } => {}
@@ -1302,13 +1314,21 @@ pub(super) async fn drain_resident_shutdown<L: Send + 'static>(
                     ));
                 }
             }
+            LocalResidentDeployment::WatchChanged { notification } => {
+                notification
+                    .into_delivery()
+                    .rejected(exomonad_actor::ModelNoticeRefusal::Unavailable);
+            }
+            LocalResidentDeployment::SettlementChanged { notification } => {
+                notification
+                    .into_delivery()
+                    .rejected(exomonad_actor::ModelNoticeRefusal::Unavailable);
+            }
             // These notices only wake ordinary input in the embedded host.
             // Target closure is established by the request/actor owners, never
             // by receipt of a notice or the fact that its channel closed.
             LocalResidentDeployment::SessionReady { .. }
-            | LocalResidentDeployment::ChildExited { .. }
-            | LocalResidentDeployment::WatchChanged { .. }
-            | LocalResidentDeployment::SettlementChanged { .. } => {}
+            | LocalResidentDeployment::ChildExited { .. } => {}
         }
     }
     EmbeddedShutdownOutcome {

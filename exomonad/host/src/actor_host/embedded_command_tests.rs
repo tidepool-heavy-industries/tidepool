@@ -687,6 +687,7 @@ fn command_bindings(
             (
                 *actor,
                 embedded_harness::EmbeddedActorBinding::new(
+                    *actor,
                     fixture.hosts[actor].identity.clone(),
                     inbox,
                     "test-command-drain".into(),
@@ -1074,6 +1075,7 @@ async fn durable_command_drain_runs_without_a_channel_hint_and_skips_claimed_wor
         .unwrap(),
     );
     let binding = embedded_harness::EmbeddedActorBinding::new(
+        actor,
         command.target().clone(),
         inbox,
         "test-drain".into(),

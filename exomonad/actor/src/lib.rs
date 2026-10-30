@@ -153,7 +153,9 @@ pub use mount::{
     SourceLayerIssuer, SourceLayerReload, StagedActorSourceReload,
 };
 pub use notification::{
+    ModelNotice, ModelNoticeAdmission, ModelNoticeDelivery, ModelNoticeOutcome, ModelNoticeRefusal,
     NotificationError, NotificationPoll, NotificationReceipt, NotificationSend, NotificationState,
+    SettlementNoticeDelivery, WatchNoticeDelivery,
 };
 pub use prompt_catalog::hosted_prompt_fingerprint as exomonad_hosted_prompt_fingerprint;
 pub use recovery::{

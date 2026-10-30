@@ -78,7 +78,6 @@ struct InvocationWorkState {
     unresolved_workers: Vec<ActorRef>,
     pending_workers: Vec<ActorRef>,
     pending_cancellations: Vec<crate::RequestCancellationNotification>,
-    pending_watch_notifications: Vec<crate::request::WatchNotification>,
     watches: Vec<crate::WatchId>,
     forms: Vec<Arc<crate::forms::FormCleanup>>,
     cleanup: Option<InvocationCleanup>,
@@ -1420,48 +1419,9 @@ impl InvocationWork {
         let (_, notifications) = environment
             .requests
             .abort_unsubmitted(self.owner, &self.reservation);
-        {
-            let mut state = self.state.lock();
-            for notification in notifications {
-                if !state.pending_watch_notifications.contains(&notification) {
-                    state.pending_watch_notifications.push(notification);
-                }
-            }
-        }
-        let pending_watch_notifications = self.state.lock().pending_watch_notifications.clone();
-        for notification in pending_watch_notifications {
-            let owner = notification.owner;
-            let watch = notification.watch;
-            let delivered = if !environment.requests.retains_watch(owner, watch) {
-                true
-            } else {
-                match tokio::time::timeout(
-                    RELEASE_WAIT,
-                    environment
-                        .deployments
-                        .send(LocalResidentDeployment::WatchChanged {
-                            notification: notification.clone(),
-                        }),
-                )
-                .await
-                {
-                    Ok(Ok(())) => true,
-                    outcome => {
-                        cleanup.failures.push(format!(
-                            "watch {} rollback notice delivery remains unconfirmed: {outcome:?}",
-                            watch.0
-                        ));
-                        false
-                    }
-                }
-            };
-            if delivered {
-                self.state
-                    .lock()
-                    .pending_watch_notifications
-                    .retain(|pending| pending != &notification);
-            }
-        }
+        // Model delivery has separate registry/inbox custody. Offering this
+        // observation does not acknowledge target or physical resource cleanup.
+        publish_request_notifications(&environment.requests, &environment.deployments).await;
         let mut request_cancellations = Vec::new();
         for request in environment
             .requests
@@ -1530,11 +1490,7 @@ impl InvocationWork {
         }
         if tokio::time::timeout(
             RELEASE_WAIT,
-            publish_request_notifications(
-                &environment.requests,
-                &environment.deployments,
-                watch_notifications,
-            ),
+            publish_request_notifications(&environment.requests, &environment.deployments),
         )
         .await
         .is_err()

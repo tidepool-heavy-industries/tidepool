@@ -244,7 +244,6 @@ impl CommandSettlements {
                             publish_request_notifications(
                                 &settlements.requests,
                                 &settlements.deployments,
-                                notifications,
                             )
                             .await;
                         });
@@ -293,12 +292,8 @@ impl CommandSettlements {
         if notify_owner {
             let settlements = self.clone();
             tokio::spawn(async move {
-                publish_request_notifications(
-                    &settlements.requests,
-                    &settlements.deployments,
-                    notifications,
-                )
-                .await;
+                publish_request_notifications(&settlements.requests, &settlements.deployments)
+                    .await;
             });
         }
         Ok(request)
@@ -398,10 +393,9 @@ impl CommandSettlements {
         if let Err(error) = self.jobs.record_completion(&job, completion.clone()) {
             tracing::warn!(?error, %job, "command completion not retained");
         }
-        let notifications = self
-            .requests
+        self.requests
             .settle_command(request, text, revision, completion);
-        publish_request_notifications(&self.requests, &self.deployments, notifications).await;
+        publish_request_notifications(&self.requests, &self.deployments).await;
     }
 
     async fn probe(&self, probe: &str) -> Option<CommandSource> {
