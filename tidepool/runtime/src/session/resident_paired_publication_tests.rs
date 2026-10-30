@@ -572,6 +572,20 @@ fn changed_public_source_basis_inspects_families_beyond_the_historical_receipt()
             .unwrap(),
         PublicManifestCommit::Durable
     ));
+    let stale = source_action_with_original(
+        &mut resident,
+        source.original_source().clone(),
+        |resident, _| {
+            resident
+                .state
+                .restage_declaration_publication(owner.clone(), intent.clone())
+        },
+    );
+    assert!(matches!(
+        stale,
+        Err(crate::session::SessionError::WorldCellPublicationBaseStale)
+    ));
+    bootstrap_world_for(&mut resident, &recipe, &source);
     let live = resident
         .state
         .lib()
