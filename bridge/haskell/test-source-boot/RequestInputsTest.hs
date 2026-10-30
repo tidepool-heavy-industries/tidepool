@@ -107,10 +107,9 @@ import GHC.Unit.Module.Location (ml_hi_file)
 import GHC.Unit.Types (stringToUnit, unitString, GenWithIsBoot(..))
 import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
 import Tidepool.Binders (analyzeCellWithFlags, cellPlanPrologue, prologueImports, analyzeOrderedCellWithFlags, BoundBinder(..)
-  , CellSourcePlan(..), cellSourcePlanRetentionSize, CellStructuralDisplayTarget(..), CellGenericDeclaration(..), SourcePrologue(..), CellAnalysisItem(..), TurnKind(..), StmtBinders(..), cellInferenceSegments
+  , CellSourcePlan(..), CellAnalysisItem(..), TurnKind(..), StmtBinders(..), cellInferenceSegments
   , prepareTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentSource, preparedTypedSegmentOperations
   , preparedTypedSegmentTemplate, preparedTypedSegmentLineOffset, preparedTypedSegmentImports)
-import Tidepool.CborEncode (encodeCellOut)
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..)
   , DependencyImport(..), DependencyQualifier(..) )
@@ -120,7 +119,7 @@ import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifac
   , hydratedExactEnvironment, bindHydratedInterfacePhase, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), PhaseHomeMetadata(..))
 import Tidepool.DeclarationJoin (DeclarationExport(..), ExportIdentity(..), interfaceExports, encodeDeclarationExports, normalizeDeclarationExports)
 import Tidepool.ExactScope
-  ( ExactScope, SourceSelectedOriginals(..), scopeManifestPath, scopeRequestSha256
+  ( ExactScope, SourceSelectedOriginals(..), revalidateSourceSelectedOriginals, scopeManifestPath, scopeRequestSha256
   , scopeInterfaces, scopeModuleInterfaceProofs, scopeProducerSha256, scopeProducts, ExactProduct(..)
   , canonicalCertificatePath, canonicalCertificateSha256, canonicalCoreArtifact, canonicalInterfaceInput, canonicalSourceImports, canonicalSourceSha256
   , CanonicalInterfaceProof, bindCanonicalProofInputs, captureCanonicalProofs, CanonicalInterfaceUse(..)
@@ -2590,8 +2589,8 @@ consumedChars buffer end
           (character :) <$> go next
 
 -- One genuine preparation exercises the admitted-operation boundary. The
--- held recipe is parsed once per plan or receiving admission; expression
--- name scope is independently checked by both operations.
+-- held recipe is parsed once per plan or receiving admission; private helper
+-- allocation is deterministic without consulting imported compiler Names.
 -- Rooted boot supplies the production package profile through its actual
 -- service association rather than an observation-only fixture scope.
 withCapturedWorldContext
@@ -3100,16 +3099,16 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   Right (remaining,TList [TString "TPCELLPLAN6",_,_,_,_,_,_,_,_,_,TList rows]) | BL.null remaining ->
                     forM rows $ \row -> case row of
                       TList [TInt ordinal,TString name] -> pure (ordinal,T.unpack name)
-                      _ -> fail "operand expression plan lost its name"
-                  _ -> fail "operand expression plan lost its receipt"
+                      _ -> fail "operand native preparation lost its name"
+                  _ -> fail "operand native preparation lost its receipt"
                 let ordinal = if null imports then 1 else 2
-                expressionName <- maybe (fail "operand expression plan lost its ordinal") pure (lookup ordinal expressionNames)
+                expressionName <- maybe (fail "operand native preparation lost its ordinal") pure (lookup ordinal expressionNames)
                 let slots = (if null imports then [] else [(0,PlannedPrologue 161)])
                       ++ [(fromIntegral (ordinal-1),PlannedDeclaration 162),(fromIntegral ordinal,PlannedExpression 163 expressionName)]
                     question = WorldCellPrepareRequest (worldInputsIdentity selectedFacts) reference recipe (Just selectedOperand)
                       plan (BS.replicate 32 25) 161 slots directory (directory </> "prepared.cbor")
                 when (label == "plain" && alias == "input") $ do
-                  let refuseOperand retained selected expected = do
+                  let refuseOperand selected expected = do
                         rejectedArgs <- decodeWorldArgs [WorldCellPrepare question
                           {worldCellPrepareOperand=Just selected}]
                         (refused,refusalLog) <- captureDiagnostics $ try $
@@ -3122,24 +3121,13 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                               Just refusal -> (refusal :: WorldCellRefusal) == expected
                               _ -> False
                             Right () -> False)
-                          (fail "retained planning accepted a missing or changed current operand")
-                        let observed = if retained then "world.cell.plan_retained_checks" else "world.cell.plan_recomputed"
-                            absent = if retained then "world.cell.plan_recomputed" else "world.cell.plan_retained_checks"
-                        unless (counterValues observed refusalLog == [1] && null (counterValues absent refusalLog))
-                          (fail "operand refusal did not exercise its selected warm/cold path")
-                      controls retained = do
-                        refuseOperand retained (WorldCellOperandRequest (descriptor ++ ".missing") (SHA.hash bytes)) WorldCellUnavailable
-                        bracket_ (BS.appendFile descriptor (BS8.pack "changed"))
-                          (BS.writeFile descriptor bytes)
-                          (refuseOperand retained selectedOperand WorldCellCorrupt)
-                  controls True
-                  displacedArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest
-                    (worldInputsIdentity selectedFacts) reference
-                    recipe {worldCellSource="let displacedOperandPlan = (1 :: Int)"}
-                    (Just selectedOperand) (directory </> "displaced-plan.cbor"))]
-                  _ <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest displacedArgs)
-                    >=> finishCompletion) runBoundWorldCellPlan
-                  controls False
+                          (fail "preparation accepted a missing or changed current operand")
+                        unless (counterValues "world.cell.admission_parses" refusalLog == [1])
+                          (fail "operand refusal did not reparse its authenticated receipt")
+                  refuseOperand (WorldCellOperandRequest (descriptor ++ ".missing") (SHA.hash bytes)) WorldCellUnavailable
+                  bracket_ (BS.appendFile descriptor (BS8.pack "changed"))
+                    (BS.writeFile descriptor bytes)
+                    (refuseOperand selectedOperand WorldCellCorrupt)
                 args <- decodeWorldArgs [WorldCellPrepare question]
                 (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
                   -- Bound request admission has already checked the plan and
@@ -4220,9 +4208,8 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
     withRootedCompilerEnvironment worldDirectory $ do
       let requestedCounters =
             [("world.cell.source_frontends.main:" ++ name,1) | name <- ["CacheEntry","CacheEven","CacheOdd"]]
-            ++ [("world.cell.source_frontends.main:WorldCancellationNames",2)
-              ,("world.cell.admission_parses",20)
-              ,("world.cell.plan_retained_checks",20)
+            ++ [("world.cell.source_frontends.main:WorldCancellationNames",3)
+              ,("world.cell.admission_parses",32)
               -- Recovery has a separate finite observation budget for this
               -- fixed staged fixture; overflow refuses incomplete evidence.
               ,("world.cell.prior_source_preparations",256)]
@@ -4248,28 +4235,11 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                 recipe = WorldCellRecipe "let answer = (1 :: Int)" template []
                 planOut = work </> "cell-plan.cbor"
                 planRequest = WorldCellPlanRequest identity reference recipe Nothing planOut
-            parsedRetention <- analyzeOrderedCellWithFlags (scopedParserFlags compiler)
-              template (worldCellSource recipe) >>= either (fail . show) pure
-            let latent = error "unforced retained plan character" :: Char
-                hiddenPlans =
-                  [ parsedRetention {cellPlanStructuralDisplayTargets=[CellStructuralDisplayTarget "T" [latent]]}
-                  , parsedRetention {cellPlanStructuralDisplayAlias=[latent]}
-                  , parsedRetention {cellPlanDeclarationBase=[latent]}
-                  , parsedRetention {cellPlanGenericDeclarations=[CellGenericDeclaration "T" [latent]]}
-                  , parsedRetention {cellPlanStructuralDisplayDeclarations=[latent]}
-                  , parsedRetention {cellPlanPrologue=(cellPlanPrologue parsedRetention)
-                      {prologueCompilerDefault=error "unforced compiler default recipe"}}
-                  ]
-            forM_ hiddenPlans $ \hidden -> do
-              _ <- evaluate (BS.length (encodeCellOut hidden [] [] ""))
-              forced <- try (evaluate (cellSourcePlanRetentionSize hidden)) :: IO (Either SomeException Integer)
-              unless (either (const True) (const False) forced)
-                (fail "logical retained plan traversal omitted an unserialized field")
             planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
             planBytes <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) $ \request ->
               runBoundWorldCellPlan request
-            -- These names are persisted observations, so UNUSED imported
-            -- exports and every current binder/companion belong to freshness.
+            -- Private helpers avoid authored syntax and their companions.
+            -- Unused imports do not require a separate compiler name query.
             let nameRecipe = recipe {worldCellSource=unlines
                   ["import WorldObservationNames", "(1 :: Int)"
                   ,"let observation3 = (2 :: Int)", "(3 :: Int)"]}
@@ -4277,8 +4247,11 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                 issueNames = do
                   args <- decodeWorldArgs [WorldCellPlan namesQuestion]
                   (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) runBoundWorldCellPlan
-            namesBytes <- issueNames
-            repeatedNames <- issueNames
+            ((namesBytes,repeatedNames),planningLog) <- captureDiagnostics $ (,) <$> issueNames <*> issueNames
+            hPutStrLn stderr planningLog
+            unless (counterValues "world.cell.plan_parses" planningLog == [1,1]
+                && null (counterValues "world.cell.source_frontends.main:WorldObservationNames" planningLog))
+              (fail "expression planning compiled an imported module")
             unless (namesBytes == repeatedNames) (fail "same held expression plan changed its issued names")
             names <- case deserialiseFromBytes decodeTerm (BL.fromStrict namesBytes) of
               Right (remaining,TList [TString "TPCELLPLAN6",_,_,_,_,_,_,_,_,TString actual,TList rows])
@@ -4286,11 +4259,11 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                     TList [TInt ordinal,TString name] -> pure (ordinal,T.unpack name)
                     _ -> fail "expression plan omitted its exact ordinal/name row"
               _ -> fail "expression plan lost its held realization or required names"
-            unless (map fst names == [1,3] && lookup 1 names /= Just "observation1"
+            unless (map fst names == [1,3] && lookup 1 names == Just "observation1"
                 && lookup 3 names /= Just "observation3"
                 && lookup 3 names /= Just "observation3_unit"
                 && length (nub (concatMap (\(_,name) -> [name,name ++ "_unit"]) names)) == 4)
-              (fail "expression names shadow an unused import, current binder, or companion")
+              (fail "expression helpers did not distinguish unused imports from authored syntax")
             let nameSlots = [(0,PlannedPrologue 91),(1,PlannedExpression 92 (snd (head names)))
                   ,(2,PlannedBind 93),(3,PlannedExpression 94 (snd (last names)))]
                 namesPrepare = WorldCellPrepareRequest identity reference nameRecipe Nothing namesBytes
@@ -4313,50 +4286,24 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                 scopedValidateWorldCell compiler grant executor changedRecipe
               hPutStrLn stderr changedLog
               unless (either (== WorldCellCorrupt) (const False) changed
-                  && counterValues "world.cell.plan_retained_checks" changedLog == [1]
-                  && null (counterValues "world.cell.plan_recomputed" changedLog))
-                (fail "retained plan accepted changed recipe bytes with its original receipt and valid slots")
+                  && counterValues "world.cell.admission_parses" changedLog == [1])
+                (fail "reparsed plan accepted changed recipe bytes with its original receipt and valid slots")
               (valid,reuseLog) <- captureDiagnostics $
                 scopedValidateWorldCell compiler grant executor namesPrepare
               hPutStrLn stderr reuseLog
               unless (either (const False) (const True) valid
-                  && counterValues "world.cell.plan_reused" reuseLog == [1]
-                  && null (counterValues "world.cell.admission_parses" reuseLog))
-                (fail "unchanged issued names were not reused after refused slot validation")
+                  && counterValues "world.cell.admission_parses" reuseLog == [1])
+                (fail "unchanged issued names failed reparsing after refused slot validation")
               (repeated,repeatLog) <- captureDiagnostics $
                 scopedValidateWorldCell compiler grant executor namesPrepare
               hPutStrLn stderr repeatLog
               unless (either (const False) (const True) repeated
-                  && counterValues "world.cell.plan_recomputed" repeatLog == [1])
-                (fail "consumed optional plan prevented authenticated repeat preparation")
-              -- Mutate only this fixture's captured World backing. The name
-              -- receipt remains identical; freshness must reject the hit.
-              worlds <- filter (isPrefixOf "world.") <$> listDirectory work
-              roots <- fmap concat $ forM worlds $ \directory -> do
-                children <- listDirectory (work </> directory)
-                pure [work </> directory </> root | root <- children, "root-" `isPrefixOf` root]
-              files <- filterM (doesFileExist . (</> "WorldObservationNames.hs")) roots
-              sourceRoot <- case files of
-                [root] -> pure root
-                _ -> fail "name freshness control lacks one physical captured source"
-              let sourcePath = sourceRoot </> "WorldObservationNames.hs"
-                  shadowPath = sourceRoot </> "Prelude.hs"
-                  requireStale = do
-                    (refused,log) <- captureDiagnostics $
-                      scopedValidateWorldCell compiler grant executor namesPrepare
-                    hPutStrLn stderr log
-                    unless (either (== WorldCellUnavailable) (const False) refused
-                        && counterValues "world.cell.plan_reuse_refused" log == [1])
-                      (fail "changed planning input reused a stale imported-name scope")
-              originalSource <- BS.readFile sourcePath
-              _ <- issueNames
-              bracket_ (BS.appendFile sourcePath (BS8.pack "\nnewImportedName = (4 :: Int)\n"))
-                (BS.writeFile sourcePath originalSource) requireStale
-              _ <- issueNames
-              absent <- doesFileExist shadowPath
-              when absent (fail "negative lookup control already has a home Prelude")
-              bracket_ (BS.writeFile shadowPath (BS8.pack "module Prelude where\nshadowName = ()\n"))
-                (removeFile shadowPath) requireStale
+                  && counterValues "world.cell.admission_parses" repeatLog == [1])
+                (fail "authenticated receipt failed repeat preparation")
+              wrongWorld <- scopedValidateWorldCell compiler grant executor
+                namesPrepare {worldCellPrepareIdentity=identity ++ "0"}
+              unless (either (== WorldCellUnavailable) (const False) wrongWorld)
+                (fail "preparation accepted a different World identity")
             -- Same empty-row expression adapter as resident_cell_check_template
             -- and TypedSegmentCases: capture requires the local class operation.
             let expressionAdapter = unlines
@@ -4371,7 +4318,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   (T.replace "{{CELL_IMPORTS}}"
                     "import WorldObservationNames\nimport qualified GHC.TypeError as TidepoolWorkbenchTypeError\n{{CELL_IMPORTS}}" (T.pack template))
                 renderedRecipe = recipe {worldCellTemplate=T.unpack renderedTemplate
-                  ,worldCellSource="(1 :: Int)\n(2 :: Int)"}
+                  ,worldCellSource="(1 :: Int)\n(2 :: Int)\n(let __tidepool_segment_probe_2 = (3 :: Int) in __tidepool_segment_probe_2)"}
                 renderedQuestion = planRequest {worldCellPlanRecipe=renderedRecipe}
             renderedArgs <- decodeWorldArgs [WorldCellPlan renderedQuestion]
             renderedBytes <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest renderedArgs) >=> finishCompletion)
@@ -4383,8 +4330,8 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   _ -> fail "rendered expression plan lost an issued name"
                 _ -> fail "rendered expression plan lost its names table"
               _ -> fail "rendered expression plan is malformed"
-            unless (map fst renderedNames == [0,1] && lookup 0 renderedNames /= Just "observation0")
-              (fail "expression observation companion shadowed an unused imported export")
+            unless (renderedNames == [(0,"observation0"),(1,"observation1"),(2,"observation2")])
+              (fail "private expression names unexpectedly depended on unused imported exports")
             let renderedPrepare = WorldCellPrepareRequest identity reference renderedRecipe Nothing renderedBytes
                   (BS.replicate 32 10) 17
                   [(fromIntegral ordinal,PlannedExpression (101+fromIntegral ordinal) name) | (ordinal,name) <- renderedNames]
@@ -4398,13 +4345,13 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               -- Helpers are sealed in the plan and introduced by the parsed
               -- lowering; the pre-lowering source carries only its plan digest.
               let probes = [probe | item <- typedSegmentPlanItems (preparedTypedSegmentPlan issued)
-                    , plannedItemOrdinal item == 1, ObservationItem probe _ <- [plannedItemBody item]]
-              unless (probes == ["__tidepool_segment_probe_1X"])
-                (fail ("generated expression helper shadowed an unused imported export: " ++ show probes))
+                    , plannedItemOrdinal item `elem` [1,2], ObservationItem probe _ <- [plannedItemBody item]]
+              unless (probes == ["__tidepool_segment_probe_1","__tidepool_segment_probe_2X"])
+                (fail ("generated expression helper did not use its deterministic private scope: " ++ show probes))
               -- The actual producer owns typed preparation and certification.
               -- This component control does not execute Rust runtime captures.
               completed <- prepareWorldCell request >>= either (fail . show) pure
-              unless (length completed == 1) (fail "two expressions lost their single typed producer stage")
+              unless (length completed == 1) (fail "three expressions lost their single typed producer stage")
               mapM_ (commitPreparedWorldDependencies request) completed
             slots <- scopedRunGhc compiler $ do
               environment <- getSession
@@ -4549,8 +4496,8 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                     (fail "a completed World stage cursor compiled a replay")
                 pure validation
             hPutStrLn stderr displacedLog
-            unless (counterValues "world.cell.plan_recomputed" displacedLog == [1])
-              (fail "interleaved plan issuance prevented authenticated displaced-plan reconstruction")
+            unless (counterValues "world.cell.admission_parses" displacedLog == [1])
+              (fail "interleaved plan issuance changed authenticated receipt reparsing")
             case validated of
               Left refusal -> fail ("admitted real preparation refused its plan: " ++ show refusal)
               Right admitted
@@ -5036,8 +4983,8 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               >=> finishCompletion) runBoundWorldCellPlan
           acrossName <- case deserialiseFromBytes decodeTerm (BL.fromStrict acrossBytes) of
             Right (remaining,TList fields) | BL.null remaining -> case last fields of
-              TList [TList [TInt 1,TString name]] | name /= "observation1" -> pure (T.unpack name)
-              _ -> fail "cross-END expression lost its collision-free issued name"
+              TList [TList [TInt 1,TString name]] | name == "observation1" -> pure (T.unpack name)
+              _ -> fail "cross-END expression lost its deterministic private name"
             _ -> fail "cross-END expression lost its plan receipt"
           (_,acrossLog) <- captureDiagnostics $ runScope (pure ()) $ \compiler -> do
             acquireAcross compiler
@@ -5049,55 +4996,61 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               >=> finishCompletion) $ \request ->
                 boundWorldCellPreparation request >>= either (fail . show) (const (pure ()))
           hPutStrLn stderr acrossLog
-          unless (counterValues "world.cell.plan_reused" acrossLog == [1]
-              && null (counterValues "world.cell.admission_parses" acrossLog)
-              && null (counterValues "world.cell.name_scope_ready" acrossLog))
-            (fail "settled planning facts were lost before fresh request admission")
+          unless (counterValues "world.cell.admission_parses" acrossLog == [1])
+            (fail "fresh request did not reparse the exact cross-END receipt")
           let original = heldWorldCellQuestion admission
               originalRecipe = worldCellPrepareRecipe original
               reference = worldCellPrepareRealization original
               cancellationRecipe = originalRecipe
                 {worldCellTemplate=T.unpack (T.replace "{{CELL_IMPORTS}}"
                   "import WorldCancellationNames\n{{CELL_IMPORTS}}" (T.pack (worldCellTemplate originalRecipe)))
-                ,worldCellSource="(1 :: Int)"}
+                ,worldCellSource="let cancellationResult = cancellationName"}
               cancellationQuestion = WorldCellPlanRequest identity reference cancellationRecipe Nothing
                 (work </> "cancellation-plan.cbor")
               acquire compiler = do
                 ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (ResidentExactInputs reference))
                 case ready of
                   ExactInputsReady actual realization _ | actual == identity && realization == reference -> pure ()
-                  _ -> fail "expression cancellation control lost its exact held realization"
+                  _ -> fail "native cancellation control lost its exact held realization"
               issueCancellation compiler = do
                 args <- decodeWorldArgs [WorldCellPlan cancellationQuestion]
-                (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) runBoundWorldCellPlan
+                bytes <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+                  >=> finishCompletion) runBoundWorldCellPlan
+                prepareArgs <- decodeWorldArgs [WorldCellPrepare (WorldCellPrepareRequest identity reference
+                  cancellationRecipe Nothing bytes (BS.replicate 32 45) 17 [(0,PlannedBind 145)]
+                  (work </> "cancellation-native") (work </> "cancellation-native.cbor"))]
+                (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest prepareArgs)
+                  >=> finishCompletion) $ \request -> do
+                    completed <- prepareWorldCell request >>= either (fail . show) pure
+                    mapM_ (commitPreparedWorldDependencies request) completed
           fired <- newIORef False
           ((interrupted,poisoned),cancelledLog) <- captureDiagnostics $ runScope (pure ()) $ \compiler -> do
             acquire compiler
-            interrupted <- try (withDiagnosticCountFault "world.cell.name_scope_ready" fired
-              (throwIO ThreadKilled) (issueCancellation compiler)) :: IO (Either AsyncException BS.ByteString)
+            interrupted <- try (withDiagnosticCountFault "world.cell.source_frontends.main:WorldCancellationNames" fired
+              (throwIO ThreadKilled) (issueCancellation compiler)) :: IO (Either AsyncException ())
             poisoned <- try (scopedRunGhc compiler (pure ())) :: IO (Either CompilerTransactionFailure ())
             pure (interrupted,poisoned)
           hPutStrLn stderr cancelledLog
           reached <- readIORef fired
           unless (reached && case interrupted of Left ThreadKilled -> True; _ -> False)
-            (fail "expression plan did not propagate cancellation before dependency commitment")
+            (fail "native preparation did not propagate cancellation before dependency commitment")
           unless (case poisoned of Left CompilerTransactionFailed -> True; _ -> False)
-            (fail "cancelled expression plan allowed its failed compiler phase to resume")
-          let marker = "tidepool-count name=world.cell.name_scope_ready"
+            (fail "cancelled native preparation allowed its failed compiler phase to resume")
+          let marker = "tidepool-count name=world.cell.source_frontends.main:WorldCancellationNames"
               (beforeFault,fromFault) = T.breakOn marker (T.pack cancelledLog)
               beforeCounts = counterValues "worlds.completed_source_modules" (T.unpack beforeFault)
               afterCounts = counterValues "worlds.completed_source_modules" (T.unpack fromFault)
           unless (not ("[compiler diagnostics truncated at 4 MiB]" `isInfixOf` cancelledLog)
               && not (T.null fromFault) && not (null beforeCounts) && not (null afterCounts)
               && all (== last beforeCounts) afterCounts)
-            (fail "cancelled expression plan lost its settlement observations or committed a source module")
+            (fail "cancelled native preparation lost its settlement observations or committed a source module")
           nativeFired <- newIORef False
           let nativeCause = "injected native load failure at WorldCancellationNames frontend"
           (nativeFailure,nativeLog) <- captureDiagnostics $ runScope (pure ()) $ \compiler -> do
             acquire compiler
             try (withDiagnosticCountFault "world.cell.source_frontends.main:WorldCancellationNames" nativeFired
               (throwIO (NativeReplyCorrupt nativeCause)) (issueCancellation compiler))
-              :: IO (Either SomeException BS.ByteString)
+              :: IO (Either SomeException ())
           hPutStrLn stderr nativeLog
           nativeReached <- readIORef nativeFired
           unless nativeReached (fail "native load fault did not reach the fresh GHC frontend")
@@ -5128,18 +5081,14 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
       unless (sum priorPreparations > 0)
         (fail "SOURCE history did not prepare its newly demanded prior source body")
       cancellationFrontends <- observed "world.cell.source_frontends.main:WorldCancellationNames"
-      unless (cancellationFrontends == [1,1])
-        (fail ("cancelled expression plan published its pending captured source preparation: frontends="
+      unless (cancellationFrontends == [1,1,1])
+        (fail ("cancelled native preparation published its pending captured source preparation: frontends="
           ++ show cancellationFrontends ++ "; cancellation/retry/publication=" ++ show outcome
           ++ "; globalCaptureTruncated=" ++ show ("[compiler diagnostics truncated at 4 MiB]" `isInfixOf` diagnostics)))
       admissionParses <- observed "world.cell.admission_parses"
       hPutStrLn stderr ("world.cell.admission_parses count=" ++ show (sum admissionParses))
-      retainedChecks <- observed "world.cell.plan_retained_checks"
-      unless (length admissionParses + length retainedChecks == 20
-          && all (== 1) (admissionParses ++ retainedChecks)
-          && not (null retainedChecks) && not (null admissionParses))
-        (fail ("preparation did not select exactly one retained or cold planning path: "
-          ++ show (admissionParses,retainedChecks)))
+      unless (not (null admissionParses) && all (== 1) admissionParses)
+        (fail ("preparation did not reparse each admitted receipt: " ++ show admissionParses))
 
 worldResidencyBoundaries :: IO ()
 worldResidencyBoundaries = withCapturedWorldContext $ \handles work producer profile contextParcel scopePath -> do
@@ -6083,6 +6032,7 @@ retainedCompilationPublication = withTiming $ withScratch $ \work -> do
         , path <- case dependencyResolutionSelected resolution of
             Nothing -> dependencyResolutionCandidates resolution
             Just chosen -> takeWhile (/= chosen) (dependencyResolutionCandidates resolution)]
+      selectedPaths = map dependencySourcePath (dependencySources (selectedOriginalEvidence selected)) ++ absent
       parent = takeDirectory source </> ".exact-compilations"
       receipts = doesDirectoryExist parent >>= \exists -> if exists then listDirectory parent else pure []
       publish env = writeRetainedExactCompilation env retained compilation evidence
@@ -6130,6 +6080,10 @@ retainedCompilationPublication = withTiming $ withScratch $ \work -> do
         ++ " observed_files=" ++ show (length [() | line <- lines diagnostics
               , "tidepool-count name=hash_bytes.observed_file." `isPrefixOf` line]))
       check env current = do
+        fresh <- revalidateSourceSelectedOriginals selected
+        let selectedUnchanged = all (\path -> Map.lookup path current == Map.lookup path originals) selectedPaths
+        unless (fresh == selectedUnchanged)
+          (fail "native completion source freshness disagreed with its captured bytes and ordered negative lookups")
         before <- receipts
         (result,diagnostics) <- captureDiagnostics
           (try (publish env) :: IO (Either IOException ()))

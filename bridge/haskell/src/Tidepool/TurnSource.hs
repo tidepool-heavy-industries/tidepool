@@ -13,7 +13,7 @@ module Tidepool.TurnSource
   , replaceTemplateMarker
   , generatedScaffoldModuleName
   , renameScaffoldModuleHeader
-  , CompilerDefaultRecipe, emptyCompilerDefaultRecipe, captureCompilerDefaultRecipe, compilerDefaultRetentionSize
+  , CompilerDefaultRecipe, emptyCompilerDefaultRecipe, captureCompilerDefaultRecipe
   , qualifyCompilerDefault, qualifyCompilerDefaultWithLineOffset
   , preambleDefaultDeclaration, preambleImportMarker, preambleDefaultMarker, importQualifierNamespaces
   , PreparedDeclarationTemplate, prepareDeclarationTemplate, renderPreparedDeclaration
@@ -45,7 +45,7 @@ import GHC.Types.Name (nameModule, nameOccName)
 import GHC.Unit.Types (moduleUnit, moduleName, unitString)
 import GHC.Types.Name.Occurrence (isSymOcc, mkVarOcc, occNameString)
 import Data.Char (isSpace)
-import Data.List (foldl', isPrefixOf, isSuffixOf, stripPrefix)
+import Data.List (isPrefixOf, isSuffixOf, stripPrefix)
 import Data.Maybe (maybeToList)
 import qualified Data.Set as Set
 import qualified Data.Text as T
@@ -114,11 +114,6 @@ data CompilerDefaultRecipe
   = NoCompilerDefault
   | PrimitiveCompilerDefault [ModuleName]
   deriving (Eq, Show)
-
-compilerDefaultRetentionSize :: CompilerDefaultRecipe -> Integer
-compilerDefaultRetentionSize NoCompilerDefault = 8
-compilerDefaultRetentionSize (PrimitiveCompilerDefault namespaces) =
-  8 + sum [foldl' (\size character -> character `seq` size + 4) 0 (moduleNameString name) | name <- namespaces]
 
 emptyCompilerDefaultRecipe :: CompilerDefaultRecipe
 emptyCompilerDefaultRecipe = NoCompilerDefault

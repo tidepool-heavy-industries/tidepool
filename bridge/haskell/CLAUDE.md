@@ -549,8 +549,11 @@ signatures supply the exact type authority.
 
 Parser receipts use `TPCELLPLAN3`, including the parser-owned
 action/let/recursive binding form. The parser-only `--cell-plan` operation
-supplies syntax decisions; held-World requests own checking and executable
-preparation. Retired worker fields 31 (`--cell`), 34 (`--turn-pin`) and 45
+supplies syntax decisions. Held-World planning also only parses the recipe and
+allocates private helpers from authored syntax; it does not compile imports or
+retain a plan cache. Receiving admission reparses and checks the exact World,
+realization, recipe, operand seal and ordered slots before actual preparation.
+Native preparation owns source validation, checking and executable captures. Retired worker fields 31 (`--cell`), 34 (`--turn-pin`) and 45
 (`--cell-fold-turn`) are rejected explicitly. Ordinary module compilation,
 native installers, catalogs, inspection and activation previews retain their
 distinct request paths.
@@ -568,7 +571,10 @@ Planned receipts seal the complete ordered segment plan and each entry's actual
 source owner and compiler-issued original group ordinal. Generalized lets retain
 their real GHC sigma types. Unresolved action-bound captures require a concrete
 same-cell use or annotation and are refused before execution. Bare observations
-retain a lazy result thunk, with effectful observations running their action once.
+retain a private lazy result thunk, with effectful observations running their
+action once. The authenticated expression item proof keeps these captures out
+of public binding publication; custody and native completion still advance.
+Explicit authored bindings remain public regardless of their spelling.
 Per-item product projection and certification remain separate serialization work;
 they do not run another authored frontend.
 

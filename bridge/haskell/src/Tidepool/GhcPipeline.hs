@@ -200,7 +200,7 @@ import GHC.Types.TypeEnv (typeEnvIds)
 import GHC.LanguageExtensions.Type qualified as LangExt
 import GHC.Tc.Types (FrontendResult(..), TcGblEnv, tcg_mod, tcg_th_coreplugins, tcg_import_decls, tcg_dependent_files, tcg_binds, tcg_rdr_env, tcg_type_env, tcg_imports, tcg_keep)
 import GHC.Types.Name.Set (extendNameSetList)
-import GHC.Types.Name.Reader (GlobalRdrEnv, RdrName(..), rdrNameOcc, globalRdrEnvElts, greRdrNames)
+import GHC.Types.Name.Reader (GlobalRdrEnv, RdrName(..), rdrNameOcc)
 import GHC.Types.Name.Ppr (mkNamePprCtx)
 import GHC.Types.Name (nameOccName, nameUnique, mkExternalName, mkInternalName, nameModule_maybe)
 import GHC.Types.Name.Occurrence (mkOccName, mkTyVarOcc, occNameSpace, occNameString, isTcOcc, isSymOcc, mkVarOcc)
@@ -235,7 +235,7 @@ import Data.Foldable (toList)
 import Data.Unique qualified as RequestUnique
 import Data.Word (Word64)
 import Tidepool.CborEncode (encodeCellOut)
-import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource(..), prepareTypedSegmentSourceAvoiding, renderCellCheckSourceWithImports, CheckedBinderPin(..), CellSourcePlan(..), cellSourcePlanRetentionSize, SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), omitCellGenericDeclarations, omitCellStructuralDisplayDeclarations)
+import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource(..), prepareTypedSegmentSource, CheckedBinderPin(..), CellSourcePlan(..), SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), omitCellGenericDeclarations, omitCellStructuralDisplayDeclarations)
 import Tidepool.CheckedCell (CheckedSignature, captureCheckedSignature, rewriteHostInputType, rewriteRequestTypes
   , NativeParsedModule, unannotatedModule, nativeParsedModule, nativeImportSyntax, mapNativeModule, typecheckNativeModuleWithDiagnostics
   , ResolvedNativeSlots, resolveNativeAnnotations, annotateNativeModule)
@@ -355,7 +355,7 @@ import Tidepool.ImportSyntax.Internal
   ( LocatedImport(..), ImportOccurrenceId(..), DriverImportSyntax(..)
   , ImportOccurrenceRoot(..), importOccurrenceRoot, rootImportId, sameImportSourcePolicy )
 import Tidepool.ExactScope
-  ( ExactScope , scopeManifestPath, scopeProducerSha256, scopeLexical, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence, ExactScopePurpose(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), revalidateSourceSelectedOriginals, SourceResolutionObservation, captureSourceResolutionObservation, sourceResolutionObservationSize, revalidateSourceResolutionObservation, extendSourceSelectedOriginals, readExactScope, validateExactScopeEnvironment, scopeInterfaceBytes, scopeOriginalBytes, readScopedInterfaceClosure, scopeValueInterfaces
+  ( ExactScope , scopeManifestPath, scopeProducerSha256, scopeLexical, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence, ExactScopePurpose(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), revalidateSourceSelectedOriginals, extendSourceSelectedOriginals, readExactScope, validateExactScopeEnvironment, scopeInterfaceBytes, scopeOriginalBytes, readScopedInterfaceClosure, scopeValueInterfaces
   , scopeAvailableOriginalProducts
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner, validateExactScopeRequest
   , exactInputRetentionLimits, optionalInputByteLimit, originalImageCountLimit, commitWorldInputRetention
@@ -747,7 +747,6 @@ data CheckedEnvironmentResult = CheckedEnvironmentResult
   , crResultType :: Maybe Type
   , crCheckedBinderPins :: [CheckedBinderPin]
   , crWarnings :: [Diag]
-  , crInputEvidence :: Maybe DependencyEvidence
   }
 
 -- Issued only by successful checking of the actual demanded module. No mutable
@@ -2193,7 +2192,6 @@ data WorldMaterialization = WorldMaterialization FilePath FilePath [FilePath]
   (Map.Map ModuleName WorldHomeSource) (Map.Map FilePath WorldHomeSource) (Set.Set String) !Integer !Int WorldBackingLease
 data WorldPreparedModules = WorldPreparedModules HomePackageTable (Map.Map Module WorldHomeSource)
   (Maybe WorldCompletedDependencies) (Maybe (SegmentDemandScope WorldDemandBinding))
-  (Maybe RetainedWorldCellPlan)
 
 type WorldModuleVersions = Map.Map Module (Map.Map MemoSelectionKey (Map.Map MemoValidity CompletedModuleVersion))
 
@@ -2231,7 +2229,7 @@ data WorldPrivateCompletion = WorldPrivateCompletion !PendingWorldDependencies !
   !FinalizedSourceDependencies !(Map.Map Name FinalizedSourceDependencies) !(Maybe JsonSourceOrigins)
 
 emptyWorldPreparedModules :: WorldPreparedModules
-emptyWorldPreparedModules = WorldPreparedModules emptyHomePackageTable Map.empty Nothing Nothing Nothing
+emptyWorldPreparedModules = WorldPreparedModules emptyHomePackageTable Map.empty Nothing Nothing
 
 worldDependencyPolicy :: CompilerUniverse -> WorldInputFacts -> IO WorldDependencyPolicy
 worldDependencyPolicy universe facts = case universePackageAssociation universe of
@@ -2248,11 +2246,11 @@ heldWorldCellFlags baseEnv directory roots = foldl' gopt_unset ((hsc_dflags base
   ,hiDir=Just directory,objectDir=Just directory,stubDir=Just directory})
   [Opt_WriteInterface,Opt_WriteIfSimplifiedCore,Opt_ByteCode,Opt_ByteCodeAndObjectCode]
 
-beginHeldWorldDependencyAttempt :: CompilerUniverse -> HeldCompilerWorld -> Maybe WorldPrivateCompletion -> IO WorldDependencyAttempt
-beginHeldWorldDependencyAttempt universe
+beginHeldWorldDependencyAttempt :: Bool -> CompilerUniverse -> HeldCompilerWorld -> Maybe WorldPrivateCompletion -> IO WorldDependencyAttempt
+beginHeldWorldDependencyAttempt timing universe
     (HeldCompilerWorld facts reference (WorldMaterialization _ _ _ _ paths _ _ _ _) preparedRef) private = do
   policy <- worldDependencyPolicy universe facts
-  WorldPreparedModules _ _ completed _ _ <- readIORef preparedRef
+  WorldPreparedModules _ _ completed _ <- readIORef preparedRef
   committed <- case completed of
     Nothing -> pure (Map.empty,emptyWorldCanonicalRecovery)
     Just (WorldCompletedDependencies issued selected recovery)
@@ -2266,17 +2264,17 @@ beginHeldWorldDependencyAttempt universe
       | otherwise -> throwIO WorldCellCorrupt
   cache <- newIfaceCache
   memo <- newIORef Map.empty
-  recovery <- selectCompilerRecoveryCaches (universeBootEnvironment universe) (universeRecovery universe) []
+  recovery <- selectCompilerRecoveryCaches timing (universeBootEnvironment universe) (universeRecovery universe) []
   recoveryRef <- newIORef recovery
   pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy paths versions canonicalRecovery cache memo recoveryRef (universeInterpreter universe))
 
-worldDependencyCycle :: WorldDependencyAttempt -> CompilerUniverse -> IORef InterpreterAttemptState -> CycleState
-worldDependencyCycle (WorldDependencyAttempt _ _ _ _ versions canonicalRecovery cache memo recoveryRef _) universe attempt =
+worldDependencyCycle :: Bool -> WorldDependencyAttempt -> CompilerUniverse -> IORef InterpreterAttemptState -> CycleState
+worldDependencyCycle timing (WorldDependencyAttempt _ _ _ _ versions canonicalRecovery cache memo recoveryRef _) universe attempt =
   TransactionCycle cache memo Nothing versions canonicalRecovery activate
     (universeInterpreter universe) (universePackageFinder universe) attempt
   where
     activate selected = do
-      recovery <- selectCompilerRecoveryCaches (universeBootEnvironment universe) (universeRecovery universe)
+      recovery <- selectCompilerRecoveryCaches timing (universeBootEnvironment universe) (universeRecovery universe)
         [(owner,completedModuleRecovery node) | (owner,node) <- Map.toList selected]
       writeIORef recoveryRef recovery
       pure recovery
@@ -2381,7 +2379,7 @@ commitHeldWorldDependencies :: PendingWorldDependencies -> HeldCompilerWorld -> 
 commitHeldWorldDependencies (PendingWorldDependencies _ identity reference policy _ _ pending)
     (HeldCompilerWorld facts issued _ preparedRef) = do
   unless (identity == worldInputsIdentity facts && reference == issued) (throwIO WorldCellCorrupt)
-  WorldPreparedModules table receipts previous demandScope retainedPlan <- readIORef preparedRef
+  WorldPreparedModules table receipts previous demandScope <- readIORef preparedRef
   (versions,oldRecovery) <- case previous of
     Nothing -> pure (Map.empty,emptyWorldCanonicalRecovery)
     Just (WorldCompletedDependencies selected retained recovery)
@@ -2395,7 +2393,7 @@ commitHeldWorldDependencies (PendingWorldDependencies _ identity reference polic
         (mergeWorldModuleVersions additions versions) (mergeWorldCanonicalRecovery recovery oldRecovery)
   let WorldCompletedDependencies _ retained _ = completed
   _ <- evaluate (Map.size retained)
-  writeIORef preparedRef (WorldPreparedModules table receipts (Just completed) demandScope retainedPlan)
+  writeIORef preparedRef (WorldPreparedModules table receipts (Just completed) demandScope)
 
 -- The same world owner accounts optional residency separately from all live
 -- physical backing, including active-only and quarantined extents.
@@ -2573,11 +2571,11 @@ retainHeldWorldSuccessor universeRef (HeldCompilerWorld base _ materialized prep
       && worldInputsProfile base == worldInputsProfile facts
       && worldSourceDomainSha256 (worldInputsSources base) == worldSourceDomainSha256 (worldInputsSources facts))
     (throwIO WorldCellCorrupt)
-  WorldPreparedModules table receipts dependencies demandScope _ <- readIORef preparedRef
+  WorldPreparedModules table receipts dependencies demandScope <- readIORef preparedRef
   universe <- readIORef universeRef
   updatedScope <- traverse (updateSegmentDemandScope (universeBootEnvironment universe)
     [(alias,WorldBaseBinding <$> Map.lookup alias (worldInputsBindings facts)) | alias <- Set.toAscList (worldSuccessorChangedAliases successorInputs)]) demandScope
-  prepared <- newIORef (WorldPreparedModules table receipts dependencies updatedScope Nothing)
+  prepared <- newIORef (WorldPreparedModules table receipts dependencies updatedScope)
   unless (Map.member (worldMaterializationKey materialized) (compilerWorldBackingAccounts (universeWorlds universe)))
     (throwIO WorldCellCorrupt)
   let WorldMaterialization directory products roots names paths baseHints bytes nodes lease = materialized
@@ -2645,7 +2643,7 @@ observeCompilerWorld timing universe event root reference world =
       owners <- worldMaterializationOwners materialized
       forM_ owners (emitCount timing "worlds.backing_realization_owners" . fromIntegral)
     forM_ world $ \(HeldCompilerWorld _ _ _ preparedRef) -> do
-      WorldPreparedModules _ receipts completed _ _ <- readIORef preparedRef
+      WorldPreparedModules _ receipts completed _ <- readIORef preparedRef
       emitCount timing "worlds.prepared_home_receipts" (fromIntegral (Map.size receipts))
       emitCount timing "worlds.completed_source_modules" $ case completed of
         Nothing -> 0
@@ -2745,7 +2743,7 @@ runWorldPublicModule producer universe baseEnv timing
     requested <- case structuredScope (publicQuestionInspection question) of
       StructuredPublicModule name | not (isReservedSessionModuleName name) -> pure name
       _ -> liftIO (throwIO WorldQueryUnsupported)
-    prepared@(WorldPreparedModules table receipts dependencies demandScope retainedPlan) <- liftIO (readIORef preparedRef)
+    prepared@(WorldPreparedModules table receipts dependencies demandScope) <- liftIO (readIORef preparedRef)
     borrowed <- liftIO (forkExactContextWithPackageFacts (universePackageFinder universe) (universeBootEnvironment universe))
     let flags = (hsc_dflags baseEnv) {importPaths=[],workingDirectory=Nothing}
         fresh = (hscUpdateHPT (const table) (hscUpdateFlags (const flags) borrowed))
@@ -2779,7 +2777,7 @@ runWorldPublicModule producer universe baseEnv timing
             start <- monotonicTime
             resources <- beginResourceTiming timing
             let cycle = TransactionCycle cache memo Nothing Map.empty emptyWorldCanonicalRecovery
-                  (const (selectCompilerRecoveryCaches baseEnv (universeRecovery universe) []))
+                  (const (selectCompilerRecoveryCaches timing baseEnv (universeRecovery universe) []))
                   (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt
             CheckedPublicModuleResult target compiled evidence _ <- runCompileCycle
               (WithCompilerExecution grant executor CheckedPublicModule) cycle (retainedContext Set.empty)
@@ -2791,7 +2789,7 @@ runWorldPublicModule producer universe baseEnv timing
               (liftIO (throwIO WorldQueryCorrupt))
             let combined = foldl' (\homes home -> addToHpt homes (moduleName (mi_module (hm_iface home))) home)
                   table (eltsHpt compiled)
-                completed = WorldPreparedModules combined (Map.union selected receipts) dependencies demandScope retainedPlan
+                completed = WorldPreparedModules combined (Map.union selected receipts) dependencies demandScope
             pure (Just (owner,completed))
       Nothing -> do
         -- A known source name without a captured finder-representable path
@@ -2806,7 +2804,7 @@ runWorldPublicModule producer universe baseEnv timing
     case resolved of
       Nothing -> pure (encodeWorldQueryResult facts question WorldAbsent Nothing
         (encodeInspectionResults [InspectionStructuredError (StructuredUnknownModule requested)]))
-      Just (owner,completed@(WorldPreparedModules selected selectedReceipts _ _ _)) -> do
+      Just (owner,completed@(WorldPreparedModules selected selectedReceipts _ _)) -> do
         -- Restore a fresh mutable context around exactly this realization's
         -- selected immutable HPT. No expression/checking target is fabricated.
         current <- getSession
@@ -2987,31 +2985,9 @@ frameWorldQuery body
       <> BS.pack [fromIntegral (BS.length body `div` (256 ^ power)) | power <- [0..3 :: Int]] <> body
 
 
--- The plan retains only parser observations and the lexical absence facts issued
--- by the same held World. Compiler environments remain inside the active call.
-data HeldWorldCellPlan = HeldWorldCellPlan CellSourcePlan WorldCellNameScope [(Int,String)]
-
--- A single optional acceleration owned by this exact World realization. It
--- retains observations, never the issuing request's executor or GHC session.
-data RetainedWorldCellPlan = RetainedWorldCellPlan BS.ByteString HeldWorldCellPlan
-  (Maybe WorldCellPlanInputs)
-data WorldCellPlanInputs = WorldCellPlanInputs Bool [SourceResolutionObservation]
-
-retainWorldCellPlan :: HeldCompilerWorld -> RetainedWorldCellPlan -> IO ()
-retainWorldCellPlan (HeldCompilerWorld _ _ _ prepared) plan =
-  modifyIORef' prepared $ \(WorldPreparedModules table receipts dependencies scope _) ->
-    WorldPreparedModules table receipts dependencies scope (Just plan)
-
-clearWorldCellPlan :: HeldCompilerWorld -> IO ()
-clearWorldCellPlan (HeldCompilerWorld _ _ _ prepared) =
-  modifyIORef' prepared $ \(WorldPreparedModules table receipts dependencies scope _) ->
-    WorldPreparedModules table receipts dependencies scope Nothing
-
-revalidateWorldCellPlanInputs :: Maybe WorldCellPlanInputs -> IO Bool
-revalidateWorldCellPlanInputs Nothing = pure True
-revalidateWorldCellPlanInputs (Just (WorldCellPlanInputs _ observations)) =
-  and <$> mapM revalidateSourceResolutionObservation observations
-
+-- Parser facts and deterministic private helper names are recomputed at admission.
+-- The receipt correlates the exact recipe, World realization and runtime slots.
+data HeldWorldCellPlan = HeldWorldCellPlan CellSourcePlan [(Int,String)]
 
 data WorldCellPlanning result where
   IssueWorldCellPlan :: WorldCellPlanRequest -> WorldCellPlanning BS.ByteString
@@ -3024,8 +3000,8 @@ parseWorldCellPlan flags facts recipe = do
   analyzeOrderedCellWithImports inherited flags (worldCellTemplate recipe) (worldCellSource recipe)
     >>= either (throwIO . SourceRejection . renderCellSplitError) pure
 
-allocateWorldExpressionNames :: WorldCellRecipe -> CellSourcePlan -> WorldCellNameScope -> [(Int,String)]
-allocateWorldExpressionNames recipe plan (WorldCellNameScope lexical) = snd (foldl' allocate (lexical,[]) expressions)
+allocateWorldExpressionNames :: WorldCellRecipe -> CellSourcePlan -> [(Int,String)]
+allocateWorldExpressionNames recipe plan = snd (foldl' allocate (Set.empty,[]) expressions)
   where
     expressions = [ordinal | (ordinal,item) <- zip [0..] (cellPlanItems plan)
       , sbKind (cellAnalysisVerdict item) == KExpr]
@@ -3039,7 +3015,7 @@ allocateWorldExpressionNames recipe plan (WorldCellNameScope lexical) = snd (fol
 
 encodeHeldWorldCellPlan :: WorldInputFacts -> IssuedWorldRealization -> WorldCellRecipe
   -> Maybe WorldCellOperandRequest -> HeldWorldCellPlan -> BS.ByteString
-encodeHeldWorldCellPlan facts realization recipe operand (HeldWorldCellPlan plan _ names) =
+encodeHeldWorldCellPlan facts realization recipe operand (HeldWorldCellPlan plan names) =
   let text = WorldEncoding.encodeString . Text.pack
       digest = SHA256.hash . TextEncoding.encodeUtf8 . Text.pack
       templates = worldCellTurnTemplates recipe
@@ -3069,7 +3045,7 @@ instance Exception WorldCellRefusal
 
 validateHeldWorldCell :: WorldInputFacts -> IssuedWorldRealization -> WorldCellPrepareRequest
   -> HeldWorldCellPlan -> Either WorldCellRefusal HeldWorldCellPlan
-validateHeldWorldCell facts realization question selected@(HeldWorldCellPlan plan _ names) =
+validateHeldWorldCell facts realization question selected@(HeldWorldCellPlan plan names) =
   let slots = worldCellPrepareSlots question
       matches (ordinal,slot) (index,item) = ordinal == fromIntegral index && case (sbKind (cellAnalysisVerdict item),slot) of
         (KDecl,PlannedPrologue _) -> index == 0 && cellAnalysisPrologueOnly item
@@ -3084,14 +3060,13 @@ validateHeldWorldCell facts realization question selected@(HeldWorldCellPlan pla
     then Left WorldCellCorrupt
     else Right selected
 
-runHeldWorldCellPlanning :: Maybe CompilerProducerIdentity -> CompilerUniverse -> HscEnv -> Bool
-  -> IORef InterpreterAttemptState -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor
-  -> IORef (Maybe WorldCellOperandInputs) -> WorldCellPlanning result -> Ghc result
-runHeldWorldCellPlanning producer universe baseEnv timing attempt
-    world@(HeldCompilerWorld facts realization _ _) grant executor operandRef operation =
+runHeldWorldCellPlanning :: HscEnv -> Bool -> HeldCompilerWorld -> CompilerExecutor
+  -> WorldCellPlanning result -> Ghc result
+runHeldWorldCellPlanning baseEnv timing (HeldCompilerWorld facts realization _ _) executor operation =
   timeDetailPhase timing "world_cell" (case operation of
     IssueWorldCellPlan {} -> "plan_issue"
     CheckWorldCellPlan {} -> "plan_check") $ do
+    liftIO (requireCompilerExecutorOpen executor)
     let recipe = case operation of
           IssueWorldCellPlan question -> worldCellPlanRecipe question
           CheckWorldCellPlan question -> worldCellPrepareRecipe question
@@ -3102,56 +3077,14 @@ runHeldWorldCellPlanning producer universe baseEnv timing attempt
       IssueWorldCellPlan {} -> "world.cell.plan_parses"
       CheckWorldCellPlan {} -> "world.cell.admission_parses") 1)
     plan <- liftIO (parseWorldCellPlan (hsc_dflags baseEnv) facts recipe)
-    (scope,pending,inputs) <- if any ((== KExpr) . sbKind . cellAnalysisVerdict) (cellPlanItems plan)
-      then do
-        stage <- liftIO (prepareWorldCellNameStage baseEnv world recipe plan)
-        PendingWorldCellNameScope scope prepared inputs <- runHeldWorldSource (pure ()) producer universe
-          baseEnv timing attempt world grant executor (WorldCellNameSource operand operandRef stage)
-        pure (scope,Just prepared,inputs)
-      else pure (WorldCellNameScope Set.empty,Nothing,Nothing)
-    let selected = HeldWorldCellPlan plan scope (allocateWorldExpressionNames recipe plan scope)
-        commit = liftIO $ do
-          requireCompilerExecutorOpen executor
-          when (isJust pending) (emitCount timing "world.cell.name_scope_ready" 1)
-          mapM_ (\prepared -> commitHeldWorldDependencies prepared world) pending
+    let selected = HeldWorldCellPlan plan (allocateWorldExpressionNames recipe plan)
+    liftIO (requireCompilerExecutorOpen executor)
     case operation of
       IssueWorldCellPlan _ -> do
         let bytes = encodeHeldWorldCellPlan facts realization recipe operand selected
         _ <- liftIO (evaluate (BS.length bytes))
-        let reusable = case (pending,inputs) of
-              (Nothing,_) -> True
-              (_,Just (WorldCellPlanInputs safe _)) -> safe
-              _ -> False
-        let HeldWorldCellPlan parsed (WorldCellNameScope names) allocated = selected
-            evidenceSize = case inputs of
-              Nothing -> 0
-              Just (WorldCellPlanInputs _ observations) -> sum (map sourceResolutionObservationSize observations)
-            text = foldl' (\size character -> character `seq` size + 4) 0
-            retainedSize = fromIntegral (BS.length bytes) + evidenceSize + cellSourcePlanRetentionSize parsed
-              + sum [32 + text name | name <- Set.toList names]
-              + sum [ordinal `seq` 16 + text name | (ordinal,name) <- allocated]
-        -- Keep at most one plan within the existing plan-wire byte ceiling.
-        -- Oversize observations use cold reconstruction; this bounds optional
-        -- typed/encoded/observed facts, not heap overhead, GHC residency, or
-        -- accepted request size. Force before publishing dependency additions.
-        observedSize <- if reusable
-          then Just <$> timeDetailPhase timing "world_cell" "plan_retention" (liftIO (evaluate retainedSize))
-          else pure Nothing
-        commit
-        liftIO (mapM_ (emitCount timing "world.cell.plan_retention_bytes") observedSize)
-        case observedSize of
-          Just size | size <= 8 * 1024 * 1024 -> liftIO $ do
-            retainWorldCellPlan world (RetainedWorldCellPlan bytes selected inputs)
-            emitCount timing "world.cell.plan_retained" 1
-          _ -> liftIO $ do
-            clearWorldCellPlan world
-            emitCount timing "world.cell.plan_retention_skipped" 1
         pure bytes
-      CheckWorldCellPlan question -> do
-        checked <- liftIO (evaluate (validateHeldWorldCell facts realization question selected))
-        case checked of
-          Left _ -> pure checked
-          Right _ -> commit >> pure checked
+      CheckWorldCellPlan question -> liftIO (evaluate (validateHeldWorldCell facts realization question selected))
 
 -- The local attempt borrows only fixed package state and captured source roots.
 -- Its memo, home recovery and completed target remain with this completion;
@@ -3161,14 +3094,6 @@ data WorldSourceOperation result where
     -> WorldCellPrefix -> HeldWorldCellStage -> PipelineSelection checked -> Set.Set SymbolIdentity
     -> WorldSourceOperation (CompletedCompilerResult checked)
   WorldObservationSource :: IO () -> WorldObservationStage -> WorldSourceOperation BS.ByteString
-  WorldCellNameSource :: Maybe WorldCellOperandRequest -> IORef (Maybe WorldCellOperandInputs)
-    -> WorldCellNameStage -> WorldSourceOperation PendingWorldCellNameScope
-
-newtype WorldCellNameScope = WorldCellNameScope (Set.Set String)
-
-data PendingWorldCellNameScope = PendingWorldCellNameScope WorldCellNameScope PendingWorldDependencies (Maybe WorldCellPlanInputs)
-
-data WorldCellNameStage = WorldCellNameStage CompilePurpose FilePath FilePath
 
 worldCellInheritedImports :: DynFlags -> WorldInputFacts -> WorldCellRecipe -> IO [LocatedImport]
 worldCellInheritedImports flags facts recipe = do
@@ -3182,32 +3107,6 @@ worldCellInheritedImports flags facts recipe = do
           InheritedLexicalImport [mkModuleName (exactModule (worldDeclarationInterface facade))]]
   pure (map (\(LocatedImport span source _ namespaces) -> LocatedImport span source InheritedLexicalImport namespaces)
     (prologueImports (cellPlanPrologue lexical)) ++ declaration)
-
-prepareWorldCellNameStage :: HscEnv -> HeldCompilerWorld -> WorldCellRecipe -> CellSourcePlan
-  -> IO WorldCellNameStage
-prepareWorldCellNameStage baseEnv
-    (HeldCompilerWorld facts _ (WorldMaterialization realization _ roots _ _ _ _ _ _) _) recipe plan = do
-  let owner = generatedScaffoldModuleName ["held-world-cell-names-v1",worldInputsCompilerIdentity facts
-        ,hexBytes (SHA256.hash (TextEncoding.encodeUtf8 (Text.pack (worldCellSource recipe))))
-        ,worldCellTemplate recipe]
-      directory = realization </> "cell-name-scope"
-      path = directory </> owner ++ ".hs"
-      flags = heldWorldCellFlags baseEnv directory roots
-  inherited <- worldCellInheritedImports flags facts recipe
-  let prologue = cellPlanPrologue plan
-      importsOnly = plan {cellPlanItems=[],cellPlanStructuralDisplayTargets=[]
-        ,cellPlanGenericDeclarations=[],cellPlanStructuralDisplayDeclarations="",cellPlanDeclarationBase=""
-        ,cellPlanPrologue=prologue {prologueImports=inherited ++ prologueImports prologue}}
-  template <- either fail pure (replaceTemplateModuleHeader ("module " ++ owner ++ " where")
-    (worldCellTemplate recipe))
-  (rendering,offset) <- either fail pure (renderCellCheckSourceWithImports template importsOnly)
-  let source = importRenderingSource rendering
-  mapped <- either fail pure (captureProtectedTemplateImportsAt "{{CELL_IMPORTS}}" flags template >>= renderProtectedTemplateImports offset)
-  createDirectoryIfMissing True directory
-  writeFile path source
-  generated <- generatedCheckingTemplateRecipeWithImportRendering flags (CheckedTemplateImports [] [])
-    mapped template rendering path owner >>= either fail pure
-  pure (WorldCellNameStage (GeneratedScaffoldCompile generated WorldObservationCompile) path directory)
 
 data WorldObservationStage = WorldObservationStage WorldObservationScaffold WorldObservationQuery
   CompilePurpose FilePath FilePath Int ObservationOperand [String] (SegmentDemandScope WorldDemandBinding)
@@ -3279,14 +3178,14 @@ prepareWorldObservationStage universe baseEnv timing
 
 heldWorldDemandScope :: CompilerUniverse -> Bool -> HeldCompilerWorld -> IO (SegmentDemandScope WorldDemandBinding)
 heldWorldDemandScope universe timing (HeldCompilerWorld facts _ _ preparedRef) = do
-  WorldPreparedModules table receipts dependencies cached retainedPlan <- readIORef preparedRef
+  WorldPreparedModules table receipts dependencies cached <- readIORef preparedRef
   case cached of
     Just scope -> pure scope
     Nothing -> do
       emitCount timing "world.cell.demand_scope_builds" 1
       emitCount timing "world.cell.demand_scope_aliases" (toInteger (Map.size (worldInputsBindings facts)))
       scope <- newSegmentDemandScope (universeBootEnvironment universe) (Map.map WorldBaseBinding (worldInputsBindings facts))
-      writeIORef preparedRef (WorldPreparedModules table receipts dependencies (Just scope) retainedPlan)
+      writeIORef preparedRef (WorldPreparedModules table receipts dependencies (Just scope))
       pure scope
 
 runWorldObservation :: IO () -> Maybe CompilerProducerIdentity -> CompilerUniverse -> HscEnv -> Bool
@@ -3315,7 +3214,6 @@ withHeldWorldInputFailures operation action = reifyGhc $ \session ->
     path = case operation of
       WorldCellSource _ _ _ stage _ _ -> heldWorldCellStagePath stage
       WorldObservationSource _ (WorldObservationStage _ _ _ target _ _ _ _ _) -> target
-      WorldCellNameSource _ _ (WorldCellNameStage _ target _) -> target
 
 runHeldWorldSource :: IO () -> Maybe CompilerProducerIdentity -> CompilerUniverse -> HscEnv -> Bool -> IORef InterpreterAttemptState
   -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor -> WorldSourceOperation result -> Ghc result
@@ -3327,12 +3225,9 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
             heldWorldCellStageOffset stage,selected)
         WorldObservationSource _ (WorldObservationStage _ _ selected target directory _ _ _ _) ->
           (selected,target,directory,0,Set.empty)
-        WorldCellNameSource _ _ (WorldCellNameStage selected target directory) ->
-          (selected,target,directory,0,Set.empty)
       inventories = case operation of
         WorldCellSource _ _ (WorldCellPrefix _ _ _ _ values _ _ _) _ _ _ -> values
         WorldObservationSource {} -> []
-        WorldCellNameSource {} -> []
   dependencyBasis <- liftIO $ case operation of
     WorldCellSource question _ _ _ selection _ -> traverse (\exchange -> do
       requireNativeDemandOwner exchange (worldCellPrepareAdmission question)
@@ -3349,8 +3244,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   -- purpose wrappers cannot silently widen the retained dependency policy.
   unless (case operation of
     WorldCellSource {} -> closedWorldCellPurpose purpose
-    WorldObservationSource {} -> originalPurpose purpose == WorldObservationCompile
-    WorldCellNameSource {} -> originalPurpose purpose == WorldObservationCompile) $ liftIO $ do
+    WorldObservationSource {} -> originalPurpose purpose == WorldObservationCompile) $ liftIO $ do
       emitWorldAcquisitionRejection "world stage purpose" path "operation purpose is outside the admitted closed source route"
       traceStageIO "purpose-refused" []
       throwIO WorldCellUnsupported
@@ -3393,10 +3287,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
       throwIO WorldCellUnsupported
     WorldObservationSource {} -> do
       emitWorldObservationSourceRejection effective capturedSource reason
-      throwIO (SourceRejection (boundedDiagnosticText 4096 (moduleDemandFailureDetail reason)))
-    WorldCellNameSource {} -> do
-      emitWorldAcquisitionRejection "world cell name imports" path (moduleDemandFailureDetail reason)
-      throwIO WorldCellUnsupported) pure $
+      throwIO (SourceRejection (boundedDiagnosticText 4096 (moduleDemandFailureDetail reason)))) pure $
     do
       capturedImports <- either (Left . ModuleDemandParseRejected path) Right
         (parseCapturedGeneratedImports effective capturedSource)
@@ -3406,7 +3297,6 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         _ -> Left UnprovedRootAbstraction
   case operation of
     WorldCellSource {} -> pure ()
-    WorldCellNameSource {} -> pure ()
     WorldObservationSource _ (WorldObservationStage _ _ _ _ _ prefix operand names _) -> do
       either (\detail -> liftIO (throwIO (SourceRejection detail))) pure
         (validateObservationContribution prefix operand names parsedDemand)
@@ -3426,13 +3316,11 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
               pure (Just value)
   operand <- liftIO $ case operation of
     WorldObservationSource {} -> pure Nothing
-    WorldCellNameSource request operandRef _ -> readOperand request operandRef
     WorldCellSource question operandRef _ _ _ _ -> readOperand (worldCellPrepareOperand question) operandRef
   initialBase <- getSession
   initial <- liftIO $ case operation of
     WorldCellSource _ _ prefix _ _ _ -> restoreWorldCellPrefixHomes initialBase prefix
     WorldObservationSource {} -> pure initialBase
-    WorldCellNameSource {} -> pure initialBase
   priorInputs <- case operation of
     WorldCellSource _ _ (WorldCellPrefix _ homes _ _ _ _ _ _) _ _ _ -> pure (prefixHydratedInputs homes)
     _ -> pure emptyHydratedInterfaceClosure
@@ -3475,7 +3363,6 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   prefixImports <- liftIO $ case operation of
     WorldCellSource _ _ prefix _ _ _ -> worldCellPrefixLexicalOwners current prefix
     WorldObservationSource {} -> pure (WorldPrefixLexicalOwners Map.empty)
-    WorldCellNameSource {} -> pure (WorldPrefixLexicalOwners Map.empty)
   setSession current
   importBasis <- qualifyWorldImportSources accumulated Nothing
     (WorldImportBasis (stageImportTypeInputs pendingImports)
@@ -3502,12 +3389,11 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   let privateDependencies = case operation of
         WorldCellSource _ _ (WorldCellPrefix _ _ _ previous _ _ _ _) _ _ _ -> previous
         WorldObservationSource {} -> Nothing
-        WorldCellNameSource {} -> Nothing
-  dependencies <- liftIO (beginHeldWorldDependencyAttempt universe world privateDependencies)
+  dependencies <- liftIO (beginHeldWorldDependencyAttempt timing universe world privateDependencies)
   identity <- liftIO newTimingRequestIdentity
   start <- monotonicTime
   resources <- beginResourceTiming timing
-  let cycle = worldDependencyCycle dependencies universe attempt
+  let cycle = worldDependencyCycle timing dependencies universe attempt
       discoveryNames = Map.keysSet materializedNames `Set.intersection` Set.map mkModuleName sourceHints
       withAliases = variant
         { pvCompilerProducer=producer,pvWorldOnly=True,pvWorldSourceLocations=paths
@@ -3518,7 +3404,6 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
             ++ case operation of
               WorldCellSource _ _ prefix _ _ _ -> map ms_mod_name (worldCellPrefixOriginalSummaries prefix)
               WorldObservationSource {} -> []
-              WorldCellNameSource {} -> []
         , pvWorldOriginalBindings=Map.empty
         , pvWorldCompletedDependencies=case (privateDependencies,dependencies) of
             (Just (WorldPrivateCompletion previous _ sources outputs jsonOrigins),WorldDependencyAttempt _ _ policy _ versions canonicalRecovery _ _ _ _) ->
@@ -3543,15 +3428,11 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
             annotated <- if ms_mod_name summary /= target
               then pvTransformParsed variant (pvWorldSources variant) admitted target environment summary parsed
               else do
-                sourceOnlyImports <- case operation of
-                  WorldCellNameSource {} -> mapNativeModule (\(L location syntax) ->
-                    pure (L location syntax {hsmodDecls=[]})) parsed
-                  _ -> pure parsed
                 transformed <- case originalPurpose purpose of
                   -- The shared import-only recipe below owns this case for
                   -- both demand and final checking.
-                  OriginalDeclarationCompile -> pure sourceOnlyImports
-                  _ -> pvTransformParsed variant (pvWorldSources variant) admitted target environment summary sourceOnlyImports
+                  OriginalDeclarationCompile -> pure parsed
+                  _ -> pvTransformParsed variant (pvWorldSources variant) admitted target environment summary parsed
                 annotations <- requireNative
                 annotateNativeModule annotations transformed
             if ms_mod_name summary /= target then pure annotated else do
@@ -3578,7 +3459,6 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                   _ -> liftIO (throwIO WorldCellCorrupt)
                 liftIO (restoreWorldCellPrefixFor directory observation importBasis summary environment {hsc_mod_graph=graph} prefix)
               WorldObservationSource {} -> pure environment {hsc_mod_graph=graph}
-              WorldCellNameSource {} -> pure environment {hsc_mod_graph=graph}
             ready <- liftIO $ do
               imported <- restoreWorldImportBasis directory observation importHydrated operandImports importBasis prefixEnvironment
               restoreWorldCellOperandFor directory observation operandProjection imported
@@ -3648,20 +3528,6 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
             , worldCellHydratedInterfaces=selectedInterfaces,worldCellSelectedInterfaces=selectedPhase
             , worldCellSelectedTypeInterfaces=selectedTypes,worldCellDependencyBasis=frozenDependencies }
           pending original) Nothing)
-    WorldCellNameSource {} -> do
-      checked <- runStage CheckedEnvironment
-      let visible = Set.fromList [occNameString occurrence
-            | entry <- globalRdrEnvElts (crTargetRdrEnv checked)
-            , Unqual occurrence <- greRdrNames entry]
-          scope = WorldCellNameScope (Set.unions
-            [visible,Map.keysSet (worldInputsBindings facts),Set.fromList (map operandAlias (maybe [] pure operand))])
-      (pending,_,WorldSourceSelection sourceSelection _ _ _ _,_) <- completeDependencies
-      pure (PendingWorldCellNameScope scope pending
-        (fmap (\evidence -> WorldCellPlanInputs
-          (dependencyCacheSafe evidence && dependencySelectionComplete evidence)
-          (map captureSourceResolutionObservation
-            (evidence : map selectedOriginalEvidence (maybe [] pure sourceSelection))))
-          (crInputEvidence checked)))
     WorldObservationSource requireActive (WorldObservationStage _ query _ _ _ _ _ _ _) -> do
       checked <- runStage CheckedEnvironment
       unless (Map.member "__tidepool_inspection_row" (crInspectionProbes checked))
@@ -3690,9 +3556,9 @@ observationInspection query = case query of
 
 -- The admission owner is the sole rendered-stage producer. Descriptive
 -- getters cannot replace the source, plan or purpose consumed at compilation.
-renderHeldWorldCellStage :: DynFlags -> WorldCellNameScope -> WorldCellPrepareRequest -> CellSourcePlan
+renderHeldWorldCellStage :: DynFlags -> WorldCellPrepareRequest -> CellSourcePlan
   -> [HeldWorldCellItem] -> Int -> IO HeldWorldCellStage
-renderHeldWorldCellStage flags (WorldCellNameScope unavailable) question plan items offset = do
+renderHeldWorldCellStage flags question plan items offset = do
   let recipe = worldCellPrepareRecipe question
       directory = worldCellPrepareDirectory question </> "stage-" ++ show offset
       reservation = hexBytes (worldCellPrepareAdmission question)
@@ -3725,11 +3591,11 @@ renderHeldWorldCellStage flags (WorldCellNameScope unavailable) question plan it
                 PlannedExpression value name -> [(value,Just name)]
                 _ -> []]
       unless (length valueSlots == length slots) (throwIO WorldCellCorrupt)
-      initial <- either fail pure (prepareTypedSegmentSourceAvoiding unavailable checking plan reservation valueSlots)
+      initial <- either fail pure (prepareTypedSegmentSource checking plan reservation valueSlots)
       let owner = generatedScaffoldModuleName ["held-world-cell-v1",worldCellPrepareIdentity question
             ,hexBytes (SHA256.hash (worldCellPreparePlan question)),reservation,preparedTypedSegmentSource initial]
       named <- either fail pure (replaceTemplateModuleHeader ("module " ++ owner ++ " where") checking)
-      source <- either fail pure (prepareTypedSegmentSourceAvoiding unavailable named plan reservation valueSlots)
+      source <- either fail pure (prepareTypedSegmentSource named plan reservation valueSlots)
       unless (preparedTypedSegmentPlan source == preparedTypedSegmentPlan initial) (throwIO WorldCellCorrupt)
       let protected = preparedTypedSegmentTemplate source
           path = directory </> owner ++ ".hs"
@@ -4961,7 +4827,6 @@ afterLoadPhaseEnvironment plan admitted authority = case pepRegime plan of
         (selected,support) <- liftIO (restoreWorldCellPrefixForPhase (wmpViews world) (wmpObservation world) (wmpImportBasis world) summary prefix sourceAuthority)
         pure (selected,[support])
       WorldObservationSource {} -> pure (sourceAuthority,[])
-      WorldCellNameSource {} -> pure (sourceAuthority,[])
     (importAuthority,importSupport) <- liftIO (restoreWorldImportBasisForPhase (wmpViews world) (wmpObservation world)
       (wmpImportHydrated world) (wmpOperandImports world) (wmpImportBasis world) prefixAuthority)
     (operandAuthority,operandSupport) <- liftIO (restoreWorldCellOperandForPhase
@@ -5201,7 +5066,6 @@ beforeWorldModulePhase plan admitted authority summary = do
         (restoreWorldCellPrefixForPhase (wmpViews plan) (wmpObservation plan) (wmpImportBasis plan) summary prefix authority)
       pure (selected,[support])
     WorldObservationSource {} -> pure (authority,[])
-    WorldCellNameSource {} -> pure (authority,[])
   (importAuthority,importSupport) <- liftIO (restoreWorldImportBasisForPhase (wmpViews plan) (wmpObservation plan)
     (wmpImportHydrated plan) (wmpOperandImports plan) (wmpImportBasis plan) prefixAuthority)
   (operandAuthority,operandSupport) <- liftIO (restoreWorldCellOperandForPhase
@@ -5229,10 +5093,7 @@ resolveWorldModuleInputs plan authority support admitted = do
         WorldCellSource {} -> Nothing
         WorldObservationSource _ (WorldObservationStage scaffold _ _ _ _ _ _ _ _) ->
           (\signature -> (1,signature)) <$> worldObservationInputType scaffold
-        WorldCellNameSource {} -> Nothing
-      requestTypes = case operation of
-        WorldCellNameSource {} -> Nothing
-        _ -> worldLexicalObservation (worldInputsLexicalSurface facts) >>= worldObservationRequestTypes
+      requestTypes = worldLexicalObservation (worldInputsLexicalSurface facts) >>= worldObservationRequestTypes
   annotations <- resolveNativeAnnotations environment requestTypes inputAnnotation
   writeIORef nativeRef (Just annotations)
   existing <- readIORef acquiredRef
@@ -5243,38 +5104,29 @@ resolveWorldModuleInputs plan authority support admitted = do
         (hydratedExactInputs (awtiHydratedInterfaces previous))
       advanced <- advancePhaseHomeAuthority authority selected
       pure (advanced,previous {awtiHydratedInterfaces=selected})
-    Nothing -> case operation of
-      WorldCellNameSource {} -> do
-        empty <- either throwIO pure (capturedInterfaceInputs [])
-        selected <- hydrateInterfaceInputsForPhase authority empty
-        advanced <- advancePhaseHomeAuthority authority selected
-        pure (advanced,AcquiredWorldTargetInputs
-          {awtiBindings=[],awtiConsumer=0,awtiTypeInputs=[],awtiHydratedInterfaces=selected,awtiCaptures=[]})
-      _ -> do
-        baseScope <- case operation of
-          WorldCellSource _ _ (WorldCellPrefix _ _ _ _ _ scope _ _) _ _ _ -> pure scope
-          WorldObservationSource _ (WorldObservationStage _ _ _ _ _ _ _ _ scope) -> pure scope
-          WorldCellNameSource {} -> throwIO CheckedPurposeMismatch
-        demandScope <- case operandProjection of
-          Just projection@(WorldCellOperandProjection value _ _ name) -> either (const (throwIO WorldCellCorrupt)) pure $
-            associateSegmentDemandName name (operandAlias value) (WorldOperandBinding projection) baseScope
-          Nothing -> pure baseScope
-        emitCount timing "world.cell.demand_resolutions" 1
-        let available = environment
-        annotatedDemand <- annotateModuleDemand annotations parsedDemand
-        refinedDemand <- case matched of
-          MatchedImportDriver (ScopedImportAdmission (GeneratedImportCapture whole) _ _) driver _ _ -> do
-            declared <- refineDeclarationImports available
-              (unannotatedModule (beginImportRefinement driver))
-            projectRefinedDemandImports whole driver (nativeImportSyntax declared) annotatedDemand
-          _ -> throwIO WorldCellCorrupt
-        (quoteAdmissions,quoteCaptures) <- quoteInputs admitted
-        (selectedAuthority,acquired) <- acquireWorldCellInputs (wmpInputOwner plan) facts accumulated path
-          offset sourceOwners authority quoteAdmissions quoteCaptures demandScope refinedDemand (case operation of
-            WorldCellSource {} -> WorldCellInputDemand
-            WorldObservationSource {} -> WorldObservationInputDemand
-            WorldCellNameSource {} -> WorldObservationInputDemand)
-        pure (selectedAuthority,acquired)
+    Nothing -> do
+      baseScope <- case operation of
+        WorldCellSource _ _ (WorldCellPrefix _ _ _ _ _ scope _ _) _ _ _ -> pure scope
+        WorldObservationSource _ (WorldObservationStage _ _ _ _ _ _ _ _ scope) -> pure scope
+      demandScope <- case operandProjection of
+        Just projection@(WorldCellOperandProjection value _ _ name) -> either (const (throwIO WorldCellCorrupt)) pure $
+          associateSegmentDemandName name (operandAlias value) (WorldOperandBinding projection) baseScope
+        Nothing -> pure baseScope
+      emitCount timing "world.cell.demand_resolutions" 1
+      let available = environment
+      annotatedDemand <- annotateModuleDemand annotations parsedDemand
+      refinedDemand <- case matched of
+        MatchedImportDriver (ScopedImportAdmission (GeneratedImportCapture whole) _ _) driver _ _ -> do
+          declared <- refineDeclarationImports available
+            (unannotatedModule (beginImportRefinement driver))
+          projectRefinedDemandImports whole driver (nativeImportSyntax declared) annotatedDemand
+        _ -> throwIO WorldCellCorrupt
+      (quoteAdmissions,quoteCaptures) <- quoteInputs admitted
+      (selectedAuthority,acquired) <- acquireWorldCellInputs (wmpInputOwner plan) facts accumulated path
+        offset sourceOwners authority quoteAdmissions quoteCaptures demandScope refinedDemand (case operation of
+          WorldCellSource {} -> WorldCellInputDemand
+          WorldObservationSource {} -> WorldObservationInputDemand)
+      pure (selectedAuthority,acquired)
   let selected = awtiHydratedInterfaces acquired
       artifacts = nub [worldDemandArtifact binding | (_,binding) <- awtiBindings acquired]
   installed <- installLexicalInterfaces (wmpViews plan) selected
@@ -6357,9 +6209,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     -- before any shared package interface is demanded. Package unfoldings and
     -- home type identities remain available without an EPS flush.
     previous <- getSession
-    physicalGraph <- withWorldModulePreprocessing (checksPublicModule selection || pvWorldOnly variant) path $
+    physicalGraph <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ withWorldModulePreprocessing (checksPublicModule selection || pvWorldOnly variant) path $
       depanalSourceModules (pvDownsweepExcludes variant)
-    modGraphDownsweep <- stabilizeWorldSourceLocations (pvWorldSourceLocations variant) physicalGraph
+    modGraphDownsweep <- timeDetailPhase timing "ghc_setup" "source_locations" $ stabilizeWorldSourceLocations (pvWorldSourceLocations variant) physicalGraph
     targetOwner <- liftIO (targetModuleFor modGraphDownsweep path)
     targetSummary <- case [summary | ModuleNode _ summary <- mgModSummaries' modGraphDownsweep
         , ms_mod summary == targetOwner, ms_hsc_src summary == HsSrcFile] of
@@ -6368,7 +6220,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     when (checksPublicModule selection || pvWorldOnly variant) $ liftIO $
       requireWorldHeaderPolicy WorldDownsweepGraph (ms_hspp_file targetSummary)
         (hsc_dflags previous) (ms_hspp_opts targetSummary)
-    driverTarget <- parseModule (targetSummary {ms_hspp_opts=canonicalizeDFlags (ms_hspp_opts targetSummary)})
+    driverTarget <- timeDetailPhase timing "ghc_setup" "target_parse" $ parseModule (targetSummary {ms_hspp_opts=canonicalizeDFlags (ms_hspp_opts targetSummary)})
     discoveryEnvironment <- getSession
     policyTarget <- if pvWorldOnly variant && isJust capturedTarget
       then pure (Just targetOwner)
@@ -6381,10 +6233,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         | otherwise -> liftIO (throwIO WorldCellCorrupt)
       (Nothing,_,_) -> pure Nothing
       _ -> liftIO (throwIO WorldCellCorrupt)
-    modGraphRaw <- if checksPublicModule selection || pvWorldOnly variant
+    modGraphRaw <- timeDetailPhase timing "ghc_setup" "graph_policy" $ if checksPublicModule selection || pvWorldOnly variant
       then admitWorldQuoteFreeModuleGraph timing targetQuoteProof (Just driverTarget) modGraphDownsweep
       else elideUnusedQuasiQuoteCodegen timing driverTarget modGraphDownsweep
-    completedWorldSources <- forM (pvWorldSources variant) $ \inputs -> withHeldWorldSourceRefusal $ do
+    completedWorldSources <- timeDetailPhase timing "ghc_setup" "world_import_basis" $ forM (pvWorldSources variant) $ \inputs -> withHeldWorldSourceRefusal $ do
       (completed,hydrated) <- completeWorldImportBasis (wsibAccumulated inputs) (wsibOwner inputs)
         discoveryEnvironment (wsibFacts inputs) (wsibDeclaration inputs) (wsibIntents inputs)
         (wsibDemand inputs) (wsibImports inputs) (wsibHydratedImports inputs) modGraphRaw
@@ -6392,7 +6244,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       pure inputs {wsibImports=completed,wsibHydratedImports=hydrated}
     let completedVariant = variant {pvWorldSources=completedWorldSources}
     importEnvironment <- getSession
-    sourceObservation <- liftIO $ case completedWorldSources of
+    sourceObservation <- timeDetailPhase timing "ghc_setup" "source_observation" $ liftIO $ case completedWorldSources of
       Nothing -> observeSourceGraph importEnvironment modGraphRaw
       Just inputs -> observeCompletedWorldSourceGraph (wsibImports inputs) importEnvironment modGraphRaw
     importContext <- case (pvExactScope completedVariant,pvWorldSources completedVariant) of
@@ -6406,7 +6258,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           (Nothing,Nothing) -> pure OrdinaryImportContext
           _ -> liftIO (throwIO CheckedPurposeMismatch)
     scopedImports <- scopedImportAdmission completedVariant requestIdentity incarnation targetOwner targetSummary importContext
-    matchedImports0 <- liftIO (matchImportAdmission scopedImports driverTarget importEnvironment)
+    matchedImports0 <- timeDetailPhase timing "ghc_setup" "import_matching" $ liftIO (matchImportAdmission scopedImports driverTarget importEnvironment)
     when (checksPublicModule selection || pvWorldOnly completedVariant) $
       forM_ [summary | ModuleNode _ summary <- mgModSummaries' modGraphRaw] $ \summary -> liftIO $ do
         requireWorldHeaderPolicy WorldDownsweepGraph (ms_hspp_file summary) (hsc_dflags previous) (ms_hspp_opts summary)
@@ -6768,14 +6620,14 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     let sourceOrder = [summary
           | ModuleNode _ summary <- flattenSCCs (topSortModuleGraph True modGraphRaw Nothing)
           , ms_hsc_src summary == HsSrcFile]
-    worldSources <- forM (pvWorldSources completedVariant) $ \(WorldSourceInputBasis {wsibOwner=owner,wsibFacts=facts,wsibAccumulated=privateInputs,wsibImports=imports,wsibPrefix=prefixImports}) -> do
+    worldSources <- timeDetailPhase timing "ghc_setup" "world_source_selection" $ forM (pvWorldSources completedVariant) $ \(WorldSourceInputBasis {wsibOwner=owner,wsibFacts=facts,wsibAccumulated=privateInputs,wsibImports=imports,wsibPrefix=prefixImports}) -> do
       when (isJust (pvExactScope completedVariant)) (liftIO (throwIO WorldCellCorrupt))
       selected <- withHeldWorldSourceRefusal $ do
         let SourceGraphObservation completedSourceGraph _ = sourceObservation
         captureHeldWorldSourceSelection owner facts privateInputs imports prefixImports
           (matchedImportDriver matchedImports0) completedSourceGraph
       pure selected
-    sourceSelection <- case pvExactScope completedVariant of
+    sourceSelection <- timeDetailPhase timing "ghc_setup" "exact_source_selection" $ case pvExactScope completedVariant of
       Nothing -> pure Nothing
       Just scope -> withSourceSelectionRefusal
         (selectCurrentSourceOriginals scope
@@ -6933,7 +6785,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           ++ [mkModuleName (exactModule iface)
              | scope <- maybe [] pure (pvExactScope completedVariant)
              , iface <- scopeValueInterfaces scope])
-    normalCandidates <- case candidateManifest of
+    normalCandidates <- timeDetailPhase timing "ghc_setup" "candidate_admission" $ case candidateManifest of
       Nothing -> pure Map.empty
       Just manifest -> certifyModuleCandidates interfaceViews requestIdentity (forkExactContextWithPackageFacts packageFinder)
         (compilerProducerFor completedVariant) selectedExact
@@ -6979,7 +6831,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     -- One dependency-order decision combines current admitted originals with
     -- source memo validation. An offered name or a previous HPT entry cannot
     -- substitute for this cycle's accepted candidate proof.
-    validatedMemo <- do
+    validatedMemo <- timeDetailPhase timing "ghc_setup" "memo_validation_hpt_restore" $ do
         retainedEntries <- fmap catMaybes $ forM sourceOrder $ \summary ->
           case Map.lookup (ms_mod_name summary) normalCandidates of
             Just _ -> recordValidity summary True >> pure Nothing
@@ -7045,7 +6897,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       when reusable $ do
         reuseEvent FinalizedCore ReuseHit Matched summary
         reuseEvent Interface ReuseHit Matched summary
-    liftIO $ do
+    timeDetailPhase timing "ghc_setup" "recovery_activation" $ liftIO $ do
       selectedVersions <- readIORef selectedVersionsRef
       recovery <- cycleActivateRecovery cycleState (Map.restrictKeys selectedVersions (Map.keysSet validatedMemo))
       writeIORef completionRecoveryRef (Just recovery)
@@ -7067,6 +6919,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           , not (gopt Opt_ForceRecomp original) = summary
               {ms_hspp_opts=gopt_unset (ms_hspp_opts summary) Opt_ForceRecomp}
           | otherwise = summary
+    interpreterResources <- beginResourceTiming timing
     beforeEpoch <- liftIO (compilerInterpreterEpoch <$> readIORef interpreterState)
     liftIO markInterpreterMutation
     getSession >>= liftIO . activateCompilerInterpreter interpreterState selectedExecutables recompiledOwners
@@ -7078,7 +6931,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       setSession (hscUpdateHPT (\table -> foldr
         (\home homes -> addToHpt homes (moduleName (mi_module (hm_iface home))) (withoutBytecode home))
         emptyHomePackageTable (eltsHpt table)) current)
-    do
+    endResourceTiming interpreterResources "ghc_setup" "interpreter_activation"
+    timeDetailPhase timing "ghc_setup" "memo_executable_hpt_restore" $ do
       let cache = cycleInterfaceCache cycleState
       selectedVersions <- liftIO (readIORef selectedVersionsRef)
       forM_ sourceOrder $ \summary -> forM_ (Map.lookup (ms_mod summary) validatedMemo) $ \entry -> do
@@ -7159,10 +7013,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         emitMemoCycleGraph memoTrace requestIdentity (moduleNameString name) (show kind)
           selectedPath resolvedPath fingerprint directDeps digestHex selection
     let bodyTier = nativeBodyTier (pvPurpose completedVariant)
-    -- 'ghc_setup' phase (TIDEPOOL_TIMING): 'guessTarget'/'setTargets' + this
-    -- 'depanal' call, nothing else. Finite and daemon cycles both start after
-    -- the shared compiler bootstrap.
-    -- This phase is flat and non-overlapping with 'ghc_load'.
+    -- Setup includes target/source admission, graph and dependency selection,
+    -- memo validation, recovery cache selection and executable HPT restoration.
+    -- Child resource rows attribute work where it is consumed; lazy compiler
+    -- facts are not forced for measurement. This flat phase ends before load'.
     setupT1 <- monotonicTime
     endResourceTiming setupResources "compile" "ghc_setup"
     liftIO (emitPhase timing "ghc_setup" (elapsedMs sessionT0 setupT1))
@@ -8805,10 +8659,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               unless valid $ liftIO $ ioError $ userError
                 "accepted metadata candidate changed before checked receipt"
               exactCompilation <- liftIO completeActualImports
-              let planObservation = case pepRegime plan of
-                    WorldPhaseEnvironment WorldPhasePlan {wmpOperation=WorldCellNameSource {}} -> Map.null acceptedCandidates
-                    _ -> False
-              evidence <- if isJust exactCompilation || planObservation then do
+              evidence <- if isJust exactCompilation then do
                 captured <- liftIO (captureDependencySources sourceCaptureGraph)
                 checkedFacts <- liftIO (readIORef checkedFactsRef)
                 Just <$> liftIO (dependencyEvidenceFor env captured freshGraph checkedFacts)
@@ -8823,7 +8674,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     , crResultType = foldr (<|>) Nothing [capturedBindingType name tcg | name <- pepResultBinders plan]
                     , crCheckedBinderPins = capturedCellBinderPins (finalResultEnvironment env) tcg
                     , crWarnings = map snd warnings
-                    , crInputEvidence = if planObservation then evidence else Nothing
                     }
               facts <- liftIO (readIORef checkedFactsRef)
               pure (result,facts)
@@ -9663,7 +9513,7 @@ heldWorldCellQuestion :: HeldWorldCellAdmission -> WorldCellPrepareRequest
 heldWorldCellQuestion (HeldWorldCellAdmission _ _ question _ _ _ _ _) = question
 
 heldWorldCellPlan :: HeldWorldCellAdmission -> CellSourcePlan
-heldWorldCellPlan (HeldWorldCellAdmission _ _ _ (HeldWorldCellPlan plan _ _) _ _ _ _) = plan
+heldWorldCellPlan (HeldWorldCellAdmission _ _ _ (HeldWorldCellPlan plan _) _ _ _ _) = plan
 
 heldWorldCellSlots :: HeldWorldCellAdmission -> [(Word64,PlannedCellSlot)]
 heldWorldCellSlots = worldCellPrepareSlots . heldWorldCellQuestion
@@ -10280,7 +10130,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                               WorldScopedQuery operand -> handleWorldObservationFailure operand (worldInputsIdentityBytes current)
                                 (runWorldObservation requireQueryActive producer selected baseEnv timing interpreterAttempt world grant executor operand)) session
                     _ -> pure (encodeUnavailableWorldQuery question)
-                planWorldCell expected grant executor question = runGuarded $ do
+                planWorldCell expected _grant executor question = runGuarded $ do
                   requireCompilerExecutorOpen executor
                   -- The request retains only a scope-issued small binding. Read
                   -- the held payload after the actual phase/executor checks.
@@ -10290,11 +10140,8 @@ withResidentCompilerScopes baseIncludes useRequests = do
                       | worldInputsIdentity facts == identity && issued == reference
                         && worldCellPlanIdentity question == identity
                         && worldCellPlanRealization question == worldRealizationText reference -> do
-                          selected <- readIORef universe
-                          operand <- newIORef Nothing
-                          bracket (reflectGhc getSession session) (\original -> reflectGhc (setSession original) session) $ \_ ->
-                            reflectGhc (runHeldWorldCellPlanning producer selected baseEnv timing interpreterAttempt
-                              world grant executor operand (IssueWorldCellPlan question)) session
+                          reflectGhc (runHeldWorldCellPlanning baseEnv timing world executor
+                            (IssueWorldCellPlan question)) session
                     _ -> throwIO WorldCellUnavailable
                 validateWorldCell grant executor question = runGuarded $ do
                   requireCompilerExecutorOpen executor
@@ -10305,39 +10152,16 @@ withResidentCompilerScopes baseIncludes useRequests = do
                         && worldCellPrepareRealization question == worldRealizationText issued -> do
                           selected <- readIORef universe
                           operand <- newIORef Nothing
-                          let HeldCompilerWorld _ _ _ preparedRef = world
-                          WorldPreparedModules _ _ _ _ retainedPlan <- readIORef preparedRef
-                          admitted <- case retainedPlan of
-                            Just (RetainedWorldCellPlan bytes plan inputs)
-                              | bytes == worldCellPreparePlan question -> do
-                                  emitCount timing "world.cell.plan_retained_checks" 1
-                                  case validateHeldWorldCell facts issued question plan of
-                                    Left refusal -> pure (Left refusal)
-                                    Right checked -> do
-                                      fresh <- timeDetailPhase timing "world_cell" "plan_revalidate"
-                                        (revalidateWorldCellPlanInputs inputs)
-                                      if not fresh then do
-                                        clearWorldCellPlan world
-                                        emitCount timing "world.cell.plan_reuse_refused" 1
-                                        pure (Left WorldCellUnavailable)
-                                      else do
-                                        captured <- timeDetailPhase timing "world_cell" "plan_operand_capture" $
-                                          forM (worldCellPrepareOperand question) $ \(WorldCellOperandRequest descriptor sha) ->
-                                            readWorldCellOperandWithOwner (universeOriginalInputs selected) baseEnv facts descriptor sha
-                                              `catch` translateHeldWorldInputFailure descriptor
-                                        writeIORef operand captured
-                                        requireCompilerExecutorOpen executor
-                                        clearWorldCellPlan world
-                                        emitCount timing "world.cell.plan_reused" 1
-                                        pure (Right checked)
-                            _ -> do
-                              emitCount timing "world.cell.plan_recomputed" 1
-                              bracket (reflectGhc getSession session) (\original -> reflectGhc (setSession original) session) $ \_ ->
-                                reflectGhc (runHeldWorldCellPlanning producer selected baseEnv timing interpreterAttempt
-                                  world grant executor operand (CheckWorldCellPlan question)) session
+                          admitted <- reflectGhc (runHeldWorldCellPlanning baseEnv timing world executor
+                            (CheckWorldCellPlan question)) session
                           case admitted of
                             Left refusal -> pure (Left refusal)
                             Right plan -> do
+                              captured <- forM (worldCellPrepareOperand question) $ \(WorldCellOperandRequest descriptor sha) ->
+                                readWorldCellOperandWithOwner (universeOriginalInputs selected) baseEnv facts descriptor sha
+                                  `catch` translateHeldWorldInputFailure descriptor
+                              writeIORef operand captured
+                              requireCompilerExecutorOpen executor
                               world <- readIORef heldWorld >>= maybe (throwIO WorldCellUnavailable) pure
                               selected <- readIORef universe
                               basis <- heldWorldDemandScope selected timing world
@@ -10346,7 +10170,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                               pure (Right (HeldWorldCellAdmission phase
                                 (HeldWorldQueryBinding (worldInputsIdentity facts) issued) question plan grant executor prefix operand))
                     _ -> pure (Left WorldCellUnavailable)
-                prepareWorldCellStage (HeldWorldCellAdmission issuingPhase expected question (HeldWorldCellPlan plan names _) _ executor prefixRef _) = runGuarded $ do
+                prepareWorldCellStage (HeldWorldCellAdmission issuingPhase expected question (HeldWorldCellPlan plan _) _ executor prefixRef _) = runGuarded $ do
                   unless (issuingPhase == phase) (throwIO CheckedPurposeMismatch)
                   requireCompilerExecutorOpen executor
                   held <- readIORef heldWorld
@@ -10376,7 +10200,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                                   selected = case state of WorldStageRetry retry -> retry; _ -> base
                               unless (length slots == count && length authored == count)
                                 (throwIO WorldCellCorrupt)
-                              stage <- renderHeldWorldCellStage parserFlags names question selected items offset
+                              stage <- renderHeldWorldCellStage parserFlags question selected items offset
                               writeIORef prefixRef (WorldCellPrefix cursor homes graph dependencies inventories scope inherited (WorldStageRendered stage))
                               pure (Just stage)
                     _ -> throwIO WorldCellUnavailable
@@ -10598,8 +10422,8 @@ withScopedExactInterfaceTransaction compiler includes use =
   use (exactInterfaceOperations (scopedRunGhc compiler) includes)
 
 selectCompilerRecoveryCaches
-  :: HscEnv -> RecoveryContext -> [(Module,RecoveryContext)] -> IO CompilerRecoveryCaches
-selectCompilerRecoveryCaches env packages selected = do
+  :: Bool -> HscEnv -> RecoveryContext -> [(Module,RecoveryContext)] -> IO CompilerRecoveryCaches
+selectCompilerRecoveryCaches timing env packages selected = timeDetailPhase timing "compile" "recovery_cache_selection" $ do
   let grouped = Map.fromListWith combine
         [(recoveryContextIdentity context,(context,Set.singleton owner)) | (owner,context) <- selected]
       combine (context,owners) (_,more) = (context,Set.union owners more)
@@ -10607,17 +10431,19 @@ selectCompilerRecoveryCaches env packages selected = do
       packageCaches = recoveryContextCaches packages
       packageOwner owner = not (isHomeUnit (hsc_home_unit env) (moduleUnit owner))
   homes <- CompilerRecoveryCaches
-    <$> selectFatIfaceCaches [(compilerFatIface caches,owners) | (caches,owners) <- contexts]
-    <*> selectOwnerInterfaceCaches [(compilerOwnerIface caches,owners) | (caches,owners) <- contexts]
-    <*> selectPreparedBodyCaches [(compilerPreparedBodies caches,owners) | (caches,owners) <- contexts]
-    <*> selectOriginalProjectionCaches [(compilerOriginalProjections caches,owners) | (caches,owners) <- contexts]
+    <$> timeDetailPhase timing "recovery_cache_selection" "home_fat_interfaces" (selectFatIfaceCaches [(compilerFatIface caches,owners) | (caches,owners) <- contexts])
+    <*> timeDetailPhase timing "recovery_cache_selection" "home_owner_interfaces" (selectOwnerInterfaceCaches [(compilerOwnerIface caches,owners) | (caches,owners) <- contexts])
+    <*> timeDetailPhase timing "recovery_cache_selection" "home_prepared_bodies" (selectPreparedBodyCaches [(compilerPreparedBodies caches,owners) | (caches,owners) <- contexts])
+    <*> timeDetailPhase timing "recovery_cache_selection" "home_original_projections" (selectOriginalProjectionCaches [(compilerOriginalProjections caches,owners) | (caches,owners) <- contexts])
+  emitCount timing "recovery_cache_selection.home_owners" (fromIntegral (length selected))
+  emitCount timing "recovery_cache_selection.contexts" (fromIntegral (Map.size grouped))
   -- The fixed package universe is scanned once, after direct home-owner
   -- selection; historical request maps are never scanned per selected module.
   CompilerRecoveryCaches
-    <$> mergeFatIfaceCaches [(compilerFatIface homes,const True),(compilerFatIface packageCaches,packageOwner)]
-    <*> mergeOwnerInterfaceCaches [(compilerOwnerIface homes,const True),(compilerOwnerIface packageCaches,packageOwner)]
-    <*> mergePreparedBodyCaches [(compilerPreparedBodies homes,const True),(compilerPreparedBodies packageCaches,packageOwner)]
-    <*> mergeOriginalProjectionCaches [(compilerOriginalProjections homes,const True),(compilerOriginalProjections packageCaches,packageOwner)]
+    <$> timeDetailPhase timing "recovery_cache_selection" "merge_fat_interfaces" (mergeFatIfaceCaches [(compilerFatIface homes,const True),(compilerFatIface packageCaches,packageOwner)])
+    <*> timeDetailPhase timing "recovery_cache_selection" "merge_owner_interfaces" (mergeOwnerInterfaceCaches [(compilerOwnerIface homes,const True),(compilerOwnerIface packageCaches,packageOwner)])
+    <*> timeDetailPhase timing "recovery_cache_selection" "merge_prepared_bodies" (mergePreparedBodyCaches [(compilerPreparedBodies homes,const True),(compilerPreparedBodies packageCaches,packageOwner)])
+    <*> timeDetailPhase timing "recovery_cache_selection" "merge_original_projections" (mergeOriginalProjectionCaches [(compilerOriginalProjections homes,const True),(compilerOriginalProjections packageCaches,packageOwner)])
 
 sourceReuseAdmitted :: PipelineVariant -> Maybe SessionScope -> Bool
 sourceReuseAdmitted variant session = case pvExactScope variant of
@@ -10678,7 +10504,7 @@ residentCompileOne guard producer selection retained universeRef active interpre
         -- The graph has selected exactly one immutable version of each owner.
         -- Package facts have the fixed universe identity; home facts are copied
         -- only from the matching version's own completed recovery context.
-        caches <- selectCompilerRecoveryCaches baseEnv (universeRecovery universe)
+        caches <- selectCompilerRecoveryCaches timing baseEnv (universeRecovery universe)
           ([(owner,completedOriginalRecovery node) | (owner,node) <- Map.toList originalNodes]
            ++ [(owner,completedModuleRecovery node) | (owner,node) <- Map.toList sourceNodes])
         writeIORef recoveryRef caches
