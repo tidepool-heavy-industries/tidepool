@@ -5347,23 +5347,68 @@ validationTimingControl = do
             (pure [("scope_count",1),("input_count",2),("observed_file_count",3),("observed_bytes",17)]) action)
     (accepted,acceptedLog) <- run (pure (Right ()))
     (refused,refusedLog) <- run (pure (Left "controlled refusal"))
+    let primary = InterfaceInputMissing ("main", "ValidationTimingPrimary")
     (thrown,exceptionLog) <- captureDiagnostics
       (try (withValidationTiming True "exact_scope" "checked_receipt_publication"
-        (pure []) (throwIO ThreadKilled)) :: IO (Either AsyncException (Either String ())))
+        (pure []) (throwIO primary)) :: IO (Either InterfaceInputFailure (Either String ())))
     unless (accepted == Right () && refused == Left "controlled refusal"
-        && thrown == Left ThreadKilled)
+        && thrown == Left primary)
       (fail "validation timing changed a validation result or swallowed its exception")
-    forM_ [Right (),Left "controlled refusal"] $ \expected -> do
-      (observed,_) <- captureDiagnostics
-        (withValidationTiming True "exact_scope" "checked_receipt_publication"
-          (ioError (userError "optional count observation failed")) (pure expected))
-      unless (observed == expected)
-        (fail "optional count observation failure changed the validation result")
-    (cancelledCounts,_) <- captureDiagnostics
-      (try (withValidationTiming True "exact_scope" "checked_receipt_publication"
-        (throwIO ThreadKilled) (pure (Right ()))) :: IO (Either AsyncException (Either String ())))
-    unless (cancelledCounts == Left ThreadKilled)
-      (fail "optional count observation swallowed cancellation after successful validation")
+    let cases :: [(IO (Either String ()), Either InterfaceInputFailure (Either String ()))]
+        cases = [(pure (Right ()),Right (Right ()))
+                ,(pure (Left "controlled refusal"),Right (Left "controlled refusal"))
+                ,(throwIO primary,Left primary)]
+        timed counts action = withValidationTiming True "exact_scope" "checked_receipt_publication" counts action
+    forM_ cases $ \(action,expected) -> do
+      countFired <- newIORef False
+      (observed,countLog) <- captureDiagnostics $ try $
+        timed (writeIORef countFired True >> ioError (userError "optional count observation failed")) action
+      countReached <- readIORef countFired
+      unless (observed == expected && countReached && "\"counts\":{}" `isInfixOf` countLog)
+        (fail "optional count observation failure changed the validation result or omitted its row")
+      -- Force a malformed optional count through the real formatter, after
+      -- the IO count action succeeds; neither phase can replace the body.
+      formatFired <- newIORef False
+      (formatted,formatLog) <- captureDiagnostics $ try $
+        timed (writeIORef formatFired True >> pure [("scope_count",error "optional count formatting failed")]) action
+      formatReached <- readIORef formatFired
+      unless (formatted == expected && formatReached && null formatLog)
+        (fail "validation row formatting replaced the action result")
+      writeFired <- newIORef False
+      (written,_) <- captureDiagnostics $ try $
+        withDiagnosticWriteFault "tidepool-validation " writeFired
+          (ioError (userError "optional validation row write failed")) $
+          timed (pure [("scope_count",1)]) action
+      writeReached <- readIORef writeFired
+      unless (written == expected && writeReached)
+        (fail "validation row write replaced the action result")
+      cancelledCountFired <- newIORef False
+      (cancelledCounts,_) <- captureDiagnostics
+        (try (timed (writeIORef cancelledCountFired True >> throwIO ThreadKilled) action)
+          :: IO (Either AsyncException (Either String ())))
+      cancelledCountReached <- readIORef cancelledCountFired
+      unless (cancelledCounts == Left ThreadKilled && cancelledCountReached)
+        (fail "optional count observation swallowed new cancellation")
+      cancelledWriteFired <- newIORef False
+      (cancelledWrite,_) <- captureDiagnostics
+        (try (withDiagnosticWriteFault "tidepool-validation " cancelledWriteFired
+          (throwIO ThreadKilled) (timed (pure [("scope_count",1)]) action))
+          :: IO (Either AsyncException (Either String ())))
+      cancelledWriteReached <- readIORef cancelledWriteFired
+      unless (cancelledWrite == Left ThreadKilled && cancelledWriteReached)
+        (fail "validation row write swallowed new cancellation")
+    cancelledCountFired <- newIORef False
+    cancelledWriteFired <- newIORef False
+    (cancelled,cancelledLog) <- captureDiagnostics
+      (try (withDiagnosticWriteFault "tidepool-validation " cancelledWriteFired
+        (ioError (userError "must not observe a cancelled validation")) $
+        timed (writeIORef cancelledCountFired True >> throwIO ThreadKilled) (throwIO ThreadKilled))
+        :: IO (Either AsyncException (Either String ())))
+    cancelledCountReached <- readIORef cancelledCountFired
+    cancelledWriteReached <- readIORef cancelledWriteFired
+    unless (cancelled == Left ThreadKilled && not cancelledCountReached
+        && not cancelledWriteReached && null cancelledLog)
+      (fail "retained validation cancellation performed optional observations")
     let rows logText = filter ("tidepool-validation " `isPrefixOf`) (lines logText)
         allRows = concatMap rows [acceptedLog,refusedLog,exceptionLog]
         has outcome row = ("\"outcome\":\"" ++ outcome ++ "\"") `isInfixOf` row

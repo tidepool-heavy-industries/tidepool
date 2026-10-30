@@ -41,7 +41,7 @@ module Tidepool.Timing
   ) where
 
 import Control.Monad.IO.Class (MonadIO, liftIO)
-import Control.Exception (SomeException, evaluate, try, throwIO)
+import Control.Exception (SomeException, SomeAsyncException, fromException, evaluate, try, throwIO)
 import Data.List (intercalate)
 import Data.IORef (IORef, newIORef, atomicModifyIORef')
 import Data.Word (Word32, Word64)
@@ -240,7 +240,8 @@ readSummaryTimingEnabled = do
 -- One bounded owner validation interval. The counts action runs after the work,
 -- so observation totals come from the same fresh map and never escape it.
 -- Work exceptions are recorded and rethrown unchanged, including cancellation.
--- Ordinary count failures omit optional counts; count cancellation escapes.
+-- Cancellation performs no further optional observations. Synchronous observation
+-- failures preserve the action result; a new observation cancellation escapes.
 withValidationTiming
   :: forall a. Bool -> String -> String -> IO [(String,Integer)]
   -> IO (Either String a) -> IO (Either String a)
@@ -252,40 +253,44 @@ withValidationTiming True owner reason counts action = do
   cpu0 <- getCPUTime
   rts0 <- readRtsStats
   result <- try action :: IO (Either SomeException (Either String a))
-  end <- getMonotonicTimeNSec
-  cpu1 <- getCPUTime
-  rts1 <- readRtsStats
-  measuredCounts <- trySynchronous counts
-  let outcome = case result of
-        Left _ -> "exception"
-        Right (Left _) -> "refused"
-        Right (Right _) -> "success"
-      countFields = case measuredCounts of
-        Right values -> [jsonString key ++ ":" ++ show value | (key,value) <- values
-          , key `elem` ["scope_count","input_count","observed_file_count","observed_bytes"
-            , "original_inputs.certificate.hits","original_inputs.certificate.misses"
-            , "original_inputs.packages.hits","original_inputs.packages.misses"
-            , "original_inputs.census.hits","original_inputs.census.misses"
-            , "original_inputs.graph.hits","original_inputs.graph.misses"]]
-        Left _ -> []
-      fixedFields =
-        [ "\"schema\":1"
-        , "\"invocation_id\":" ++ show invocation
-        , "\"worker_pid\":" ++ show pid
-        , "\"owner\":" ++ jsonString owner
-        , "\"reason\":" ++ jsonString reason
-        , "\"clock_domain\":\"ghc_monotonic_ns\""
-        , "\"start_ns\":" ++ show start
-        , "\"end_ns\":" ++ show end
-        , "\"wall_ns\":" ++ show (delta start end)
-        , "\"cpu_ns\":" ++ show ((cpu1 - cpu0) `div` 1000)
-        , "\"outcome\":" ++ jsonString outcome
-        , "\"counts\":{" ++ intercalate "," countFields ++ "}"
-        ] ++ validationRtsFields rts0 rts1
-      row = "tidepool-validation {" ++ intercalate "," fixedFields ++ "}"
-  _ <- evaluate (length row)
-  hPutStrLn stderr row
-  either throwIO pure result
+  case result of
+    Left failure | Just (_ :: SomeAsyncException) <- fromException failure -> throwIO failure
+    _ -> do
+      _ <- trySynchronous $ do
+        end <- getMonotonicTimeNSec
+        cpu1 <- getCPUTime
+        rts1 <- readRtsStats
+        measuredCounts <- trySynchronous counts
+        let outcome = case result of
+              Left _ -> "exception"
+              Right (Left _) -> "refused"
+              Right (Right _) -> "success"
+            countFields = case measuredCounts of
+              Right values -> [jsonString key ++ ":" ++ show value | (key,value) <- values
+                , key `elem` ["scope_count","input_count","observed_file_count","observed_bytes"
+                  , "original_inputs.certificate.hits","original_inputs.certificate.misses"
+                  , "original_inputs.packages.hits","original_inputs.packages.misses"
+                  , "original_inputs.census.hits","original_inputs.census.misses"
+                  , "original_inputs.graph.hits","original_inputs.graph.misses"]]
+              Left _ -> []
+            fixedFields =
+              [ "\"schema\":1"
+              , "\"invocation_id\":" ++ show invocation
+              , "\"worker_pid\":" ++ show pid
+              , "\"owner\":" ++ jsonString owner
+              , "\"reason\":" ++ jsonString reason
+              , "\"clock_domain\":\"ghc_monotonic_ns\""
+              , "\"start_ns\":" ++ show start
+              , "\"end_ns\":" ++ show end
+              , "\"wall_ns\":" ++ show (delta start end)
+              , "\"cpu_ns\":" ++ show ((cpu1 - cpu0) `div` 1000)
+              , "\"outcome\":" ++ jsonString outcome
+              , "\"counts\":{" ++ intercalate "," countFields ++ "}"
+              ] ++ validationRtsFields rts0 rts1
+            row = "tidepool-validation {" ++ intercalate "," fixedFields ++ "}"
+        _ <- evaluate (length row)
+        hPutStrLn stderr row
+      either throwIO pure result
 
 validationRtsFields :: Maybe RTS.RTSStats -> Maybe RTS.RTSStats -> [String]
 validationRtsFields (Just before) (Just after) =
