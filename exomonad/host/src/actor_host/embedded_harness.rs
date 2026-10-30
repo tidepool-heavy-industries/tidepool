@@ -1627,6 +1627,21 @@ fn reduced_close_metadata(close: &tidepool_extract_cmd::CompilerCloseDiagnostic)
     })
 }
 
+fn native_occurrence_conflict(
+    mut cause: &tidepool_toolchain::failclass::CompileFailureCause,
+) -> Option<&tidepool_toolchain::artifact_inventory::NativeOccurrenceConflict> {
+    use tidepool_toolchain::failclass::CompileFailureCause;
+    while let CompileFailureCause::NativeDemandRefused { semantic, .. } = cause {
+        cause = semantic;
+    }
+    match cause {
+        CompileFailureCause::ArtifactInventory {
+            failure: tidepool_toolchain::artifact_inventory::ArtifactInventoryFailure::NativeOccurrenceConflict { conflict }, ..
+        } => Some(conflict),
+        _ => None,
+    }
+}
+
 fn failure_metadata_core(
     invocation: Option<&exomonad_actor::KernelInvocationFailure>,
     diagnostic: Option<&tidepool_toolchain::failclass::FailureEnvelope>,
@@ -1640,12 +1655,25 @@ fn failure_metadata_core(
         core["class"] = json!(diagnostic.class);
         core["phase"] = json!(diagnostic.phase);
         if let Some(cause) = &diagnostic.cause {
-            let detail = bounded_failure_metadata_with_budget(cause, 4096);
-            core["cause"] =
-                detail.unwrap_or_else(|| json!({"kind": cause.category(), "detailOmitted": true}));
-            // Recursive semantic causes may exceed the provider's depth limit.
-            if !failure_metadata_fits(&core) {
+            if let Some(conflict) = native_occurrence_conflict(cause) {
+                // Preserve the owner's bounded facts independently of arbitrary
+                // semantic-wrapper depth. Full causal detail stays in the native result.
                 core["cause"] = json!({"kind": cause.category(), "detailOmitted": true});
+                core["nativeConflict"] = json!(conflict.compact_evidence());
+                if let tidepool_toolchain::failclass::CompileFailureCause::NativeDemandRefused {
+                    execution,
+                    ..
+                } = cause
+                {
+                    core["nativeDemandExecution"] = json!(execution);
+                }
+            } else {
+                let detail = bounded_failure_metadata_with_budget(cause, 4096);
+                core["cause"] = detail
+                    .unwrap_or_else(|| json!({"kind": cause.category(), "detailOmitted": true}));
+                if !failure_metadata_fits(&core) {
+                    core["cause"] = json!({"kind": cause.category(), "detailOmitted": true});
+                }
             }
         }
         if let Some(close) = &diagnostic.compiler_close {
@@ -1719,6 +1747,7 @@ fn trace_failure_projection(core: &Value, operation: Option<&OperationId>) {
         failure_class = core["class"].as_str(),
         failure_phase = core["phase"].as_str(),
         cause_kind = core["cause"]["kind"].as_str(),
+        native_conflict_site = core["nativeConflict"]["site"].as_str(),
         compiler_close_kind = core["compilerClose"]["kind"].as_str(),
         compiler_resources_retired = core["compilerClose"]["resources_retired"].as_bool(),
         compiler_close_reason = core["compilerClose"]["reason"]["kind"].as_str(),
@@ -2412,10 +2441,13 @@ fn native_terminal_output(
             format!("{outcome:?}"),
             result,
         )),
-        Err(error) => JobOutput::CancellationUnconfirmed(retain_unconfirmed_receipt(
-            bounded_tool_error_message(&error, operation),
-            result,
-        )),
+        Err(error) => {
+            let failure = provider_tool_error(error, operation).into_tool_failure();
+            JobOutput::CancellationUnconfirmed(match result {
+                Ok(value) => failure.with_result_receipt(value),
+                Err(original) => original,
+            })
+        }
     }
 }
 

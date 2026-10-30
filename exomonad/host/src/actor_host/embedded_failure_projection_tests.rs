@@ -364,10 +364,18 @@ fn unconfirmed_cancellation_keeps_its_kind_and_bounds_retained_error_output() {
         Some(&canonical),
         "cleanup uncertainty must retain the completed value"
     );
+    assert_eq!(
+        message.metadata().unwrap()["originalOperation"],
+        json!(operation)
+    );
+    assert_eq!(
+        message.metadata().unwrap()["cause"]["kind"],
+        "extractor_contract"
+    );
     let message = message.message();
     assert!(message.len() <= TOOL_ERROR_MESSAGE_BYTE_BUDGET);
     assert!(message.contains("native cleanup remains unconfirmed"));
-    assert!(message.contains("original-call"));
+    assert!(!message.contains("Original operation:"));
     assert!(message.contains("bindings were published"));
     assert!(!message.contains("retained prefix payload"));
 }
@@ -821,4 +829,104 @@ fn failure_trace_uses_the_same_core_and_exact_correlation_without_private_detail
     assert!(!std::str::from_utf8(&bytes)
         .unwrap()
         .contains("PRIVATE_SOURCE_SECRET"));
+}
+
+#[test]
+fn native_conflict_evidence_survives_wrapper_depth_and_receipt_overflow() {
+    use tidepool_toolchain::artifact_inventory::{
+        ArtifactBinding, ArtifactId, ArtifactInventoryFailure, ArtifactSelectionId,
+        NativeOccurrenceConflict, NativeOccurrenceConflictSite, NativeOccurrenceOrigin,
+        NativeOccurrenceWitness, NativeSlotDifference, NativeSlotEvidence,
+    };
+    use tidepool_toolchain::failclass::{CompileFailureCause, NativeDemandExecutionCause};
+    use tidepool_toolchain::linked_native::NativeOccurrenceId;
+    let package = NativeOccurrenceId::Package {
+        stage_id: [255; 32],
+        occurrence: u32::MAX,
+    };
+    let witness = NativeOccurrenceWitness {
+        origin: NativeOccurrenceOrigin::CurrentPackage {
+            occurrence: u32::MAX,
+        },
+        code: [255; 32],
+        slots: u64::MAX,
+    };
+    let conflict = NativeOccurrenceConflict {
+        site: NativeOccurrenceConflictSite::SelectedHomeHistory,
+        occurrence: package,
+        manifest_stage: [254; 32],
+        producer: [253; 32],
+        profile: [252; 32],
+        existing: witness.clone(),
+        incoming: witness,
+        first_slot_difference: NativeSlotDifference::At {
+            index: u64::MAX,
+            existing: NativeSlotEvidence::Code {
+                occurrence: package,
+                value: u32::MAX,
+            },
+            incoming: NativeSlotEvidence::Retained {
+                binding: ArtifactBinding {
+                    artifact: ArtifactId([251; 32]),
+                    selection: ArtifactSelectionId([250; 32]),
+                },
+                generation: u64::MAX,
+                type_artifact: Some([249; 32]),
+                identity_sha256: [248; 32],
+            },
+        },
+    };
+    let expected = json!(conflict.compact_evidence());
+    for wrappers in 0..=3 {
+        let mut cause = CompileFailureCause::ArtifactInventory {
+            failure: ArtifactInventoryFailure::NativeOccurrenceConflict {
+                conflict: Box::new(conflict.clone()),
+            },
+            native_refusal: None,
+        };
+        for _ in 0..wrappers {
+            cause = CompileFailureCause::NativeDemandRefused {
+                semantic: Box::new(cause),
+                execution: NativeDemandExecutionCause::Received { success: false },
+            };
+        }
+        let operation = origin();
+        let mut error = error(
+            (0..20)
+                .map(|index| {
+                    receipt(
+                        index,
+                        "large output".repeat(2000),
+                        &vec![Disposition::Committed; 20],
+                    )
+                })
+                .collect(),
+            "native occurrence conflict".into(),
+            Publication::RecoveryRequired {
+                detail: "\0".repeat(512),
+            },
+        );
+        let ResidentToolError::Invocation(exomonad_actor::KernelInvocationFailure::Workbench(
+            failure,
+        )) = &mut error
+        else {
+            unreachable!()
+        };
+        let diagnostic = failure.diagnostic.as_mut().unwrap();
+        diagnostic.cause = Some(cause);
+        diagnostic.compiler_close =
+            Some(tidepool_extract_cmd::CompilerTransactionClose::Clean.diagnostic());
+        let failure = provider_tool_error(error, Some(&operation)).into_tool_failure();
+        check_failure(&failure, &operation);
+        let metadata = failure.metadata().unwrap();
+        assert_eq!(metadata["nativeConflict"], expected);
+        assert_eq!(metadata["class"], "version-skew");
+        assert_eq!(metadata["phase"], "compile");
+        assert_eq!(metadata["compilerClose"]["kind"], "clean");
+        assert_eq!(metadata["itemsOmitted"], 20);
+        assert!(metadata.get("items").is_none());
+        if wrappers > 0 {
+            assert_eq!(metadata["nativeDemandExecution"]["success"], false);
+        }
+    }
 }
