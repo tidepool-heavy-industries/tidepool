@@ -1325,7 +1325,9 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
     refusalTag WorldCellUnsupported = 0
     refusalTag WorldCellUnavailable = 1
     refusalTag WorldCellCorrupt = 2
-    encodeStageReceipt stage = encodeListLen 5 <> preparedWorldStageReceiptFields stage
+    encodeStageReceipt stage = encodeListLen 6 <> preparedWorldStageReceiptFields stage
+      <> encodeListLen (fromIntegral (length (preparedWorldStageCompilerInputs stage)))
+      <> foldMap encodeWorldCellInputReference (preparedWorldStageCompilerInputs stage)
       <> encodeListLen (fromIntegral (length (preparedWorldStageRuntimeReferences stage)))
       <> foldMap encodeWorldCellInputReference (preparedWorldStageRuntimeReferences stage)
       <> encodeListLen (fromIntegral (length (preparedWorldStageDependencyReferences stage)))
@@ -1336,7 +1338,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
       PlannedBind generation -> encodeWord64 generation
       PlannedExpression -> encodeNull
     writeResult outcome observations common plans stages = withCompilerTiming WorldReceipt $ \receiptTiming ->
-      writeMeasuredBytes receiptTiming (worldCellPrepareOutput question) $ toStrictByteString (encodeListLen 9 <> text "TPCWPREP7" <> encodeBytes base
+      writeMeasuredBytes receiptTiming (worldCellPrepareOutput question) $ toStrictByteString (encodeListLen 9 <> text "TPCWPREP8" <> encodeBytes base
         <> encodeBytes planDigest <> encodeBytes admission
         <> (case outcome of
           Left refusal -> encodeListLen 2 <> text "rejected" <> encodeWord64 (refusalTag refusal)

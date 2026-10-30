@@ -4376,7 +4376,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   when exists (fail "expression emitted a value interface artifact")
               manifest <- BS.readFile (work </> "rendered-expression-names.cbor")
               case deserialiseFromBytes decodeTerm (BL.fromStrict manifest) of
-                Right (remaining,TList [TString "TPCWPREP7",_,_,_
+                Right (remaining,TList [TString "TPCWPREP8",_,_,_
                   ,TList [TString "prepared",TList rows],_,_,_,_])
                   | BL.null remaining,length rows == 3
                   , and [case row of TList [TInt actual,TNull,TBytes _] -> actual == ordinal
@@ -4469,11 +4469,11 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                       , domain == worldSourceDomainSha256 (worldInputsSources facts) -> pure ()
                     _ -> fail "World native certificate lost its actual base/source-domain recipe provenance"
                   itemSha <- case deserialiseFromBytes decodeTerm (BL.fromStrict output) of
-                    Right (remaining,TList [TString "TPCWPREP7",_,_,_
+                    Right (remaining,TList [TString "TPCWPREP8",_,_,_
                       ,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes sha]]]
                       ,_,TList common,TList [_]
                       ,TList [TList [identity@(TList [TString "exec",TString _]),TList [TInt 0]
-                        ,TList refs,TList [],TList []]]]) | BL.null remaining -> do
+                        ,TList refs,TList [],TList [],TList []]]]) | BL.null remaining -> do
                           unless (map (\entry -> case entry of
                               TList [TString name,TBytes _] -> T.unpack name
                               _ -> "") refs == map ("stage-0/" ++)
@@ -4587,6 +4587,12 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                           ,"let bootAnswerStage = readBootStage True"]
                         ,[(0,PlannedPrologue 71),(1,PlannedDeclaration 72),(2,PlannedBind 73)]
                         ,["prologue","declaration","exec"])
+                      ,("discard-input",unlines ["let discardedBaseStage = (7 :: Int)"
+                          ,"discardedIdentityStage :: Int -> Int"
+                          ,"discardedIdentityStage value = value"
+                          ,"(discardedBaseStage :: Int)"]
+                        ,[(0,PlannedBind 91),(1,PlannedDeclaration 92),(2,PlannedExpression)]
+                        ,["exec","declaration","exec"])
                       ,("prior-package",unlines ["readPackageStage :: Int -> String"
                           ,"readPackageStage value = show value"
                           ,"let packageAnswerStage = readPackageStage 7"]
@@ -4596,7 +4602,8 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                           ownTemplate = T.unpack (T.replace "{{CELL_IMPORTS}}"
                             ((if label == "mixed" then "import qualified Tidepool.Inspection.Display\n" else "")
                               <> (if label `elem` ["mixed","declaration"] then metadataImports else "")
-                              <> "{{CELL_IMPORTS}}") (T.pack template))
+                              <> "{{CELL_IMPORTS}}")
+                            (if label == "discard-input" then renderedTemplate else T.pack template))
                           ownRecipe = recipe {worldCellSource=source,worldCellTemplate=ownTemplate}
                           ownDirectory = work </> ("world-stages-" ++ label)
                           ownPlan = planRequest {worldCellPlanRecipe=ownRecipe
@@ -4631,17 +4638,23 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             _ -> fail "unreached predecessor effect metadata leaked into the final target"
                         bytes <- BS.readFile (worldCellPrepareOutput ownPrepare)
                         case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-                          Right (remaining,TList [TString "TPCWPREP7",_,_,_
+                          Right (remaining,TList [TString "TPCWPREP8",_,_,_
                             ,TList [TString "prepared",TList completed],_,_,TList typed,TList stages])
                               | BL.null remaining -> do
                                 let stageKind entry = case entry of
-                                      TList [TList (TString kind:_),TList _,TList _,TList _,TList _] -> kind
+                                      TList [TList (TString kind:_),TList _,TList _,TList _,TList _,TList _] -> kind
                                       _ -> "invalid"
                                     stageOrdinals entry = case entry of
-                                      TList [_,TList ordinals,_,TList _,TList _] -> ordinals
+                                      TList [_,TList ordinals,_,TList _,TList _,TList _] -> ordinals
                                       _ -> []
                                     stageReferences entry = case entry of
-                                      TList [_,_,_,TList references,TList _] -> references
+                                      TList [_,_,_,TList _,TList references,TList _] -> references
+                                      _ -> []
+                                    compilerReferences entry = case entry of
+                                      TList [_,_,_,TList references,TList _,TList _] -> references
+                                      _ -> []
+                                    compilerReferencesAt ordinal = case drop ordinal stages of
+                                      entry:_ -> compilerReferences entry
                                       _ -> []
                                     referencesAt ordinal = case drop ordinal stages of
                                       entry:_ -> stageReferences entry
@@ -4659,6 +4672,10 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                     then any capturedByDeclaration (referencesAt 1)
                                     else null inputRefs)
                                   (fail "World execution inputs lost their actual native closure or original capture stage")
+                                when (label == "discard-input") $
+                                  unless (length (compilerReferencesAt 2) == 1
+                                      && null inputRefs)
+                                    (fail "discarded expression lost its checked input or acquired runtime demand")
                                 when (label == "mixed") $ do
                                   let direct entry = case entry of
                                         TList [TList [TInt 1,TInt 0,TInt 2],_,_,_,_,_,_] -> True
