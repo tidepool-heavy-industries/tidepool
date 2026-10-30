@@ -1106,26 +1106,29 @@ projectPreparedPackageProjection env hostBindings targetName context homeProduct
                 , let unit = Text.pack (unitString (moduleUnit (pmModule prepared)))
                       name = Text.pack (moduleNameString (moduleName (pmModule prepared)))
                 , isReachedHome unit name (fromIntegral ordinal) ]
-          groups <- maybe
-            (Left (InvalidPreparedRepresentation "selected HOME module lacks its issued original product"))
-            Right (Map.lookup (pmModule prepared) homeProducts)
-          rows <- forM (Set.toAscList selected) (\ordinal -> do
-            group <- maybe
-              (Left (InvalidPreparedRepresentation "selected HOME group lacks its issued original product"))
-              Right (Map.lookup ordinal groups)
-            let key = ( Text.pack (unitString (moduleUnit (pmModule prepared)))
-                      , Text.pack (moduleNameString (moduleName (pmModule prepared)))
-                      , fromIntegral ordinal )
-            let (unit,name,ordinalKey) = key
-                identities =
-                  [ globalIdentity global
-                  | global <- projectedGlobals (projectedBody group)
-                  , isPackageImport global ]
-                demanded = isReachedHome unit name ordinalKey
-            pure (unit, name, ordinalKey, identities, demanded))
-          pure (map (\(unit,name,ordinal,identities,_) -> (unit,name,ordinal,identities))
-            (filter (\(_,_,_,identities,demanded) ->
-              demanded && not (null identities)) rows)))
+          -- Recovered HOME availability can include imported native owners.
+          -- Only reached current groups consume an issued HOME product.
+          if Set.null selected then pure [] else do
+            groups <- maybe
+              (Left (InvalidPreparedRepresentation "selected HOME module lacks its issued original product"))
+              Right (Map.lookup (pmModule prepared) homeProducts)
+            rows <- forM (Set.toAscList selected) (\ordinal -> do
+              group <- maybe
+                (Left (InvalidPreparedRepresentation "selected HOME group lacks its issued original product"))
+                Right (Map.lookup ordinal groups)
+              let key = ( Text.pack (unitString (moduleUnit (pmModule prepared)))
+                        , Text.pack (moduleNameString (moduleName (pmModule prepared)))
+                        , fromIntegral ordinal )
+              let (unit,name,ordinalKey) = key
+                  identities =
+                    [ globalIdentity global
+                    | global <- projectedGlobals (projectedBody group)
+                    , isPackageImport global ]
+                  demanded = isReachedHome unit name ordinalKey
+              pure (unit, name, ordinalKey, identities, demanded))
+            pure (map (\(unit,name,ordinal,identities,_) -> (unit,name,ordinal,identities))
+              (filter (\(_,_,_,identities,demanded) ->
+                demanded && not (null identities)) rows)))
         let productHomeImports =
               [ (unit,name,fromIntegral ordinal,identities)
               | (owner, groups) <- Map.toAscList homeProducts

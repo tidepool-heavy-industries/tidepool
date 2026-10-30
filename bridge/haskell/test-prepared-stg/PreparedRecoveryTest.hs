@@ -70,7 +70,9 @@ import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
 import System.Process (proc, readCreateProcessWithExitCode)
-import Tidepool.OriginalProductRoots (emptyOriginalExternalDemand, reconcileOriginalProducts)
+import Tidepool.OriginalProductRoots
+  ( emptyOriginalExternalDemand, reconcileOriginalProducts, OriginalDemandSeed(..)
+  , requiredOriginalExternalDemandForSeeds, originalExternalHomeGroups )
 import Tidepool.ExecutionProjection qualified as Projection
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), preparedTopIdentities, preparedTopIdentityBindings
@@ -1201,11 +1203,44 @@ scenario = do
       assert (Map.size homeProducts == length (closureHomeModules closure))
         "every fresh HOME owner has its actual projected product"
       reconciled <- either fail pure (reconcileOriginalProducts Nothing [])
-      projection <- either (fail . show) pure (projectPreparedPackageProjection hsc [] "" context homeProducts [] reconciled
-        (closureHomeModules closure) (closureComponentSelections closure) (closureReachability closure))
-      paired <- either (fail . show) pure (attachPreparedPackageDemand projection emptyOriginalExternalDemand Map.empty)
+      let pairWith products demand = do
+            projection <- projectPreparedPackageProjection hsc [] "" context products [] reconciled
+              (closureHomeModules closure) (closureComponentSelections closure) (closureReachability closure)
+            attachPreparedPackageDemand projection demand Map.empty
+          packageRows = map (projectedGroupEncodingBytes . projectedPackageEncoding) . packageTargetGroups
+      paired <- either (fail . show) pure (pairWith homeProducts emptyOriginalExternalDemand)
       assert (null (Projection.packageTargetHomeImports paired))
         "fresh embedded HOME bodies require no external HOME coordinate"
+      -- Availability of a prepared module does not select its original groups.
+      -- The same real recovered target must need no HOME product table when
+      -- the issued demand contains no HOME coordinates.
+      withoutUnusedProducts <- either (fail . show) pure (pairWith Map.empty emptyOriginalExternalDemand)
+      assert (packageTargetProgram withoutUnusedProducts == packageTargetProgram paired
+          && packageRows withoutUnusedProducts == packageRows paired
+          && null (Projection.packageTargetHomeImports withoutUnusedProducts))
+        "unused HOME products changed the actual target or its package products"
+      (selectedOwner,selectedOrdinal) <- case
+          [(owner,ordinal) | (owner,groups) <- Map.toAscList homeProducts
+            , (ordinal,group) <- Map.toAscList groups
+            , projectionEntry context `elem` projectedBinders group] of
+        [selected] -> pure selected
+        _ -> fail "HOME demand control lacks its unique genuine target group"
+      demanded <- either fail pure (requiredOriginalExternalDemandForSeeds
+        [(unitString (moduleUnit owner),moduleNameString (moduleName owner),Right (Map.elems groups))
+          | (owner,groups) <- Map.toAscList homeProducts]
+        [] [] Set.empty (const (Right Nothing)) [CurrentOriginalDefinition (projectionEntry context)])
+      assert (Set.member (unitString (moduleUnit selectedOwner),moduleNameString (moduleName selectedOwner),
+          fromIntegral selectedOrdinal) (originalExternalHomeGroups demanded))
+        "HOME demand control did not select its genuine target group"
+      _ <- either (fail . show) pure (pairWith homeProducts demanded)
+      let missingModule = pairWith (Map.delete selectedOwner homeProducts) demanded
+          missingGroup = pairWith (Map.adjust (Map.delete selectedOrdinal) selectedOwner homeProducts) demanded
+      assert (case missingModule of
+          Left (InvalidPreparedRepresentation "selected HOME module lacks its issued original product") -> True
+          _ -> False) "selected HOME module absence was treated as unused availability"
+      assert (case missingGroup of
+          Left (InvalidPreparedRepresentation "selected HOME group lacks its issued original product") -> True
+          _ -> False) "selected HOME group absence was treated as unused availability"
       let exports = Set.fromList [identity | product <- packageTargetGroups paired
             , identity <- projectedBinders (projectedGroupEncodingInput (projectedPackageEncoding product))]
           target = packageTargetProgram paired
