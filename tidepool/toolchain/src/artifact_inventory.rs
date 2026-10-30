@@ -8687,8 +8687,7 @@ impl ArtifactView {
                 Vec::new(),
             );
             let selected = custody.retain_projected_materializations(selected)?;
-            retained.validate_issued_merge(&selected)?;
-            retained = retained.merge_validated_namespace(&selected, BTreeMap::new())?;
+            retained = retained.merge_ordered_custody_fragment(selected)?;
         }
         // Fragments already carry only custody roots and locally selected file
         // owners. Assemble their validated union before projecting physical
@@ -8700,6 +8699,86 @@ impl ArtifactView {
             Vec::new(),
         );
         retained.retain_projected_materializations(selected)
+    }
+
+    fn merge_ordered_custody_fragment(&self, mut selected: Self) -> Result<Self, CompileError> {
+        // Preserve this occurrence's already-selected file facts. Reusing
+        // a whole materialization here could deduplicate a later A in an
+        // A/B/A sequence before last-wins physical row selection.
+        let physical =
+            crate::declaration_context::RetainedArtifactMaterialization::capture_custody(
+                &selected.lease.materialization.fixed,
+                &selected
+                    .lease
+                    .payloads
+                    .iter()
+                    .map(|(id, entry)| (*id, Arc::clone(entry)))
+                    .collect(),
+                &selected
+                    .selected_native_binding_rows()
+                    .1
+                    .into_iter()
+                    .collect(),
+            )?;
+        Arc::get_mut(&mut selected.lease)
+            .expect("new fragment selection lease")
+            .materialization
+            .fixed = physical.into_iter().collect();
+        self.validate_issued_merge(&selected)?;
+        self.merge_validated_namespace(&selected, BTreeMap::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_ordered_custody_fragment_reductions(fragments: &[Self]) {
+        let mut expected = fragments[0].inventory().empty_view();
+        let mut actual = expected.clone();
+        let mut deduplicated = expected.clone();
+        for fragment in fragments {
+            let selected = fragment
+                .inventory()
+                .empty_view()
+                .retain_custody(fragment)
+                .unwrap();
+            expected = expected.retain_custody(&selected).unwrap();
+            actual = actual.merge_ordered_custody_fragment(selected).unwrap();
+            let selected = fragment
+                .inventory()
+                .empty_view()
+                .retain_custody(fragment)
+                .unwrap();
+            deduplicated.validate_issued_merge(&selected).unwrap();
+            deduplicated = deduplicated
+                .merge_validated_namespace(&selected, BTreeMap::new())
+                .unwrap();
+        }
+        let finish = |view: Self| {
+            let selected = view.inventory().retain(
+                Vec::new(),
+                view.custody_roots().to_vec(),
+                Vec::new(),
+                Vec::new(),
+            );
+            view.retain_projected_materializations(selected).unwrap()
+        };
+        let actual = finish(actual);
+        let deduplicated = finish(deduplicated);
+        assert_eq!(actual.selection_snapshot(), expected.selection_snapshot());
+        assert!(actual.roots().is_empty() && actual.namespace().is_empty());
+        let addresses = |view: &Self| {
+            let mut files = Vec::new();
+            view.collect_materializations(&mut files, &mut BTreeSet::new())
+                .unwrap();
+            crate::declaration_context::RetainedArtifactMaterialization::custody_input_owner_addresses(
+                &files, &view.metadata_snapshot(), &view.selected_native_binding_rows().1.into_iter().collect())
+        };
+        let expected = addresses(&expected);
+        assert!(!expected.is_empty());
+        assert_eq!(addresses(&actual), expected);
+        assert_ne!(
+            addresses(&deduplicated),
+            expected,
+            "A/B/A control must distinguish global first-occurrence deduplication"
+        );
     }
 
     #[cfg(test)]

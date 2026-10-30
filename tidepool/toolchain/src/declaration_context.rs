@@ -8503,6 +8503,38 @@ impl RetainedArtifactMaterialization {
     }
 
     #[cfg(test)]
+    pub(crate) fn custody_input_owner_addresses(
+        owners: &[Arc<Self>],
+        metadata: &crate::artifact_inventory::RetainedArtifactMetadata,
+        groups: &BTreeSet<crate::artifact_inventory::NativeGroupBinding>,
+    ) -> Vec<usize> {
+        let facts = Self::select_custody_facts(owners, &metadata.artifacts, groups).unwrap();
+        facts
+            .rows
+            .values()
+            .map(|owner| Arc::as_ptr(owner) as usize)
+            .chain(
+                facts
+                    .package_rows
+                    .values()
+                    .map(|owner| Arc::as_ptr(owner) as usize),
+            )
+            .chain(
+                facts
+                    .groups
+                    .values()
+                    .map(|owner| Arc::as_ptr(owner) as usize),
+            )
+            .chain(
+                facts
+                    .graph_paths
+                    .values()
+                    .map(|owner| Arc::as_ptr(owner) as usize),
+            )
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn assert_same_custody_input_owners(
         actual: &[Arc<Self>],
         expected: &[Arc<Self>],
@@ -29804,6 +29836,57 @@ mod tests {
             )
             .is_err());
         }
+        // Independent physical writers for equal, interface-only acquisitions.
+        // The production fragment reducer must preserve repeated occurrences;
+        // availability issuance is checked separately below.
+        let physical_sources = (0..2)
+            .map(|_| {
+                let support = issue_fixture_compiler_support(
+                    projection.clone(),
+                    available.clone(),
+                    &mut offer_validation,
+                )
+                .unwrap();
+                let view = support.artifacts();
+                let metadata = support.compiler_metadata();
+                materialize(view, &metadata);
+                support
+            })
+            .collect::<Vec<_>>();
+        ArtifactView::assert_ordered_custody_fragment_reductions(&[
+            physical_sources[0].artifacts().clone(),
+            physical_sources[1].artifacts().clone(),
+            physical_sources[0].artifacts().clone(),
+        ]);
+        let mut physical_offers = Vec::new();
+        for support in &physical_sources {
+            for input in support.compiler_primary_inputs() {
+                let input = input.unwrap();
+                physical_offers.push(
+                    support
+                        .issue_native_offer(input.owner(), None, &mut offer_validation)
+                        .unwrap(),
+                );
+            }
+        }
+        let source = &physical_sources[0];
+        let availability = RequestNativeAvailability::issue_checked(
+            source.compiler_roles(),
+            &source.compiler_metadata(),
+            source.artifacts(),
+            &physical_offers,
+        )
+        .unwrap();
+        let (contributions, (rows, groups, _)) = source
+            .artifacts()
+            .assert_native_availability_custody_matches_sequential(&availability);
+        assert!(contributions >= 2 && rows > 0,
+            "physical availability control needs multiple contributions and rows: {contributions}, {rows}");
+        assert_eq!(
+            groups, 0,
+            "Empty offers retain physical types without executable groups"
+        );
+
         // The same binding can be issued by two independent physical writers.
         // Reject it before reduction can overwrite or discard either issuer.
         let independently_issued = Arc::new(

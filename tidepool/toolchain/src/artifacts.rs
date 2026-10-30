@@ -7476,13 +7476,13 @@ mod module_product_tests {
                             &checked,
                         );
                         let initial = checked.native_demand_completion().initial_inputs();
-                        let (contributions, (rows, groups, _)) = initial
+                        let (contributions, _) = initial
                             .artifacts()
                             .assert_native_availability_custody_matches_sequential(
                                 &initial.private_native_availability(),
                             );
-                        assert!(contributions >= 2 && rows > 0 && groups > 0,
-                            "real mixed World must exercise multiple physical native contributions: {contributions}, rows {rows}, groups {groups}");
+                        assert!(contributions >= 2,
+                            "real mixed World must exercise multiple native contributions: {contributions}");
                     }
                     let prepared = prepare_world_cell_program(Arc::clone(&checked))?;
                     Ok::<_, CompileError>((prepared, checked, origin))
