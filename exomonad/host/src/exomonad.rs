@@ -203,6 +203,8 @@ pub enum HostCommandError {
         pane: TmuxPaneId,
         exit_status: Option<i32>,
     },
+    #[error("{0}")]
+    Cleanup(#[from] RunCleanupFailure),
     #[error("{message}")]
     CheckOwnerExit { code: i32, message: String },
     #[error("{0}")]
@@ -221,7 +223,8 @@ impl HostCommandError {
                 .primary
                 .as_ref()
                 .map_or(1, |primary| primary.exit_code()),
-            Self::StartupObservationLost { .. }
+            Self::Cleanup(_)
+            | Self::StartupObservationLost { .. }
             | Self::StartupObservationFailed(_)
             | Self::StartupHostExited { .. }
             | Self::Other(_) => 1,
@@ -1862,15 +1865,13 @@ async fn stop_outcome(run_id: &str) -> Result<lifecycle_outcome::Success, HostCo
         .join("exomonad/runs")
         .join(run_id);
     let coordinates = RunLaunchCoordinates::read(&root, run_id).map_err(boot_refusal)?;
-    stop_admitted_run_outcome(&root, &coordinates)
-        .await
-        .map_err(HostCommandError::other)
+    stop_admitted_run_outcome(&root, &coordinates).await
 }
 
 async fn stop_admitted_run(
     root: &Path,
     coordinates: &RunLaunchCoordinates,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), HostCommandError> {
     stop_admitted_run_outcome(root, coordinates)
         .await
         .map(|_| ())
@@ -1879,7 +1880,7 @@ async fn stop_admitted_run(
 async fn stop_admitted_run_outcome(
     root: &Path,
     coordinates: &RunLaunchCoordinates,
-) -> Result<lifecycle_outcome::Success, Box<dyn std::error::Error>> {
+) -> Result<lifecycle_outcome::Success, HostCommandError> {
     let _administration = crate::actor_host::HostRunLock::administrative(root)?;
     let compiler = compiler_service::CompilerService::read(root)?;
     stop_run_resources(root, coordinates, &compiler).await?;

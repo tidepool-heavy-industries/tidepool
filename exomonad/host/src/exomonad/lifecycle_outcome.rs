@@ -191,19 +191,17 @@ impl Failure {
                     message: message.clone(),
                 })
             }
-            HostCommandError::Other(error) => match error.downcast_ref::<RunCleanupFailure>() {
-                Some(cleanup) => Self {
-                    primary: Cause::Cleanup {
-                        stage: cleanup.stage,
-                        message: cleanup.source.to_string(),
-                    },
-                    cleanup: cleanup_failure(cleanup, None),
-                    status_publication_error: None,
-                    completed_action: None,
-                    observation_error: None,
+            HostCommandError::Cleanup(cleanup) => Self {
+                primary: Cause::Cleanup {
+                    stage: cleanup.stage,
+                    message: cleanup.source.to_string(),
                 },
-                None => Self::other(error.to_string()),
+                cleanup: cleanup_failure(cleanup, None),
+                status_publication_error: None,
+                completed_action: None,
+                observation_error: None,
             },
+            HostCommandError::Other(error) => Self::other(error.to_string()),
         }
     }
     fn cause(primary: Cause) -> Self {
@@ -788,6 +786,31 @@ mod tests {
         assert_eq!(
             report["result"]["cleanup"]["outcome"],
             "compiler_unconfirmed"
+        );
+    }
+    #[test]
+    fn stop_cleanup_failure_reaches_the_report_as_a_typed_owner_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stop.json");
+        let error: HostCommandError = RunCleanupFailure {
+            stage: RunCleanupStage::HostRelease,
+            confirmed_stages: vec![RunCleanupStage::HostStop],
+            compiler_owner: directory.path().join("selected-compiler"),
+            source: std::io::Error::other("physical release observer lost").into(),
+        }
+        .into();
+        assert!(matches!(&error, HostCommandError::Cleanup(_)));
+        assert!(ReportSink::reserve(&path)
+            .unwrap()
+            .finish(Operation::Stop, Err(error))
+            .is_err());
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(value["result"]["primary"]["kind"], "cleanup");
+        assert_eq!(value["result"]["cleanup"]["stage"], "host_release");
+        assert_eq!(
+            value["result"]["cleanup"]["confirmed_stages"],
+            serde_json::json!(["host_stop"])
         );
     }
 }
