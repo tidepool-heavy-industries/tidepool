@@ -1,7 +1,7 @@
 //! Bounded projection of host trace metadata and the review owner's selected prefixes.
 use super::trace_projection::{Atom, Fields, Record};
 use super::{Evidence, Limits, TimeWindow};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -35,6 +35,11 @@ impl DurationSummary {
 
 #[derive(Debug, Serialize)]
 pub struct TraceSummary {
+    pub producer_health: ProducerTraceHealth,
+    /// Schema-2 observations stay separate from legacy inclusive timing rows.
+    pub invocations: Vec<InvocationSummary>,
+    pub failures: Vec<FailureObservation>,
+    pub read_health: TraceReadHealth,
     pub host_tools: BTreeMap<String, DurationSummary>,
     /// Named implementation phases. These overlap their parent tool spans.
     pub phases: BTreeMap<String, DurationSummary>,
@@ -58,6 +63,322 @@ pub struct TraceSummary {
     pub timeline_outside_window_events: u64,
     pub timeline_unclassified_events: u64,
 }
+/// A sidecar observation cannot certify all trace records were retained: even
+/// owner drop follows a bounded worker shutdown and is not a flush receipt.
+#[derive(Debug, Serialize)]
+#[serde(tag = "availability", rename_all = "snake_case")]
+pub enum ProducerTraceHealth {
+    UnknownPath,
+    Missing {
+        source: String,
+    },
+    Inaccessible {
+        source: String,
+        error_kind: String,
+    },
+    Invalid {
+        source: String,
+        reason: String,
+    },
+    Observed {
+        source: String,
+        observation: TraceProducerObservation,
+    },
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceProducerObservation {
+    pub schema: u64,
+    pub observed_at_unix_ms: u64,
+    pub snapshot: TraceSnapshot,
+    pub queue_dropped_records: u64,
+    pub write_errors: u64,
+    pub flush_errors: u64,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceSnapshot {
+    Startup,
+    Interval,
+    OwnerDropped,
+}
+impl ProducerTraceHealth {
+    fn read(trace: &Path) -> Self {
+        let Some(stem) = trace.file_stem().and_then(|stem| stem.to_str()) else {
+            return Self::UnknownPath;
+        };
+        let path = trace.with_file_name(format!("{stem}-trace-health.json"));
+        let source = path.display().to_string();
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Self::Missing { source }
+            }
+            Err(error) => {
+                return Self::Inaccessible {
+                    source,
+                    error_kind: format!("{:?}", error.kind()),
+                }
+            }
+        };
+        // Fixed seven-scalar producer schema; 4KiB is a reader allocation budget.
+        let mut bytes = Vec::new();
+        if let Err(error) = file.take(4097).read_to_end(&mut bytes) {
+            return Self::Inaccessible {
+                source,
+                error_kind: format!("{:?}", error.kind()),
+            };
+        }
+        if bytes.len() > 4096 {
+            return Self::Invalid {
+                source,
+                reason: "health observation exceeds 4096-byte budget".into(),
+            };
+        }
+        match serde_json::from_slice::<TraceProducerObservation>(&bytes) {
+            Ok(observation) if observation.schema == 1 => Self::Observed {
+                source,
+                observation,
+            },
+            Ok(_) => Self::Invalid {
+                source,
+                reason: "unsupported health schema".into(),
+            },
+            Err(_) => Self::Invalid {
+                source,
+                reason: "malformed health observation".into(),
+            },
+        }
+    }
+}
+
+/// Reader observations are independent of producer queue/write health.
+#[derive(Debug, Default, Serialize)]
+pub struct TraceReadHealth {
+    pub records: u64,
+    pub invalid_json: u64,
+    pub invalid_timestamp: u64,
+    pub rejected_summaries: u64,
+    pub filtered_summaries: u64,
+    pub omitted_summaries: u64,
+    pub omitted_failures: u64,
+    pub end: TraceReadEnd,
+}
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceReadEnd {
+    #[default]
+    Unobserved,
+    Eof,
+    Missing,
+    Inaccessible,
+    ReadFailed,
+    OversizedRecord,
+    IncompleteTail,
+    RecordLimit,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvocationOutcome {
+    Complete,
+    Error,
+    EarlyExit,
+    Panic,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhaseObservation {
+    pub sequence: String,
+    pub phase: String,
+    pub count: u64,
+    pub wall_ns: u64,
+    pub thread_cpu_ns: Option<u64>,
+    pub complete: u64,
+    pub error: u64,
+    pub early_exit: u64,
+    pub panic: u64,
+}
+#[derive(Debug, Serialize)]
+pub struct InvocationSummary {
+    pub at_unix_ms: u64,
+    pub source: String,
+    pub actor: Option<String>,
+    pub execution: Option<String>,
+    pub call_id: Option<String>,
+    pub run_id: Option<String>,
+    pub request_id: Option<String>,
+    pub sequence: String,
+    pub outcome: InvocationOutcome,
+    pub wall_ns: u64,
+    pub start_ns: Option<u64>,
+    pub end_ns: Option<u64>,
+    pub phase_count: u64,
+    pub phase_wall_ns: u64,
+    pub unaccounted_wall_ns: Option<u64>,
+    pub thread_cpu_ns: Option<u64>,
+    pub phase_thread_cpu_ns: Option<u64>,
+    pub unaccounted_thread_cpu_ns: Option<u64>,
+    pub coverage: &'static str,
+    pub aggregate_coverage: &'static str,
+    pub phases: Vec<PhaseObservation>,
+    /// Only owner-declared counters are admitted. An absent key is not zero.
+    pub work: BTreeMap<String, u64>,
+}
+#[derive(Debug, Serialize)]
+/// Multiple projections of one operation are observations, not execution attempts.
+pub struct FailureObservation {
+    pub observation_stage: Option<String>,
+    pub schema: Option<u64>,
+    pub run_id: Option<String>,
+    pub request_id: Option<String>,
+    pub at_unix_ms: u64,
+    pub source: String,
+    pub execution: Option<String>,
+    pub call_id: Option<String>,
+    pub class: Option<String>,
+    pub phase: Option<String>,
+    pub cause_kind: Option<String>,
+    pub compiler_close_kind: Option<String>,
+    pub compiler_resources_retired: Option<bool>,
+    pub compiler_close_reason: Option<String>,
+    pub cancellation_cause: Option<String>,
+}
+fn recorded_id(record: &Record<'_>, name: &str) -> Option<String> {
+    trace_id(
+        record.fields[name]
+            .as_str()
+            .or_else(|| span_field(record, name)),
+    )
+}
+fn matches_selection(
+    filter: &TimelineFilter,
+    actor: Option<&str>,
+    execution: Option<&str>,
+    call: Option<&str>,
+) -> bool {
+    filter
+        .actor
+        .as_deref()
+        .is_none_or(|wanted| Some(wanted) == actor)
+        && filter
+            .execution
+            .as_deref()
+            .is_none_or(|wanted| Some(wanted) == execution)
+        && filter
+            .call_id
+            .as_deref()
+            .is_none_or(|wanted| Some(wanted) == call)
+}
+impl InvocationSummary {
+    fn read(record: &Record<'_>, at_unix_ms: u64, source: String) -> Result<Self, String> {
+        let f = &record.fields;
+        let number = |key: &str| {
+            f[key]
+                .as_u64()
+                .ok_or_else(|| format!("missing or invalid {key}"))
+        };
+        let optional = |key: &str| match &f[key] {
+            Atom::Missing => Ok(None),
+            Atom::Number(n) => n.as_u64().map(Some).ok_or_else(|| format!("invalid {key}")),
+            _ => Err(format!("invalid {key}")),
+        };
+        if number("schema")? != 2 {
+            return Err("unsupported invocation summary schema".into());
+        }
+        if f["clock_domain"] != "CLOCK_MONOTONIC"
+            || f["cpu_scope"] != "current_thread"
+            || f["inclusive"].as_bool() != Some(true)
+            || f["coverage"] != "sequential_phase_intervals"
+            || f["aggregate_coverage"] != "inclusive_nested_intervals"
+        {
+            return Err("unsupported invocation summary coverage".into());
+        }
+        let sequence = f["sequence"]
+            .as_str()
+            .filter(|s| matches!(*s, "cell.prepare" | "cell.seal"))
+            .ok_or("invalid invocation sequence")?
+            .to_owned();
+        let outcome = match f["outcome"].as_str() {
+            Some("complete") => InvocationOutcome::Complete,
+            Some("error") => InvocationOutcome::Error,
+            Some("early_exit") => InvocationOutcome::EarlyExit,
+            Some("panic") => InvocationOutcome::Panic,
+            _ => return Err("invalid invocation outcome".into()),
+        };
+        // The outer line budget bounds allocation before decoding selected payloads.
+        let phases_text = f["phases_json"].as_str().ok_or("missing phases_json")?;
+        let work_text = f["work_json"].as_str().ok_or("missing work_json")?;
+        // Operational retention budgets: at most 256 summaries, each with 256 phase
+        // keys and a small fixed counter roster. Refusal never means zero work.
+        if phases_text.len() > 131_072 || work_text.len() > 16_384 {
+            return Err("summary payload budget exceeded (phases 131072, work 16384 bytes)".into());
+        }
+        let phases: Vec<PhaseObservation> =
+            serde_json::from_str(phases_text).map_err(|_| "invalid phases_json")?;
+        if phases.len() > 256
+            || phases
+                .iter()
+                .any(|p| p.sequence.len() > 128 || p.phase.len() > 128)
+        {
+            return Err("phase observation budget exceeded".into());
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        for p in &phases {
+            if !keys.insert((&p.sequence, &p.phase))
+                || p.complete
+                    .checked_add(p.error)
+                    .and_then(|n| n.checked_add(p.early_exit))
+                    .and_then(|n| n.checked_add(p.panic))
+                    != Some(p.count)
+            {
+                return Err("inconsistent phase observation".into());
+            }
+        }
+        let work: BTreeMap<String, u64> =
+            serde_json::from_str(work_text).map_err(|_| "invalid work_json")?;
+        let declared: std::collections::BTreeSet<_> =
+            tidepool_toolchain::timing::HostWorkCounter::ALL
+                .into_iter()
+                .map(|counter| format!("{counter:?}"))
+                .collect();
+        if work.keys().any(|key| !declared.contains(key)) {
+            return Err("unknown work counter".into());
+        }
+        let start_ns = optional("start_ns")?;
+        let end_ns = optional("end_ns")?;
+        if start_ns.zip(end_ns).is_some_and(|(start, end)| end < start) {
+            return Err("reversed monotonic interval".into());
+        }
+        Ok(Self {
+            at_unix_ms,
+            source,
+            actor: record.fields["actor"]
+                .as_str()
+                .or_else(|| span_field(record, "actor"))
+                .and_then(actor_key),
+            execution: recorded_id(record, "execution"),
+            call_id: recorded_id(record, "call_id"),
+            run_id: recorded_id(record, "run_id"),
+            request_id: recorded_id(record, "request_id"),
+            sequence,
+            outcome,
+            wall_ns: number("wall_ns")?,
+            start_ns,
+            end_ns,
+            phase_count: number("phase_count")?,
+            phase_wall_ns: number("phase_wall_ns")?,
+            unaccounted_wall_ns: optional("unaccounted_wall_ns")?,
+            thread_cpu_ns: optional("thread_cpu_ns")?,
+            phase_thread_cpu_ns: optional("phase_thread_cpu_ns")?,
+            unaccounted_thread_cpu_ns: optional("unaccounted_thread_cpu_ns")?,
+            coverage: "sequential_phase_intervals",
+            aggregate_coverage: "inclusive_nested_intervals",
+            phases,
+            work,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TimelineEvent {
     pub name: String,
@@ -89,6 +410,10 @@ pub struct TimingLink {
 impl Default for TraceSummary {
     fn default() -> Self {
         Self {
+            producer_health: ProducerTraceHealth::UnknownPath,
+            invocations: Vec::new(),
+            failures: Vec::new(),
+            read_health: TraceReadHealth::default(),
             host_tools: BTreeMap::new(),
             phases: BTreeMap::new(),
             compile_requests: DurationSummary::default(),
@@ -153,8 +478,8 @@ impl TraceSummary {
     }
 }
 
-/// Trace lines read per run. A reviewer of a long live wave needs the newest
-/// lines, so this bound is far above one wave's volume; reaching it is reported.
+/// Trace prefix read per run. Reaching this budget with an unread suffix is
+/// reported; neither tail contents nor newest-event coverage are inferred.
 const MAX_TRACE_RECORDS: usize = 2_000_000;
 /// Per-kind bound on retained review events; overflow is counted, not dropped silently.
 const MAX_EVENTS_PER_KIND: usize = 50_000;
@@ -655,9 +980,9 @@ fn actor_key(raw: &str) -> Option<String> {
 fn class_label(raw: &str) -> Option<&str> {
     (!raw.is_empty()
         && raw.len() <= 64
-        && raw
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'))
+        && raw.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        }))
     .then_some(raw)
 }
 
@@ -689,11 +1014,19 @@ pub(super) fn read_trace(
     diagnostics: &mut Vec<String>,
     timeline_filter: &TimelineFilter,
 ) -> (TraceSummary, TraceEvents) {
-    let mut summary = TraceSummary::default();
+    let mut summary = TraceSummary {
+        producer_health: ProducerTraceHealth::read(path),
+        ..TraceSummary::default()
+    };
     let mut events = TraceEvents::default();
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(_) => {
+        Err(error) => {
+            summary.read_health.end = if error.kind() == std::io::ErrorKind::NotFound {
+                TraceReadEnd::Missing
+            } else {
+                TraceReadEnd::Inaccessible
+            };
             diagnostics.push(format!(
                 "{}: host trace absent or unreadable",
                 path.display()
@@ -712,6 +1045,7 @@ pub(super) fn read_trace(
         let count = match reader.by_ref().take(bound).read_until(b'\n', &mut bytes) {
             Ok(count) => count,
             Err(_) => {
+                summary.read_health.end = TraceReadEnd::ReadFailed;
                 diagnostics.push(format!(
                     "{}:{}: trace read failed",
                     path.display(),
@@ -721,9 +1055,12 @@ pub(super) fn read_trace(
             }
         };
         if count == 0 {
+            summary.read_health.end = TraceReadEnd::Eof;
             return (summary, events);
         }
+        summary.read_health.records += 1;
         if count > limits.bytes_per_record {
+            summary.read_health.end = TraceReadEnd::OversizedRecord;
             diagnostics.push(format!(
                 "{}:{}: oversized trace record; remaining trace not read",
                 path.display(),
@@ -732,6 +1069,7 @@ pub(super) fn read_trace(
             return (summary, events);
         }
         if bytes.last() != Some(&b'\n') {
+            summary.read_health.end = TraceReadEnd::IncompleteTail;
             diagnostics.push(format!(
                 "{}:{}: incomplete trace tail ignored",
                 path.display(),
@@ -740,6 +1078,7 @@ pub(super) fn read_trace(
             return (summary, events);
         }
         let Ok(record) = serde_json::from_slice::<Record<'_>>(&bytes) else {
+            summary.read_health.invalid_json += 1;
             diagnostics.push(format!(
                 "{}:{}: invalid trace JSON",
                 path.display(),
@@ -748,6 +1087,7 @@ pub(super) fn read_trace(
             continue;
         };
         let Some(time) = record.timestamp.as_str().and_then(timestamp_ms) else {
+            summary.read_health.invalid_timestamp += 1;
             continue;
         };
         events.observe(time, &record);
@@ -760,6 +1100,74 @@ pub(super) fn read_trace(
         let fields = &record.fields;
         let message = fields["message"].as_str().unwrap_or("");
         let target = record.target.as_str().unwrap_or("");
+        if target == "exomonad_harness::timing" && fields["timing_kind"] == "invocation_summary" {
+            match InvocationSummary::read(&record, time, source.clone()) {
+                Ok(row)
+                    if !matches_selection(
+                        timeline_filter,
+                        row.actor.as_deref(),
+                        row.execution.as_deref(),
+                        row.call_id.as_deref(),
+                    ) =>
+                {
+                    summary.read_health.filtered_summaries += 1
+                }
+                Ok(row) if summary.invocations.len() < 256 => summary.invocations.push(row),
+                Ok(_) => summary.read_health.omitted_summaries += 1,
+                Err(error) => {
+                    summary.read_health.rejected_summaries += 1;
+                    diagnostics.push(format!("{source}: {error}"));
+                }
+            }
+        }
+        if target == "tidepool::host_dynamic_tools" && message == "resident tool dispatch failed" {
+            if !matches!(fields["failure_schema"], Atom::Missing)
+                && fields["failure_schema"].as_u64() != Some(1)
+            {
+                diagnostics.push(format!("{source}: unsupported failure observation schema"));
+                continue;
+            }
+            let label = |key: &str| {
+                fields[key]
+                    .as_str()
+                    .and_then(class_label)
+                    .map(str::to_owned)
+            };
+            let execution = recorded_id(&record, "execution");
+            let call_id = recorded_id(&record, "call_id");
+            let actor = fields["actor"]
+                .as_str()
+                .or_else(|| span_field(&record, "actor"))
+                .and_then(actor_key);
+            if matches_selection(
+                timeline_filter,
+                actor.as_deref(),
+                execution.as_deref(),
+                call_id.as_deref(),
+            ) {
+                if summary.failures.len() < MAX_EVENTS_PER_KIND {
+                    summary.failures.push(FailureObservation {
+                        observation_stage: label("observation_stage"),
+                        schema: fields["failure_schema"].as_u64(),
+                        run_id: recorded_id(&record, "run_id"),
+                        request_id: recorded_id(&record, "request_id"),
+                        at_unix_ms: time,
+                        source: source.clone(),
+                        execution,
+                        call_id,
+                        class: label("failure_class"),
+                        phase: label("failure_phase"),
+                        cause_kind: label("cause_kind"),
+                        compiler_close_kind: label("compiler_close_kind"),
+                        compiler_resources_retired: fields["compiler_resources_retired"].as_bool(),
+                        compiler_close_reason: label("compiler_close_reason"),
+                        cancellation_cause: label("cancellation_cause"),
+                    });
+                } else {
+                    summary.read_health.omitted_failures += 1;
+                }
+            }
+        }
         let span = &record.span;
         let spans = record.spans.as_deref();
         if !message.is_empty() {
@@ -942,7 +1350,23 @@ pub(super) fn read_trace(
             _ => (),
         }
     }
-    diagnostics.push(format!("{}: trace record limit reached", path.display()));
+    match reader.fill_buf() {
+        Ok([]) => summary.read_health.end = TraceReadEnd::Eof,
+        Ok(_) => {
+            summary.read_health.end = TraceReadEnd::RecordLimit;
+            diagnostics.push(format!(
+                "{}: trace record limit reached; unread suffix not inspected",
+                path.display()
+            ));
+        }
+        Err(_) => {
+            summary.read_health.end = TraceReadEnd::ReadFailed;
+            diagnostics.push(format!(
+                "{}: trace read failed at record boundary",
+                path.display()
+            ));
+        }
+    }
     (summary, events)
 }
 
@@ -983,6 +1407,305 @@ mod tests {
         assert_eq!(lenient_u64(&record.fields["total_ms"]), Some(19));
         assert_eq!(lenient_u64(&record.fields["preparation_wait_ms"]), None);
         assert_eq!(lenient_u64(&record.fields["incarnation"]), Some(1));
+    }
+
+    #[test]
+    fn production_invocation_summary_roundtrips_through_host_formatter_and_reader() {
+        use tidepool_toolchain::timing::{record_host_work, HostWorkCounter, InvocationTiming};
+        let encoded = crate::exomonad::run_map_trace_action(|| {
+            let span = tracing::info_span!(
+                "cell",
+                execution = "actual-execution",
+                call_id = "actual-call"
+            );
+            let _entered = span.enter();
+            let mut timing = InvocationTiming::start_summary("cell.prepare", "admit");
+            for _ in 0..3 {
+                let nested = InvocationTiming::start_scoped("products.item", "decode");
+                record_host_work(HostWorkCounter::PreparedInputByte, 17);
+                nested.finish(true);
+            }
+            timing.advance("publish");
+            timing.finish(true);
+            InvocationTiming::start_summary("cell.seal", "refuse").finish(false);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        fs::write(&path, encoded).unwrap();
+        let mut diagnostics = Vec::new();
+        let (report, _) = read_trace(
+            &path,
+            Limits::default(),
+            TimeWindow::default(),
+            &mut diagnostics,
+            &TimelineFilter {
+                execution: Some("actual-execution".into()),
+                call_id: Some("actual-call".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(report.read_health.rejected_summaries, 0, "{diagnostics:?}");
+        assert_eq!(report.invocations.len(), 2, "{diagnostics:?}");
+        let prepare = &report.invocations[0];
+        assert!(matches!(prepare.outcome, InvocationOutcome::Complete));
+        assert!(matches!(
+            report.invocations[1].outcome,
+            InvocationOutcome::Error
+        ));
+        assert_eq!(prepare.execution.as_deref(), Some("actual-execution"));
+        assert_eq!(prepare.work.get("PreparedInputByte"), Some(&51));
+        assert_eq!(
+            report.invocations[1].work.get("PreparedInputByte"),
+            Some(&0)
+        );
+        assert_eq!(prepare.work.len(), HostWorkCounter::ALL.len());
+        let nested = prepare
+            .phases
+            .iter()
+            .find(|p| p.sequence == "products.item" && p.phase == "decode")
+            .unwrap();
+        assert_eq!(nested.count, 3);
+        assert_eq!(nested.complete, 3);
+        assert_eq!(
+            prepare.phase_count, 2,
+            "sequential phases exclude nested aggregate intervals"
+        );
+        if let Some(unaccounted) = prepare.unaccounted_wall_ns {
+            assert_eq!(
+                prepare.phase_wall_ns.checked_add(unaccounted),
+                Some(prepare.wall_ns)
+            );
+        }
+        assert!(matches!(report.read_health.end, TraceReadEnd::Eof));
+    }
+
+    #[test]
+    fn trace_record_bound_distinguishes_exact_eof_from_unread_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let fixture = invocation_fixture();
+        let limits = Limits {
+            actors: 1,
+            records_per_actor: 1,
+            ..Limits::default()
+        };
+        fs::write(&path, format!("{fixture}\n")).unwrap();
+        let read = || {
+            read_trace(
+                &path,
+                limits,
+                TimeWindow::default(),
+                &mut vec![],
+                &TimelineFilter::default(),
+            )
+            .0
+        };
+        assert!(matches!(read().read_health.end, TraceReadEnd::Eof));
+        fs::write(&path, format!("{fixture}\n{{truncated suffix")).unwrap();
+        let report = read();
+        assert!(matches!(report.read_health.end, TraceReadEnd::RecordLimit));
+        assert_eq!(report.read_health.records, 1);
+        assert_eq!(
+            report.read_health.invalid_json, 0,
+            "unread suffix was not classified"
+        );
+    }
+
+    #[test]
+    fn producer_health_observations_never_imply_complete_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = dir.path().join("run.jsonl");
+        let path = dir.path().join("run-trace-health.json");
+        assert!(matches!(
+            ProducerTraceHealth::read(&trace),
+            ProducerTraceHealth::Missing { .. }
+        ));
+        for snapshot in ["startup", "interval", "owner_dropped"] {
+            fs::write(
+                &path,
+                serde_json::json!({"schema":1,"observed_at_unix_ms":123,"snapshot":snapshot,
+                "queue_dropped_records":7,"write_errors":2,"flush_errors":1})
+                .to_string(),
+            )
+            .unwrap();
+            let ProducerTraceHealth::Observed {
+                observation,
+                source,
+            } = ProducerTraceHealth::read(&trace)
+            else {
+                panic!("valid health observation");
+            };
+            assert_eq!(observation.queue_dropped_records, 7);
+            assert_eq!(observation.observed_at_unix_ms, 123);
+            assert_eq!(source, path.display().to_string());
+        }
+        for payload in [
+            r#"{"schema":2}"#,
+            r#"{"schema":1,"snapshot":"owner_dropped"}"#,
+            "not JSON",
+        ] {
+            fs::write(&path, payload).unwrap();
+            assert!(matches!(
+                ProducerTraceHealth::read(&trace),
+                ProducerTraceHealth::Invalid { .. }
+            ));
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            ProducerTraceHealth::read(&trace),
+            ProducerTraceHealth::Inaccessible { .. }
+        ));
+    }
+
+    fn invocation_fixture() -> serde_json::Value {
+        serde_json::json!({"timestamp":"2026-09-23T10:00:00Z","target":"exomonad_harness::timing",
+            "span":{"name":"cell","execution":"exec-1","call_id":"call-1"},
+            "fields":{"message":"cell timing summary","timing_kind":"invocation_summary","schema":2,
+                "sequence":"cell.prepare","outcome":"error","clock_domain":"CLOCK_MONOTONIC","inclusive":true,
+                "coverage":"sequential_phase_intervals","aggregate_coverage":"inclusive_nested_intervals",
+                "cpu_scope":"current_thread","wall_ns":100,"phase_count":1,"phase_wall_ns":80,
+                "unaccounted_wall_ns":20,"thread_cpu_ns":0,
+                "phases_json":r#"[{"sequence":"prepare","phase":"compile","count":1,"wall_ns":80,"thread_cpu_ns":null,"complete":0,"error":1,"early_exit":0,"panic":0}]"#,
+                "work_json":r#"{"CompileViewCapture":0}"#}})
+    }
+
+    #[test]
+    fn invocation_summary_preserves_missing_zero_nested_coverage_and_exact_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let first = invocation_fixture();
+        let mut second = first.clone();
+        second["span"]["execution"] = "exec-2".into();
+        second["span"].as_object_mut().unwrap().remove("call_id");
+        let legacy = serde_json::json!({"timestamp":"2026-09-23T10:00:00Z","target":"exomonad_actor::call_timing",
+            "fields":{"message":"call timing","actor":1,"incarnation":1,"tool":"haskell","total_ms":1}});
+        fs::write(&path, format!("{first}\n{second}\n{legacy}\n")).unwrap();
+        let (summary, events) = read_trace(
+            &path,
+            Limits::default(),
+            TimeWindow::default(),
+            &mut vec![],
+            &TimelineFilter {
+                call_id: Some("call-1".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(summary.invocations.len(), 1);
+        assert_eq!(summary.read_health.filtered_summaries, 1);
+        assert_eq!(
+            events.calls.len(),
+            1,
+            "legacy review remains a separate projection"
+        );
+        let row = &summary.invocations[0];
+        assert_eq!(row.thread_cpu_ns, Some(0));
+        assert_eq!(row.phase_thread_cpu_ns, None);
+        assert_eq!(row.start_ns, None);
+        assert_eq!(row.work.get("CompileViewCapture"), Some(&0));
+        assert_eq!(row.work.get("CompileViewBuild"), None);
+        assert_eq!(row.phases[0].error, 1);
+        assert_eq!(row.source, format!("{}:1", path.display()));
+        assert_eq!(row.aggregate_coverage, "inclusive_nested_intervals");
+        assert!(matches!(summary.read_health.end, TraceReadEnd::Eof));
+    }
+
+    #[test]
+    fn invocation_summary_refuses_unknown_schema_wrong_types_and_inconsistent_counts() {
+        for (key, value) in [
+            ("schema", serde_json::json!(3)),
+            ("thread_cpu_ns", serde_json::json!("0")),
+            ("thread_cpu_ns", serde_json::json!({"invalid":0})),
+            ("work_json", serde_json::json!(r#"{"UnknownCounter":0}"#)),
+            (
+                "work_json",
+                serde_json::json!(r#"{"CompileViewCapture":-1}"#),
+            ),
+            (
+                "phases_json",
+                serde_json::json!(
+                    r#"[{"sequence":"s","phase":"p","count":2,"wall_ns":0,"thread_cpu_ns":null,"complete":1,"error":0,"early_exit":0,"panic":0}]"#
+                ),
+            ),
+        ] {
+            let mut fixture = invocation_fixture();
+            fixture["fields"][key] = value;
+            let encoded = serde_json::to_vec(&fixture).unwrap();
+            let record: Record<'_> = serde_json::from_slice(&encoded).unwrap();
+            assert!(
+                InvocationSummary::read(&record, 0, "test:1".into()).is_err(),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn invocation_summary_retention_and_payload_budgets_report_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let fixture = invocation_fixture();
+        fs::write(&path, format!("{fixture}\n").repeat(257)).unwrap();
+        let (summary, _) = read_trace(
+            &path,
+            Limits::default(),
+            TimeWindow::default(),
+            &mut vec![],
+            &TimelineFilter::default(),
+        );
+        assert_eq!(summary.invocations.len(), 256);
+        assert_eq!(summary.read_health.omitted_summaries, 1);
+        let mut large = fixture;
+        large["fields"]["phases_json"] = " ".repeat(131_073).into();
+        let encoded = serde_json::to_vec(&large).unwrap();
+        let record: Record<'_> = serde_json::from_slice(&encoded).unwrap();
+        assert!(InvocationSummary::read(&record, 0, "large:1".into())
+            .unwrap_err()
+            .contains("budget"));
+    }
+
+    #[test]
+    fn trace_health_and_failure_facts_preserve_partial_and_unavailable_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let read = |path: &Path| {
+            read_trace(
+                path,
+                Limits::default(),
+                TimeWindow::default(),
+                &mut vec![],
+                &TimelineFilter::default(),
+            )
+            .0
+        };
+        assert!(matches!(read(&path).read_health.end, TraceReadEnd::Missing));
+        let inaccessible = dir.path().join("not-a-directory");
+        fs::write(&inaccessible, "file").unwrap();
+        assert!(matches!(
+            read(&inaccessible.join("trace")).read_health.end,
+            TraceReadEnd::Inaccessible
+        ));
+        let failure = serde_json::json!({"timestamp":"2026-09-23T10:00:00Z","target":"tidepool::host_dynamic_tools",
+            "span":{"name":"cell","execution":"exec-1"},"fields":{"message":"resident tool dispatch failed",
+            "failure_class":"compile","failure_phase":"prepare","compiler_close_kind":"unconfirmed",
+            "cancellation_cause":"explicit_cancellation","error":"secret source must not classify"}});
+        fs::write(&path, format!("{{bad}}\n{{}}\n{failure}\n{{")).unwrap();
+        let report = read(&path);
+        assert_eq!(report.read_health.invalid_json, 1);
+        assert_eq!(report.read_health.invalid_timestamp, 1);
+        assert!(matches!(
+            report.read_health.end,
+            TraceReadEnd::IncompleteTail
+        ));
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(
+            report.failures[0].compiler_close_kind.as_deref(),
+            Some("unconfirmed")
+        );
+        assert_eq!(report.failures[0].cause_kind, None);
+        assert_eq!(report.failures[0].call_id, None);
+        assert!(!serde_json::to_string(&report)
+            .unwrap()
+            .contains("secret source"));
     }
 
     #[test]

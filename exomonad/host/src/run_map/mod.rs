@@ -36,8 +36,10 @@ pub use review::{
 };
 use serde::Serialize;
 pub use trace::{
-    ActorLifecycle, CallTiming, Cancellation, CorrelationCounts, DurationSummary, RunProvenance,
-    TimelineEvent, TimelineFilter, TimingLink, TraceSummary,
+    ActorLifecycle, CallTiming, Cancellation, CorrelationCounts, DurationSummary,
+    FailureObservation, InvocationOutcome, InvocationSummary, PhaseObservation,
+    ProducerTraceHealth, RunProvenance, TimelineEvent, TimelineFilter, TimingLink,
+    TraceProducerObservation, TraceReadEnd, TraceReadHealth, TraceSnapshot, TraceSummary,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -573,6 +575,33 @@ impl RunMap {
             output.push_str(
                 "\n    typed refusal total unknown; no complete structured source consumed",
             );
+        }
+        output.push_str(&format!("\n  trace reader: {:?}; records={} malformed={} untimed={} rejected summaries={} omitted summaries={}; producer completeness is separate",
+            self.trace.read_health.end, self.trace.read_health.records, self.trace.read_health.invalid_json,
+            self.trace.read_health.invalid_timestamp, self.trace.read_health.rejected_summaries, self.trace.read_health.omitted_summaries));
+        output.push_str(&format!("\n  producer trace health: {:?}; coverage incomplete/unknown, snapshot is not a final flush receipt", self.trace.producer_health));
+        output.push_str("\n  invocation summaries (inclusive; separate from legacy call timings; no inferred joins):");
+        if self.trace.invocations.is_empty() {
+            output.push_str(" unavailable in selected evidence");
+        }
+        for row in &self.trace.invocations {
+            output.push_str(&format!("\n    {} {:?} execution={:?} call={:?} wall={}ns sequential phases={}ns/{} unaccounted={:?}ns CPU={:?}ns source={}",
+                row.sequence, row.outcome, row.execution, row.call_id, row.wall_ns, row.phase_wall_ns,
+                row.phase_count, row.unaccounted_wall_ns, row.thread_cpu_ns, row.source));
+            for phase in &row.phases {
+                output.push_str(&format!("\n      {}.{} count={} inclusive={}ns CPU={:?}ns complete={} error={} early_exit={} panic={}",
+                    phase.sequence, phase.phase, phase.count, phase.wall_ns, phase.thread_cpu_ns,
+                    phase.complete, phase.error, phase.early_exit, phase.panic));
+            }
+            output.push_str(&format!(
+                "\n      observed work={:?}; absent counters unknown",
+                row.work
+            ));
+        }
+        for failure in &self.trace.failures {
+            output.push_str(&format!("\n    failure observation execution={:?} call={:?} class={:?} phase={:?} cause={:?} close={:?} cancellation={:?} source={}",
+                failure.execution, failure.call_id, failure.class, failure.phase, failure.cause_kind,
+                failure.compiler_close_kind, failure.cancellation_cause, failure.source));
         }
         for diagnostic in &self.diagnostics {
             output.push_str(&format!("\n    diagnostic: {diagnostic}"));

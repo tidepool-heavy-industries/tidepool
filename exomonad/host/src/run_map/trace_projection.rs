@@ -12,6 +12,7 @@ use std::ops::Index;
 pub(super) enum Atom<'a> {
     #[default]
     Missing,
+    Invalid,
     Text(Cow<'a, str>),
     Number(serde_json::Number),
     Bool(bool),
@@ -89,17 +90,17 @@ impl<'de> Visitor<'de> for AtomSeed {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
         while sequence.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(Atom::Missing)
+        Ok(Atom::Invalid)
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(Atom::Missing)
+        Ok(Atom::Invalid)
     }
 }
 
 // These are the complete fields consumed by TraceEvents, summaries and timeline.
 // Keeping a fixed roster prevents unrelated values from entering the projection.
-const EVENT_FIELDS: [&str; 37] = [
+const EVENT_FIELDS: [&str; 66] = [
     "actor",
     "call_id",
     "checkout_hold_ms",
@@ -113,6 +114,8 @@ const EVENT_FIELDS: [&str; 37] = [
     "exec_ms",
     "execution",
     "failure_class",
+    "failure_schema",
+    "observation_stage",
     "from_slot",
     "incarnation",
     "index",
@@ -137,11 +140,40 @@ const EVENT_FIELDS: [&str; 37] = [
     "to_request",
     "tool",
     "total_ms",
+    "timing_kind",
+    "schema",
+    "sequence",
+    "clock_domain",
+    "inclusive",
+    "coverage",
+    "aggregate_coverage",
+    "start_ns",
+    "end_ns",
+    "wall_ns",
+    "phase_count",
+    "phase_wall_ns",
+    "unaccounted_wall_ns",
+    "cpu_scope",
+    "thread_cpu_ns",
+    "phase_thread_cpu_ns",
+    "unaccounted_thread_cpu_ns",
+    "phases_json",
+    "work_json",
+    "failure_phase",
+    "cause_kind",
+    "compiler_close_kind",
+    "compiler_resources_retired",
+    "compiler_close_reason",
+    "cancellation_cause",
+    "run_id",
+    "request_id",
 ];
-const SPAN_FIELDS: [&str; 6] = [
+const SPAN_FIELDS: [&str; 8] = [
     "actor",
     "call_id",
     "compile_request",
+    "run_id",
+    "request_id",
     "execution",
     "name",
     "tool",
@@ -171,8 +203,8 @@ impl<const N: usize> Object<'_, N> {
         }
     }
 }
-pub(super) type Fields<'a> = Object<'a, 37>;
-pub(super) type Span<'a> = Object<'a, 6>;
+pub(super) type Fields<'a> = Object<'a, 66>;
+pub(super) type Span<'a> = Object<'a, 8>;
 
 struct ObjectSeed<const N: usize>(&'static [&'static str; N]);
 impl<'de, const N: usize> DeserializeSeed<'de> for ObjectSeed<N> {
