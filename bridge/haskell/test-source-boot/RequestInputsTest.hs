@@ -136,7 +136,7 @@ import Tidepool.ExactScope
   , readWorldSuccessorWithOwner, worldSuccessorFacts, worldSuccessorChangedAliases
   , readWorldBindingInputs, worldBindingSymbol, worldBindingRow, worldBindingRowFactCID, worldBindingRowInterface
   , readWorldCellOperandWithOwner, worldCellOperandInterface, worldCellOperandTypes, worldCellOperandBinding, mergeWorldTypeInputs
-  , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, ExactInterfaceEvidence(..), canonicalOrigin, isSourceOriginal, hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, WorldInputsFailure(..), WorldInputsFailureCause(..) )
+  , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, ExactInterfaceEvidence(..), canonicalOrigin, isSourceOriginal, hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, verifiedWorldDeclarationTypeInputs, WorldInputsFailure(..), WorldInputsFailureCause(..) )
 import Tidepool.FatIface (readPackageInterface)
 import Tidepool.CompilerRequest (withBoundCompilerRequest, runBoundWorldQuery, runBoundWorldCellPlan, boundWorldCellPreparation
   , prepareWorldCell, commitPreparedWorldDependencies
@@ -2755,9 +2755,10 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
           ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
           ,"__tidepool_cell_check :: Eff '[] ()"
           ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
-        lexical lines' parcel = case deserialiseFromBytes decodeTerm (BL.fromStrict parcel) of
+        lexical = lexicalWithSurface TNull
+        lexicalWithSurface surface lines' parcel = case deserialiseFromBytes decodeTerm (BL.fromStrict parcel) of
           Right (remaining,TList [context,primary,rows,durable,TList blocks,_]) | BL.null remaining -> do
-            let body = encode (TList [TString "TPCWLEX2",TList (map (TString . T.pack) lines'),TNull
+            let body = encode (TList [TString "TPCWLEX2",TList (map (TString . T.pack) lines'),surface
                   ,TList [TInt 0,TString (T.pack observation),TList [],TNull]])
             cid <- worldFixtureCID body
             pure (encode (TList [context,primary,rows,durable
@@ -3306,10 +3307,14 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 [("main",map (\character -> if character == pathSeparator then '.' else character)
                   (dropExtension (BS8.unpack relative)))
                 | (relative,_) <- effectsFiles,takeExtension (BS8.unpack relative) `elem` [".hs",".lhs"]]
-              expectedParentRows = sort
-                [(key,canonicalCertificateSha256 proof,exactSha256 artifact,canonicalSourceSha256 proof)
-                | (key,(artifact,proof,_)) <- Map.toAscList parentClosure,key `Set.member` physicalFixtureNames]
-              inspectParentReceipt completed = do
+              expectedParentRows expectedScope = fmap sort $ forM
+                [key | key <- Map.keys parentClosure,key `Set.member` physicalFixtureNames] $ \key -> do
+                  proof <- maybe (fail "physical-parent oracle lost its genuine proof") pure
+                    (Map.lookup key (scopeModuleInterfaceProofs expectedScope))
+                  let (artifact,_,_) = canonicalInterfaceInput proof
+                  pure (key,canonicalCertificateSha256 proof,exactSha256 artifact,canonicalSourceSha256 proof)
+              inspectParentReceipt expectedScope completed = do
+                expectedRows <- expectedParentRows expectedScope
                 completion <- maybe (fail "reached physical child lost its World completion") pure
                   (completedCompilerWorldCompletion completed)
                 let inputs = worldCompilerCompletionInputs completion
@@ -3317,8 +3322,8 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     freshEdges = [(unit,name,boot) | (("main","FreshParent",False),edges) <- worldCellExactImports inputs
                       ,(_,name,boot,unit) <- edges,unit == "main"]
                     expectedEdges = [("main","Tidepool.Duration",False),("main","Tidepool.Effects.Core",False)]
-                unless (sort selectedRows == expectedParentRows && sort freshEdges == sort expectedEdges)
-                  (fail ("reached physical child changed its complete resident-invocation receipt: " ++ show (selectedRows,freshEdges,expectedParentRows)))
+                unless (sort selectedRows == expectedRows && sort freshEdges == sort expectedEdges)
+                  (fail ("reached physical child changed its complete resident-invocation receipt: " ++ show (selectedRows,freshEdges,expectedRows)))
                 let types = worldCellTypeInterfaces inputs
                     keys = [(exactUnit artifact,exactModule artifact) | (artifact,_) <- types]
                 unless (length keys == Set.size (Set.fromList keys)
@@ -3326,7 +3331,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   (fail "reached physical child lost its exact TYPE roster")
                 forM_ types $ \(artifact,body) -> do
                   proof <- maybe (fail "World TYPE receipt gained an unauthenticated owner") pure
-                    (Map.lookup (exactUnit artifact,exactModule artifact) (scopeModuleInterfaceProofs scope))
+                    (Map.lookup (exactUnit artifact,exactModule artifact) (scopeModuleInterfaceProofs expectedScope))
                   let (expected,_,_) = canonicalInterfaceInput proof
                   unless (exactSha256 artifact == exactSha256 expected && artifactSha256 body == exactSha256 artifact)
                     (fail "World TYPE receipt changed its authenticated bytes")
@@ -3643,7 +3648,47 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
             parentUse BashInputUnrootedRefused selectedChild
           checkWithReceipt "reached-physical-child" freshParentContext omittedLibrary []
             [("FreshParent.hs",freshParentSource [parentImport,childImport])]
-            parentUse BashInputAccepted selectedChild (\_ -> inspectParentReceipt)
+            parentUse BashInputAccepted selectedChild (\_ -> inspectParentReceipt scope)
+          -- A verified declaration facade owns its export inventory without
+          -- granting SOURCE access to its implementation TYPE requirements.
+          (availabilityScopePath,availabilityParcel) <- writeGenuineExecutionScopeWithContext
+            nativeNames [last facadeNames] rootA negativeCapture
+          availabilityScope <- readExactScope availabilityScopePath >>= either fail pure
+          let availabilityEnvironment = prHscEnv (pprPipelineResult negativeOriginal)
+              facadeName = last facadeNames
+          facadeHome <- maybe (fail "source-demand control lost its actual facade HMI") pure
+            (lookupHpt (hsc_HPT availabilityEnvironment) (mkModuleName facadeName))
+          facadeExports <- interfaceExports availabilityEnvironment (hm_iface facadeHome)
+          facadeProof <- maybe (fail "source-demand control lost its exact facade proof") pure
+            (Map.lookup ("main",facadeName) (scopeModuleInterfaceProofs availabilityScope))
+          let (facadeArtifact,_,_) = canonicalInterfaceInput facadeProof
+          facadeSha <- rawWorldHex (exactSha256 facadeArtifact)
+          let surface = TList [TString "main",TString (T.pack facadeName),TBytes facadeSha
+                ,TBytes (encodeDeclarationExports facadeExports)]
+          availableContext <- lexicalWithSurface surface ["import FreshParent"] availabilityParcel
+          let availablePremise selected = do
+                selectedChild selected
+                withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> scopedRunGhc compiler $ do
+                  environment <- getSession
+                  inputOwner <- liftIO newExactInputOwner
+                  admission <- liftIO (hydrateWorldDeclarationInputs inputOwner emptyHydratedInterfaceClosure environment selected)
+                  case admission of
+                    Right (_,_,Just declaration) -> do
+                      let key entry = let artifact = worldTypeEntryArtifact entry in (exactUnit artifact,exactModule artifact)
+                          available = Set.fromList (map key (verifiedWorldDeclarationTypeInputs declaration))
+                      liftIO $ unless (all (`Set.member` available)
+                          [("main","Tidepool.Effects.Core"),("main","Tidepool.Duration")])
+                        (fail "source-demand control did not acquire the physical parent and child as declaration TYPE inputs")
+                    _ -> liftIO (fail "source-demand control lacks its verified declaration facade")
+          checkWithReceipt "already-type-newly-demanded-source" availableContext omittedLibrary []
+            [("FreshParent.hs",freshParentSource [parentImport,childImport])]
+            parentUse BashInputAccepted availablePremise (\_ -> inspectParentReceipt availabilityScope)
+          originalCore <- maybe (fail "source-demand drift control lacks actual Effects.Core bytes") pure
+            (lookup "Tidepool/Effects/Core.hs" effectsFiles)
+          check "already-type-newly-demanded-source-drift" availableContext omittedLibrary
+            [("Tidepool/Effects/Core.hs",originalCore <> "\n-- changed selected source\n")]
+            [("FreshParent.hs",freshParentSource [parentImport,childImport])]
+            parentUse (BashInputSourceRefused "Tidepool.Effects.Core") availablePremise
           check "local-shadowed-quoter" directCarried omittedLibrary [] []
             "boundaryLiteral = let bash = undefined in [bash|literal|]" BashInputUnsupported allSelected
           foreignContext <- lexical [carriedLine,"import qualified Foreign"] parcel
