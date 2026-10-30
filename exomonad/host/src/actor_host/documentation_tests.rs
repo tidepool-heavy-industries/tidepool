@@ -2097,16 +2097,18 @@ async fn routes_forward_without_model_relay_and_retain_callback_failure() {
                                 actor: activation.id.actor(),
                             })
                         }
-                        LocalResidentDeployment::WatchChanged { notification }
-                            if notification.owner == owner =>
-                        {
+                        LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification) if notification.owner == owner) => {
+                let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                             let exomonad_actor::WatchTransition::RouteFailed { detail } =
                                 notification.transition
                             else {
                                 panic!("successful route woke a model: {notification:?}");
                             };
                             Ok(ReviewArrival::RouteFailure { detail })
-                        }
+
+            }
                         other => Err(other),
                     },
                 )
@@ -2467,13 +2469,24 @@ async fn next_project_activation(
                     {
                         Ok(WorkerArrival::Ready(activation))
                     }
-                    LocalResidentDeployment::WatchChanged { notification } => {
+                    LocalResidentDeployment::ModelNotice(ref delivery)
+                        if matches!(
+                            delivery.notice(),
+                            exomonad_actor::ModelNotice::Watch(notification)
+                        ) =>
+                    {
+                        let exomonad_actor::ModelNotice::Watch(notification) =
+                            delivery.notice().clone()
+                        else {
+                            unreachable!("notice kind matched above")
+                        };
+
                         if let exomonad_actor::WatchTransition::RouteFailed { detail } =
                             &notification.transition
                         {
                             panic!("route failed while awaiting worker admission: {detail}");
                         }
-                        Err(LocalResidentDeployment::WatchChanged { notification })
+                        Err(event)
                     }
                     LocalResidentDeployment::Retired { actor, terminal } => {
                         panic!(

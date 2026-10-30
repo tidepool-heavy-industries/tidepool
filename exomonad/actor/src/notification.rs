@@ -214,50 +214,6 @@ impl std::fmt::Debug for ModelNoticeDelivery {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct WatchNoticeDelivery(pub(crate) ModelNoticeDelivery);
-
-impl std::ops::Deref for WatchNoticeDelivery {
-    type Target = crate::request::WatchNotification;
-    fn deref(&self) -> &Self::Target {
-        match self.0.notice() {
-            ModelNotice::Watch(notice) => notice,
-            _ => unreachable!("watch offer kind issued by registry"),
-        }
-    }
-}
-
-impl WatchNoticeDelivery {
-    pub fn into_delivery(self) -> ModelNoticeDelivery {
-        self.0
-    }
-    pub fn into_notification(self) -> crate::request::WatchNotification {
-        (*self).clone()
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct SettlementNoticeDelivery(pub(crate) ModelNoticeDelivery);
-
-impl std::ops::Deref for SettlementNoticeDelivery {
-    type Target = crate::request::SettlementNotification;
-    fn deref(&self) -> &Self::Target {
-        match self.0.notice() {
-            ModelNotice::Settlement(notice) => notice,
-            _ => unreachable!("settlement offer kind issued by registry"),
-        }
-    }
-}
-
-impl SettlementNoticeDelivery {
-    pub fn into_delivery(self) -> ModelNoticeDelivery {
-        self.0
-    }
-    pub fn into_notification(self) -> crate::request::SettlementNotification {
-        (*self).clone()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, tidepool_bridge_derive::ToHaskell)]
 pub enum NotificationError {
     #[haskell(module = "Tidepool.Effects.Core", name = "NotificationUnauthorized")]
@@ -585,5 +541,130 @@ mod tests {
             too_large.into_wire(),
             Err(NotificationError::InvalidReceipt)
         );
+    }
+}
+
+#[cfg(test)]
+mod model_notice_tests {
+    use super::*;
+
+    fn issued() -> Arc<ModelNoticeState> {
+        let owner = ActorRef::first(crate::ActorId(81));
+        ModelNoticeState::new(
+            "one-subscription".into(),
+            ModelNotice::Settlement(crate::request::SettlementNotification {
+                owner,
+                request: crate::RequestId(1),
+                label: "done".into(),
+                transition: crate::SettlementTransition::Ready,
+                reply_preview: None,
+                target_path: None,
+                target_revision: None,
+                command_job: None,
+                occurred_at_unix_ms: 1,
+                sequence: crate::request::ActorEventSequence(1),
+                watermark: crate::request::ActorEventSequence(1),
+            }),
+        )
+    }
+
+    #[test]
+    fn offer_drop_refusal_and_uncertain_write_cannot_become_acceptance() {
+        let state = issued();
+        let offer = state.offer().unwrap();
+        let clone = offer.clone();
+        drop(offer);
+        assert_eq!(state.outcome(), ModelNoticeOutcome::Offered);
+        drop(clone);
+        assert_eq!(
+            state.outcome(),
+            ModelNoticeOutcome::Unconfirmed(ModelNoticeRefusal::Dropped)
+        );
+        assert!(state.offer().is_none());
+        for reason in [
+            ModelNoticeRefusal::WrongIncarnation,
+            ModelNoticeRefusal::Unavailable,
+            ModelNoticeRefusal::UncertainWrite("append may have committed".into()),
+        ] {
+            let state = issued();
+            let offer = state.offer().unwrap();
+            assert_eq!(
+                offer.admit_to_inbox("inbox".into(), || Err(reason.clone())),
+                Err(reason.clone())
+            );
+            let before = state.outcome();
+            assert_eq!(
+                offer.admit_to_inbox("inbox".into(), || panic!("cannot retry refused custody")),
+                Err(reason)
+            );
+            assert_eq!(state.outcome(), before);
+        }
+    }
+
+    #[test]
+    fn panic_during_admission_retains_uncertainty() {
+        let state = issued();
+        let offer = state.offer().unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = offer.admit_to_inbox("inbox".into(), || panic!("lost after append"));
+        }))
+        .is_err());
+        assert_eq!(
+            state.outcome(),
+            ModelNoticeOutcome::Unconfirmed(ModelNoticeRefusal::Dropped)
+        );
+    }
+
+    #[test]
+    fn duplicate_clones_serialize_full_publication_and_retain_exact_acceptance() {
+        let state = issued();
+        let first = state.offer().unwrap();
+        let delayed = first.clone();
+        let retained = first.clone();
+        let (entered, first_entered) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let (started, second_started) = std::sync::mpsc::channel();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_calls = calls.clone();
+        let a = std::thread::spawn(move || {
+            first.admit_to_inbox("inbox".into(), || {
+                first_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                entered.send(()).unwrap();
+                resume.recv().unwrap();
+                Ok(17)
+            })
+        });
+        first_entered.recv().unwrap();
+        let second_calls = calls.clone();
+        let b = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            delayed.admit_to_inbox("inbox".into(), || {
+                second_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(18)
+            })
+        });
+        second_started.recv().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(a.join().unwrap(), Ok(()));
+        assert_eq!(b.join().unwrap(), Ok(()));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let ModelNoticeOutcome::Accepted(receipt) = state.outcome() else {
+            panic!("accepted")
+        };
+        assert_eq!(receipt.sequence, 17);
+        assert_eq!(receipt.inbox, "inbox");
+        // Once accepted, a late clone never invokes the publication callback,
+        // regardless of what bounded receipt evidence the inbox has evicted.
+        let offer = retained;
+        assert_eq!(
+            offer.admit_to_inbox("inbox".into(), || panic!("must not republish")),
+            Ok(())
+        );
+        assert_eq!(
+            offer.admit_to_inbox("another-inbox".into(), || panic!("wrong inbox")),
+            Err(ModelNoticeRefusal::ReceiptMismatch)
+        );
+        offer.rejected(ModelNoticeRefusal::Unavailable);
+        assert_eq!(state.outcome(), ModelNoticeOutcome::Accepted(receipt));
     }
 }

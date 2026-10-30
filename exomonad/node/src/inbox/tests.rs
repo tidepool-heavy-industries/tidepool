@@ -858,3 +858,97 @@ fn redelivery_after_a_lost_retirement_write_does_not_queue_twice() {
 
 #[path = "history_properties.rs"]
 mod history_properties;
+
+#[test]
+fn tracked_once_accepts_out_of_order_distinct_events_and_deduplicates_after_compaction() {
+    let (_dir, rows, cursor, inbox) = tracked();
+    let later = inbox
+        .publish_tracked_once("later event".into(), "subscription:2".into())
+        .unwrap();
+    let earlier = inbox
+        .publish_tracked_once("earlier event".into(), "subscription:1".into())
+        .unwrap();
+    assert!(later.newly_published && earlier.newly_published);
+    assert_ne!(later.sequence, earlier.sequence);
+    for sequence in [later.sequence, earlier.sequence] {
+        inbox
+            .begin_tracked_delivery(sequence)
+            .unwrap()
+            .submitted()
+            .unwrap();
+        let context = if sequence == later.sequence {
+            "subscription:2"
+        } else {
+            "subscription:1"
+        }
+        .to_string();
+        inbox.confirm_presented_exact(sequence, &context).unwrap();
+    }
+    for n in 0..COMPACT_ACKNOWLEDGED_ROWS {
+        let row = inbox.publish(format!("compact {n}")).unwrap();
+        inbox.acknowledge(row.sequence).unwrap();
+    }
+    assert!(lock_state(&inbox.state).compacted_through >= earlier.sequence);
+    drop(inbox);
+    let inbox = open_paths::<String, String>(&rows, &cursor).unwrap();
+    let repeated = inbox
+        .publish_tracked_once("same immutable event".into(), "subscription:1".into())
+        .unwrap();
+    assert!(!repeated.newly_published);
+    assert_eq!(repeated.sequence, earlier.sequence);
+}
+
+#[test]
+fn concurrent_tracked_once_publications_append_one_row() {
+    let (_dir, _rows, _cursor, inbox) = tracked();
+    let inbox = std::sync::Arc::new(inbox);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let workers = (0..2)
+        .map(|_| {
+            let inbox = inbox.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                inbox
+                    .publish_tracked_once("event".into(), "exact event".into())
+                    .unwrap()
+            })
+        })
+        .collect::<Vec<_>>();
+    barrier.wait();
+    let publications = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(publications[0].sequence, publications[1].sequence);
+    assert_eq!(
+        publications
+            .iter()
+            .filter(|publication| publication.newly_published)
+            .count(),
+        1
+    );
+    assert_eq!(lock_state(&inbox.state).pending.len(), 1);
+}
+
+#[test]
+fn tracked_once_uncertain_append_is_fenced_until_reopen_reconciles_the_exact_event() {
+    let (_dir, rows, cursor, inbox) = tracked();
+    *lock(&inbox.fault) = Some(FaultPoint::AfterAppend);
+    assert!(matches!(
+        inbox.publish_tracked_once("event".into(), "exact event".into()),
+        Err(InboxError::UncertainWrite { .. })
+    ));
+    assert!(matches!(
+        inbox.publish_tracked_once("event".into(), "exact event".into()),
+        Err(InboxError::Poisoned)
+    ));
+    drop(inbox);
+    let inbox = open_paths::<String, String>(&rows, &cursor).unwrap();
+    let publication = inbox
+        .publish_tracked_once("event".into(), "exact event".into())
+        .unwrap();
+    assert_eq!(publication.sequence, 1);
+    assert!(!publication.newly_published);
+    assert_eq!(lock_state(&inbox.state).pending.len(), 1);
+}

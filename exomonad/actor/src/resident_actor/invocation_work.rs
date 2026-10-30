@@ -1416,12 +1416,15 @@ impl InvocationWork {
         // Reserved identities never reached a target. Preserve the original
         // rollback fence even after cleanup ownership transfers, before target
         // cancellation changes any request state.
-        let (_, notifications) = environment
+        environment
             .requests
             .abort_unsubmitted(self.owner, &self.reservation);
         // Model delivery has separate registry/inbox custody. Offering this
         // observation does not acknowledge target or physical resource cleanup.
-        publish_request_notifications(&environment.requests, &environment.deployments).await;
+        drop(publish_request_notifications(
+            &environment.requests,
+            &environment.deployments,
+        ));
         let mut request_cancellations = Vec::new();
         for request in environment
             .requests
@@ -1496,7 +1499,7 @@ impl InvocationWork {
         .is_err()
         {
             cleanup.settlement_notifications_pending =
-                environment.requests.has_settlement_notifications();
+                environment.requests.has_pending_model_notices();
         }
         let unresolved = {
             let state = self.state.lock();

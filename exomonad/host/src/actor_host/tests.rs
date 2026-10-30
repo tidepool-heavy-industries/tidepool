@@ -1949,7 +1949,10 @@ async fn notification_admission_and_poll_preserve_typed_request_bindings() {
             "owner settlement notification",
             Duration::from_secs(120),
             move |event| match event {
-                LocalResidentDeployment::SettlementChanged { notification } => {
+                LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
+                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                     assert_eq!(notification.owner, owner_actor);
                     assert_eq!(notification.label, "notification-original");
                     assert_eq!(
@@ -1957,7 +1960,8 @@ async fn notification_admission_and_poll_preserve_typed_request_bindings() {
                         exomonad_actor::SettlementTransition::Ready
                     );
                     Ok(())
-                }
+
+            }
                 other => Err(other),
             },
         )
@@ -2274,14 +2278,18 @@ async fn settlement_notice_carries_a_structured_reply_whole_within_budget() {
             "owner settlement notification carries the whole reply",
             Duration::from_secs(120),
             move |event| match event {
-                LocalResidentDeployment::SettlementChanged { notification } => {
+                LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
+                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                     let preview = notification.reply_preview.as_deref().unwrap_or_default();
                     assert!(preview.len() > 512, "{preview}");
                     assert!(preview.starts_with("[reply line 10,\n"), "{preview}");
                     assert!(preview.ends_with("reply line 99]"), "{preview}");
                     assert!(!preview.contains("notice budget"), "{preview}");
                     Ok(())
-                }
+
+            }
                 other => Err(other),
             },
         )
@@ -3320,7 +3328,10 @@ async fn settlement_notice_carries_a_readable_reply_preview() {
             "owner settlement notification carries the reply text",
             Duration::from_secs(120),
             move |event| match event {
-                LocalResidentDeployment::SettlementChanged { notification } => {
+                LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
+                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                     assert_eq!(notification.owner, owner_actor);
                     assert_eq!(
                         notification.transition,
@@ -3335,7 +3346,8 @@ async fn settlement_notice_carries_a_readable_reply_preview() {
                         notification.reply_preview
                     );
                     Ok(())
-                }
+
+            }
                 other => Err(other),
             },
         )
@@ -3386,7 +3398,10 @@ async fn settlement_notice_carries_a_readable_reply_preview_for_text() {
             "owner settlement notification carries the reply text",
             Duration::from_secs(120),
             move |event| match event {
-                LocalResidentDeployment::SettlementChanged { notification } => {
+                LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
+                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                     assert_eq!(notification.owner, owner_actor);
                     assert_eq!(
                         notification.transition,
@@ -3401,7 +3416,8 @@ async fn settlement_notice_carries_a_readable_reply_preview_for_text() {
                         notification.reply_preview
                     );
                     Ok(())
-                }
+
+            }
                 other => Err(other),
             },
         )

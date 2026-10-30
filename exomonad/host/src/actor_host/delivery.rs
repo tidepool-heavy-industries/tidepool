@@ -27,7 +27,7 @@ pub(super) fn model_notice_message(delivery: &exomonad_actor::ModelNoticeDeliver
     }
 }
 
-fn admit_model_notice(
+pub(super) fn admit_model_notice(
     delivery: &exomonad_actor::ModelNoticeDelivery,
     binding: &embedded_harness::EmbeddedActorBinding,
 ) -> Result<(), exomonad_actor::ModelNoticeRefusal> {

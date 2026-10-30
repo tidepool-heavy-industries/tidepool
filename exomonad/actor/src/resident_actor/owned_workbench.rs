@@ -2653,24 +2653,14 @@ where
                 let (result, notifications) =
                     behavior.complete_workbench_finalization(&mut owned.state, result);
                 if !notifications.is_empty()
-                    || behavior.environment.requests.has_settlement_notifications()
+                    || behavior.environment.requests.has_pending_model_notices()
                 {
-                    let environment = behavior.environment.clone();
-                    return Ok(WorkbenchAdvance::Park(Self::owned_step_task(
-                        owned,
-                        move |_owned| {
-                            Box::pin(async move {
-                                publish_request_notifications(
-                                    &environment.requests,
-                                    &environment.deployments,
-                                )
-                                .await;
-                            })
-                        },
-                        move |_behavior, _kernel, owned, ()| {
-                            Self::complete_owned_finalization(owned, result)
-                        },
-                    )));
+                    // Attention transfer has separate registry/inbox custody;
+                    // channel backpressure cannot retain an invocation's settlement.
+                    drop(publish_request_notifications(
+                        &behavior.environment.requests,
+                        &behavior.environment.deployments,
+                    ));
                 }
                 Self::complete_owned_finalization(owned, result)
             },

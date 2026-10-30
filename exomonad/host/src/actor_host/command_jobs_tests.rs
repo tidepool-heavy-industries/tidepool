@@ -2036,11 +2036,13 @@ async fn command_skill_examples_execute_in_the_resident_workbench() {
                         "check watch",
                         Duration::from_secs(30),
                         |event| match event {
-                            LocalResidentDeployment::WatchChanged { notification }
-                                if notification.label == "check-done" =>
-                            {
-                                Ok(notification.into_notification())
-                            }
+                            LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification) if notification.label == "check-done") => {
+                let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
+                                Ok(notification)
+
+            }
                             other => Err(other),
                         },
                     )
@@ -2946,11 +2948,13 @@ async fn command_settlement(campaign: &mut TestCampaign) -> exomonad_actor::Sett
             "command settlement notice",
             Duration::from_secs(30),
             |event| match event {
-                LocalResidentDeployment::SettlementChanged { notification }
-                    if notification.command_job.is_some() =>
-                {
-                    Ok(notification.into_notification())
-                }
+                LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification) if notification.command_job.is_some()) => {
+                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
+                    Ok(notification)
+
+            }
                 other => Err(other),
             },
         )
@@ -3019,9 +3023,11 @@ async fn structured_bash_explicit_yield_retains_owned_job_without_completion_not
                 assert!(
                     campaign
                         .observe_deployment(Duration::from_millis(100), |event| match event {
-                            LocalResidentDeployment::SettlementChanged { notification }
-                                if notification.command_job.is_some() =>
-                                Ok(notification.into_notification()),
+                            LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification) if notification.command_job.is_some()) => {
+                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+                Ok(notification)
+            },
                             other => Err(other),
                         })
                         .await
@@ -3084,9 +3090,11 @@ async fn structured_bash_default_waits_until_terminal_without_completion_notice(
                 assert!(
                     campaign
                         .observe_deployment(Duration::from_millis(100), |event| match event {
-                            LocalResidentDeployment::SettlementChanged { notification }
-                                if notification.command_job.is_some() =>
-                                Ok(notification.into_notification()),
+                            LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification) if notification.command_job.is_some()) => {
+                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+                Ok(notification)
+            },
                             other => Err(other),
                         })
                         .await
@@ -3169,7 +3177,7 @@ async fn sibling_actor_progresses_during_foreground_command_wait() {
     };
     assert!(rendered.contains("not authorized"), "{rendered}");
     campaign.assert_no_deployment("foreign observation armed an owner notice", |event| {
-        matches!(event, LocalResidentDeployment::SettlementChanged { notification } if notification.command_job.is_some())
+        matches!(event, LocalResidentDeployment::ModelNotice(delivery) if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification) if notification.command_job.is_some()))
     });
 
     let policy = campaign.root_installation.policy.clone();
@@ -3344,8 +3352,19 @@ case report of
                 assert!(
                     campaign
                         .observe_deployment(Duration::from_millis(100), |event| match event {
-                            LocalResidentDeployment::WatchChanged { notification } =>
-                                Ok(notification.into_notification()),
+                            LocalResidentDeployment::ModelNotice(ref delivery)
+                                if matches!(
+                                    delivery.notice(),
+                                    exomonad_actor::ModelNotice::Watch(notification)
+                                ) =>
+                            {
+                                let exomonad_actor::ModelNotice::Watch(notification) =
+                                    delivery.notice().clone()
+                                else {
+                                    unreachable!("notice kind matched above")
+                                };
+                                Ok(notification)
+                            }
                             other => Err(other),
                         })
                         .await
@@ -3394,30 +3413,24 @@ async fn watched_command_jobs_wake_once_with_a_typed_report() {
             "watch notice",
             Duration::from_secs(30),
             |event| match event {
-                LocalResidentDeployment::WatchChanged { notification }
-                    if notification.label == "check-done" =>
-                {
-                    Ok(notification.into_notification())
-                }
+                LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification) if notification.label == "check-done") => {
+                let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
+                    Ok(notification)
+
+            }
                 other => Err(other),
             },
         )
         .await;
-    // Explicit background reporting and the explicit watch are independent.
-    let settlement = campaign
-        .next_deployment("background settlement notice", Duration::from_secs(30), |event| match event {
-            LocalResidentDeployment::SettlementChanged { notification } => Ok(notification),
-            other => Err(other),
-        })
-        .await;
-    assert!(settlement.command_job.is_some());
-    assert!(campaign
-        .observe_deployment(Duration::from_millis(100), |event| match event {
-            LocalResidentDeployment::SettlementChanged { notification } => Ok(notification.into_notification()),
-            other => Err(other),
-        })
-        .await
-        .is_deadline());
+    // The named watch observes the same results without consuming either
+    // explicitly armed background/detached owner notice.
+    let mut jobs = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let notice = command_settlement(campaign).await;
+        assert!(jobs.insert(notice.command_job.expect("command owner notice")));
+    }
     let source = format!(
         "WatchReady (report, foreground) <- pollWatch checked\nRight captured <- Cmd.captureReport check\nif Cmd.commandOutcome (Cmd.completionResult report) == Cmd.CommandExited 101 && fmap Cmd.sourceCommit (Cmd.completionSource report) == Just (Just \"{commit}\") && Cmd.reportOutputComplete captured && fmap Cmd.sourceCommit (Cmd.completionSource foreground) == Just (Just \"{commit}\") then pure () else error \"watch report lost its outcome, source, or output completeness\""
     );
@@ -3453,26 +3466,35 @@ async fn a_job_finished_before_its_watch_registers_wakes_exactly_once() {
         .await;
         campaign
             .next_deployment("late watch", Duration::from_secs(30), |event| match event {
-                LocalResidentDeployment::WatchChanged { notification }
-                    if notification.label == label =>
-                {
-                    Ok(notification.into_notification())
-                }
+                LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification) if notification.label == label) => {
+                let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
+                    Ok(notification)
+
+            }
                 other => Err(other),
             })
             .await;
     }
     assert!(campaign
         .observe_deployment(Duration::from_millis(500), |event| match event {
-            LocalResidentDeployment::WatchChanged { notification } => Ok(notification.into_notification()),
-            LocalResidentDeployment::SettlementChanged { notification } =>
-                Err(LocalResidentDeployment::SettlementChanged { notification }),
+            LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification)) => {
+                let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+                Ok(notification)
+            },
+            LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
+                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+                Err(event)
+            },
             other => Err(other),
         })
         .await
         .is_deadline());
     campaign.assert_no_deployment("no settlement notice for a watched job", |event| {
-        matches!(event, LocalResidentDeployment::SettlementChanged { .. })
+        matches!(event, LocalResidentDeployment::ModelNotice(delivery) if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(_)))
     });
 })).await;
 }

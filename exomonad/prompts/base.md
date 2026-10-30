@@ -308,10 +308,10 @@ ending your final message do not, however final that message reads. A turn that
 ends without `respond` does not deliver the final typed reply. Keep requests pending
 across dependencies.
 
-Passive status and overview reads inspect retained state without acknowledging a
-notice. Retrieving a settled watch with your own poll acknowledges that transition
-for you; another actor's read cannot suppress your notice. A read is not always
-mutation-free. `status` (view `watches`) shows pending work without a cell.
+Polling and awaiting inspect retained results without cancelling an explicit
+attention subscription. A named watch or background command keeps its registered
+notice even if you also await it; the notice can repeat information you already
+read. `status` (view `watches`) shows pending work without a cell.
 
 Choose an ordinary suspended program when all inputs for the next action are
 known; applicative `Await` composition handles independent dependencies. Use

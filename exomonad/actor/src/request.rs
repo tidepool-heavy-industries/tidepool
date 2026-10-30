@@ -719,11 +719,6 @@ struct WatchRecord {
     progress: HashMap<(RequestId, u64), ProgressCapture>,
     commands: HashMap<usize, (String, tidepool_bridge_effects::CommandCompletion)>,
     responses: HashMap<usize, Arc<OwnedResultSnapshot>>,
-    /// When the owner last observed this watch (via `observe_watch`) already
-    /// settled Ready or Unavailable. Lets delivery acknowledge a queued
-    /// `WatchChanged` notice without prompting when the owner polled the
-    /// same settled state before the notice was delivered.
-    observed_ready_at: Option<u64>,
     /// When this watch was registered, unix ms.
     registered_at_unix_ms: u64,
     /// When this watch last left `Pending`, unix ms. `None` while still
@@ -1889,11 +1884,11 @@ impl RequestRegistry {
 
     /// Serialize publishers across channel reservation without holding the
     /// request-state lock. Cancellation leaves unclaimed notices in the queue.
-    pub(crate) async fn lock_settlement_publication(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    pub(crate) async fn lock_model_notice_publication(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.settlement_publication.lock().await
     }
 
-    pub(crate) fn has_settlement_notifications(&self) -> bool {
+    pub(crate) fn has_pending_model_notices(&self) -> bool {
         let notices = self
             .state
             .lock()
@@ -2786,7 +2781,6 @@ impl RequestRegistry {
                 progress: HashMap::new(),
                 commands: HashMap::new(),
                 responses: HashMap::new(),
-                observed_ready_at: None,
                 registered_at_unix_ms: unix_time_ms(),
                 transitioned_at_unix_ms: None,
                 waiters: HashMap::new(),
@@ -2886,26 +2880,6 @@ impl RequestRegistry {
         let mut state = self.state.lock();
         state.watches.get(&watch).ok_or(ReplyError::Stale)?;
         observe_watch_locked(&mut state, owner, watch)
-    }
-
-    /// Whether `owner` has observed `watch` (via `observe_watch`) already
-    /// settled Ready or Unavailable at or after `occurred_at_unix_ms`. A
-    /// queued `WatchChanged` notice whose `occurred_at_unix_ms` predates that
-    /// observation describes a transition the owner has already picked up
-    /// through `pollWatch`/`ObserveWatchWith`, and can be acknowledged
-    /// without prompting.
-    pub(crate) fn watch_observed_since(
-        &self,
-        owner: ActorRef,
-        watch: WatchId,
-        occurred_at_unix_ms: u64,
-    ) -> bool {
-        self.state.lock().watches.get(&watch).is_some_and(|record| {
-            record.owner == owner
-                && record
-                    .observed_ready_at
-                    .is_some_and(|observed_at| observed_at >= occurred_at_unix_ms)
-        })
     }
 
     pub(crate) fn forget_watch(
@@ -3399,20 +3373,6 @@ fn observe_watch_locked(
             failure: failure.clone(),
         },
     };
-    if matches!(
-        observation,
-        WatchObservation::Ready(_)
-            | WatchObservation::Unavailable { .. }
-            | WatchObservation::Rejected(_)
-    ) {
-        if let Some(record) = state
-            .watches
-            .get_mut(&watch)
-            .filter(|record| record.owner == owner)
-        {
-            record.observed_ready_at = Some(unix_time_ms());
-        }
-    }
     Ok(observation)
 }
 
@@ -4176,7 +4136,7 @@ mod tests {
     }
 
     #[test]
-    fn response_watch_takes_over_settlement_notice_after_valid_registration() {
+    fn response_and_progress_watches_keep_independent_owner_settlement_notices() {
         let registry = RequestRegistry::default();
         let owner = actor(1);
         let target = actor(2);
@@ -4196,8 +4156,14 @@ mod tests {
         registry.mark_target_unavailable(owner, watched);
         registry.mark_target_unavailable(owner, progress_only);
         let notices = registry.take_settlement_notifications();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].request, progress_only);
+        assert_eq!(notices.len(), 2);
+        assert_eq!(
+            notices
+                .iter()
+                .map(|notice| notice.request)
+                .collect::<std::collections::HashSet<_>>(),
+            [watched, progress_only].into_iter().collect()
+        );
     }
 
     #[test]
@@ -6107,90 +6073,6 @@ mod tests {
             registry.forget_response(intruder, request),
             Err(ReplyError::Unauthorized)
         );
-    }
-
-    #[test]
-    fn foreign_observation_does_not_acknowledge_owner_watch_transition() {
-        let registry = RequestRegistry::default();
-        let owner = actor(1);
-        let target = actor(2);
-        let foreign = actor(3);
-        let other_incarnation = ActorRef {
-            id: owner.id,
-            incarnation: Incarnation(2),
-        };
-        let request = registry.reserve_native(owner, target);
-        registry.mark_queued(owner, target, request).unwrap();
-        registry.present(target, request).unwrap();
-        let (watch, _) = registry.register_watch(owner, vec![request]).unwrap();
-
-        let mut reply_claim_request = Some(registry.begin_reply(target, request).unwrap());
-        let notifications = crate::request::test_support::complete_optional_reply(
-            &registry,
-            &mut reply_claim_request,
-            None,
-        );
-        let transition_time = notifications
-            .iter()
-            .find(|notification| notification.watch == watch)
-            .expect("owner watch transition")
-            .occurred_at_unix_ms;
-
-        assert!(matches!(
-            registry.observe_watch(foreign, watch),
-            Ok(WatchObservation::Ready(_))
-        ));
-        assert!(matches!(
-            registry.observe_watch(other_incarnation, watch),
-            Ok(WatchObservation::Ready(_))
-        ));
-        assert!(!registry.watch_observed_since(owner, watch, transition_time));
-
-        let _ = registry.status_for(owner);
-        let _ = registry.watches_overview(owner);
-        assert!(!registry.watch_observed_since(owner, watch, transition_time));
-
-        registry.observe_watch(owner, watch).unwrap();
-        assert!(registry.watch_observed_since(owner, watch, transition_time));
-        // Repeated foreign inspection cannot clear the owner's acknowledgment.
-        registry.observe_watch(foreign, watch).unwrap();
-        assert!(registry.watch_observed_since(owner, watch, transition_time));
-
-        let unavailable_registry = RequestRegistry::default();
-        let unavailable_request = unavailable_registry.reserve_native(owner, target);
-        unavailable_registry
-            .mark_queued(owner, target, unavailable_request)
-            .unwrap();
-        unavailable_registry
-            .present(target, unavailable_request)
-            .unwrap();
-        let (unavailable_watch, _) = unavailable_registry
-            .register_watch(owner, vec![unavailable_request])
-            .unwrap();
-        let notifications =
-            unavailable_registry.mark_target_unavailable(owner, unavailable_request);
-        let unavailable_transition_time = notifications
-            .iter()
-            .find(|notification| notification.watch == unavailable_watch)
-            .expect("owner watch failure transition")
-            .occurred_at_unix_ms;
-        assert!(matches!(
-            unavailable_registry.observe_watch(foreign, unavailable_watch),
-            Ok(WatchObservation::Unavailable { .. })
-        ));
-        assert!(!unavailable_registry.watch_observed_since(
-            owner,
-            unavailable_watch,
-            unavailable_transition_time
-        ));
-        unavailable_registry
-            .observe_watch(owner, unavailable_watch)
-            .unwrap();
-        assert!(unavailable_registry.watch_observed_since(
-            owner,
-            unavailable_watch,
-            unavailable_transition_time
-        ));
     }
 
     #[test]

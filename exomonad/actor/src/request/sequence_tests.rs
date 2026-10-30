@@ -1169,22 +1169,11 @@ fn run_history_with_mutation(
             );
         }
         for watch in &watches {
-            // Passive checking uses a foreign observer and verifies it cannot
-            // warm owner acknowledgement; only ObserveWatch(as_owner) may do so.
-            let expected_ack = !watch.forgotten && watch.observed_by_owner;
-            prop_assert_eq!(
-                registry.watch_observed_since(watch.owner, watch.id, 0),
-                expected_ack
-            );
+            // Repeated passive observations preserve the retained selected result.
             prop_assert_eq!(
                 registry.observe_watch(ActorRef::first(ActorId(10)), watch.id),
                 watch.observation(&requests, &ids)
             );
-            prop_assert_eq!(
-                registry.watch_observed_since(watch.owner, watch.id, 0),
-                expected_ack
-            );
-            prop_assert!(!registry.watch_observed_since(ActorRef::first(ActorId(10)), watch.id, 0));
             prop_assert_eq!(
                 registry.retains_watch(watch.owner, watch.id),
                 !watch.forgotten

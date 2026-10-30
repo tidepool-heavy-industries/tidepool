@@ -225,12 +225,7 @@ pub enum LocalResidentDeployment {
     ChildExited {
         notice: ChildExitNotice,
     },
-    WatchChanged {
-        notification: crate::WatchNoticeDelivery,
-    },
-    SettlementChanged {
-        notification: crate::SettlementNoticeDelivery,
-    },
+    ModelNotice(crate::ModelNoticeDelivery),
     RequestCancellation {
         notification: crate::RequestCancellationNotification,
     },
@@ -258,8 +253,7 @@ impl LocalResidentDeployment {
             Self::SessionReady { .. } => "SessionReady",
             Self::RequestUpdate { .. } => "RequestUpdate",
             Self::ChildExited { .. } => "ChildExited",
-            Self::WatchChanged { .. } => "WatchChanged",
-            Self::SettlementChanged { .. } => "SettlementChanged",
+            Self::ModelNotice(_) => "ModelNotice",
             Self::RequestCancellation { .. } => "RequestCancellation",
             Self::Retired { .. } => "Retired",
             Self::ReleaseAwait(_) => "ReleaseAwait",
@@ -484,11 +478,9 @@ const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// observer, not to apply steady-state backpressure. Most producers below use
 /// `try_send` and treat a full channel exactly like a closed one, because
 /// each of those sites already has a defined fallback for "no observer" and
-/// nothing is silently and invisibly lost. `WatchChanged`/`SettlementChanged`
-/// (`publish_watch_notifications`) are the exception: the consumer is the
-/// only path a settled reply reaches the owning actor's inbox through, so
-/// those two use the channel's real backpressure (`send(...).await`) instead
-/// of `try_send`, and only a closed channel drops them.
+/// nothing is silently and invisibly lost. Registry-issued `ModelNotice`
+/// offers instead wait for channel capacity. Their original registry state
+/// retains custody until the existing inbox owner confirms durable acceptance.
 const DEPLOYMENT_CHANNEL_CAPACITY: usize = 256;
 
 struct ResidentEnvironment<H, O> {
@@ -4859,19 +4851,9 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         tracked_stopped_projection(actor, &self.environment.deployments, RELEASE_WAIT).await
     }
 
-    /// Unlike the other `deployments` producers in this file, a `WatchChanged`
-    /// or `SettlementChanged` notice is not merely observer traffic: the
-    /// `deployments` consumer is the sole path that turns a durably-settled
-    /// reply into a row in the owning actor's own inbox (see
-    /// `publish_inbox_event_for` in `exomonad/host/src/actor_host.rs`).
-    /// `try_send(...).ok()` on a full channel would silently discard a
-    /// settled reply with nothing left to reconstruct it from but a manual
-    /// `status` poll. Use the bounded channel's real backpressure
-    /// (`send(...).await`) instead so a transient burst waits rather than
-    /// drops; only a closed channel (no consumer left at all) is unrecoverable.
     async fn publish_watch_notifications(
         &self,
-        notifications: impl IntoIterator<Item = crate::request::WatchNotification>,
+        _notifications: impl IntoIterator<Item = crate::request::WatchNotification>,
     ) {
         publish_request_notifications(&self.environment.requests, &self.environment.deployments)
             .await;
@@ -14232,27 +14214,6 @@ where
         self.environment.requests.open_without_reply(actor)
     }
 
-    /// Read whether `owner` has already observed `watch` (via `ObserveWatch`
-    /// or `pollWatch`) settled Ready or Unavailable at or after
-    /// `occurred_at_unix_ms`.
-    ///
-    /// The facade uses this nonblocking registry observation immediately
-    /// before presenting a queued watch-transition notice: a notice queued
-    /// while the owner was mid-turn can describe a transition the owner
-    /// already picked up by polling the same watch in the meantime, and
-    /// should be acknowledged without prompting rather than re-announced.
-    #[must_use]
-    pub fn watch_observed_since(
-        &self,
-        owner: ActorRef,
-        watch: crate::WatchId,
-        occurred_at_unix_ms: u64,
-    ) -> bool {
-        self.environment
-            .requests
-            .watch_observed_since(owner, watch, occurred_at_unix_ms)
-    }
-
     /// Install exact canonical result inspection under the caller's conversation.
     #[must_use]
     pub fn with_result_inspection_reader(mut self, reader: crate::ResultInspectionReader) -> Self {
@@ -15456,12 +15417,11 @@ async fn publish_request_retirement(
     actor: ActorRef,
     terminal: &ActorTerminal,
 ) {
-    let notifications = requests.actor_stopped(actor, terminal);
+    requests.actor_stopped(actor, terminal);
     publish_request_notifications(requests, deployments).await;
 }
 
-/// The one publication path for request-registry notices: watch transitions,
-/// then every queued settlement. The resident actor calls it after each
+/// The one publication path for registry-issued independent attention notices. The resident actor calls it after each
 /// registry transition it makes; a command completion task calls it after
 /// settling a job outside any actor turn.
 pub(crate) fn publish_request_notifications(
@@ -15489,8 +15449,8 @@ async fn deliver_request_notifications(
     // Notifications are enqueued by their registry transition before any
     // publisher can be cancelled. These returned observations cannot mint a
     // second offer or resurrect a transferred subscription.
-    let _publication = requests.lock_settlement_publication().await;
-    while requests.has_settlement_notifications() {
+    let _publication = requests.lock_model_notice_publication().await;
+    while requests.has_pending_model_notices() {
         let permit = match deployments.reserve().await {
             Ok(permit) => permit,
             Err(_closed) => {
@@ -15505,15 +15465,7 @@ async fn deliver_request_notifications(
         };
         let owner = delivery.owner();
         let key = delivery.key().to_owned();
-        let event = match delivery.notice() {
-            crate::ModelNotice::Watch(_) => LocalResidentDeployment::WatchChanged {
-                notification: crate::WatchNoticeDelivery(delivery),
-            },
-            crate::ModelNotice::Settlement(_) => LocalResidentDeployment::SettlementChanged {
-                notification: crate::SettlementNoticeDelivery(delivery),
-            },
-        };
-        permit.send(event);
+        permit.send(LocalResidentDeployment::ModelNotice(delivery));
         tracing::info!(actor = ?owner, notice = %key, "model notice offered to inbox owner");
     }
 }
@@ -16164,7 +16116,13 @@ mod tests {
                 .expect("watch notice must survive backpressure")
                 .unwrap();
             match notice {
-                crate::LocalResidentDeployment::WatchChanged { notification } => {
+                crate::LocalResidentDeployment::ModelNotice(ref delivery)
+                    if matches!(delivery.notice(), crate::ModelNotice::Watch(notification)) =>
+                {
+                    let crate::ModelNotice::Watch(notification) = delivery.notice().clone() else {
+                        unreachable!("notice kind matched above")
+                    };
+
                     assert_eq!(notification.owner, owner);
                     assert_eq!(notification.watch, watch);
                 }
@@ -16176,7 +16134,17 @@ mod tests {
                     .expect("settlement notice must survive backpressure")
                     .unwrap();
             match settlement {
-                crate::LocalResidentDeployment::SettlementChanged { notification } => {
+                crate::LocalResidentDeployment::ModelNotice(ref delivery)
+                    if matches!(
+                        delivery.notice(),
+                        crate::ModelNotice::Settlement(notification)
+                    ) =>
+                {
+                    let crate::ModelNotice::Settlement(notification) = delivery.notice().clone()
+                    else {
+                        unreachable!("notice kind matched above")
+                    };
+
                     assert_eq!(notification.owner, owner);
                     assert_eq!(notification.request, unwatched);
                 }
@@ -16262,7 +16230,7 @@ mod tests {
         ));
     }
 
-    /// `publish_watch_notifications` sends `WatchChanged`/`SettlementChanged`
+    /// Registry-issued `ModelNotice` offers use channel backpressure
     /// with `send(...).await`, not `try_send`, precisely because those two
     /// are the sole path a settled reply reaches the owning actor's inbox
     /// through: a full channel must apply backpressure, never silently

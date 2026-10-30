@@ -854,8 +854,7 @@ impl Driver {
                     cleanup = ?notice.child.terminal().cleanup(), "recipe child exited");
                 Ok(None)
             }
-            LocalResidentDeployment::WatchChanged { .. }
-            | LocalResidentDeployment::SettlementChanged { .. }
+            LocalResidentDeployment::ModelNotice(_)
             | LocalResidentDeployment::RequestCancellation { .. } => {
                 // Recipe effects observe the actor/request owners directly. These
                 // notices neither acknowledge requests nor certify target cleanup.

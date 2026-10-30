@@ -336,12 +336,7 @@ fn custody_event_description(event: &LocalResidentDeployment) -> String {
             notice.child.identity(),
             notice.terminal
         ),
-        LocalResidentDeployment::WatchChanged { notification } => {
-            format!("WatchChanged {notification:?}")
-        }
-        LocalResidentDeployment::SettlementChanged { notification } => {
-            format!("SettlementChanged {notification:?}")
-        }
+        LocalResidentDeployment::ModelNotice(delivery) => format!("ModelNotice {delivery:?}"),
         LocalResidentDeployment::RequestCancellation { notification } => {
             format!("RequestCancellation {notification:?}")
         }
@@ -507,16 +502,18 @@ pub(super) async fn inherited_response_scenario(
             "foreign watch readiness",
             Duration::from_secs(120),
             move |event| match event {
-                LocalResidentDeployment::WatchChanged { notification }
-                    if notification.owner == observer_id
-                        && notification.label == "inherited-ready" =>
-                {
+                LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification) if notification.owner == observer_id
+                        && notification.label == "inherited-ready") => {
+                let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                     assert_eq!(
                         notification.transition,
                         exomonad_actor::WatchTransition::Ready
                     );
                     Ok(())
-                }
+
+            }
                 other => Err(other),
             },
         )
@@ -527,11 +524,13 @@ pub(super) async fn inherited_response_scenario(
             "owner settlement notice",
             Duration::from_secs(120),
             move |event| match event {
-                LocalResidentDeployment::SettlementChanged { notification }
-                    if notification.owner == root_id =>
-                {
+                LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification) if notification.owner == root_id) => {
+                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                     Ok(())
-                }
+
+            }
                 other => Err(other),
             },
         )
@@ -833,16 +832,18 @@ async fn custody_precedes_first_bootstrap_worktree_use_for_two_siblings() {
                 campaign
                     .next_deployment("leaf reply watch", Duration::from_secs(120), move |event| {
                         match event {
-                            LocalResidentDeployment::WatchChanged { notification }
-                                if notification.owner == owner
-                                    && notification.label == "custody-leaf-ready" =>
-                            {
+                            LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification) if notification.owner == owner
+                                    && notification.label == "custody-leaf-ready") => {
+                let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                                 assert_eq!(
                                     notification.transition,
                                     exomonad_actor::WatchTransition::Ready
                                 );
                                 Ok(())
-                            }
+
+            }
                             other => Err(other),
                         }
                     })
@@ -951,7 +952,10 @@ async fn custody_precedes_first_bootstrap_worktree_use_for_two_siblings() {
                         // still-observing requests; a notify-owner request then publishes
                         // a settlement notice to its owner. Delivery during
                         // shutdown is best-effort, so the count is not asserted.
-                        LocalResidentDeployment::SettlementChanged { notification } => {
+                        LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notification)) => {
+                let exomonad_actor::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                             assert_eq!(notification.owner, root, "settlement notice owner");
                             assert!(
                                 matches!(notification.label.as_str(), "first" | "second"),
@@ -974,7 +978,8 @@ async fn custody_precedes_first_bootstrap_worktree_use_for_two_siblings() {
                                 settlement_notices.insert(notification.request),
                                 "duplicate settlement notice"
                             );
-                        }
+
+            }
                         event => panic!(
                             "unexpected event during shutdown: {}",
                             custody_event_description(&event)

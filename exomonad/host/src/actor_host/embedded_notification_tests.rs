@@ -1,5 +1,5 @@
 use super::delivery::deliver_embedded_notifications;
-use super::test_campaign::TestCampaign;
+use super::test_campaign::{dispatch_haskell_script, TestCampaign};
 use super::*;
 use async_trait::async_trait;
 use exomonad_node::{DeliveryPhase, ReceiptLookup};
@@ -435,4 +435,96 @@ async fn production_engine_advances_queued_notifications_and_reconciles_inclusio
             ReceiptLookup::Retained(ref evidence) if evidence.phase == DeliveryPhase::Presented
         ));
     }
+}
+
+#[test]
+fn model_notice_provenance_is_explicitly_versioned_and_disjoint_from_legacy_notifications() {
+    let owner = exomonad_actor::ActorRef::first(exomonad_actor::ActorId(71));
+    let legacy = DeliveryProvenance::Notification {
+        sender: owner,
+        target: owner,
+    };
+    let legacy_json = serde_json::to_value(&legacy).unwrap();
+    assert_eq!(
+        serde_json::from_value::<DeliveryProvenance>(legacy_json.clone()).unwrap(),
+        legacy
+    );
+    let model = DeliveryProvenance::ModelNotice {
+        model_notice: ModelNoticeProvenance {
+            schema: ModelNoticeProvenanceVersion::V1,
+            owner,
+            key: "one subscription:event".into(),
+        },
+    };
+    let model_json = serde_json::to_value(&model).unwrap();
+    assert_eq!(model_json["model_notice"]["schema"], "model_notice_v1");
+    assert_eq!(
+        serde_json::from_value::<DeliveryProvenance>(model_json.clone()).unwrap(),
+        model
+    );
+    let mut ambiguous = legacy_json;
+    ambiguous["model_notice"] = model_json["model_notice"].clone();
+    assert!(serde_json::from_value::<DeliveryProvenance>(ambiguous).is_err());
+    let mut unknown = model_json;
+    unknown["model_notice"]["schema"] = serde_json::json!("model_notice_v2");
+    assert!(serde_json::from_value::<DeliveryProvenance>(unknown).is_err());
+}
+
+#[tokio::test]
+async fn registry_notices_enter_exact_inbox_once_and_retirement_refuses_new_custody() {
+    let campaign = TestCampaign::start().await;
+    campaign.run_scenario(|campaign| Box::pin(async move {
+        let actor = campaign.actor.identity();
+        let binding = open_embedded_actor_binding(
+            &tidepool_atomic_write::DirectoryAnchor::open_existing(campaign.session_root.path()).unwrap(),
+            actor, harness::model::AgentPath("/root".into()),
+        ).unwrap();
+        let result = dispatch_haskell_script(campaign.root_installation.policy.as_ref(),
+            "first <- watch (Just \"first-notice\") (pure (42 :: Int))\nsecond <- watch (Just \"second-notice\") (pure (43 :: Int))\nthird <- watch (Just \"third-notice\") (pure (44 :: Int))").await;
+        assert_eq!(result["status"], "committed", "{result}");
+        let mut notices = Vec::new();
+        for _ in 0..3 {
+            notices.push(campaign.next_deployment("registry-issued model notice", Duration::from_secs(30), |event| {
+                match event { LocalResidentDeployment::ModelNotice(delivery) => Ok(delivery), other => Err(other) }
+            }).await);
+        }
+        let first = notices.remove(0);
+        let delayed = first.clone();
+        super::delivery::admit_model_notice(&first, &binding).unwrap();
+        let exomonad_actor::ModelNoticeOutcome::Accepted(receipt) = first.outcome() else { panic!("durably accepted") };
+        assert_eq!(receipt.owner, actor);
+        assert_eq!(receipt.inbox, binding.inbox_key);
+        assert_eq!(receipt.key, first.key());
+        assert!(matches!(binding.inbox.observe_receipt(receipt.sequence).unwrap(), ReceiptLookup::Retained(ref evidence) if evidence.phase == DeliveryPhase::Accepted));
+        // Accepting an inbox row does not claim native presentation. Compaction
+        // and bounded receipt eviction may happen while offer clones survive.
+        binding.inbox.begin_tracked_delivery(receipt.sequence).unwrap().submitted().unwrap();
+        let context = match binding.inbox.observe_receipt(receipt.sequence).unwrap() {
+            ReceiptLookup::Retained(evidence) => evidence.context,
+            ReceiptLookup::Unavailable => panic!("receipt retained"),
+        };
+        binding.inbox.confirm_presented_exact(receipt.sequence, &context).unwrap();
+        for n in 0..exomonad_node::MAX_RETAINED_RECEIPTS {
+            let context = DeliveryProvenance::ModelNotice { model_notice: ModelNoticeProvenance {
+                schema: ModelNoticeProvenanceVersion::V1, owner: actor, key: format!("other-subscription:{n}"),
+            }};
+            let row = binding.inbox.publish_tracked(DurableActorEvent::Text("other event".into()), context.clone()).unwrap();
+            binding.inbox.begin_tracked_delivery(row.sequence).unwrap().submitted().unwrap();
+            binding.inbox.confirm_presented_exact(row.sequence, &context).unwrap();
+        }
+        assert_eq!(binding.inbox.observe_receipt(receipt.sequence).unwrap(), ReceiptLookup::Unavailable);
+        let next_before = binding.inbox.publish(DurableActorEvent::Text("before late clone".into())).unwrap().sequence;
+        super::delivery::admit_model_notice(&delayed, &binding).unwrap();
+        assert_eq!(delayed.outcome(), first.outcome());
+        let next_after = binding.inbox.publish(DurableActorEvent::Text("after late clone".into())).unwrap().sequence;
+        assert_eq!(next_after, next_before + 1, "late clone cannot append after receipt eviction");
+
+        let wrong = notices.remove(0);
+        let mut wrong_binding = binding.clone();
+        wrong_binding.native_actor.incarnation.0 += 1;
+        assert_eq!(super::delivery::admit_model_notice(&wrong, &wrong_binding), Err(exomonad_actor::ModelNoticeRefusal::WrongIncarnation));
+        let retired = notices.remove(0);
+        binding.mark_retired();
+        assert_eq!(super::delivery::admit_model_notice(&retired, &binding), Err(exomonad_actor::ModelNoticeRefusal::Unavailable));
+    })).await;
 }

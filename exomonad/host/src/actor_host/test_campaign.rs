@@ -812,12 +812,14 @@ impl TestCampaign {
             "watch readiness",
             Duration::from_secs(10),
             move |event| match event {
-                LocalResidentDeployment::WatchChanged { notification }
-                    if notification.owner == owner
-                        && notification.transition == exomonad_actor::WatchTransition::Ready =>
-                {
+                LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification) if notification.owner == owner
+                        && notification.transition == exomonad_actor::WatchTransition::Ready) => {
+                let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                     Ok(())
-                }
+
+            }
                 other => Err(other),
             },
         )

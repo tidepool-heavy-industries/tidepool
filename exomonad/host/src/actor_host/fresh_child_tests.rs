@@ -145,10 +145,14 @@ async fn fresh_context_source_reads_actual_progress_and_result_before_typed_exit
         assert_eq!(settled["status"], "committed", "{settled}");
         campaign.next_deployment("source settlement is ready", Duration::from_secs(120),
             |event| match event {
-                LocalResidentDeployment::WatchChanged { notification } if notification.owner == root_id && notification.label == "fresh-source-result" => {
+                LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification) if notification.owner == root_id && notification.label == "fresh-source-result") => {
+                let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                     assert_eq!(notification.transition, exomonad_actor::WatchTransition::Ready);
                     Ok(())
-                }
+
+            }
                 other => Err(other),
             }).await;
         let drained = dispatch_haskell_script_with_deadline(root.as_ref(), "drainActor collector", "source collector drain", COLD_DEBUG_CELL_SETTLEMENT_BUDGET).await;
@@ -277,16 +281,18 @@ async fn callable_reply_scenario(reply_source: &'static str, expected: bool) {
                         "callable watch captures successful settlement",
                         Duration::from_secs(120),
                         |event| match event {
-                            LocalResidentDeployment::WatchChanged { notification }
-                                if notification.owner == root_id
-                                    && notification.label == "fresh-callable-result" =>
-                            {
+                            LocalResidentDeployment::ModelNotice(ref delivery)
+            if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notification) if notification.owner == root_id
+                                    && notification.label == "fresh-callable-result") => {
+                let exomonad_actor::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                                 assert_eq!(
                                     notification.transition,
                                     exomonad_actor::WatchTransition::Ready
                                 );
                                 Ok(())
-                            }
+
+            }
                             other => Err(other),
                         },
                     )

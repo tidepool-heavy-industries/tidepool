@@ -1987,7 +1987,7 @@ async fn blocked_settlement_notice_does_not_prevent_invocation_cancellation() {
         None,
         crate::request::test_support::command_completion("retained-report"),
     );
-    assert!(fixture.environment.requests.has_settlement_notifications());
+    assert!(fixture.environment.requests.has_pending_model_notices());
 
     for index in 0..DEPLOYMENT_CHANNEL_CAPACITY {
         fixture
@@ -2025,7 +2025,7 @@ async fn blocked_settlement_notice_does_not_prevent_invocation_cancellation() {
             .expect("a blocked notice flush must not delay command cancellation")
             .forget();
         assert_eq!(backend.cancellations.load(Ordering::Relaxed), 1);
-        assert!(fixture.environment.requests.has_settlement_notifications());
+        assert!(fixture.environment.requests.has_pending_model_notices());
 
         if let Some(completed) = completed {
             completed
@@ -2038,12 +2038,12 @@ async fn blocked_settlement_notice_does_not_prevent_invocation_cancellation() {
         }
     };
     assert!(first.settlement_notifications_pending);
-    assert!(fixture.environment.requests.has_settlement_notifications());
+    assert!(fixture.environment.requests.has_pending_model_notices());
 
     while fixture.deployments.try_recv().is_ok() {}
     let retried = work.cleanup(&fixture.environment, &fixture.kernel).await;
     assert!(!retried.settlement_notifications_pending);
-    assert!(!fixture.environment.requests.has_settlement_notifications());
+    assert!(!fixture.environment.requests.has_pending_model_notices());
     fixture.finish().await;
 }
 
@@ -2859,10 +2859,12 @@ async fn invocation_cleanup_rolls_back_unsubmitted_and_detached_original_reserva
             failure: crate::ResponseFailure::Released,
         })
     );
-    let LocalResidentDeployment::WatchChanged { notification } =
-        fixture.deployments.try_recv().unwrap()
+    let LocalResidentDeployment::ModelNotice(delivery) = fixture.deployments.try_recv().unwrap()
     else {
         panic!("rollback publishes the original named watch's unavailable transition")
+    };
+    let crate::ModelNotice::Watch(notification) = delivery.notice() else {
+        panic!("watch transition")
     };
     assert_eq!(notification.owner, owner);
     assert_eq!(notification.watch, watch);
@@ -2918,20 +2920,7 @@ async fn interrupted_unsubmitted_rollback_notice_retries_original_watch_transiti
         requests.observe_response(owner, request),
         Err(crate::ReplyError::Stale)
     );
-    let pending = {
-        let state = work.state.lock();
-        assert_eq!(state.pending_watch_notifications.len(), 1);
-        state.pending_watch_notifications[0].clone()
-    };
-    assert_eq!(pending.owner, owner);
-    assert_eq!(pending.watch, watch);
-    assert_eq!(
-        pending.transition,
-        crate::request::WatchTransition::Unavailable {
-            request,
-            failure: crate::ResponseFailure::Released,
-        }
-    );
+    assert!(requests.has_pending_model_notices());
     assert!(work.cleanup_observation().is_none());
     assert_eq!(
         subscription.wait().await,
@@ -2952,16 +2941,23 @@ async fn interrupted_unsubmitted_rollback_notice_retries_original_watch_transiti
 
     fixture.cleanup(&work).await;
 
-    let LocalResidentDeployment::WatchChanged { notification } =
-        fixture.deployments.try_recv().unwrap()
+    let LocalResidentDeployment::ModelNotice(delivery) = fixture.deployments.try_recv().unwrap()
     else {
         panic!("retry must deliver the original rollback notice")
     };
+    let crate::ModelNotice::Watch(notification) = delivery.notice() else {
+        panic!("watch transition")
+    };
+    assert_eq!(notification.watch, watch);
+    assert_eq!(notification.owner, owner);
     assert_eq!(
-        notification, pending,
-        "retry retains exact sequence, watermark, timestamp and correlation"
+        notification.transition,
+        crate::WatchTransition::Unavailable {
+            request,
+            failure: crate::ResponseFailure::Released,
+        }
     );
-    assert!(work.state.lock().pending_watch_notifications.is_empty());
+    assert_eq!(delivery.outcome(), crate::ModelNoticeOutcome::Offered);
     assert!(work.cleanup_observation().unwrap().requests.is_empty());
     assert!(
         matches!(

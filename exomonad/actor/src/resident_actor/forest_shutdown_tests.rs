@@ -1837,16 +1837,18 @@ async fn assert_forced_request_retirement(
     tokio::time::timeout(Duration::from_secs(2), async {
         while watches == 0 || settlements == 0 {
             match fixture.recv_deployment().await.unwrap() {
-                LocalResidentDeployment::WatchChanged { notification }
-                    if notification.watch == watch =>
-                {
+                LocalResidentDeployment::ModelNotice(ref delivery) if matches!(delivery.notice(), crate::ModelNotice::Watch(notification) if notification.watch == watch) => {
+let crate::ModelNotice::Watch(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                     watches += 1;
-                }
-                LocalResidentDeployment::SettlementChanged { notification }
-                    if notification.request == unwatched =>
-                {
+
+}
+                LocalResidentDeployment::ModelNotice(ref delivery) if matches!(delivery.notice(), crate::ModelNotice::Settlement(notification) if notification.request == unwatched) => {
+let crate::ModelNotice::Settlement(notification) = delivery.notice().clone() else { unreachable!("notice kind matched above") };
+
                     settlements += 1;
-                }
+
+}
                 _ => {}
             }
         }
@@ -1870,14 +1872,20 @@ async fn assert_forced_request_retirement(
     .await;
     while let Ok(event) = fixture.try_recv_deployment() {
         match event {
-            LocalResidentDeployment::WatchChanged { notification }
-                if notification.watch == watch =>
+            LocalResidentDeployment::ModelNotice(ref delivery) if matches!(delivery.notice(), crate::ModelNotice::Watch(notification) if notification.watch == watch) =>
             {
+                let crate::ModelNotice::Watch(notification) = delivery.notice().clone() else {
+                    unreachable!("notice kind matched above")
+                };
+
                 watches += 1
             }
-            LocalResidentDeployment::SettlementChanged { notification }
-                if notification.request == unwatched =>
+            LocalResidentDeployment::ModelNotice(ref delivery) if matches!(delivery.notice(), crate::ModelNotice::Settlement(notification) if notification.request == unwatched) =>
             {
+                let crate::ModelNotice::Settlement(notification) = delivery.notice().clone() else {
+                    unreachable!("notice kind matched above")
+                };
+
                 settlements += 1
             }
             _ => {}

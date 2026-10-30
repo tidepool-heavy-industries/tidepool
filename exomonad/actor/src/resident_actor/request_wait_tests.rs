@@ -551,45 +551,40 @@ fn transient_release_checks_exact_owner_and_never_removes_named_watch() {
 }
 
 #[tokio::test]
-async fn cancelled_direct_wait_restores_one_owner_notice_even_when_settlement_wins_the_registry_race(
-) {
+async fn direct_wait_success_and_cancellation_preserve_independent_owner_notice() {
     for complete_first in [false, true] {
-        let fixture = Fixture::with_native_watch(true, true);
-        let lease = TransientWatchLease::new(&fixture.registry, fixture.owner, fixture.watch);
-        if complete_first {
-            fixture.complete();
+        for cancelled in [false, true] {
+            let fixture = Fixture::with_native_watch(true, true);
+            let lease = TransientWatchLease::new(&fixture.registry, fixture.owner, fixture.watch);
+            if complete_first {
+                fixture.complete();
+            }
+            if cancelled {
+                assert!(fixture.control.request_cancellation());
+            }
+            if !complete_first {
+                fixture.complete();
+            }
+            let result = fixture.wait().await;
+            if cancelled {
+                assert!(matches!(result, WatchWaitEvent::Cancelled));
+            } else {
+                assert!(matches!(
+                    result,
+                    WatchWaitEvent::Resume(Ok(WatchObservation::Ready(_)))
+                ));
+            }
+            drop(lease);
+            let notices = fixture.registry.take_settlement_notifications();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].request, fixture.request);
+            assert!(fixture.registry.take_settlement_notifications().is_empty());
         }
-        assert!(fixture.control.request_cancellation());
-        if !complete_first {
-            fixture.complete();
-        }
-        assert!(fixture.registry.take_settlement_notifications().is_empty());
-        assert!(matches!(fixture.wait().await, WatchWaitEvent::Cancelled));
-        drop(lease);
-        let notices = fixture.registry.take_settlement_notifications();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].request, fixture.request);
-        assert!(fixture.registry.take_settlement_notifications().is_empty());
     }
 }
 
 #[tokio::test]
-async fn captured_direct_wait_consumes_the_owner_wake_without_emitting_a_later_notice() {
-    let fixture = Fixture::with_native_watch(true, true);
-    fixture.complete();
-    assert!(matches!(
-        fixture.wait().await,
-        WatchWaitEvent::Resume(Ok(WatchObservation::Ready(_)))
-    ));
-    fixture
-        .registry
-        .release_transient_watch(fixture.owner, fixture.watch)
-        .unwrap();
-    assert!(fixture.registry.take_settlement_notifications().is_empty());
-}
-
-#[tokio::test]
-async fn overlapping_direct_waits_restore_the_notice_only_after_the_last_cancelled_subscription() {
+async fn overlapping_waits_and_named_watch_do_not_take_over_owner_notice() {
     let fixture = Fixture::with_native_watch(true, true);
     let second = fixture
         .registry
@@ -603,44 +598,28 @@ async fn overlapping_direct_waits_restore_the_notice_only_after_the_last_cancell
             )]]),
         )
         .unwrap();
+    let (named, _) = fixture
+        .registry
+        .register_watch(fixture.owner, vec![fixture.request])
+        .unwrap();
     fixture.complete();
+    fixture
+        .registry
+        .observe_watch(fixture.owner, named)
+        .unwrap();
     fixture
         .registry
         .release_transient_watch(fixture.owner, fixture.watch)
         .unwrap();
-    assert!(fixture.registry.take_settlement_notifications().is_empty());
     fixture
         .registry
         .release_transient_watch(fixture.owner, second)
         .unwrap();
-    assert_eq!(fixture.registry.take_settlement_notifications().len(), 1);
-}
-
-#[tokio::test]
-async fn named_watch_and_silent_reporting_keep_their_policy_after_direct_wait_cancellation() {
-    let fixture = Fixture::new_native();
-    let direct = fixture
-        .registry
-        .register_transient_watch(
-            fixture.owner,
-            crate::request::test_readiness_groups(vec![vec![(
-                fixture.request,
-                crate::request::WatchRequirement::Response {
-                    allow_failure: false,
-                },
-            )]]),
-        )
-        .unwrap();
-    fixture.complete();
-    fixture
-        .registry
-        .release_transient_watch(fixture.owner, direct)
-        .unwrap();
-    assert!(fixture.registry.take_settlement_notifications().is_empty());
-    assert!(matches!(
-        fixture.registry.observe_watch(fixture.owner, fixture.watch),
-        Ok(WatchObservation::Ready(_))
-    ));
+    let notices = fixture.registry.take_settlement_notifications();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].request, fixture.request);
+    let offer = fixture.registry.next_model_notice_delivery().unwrap();
+    assert!(matches!(offer.notice(), crate::ModelNotice::Watch(notice) if notice.watch == named));
 
     let silent = Fixture::with_native_watch(true, false);
     silent.complete();
@@ -648,96 +627,22 @@ async fn named_watch_and_silent_reporting_keep_their_policy_after_direct_wait_ca
         .registry
         .release_transient_watch(silent.owner, silent.watch)
         .unwrap();
-    assert!(silent.registry.take_settlement_notifications().is_empty());
+    assert!(silent.registry.next_model_notice_delivery().is_none());
 }
 
-#[tokio::test]
-async fn dropped_direct_wait_publishes_restored_owner_notice_without_another_event() {
-    let fixture = Fixture::with_native_watch(true, true);
-    let (deployments, mut receive) = mpsc::channel(4);
-    let mut lease = TransientWatchLease::new(&fixture.registry, fixture.owner, fixture.watch);
-    lease.deployments = Some(deployments);
-    fixture.complete();
-    assert!(fixture.registry.take_settlement_notifications().is_empty());
-    drop(lease);
-    let event = tokio::time::timeout(Duration::from_secs(2), receive.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(event, LocalResidentDeployment::SettlementChanged { notification }
-        if notification.owner == fixture.owner && notification.request == fixture.request)
-    );
-    assert!(receive.try_recv().is_err());
-}
-
-#[test]
-fn direct_command_wait_observation_and_cancellation_leave_owner_notice_independent() {
-    for observe in [false, true] {
-        let registry = RequestRegistry::default();
-        let owner = ActorRef::first(ActorId(91));
-        let request = registry.reserve_command_settlement(owner, "job".into(), true);
-        let watch = registry
-            .register_transient_watch(
-                owner,
-                crate::request::test_readiness_groups(vec![vec![(
-                    request,
-                    crate::request::WatchRequirement::Response {
-                        allow_failure: false,
-                    },
-                )]]),
-            )
-            .unwrap();
-        registry.settle_command(
-            request,
-            "exit 0".into(),
-            Some("revision".into()),
-            crate::request::test_support::command_completion("job"),
-        );
-        if observe {
-            assert!(matches!(
-                registry.observe_watch(owner, watch).unwrap(),
-                WatchObservation::Ready(_)
-            ));
-        }
-        registry.release_transient_watch(owner, watch).unwrap();
-        let notices = registry.take_settlement_notifications();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].command_job.as_deref(), Some("job"));
-        assert_eq!(notices[0].target_revision.as_deref(), Some("revision"));
-        assert!(registry.take_settlement_notifications().is_empty());
-    }
-}
-
-fn restore_command_notice(
+fn queue_command_notice(
     registry: &Arc<RequestRegistry>,
     owner: ActorRef,
     job: &str,
     notify_owner: bool,
 ) -> RequestId {
     let request = registry.reserve_command_settlement(owner, job.into(), notify_owner);
-    let watch = registry
-        .register_transient_watch(
-            owner,
-            crate::request::test_readiness_groups(vec![vec![(
-                request,
-                crate::request::WatchRequirement::Response {
-                    allow_failure: false,
-                },
-            )]]),
-        )
-        .unwrap();
-    let lease = TransientWatchLease::new(registry, owner, watch);
-    assert!(registry
-        .settle_command(
-            request,
-            format!("{job}: exit 0"),
-            Some("revision".into()),
-            crate::request::test_support::command_completion(job)
-        )
-        .is_empty());
-    // Cancellation releases the observation without consuming its wake.
-    drop(lease);
+    registry.settle_command(
+        request,
+        format!("{job}: exit 0"),
+        Some("revision".into()),
+        crate::request::test_support::command_completion(job),
+    );
     request
 }
 
@@ -752,58 +657,65 @@ fn channel_filler(owner: ActorRef) -> LocalResidentDeployment {
     }
 }
 
+fn settlement_offer(event: LocalResidentDeployment) -> crate::ModelNoticeDelivery {
+    let LocalResidentDeployment::ModelNotice(delivery) = event else {
+        panic!("expected model notice offer")
+    };
+    assert!(matches!(
+        delivery.notice(),
+        crate::ModelNotice::Settlement(_)
+    ));
+    delivery
+}
+
 #[tokio::test]
-async fn cancelled_full_channel_publication_preserves_restored_command_notice_once() {
+async fn cancelled_full_channel_publisher_retains_one_offer_until_inbox_acceptance() {
     let registry = Arc::new(RequestRegistry::default());
     let owner = ActorRef::first(ActorId(92));
-    let request = restore_command_notice(&registry, owner, "restored-job", true);
+    let request = queue_command_notice(&registry, owner, "retained-job", true);
     let (deployments, mut receive) = mpsc::channel(1);
-    assert!(deployments.try_send(channel_filler(owner)).is_ok());
-
+    deployments.try_send(channel_filler(owner)).unwrap();
     let mut publication = Box::pin(publish_request_notifications(&registry, &deployments));
     assert!(matches!(
         futures_util::poll!(&mut publication),
         Poll::Pending
     ));
     drop(publication);
-    assert!(registry.has_settlement_notifications());
+    assert!(registry.has_pending_model_notices());
     assert!(matches!(
         receive.recv().await,
         Some(LocalResidentDeployment::Retired { .. })
     ));
-
     tokio::time::timeout(
         Duration::from_secs(2),
         publish_request_notifications(&registry, &deployments),
     )
     .await
-    .expect("independent publisher and retry must complete without duplicate delivery");
-    let Some(LocalResidentDeployment::SettlementChanged { notification }) = receive.recv().await
-    else {
-        panic!("retry must deliver the retained settlement notice");
-    };
-    assert_eq!(notification.owner, owner);
-    assert_eq!(notification.request, request);
-    assert_eq!(notification.command_job.as_deref(), Some("restored-job"));
-    assert_eq!(notification.target_revision.as_deref(), Some("revision"));
-    assert_eq!(
-        notification.reply_preview.as_deref(),
-        Some("restored-job: exit 0")
+    .unwrap();
+    let delivery = settlement_offer(receive.recv().await.unwrap());
+    assert!(
+        matches!(delivery.notice(), crate::ModelNotice::Settlement(notice)
+        if notice.request == request && notice.command_job.as_deref() == Some("retained-job"))
     );
-    assert_eq!(notification.sequence, notification.watermark);
-    assert!(notification.occurred_at_unix_ms > 0);
-    assert!(!registry.has_settlement_notifications());
+    assert_eq!(delivery.outcome(), crate::ModelNoticeOutcome::Offered);
+    assert!(registry.next_model_notice_delivery().is_none());
+    delivery
+        .admit_to_inbox("exact-inbox".into(), || Ok(1))
+        .unwrap();
+    assert!(matches!(
+        delivery.outcome(),
+        crate::ModelNoticeOutcome::Accepted(_)
+    ));
+    assert!(registry.next_model_notice_delivery().is_none());
     assert!(receive.try_recv().is_err());
-
-    // A silent command retains its original reporting policy after cancellation.
-    restore_command_notice(&registry, owner, "silent-job", false);
-    assert!(deployments.try_send(channel_filler(owner)).is_ok());
+    queue_command_notice(&registry, owner, "silent-job", false);
+    deployments.try_send(channel_filler(owner)).unwrap();
     tokio::time::timeout(
         Duration::from_secs(2),
         publish_request_notifications(&registry, &deployments),
     )
     .await
-    .expect("an empty notice queue must not wait for channel capacity");
+    .unwrap();
     assert!(matches!(
         receive.try_recv(),
         Ok(LocalResidentDeployment::Retired { .. })
@@ -812,67 +724,57 @@ async fn cancelled_full_channel_publication_preserves_restored_command_notice_on
 }
 
 #[tokio::test]
-async fn competing_settlement_publishers_preserve_fifo_without_duplicates_or_empty_queue_waits() {
+async fn concurrent_publishers_offer_each_subscription_once_under_backpressure() {
     let registry = Arc::new(RequestRegistry::default());
     let owner = ActorRef::first(ActorId(93));
-    let first_request = restore_command_notice(&registry, owner, "first-job", true);
-    let second_request = restore_command_notice(&registry, owner, "second-job", true);
+    let first = queue_command_notice(&registry, owner, "first-job", true);
+    let second = queue_command_notice(&registry, owner, "second-job", true);
     let (deployments, mut receive) = mpsc::channel(1);
-    assert!(deployments.try_send(channel_filler(owner)).is_ok());
-    let mut first = Box::pin(publish_request_notifications(&registry, &deployments));
-    let mut second = Box::pin(publish_request_notifications(&registry, &deployments));
-    assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
-    assert!(matches!(futures_util::poll!(&mut second), Poll::Pending));
+    deployments.try_send(channel_filler(owner)).unwrap();
+    let first_publish = publish_request_notifications(&registry, &deployments);
+    let second_publish = publish_request_notifications(&registry, &deployments);
     let drain = async {
         assert!(matches!(
             receive.recv().await,
             Some(LocalResidentDeployment::Retired { .. })
         ));
-        let Some(LocalResidentDeployment::SettlementChanged {
-            notification: first_notice,
-        }) = receive.recv().await
-        else {
-            panic!("first queued settlement must publish first");
-        };
-        let Some(LocalResidentDeployment::SettlementChanged {
-            notification: second_notice,
-        }) = receive.recv().await
-        else {
-            panic!("second queued settlement must publish second");
-        };
-        (first_notice, second_notice)
+        (
+            settlement_offer(receive.recv().await.unwrap()),
+            settlement_offer(receive.recv().await.unwrap()),
+        )
     };
-    let (_, _, (first_notice, second_notice)) =
-        tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(first, second, drain)
-        })
-        .await
-        .expect("competing publishers drain without waiting on an empty queue");
-    assert_eq!(first_notice.request, first_request);
-    assert_eq!(second_notice.request, second_request);
-    assert!(first_notice.sequence < second_notice.sequence);
-    assert!(!registry.has_settlement_notifications());
+    let (_, _, (left, right)) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(first_publish, second_publish, drain)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(left.notice(), crate::ModelNotice::Settlement(notice) if notice.request == first)
+    );
+    assert!(
+        matches!(right.notice(), crate::ModelNotice::Settlement(notice) if notice.request == second)
+    );
+    assert_ne!(left.key(), right.key());
+    left.admit_to_inbox("inbox".into(), || Ok(1)).unwrap();
+    right.admit_to_inbox("inbox".into(), || Ok(2)).unwrap();
     assert!(receive.try_recv().is_err());
+    assert!(registry.next_model_notice_delivery().is_none());
 }
 
 #[tokio::test]
-async fn closed_settlement_channel_preserves_notice_for_a_new_publication_channel() {
+async fn closed_channel_preserves_pending_notice_and_dropped_offer_is_unconfirmed() {
     let registry = Arc::new(RequestRegistry::default());
     let owner = ActorRef::first(ActorId(94));
-    let request = restore_command_notice(&registry, owner, "retained-job", true);
+    queue_command_notice(&registry, owner, "retained-job", true);
     let (closed, receive) = mpsc::channel(1);
     drop(receive);
     publish_request_notifications(&registry, &closed).await;
-    assert!(registry.has_settlement_notifications());
-
+    assert!(registry.has_pending_model_notices());
     let (deployments, mut receive) = mpsc::channel(1);
     publish_request_notifications(&registry, &deployments).await;
-    assert!(matches!(
-        receive.recv().await,
-        Some(LocalResidentDeployment::SettlementChanged { notification })
-            if notification.request == request
-    ));
-    assert!(!registry.has_settlement_notifications());
+    let delivery = settlement_offer(receive.recv().await.unwrap());
+    drop(delivery);
+    assert!(registry.next_model_notice_delivery().is_none());
     assert!(receive.try_recv().is_err());
 }
 
