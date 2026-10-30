@@ -13,7 +13,7 @@ module Tidepool.DependencyEvidence
   , ProductAvailability(..)
   , sourceEvidence
   , sourceEvidenceWithFingerprint
-  , revalidateDependencyEvidence
+  , revalidateDependencyEvidence, revalidateDependencySources
   , validateDependencyEvidence, writeDependencyEvidence
   , renderDependencyEvidence
   , selectedFreshHomeRequirements
@@ -145,7 +145,10 @@ sourceEvidenceWithFingerprint path = do
 
 -- | Refuse publication when any consumed source changed after compilation.
 revalidateDependencyEvidence :: DependencyEvidence -> IO Bool
-revalidateDependencyEvidence evidence = and <$> forM (dependencySources evidence) (\expected -> do
+revalidateDependencyEvidence = revalidateDependencySources . dependencySources
+
+revalidateDependencySources :: [DependencySource] -> IO Bool
+revalidateDependencySources sources = and <$> forM sources (\expected -> do
   actual <- sourceEvidence (dependencySourcePath expected)
   pure (dependencySourceSha256 actual == dependencySourceSha256 expected))
 

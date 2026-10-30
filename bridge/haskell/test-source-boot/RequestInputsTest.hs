@@ -13,9 +13,9 @@ import Tidepool.WorldImportBasis
   , classifyWorldImportScopes, reachedWorldImportKeys, mergeWorldImportCandidates )
 import Tidepool.Identity (nameSymbolIdentity)
 
-import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, bracket, bracketOnError, onException, fromException, throwIO, try, finally, mask)
+import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, bracket, bracket_, bracketOnError, onException, fromException, throwIO, try, finally, mask)
 import Control.Concurrent (forkIO, forkFinally, killThread, myThreadId, throwTo, newEmptyMVar, putMVar, takeMVar, readMVar, threadDelay)
-import Control.Monad ((>=>), foldM, forM, forM_, unless, void, when)
+import Control.Monad (filterM, (>=>), foldM, forM, forM_, unless, void, when)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString as BS
 import qualified Crypto.Hash.SHA256 as SHA
@@ -4188,7 +4188,8 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
       let requestedCounters =
             [("world.cell.source_frontends.main:" ++ name,1) | name <- ["CacheEntry","CacheEven","CacheOdd"]]
             ++ [("world.cell.source_frontends.main:WorldCancellationNames",2)
-              ,("world.cell.admission_parses",15)
+              ,("world.cell.admission_parses",19)
+              ,("world.cell.plan_retained_checks",19)
               -- Recovery has a separate finite observation budget for this
               -- fixed staged fixture; overflow refuses incomplete evidence.
               ,("world.cell.prior_source_preparations",256)]
@@ -4256,9 +4257,47 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                 namesPrepare {worldCellPrepareRealization=reference ++ "0"}
               unless (either (== WorldCellUnavailable) (const False) foreignAdmission)
                 (fail "same logical World accepted a foreign realization's names")
-              valid <- scopedValidateWorldCell compiler grant executor namesPrepare
-              unless (either (const False) (const True) valid)
-                (fail "failed expression-name validation poisoned a valid retry")
+              (valid,reuseLog) <- captureDiagnostics $
+                scopedValidateWorldCell compiler grant executor namesPrepare
+              hPutStrLn stderr reuseLog
+              unless (either (const False) (const True) valid
+                  && counterValues "world.cell.plan_reused" reuseLog == [1]
+                  && null (counterValues "world.cell.admission_parses" reuseLog))
+                (fail "unchanged issued names were not reused after refused slot validation")
+              (repeated,repeatLog) <- captureDiagnostics $
+                scopedValidateWorldCell compiler grant executor namesPrepare
+              hPutStrLn stderr repeatLog
+              unless (either (const False) (const True) repeated
+                  && counterValues "world.cell.plan_recomputed" repeatLog == [1])
+                (fail "consumed optional plan prevented authenticated repeat preparation")
+              -- Mutate only this fixture's captured World backing. The name
+              -- receipt remains identical; freshness must reject the hit.
+              worlds <- filter (isPrefixOf "world.") <$> listDirectory work
+              roots <- fmap concat $ forM worlds $ \directory -> do
+                children <- listDirectory (work </> directory)
+                pure [work </> directory </> root | root <- children, "root-" `isPrefixOf` root]
+              files <- filterM (doesFileExist . (</> "WorldObservationNames.hs")) roots
+              sourceRoot <- case files of
+                [root] -> pure root
+                _ -> fail "name freshness control lacks one physical captured source"
+              let sourcePath = sourceRoot </> "WorldObservationNames.hs"
+                  shadowPath = sourceRoot </> "Prelude.hs"
+                  requireStale = do
+                    (refused,log) <- captureDiagnostics $
+                      scopedValidateWorldCell compiler grant executor namesPrepare
+                    hPutStrLn stderr log
+                    unless (either (== WorldCellUnavailable) (const False) refused
+                        && counterValues "world.cell.plan_reuse_refused" log == [1])
+                      (fail "changed planning input reused a stale imported-name scope")
+              originalSource <- BS.readFile sourcePath
+              _ <- issueNames
+              bracket_ (BS.appendFile sourcePath (BS8.pack "\nnewImportedName = (4 :: Int)\n"))
+                (BS.writeFile sourcePath originalSource) requireStale
+              _ <- issueNames
+              absent <- doesFileExist shadowPath
+              when absent (fail "negative lookup control already has a home Prelude")
+              bracket_ (BS.writeFile shadowPath (BS8.pack "module Prelude where\nshadowName = ()\n"))
+                (removeFile shadowPath) requireStale
             -- Same empty-row expression adapter as resident_cell_check_template
             -- and TypedSegmentCases: capture requires the local class operation.
             let expressionAdapter = unlines
@@ -4917,6 +4956,40 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
             unless (either (\failure -> case failure of CheckedPurposeMismatch -> True; _ -> False)
                 (const False) crossed)
               (fail "another compiler scope consumed the original scope's admission")
+          let acrossQuestion = heldWorldCellQuestion admission
+              acrossRecipe = (worldCellPrepareRecipe acrossQuestion)
+                {worldCellSource="import WorldObservationNames\n(1 :: Int)"}
+              acrossReference = worldCellPrepareRealization acrossQuestion
+              acquireAcross compiler = do
+                ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (ResidentExactInputs acrossReference))
+                case ready of
+                  ExactInputsReady _ actual _ | actual == acrossReference -> pure ()
+                  _ -> fail "cross-END plan lost its held World realization"
+          acrossBytes <- runScope (pure ()) $ \compiler -> do
+            acquireAcross compiler
+            args <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest identity acrossReference
+              acrossRecipe Nothing (work </> "across-end-plan.cbor"))]
+            (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+              >=> finishCompletion) runBoundWorldCellPlan
+          acrossName <- case deserialiseFromBytes decodeTerm (BL.fromStrict acrossBytes) of
+            Right (remaining,TList fields) | BL.null remaining -> case last fields of
+              TList [TList [TInt 1,TString name]] | name /= "observation1" -> pure (T.unpack name)
+              _ -> fail "cross-END expression lost its collision-free issued name"
+            _ -> fail "cross-END expression lost its plan receipt"
+          (_,acrossLog) <- captureDiagnostics $ runScope (pure ()) $ \compiler -> do
+            acquireAcross compiler
+            args <- decodeWorldArgs [WorldCellPrepare (WorldCellPrepareRequest identity acrossReference
+              acrossRecipe Nothing acrossBytes (BS.replicate 32 44) 17
+              [(0,PlannedPrologue 143),(1,PlannedExpression 144 acrossName)]
+              (work </> "across-end") (work </> "across-end.cbor"))]
+            (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+              >=> finishCompletion) $ \request ->
+                boundWorldCellPreparation request >>= either (fail . show) (const (pure ()))
+          hPutStrLn stderr acrossLog
+          unless (counterValues "world.cell.plan_reused" acrossLog == [1]
+              && null (counterValues "world.cell.admission_parses" acrossLog)
+              && null (counterValues "world.cell.name_scope_ready" acrossLog))
+            (fail "settled planning facts were lost before fresh request admission")
           let original = heldWorldCellQuestion admission
               originalRecipe = worldCellPrepareRecipe original
               reference = worldCellPrepareRealization original
@@ -4998,9 +5071,12 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
           ++ "; globalCaptureTruncated=" ++ show ("[compiler diagnostics truncated at 4 MiB]" `isInfixOf` diagnostics)))
       admissionParses <- observed "world.cell.admission_parses"
       hPutStrLn stderr ("world.cell.admission_parses count=" ++ show (sum admissionParses))
-      unless (admissionParses == replicate 15 1)
-        (fail ("real preparation did not parse its recipe exactly once: "
-          ++ show admissionParses))
+      retainedChecks <- observed "world.cell.plan_retained_checks"
+      unless (length admissionParses + length retainedChecks == 19
+          && all (== 1) (admissionParses ++ retainedChecks)
+          && not (null retainedChecks) && not (null admissionParses))
+        (fail ("preparation did not select exactly one retained or cold planning path: "
+          ++ show (admissionParses,retainedChecks)))
 
 worldResidencyBoundaries :: IO ()
 worldResidencyBoundaries = withCapturedWorldContext $ \handles work producer profile contextParcel scopePath -> do

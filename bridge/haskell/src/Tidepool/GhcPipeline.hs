@@ -355,7 +355,7 @@ import Tidepool.ImportSyntax.Internal
   ( LocatedImport(..), ImportOccurrenceId(..), DriverImportSyntax(..)
   , ImportOccurrenceRoot(..), importOccurrenceRoot, rootImportId, sameImportSourcePolicy )
 import Tidepool.ExactScope
-  ( ExactScope , scopeManifestPath, scopeProducerSha256, scopeLexical, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence, ExactScopePurpose(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), revalidateSourceSelectedOriginals, extendSourceSelectedOriginals, readExactScope, validateExactScopeEnvironment, scopeInterfaceBytes, scopeOriginalBytes, readScopedInterfaceClosure, scopeValueInterfaces
+  ( ExactScope , scopeManifestPath, scopeProducerSha256, scopeLexical, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence, ExactScopePurpose(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), revalidateSourceSelectedOriginals, SourceResolutionObservation, captureSourceResolutionObservation, sourceResolutionObservationSize, revalidateSourceResolutionObservation, extendSourceSelectedOriginals, readExactScope, validateExactScopeEnvironment, scopeInterfaceBytes, scopeOriginalBytes, readScopedInterfaceClosure, scopeValueInterfaces
   , scopeAvailableOriginalProducts
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner, validateExactScopeRequest
   , exactInputRetentionLimits, optionalInputByteLimit, originalImageCountLimit, commitWorldInputRetention
@@ -747,6 +747,7 @@ data CheckedEnvironmentResult = CheckedEnvironmentResult
   , crResultType :: Maybe Type
   , crCheckedBinderPins :: [CheckedBinderPin]
   , crWarnings :: [Diag]
+  , crInputEvidence :: Maybe DependencyEvidence
   }
 
 -- Issued only by successful checking of the actual demanded module. No mutable
@@ -2192,6 +2193,7 @@ data WorldMaterialization = WorldMaterialization FilePath FilePath [FilePath]
   (Map.Map ModuleName WorldHomeSource) (Map.Map FilePath WorldHomeSource) (Set.Set String) !Integer !Int WorldBackingLease
 data WorldPreparedModules = WorldPreparedModules HomePackageTable (Map.Map Module WorldHomeSource)
   (Maybe WorldCompletedDependencies) (Maybe (SegmentDemandScope WorldDemandBinding))
+  (Maybe RetainedWorldCellPlan)
 
 type WorldModuleVersions = Map.Map Module (Map.Map MemoSelectionKey (Map.Map MemoValidity CompletedModuleVersion))
 
@@ -2229,7 +2231,7 @@ data WorldPrivateCompletion = WorldPrivateCompletion !PendingWorldDependencies !
   !FinalizedSourceDependencies !(Map.Map Name FinalizedSourceDependencies) !(Maybe JsonSourceOrigins)
 
 emptyWorldPreparedModules :: WorldPreparedModules
-emptyWorldPreparedModules = WorldPreparedModules emptyHomePackageTable Map.empty Nothing Nothing
+emptyWorldPreparedModules = WorldPreparedModules emptyHomePackageTable Map.empty Nothing Nothing Nothing
 
 worldDependencyPolicy :: CompilerUniverse -> WorldInputFacts -> IO WorldDependencyPolicy
 worldDependencyPolicy universe facts = case universePackageAssociation universe of
@@ -2250,7 +2252,7 @@ beginHeldWorldDependencyAttempt :: CompilerUniverse -> HeldCompilerWorld -> Mayb
 beginHeldWorldDependencyAttempt universe
     (HeldCompilerWorld facts reference (WorldMaterialization _ _ _ _ paths _ _ _ _) preparedRef) private = do
   policy <- worldDependencyPolicy universe facts
-  WorldPreparedModules _ _ completed _ <- readIORef preparedRef
+  WorldPreparedModules _ _ completed _ _ <- readIORef preparedRef
   committed <- case completed of
     Nothing -> pure (Map.empty,emptyWorldCanonicalRecovery)
     Just (WorldCompletedDependencies issued selected recovery)
@@ -2379,7 +2381,7 @@ commitHeldWorldDependencies :: PendingWorldDependencies -> HeldCompilerWorld -> 
 commitHeldWorldDependencies (PendingWorldDependencies _ identity reference policy _ _ pending)
     (HeldCompilerWorld facts issued _ preparedRef) = do
   unless (identity == worldInputsIdentity facts && reference == issued) (throwIO WorldCellCorrupt)
-  WorldPreparedModules table receipts previous demandScope <- readIORef preparedRef
+  WorldPreparedModules table receipts previous demandScope retainedPlan <- readIORef preparedRef
   (versions,oldRecovery) <- case previous of
     Nothing -> pure (Map.empty,emptyWorldCanonicalRecovery)
     Just (WorldCompletedDependencies selected retained recovery)
@@ -2393,7 +2395,7 @@ commitHeldWorldDependencies (PendingWorldDependencies _ identity reference polic
         (mergeWorldModuleVersions additions versions) (mergeWorldCanonicalRecovery recovery oldRecovery)
   let WorldCompletedDependencies _ retained _ = completed
   _ <- evaluate (Map.size retained)
-  writeIORef preparedRef (WorldPreparedModules table receipts (Just completed) demandScope)
+  writeIORef preparedRef (WorldPreparedModules table receipts (Just completed) demandScope retainedPlan)
 
 -- The same world owner accounts optional residency separately from all live
 -- physical backing, including active-only and quarantined extents.
@@ -2571,11 +2573,11 @@ retainHeldWorldSuccessor universeRef (HeldCompilerWorld base _ materialized prep
       && worldInputsProfile base == worldInputsProfile facts
       && worldSourceDomainSha256 (worldInputsSources base) == worldSourceDomainSha256 (worldInputsSources facts))
     (throwIO WorldCellCorrupt)
-  WorldPreparedModules table receipts dependencies demandScope <- readIORef preparedRef
+  WorldPreparedModules table receipts dependencies demandScope _ <- readIORef preparedRef
   universe <- readIORef universeRef
   updatedScope <- traverse (updateSegmentDemandScope (universeBootEnvironment universe)
     [(alias,WorldBaseBinding <$> Map.lookup alias (worldInputsBindings facts)) | alias <- Set.toAscList (worldSuccessorChangedAliases successorInputs)]) demandScope
-  prepared <- newIORef (WorldPreparedModules table receipts dependencies updatedScope)
+  prepared <- newIORef (WorldPreparedModules table receipts dependencies updatedScope Nothing)
   unless (Map.member (worldMaterializationKey materialized) (compilerWorldBackingAccounts (universeWorlds universe)))
     (throwIO WorldCellCorrupt)
   let WorldMaterialization directory products roots names paths baseHints bytes nodes lease = materialized
@@ -2643,7 +2645,7 @@ observeCompilerWorld timing universe event root reference world =
       owners <- worldMaterializationOwners materialized
       forM_ owners (emitCount timing "worlds.backing_realization_owners" . fromIntegral)
     forM_ world $ \(HeldCompilerWorld _ _ _ preparedRef) -> do
-      WorldPreparedModules _ receipts completed _ <- readIORef preparedRef
+      WorldPreparedModules _ receipts completed _ _ <- readIORef preparedRef
       emitCount timing "worlds.prepared_home_receipts" (fromIntegral (Map.size receipts))
       emitCount timing "worlds.completed_source_modules" $ case completed of
         Nothing -> 0
@@ -2743,7 +2745,7 @@ runWorldPublicModule producer universe baseEnv timing
     requested <- case structuredScope (publicQuestionInspection question) of
       StructuredPublicModule name | not (isReservedSessionModuleName name) -> pure name
       _ -> liftIO (throwIO WorldQueryUnsupported)
-    prepared@(WorldPreparedModules table receipts dependencies demandScope) <- liftIO (readIORef preparedRef)
+    prepared@(WorldPreparedModules table receipts dependencies demandScope retainedPlan) <- liftIO (readIORef preparedRef)
     borrowed <- liftIO (forkExactContextWithPackageFacts (universePackageFinder universe) (universeBootEnvironment universe))
     let flags = (hsc_dflags baseEnv) {importPaths=[],workingDirectory=Nothing}
         fresh = (hscUpdateHPT (const table) (hscUpdateFlags (const flags) borrowed))
@@ -2789,7 +2791,7 @@ runWorldPublicModule producer universe baseEnv timing
               (liftIO (throwIO WorldQueryCorrupt))
             let combined = foldl' (\homes home -> addToHpt homes (moduleName (mi_module (hm_iface home))) home)
                   table (eltsHpt compiled)
-                completed = WorldPreparedModules combined (Map.union selected receipts) dependencies demandScope
+                completed = WorldPreparedModules combined (Map.union selected receipts) dependencies demandScope retainedPlan
             pure (Just (owner,completed))
       Nothing -> do
         -- A known source name without a captured finder-representable path
@@ -2804,7 +2806,7 @@ runWorldPublicModule producer universe baseEnv timing
     case resolved of
       Nothing -> pure (encodeWorldQueryResult facts question WorldAbsent Nothing
         (encodeInspectionResults [InspectionStructuredError (StructuredUnknownModule requested)]))
-      Just (owner,completed@(WorldPreparedModules selected selectedReceipts _ _)) -> do
+      Just (owner,completed@(WorldPreparedModules selected selectedReceipts _ _ _)) -> do
         -- Restore a fresh mutable context around exactly this realization's
         -- selected immutable HPT. No expression/checking target is fabricated.
         current <- getSession
@@ -2989,6 +2991,28 @@ frameWorldQuery body
 -- by the same held World. Compiler environments remain inside the active call.
 data HeldWorldCellPlan = HeldWorldCellPlan CellSourcePlan WorldCellNameScope [(Int,String)]
 
+-- A single optional acceleration owned by this exact World realization. It
+-- retains observations, never the issuing request's executor or GHC session.
+data RetainedWorldCellPlan = RetainedWorldCellPlan BS.ByteString HeldWorldCellPlan
+  (Maybe WorldCellPlanInputs)
+data WorldCellPlanInputs = WorldCellPlanInputs Bool [SourceResolutionObservation]
+
+retainWorldCellPlan :: HeldCompilerWorld -> RetainedWorldCellPlan -> IO ()
+retainWorldCellPlan (HeldCompilerWorld _ _ _ prepared) plan =
+  modifyIORef' prepared $ \(WorldPreparedModules table receipts dependencies scope _) ->
+    WorldPreparedModules table receipts dependencies scope (Just plan)
+
+clearWorldCellPlan :: HeldCompilerWorld -> IO ()
+clearWorldCellPlan (HeldCompilerWorld _ _ _ prepared) =
+  modifyIORef' prepared $ \(WorldPreparedModules table receipts dependencies scope _) ->
+    WorldPreparedModules table receipts dependencies scope Nothing
+
+revalidateWorldCellPlanInputs :: Maybe WorldCellPlanInputs -> IO Bool
+revalidateWorldCellPlanInputs Nothing = pure True
+revalidateWorldCellPlanInputs (Just (WorldCellPlanInputs _ observations)) =
+  and <$> mapM revalidateSourceResolutionObservation observations
+
+
 data WorldCellPlanning result where
   IssueWorldCellPlan :: WorldCellPlanRequest -> WorldCellPlanning BS.ByteString
   CheckWorldCellPlan :: WorldCellPrepareRequest
@@ -3075,13 +3099,13 @@ runHeldWorldCellPlanning producer universe baseEnv timing attempt
     IssueWorldCellPlan {} -> "world.cell.plan_parses"
     CheckWorldCellPlan {} -> "world.cell.admission_parses") 1)
   plan <- liftIO (parseWorldCellPlan (hsc_dflags baseEnv) facts recipe)
-  (scope,pending) <- if any ((== KExpr) . sbKind . cellAnalysisVerdict) (cellPlanItems plan)
+  (scope,pending,inputs) <- if any ((== KExpr) . sbKind . cellAnalysisVerdict) (cellPlanItems plan)
     then do
       stage <- liftIO (prepareWorldCellNameStage baseEnv world recipe plan)
-      PendingWorldCellNameScope scope prepared <- runHeldWorldSource (pure ()) producer universe
+      PendingWorldCellNameScope scope prepared inputs <- runHeldWorldSource (pure ()) producer universe
         baseEnv timing attempt world grant executor (WorldCellNameSource operand operandRef stage)
-      pure (scope,Just prepared)
-    else pure (WorldCellNameScope Set.empty,Nothing)
+      pure (scope,Just prepared,inputs)
+    else pure (WorldCellNameScope Set.empty,Nothing,Nothing)
   let selected = HeldWorldCellPlan plan scope (allocateWorldExpressionNames recipe plan scope)
       commit = liftIO $ do
         requireCompilerExecutorOpen executor
@@ -3092,6 +3116,28 @@ runHeldWorldCellPlanning producer universe baseEnv timing attempt
       let bytes = encodeHeldWorldCellPlan facts realization recipe operand selected
       _ <- liftIO (evaluate (BS.length bytes))
       commit
+      let reusable = case (pending,inputs) of
+            (Nothing,_) -> True
+            (_,Just (WorldCellPlanInputs safe _)) -> safe
+            _ -> False
+      let HeldWorldCellPlan _ (WorldCellNameScope names) _ = selected
+          evidenceSize = case inputs of
+            Nothing -> 0
+            Just (WorldCellPlanInputs _ observations) -> sum (map sourceResolutionObservationSize observations)
+          retainedSize = fromIntegral (BS.length bytes) + evidenceSize
+            + sum [32 + 4 * fromIntegral (length name) | name <- Set.toList names]
+      -- Keep at most one plan within the existing plan-wire byte ceiling.
+      -- Oversize observations use cold reconstruction; this bounds optional
+      -- encoded/observed facts, not the parsed AST heap, GHC residency, or
+      -- accepted request size.
+      liftIO (emitCount timing "world.cell.plan_retention_bytes" retainedSize)
+      if reusable && retainedSize <= 8 * 1024 * 1024
+        then liftIO $ do
+          retainWorldCellPlan world (RetainedWorldCellPlan bytes selected inputs)
+          emitCount timing "world.cell.plan_retained" 1
+        else liftIO $ do
+          clearWorldCellPlan world
+          emitCount timing "world.cell.plan_retention_skipped" 1
       pure bytes
     CheckWorldCellPlan question -> do
       checked <- liftIO (evaluate (validateHeldWorldCell facts realization question selected))
@@ -3112,7 +3158,7 @@ data WorldSourceOperation result where
 
 newtype WorldCellNameScope = WorldCellNameScope (Set.Set String)
 
-data PendingWorldCellNameScope = PendingWorldCellNameScope WorldCellNameScope PendingWorldDependencies
+data PendingWorldCellNameScope = PendingWorldCellNameScope WorldCellNameScope PendingWorldDependencies (Maybe WorldCellPlanInputs)
 
 data WorldCellNameStage = WorldCellNameStage CompilePurpose FilePath FilePath
 
@@ -3225,14 +3271,14 @@ prepareWorldObservationStage universe baseEnv timing
 
 heldWorldDemandScope :: CompilerUniverse -> Bool -> HeldCompilerWorld -> IO (SegmentDemandScope WorldDemandBinding)
 heldWorldDemandScope universe timing (HeldCompilerWorld facts _ _ preparedRef) = do
-  WorldPreparedModules table receipts dependencies cached <- readIORef preparedRef
+  WorldPreparedModules table receipts dependencies cached retainedPlan <- readIORef preparedRef
   case cached of
     Just scope -> pure scope
     Nothing -> do
       emitCount timing "world.cell.demand_scope_builds" 1
       emitCount timing "world.cell.demand_scope_aliases" (toInteger (Map.size (worldInputsBindings facts)))
       scope <- newSegmentDemandScope (universeBootEnvironment universe) (Map.map WorldBaseBinding (worldInputsBindings facts))
-      writeIORef preparedRef (WorldPreparedModules table receipts dependencies (Just scope))
+      writeIORef preparedRef (WorldPreparedModules table receipts dependencies (Just scope) retainedPlan)
       pure scope
 
 runWorldObservation :: IO () -> Maybe CompilerProducerIdentity -> CompilerUniverse -> HscEnv -> Bool
@@ -3601,8 +3647,13 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
             , Unqual occurrence <- greRdrNames entry]
           scope = WorldCellNameScope (Set.unions
             [visible,Map.keysSet (worldInputsBindings facts),Set.fromList (map operandAlias (maybe [] pure operand))])
-      (pending,_,_,_) <- completeDependencies
-      pure (PendingWorldCellNameScope scope pending)
+      (pending,_,WorldSourceSelection sourceSelection _ _ _ _,_) <- completeDependencies
+      pure (PendingWorldCellNameScope scope pending
+        (fmap (\evidence -> WorldCellPlanInputs
+          (dependencyCacheSafe evidence && dependencySelectionComplete evidence)
+          (map captureSourceResolutionObservation
+            (evidence : map selectedOriginalEvidence (maybe [] pure sourceSelection))))
+          (crInputEvidence checked)))
     WorldObservationSource requireActive (WorldObservationStage _ query _ _ _ _ _ _ _) -> do
       checked <- runStage CheckedEnvironment
       unless (Map.member "__tidepool_inspection_row" (crInspectionProbes checked))
@@ -8746,11 +8797,16 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               unless valid $ liftIO $ ioError $ userError
                 "accepted metadata candidate changed before checked receipt"
               exactCompilation <- liftIO completeActualImports
-              forM_ exactCompilation $ \compilation -> do
+              let planObservation = case pepRegime plan of
+                    WorldPhaseEnvironment WorldPhasePlan {wmpOperation=WorldCellNameSource {}} -> Map.null acceptedCandidates
+                    _ -> False
+              evidence <- if isJust exactCompilation || planObservation then do
                 captured <- liftIO (captureDependencySources sourceCaptureGraph)
-                facts <- liftIO (readIORef checkedFactsRef)
-                evidence <- liftIO (dependencyEvidenceFor env captured freshGraph facts)
-                liftIO (writeCheckedExactCompilation env compilation evidence)
+                checkedFacts <- liftIO (readIORef checkedFactsRef)
+                Just <$> liftIO (dependencyEvidenceFor env captured freshGraph checkedFacts)
+                else pure Nothing
+              forM_ exactCompilation $ \compilation -> forM_ evidence $ \observed ->
+                liftIO (writeCheckedExactCompilation env compilation observed)
               let result = CheckedEnvironmentResult
                     { crHscEnv = finalResultEnvironment env
                     , crTargetTcGblEnv = tcg
@@ -8759,6 +8815,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     , crResultType = foldr (<|>) Nothing [capturedBindingType name tcg | name <- pepResultBinders plan]
                     , crCheckedBinderPins = capturedCellBinderPins (finalResultEnvironment env) tcg
                     , crWarnings = map snd warnings
+                    , crInputEvidence = if planObservation then evidence else Nothing
                     }
               facts <- liftIO (readIORef checkedFactsRef)
               pure (result,facts)
@@ -10240,9 +10297,34 @@ withResidentCompilerScopes baseIncludes useRequests = do
                         && worldCellPrepareRealization question == worldRealizationText issued -> do
                           selected <- readIORef universe
                           operand <- newIORef Nothing
-                          admitted <- bracket (reflectGhc getSession session) (\original -> reflectGhc (setSession original) session) $ \_ ->
-                            reflectGhc (runHeldWorldCellPlanning producer selected baseEnv timing interpreterAttempt
-                              world grant executor operand (CheckWorldCellPlan question)) session
+                          let HeldCompilerWorld _ _ _ preparedRef = world
+                          WorldPreparedModules _ _ _ _ retainedPlan <- readIORef preparedRef
+                          admitted <- case retainedPlan of
+                            Just (RetainedWorldCellPlan bytes plan inputs)
+                              | bytes == worldCellPreparePlan question -> do
+                                  emitCount timing "world.cell.plan_retained_checks" 1
+                                  case validateHeldWorldCell facts issued question plan of
+                                    Left refusal -> pure (Left refusal)
+                                    Right checked -> do
+                                      fresh <- revalidateWorldCellPlanInputs inputs
+                                      if not fresh then do
+                                        clearWorldCellPlan world
+                                        emitCount timing "world.cell.plan_reuse_refused" 1
+                                        pure (Left WorldCellUnavailable)
+                                      else do
+                                        captured <- forM (worldCellPrepareOperand question) $
+                                          \(WorldCellOperandRequest descriptor sha) ->
+                                            readWorldCellOperandWithOwner (universeOriginalInputs selected) baseEnv facts descriptor sha
+                                        writeIORef operand captured
+                                        requireCompilerExecutorOpen executor
+                                        clearWorldCellPlan world
+                                        emitCount timing "world.cell.plan_reused" 1
+                                        pure (Right checked)
+                            _ -> do
+                              emitCount timing "world.cell.plan_recomputed" 1
+                              bracket (reflectGhc getSession session) (\original -> reflectGhc (setSession original) session) $ \_ ->
+                                reflectGhc (runHeldWorldCellPlanning producer selected baseEnv timing interpreterAttempt
+                                  world grant executor operand (CheckWorldCellPlan question)) session
                           case admitted of
                             Left refusal -> pure (Left refusal)
                             Right plan -> do

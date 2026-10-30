@@ -4,7 +4,7 @@
 
 module Tidepool.ExactScope
   ( ExactScope, scopeManifestPath, scopeRequestSha256, scopeProducerSha256, scopeSemanticSha256, scopeLexical, scopeProducts, scopeRecipeOriginals, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopePublishedSourceOriginals, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence
-  , extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), encodeSourceSelectedOriginals, revalidateSourceSelectedOriginals
+  , extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), encodeSourceSelectedOriginals, revalidateSourceSelectedOriginals, SourceResolutionObservation, captureSourceResolutionObservation, sourceResolutionObservationSize, revalidateSourceResolutionObservation
   , ActivationPreviewAdmission(..), scopeActivationPreview
   , ExactInterfaceEvidence(..), CanonicalOrigin(..), CanonicalInterfaceProof, CanonicalSourceImport, bindCanonicalProofInputs, CanonicalCoreArtifact
   , CanonicalInterfaceAdmission(ModuleInterfaceAdmission, LocalInterfaceAdmission), scopeCanonicalInterfaces, scopeSourceOriginalInterfaces, scopeModuleInterfaceProofs
@@ -131,7 +131,7 @@ import Tidepool.FinalizedModuleArtifacts
 import Tidepool.Timing (readTimingEnabled, readSummaryTimingEnabled, timeDetailPhase, emitCount, withValidationTiming)
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyModule(..), DependencyImport(..), DependencyResolution(..), renderDependencyEvidence
-  , DependencyQualifier(..), renderDependencyQualifier, parseDependencyQualifier, revalidateDependencyEvidence )
+  , DependencyQualifier(..), renderDependencyQualifier, parseDependencyQualifier, revalidateDependencyEvidence, revalidateDependencySources )
 
 data ExactScope = ExactScope
   { ownedScopeManifestPath :: FilePath
@@ -1398,13 +1398,38 @@ encodeSourceSelectedOriginals (Just selected) = E.encodeListLen 2
   where text = E.encodeString . T.pack
 
 revalidateSourceSelectedOriginals :: SourceSelectedOriginals -> IO Bool
-revalidateSourceSelectedOriginals selected = do
-  unchanged <- revalidateDependencyEvidence (selectedOriginalEvidence selected)
-  absent <- and <$> forM (dependencyResolutions (selectedOriginalEvidence selected)) (\resolution -> do
-    let candidates = case dependencyResolutionSelected resolution of
-          Nothing -> dependencyResolutionCandidates resolution
-          Just chosen -> takeWhile (/= chosen) (dependencyResolutionCandidates resolution)
-    and <$> mapM (fmap not . doesFileExist) candidates)
+revalidateSourceSelectedOriginals = revalidateSourceResolutionEvidence . selectedOriginalEvidence
+
+-- Source bytes and ordered negative lookup observations are one freshness
+-- boundary for both selected Originals and held planning observations.
+-- Only physical freshness observations escape into a retained plan: no module
+-- graph, compiler environment, selected-native claim, or candidate proof owner.
+data SourceResolutionObservation = SourceResolutionObservation
+  [DependencySource] [(Maybe FilePath,[FilePath])]
+
+captureSourceResolutionObservation :: DependencyEvidence -> SourceResolutionObservation
+captureSourceResolutionObservation evidence = SourceResolutionObservation
+  (dependencySources evidence)
+  [(dependencyResolutionSelected row,dependencyResolutionCandidates row)
+    | row <- dependencyResolutions evidence]
+
+-- Logical retained text bytes, conservatively charging four bytes per Haskell
+-- character and fixed row overhead. This is a retention policy, not heap usage.
+sourceResolutionObservationSize :: SourceResolutionObservation -> Integer
+sourceResolutionObservationSize (SourceResolutionObservation sources resolutions) =
+  sum [64 + text (dependencySourcePath source) + text (dependencySourceSha256 source) | source <- sources]
+    + sum [32 + sum (map text (maybe [] pure selected ++ candidates)) | (selected,candidates) <- resolutions]
+  where text = (* 4) . fromIntegral . length
+
+revalidateSourceResolutionEvidence :: DependencyEvidence -> IO Bool
+revalidateSourceResolutionEvidence = revalidateSourceResolutionObservation . captureSourceResolutionObservation
+
+revalidateSourceResolutionObservation :: SourceResolutionObservation -> IO Bool
+revalidateSourceResolutionObservation (SourceResolutionObservation sources resolutions) = do
+  unchanged <- revalidateDependencySources sources
+  absent <- and <$> forM resolutions (\(selected,candidates) ->
+    and <$> mapM (fmap not . doesFileExist)
+      (maybe candidates (\chosen -> takeWhile (/= chosen) candidates) selected))
   pure (unchanged && absent)
 
 instance Eq SourceSelectedOriginals where
