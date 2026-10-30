@@ -11732,6 +11732,37 @@ mod tests {
 
     #[test]
     fn graph_packets_project_selected_scope_ancestry_without_dropping_opaque_custody() {
+        // Reference the pre-index transport traversal directly from raw proof
+        // edges. Extra proof-only scopes must not become packet selections.
+        fn check_raw_scope_transport(snapshot: &ExactSelectionSnapshot) {
+            let mut pending = snapshot
+                .retained_nodes()
+                .unwrap()
+                .iter()
+                .map(|node| node.selection())
+                .collect::<Vec<_>>();
+            let mut raw = BTreeMap::new();
+            while let Some(scope) = pending.pop() {
+                if raw.contains_key(&scope) {
+                    continue;
+                }
+                let proof = snapshot.scopes[&scope].proof();
+                let ancestors = proof
+                    .dependencies
+                    .iter()
+                    .map(|(_, target, _)| target.selection())
+                    .filter(|ancestor| *ancestor != scope)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&ancestors, snapshot.scopes[&scope].direct_ancestors());
+                pending.extend(ancestors);
+                raw.insert(scope, Arc::clone(proof));
+            }
+            assert_eq!(
+                snapshot.graph_selection().unwrap().selections,
+                raw.into_values().collect::<Vec<_>>(),
+                "indexed transport must equal the former raw-edge traversal"
+            );
+        }
         let offer_operation = std::sync::Arc::new(
             tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
         );
@@ -11878,8 +11909,11 @@ mod tests {
                 snapshot.scopes.len() > required,
                 "the recorded selection holds extra authenticated availability facts"
             );
+            check_raw_scope_transport(&snapshot);
+            check_raw_scope_transport(widened.selection_snapshot());
             *selection = ExactArtifactSelection::from_snapshot(Arc::new(snapshot));
             let restored = facts.restore(&widened, &mut offer_validation).unwrap();
+            check_raw_scope_transport(restored.custody_snapshot());
             assert_eq!(restored.snapshot_facts(), facts);
             assert_eq!(restored.is_full(), original.is_full());
             assert_eq!(
