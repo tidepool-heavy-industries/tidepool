@@ -8948,6 +8948,7 @@ where
             observer(
                 crate::resident_workbench::ActivationPublicationObservation::prepared_tools(
                     &compiled_tools,
+                    &source_originals,
                 ),
             )?;
         }

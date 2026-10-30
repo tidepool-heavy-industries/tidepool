@@ -6484,6 +6484,8 @@ pub(crate) enum ActivationPublicationObservation<'a> {
     NativeClaimed,
     NativeSettled(&'a tidepool_runtime::session::PublicManifestCommit),
     ToolsPrepared {
+        source_originals:
+            &'a [Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>],
         tools: std::sync::Weak<ResidentWorkbenchTools>,
         dispatch: std::sync::Weak<RootCustody>,
         lexical: std::sync::Weak<tidepool_runtime::session::RuntimeLexicalScopeLease>,
@@ -6492,9 +6494,15 @@ pub(crate) enum ActivationPublicationObservation<'a> {
 }
 
 #[cfg(test)]
-impl ActivationPublicationObservation<'_> {
-    pub(crate) fn prepared_tools(tools: &Arc<ResidentWorkbenchTools>) -> Self {
+impl<'a> ActivationPublicationObservation<'a> {
+    pub(crate) fn prepared_tools(
+        tools: &Arc<ResidentWorkbenchTools>,
+        source_originals: &'a [Arc<
+            tidepool_toolchain::artifacts::PublishedSourceOriginalSelection,
+        >],
+    ) -> Self {
         Self::ToolsPrepared {
+            source_originals,
             tools: Arc::downgrade(tools),
             dispatch: Arc::downgrade(&tools.dispatch),
             lexical: Arc::downgrade(&tools._installation_scope),
@@ -35481,6 +35489,27 @@ let execution = Arc::new(execution);
             );
         })
         .await;
+    }
+
+    pub(crate) fn with_named_activation_policy(
+        source: ActorWorkbenchSource,
+        root: &std::path::Path,
+    ) -> ActorWorkbenchSource {
+        let policy = root.join("activation-policy");
+        std::fs::create_dir(&policy).unwrap();
+        std::fs::write(
+            policy.join("ActivationAgentSpec.hs"),
+            "module ActivationAgentSpec where\n\
+             import Tidepool.Agent.Contract (AgentSpec, NoTools, defaultSpec)\n\
+             agentSpec :: AgentSpec NoTools effects\n\
+             agentSpec = defaultSpec\n",
+        )
+        .unwrap();
+        let mut roots = source.toolset_support.to_vec();
+        roots.push(policy);
+        source
+            .with_toolset_support_roots(roots)
+            .with_spec("ActivationAgentSpec.agentSpec")
     }
 
     pub(crate) fn activation_session_fixture(
