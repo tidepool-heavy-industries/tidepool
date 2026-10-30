@@ -450,7 +450,7 @@ mod tests {
             CommandStatus::CommandFinished(completion.result.clone())
         );
         assert!(!view.complete);
-        assert!(view.text.contains("exit 7"), "{}", view.text);
+        assert!(view.text.contains("OutcomeExited 7"), "{}", view.text);
         assert!(matches!(
             render(
                 &jobs,
@@ -531,7 +531,7 @@ mod tests {
                 assert!(output.is_empty());
             } else {
                 assert!(
-                    matches!(&output[..], [crate::resident_actor::WorkbenchEffectOutput::AutomaticCommand(text)] if text.contains("exit 7"))
+                    matches!(&output[..], [crate::resident_actor::WorkbenchEffectOutput::AutomaticCommand(text)] if text.contains("OutcomeExited 7"))
                 );
             }
         }
