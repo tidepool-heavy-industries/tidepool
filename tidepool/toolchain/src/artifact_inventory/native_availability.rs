@@ -5111,12 +5111,60 @@ mod normalized_dependency_tests {
             selection.interface_only_artifact(&hidden_owner),
             Some(canonical_id)
         );
+        assert!(
+            inventory
+                .bind_segment(
+                    &receiving,
+                    vec![],
+                    &selection,
+                    &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+                )
+                .is_err(),
+            "the parent's equal canonical payload cannot select the receiving issuer"
+        );
+        assert_eq!(receiving.capture_graph_selection(), before_receiving);
+        // The actual request selects the receiving TYPE issuer. Historical
+        // native permission stays independently qualified by the retained owner.
+        let visible = crate::declaration_context::issue_fixture_compiler_support(
+            CompilerInputProjection::from_issued_entries(&[canonical.clone()]).unwrap(),
+            receiving.clone(),
+            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+        )
+        .unwrap();
+        let availability = retained
+            .native_availability()
+            .for_compiler_roles(visible.compiler_roles(), retained.artifacts())
+            .unwrap();
+        let visible = visible
+            .retain_normalized_availability(&availability)
+            .unwrap();
+        assert_eq!(
+            visible.artifacts().namespace()[&canonical_id],
+            receiving.namespace()[&canonical_id]
+        );
+        let context = ExactDeclarationContext::empty()
+            .extend_issued_compiler_support(&visible)
+            .unwrap();
+        let certified_request = ExactCompileContext::new(Arc::new(context))
+            .prepare_compilation(&scratch.path().join("receiving-consumer"), producer_bytes)
+            .unwrap();
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+        assert!(certified_request
+            .compiler_inputs()
+            .native_availability(hidden_id)
+            .is_some_and(|mode| mode.permits(7) && !mode.permits(9)),
+            "the historical dependency stays available without direct execution permission");
+        let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
+            certified_request.compiler_inputs(),
+            &validation.inventory,
+        )
+        .unwrap();
         let fixed = inventory
             .bind_segment(&receiving, vec![], &selection, &mut validation)
             .unwrap();
         let cohort = fixed.captured_stage().physical_cohort();
         let physical = cohort.artifacts();
+        assert!(physical.selected_native_groups().is_empty());
         assert!(!physical.namespace().contains_key(&hidden_id));
         assert_ne!(
             physical.namespace()[&canonical_id],
@@ -5144,11 +5192,11 @@ mod normalized_dependency_tests {
             .err()
             .expect("a direct private Input demand lacks a root choice or current product");
         assert!(
-            matches!(&error, CompileError::ArtifactInventory(error)
-            if error.native_refusal == Some(NativeAdmissionRefusal::RootChoiceMissing {
-                owner: hidden_owner,
-            })),
-            "a sole private issued candidate cannot bypass root choice: {error:?}"
+            matches!(&error, CompileError::CompilerEvidence(error)
+            if matches!(error.as_ref(), crate::certified_products::CertificationError::SourceOutsideCompilerSelection {
+                owner, requested_version, original_ordinal: None,
+            } if owner == &hidden_owner && requested_version == &products[0].owner().module_version)),
+            "the receiving TYPE issuer cannot select the historical parent's Original: {error:?}"
         );
         assert_eq!(physical.capture_graph_selection(), before_physical);
         assert_eq!(receiving.capture_graph_selection(), before_receiving);
