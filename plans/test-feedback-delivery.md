@@ -43,6 +43,24 @@ integration; source review alone is not qualification.
 
 ## Review and measurement
 
+The active Persona ownership wave separates its public protocol tests into a thin
+integration executable. It consumes only its own Rust dependencies, authored seed
+data, and the declared `local_runtime` resource. The outer harness has no compiler
+ownership; the bundle owns compiler deployment, source/profile and runtime assets.
+Protocol tests use public CLI and operator APIs. Retire old unit scenarios only
+after their replacement executes with equivalent refusal and cleanup coverage.
+
+Hosted fixture configuration is authored before the shared production admission
+boundary. Preserve model-free journal creation and supplied/recovery inputs.
+Compare actual provider tools against issued installation and engine-owned
+additions, with independent Persona identity and real-tool controls.
+
+Async frame reduction uses operation-specific out-of-line future factories,
+without spawning tasks or moving admission across awaits. Measure construction
+and poll stack independently at the same profile; do not remove the existing
+test stack allowance based on source restructuring alone. Use selective fast-dev
+feedback and qualify the actual production bundle separately.
+
 Each parcel records its exact revision, changed targets, executed counts,
 retained failure controls and any obligation moved or removed. Review authority
 boundaries and dependency closure before integration. Coordinate shared Cargo

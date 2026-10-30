@@ -84,6 +84,39 @@ must join before qualification.
   arguments, reloads, preserves memory, and confirms shutdown. Then run the command
   soak. Record source, artifacts, commands, counts, logs, and performance separately.
 
+## Current implementation wave
+
+The implementation base is `6cebdfc8d7460b457488ce15da43c38011a8311d`.
+Launch admission, publication, and reload settlement are the first joined Persona
+gate. The compiler and feedback refactors qualify independently and must not
+postpone that gate. Each parcel compiles its production and test consumers and
+executes focused controls before integration.
+
+| Parcel | Structural replacement | Discriminating acceptance |
+|---|---|---|
+| Source-backed launch | One source/journal admission with distinct fresh and retained reopen paths; one host configuration derivation from frozen workspace, explicit CLI model/reasoning, and installed resources | Genuine Persona seed reaches the provider; authored, supplied, recovery and model-free fixtures preserve their actual input/journal owners |
+| Declaration publication | Closed captured and resolved declaration bases replace independent optional context/baseline fields | Cold incarnation change conservatively recompiles; initialized reuse succeeds; family omission, durable commit and recovery checks run independently of reuse assertions |
+| Reload settlement | Affine native terminal claim before closing forward work; one exact-entry abort and proof-authenticated settlement checkout | Sibling cleanup cannot steal the claim; cancellation restores and wakes cleanup; acknowledgment follows checkout restoration; issued work settles, trailing items do not run, next call uses new generation |
+| Compiler phase ownership | Separate retained interface custody, phase-bound selection and temporary instance views | Preserve physical GHC home identity and ordinary/SOURCE/Session distinctions through successful and refused Make histories; delete caller restore/advance/rebind plumbing |
+| Compiler failure ownership | One request-local typed cause and phase owner replaces independent failure refs and final precedence reconstruction | Preserve specific failures and asynchronous cancellation through GHC Make, with original unclassified exceptions as fallback and separate cleanup evidence |
+| Public workflow acceptance | Thin integration harness uses the declared runtime bundle and public CLI/operator HTTP; typed launch/shutdown reports | Start, tool result, malformed call survival, cancellation, reload, restart and stop use real public admission and confirmed cleanup; no private fixture authority |
+| Async construction | Out-of-line operation-specific future factories preserve existing boxed ownership | Unchanged admission/cancellation semantics; compare construction and poll stack separately; retain the test stack allowance until a controlled default-stack pass |
+
+Keep model-free journal creation at its existing compiler owner; a shared config
+constructor does not turn it into a hosted run. Preserve CLI model and effort
+overrides. Fixture authoring occurs before capture; no unrestricted mutation of
+admitted host configuration remains.
+
+Complete declaration family evidence belongs to its exact authenticated compiler
+context and remains distinct from selected lexical instances. A historical receipt
+does not certify a changed public context. Reuse is retained, with correctness
+and reuse measured separately.
+
+The public protocol harness uses the existing authored Persona seed. Real live
+qualification uses the retained Persona workspace, not a replacement fixture.
+The bundle owns the compiler and runtime resources. Remove obsolete FrozenOperator
+launch scripts and migrate useful report checks; preserve historical cleanup debt.
+
 ## Publication and current evidence
 
 Publish an early development checkpoint after bounded joined checks and publication
@@ -93,7 +126,6 @@ honestly. The early checkpoint includes the shared function-result contract and
 joined malformed-call survival, subsequent-call and cancellation controls. Full
 reliability acceptance requires the joined DeepSeek workflow gate.
 
-The implementation base is `d0f1456004bd79d89a4ef7d47d8e22f259f80f0b`.
 The last live Persona runtime was `f5ad57ab4263678eaf5f95a3df3144d2f6c2bb17`:
 source-backed check/init succeeded; 21 Bash calls settled without automatic
 bindings, then malformed call 22 terminated the actor. No coding/helper/reload
@@ -101,6 +133,16 @@ workflow or command soak completed. Normal shutdown was observed. The five-case
 notebook cohort passed at d0 with compiler and process cleanup confirmed, without
 a separate hosted-runtime release receipt. Evidence is retained privately under
 `/srv/swarm/evidence/inanna/persona-reliability-wave-20261029`.
+
+At the current base, diagnostic execution reached genuine Persona initialization,
+all memory sections and the provider, then failed an obsolete ten-tool expectation
+(the installed surface has twelve tools). The publication fixture incorrectly
+expected reuse across cold machine-incarnation creation. The retained-identity
+fixture reached reload and exposed competing terminal cleanup ownership. These
+are failed checks, not release qualification. The historical RequestSite compiler
+phase conflict did not reproduce and is not established as repaired. Current wave
+evidence is retained under
+`/srv/swarm/evidence/inanna/persona-ownership-wave-20261030`.
 
 Portable packaged deployment, cross-run job recovery, control-ownership transfer,
 and detached form APIs are outside this wave.
