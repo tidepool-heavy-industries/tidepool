@@ -14,7 +14,7 @@ module Tidepool.ImportSyntax.Internal
   , AuthoredImports(..), InheritedImports(..), ProtectedImports(..)
   , authoredImportsRendering, inheritedImportsRendering, protectedImportsRendering
   , CellSourceSpan(..), LocatedImport(..), ImportIntent(..)
-  , locatedImportSpan, locatedImportSource, locatedImportIntent, locatedImportNamespaces
+  , locatedImportSpan, locatedImportSource, locatedImportIntent, locatedImportNamespaces, locatedImportRetentionSize
   , ImportSyntaxError(..)
   ) where
 
@@ -22,7 +22,8 @@ import Control.Monad (unless, forM)
 import qualified GHC.Data.EnumSet as EnumSet
 import GHC.Driver.Session (DynFlags, language, extensionFlags, safeHaskell, importPaths)
 import GHC (GhcPs, ImportDecl(..), HsModule(..), Located, ParsedModule(..), ParsedSource, unLoc)
-import GHC.Data.FastString (FastString)
+import GHC.Data.FastString (FastString, lengthFS)
+import Data.List (foldl')
 import GHC.Hs
   ( IE(..), IEWrappedName(..), IEWildcard(..), ImportDeclQualifiedStyle(..)
   , ImportListInterpretation(..), ideclImplicit, LImportDecl, LIE, simpleImportDecl )
@@ -30,7 +31,7 @@ import GHC.Parser.Annotation (getLocA, noLocA)
 import GHC.Types.Name.Occurrence (OccName)
 import GHC.Types.Name.Reader (RdrName(..))
 import GHC.Types.PkgQual (RawPkgQual(..))
-import GHC.Types.SourceText (sl_fs)
+import GHC.Types.SourceText (SourceText(..), StringLiteral(..))
 import GHC.Types.SrcLoc (SrcSpan, GenLocated(..), getBufSpan)
 import GHC.Unit.Module (ModuleName, moduleNameString, mkModuleName)
 import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
@@ -101,6 +102,25 @@ instance Show ImportIntent where
 -- record-update labels that could replace an issued occurrence's intent.
 data LocatedImport = LocatedImport CellSourceSpan String ImportIntent [ModuleName]
   deriving (Eq, Show)
+
+-- Force every retained syntax field, including package source text and parser
+-- location metadata; counting rendered import text alone leaves hidden thunks.
+locatedImportRetentionSize :: LocatedImport -> Integer
+locatedImportRetentionSize (LocatedImport (CellSourceSpan a b c d) source intent namespaces) =
+  a `seq` b `seq` c `seq` d `seq`
+    32 + text source + intentSize intent + sum (map (text . moduleNameString) namespaces)
+  where
+    text = foldl' (\size character -> character `seq` size + 4) 0
+    intentSize InheritedLexicalImport = 8
+    intentSize ProtectedCompilerImport = 8
+    intentSize (AuthoredSourceImport owner qualifier) = text (moduleNameString owner) + case qualifier of
+      NoRawPkgQual -> 8
+      RawPkgQual (StringLiteral sourceText value location) ->
+        let original = case sourceText of
+              NoSourceText -> 0
+              SourceText bytes -> fromIntegral (lengthFS bytes)
+            annotation = maybe 0 (\observed -> observed `seq` 64) location
+        in original + fromIntegral (lengthFS value) + annotation
 
 locatedImportSpan :: LocatedImport -> CellSourceSpan
 locatedImportSpan (LocatedImport location _ _ _) = location

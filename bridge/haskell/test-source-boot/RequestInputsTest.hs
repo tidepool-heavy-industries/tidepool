@@ -13,7 +13,7 @@ import Tidepool.WorldImportBasis
   , classifyWorldImportScopes, reachedWorldImportKeys, mergeWorldImportCandidates )
 import Tidepool.Identity (nameSymbolIdentity)
 
-import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, bracket, bracket_, bracketOnError, onException, fromException, throwIO, try, finally, mask)
+import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, evaluate, bracket, bracket_, bracketOnError, onException, fromException, throwIO, try, finally, mask)
 import Control.Concurrent (forkIO, forkFinally, killThread, myThreadId, throwTo, newEmptyMVar, putMVar, takeMVar, readMVar, threadDelay)
 import Control.Monad (filterM, (>=>), foldM, forM, forM_, unless, void, when)
 import qualified Data.ByteString.Char8 as BS8
@@ -107,9 +107,10 @@ import GHC.Unit.Module.Location (ml_hi_file)
 import GHC.Unit.Types (stringToUnit, unitString, GenWithIsBoot(..))
 import Language.Haskell.Syntax.ImpExp (IsBootInterface(..))
 import Tidepool.Binders (analyzeCellWithFlags, cellPlanPrologue, prologueImports, analyzeOrderedCellWithFlags, BoundBinder(..)
-  , CellSourcePlan(..), CellAnalysisItem(..), TurnKind(..), StmtBinders(..), cellInferenceSegments
+  , CellSourcePlan(..), cellSourcePlanRetentionSize, CellStructuralDisplayTarget(..), CellGenericDeclaration(..), SourcePrologue(..), CellAnalysisItem(..), TurnKind(..), StmtBinders(..), cellInferenceSegments
   , prepareTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentSource, preparedTypedSegmentOperations
   , preparedTypedSegmentTemplate, preparedTypedSegmentLineOffset, preparedTypedSegmentImports)
+import Tidepool.CborEncode (encodeCellOut)
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..)
   , DependencyImport(..), DependencyQualifier(..) )
@@ -3107,6 +3108,38 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                       ++ [(fromIntegral (ordinal-1),PlannedDeclaration 162),(fromIntegral ordinal,PlannedExpression 163 expressionName)]
                     question = WorldCellPrepareRequest (worldInputsIdentity selectedFacts) reference recipe (Just selectedOperand)
                       plan (BS.replicate 32 25) 161 slots directory (directory </> "prepared.cbor")
+                when (label == "plain" && alias == "input") $ do
+                  let refuseOperand retained selected expected = do
+                        rejectedArgs <- decodeWorldArgs [WorldCellPrepare question
+                          {worldCellPrepareOperand=Just selected}]
+                        (refused,refusalLog) <- captureDiagnostics $ try $
+                          (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest rejectedArgs)
+                            >=> finishCompletion) $ \request ->
+                              boundWorldCellPreparation request >>= either (fail . show) (const (pure ()))
+                        hPutStrLn stderr refusalLog
+                        unless (case refused of
+                            Left exception -> case fromException (exception :: SomeException) of
+                              Just refusal -> (refusal :: WorldCellRefusal) == expected
+                              _ -> False
+                            Right () -> False)
+                          (fail "retained planning accepted a missing or changed current operand")
+                        let observed = if retained then "world.cell.plan_retained_checks" else "world.cell.plan_recomputed"
+                            absent = if retained then "world.cell.plan_recomputed" else "world.cell.plan_retained_checks"
+                        unless (counterValues observed refusalLog == [1] && null (counterValues absent refusalLog))
+                          (fail "operand refusal did not exercise its selected warm/cold path")
+                      controls retained = do
+                        refuseOperand retained (WorldCellOperandRequest (descriptor ++ ".missing") (SHA.hash bytes)) WorldCellUnavailable
+                        bracket_ (BS.appendFile descriptor (BS8.pack "changed"))
+                          (BS.writeFile descriptor bytes)
+                          (refuseOperand retained selectedOperand WorldCellCorrupt)
+                  controls True
+                  displacedArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest
+                    (worldInputsIdentity selectedFacts) reference
+                    recipe {worldCellSource="let displacedOperandPlan = (1 :: Int)"}
+                    (Just selectedOperand) (directory </> "displaced-plan.cbor"))]
+                  _ <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest displacedArgs)
+                    >=> finishCompletion) runBoundWorldCellPlan
+                  controls False
                 args <- decodeWorldArgs [WorldCellPrepare question]
                 (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
                   -- Bound request admission has already checked the plan and
@@ -4215,6 +4248,23 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                 recipe = WorldCellRecipe "let answer = (1 :: Int)" template []
                 planOut = work </> "cell-plan.cbor"
                 planRequest = WorldCellPlanRequest identity reference recipe Nothing planOut
+            parsedRetention <- analyzeOrderedCellWithFlags (scopedParserFlags compiler)
+              template (worldCellSource recipe) >>= either (fail . show) pure
+            let latent = error "unforced retained plan character" :: Char
+                hiddenPlans =
+                  [ parsedRetention {cellPlanStructuralDisplayTargets=[CellStructuralDisplayTarget "T" [latent]]}
+                  , parsedRetention {cellPlanStructuralDisplayAlias=[latent]}
+                  , parsedRetention {cellPlanDeclarationBase=[latent]}
+                  , parsedRetention {cellPlanGenericDeclarations=[CellGenericDeclaration "T" [latent]]}
+                  , parsedRetention {cellPlanStructuralDisplayDeclarations=[latent]}
+                  , parsedRetention {cellPlanPrologue=(cellPlanPrologue parsedRetention)
+                      {prologueCompilerDefault=error "unforced compiler default recipe"}}
+                  ]
+            forM_ hiddenPlans $ \hidden -> do
+              _ <- evaluate (BS.length (encodeCellOut hidden [] [] ""))
+              forced <- try (evaluate (cellSourcePlanRetentionSize hidden)) :: IO (Either SomeException Integer)
+              unless (either (const True) (const False) forced)
+                (fail "logical retained plan traversal omitted an unserialized field")
             planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
             planBytes <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) $ \request ->
               runBoundWorldCellPlan request
@@ -4366,128 +4416,132 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   (BS.replicate 32 7) 17 slots directory (directory </> "prepared.cbor")
             createDirectoryIfMissing True directory
             prepareArgs <- decodeWorldArgs [WorldCellPrepare prepareRequest]
-            validated <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest prepareArgs) >=> finishCompletion) $ \request -> do
-              validation <- boundWorldCellPreparation request
-              forM_ validation $ \admitted -> do
-                unissued <- try (void (scopedCompileWorldCell compiler admitted CheckedEnvironment Set.empty))
-                  :: IO (Either InputRejection ())
-                unless (either (\failure -> case failure of CheckedPurposeMismatch -> True; _ -> False)
-                    (const False) unissued)
-                  (fail "World compiled before its owner issued the current stage")
-                stage <- scopedPrepareWorldCellStage compiler admitted >>= maybe
-                  (fail "admitted World lost its first rendered stage") pure
-                again <- scopedPrepareWorldCellStage compiler admitted >>= maybe
-                  (fail "repeated World stage lookup consumed the current stage") pure
-                issued <- maybe (fail "executable World stage omitted its typed source") pure
-                  (heldWorldCellStageTypedSource stage)
-                repeated <- maybe (fail "repeated World stage lost its typed source") pure
-                  (heldWorldCellStageTypedSource again)
-                unless (heldWorldCellStagePath stage == heldWorldCellStagePath again
-                    && preparedTypedSegmentSource issued == preparedTypedSegmentSource repeated
-                    && preparedTypedSegmentPlan issued == preparedTypedSegmentPlan repeated)
-                  (fail "repeated World stage lookup changed its issued rendering")
-                let forbiddenManifest = directory </> "unavailable-module-candidates"
-                forM_
-                  [ ("prepared", void (scopedCompileWorldCell compiler admitted
-                      (PreparedProducts (Just forbiddenManifest)) Set.empty))
-                  , ("segment", void (scopedCompileWorldCell compiler admitted
-                      (PreparedSegmentProducts (preparedTypedSegmentPlan issued)
-                        (Just forbiddenManifest)) Set.empty))
-                  , ("checked", void (scopedCompileWorldCell compiler admitted
-                      (CheckedEnvironmentProducts forbiddenManifest) Set.empty))
-                  ] $ \(label,compileWithCandidates) -> do
-                    refused <- try compileWithCandidates :: IO (Either InputRejection ())
-                    unless (either (\failure -> case failure of
-                        CheckedPurposeMismatch -> True; _ -> False) (const False) refused)
-                      (fail ("World accepted a candidate-bearing " ++ label ++ " selection"))
-                let stagePath = heldWorldCellStagePath stage
-                issuedBytes <- BS.readFile stagePath
-                changed <- (do
-                    let modifiedBytes = issuedBytes <> "\nunauthorizedStageValue = ()\n"
-                    BS.writeFile stagePath modifiedBytes
-                    cached <- scopedPrepareWorldCellStage compiler admitted >>= maybe
-                      (fail "cached World rendering disappeared after a file change") pure
-                    observedBytes <- BS.readFile stagePath
-                    unless (heldWorldCellStagePath cached == stagePath && observedBytes == modifiedBytes)
-                      (fail "repeated World stage lookup regenerated its issued file")
-                    try (void (scopedCompileWorldCell compiler admitted
-                      (PreparedSegmentProducts (preparedTypedSegmentPlan issued) Nothing) Set.empty)))
-                  `finally` BS.writeFile stagePath issuedBytes
-                  :: IO (Either WorldCellRefusal ())
-                unless (either (\failure -> case failure of WorldCellCorrupt -> True; _ -> False)
-                    (const False) changed)
-                  (fail "World accepted a source file changed after stage issuance")
-                completions <- prepareWorldCell request >>= either
-                  (fail . ("real world preparation refused: " ++) . show) pure
-                completion <- case completions of
-                  [value] -> pure value
-                  _ -> fail "real world preparation did not emit exactly one compiler completion"
-                output <- BS.readFile (worldCellPrepareOutput prepareRequest)
-                certificate <- BS.readFile (directory </> "stage-0" </> "certified-products.cbor")
-                case deserialiseFromBytes decodeTerm (BL.fromStrict certificate) of
-                  Right (remaining,TList [TString "TPCERT",TInt 13,TList
-                    [TString "segment-originals",_,_,_,_,TList
-                      [TString "world-unavailable",TBytes base,TBytes domain,TString "unsupported-source-recipe"],_,TList _,_]])
-                    | BL.null remaining,base == worldInputsIdentityBytes facts
-                    , domain == worldSourceDomainSha256 (worldInputsSources facts) -> pure ()
-                  _ -> fail "World native certificate lost its actual base/source-domain recipe provenance"
-                itemSha <- case deserialiseFromBytes decodeTerm (BL.fromStrict output) of
-                  Right (remaining,TList [TString "TPCWPREP6",_,_,_
-                    ,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes sha]]]
-                    ,_,TList common,TList [_]
-                    ,TList [TList [identity@(TList [TString "exec",TString _]),TList [TInt 0]
-                      ,TList refs,TList [],TList []]]]) | BL.null remaining -> do
-                        unless (map (\entry -> case entry of
-                            TList [TString name,TBytes _] -> T.unpack name
-                            _ -> "") refs == map ("stage-0/" ++)
-                              ["world-source.cbor","module-products.cbor","certified-products.cbor"])
-                          (fail "World stage omitted its exact closed output bundle")
-                        forM_ refs $ \entry -> do
-                          unless (entry `elem` common) (fail "World stage output leaves the common manifest")
-                          case entry of
-                            TList [TString name,TBytes expected] -> do
-                              bytes <- BS.readFile (directory </> T.unpack name)
-                              unless (SHA.hash bytes == expected) (fail "World stage output seal changed")
-                            _ -> fail "World stage omitted its file reference"
-                        source <- BS.readFile (directory </> "stage-0" </> "world-source.cbor")
-                        case deserialiseFromBytes decodeTerm (BL.fromStrict source) of
-                          Right (tailBytes,TList (TString "TPCWSOURCE4":_:_:_:actualIdentity:_))
-                            | BL.null tailBytes,actualIdentity == identity -> pure ()
-                          _ -> fail "World stage source receipt changed its issued identity"
-                        pure sha
-                  _ -> fail "real world preparation omitted its exact item and typed segment manifest"
-                let itemDirectory = directory </> "item-0"
-                item <- BS.readFile (itemDirectory </> "world-item.cbor")
-                unless (SHA.hash item == itemSha)
-                  (fail "real world item differs from its terminal output manifest")
-                case deserialiseFromBytes decodeTerm (BL.fromStrict item) of
-                  Right (remaining,TList fields@(TString "TPCWITEM2":_)) | BL.null remaining,length fields == 13 ->
-                    case last fields of
-                      TList files -> forM_ files $ \entry -> case entry of
-                        TList [TString name,TBytes sha] -> do
-                          bytes <- BS.readFile (itemDirectory </> T.unpack name)
-                          unless (SHA.hash bytes == sha) (fail "emitted world file differs from its item proof")
-                        _ -> fail "real world item omitted an exact file seal"
-                      _ -> fail "real world item omitted its captured files"
-                  _ -> fail "real world preparation omitted its actual item proof"
-                crossedCommit <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) $ \other ->
-                  try (commitPreparedWorldDependencies other completion) :: IO (Either InputRejection ())
-                unless (either (\failure -> case failure of CheckedPurposeMismatch -> True; _ -> False)
-                    (const False) crossedCommit)
-                  (fail "foreign request committed another preparation's pending dependencies")
-                commitPreparedWorldDependencies request completion
-                replay <- try (commitPreparedWorldDependencies request completion) :: IO (Either InputRejection ())
-                unless (either (\failure -> case failure of CheckedPurposeMismatch -> True; _ -> False)
-                    (const False) replay)
-                  (fail "world dependency commitment replayed after consumption")
-                -- The completed cursor cannot compile a replay, even while
-                -- the request's own phase and executor remain open.
-                replayCompile <- try (void (scopedCompileWorldCell compiler admitted CheckedEnvironment Set.empty))
-                  :: IO (Either InputRejection ())
-                unless (either (\failure -> case failure of CheckedPurposeMismatch -> True; _ -> False)
-                    (const False) replayCompile)
-                  (fail "a completed World stage cursor compiled a replay")
-              pure validation
+            (validated,displacedLog) <- captureDiagnostics $
+              (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest prepareArgs) >=> finishCompletion) $ \request -> do
+                validation <- boundWorldCellPreparation request
+                forM_ validation $ \admitted -> do
+                  unissued <- try (void (scopedCompileWorldCell compiler admitted CheckedEnvironment Set.empty))
+                    :: IO (Either InputRejection ())
+                  unless (either (\failure -> case failure of CheckedPurposeMismatch -> True; _ -> False)
+                      (const False) unissued)
+                    (fail "World compiled before its owner issued the current stage")
+                  stage <- scopedPrepareWorldCellStage compiler admitted >>= maybe
+                    (fail "admitted World lost its first rendered stage") pure
+                  again <- scopedPrepareWorldCellStage compiler admitted >>= maybe
+                    (fail "repeated World stage lookup consumed the current stage") pure
+                  issued <- maybe (fail "executable World stage omitted its typed source") pure
+                    (heldWorldCellStageTypedSource stage)
+                  repeated <- maybe (fail "repeated World stage lost its typed source") pure
+                    (heldWorldCellStageTypedSource again)
+                  unless (heldWorldCellStagePath stage == heldWorldCellStagePath again
+                      && preparedTypedSegmentSource issued == preparedTypedSegmentSource repeated
+                      && preparedTypedSegmentPlan issued == preparedTypedSegmentPlan repeated)
+                    (fail "repeated World stage lookup changed its issued rendering")
+                  let forbiddenManifest = directory </> "unavailable-module-candidates"
+                  forM_
+                    [ ("prepared", void (scopedCompileWorldCell compiler admitted
+                        (PreparedProducts (Just forbiddenManifest)) Set.empty))
+                    , ("segment", void (scopedCompileWorldCell compiler admitted
+                        (PreparedSegmentProducts (preparedTypedSegmentPlan issued)
+                          (Just forbiddenManifest)) Set.empty))
+                    , ("checked", void (scopedCompileWorldCell compiler admitted
+                        (CheckedEnvironmentProducts forbiddenManifest) Set.empty))
+                    ] $ \(label,compileWithCandidates) -> do
+                      refused <- try compileWithCandidates :: IO (Either InputRejection ())
+                      unless (either (\failure -> case failure of
+                          CheckedPurposeMismatch -> True; _ -> False) (const False) refused)
+                        (fail ("World accepted a candidate-bearing " ++ label ++ " selection"))
+                  let stagePath = heldWorldCellStagePath stage
+                  issuedBytes <- BS.readFile stagePath
+                  changed <- (do
+                      let modifiedBytes = issuedBytes <> "\nunauthorizedStageValue = ()\n"
+                      BS.writeFile stagePath modifiedBytes
+                      cached <- scopedPrepareWorldCellStage compiler admitted >>= maybe
+                        (fail "cached World rendering disappeared after a file change") pure
+                      observedBytes <- BS.readFile stagePath
+                      unless (heldWorldCellStagePath cached == stagePath && observedBytes == modifiedBytes)
+                        (fail "repeated World stage lookup regenerated its issued file")
+                      try (void (scopedCompileWorldCell compiler admitted
+                        (PreparedSegmentProducts (preparedTypedSegmentPlan issued) Nothing) Set.empty)))
+                    `finally` BS.writeFile stagePath issuedBytes
+                    :: IO (Either WorldCellRefusal ())
+                  unless (either (\failure -> case failure of WorldCellCorrupt -> True; _ -> False)
+                      (const False) changed)
+                    (fail "World accepted a source file changed after stage issuance")
+                  completions <- prepareWorldCell request >>= either
+                    (fail . ("real world preparation refused: " ++) . show) pure
+                  completion <- case completions of
+                    [value] -> pure value
+                    _ -> fail "real world preparation did not emit exactly one compiler completion"
+                  output <- BS.readFile (worldCellPrepareOutput prepareRequest)
+                  certificate <- BS.readFile (directory </> "stage-0" </> "certified-products.cbor")
+                  case deserialiseFromBytes decodeTerm (BL.fromStrict certificate) of
+                    Right (remaining,TList [TString "TPCERT",TInt 13,TList
+                      [TString "segment-originals",_,_,_,_,TList
+                        [TString "world-unavailable",TBytes base,TBytes domain,TString "unsupported-source-recipe"],_,TList _,_]])
+                      | BL.null remaining,base == worldInputsIdentityBytes facts
+                      , domain == worldSourceDomainSha256 (worldInputsSources facts) -> pure ()
+                    _ -> fail "World native certificate lost its actual base/source-domain recipe provenance"
+                  itemSha <- case deserialiseFromBytes decodeTerm (BL.fromStrict output) of
+                    Right (remaining,TList [TString "TPCWPREP6",_,_,_
+                      ,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes sha]]]
+                      ,_,TList common,TList [_]
+                      ,TList [TList [identity@(TList [TString "exec",TString _]),TList [TInt 0]
+                        ,TList refs,TList [],TList []]]]) | BL.null remaining -> do
+                          unless (map (\entry -> case entry of
+                              TList [TString name,TBytes _] -> T.unpack name
+                              _ -> "") refs == map ("stage-0/" ++)
+                                ["world-source.cbor","module-products.cbor","certified-products.cbor"])
+                            (fail "World stage omitted its exact closed output bundle")
+                          forM_ refs $ \entry -> do
+                            unless (entry `elem` common) (fail "World stage output leaves the common manifest")
+                            case entry of
+                              TList [TString name,TBytes expected] -> do
+                                bytes <- BS.readFile (directory </> T.unpack name)
+                                unless (SHA.hash bytes == expected) (fail "World stage output seal changed")
+                              _ -> fail "World stage omitted its file reference"
+                          source <- BS.readFile (directory </> "stage-0" </> "world-source.cbor")
+                          case deserialiseFromBytes decodeTerm (BL.fromStrict source) of
+                            Right (tailBytes,TList (TString "TPCWSOURCE4":_:_:_:actualIdentity:_))
+                              | BL.null tailBytes,actualIdentity == identity -> pure ()
+                            _ -> fail "World stage source receipt changed its issued identity"
+                          pure sha
+                    _ -> fail "real world preparation omitted its exact item and typed segment manifest"
+                  let itemDirectory = directory </> "item-0"
+                  item <- BS.readFile (itemDirectory </> "world-item.cbor")
+                  unless (SHA.hash item == itemSha)
+                    (fail "real world item differs from its terminal output manifest")
+                  case deserialiseFromBytes decodeTerm (BL.fromStrict item) of
+                    Right (remaining,TList fields@(TString "TPCWITEM2":_)) | BL.null remaining,length fields == 13 ->
+                      case last fields of
+                        TList files -> forM_ files $ \entry -> case entry of
+                          TList [TString name,TBytes sha] -> do
+                            bytes <- BS.readFile (itemDirectory </> T.unpack name)
+                            unless (SHA.hash bytes == sha) (fail "emitted world file differs from its item proof")
+                          _ -> fail "real world item omitted an exact file seal"
+                        _ -> fail "real world item omitted its captured files"
+                    _ -> fail "real world preparation omitted its actual item proof"
+                  crossedCommit <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) $ \other ->
+                    try (commitPreparedWorldDependencies other completion) :: IO (Either InputRejection ())
+                  unless (either (\failure -> case failure of CheckedPurposeMismatch -> True; _ -> False)
+                      (const False) crossedCommit)
+                    (fail "foreign request committed another preparation's pending dependencies")
+                  commitPreparedWorldDependencies request completion
+                  replay <- try (commitPreparedWorldDependencies request completion) :: IO (Either InputRejection ())
+                  unless (either (\failure -> case failure of CheckedPurposeMismatch -> True; _ -> False)
+                      (const False) replay)
+                    (fail "world dependency commitment replayed after consumption")
+                  -- The completed cursor cannot compile a replay, even while
+                  -- the request's own phase and executor remain open.
+                  replayCompile <- try (void (scopedCompileWorldCell compiler admitted CheckedEnvironment Set.empty))
+                    :: IO (Either InputRejection ())
+                  unless (either (\failure -> case failure of CheckedPurposeMismatch -> True; _ -> False)
+                      (const False) replayCompile)
+                    (fail "a completed World stage cursor compiled a replay")
+                pure validation
+            hPutStrLn stderr displacedLog
+            unless (counterValues "world.cell.plan_recomputed" displacedLog == [1])
+              (fail "interleaved plan issuance prevented authenticated displaced-plan reconstruction")
             case validated of
               Left refusal -> fail ("admitted real preparation refused its plan: " ++ show refusal)
               Right admitted

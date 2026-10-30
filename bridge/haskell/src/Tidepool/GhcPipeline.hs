@@ -235,7 +235,7 @@ import Data.Foldable (toList)
 import Data.Unique qualified as RequestUnique
 import Data.Word (Word64)
 import Tidepool.CborEncode (encodeCellOut)
-import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource(..), prepareTypedSegmentSourceAvoiding, renderCellCheckSourceWithImports, CheckedBinderPin(..), CellSourcePlan(..), SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), omitCellGenericDeclarations, omitCellStructuralDisplayDeclarations)
+import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource(..), prepareTypedSegmentSourceAvoiding, renderCellCheckSourceWithImports, CheckedBinderPin(..), CellSourcePlan(..), cellSourcePlanRetentionSize, SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), omitCellGenericDeclarations, omitCellStructuralDisplayDeclarations)
 import Tidepool.CheckedCell (CheckedSignature, captureCheckedSignature, rewriteHostInputType, rewriteRequestTypes
   , NativeParsedModule, unannotatedModule, nativeParsedModule, nativeImportSyntax, mapNativeModule, typecheckNativeModuleWithDiagnostics
   , ResolvedNativeSlots, resolveNativeAnnotations, annotateNativeModule)
@@ -3088,62 +3088,68 @@ runHeldWorldCellPlanning :: Maybe CompilerProducerIdentity -> CompilerUniverse -
   -> IORef InterpreterAttemptState -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor
   -> IORef (Maybe WorldCellOperandInputs) -> WorldCellPlanning result -> Ghc result
 runHeldWorldCellPlanning producer universe baseEnv timing attempt
-    world@(HeldCompilerWorld facts realization _ _) grant executor operandRef operation = do
-  let recipe = case operation of
-        IssueWorldCellPlan question -> worldCellPlanRecipe question
-        CheckWorldCellPlan question -> worldCellPrepareRecipe question
-      operand = case operation of
-        IssueWorldCellPlan question -> worldCellPlanOperand question
-        CheckWorldCellPlan question -> worldCellPrepareOperand question
-  liftIO (emitCount timing (case operation of
-    IssueWorldCellPlan {} -> "world.cell.plan_parses"
-    CheckWorldCellPlan {} -> "world.cell.admission_parses") 1)
-  plan <- liftIO (parseWorldCellPlan (hsc_dflags baseEnv) facts recipe)
-  (scope,pending,inputs) <- if any ((== KExpr) . sbKind . cellAnalysisVerdict) (cellPlanItems plan)
-    then do
-      stage <- liftIO (prepareWorldCellNameStage baseEnv world recipe plan)
-      PendingWorldCellNameScope scope prepared inputs <- runHeldWorldSource (pure ()) producer universe
-        baseEnv timing attempt world grant executor (WorldCellNameSource operand operandRef stage)
-      pure (scope,Just prepared,inputs)
-    else pure (WorldCellNameScope Set.empty,Nothing,Nothing)
-  let selected = HeldWorldCellPlan plan scope (allocateWorldExpressionNames recipe plan scope)
-      commit = liftIO $ do
-        requireCompilerExecutorOpen executor
-        when (isJust pending) (emitCount timing "world.cell.name_scope_ready" 1)
-        mapM_ (\prepared -> commitHeldWorldDependencies prepared world) pending
-  case operation of
-    IssueWorldCellPlan _ -> do
-      let bytes = encodeHeldWorldCellPlan facts realization recipe operand selected
-      _ <- liftIO (evaluate (BS.length bytes))
-      commit
-      let reusable = case (pending,inputs) of
-            (Nothing,_) -> True
-            (_,Just (WorldCellPlanInputs safe _)) -> safe
-            _ -> False
-      let HeldWorldCellPlan _ (WorldCellNameScope names) _ = selected
-          evidenceSize = case inputs of
-            Nothing -> 0
-            Just (WorldCellPlanInputs _ observations) -> sum (map sourceResolutionObservationSize observations)
-          retainedSize = fromIntegral (BS.length bytes) + evidenceSize
-            + sum [32 + 4 * fromIntegral (length name) | name <- Set.toList names]
-      -- Keep at most one plan within the existing plan-wire byte ceiling.
-      -- Oversize observations use cold reconstruction; this bounds optional
-      -- encoded/observed facts, not the parsed AST heap, GHC residency, or
-      -- accepted request size.
-      liftIO (emitCount timing "world.cell.plan_retention_bytes" retainedSize)
-      if reusable && retainedSize <= 8 * 1024 * 1024
-        then liftIO $ do
-          retainWorldCellPlan world (RetainedWorldCellPlan bytes selected inputs)
-          emitCount timing "world.cell.plan_retained" 1
-        else liftIO $ do
-          clearWorldCellPlan world
-          emitCount timing "world.cell.plan_retention_skipped" 1
-      pure bytes
-    CheckWorldCellPlan question -> do
-      checked <- liftIO (evaluate (validateHeldWorldCell facts realization question selected))
-      case checked of
-        Left _ -> pure checked
-        Right _ -> commit >> pure checked
+    world@(HeldCompilerWorld facts realization _ _) grant executor operandRef operation =
+  timeDetailPhase timing "world_cell" (case operation of
+    IssueWorldCellPlan {} -> "plan_issue"
+    CheckWorldCellPlan {} -> "plan_check") $ do
+    let recipe = case operation of
+          IssueWorldCellPlan question -> worldCellPlanRecipe question
+          CheckWorldCellPlan question -> worldCellPrepareRecipe question
+        operand = case operation of
+          IssueWorldCellPlan question -> worldCellPlanOperand question
+          CheckWorldCellPlan question -> worldCellPrepareOperand question
+    liftIO (emitCount timing (case operation of
+      IssueWorldCellPlan {} -> "world.cell.plan_parses"
+      CheckWorldCellPlan {} -> "world.cell.admission_parses") 1)
+    plan <- liftIO (parseWorldCellPlan (hsc_dflags baseEnv) facts recipe)
+    (scope,pending,inputs) <- if any ((== KExpr) . sbKind . cellAnalysisVerdict) (cellPlanItems plan)
+      then do
+        stage <- liftIO (prepareWorldCellNameStage baseEnv world recipe plan)
+        PendingWorldCellNameScope scope prepared inputs <- runHeldWorldSource (pure ()) producer universe
+          baseEnv timing attempt world grant executor (WorldCellNameSource operand operandRef stage)
+        pure (scope,Just prepared,inputs)
+      else pure (WorldCellNameScope Set.empty,Nothing,Nothing)
+    let selected = HeldWorldCellPlan plan scope (allocateWorldExpressionNames recipe plan scope)
+        commit = liftIO $ do
+          requireCompilerExecutorOpen executor
+          when (isJust pending) (emitCount timing "world.cell.name_scope_ready" 1)
+          mapM_ (\prepared -> commitHeldWorldDependencies prepared world) pending
+    case operation of
+      IssueWorldCellPlan _ -> do
+        let bytes = encodeHeldWorldCellPlan facts realization recipe operand selected
+        _ <- liftIO (evaluate (BS.length bytes))
+        let reusable = case (pending,inputs) of
+              (Nothing,_) -> True
+              (_,Just (WorldCellPlanInputs safe _)) -> safe
+              _ -> False
+        let HeldWorldCellPlan parsed (WorldCellNameScope names) allocated = selected
+            evidenceSize = case inputs of
+              Nothing -> 0
+              Just (WorldCellPlanInputs _ observations) -> sum (map sourceResolutionObservationSize observations)
+            text = foldl' (\size character -> character `seq` size + 4) 0
+            retainedSize = fromIntegral (BS.length bytes) + evidenceSize + cellSourcePlanRetentionSize parsed
+              + sum [32 + text name | name <- Set.toList names]
+              + sum [ordinal `seq` 16 + text name | (ordinal,name) <- allocated]
+        -- Keep at most one plan within the existing plan-wire byte ceiling.
+        -- Oversize observations use cold reconstruction; this bounds optional
+        -- typed/encoded/observed facts, not heap overhead, GHC residency, or
+        -- accepted request size. Force before publishing dependency additions.
+        _ <- timeDetailPhase timing "world_cell" "plan_retention" (liftIO (evaluate retainedSize))
+        commit
+        liftIO (emitCount timing "world.cell.plan_retention_bytes" retainedSize)
+        if reusable && retainedSize <= 8 * 1024 * 1024
+          then liftIO $ do
+            retainWorldCellPlan world (RetainedWorldCellPlan bytes selected inputs)
+            emitCount timing "world.cell.plan_retained" 1
+          else liftIO $ do
+            clearWorldCellPlan world
+            emitCount timing "world.cell.plan_retention_skipped" 1
+        pure bytes
+      CheckWorldCellPlan question -> do
+        checked <- liftIO (evaluate (validateHeldWorldCell facts realization question selected))
+        case checked of
+          Left _ -> pure checked
+          Right _ -> commit >> pure checked
 
 -- The local attempt borrows only fixed package state and captured source roots.
 -- Its memo, home recovery and completed target remain with this completion;
@@ -10306,15 +10312,17 @@ withResidentCompilerScopes baseIncludes useRequests = do
                                   case validateHeldWorldCell facts issued question plan of
                                     Left refusal -> pure (Left refusal)
                                     Right checked -> do
-                                      fresh <- revalidateWorldCellPlanInputs inputs
+                                      fresh <- timeDetailPhase timing "world_cell" "plan_revalidate"
+                                        (revalidateWorldCellPlanInputs inputs)
                                       if not fresh then do
                                         clearWorldCellPlan world
                                         emitCount timing "world.cell.plan_reuse_refused" 1
                                         pure (Left WorldCellUnavailable)
                                       else do
-                                        captured <- forM (worldCellPrepareOperand question) $
-                                          \(WorldCellOperandRequest descriptor sha) ->
+                                        captured <- timeDetailPhase timing "world_cell" "plan_operand_capture" $
+                                          forM (worldCellPrepareOperand question) $ \(WorldCellOperandRequest descriptor sha) ->
                                             readWorldCellOperandWithOwner (universeOriginalInputs selected) baseEnv facts descriptor sha
+                                              `catch` translateHeldWorldInputFailure descriptor
                                         writeIORef operand captured
                                         requireCompilerExecutorOpen executor
                                         clearWorldCellPlan world

@@ -1419,7 +1419,7 @@ sourceResolutionObservationSize :: SourceResolutionObservation -> Integer
 sourceResolutionObservationSize (SourceResolutionObservation sources resolutions) =
   sum [64 + text (dependencySourcePath source) + text (dependencySourceSha256 source) | source <- sources]
     + sum [32 + sum (map text (maybe [] pure selected ++ candidates)) | (selected,candidates) <- resolutions]
-  where text = (* 4) . fromIntegral . length
+  where text = foldl' (\size character -> character `seq` size + 4) 0
 
 revalidateSourceResolutionEvidence :: DependencyEvidence -> IO Bool
 revalidateSourceResolutionEvidence = revalidateSourceResolutionObservation . captureSourceResolutionObservation

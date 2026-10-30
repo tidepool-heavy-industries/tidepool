@@ -30,7 +30,7 @@ module Tidepool.Binders
   , locatedImportSpan, locatedImportSource, locatedImportIntent, locatedImportNamespaces
   , SourcePrologue(..)
   , DeclarationSource(..)
-  , CellSourcePlan(..)
+  , CellSourcePlan(..), cellSourcePlanRetentionSize
   , CellStructuralDisplayTarget(..)
   , CellGenericDeclaration(..)
   , installCellStructuralDisplayDeclarations
@@ -94,7 +94,7 @@ import Control.Exception (evaluate)
 import Control.Monad.IO.Class (liftIO)
 import Data.Char (isSpace)
 import Data.Foldable (toList)
-import Data.List (intercalate, isInfixOf, isPrefixOf, nub, partition, sort, stripPrefix)
+import Data.List (foldl', intercalate, isInfixOf, isPrefixOf, nub, partition, sort, stripPrefix)
 import Data.Maybe (catMaybes, isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -112,12 +112,12 @@ import Tidepool.HostBindingAuthority (HostBindingAuthority(..))
 import Tidepool.Json (jsonString)
 import Tidepool.Timing (timeSection, emitPhase)
 import Tidepool.ImportSyntax.Internal
-  ( CellSourceSpan(..), LocatedImport(..), ImportIntent(..)
+  ( CellSourceSpan(..), LocatedImport(..), ImportIntent(..), locatedImportRetentionSize
   , locatedImportSpan, locatedImportSource, locatedImportIntent, locatedImportNamespaces
   , AuthoredImports(..), InheritedImports(..), ProtectedImports(..)
   , authoredImportsRendering, inheritedImportsRendering, protectedImportsRendering )
 import Tidepool.TurnSource
-  ( CompilerDefaultRecipe, emptyCompilerDefaultRecipe
+  ( CompilerDefaultRecipe, emptyCompilerDefaultRecipe, compilerDefaultRetentionSize
   , captureCompilerDefaultRecipe
   , importQualifierNamespaces
   , ImportRendering, literalImportRendering
@@ -336,6 +336,34 @@ data CellSourcePlan = CellSourcePlan
   , cellPlanGenericDeclarations :: [CellGenericDeclaration]
   , cellPlanStructuralDisplayDeclarations :: String
   } deriving (Eq, Show)
+
+-- Fully evaluate the plain parsed facts before retaining them across requests.
+-- This charges logical fields conservatively; it does not estimate GHC heap
+-- overhead or infer execution permission from a parser result.
+cellSourcePlanRetentionSize :: CellSourcePlan -> Integer
+cellSourcePlanRetentionSize (CellSourcePlan prologue items targets alias base generics displays) =
+  prologueSize prologue + sum (map itemSize items)
+    + sum [text name + text application | CellStructuralDisplayTarget name application <- targets]
+    + text alias + text base
+    + sum [text target + text source | CellGenericDeclaration target source <- generics]
+    + text displays
+  where
+    text = foldl' (\size character -> character `seq` size + 4) 0
+    spanSize (CellSourceSpan a b c d) = a `seq` b `seq` c `seq` d `seq` 32
+    prologueSize (SourcePrologue pragmas imports defaults) =
+      sum [kind `seq` spanSize location + text source | LocatedPragma kind location source <- pragmas]
+        + sum (map locatedImportRetentionSize imports) + compilerDefaultRetentionSize defaults
+    itemSize (CellAnalysisItem location source verdict originals only form) =
+      only `seq` maybe 0 (\binding -> binding `seq` 8) form
+        + spanSize location + text source + verdictSize verdict
+        + sum [ordinal `seq` kind `seq` spanSize originalLocation + 16
+              | CellAnalysisSourceItem ordinal originalLocation kind <- originals]
+    verdictSize (StmtBinders kind binders declarations) =
+      kind `seq` 8 + sum (map text binders) + sum (map declarationSize declarations)
+    declarationSize (EValue name) = text name
+    declarationSize (EPattern name) = text name
+    declarationSize (EType name children) = text name + sum (map text children)
+    declarationSize (EClass name children) = text name + sum (map text children)
 
 data CellGenericDeclaration = CellGenericDeclaration
   { genericDeclarationTarget :: String
