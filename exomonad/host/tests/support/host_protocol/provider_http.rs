@@ -10,20 +10,25 @@ pub struct Round {
     reply: oneshot::Sender<Vec<u8>>,
 }
 impl Round {
-    pub fn output(&self, call: &str) -> Value {
+    pub fn optional_output(&self, call: &str) -> Option<Value> {
         let outputs = self.body["input"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|item| item["type"] == "function_call_output" && item["call_id"] == call)
             .collect::<Vec<_>>();
-        assert_eq!(
-            outputs.len(),
-            1,
-            "one retained output for {call}: {}",
+        assert!(
+            outputs.len() <= 1,
+            "at most one retained output for {call}: {}",
             self.body
         );
-        serde_json::from_str(outputs[0]["output"].as_str().unwrap()).unwrap()
+        outputs
+            .first()
+            .map(|item| serde_json::from_str(item["output"].as_str().unwrap()).unwrap())
+    }
+    pub fn output(&self, call: &str) -> Value {
+        self.optional_output(call)
+            .unwrap_or_else(|| panic!("one retained output for {call}: {}", self.body))
     }
     pub fn call(self, call: &str, name: &str, arguments: Value) {
         let tool = self.body["tools"]

@@ -147,7 +147,17 @@ allowed = ["primary"]
         ]);
         workspace
     }
-    fn git(&self, args: &[&str]) {
+    pub fn revision(&self) -> String {
+        self.git(&["rev-parse", "--verify", "HEAD"])
+            .trim()
+            .to_owned()
+    }
+    pub fn has_uncommitted_changes(&self) -> bool {
+        !self
+            .git(&["status", "--porcelain", "--untracked-files=normal"])
+            .is_empty()
+    }
+    fn git(&self, args: &[&str]) -> String {
         let output = Command::new(&self.git)
             .current_dir(&self.path)
             .args(args)
@@ -158,6 +168,7 @@ allowed = ["primary"]
             "git: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        String::from_utf8(output.stdout).unwrap()
     }
     pub async fn command(&self, args: &[&str], report: Option<&Path>) -> std::process::Output {
         let mut command = Command::new(&self.executable);

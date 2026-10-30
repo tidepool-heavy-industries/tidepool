@@ -25,17 +25,55 @@ fn text(value: &Value) -> String {
         .join("\n")
 }
 
-fn completion_notices(request: &Value, job: &str) -> usize {
+fn completion_notice_keys<'a>(
+    request: &'a Value,
+    job: &str,
+    owner: &str,
+    expected_terminal: &str,
+) -> Vec<&'a str> {
+    let prefix = format!("Command completion\njob: {job}\nowner: {owner}\nnotice: ");
     request["input"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|item| {
-            item["type"] == "message"
-                && item.to_string().contains(job)
-                && item.to_string().contains("public-command-complete")
+        .filter_map(|item| {
+            if item["type"] != "message" || item["role"] != "user" {
+                return None;
+            }
+            let notice = item["content"].as_str()?.strip_prefix(&prefix)?;
+            let (key, terminal) = notice.split_once('\n').expect("notice has a terminal body");
+            assert!(!key.is_empty(), "notice retains its opaque identity");
+            assert_eq!(terminal, expected_terminal, "exact completion payload");
+            Some(key)
         })
-        .count()
+        .collect()
+}
+
+fn check_notice_parser() {
+    let terminal = "the exact terminal preview";
+    let content =
+        format!("Command completion\njob: job-1\nowner: 7:3\nnotice: notice-1\n{terminal}");
+    let request = json!({"input":[
+        {"type":"function_call_output","call_id":"launch","output":content},
+        {"type":"message","role":"assistant","content":content},
+        {"type":"message","role":"user","content":"Discuss job-1 and public-command-complete."},
+        {"type":"message","role":"user","content":content.replace("owner: 7:3", "owner: 7:4")},
+        {"type":"message","role":"user","content":content.replace("job: job-1", "job: job-2")},
+        {"type":"message","role":"user","content":content}
+    ]});
+    assert_eq!(
+        completion_notice_keys(&request, "job-1", "7:3", terminal),
+        ["notice-1"]
+    );
+    let repeated = json!({"input":[
+        {"type":"message","role":"user","content":content},
+        {"type":"message","role":"user","content":content}
+    ]});
+    assert_eq!(
+        completion_notice_keys(&repeated, "job-1", "7:3", terminal),
+        ["notice-1", "notice-1"],
+        "duplicate delivery remains visible to the multiplicity assertion"
+    );
 }
 
 async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value) {
@@ -68,15 +106,23 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
             "yield",
         ])
     );
-    let input = round.body["input"].to_string();
     for memory in [
         "public-protocol-persona-memory",
         "public-protocol-human-memory",
         "public-protocol-curiosity-memory",
     ] {
-        assert!(
-            input.contains(memory),
-            "actual first provider request includes the complete authored seed: {}",
+        let occurrences = round.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "message" && item["role"] == "user")
+            .filter_map(|item| item["content"].as_str())
+            .flat_map(str::lines)
+            .filter(|line| *line == memory)
+            .count();
+        assert_eq!(
+            occurrences, 1,
+            "the authored memory appears once as a complete arrival-text line: {}",
             round.body
         );
     }
@@ -84,6 +130,12 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
     let effect = workspace.path.join("command-effect");
     // Paths originate in tempfile's fixed ASCII prefix, with no shell metacharacters.
     let command = format!("printf started > command-started; while ! test -f '{}'; do sleep 0.05; done; printf '%s\\n' public-command-complete >> '{}'; printf '%s\\n' public-command-complete", gate.display(), effect.display());
+    assert!(
+        command.len() <= 400,
+        "fixture command fits the public preview"
+    );
+    let revision = workspace.revision();
+    let source_dirty = workspace.has_uncommitted_changes();
     round.call(
         "public-launch",
         "bash",
@@ -119,9 +171,15 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
         .expect("real native presentation carries its job identifier")
         .to_owned();
     assert!(!job.is_empty(), "the retained job identifier is nonempty");
+    let owner = operator.notice_owner();
+    let terminal = format!("command: {command}\nexit 0 · process and cleanup terminal\nstarted in {} at {revision}{}\nOutput: read_output session_id={job}; nothing reruns. The checkout was not guarded while it ran; a pass covers this source only, not a later revision.", workspace.path.display(), if source_dirty { " with uncommitted changes" } else { "" });
     // Named background bash presents a handoff, not a native status observation.
     // The filesystem gate and independent notebook progress prove it remains live.
-    assert_eq!(completion_notices(&round.body, &job), 0, "{}", round.body);
+    assert!(
+        completion_notice_keys(&round.body, &job, &owner, &terminal).is_empty(),
+        "{}",
+        round.body
+    );
     tokio::time::timeout(Duration::from_secs(30), async {
         while !workspace.path.join("command-started").exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -151,7 +209,11 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
         !effect.exists(),
         "independent notebook progress precedes command release"
     );
-    assert_eq!(completion_notices(&round.body, &job), 0, "{}", round.body);
+    assert!(
+        completion_notice_keys(&round.body, &job, &owner, &terminal).is_empty(),
+        "{}",
+        round.body
+    );
     assert_eq!(
         round.output("public-launch"),
         launch,
@@ -184,16 +246,59 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
     );
     assert_eq!(round.output("public-launch"), launch);
     assert!(!effect.exists());
-    assert_eq!(completion_notices(&round.body, &job), 0, "{}", round.body);
-    round.finish();
-    std::fs::write(&gate, "release").unwrap();
-    let round = provider.next().await;
-    assert_eq!(
-        completion_notices(&round.body, &job),
-        1,
-        "completion is one separate notice: {}",
+    assert!(
+        completion_notice_keys(&round.body, &job, &owner, &terminal).is_empty(),
+        "{}",
         round.body
     );
+    let entered = workspace.path.join(".exomonad/state/public-await-entered");
+    let completed = workspace
+        .path
+        .join(".exomonad/state/public-await-completed");
+    round.call(
+        "public-await-failure",
+        "haskell",
+        json!({"source":format!(
+            "{}\npublicAwaitThenFail (pack {job:?}) (pack {:?}) (pack {:?})",
+            include_str!("support/host_protocol/await_then_fail.hs"),
+            entered.to_string_lossy(), completed.to_string_lossy()
+        )}),
+    );
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !entered.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the real await invocation reaches its authored entry effect");
+    assert_eq!(std::fs::read_to_string(&entered).unwrap(), "waiting");
+    assert!(!effect.exists());
+    std::fs::write(&gate, "release").unwrap();
+    // The inbox wake may be batched with native failure or arrive on another
+    // provider request. Neither delivery is another launch result.
+    let round = loop {
+        let round = provider.next().await;
+        assert_eq!(round.output("public-launch"), launch);
+        let keys = completion_notice_keys(&round.body, &job, &owner, &terminal);
+        assert!(keys.len() <= 1, "one explicit notice: {}", round.body);
+        if let Some(failure) = round.optional_output("public-await-failure") {
+            assert!(
+                failure["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("public-protocol-after-await")),
+                "the real cell fails after Await: {failure}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&completed).unwrap(),
+                "awaited-clean"
+            );
+            if keys.len() == 1 {
+                break round;
+            }
+        }
+        round.finish();
+    };
+    let notice = completion_notice_keys(&round.body, &job, &owner, &terminal)[0].to_owned();
     assert_eq!(round.output("public-launch"), launch);
     round.call(
         "public-read",
@@ -202,7 +307,12 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
     );
     let round = provider.next().await;
     assert_eq!(round.output("public-launch"), launch);
-    assert_eq!(completion_notices(&round.body, &job), 1, "{}", round.body);
+    assert_eq!(
+        completion_notice_keys(&round.body, &job, &owner, &terminal),
+        [notice.as_str()],
+        "same explicit notice remains once: {}",
+        round.body
+    );
     let page = text(&round.output("public-read"));
     let expected = "public-command-complete\n";
     assert_eq!(page, format!("session_id: {job}\nstdout · bytes 0..{} of {} · EOF\n{expected}\nDecoded payload: {} bytes shown · 0 omitted", expected.len(), expected.len(), expected.len()), "the exact job retains its own complete stdout");
@@ -228,6 +338,7 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_persona_command_progress_and_refusal_recovery() {
+    check_notice_parser();
     let mut provider = Provider::start().await;
     let workspace = Workspace::prepare(&provider.endpoint).await;
     let start_report = workspace.root.join("started.json");

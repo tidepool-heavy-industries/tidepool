@@ -11,6 +11,13 @@ pub struct Operator {
     browser_address: String,
 }
 impl Operator {
+    pub fn notice_owner(&self) -> String {
+        format!(
+            "{}:{}",
+            self.output_origin["nativeActor"].as_str().unwrap(),
+            self.output_origin["incarnation"].as_str().unwrap()
+        )
+    }
     pub async fn from_started(started: &Value) -> Self {
         let run = started["run_id"].as_str().unwrap().to_owned();
         let status = tokio::time::timeout(std::time::Duration::from_secs(30), async {
