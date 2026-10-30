@@ -4,15 +4,16 @@ description: Write Haskell notebook cells that typecheck the first time — Text
 ---
 
 Send one cell of ordinary Haskell: declarations, bindings and expressions. GHC
-splits declarations from statements and checks the whole cell before any effect
+checks the whole cell before any effect
 runs: typecheck rejection installs no bindings and executes nothing. Successful
 cells publish declarations and bindings together. Runtime failure or cancellation
 before publication publishes no cell names; completed effects and independently
-owned captures retain their receipts. Inspect the outcome before retry. Declarations are
-mutually recursive and visible to every statement, but a declaration cannot
-depend on a binding a statement in the same cell introduces. Expressions and
-bindings retain typed values without automatic rendering; declarations and
-bindings persist into later cells in the same notebook generation. The authored
+owned captures retain their receipts. Inspect the outcome before retry.
+Consecutive declarations are mutually recursive; later declaration groups and
+statements can use earlier bindings. Bare expressions create no public notebook
+name and do not automatically render their results. Bind a result explicitly to
+reuse it later. Declarations and bindings persist into later cells in the same
+notebook generation. The authored
 synchronous reload field publishes source, tools and workspace prompts together;
 changed configuration resets notebook names, while unchanged configuration preserves
 them. Call that field or use `reloadSource []` in a synchronous notebook. Surface

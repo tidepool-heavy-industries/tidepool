@@ -13,13 +13,13 @@ in the notebook and adapt them as you learn. See `exomonad-workbench` for the
 composing vocabulary, `doc actors` for stateful machines and `doc jev` for semantic
 glue.
 
-Send one notebook cell of ordinary Haskell. A cell may contain
-declarations, bindings, and expressions. GHC splits declarations from statements
-and checks the entire cell before any effect runs. Declarations are mutually
-recursive and visible to all statements; a declaration cannot depend on a binding
-introduced by a statement in that same cell. Later statements can use earlier
-bindings. Expressions and bindings retain typed values without rendering them;
-use `display value` when you want bounded structured output.
+Send one notebook cell of ordinary Haskell. A cell may contain declarations,
+bindings, and expressions. GHC checks the entire cell before any effect runs.
+Consecutive declarations are mutually recursive. Items follow source order;
+later declaration groups and statements can use earlier bindings. Bare
+expressions create no public notebook name and do not automatically render their
+results. Bind a value explicitly to reuse it in later cells, and use
+`display value` when you want bounded structured output.
 
 ```haskell
 data Candidate = Candidate { candidateScore :: Int }

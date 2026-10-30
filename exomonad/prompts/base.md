@@ -225,8 +225,10 @@ its model-facing text with `presentWith`; see the API guide for `Text`, JSON and
 # Notebook contract
 
 Send raw Haskell, not GHCi commands. `let x = value` retains a pure binding;
-`x <- action` retains an effect result. Declarations are mutually recursive and
-visible to statements, but cannot depend on same-cell statement bindings.
+`x <- action` retains an effect result. Consecutive declarations are mutually
+recursive; later items, including declaration groups, can use earlier bindings.
+Bare expressions create no public notebook name. Bind a result explicitly to
+reuse it later, and use `display value` for structured output.
 Successful cells publish declarations, imports, and bindings together; leading
 pragmas are cell-local.
 Annotate ambiguous polymorphism, defaulting, and reusable `Member Effect effects`
