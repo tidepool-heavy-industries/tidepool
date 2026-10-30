@@ -13228,8 +13228,8 @@ struct PreparedWorldStageInputs<'a> {
 
 impl WorldProgramContinuation {
     pub(crate) fn begin(program: &crate::compiler_world::CheckedWorldCellProgram) -> Self {
-        // The request owner already incorporated the operand's TYPE inputs.
-        // Retain that exact basis: rebuilding it would separate certification
+        // Retain the request's exact basis. Stage-selected TYPE inputs are
+        // borrowed separately; rebuilding the basis would separate certification
         // from the native demand acquired during the compiler request.
         Self {
             request: Arc::clone(program.native_demand_completion()),
@@ -14821,13 +14821,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
                 excluded.insert(owner);
             }
         }
-        for row in self.binding.stage.demanded_rows().iter().chain(
-            self.program
-                .reservation()
-                .plan()
-                .operand()
-                .map(|operand| operand.checked_row()),
-        ) {
+        for row in self.binding.stage.compiler_rows() {
             crate::host_work::checkpoint()?;
             charge(operation.charge(1))?;
             let interface = row.certified_interface().interface();
@@ -14847,9 +14841,8 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
                     role.and_then(CompilerInputRole::original),
                 )));
             }
-            // Checked value types are compiler inputs even when the value is
-            // unused. Keep their issued binding without granting source imports
-            // or adding the value to executable native demand.
+            // Preserve the original compiler TYPE selection even when lowering
+            // removes runtime demand. This grants no source imports or native roots.
             insert(&mut roots, &compiler_owner)?;
             let owner = (interface.unit(), interface.module());
             if !excluded.contains(&owner) {

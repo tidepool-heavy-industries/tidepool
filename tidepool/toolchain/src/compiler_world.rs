@@ -5896,7 +5896,7 @@ pub(crate) struct CheckedWorldCellStage {
     compiler_rows: Vec<Arc<CheckedValueArtifact>>,
     runtime_inputs: Vec<WorldCellInput>,
     dependencies: Arc<SealedStageDependencies>,
-    demanded_rows: Vec<Arc<CheckedValueArtifact>>,
+    runtime_rows: Vec<Arc<CheckedValueArtifact>>,
     demanded_session_bindings: Vec<tidepool_repr::SessionVarId>,
 }
 impl CheckedWorldCellStage {
@@ -5918,8 +5918,8 @@ impl CheckedWorldCellStage {
     pub(crate) fn compiler_rows(&self) -> &[Arc<CheckedValueArtifact>] {
         &self.compiler_rows
     }
-    pub(crate) fn demanded_rows(&self) -> &[Arc<CheckedValueArtifact>] {
-        &self.demanded_rows
+    pub(crate) fn runtime_rows(&self) -> &[Arc<CheckedValueArtifact>] {
+        &self.runtime_rows
     }
     pub(crate) fn demanded_session_bindings(&self) -> &[tidepool_repr::SessionVarId] {
         &self.demanded_session_bindings
@@ -7691,7 +7691,7 @@ fn admit_world_stage_inputs(
         compiler_rows: linked.compiler.rows,
         runtime_inputs: linked.runtime.selected,
         dependencies,
-        demanded_rows: linked.runtime.rows,
+        runtime_rows: linked.runtime.rows,
         demanded_session_bindings: linked.runtime.session_bindings,
     })
 }
@@ -8109,12 +8109,12 @@ fn admit_world_preparation_response(
             .and_then(|_| {
                 validation
                     .inventory
-                    .reserve::<(String, Arc<CheckedValueArtifact>)>(stage.demanded_rows().len())
+                    .reserve::<(String, Arc<CheckedValueArtifact>)>(stage.runtime_rows().len())
             })
             .map_err(|e| CompileError::CompilerEvidence(Box::new(e.into())))?;
         demanded_session_bindings
             .extend(stage.demanded_session_bindings().iter().map(|id| id.raw()));
-        for row in stage.demanded_rows() {
+        for row in stage.runtime_rows() {
             validation
                 .inventory
                 .charge(64)

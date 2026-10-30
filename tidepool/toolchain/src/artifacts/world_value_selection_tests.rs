@@ -434,8 +434,13 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
                 assert_eq!(demand.existing(), &[operand.session_var()]);
             } else {
                 assert!(demand.existing().is_empty());
-                assert!(checked.stages()[0].demanded_rows().is_empty());
+                assert!(checked.stages()[0].runtime_rows().is_empty());
             }
+            assert_eq!(
+                checked.stages()[0].compiler_rows().len(),
+                usize::from(used),
+                "only the original used operand is a compiler TYPE selection"
+            );
             assert_physical_selection(&checked, Some(operand.as_ref()))?;
             prepare_world_cell_program(checked)
         });
@@ -635,7 +640,7 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
             assert_eq!(checked.stages().len(), 1);
             let stage = &checked.stages()[0];
             assert_eq!(stage.compiler_rows().len(), expected_compiler_rows);
-            assert!(stage.demanded_rows().is_empty());
+            assert!(stage.runtime_rows().is_empty());
             assert!(checked.runtime_binding_demand().existing().is_empty());
             assert!(checked.runtime_binding_demand().prior_stage().is_empty());
             let imports = crate::checked_cell::CheckedValueImportAuthority::from_world_stage(
@@ -2226,6 +2231,10 @@ fn assert_physical_selection(
     let segment = pending.segment();
     let input = operand.map(|operand| {
         let artifact = operand.checked_row().certified_interface().artifact_id();
+        let compiler_selected = checked.stages()[0]
+            .compiler_rows()
+            .iter()
+            .any(|row| row.certified_interface().artifact_id() == artifact);
         let types = operand.checked_row().type_product();
         for entry in std::iter::once(types.leaf_entry())
             .chain(types.dependencies().values().map(|row| row.entry()))
@@ -2249,8 +2258,8 @@ fn assert_physical_selection(
                     .snapshot_roles()
                     .get(&entry.descriptor.owner)
                     .map(|role| role.interface()),
-                Some(entry.descriptor.id),
-                "the stage borrows the operand's complete TYPE closure"
+                compiler_selected.then_some(entry.descriptor.id),
+                "the stage borrows only the compiler-selected operand TYPE closure"
             );
         }
         let owner = crate::declaration_join::ExactModuleIdentity {
@@ -2270,15 +2279,15 @@ fn assert_physical_selection(
                 .snapshot_roles()
                 .get(&owner)
                 .map(|role| role.interface()),
-            Some(artifact),
-            "the actual stage retains the operand TYPE even without value demand"
+            compiler_selected.then_some(artifact),
+            "TYPE availability alone does not select an operand"
         );
         assert_eq!(
             segment
                 .originals
                 .source_selection()
                 .interface_only_artifact(&owner),
-            Some(artifact),
+            compiler_selected.then_some(artifact),
         );
         assert_eq!(
             segment
@@ -2286,8 +2295,8 @@ fn assert_physical_selection(
                 .value_entries()
                 .iter()
                 .any(|entry| entry.descriptor.id == artifact),
-            demanded,
-            "only an actually demanded operand is emitted as a captured value"
+            compiler_selected,
+            "only a compiler-selected operand is emitted as a captured value"
         );
         (owner, artifact, demanded)
     });
