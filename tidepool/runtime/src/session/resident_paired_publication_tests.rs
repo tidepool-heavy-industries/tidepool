@@ -1838,21 +1838,66 @@ fn paired_reused_projection_keeps_nominal_owner_and_atomic_arbitration() {
     }
 }
 
-#[test]
-fn paired_reused_projection_restores_detached_summary_under_original_interface() {
+#[derive(Clone, Copy, Debug)]
+enum DetachedContinuation {
+    WarmReused,
+    ColdReused,
+    ColdForcedJoin,
+}
+
+fn observe_detached_context(
+    case: DetachedContinuation,
+    phase: &str,
+    context: &ExactDeclarationContext,
+    owner: &tidepool_toolchain::declaration_join::ExactModuleIdentity,
+) {
+    let role = context.compiler_roles().get(owner).unwrap();
+    eprintln!(
+        "detached continuation {case:?} {phase}: owner={owner:?} interface={:?} original={:?} semantics={:?}",
+        role.interface(),
+        role.original(),
+        context.semantic_sha256(),
+    );
+    if let Some(root) = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
+        use std::io::Write;
+        let path = std::path::PathBuf::from(root).join(format!("detached-{case:?}-{phase}.txt"));
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(file, "{:#?}", context.snapshot()).unwrap();
+        eprintln!("detached context retained={}", path.display());
+    }
+}
+
+fn detached_projection_continuation(case: DetachedContinuation) {
     tidepool_testing::eval_harness::require_extract();
-    let root = tempfile::tempdir().unwrap();
+    let (root, _root_guard) = match std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
+        Some(parent) => {
+            let root = tempfile::Builder::new()
+                .prefix("detached-continuation-")
+                .tempdir_in(parent)
+                .unwrap()
+                .keep();
+            eprintln!(
+                "detached continuation {case:?} store retained={}",
+                root.display()
+            );
+            (root, None)
+        }
+        None => {
+            let root = tempfile::tempdir().unwrap();
+            (root.path().to_path_buf(), Some(root))
+        }
+    };
     let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
     let recipe = InputRecipe::capture(
         effects.preamble().to_owned(),
         effects.row().to_owned(),
         effects.include_paths().to_vec(),
     );
-    let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
+    let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(&root);
     let open = |id| {
         SessionLib::open(
             SessionId(id),
-            root.path().join("compiler"),
+            &root.join("compiler"),
             ModuleEnv::standalone_default(),
         )
         .unwrap()
@@ -1896,17 +1941,60 @@ fn paired_reused_projection_restores_detached_summary_under_original_interface()
         "answer :: Int\nanswer = 42",
     );
     let intent = resident.freeze_private_execution(&execution).unwrap();
-    let publication = certify_declarations(&mut resident, &source, owner.clone(), intent.clone());
-    reused_projection(&publication);
+    let private_context = resident
+        .state
+        .lib()
+        .current_exact_context_in(execution.private_scope())
+        .unwrap();
+    let publication = match case {
+        DetachedContinuation::WarmReused | DetachedContinuation::ColdReused => {
+            let publication =
+                certify_declarations(&mut resident, &source, owner.clone(), intent.clone());
+            reused_projection(&publication);
+            publication
+        }
+        DetachedContinuation::ColdForcedJoin => {
+            let publication = force_join(&mut resident, &source, owner.clone(), intent.clone());
+            assert!(!projection_is_reused(&publication));
+            publication
+        }
+    };
+    let answer = &publication
+        .accepted_join_for_test()
+        .exports()
+        .iter()
+        .find(|export| export.head.occurrence == "answer")
+        .unwrap()
+        .head;
+    let answer_owner = tidepool_toolchain::declaration_join::ExactModuleIdentity {
+        unit: answer.unit.clone(),
+        module: answer.module.clone(),
+    };
     let module = publication
         .accepted_join_for_test()
         .reserved()
         .module
         .clone();
     let published_generation = publication.reserved_generation();
+    let staged = publication.stage().unwrap();
+    let projection_context = staged
+        .declaration
+        .as_ref()
+        .unwrap()
+        .joined
+        .evidence
+        .composition()
+        .context()
+        .clone();
+    observe_detached_context(case, "private", &private_context, &answer_owner);
+    observe_detached_context(case, "projection", &projection_context, &answer_owner);
+    eprintln!(
+        "detached continuation {case:?}: private_matches_projection={}",
+        private_context.same_recorded_facts(&projection_context),
+    );
     assert!(matches!(
         resident
-            .attempt_public_manifest(publication.stage().unwrap(), &PublicationDecision::new())
+            .attempt_public_manifest(staged, &PublicationDecision::new())
             .map(crate::session::settled_manifest_attempt)
             .unwrap(),
         PublicManifestCommit::Durable
@@ -1915,6 +2003,22 @@ fn paired_reused_projection_restores_detached_summary_under_original_interface()
         .state
         .validate_durable_public_admission(&owner, public)
         .unwrap();
+    let committed_context = resident
+        .state
+        .lib()
+        .current_exact_context_in(public)
+        .unwrap();
+    observe_detached_context(case, "committed", &committed_context, &answer_owner);
+    let committed_matches = projection_context.same_recorded_facts(&committed_context);
+    eprintln!("detached continuation {case:?}: projection_matches_committed={committed_matches}");
+    assert!(
+        committed_matches,
+        "durable installation must preserve the issued projection facts"
+    );
+    if matches!(case, DetachedContinuation::WarmReused) {
+        assert_detached_continuation(&mut resident, &source, &recipe, owner);
+        return;
+    }
     let retained = recovery.state();
     drop(resident);
     drop(execution);
@@ -1947,6 +2051,14 @@ fn paired_reused_projection_restores_detached_summary_under_original_interface()
             .count(),
         1
     );
+    let hydrated_context = persistent.lib().current_exact_context_in(public).unwrap();
+    observe_detached_context(case, "hydrated", &hydrated_context, &answer_owner);
+    let hydrated_matches = committed_context.same_recorded_facts(&hydrated_context);
+    eprintln!("detached continuation {case:?}: committed_matches_hydrated={hydrated_matches}");
+    assert!(
+        hydrated_matches,
+        "hydration must preserve roles, offers, native closures and input decisions"
+    );
     let source = persistent
         .adopt_initial_notebook_scope_with_source(public, None)
         .unwrap();
@@ -1959,29 +2071,61 @@ fn paired_reused_projection_restores_detached_summary_under_original_interface()
         })
         .unwrap();
     bootstrap_public_world_for(&mut reopened, &recipe, &source, Some(&owner));
-    let continuation = begin_execution(&mut reopened, &source, &owner);
+    assert_detached_continuation(&mut reopened, &source, &recipe, owner);
+}
+
+fn assert_detached_continuation(
+    resident: &mut PublicationSession,
+    source: &Arc<crate::session::RuntimeLexicalScopeLease>,
+    recipe: &InputRecipe,
+    owner: RecoveryPublicOwner,
+) {
+    let public = source.scope();
+    let continuation = begin_execution(resident, source, &owner);
     execute_cell(
-        &mut reopened,
-        &source,
-        &recipe,
+        resident,
+        source,
+        recipe,
         &continuation,
         "next :: Int\nnext = answer + 1",
     );
-    let continuation = reopened.freeze_private_execution(&continuation).unwrap();
-    let publication = certify_declarations(&mut reopened, &source, owner, continuation);
+    execute_cell(
+        resident,
+        source,
+        recipe,
+        &continuation,
+        "if next == (43 :: Int) then pure () else error \"recovered declaration returned the wrong value\"",
+    );
+    let continuation = resident.freeze_private_execution(&continuation).unwrap();
+    let publication = certify_declarations(resident, source, owner, continuation);
     reused_projection(&publication);
     let continuation_generation = publication.reserved_generation();
     assert!(matches!(
-        reopened
+        resident
             .attempt_public_manifest(publication.stage().unwrap(), &PublicationDecision::new())
             .map(crate::session::settled_manifest_attempt)
             .unwrap(),
         PublicManifestCommit::Durable
     ));
     assert_eq!(
-        reopened.state.lib().scope_tip(public),
+        resident.state.lib().scope_tip(public),
         continuation_generation
     );
+}
+
+#[test]
+fn paired_reused_projection_restores_detached_summary_under_original_interface() {
+    detached_projection_continuation(DetachedContinuation::ColdReused);
+}
+
+#[test]
+fn paired_reused_projection_continues_warm_with_exact_native_value() {
+    detached_projection_continuation(DetachedContinuation::WarmReused);
+}
+
+#[test]
+fn paired_forced_join_restores_detached_summary_with_exact_native_value() {
+    detached_projection_continuation(DetachedContinuation::ColdForcedJoin);
 }
 
 #[test]
