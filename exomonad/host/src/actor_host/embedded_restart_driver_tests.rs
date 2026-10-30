@@ -3,7 +3,6 @@ use crate::actor_host::hosted_test_context::HostedTestRuntime;
 use crate::actor_host::test_campaign::{
     configure_command_path, hosted_script_provider, hosted_test_settings, next_hosted_script_round,
 };
-use crate::actor_host::{embedded_harness::EmbeddedHarnessRuntime, ActorHostConfig};
 use harness::{
     engine::ResponsesTransport,
     item::Item,
@@ -58,14 +57,17 @@ async fn provider_fixture_failure_interrupts_pending_round_observation() {
     assert_eq!(result, Err("original command refusal".into()));
 }
 
-fn retained_config(config: &mut ActorHostConfig, workspace: &Path, run_root: &Path) {
+fn retained_config(
+    config: &mut crate::actor_host::test_campaign::FixtureProject,
+    workspace: &Path,
+    run_root: &Path,
+) {
     config.workspace = workspace.to_path_buf();
     config.run_directory =
         tidepool_atomic_write::DirectoryAnchor::open_existing(run_root.parent().unwrap())
             .unwrap()
             .child(run_root.file_name().unwrap())
             .unwrap();
-    config.root_binding_path = run_root.join("root-binding.json");
 }
 
 async fn wait_head(host: &HostedTestRuntime, previous: Option<&RequestId>) -> RequestId {

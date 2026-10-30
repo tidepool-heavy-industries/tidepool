@@ -292,7 +292,7 @@ fn assert_reload_tool(result: &Value, outcome: &str) {
 }
 
 fn configure_workshop(
-    config: &mut super::ActorHostConfig,
+    config: &mut super::test_campaign::FixtureProject,
     judgments: Arc<UnexpectedJudgment>,
     spec: Option<&str>,
 ) {
@@ -300,7 +300,7 @@ fn configure_workshop(
 }
 
 fn configure_workshop_inventory(
-    config: &mut super::ActorHostConfig,
+    config: &mut super::test_campaign::FixtureProject,
     judgments: Arc<UnexpectedJudgment>,
     spec: Option<&str>,
     inventory_modules: usize,

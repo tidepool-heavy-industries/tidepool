@@ -1005,6 +1005,7 @@ def host_inputs(*, browser=False):
         "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
         "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location //bridge/mcp:effects_generated)",
         "TIDEPOOL_RECIPE_WORKSPACE": "$(location //exomonad/examples/workspace:facade_test_sources)/.exomonad",
+        "EXOMONAD_PERSONA_SEED": "$(location //exomonad/examples/persona:seed)",
         "EXOMONAD_EMBEDDED_ASSET_ROOT": "$(location //web:dist)/web",
         "EXOMONAD_OFFLINE_RUSTC": "$(exe toolchains//:rustc)",
         "EXOMONAD_OFFLINE_CC": "$(exe toolchains//:cc)",

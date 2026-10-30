@@ -155,7 +155,7 @@ fn fixture_catalog() -> crate::exomonad::model_catalog::InferenceConfig {
 }
 
 fn configure_models(
-    config: &mut ActorHostConfig,
+    config: &mut super::super::test_campaign::FixtureProject,
     record: bool,
 ) -> super::super::test_campaign::WorkspacePreparation {
     let authored = config.workspace.join(".exomonad");

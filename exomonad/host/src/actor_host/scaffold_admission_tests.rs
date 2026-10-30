@@ -12,7 +12,7 @@ use super::test_campaign::{
 };
 use std::collections::VecDeque;
 
-fn scaffold_files(config: &super::ActorHostConfig) {
+fn scaffold_files(config: &super::test_campaign::FixtureProject) {
     crate::exomonad::new(crate::exomonad::NewOptions {
         path: Some(config.workspace.clone()),
         lock: Box::new(crate::exomonad::NixLock),
@@ -20,11 +20,11 @@ fn scaffold_files(config: &super::ActorHostConfig) {
     .expect("the shipped project must scaffold successfully");
 }
 
-pub(super) fn scaffold(config: &mut super::ActorHostConfig) {
+pub(super) fn scaffold(config: &mut super::test_campaign::FixtureProject) {
     scaffold_files(config);
 }
 
-pub(super) fn prepared_scaffold(config: &mut super::ActorHostConfig) {
+pub(super) fn prepared_scaffold(config: &mut super::test_campaign::FixtureProject) {
     let embedded = config
         .embedded
         .clone()

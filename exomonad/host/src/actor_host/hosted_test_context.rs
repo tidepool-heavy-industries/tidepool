@@ -980,6 +980,11 @@ impl SourceWorkspaceInstallation {
     }
 }
 
+enum HostedRunAdmission {
+    Fresh,
+    Retained,
+}
+
 impl HostedTestRuntime {
     pub(super) fn startup_readiness_elapsed_ns(&self) -> u128 {
         self.startup_readiness_elapsed.as_nanos()
@@ -1433,10 +1438,10 @@ impl HostedTestRuntime {
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
         policy: exomonad_node::command_resources::CommandResourcePolicy,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut super::test_campaign::FixtureProject) -> W,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
-            true,
+            HostedRunAdmission::Fresh,
             settings,
             configure,
             Some(Arc::clone(transport)),
@@ -1455,10 +1460,10 @@ impl HostedTestRuntime {
     pub(super) async fn start_configured<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut super::test_campaign::FixtureProject) -> W,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
-            true,
+            HostedRunAdmission::Fresh,
             settings,
             configure,
             Some(Arc::clone(transport)),
@@ -1478,10 +1483,10 @@ impl HostedTestRuntime {
     pub(super) async fn start_existing_configured(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig),
+        configure: impl FnOnce(&mut super::test_campaign::FixtureProject),
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
-            false,
+            HostedRunAdmission::Retained,
             settings,
             |config| {
                 configure(config);
@@ -1503,11 +1508,11 @@ impl HostedTestRuntime {
     async fn start_configured_with_diagnostics<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut super::test_campaign::FixtureProject) -> W,
         diagnostics_root: std::path::PathBuf,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
-            true,
+            HostedRunAdmission::Fresh,
             settings,
             configure,
             Some(Arc::clone(transport)),
@@ -1528,11 +1533,11 @@ impl HostedTestRuntime {
     pub(super) async fn start_configured_with_child_machines<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut super::test_campaign::FixtureProject) -> W,
         child_machines: HostedChildMachines,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
-            true,
+            HostedRunAdmission::Fresh,
             settings,
             configure,
             Some(Arc::clone(transport)),
@@ -1551,7 +1556,7 @@ impl HostedTestRuntime {
     pub(super) async fn start_with_factory<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         command_policy: Option<exomonad_node::command_resources::CommandResourcePolicy>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut super::test_campaign::FixtureProject) -> W,
         transport: impl FnOnce(
                 &Arc<embedded_harness::EmbeddedHarnessRuntime>,
                 &ActorHostConfig,
@@ -1560,7 +1565,7 @@ impl HostedTestRuntime {
             + 'static,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
-            true,
+            HostedRunAdmission::Fresh,
             settings,
             configure,
             None,
@@ -1580,11 +1585,11 @@ impl HostedTestRuntime {
     pub(super) async fn start_observing_initialization<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut super::test_campaign::FixtureProject) -> W,
         assembled: oneshot::Sender<HostedActorContext>,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
-            true,
+            HostedRunAdmission::Fresh,
             settings,
             configure,
             Some(Arc::clone(transport)),
@@ -1603,11 +1608,11 @@ impl HostedTestRuntime {
     pub(super) async fn start_configured_with_source_layers<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut super::test_campaign::FixtureProject) -> W,
         source_layers: HostSourceLayersTransform,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
-            true,
+            HostedRunAdmission::Fresh,
             settings,
             configure,
             Some(Arc::clone(transport)),
@@ -1630,10 +1635,10 @@ impl HostedTestRuntime {
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
         web: Arc<dyn tidepool_handlers::WebTransport>,
         child_machines: HostedChildMachines,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut super::test_campaign::FixtureProject) -> W,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
-            true,
+            HostedRunAdmission::Fresh,
             settings,
             configure,
             Some(Arc::clone(transport)),
@@ -1652,11 +1657,11 @@ impl HostedTestRuntime {
     pub(super) async fn start_observing_startup_release<W: Into<WorkspacePreparation>>(
         settings: &crate::exomonad::EmbeddedLaunchConfig,
         transport: &Arc<dyn harness::engine::ResponsesTransport>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut super::test_campaign::FixtureProject) -> W,
         released: oneshot::Sender<ReleasedRootStartup>,
     ) -> Result<Self, HostedStartupError> {
         Self::start_owned(
-            true,
+            HostedRunAdmission::Fresh,
             settings,
             configure,
             Some(Arc::clone(transport)),
@@ -1673,9 +1678,9 @@ impl HostedTestRuntime {
     }
 
     async fn start_owned<W: Into<WorkspacePreparation>>(
-        admit_journals: bool,
+        admission_mode: HostedRunAdmission,
         settings: &crate::exomonad::EmbeddedLaunchConfig,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut super::test_campaign::FixtureProject) -> W,
         transport: Option<Arc<dyn harness::engine::ResponsesTransport>>,
         transport_factory: Option<HostTransportFactory>,
         diagnostics_root_override: Option<std::path::PathBuf>,
@@ -1746,32 +1751,12 @@ impl HostedTestRuntime {
         if let Some(diagnostics) = &diagnostics {
             diagnostics.report(&ScenarioOutcome::Unknown, &CleanupOutcome::Unknown)?;
         }
-        let mut config = ActorHostConfig {
-            run_id,
-            systemd_slice: None,
-            source_exclude: Vec::new(),
-            source_import: Default::default(),
-            command_resources: None,
-            exomonad_executable: std::env::current_exe().map_err(|error| error.to_string())?,
-            workspace_inputs: None,
-            haskell_root: crate::haskell_sources::ensure_exomonad_haskell()
-                .map_err(|error| error.to_string())?,
-            workspace: repository.path().to_path_buf(),
-            root_binding_path: run_root.join("root-binding.json"),
+        let mut config = super::test_campaign::FixtureProject::new(
+            repository.path().to_path_buf(),
             run_directory,
-            embedded: Some(settings),
-            inference_auth: None,
-            tmux_session: "unused-hosted-acceptance".into(),
-            model: exomonad_actor::Model::for_backend(
-                exomonad_actor::Backend::OpenAIPlan,
-                "test-model",
-            ),
-            reasoning: exomonad_actor::Reasoning::OpenAIReasoning(
-                exomonad_actor::OpenAIReasoning::OpenAILow,
-            ),
-            pane_environment: BTreeMap::new(),
-            jev: None,
-        };
+            run_id,
+            Some(settings),
+        );
         let preparation = configure(&mut config).into();
         super::test_campaign::finalize_fixture_workspace(&mut config, preparation)?;
         if let Some(diagnostics) = &mut diagnostics {
@@ -1779,16 +1764,24 @@ impl HostedTestRuntime {
             diagnostics.run_root = config.run_directory.path().to_path_buf();
             diagnostics.report(&ScenarioOutcome::Unknown, &CleanupOutcome::Unknown)?;
         }
-        if admit_journals {
-            if let Some(workspace) = &config.workspace_inputs {
-                crate::exomonad::source::SourceLayer::new(config.run_directory.path())
-                    .ensure_active(workspace)
-                    .map_err(|error| error.to_string())?;
-            }
-            super::admit_run_journals(&config.run_directory, &config.workspace, &config.run_id)
+        let admission = match admission_mode {
+            HostedRunAdmission::Fresh => {
+                crate::exomonad::run_admission::RunSourceAdmission::admit_captured(
+                    config.run_directory.clone(),
+                    config.workspace.clone(),
+                    config.run_id.clone(),
+                )
                 .await
-                .map_err(|error| error.to_string())?;
+            }
+            HostedRunAdmission::Retained => {
+                crate::exomonad::run_admission::RunSourceAdmission::reopen(
+                    config.run_directory.clone(),
+                    config.workspace.clone(),
+                    config.run_id.clone(),
+                )
+            }
         }
+        .map_err(|error| error.to_string())?;
         let lease = HostIncarnationLease::claim(&config.run_directory)
             .map_err(|error| error.to_string())?;
         if let Some(policy) = command_policy {
@@ -1802,6 +1795,7 @@ impl HostedTestRuntime {
                 CommandResourceClient::local(owner, identity).map_err(|error| error.to_string())?,
             );
         }
+        let config = config.into_host_config(admission)?;
         let released = lease.release_observation();
         let observer = HostTestObserver::default();
         let (assembled, mut assembly) = oneshot::channel();
@@ -2990,7 +2984,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn production_startup_refusal_preserves_worktree_error() {
+    async fn fixture_admission_refuses_unowned_workspace_before_host_start() {
         let files = tempfile::tempdir().unwrap();
         let settings = super::super::test_campaign::hosted_test_settings(&files, 1);
         let (transport, _requests) = super::super::test_campaign::hosted_script_provider();
@@ -2998,7 +2992,7 @@ mod tests {
         std::fs::create_dir(&workspace).unwrap();
         let failure = match HostedTestRuntime::start_configured(&settings, &transport, |config| {
             config.workspace = workspace.clone();
-            WorkspacePreparation::Supplied
+            WorkspacePreparation::FreshScripted
         })
         .await
         {
@@ -3008,16 +3002,7 @@ mod tests {
         assert!(
             matches!(
                 &failure,
-                HostedStartupError::Refused {
-                    failure: cause,
-                    cleanup: CleanupOutcome::NotStarted {
-                        owner_admission: HostOwnerAdmission::NotAdmitted,
-                        executor_joined: true,
-                        ..
-                    },
-                    ..
-                } if matches!(cause,
-                    StartupFailure::AssemblyObserverClosed | StartupFailure::HostExited { .. })
+                HostedStartupError::FixturePreparation(FixturePreparationError::Commit(_))
             ),
             "{failure:?}"
         );

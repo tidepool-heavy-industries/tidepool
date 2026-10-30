@@ -29,6 +29,7 @@ mod launch_preflight;
 pub(crate) mod model_catalog;
 pub use inference_selection::AgentInferenceDefaults as ExomonadAgentDefaults;
 pub mod resources;
+pub(crate) mod run_admission;
 mod runtime_inputs;
 mod scaffold;
 pub(crate) mod source;
@@ -1579,13 +1580,10 @@ async fn admit_run_launch(
     coordinates: &RunLaunchCoordinates,
 ) -> Result<(), Box<dyn std::error::Error>> {
     runtime_inputs::RunRuntimeInputs::reopen(root).await?;
-    let frozen = workspace::FrozenWorkspace::capture(&coordinates.workspace, root)?;
-    frozen.config()?;
-    source::SourceLayer::new(root).ensure_active(&frozen)?;
-    crate::actor_host::admit_run_journals(
-        &tidepool_atomic_write::DirectoryAnchor::open_existing(root)?,
-        &coordinates.workspace,
-        &coordinates.run_id,
+    run_admission::RunSourceAdmission::fresh(
+        tidepool_atomic_write::DirectoryAnchor::open_existing(root)?,
+        coordinates.workspace.clone(),
+        coordinates.run_id.clone(),
     )
     .await?;
     coordinates.publish(root)
@@ -2238,19 +2236,20 @@ async fn run_host(
     #[cfg(test)] hooks: Option<crate::actor_host::HostTestHooks>,
     #[cfg(test)] resource_endpoint: Option<PathBuf>,
 ) -> Result<(), HostCommandError> {
-    let workspace_inputs =
-        workspace::FrozenWorkspace::reopen(&options.run_root).map_err(boot_refusal)?;
-    let accepted_source = source::SourceLayer::new(&options.run_root)
-        .reopen_active()
-        .map_err(boot_refusal)?
-        .identity;
+    let admission = run_admission::RunSourceAdmission::reopen(
+        run_directory,
+        options.workspace.clone(),
+        options.run_id.clone(),
+    )
+    .map_err(boot_refusal)?;
+    let accepted_source = admission.active_source().to_owned();
     let mut unavailable_actors = Vec::new();
     let mut actor_observations = None;
     let mut actor_observer: Option<
         tokio::sync::watch::Receiver<Vec<harness::server::HostActorProjection>>,
     > = None;
     let lost_state = recovery_lost_state(host_generation);
-    let configuration = workspace_inputs.config().map_err(boot_refusal)?;
+    let configuration = admission.frozen().config().map_err(boot_refusal)?;
     if configuration.launch.backend != ExomonadBackend::Embedded {
         return Err(
             (boot_refusal("workspace backend differs from the admitted run backend")).into(),
@@ -2271,7 +2270,6 @@ async fn run_host(
         &serde_json::to_vec_pretty(&limits).map_err(HostCommandError::other)?,
     )
     .map_err(HostCommandError::other)?;
-    let haskell_root = workspace_inputs.runtime_actors().to_path_buf();
     if host_generation > 1 {
         let mut status = RunStatus::new(
             &options.run_id,
@@ -2338,27 +2336,20 @@ async fn run_host(
         write_status(&options.status_path, &status)?;
     }
     let (readiness_tx, mut readiness_rx) = mpsc::unbounded_channel();
-    let actor_config = crate::actor_host::ActorHostConfig {
-        run_id: options.run_id.clone(),
-        systemd_slice: Some(slice),
-        source_exclude: configuration.launch.source_exclude,
-        source_import: configuration.launch.source,
-        command_resources: Some(std::sync::Arc::clone(&command_resources)),
-        exomonad_executable: std::env::current_exe()?,
-        workspace: options.workspace.clone(),
-        haskell_root,
-        run_directory,
-        root_binding_path: options.run_root.join("root-binding.json"),
-
-        embedded: configuration.launch.embedded,
-        inference_auth: None,
-        tmux_session: options.session.clone(),
-        model: options.agent.model.clone(),
-        reasoning: options.agent.reasoning,
-        workspace_inputs: Some(workspace_inputs),
-        pane_environment: pane_environment(),
-        jev: None,
-    };
+    let actor_config = admission
+        .into_host_config(
+            options.agent.clone(),
+            run_admission::HostRuntimeBindings {
+                systemd_slice: Some(slice),
+                command_resources: Some(std::sync::Arc::clone(&command_resources)),
+                executable: std::env::current_exe()?,
+                session: options.session.clone(),
+                pane_environment: pane_environment(),
+                jev: None,
+                inference_auth: None,
+            },
+        )
+        .map_err(boot_refusal)?;
     let run = async move {
         #[cfg(test)]
         if let Some(hooks) = hooks {

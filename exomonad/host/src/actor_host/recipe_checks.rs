@@ -378,30 +378,23 @@ impl Driver {
         )?;
         let defaults = selected.config()?;
         let resource_policy = defaults.resources.clone();
-        let haskell_root = selected.runtime_actors().to_path_buf();
-        let config = ActorHostConfig {
-            run_id: "selection-0".into(),
+        let config = crate::exomonad::run_admission::HostRuntimeBindings {
             systemd_slice: None,
-            source_exclude: defaults.launch.source_exclude,
-            source_import: defaults.launch.source,
             command_resources: None,
-            exomonad_executable: std::env::current_exe()?,
-            workspace_inputs: Some(selected),
-            haskell_root,
-            workspace: repository.path().to_path_buf(),
-            run_directory: tidepool_atomic_write::DirectoryAnchor::open_existing(runtime.path())?
-                .child("selection-0")?,
-            root_binding_path: runtime.path().join("unused-native-binding.json"),
-
-            embedded: None,
-            inference_auth: None,
-            tmux_session: "unused-in-recipe-check".into(),
-            model: defaults.defaults.model,
-            reasoning: defaults.defaults.reasoning,
-
+            executable: std::env::current_exe()?,
+            session: "unused-in-recipe-check".into(),
             pane_environment: crate::exomonad::pane_environment(),
             jev: None,
-        };
+            inference_auth: None,
+        }
+        .bind(
+            selected,
+            "selection-0".into(),
+            repository.path().to_path_buf(),
+            tidepool_atomic_write::DirectoryAnchor::open_existing(runtime.path())?
+                .child("selection-0")?,
+            defaults.defaults,
+        )?;
         let session = Self::acquire_session(&config).await?;
         let installations =
             HashMap::from([(session.actor.identity(), session.root_installation.clone())]);

@@ -580,13 +580,13 @@ impl Fixture {
             // The child runs this libtest executable with its declared compiler
             // resources. Issue the real source/journal inputs it consumes, rather
             // than copying libtest into a pretend retained CLI installation.
-            let frozen = workspace::FrozenWorkspace::capture(project, run.path()).unwrap();
-            source::SourceLayer::new(run.path())
-                .ensure_active(&frozen)
-                .unwrap();
-            crate::actor_host::admit_run_journals(&run, project, &run_id)
-                .await
-                .unwrap();
+            run_admission::RunSourceAdmission::fresh(
+                run.clone(),
+                project.to_path_buf(),
+                run_id.clone(),
+            )
+            .await
+            .unwrap();
             RunLaunchCoordinates {
                 version: RUN_LAUNCH_VERSION,
                 run_id,

@@ -530,7 +530,10 @@ fn bash(round: Round, call: &str, cmd: String) {
     );
 }
 
-fn configure_provider_catalog(config: &mut ActorHostConfig, auth: &DeepSeekAuth) {
+fn configure_provider_catalog(
+    config: &mut super::test_campaign::FixtureProject,
+    auth: &DeepSeekAuth,
+) {
     config.model = exomonad_actor::Model::DeepSeekFlash;
     config.reasoning = exomonad_actor::Reasoning::DeepSeekReasoning(
         exomonad_actor::DeepSeekReasoning::DeepSeekHigh,
@@ -596,7 +599,7 @@ fn configure_provider_catalog(config: &mut ActorHostConfig, auth: &DeepSeekAuth)
 }
 
 fn configured_workspace(
-    config: &mut ActorHostConfig,
+    config: &mut super::test_campaign::FixtureProject,
     auth: DeepSeekAuth,
 ) -> super::test_campaign::WorkspacePreparation {
     super::scaffold_admission_tests::prepared_scaffold(config);
@@ -724,7 +727,9 @@ async fn hosted_persona_handles_progress_while_commands_and_requests_are_pending
         assert_eq!(tools, HashSet::from([
             "bash", "cancel_command", "edit_file", "haskell", "preview_edit",
             "read_file", "read_output", "reload", "write_file", "write_stdin",
-        ]), "the actual installed Persona tool surface must reach the provider");
+            // Resident policy and the provider engine add their own tools.
+            "status", "yield",
+        ]), "Persona plus policy and engine tools must reach the provider");
         let wire_input = root.body["input"].as_array().unwrap().iter().cloned()
             .map(harness::item::Item).collect::<Vec<_>>();
         super::startup_context_acceptance_tests::assert_input_user_texts(

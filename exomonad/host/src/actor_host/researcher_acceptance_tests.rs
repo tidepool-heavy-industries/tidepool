@@ -41,7 +41,7 @@ enum ResearchScript {
     RefusalControls,
 }
 
-fn configure_research(config: &mut super::ActorHostConfig, script: ResearchScript) {
+fn configure_research(config: &mut super::test_campaign::FixtureProject, script: ResearchScript) {
     let authored = config.workspace.join(".exomonad");
     std::fs::create_dir_all(authored.join("Project")).unwrap();
     std::fs::write(

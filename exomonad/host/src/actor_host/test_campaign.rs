@@ -128,18 +128,19 @@ pub(super) const COLD_DEBUG_CELL_SETTLEMENT_BUDGET: Duration = Duration::from_se
 /// project's pinned Haskell source from its tracked `flake.nix`, and a child's
 /// worktree admission refuses a dirty source repository. An installed workspace
 /// package therefore gets committed, not merely written.
-pub(super) fn commit_workspace(workspace: &std::path::Path) {
+pub(super) fn commit_workspace(workspace: &Path) {
+    try_commit_workspace(workspace).expect("commit authored fixture workspace");
+}
+
+fn try_commit_workspace(workspace: &Path) -> Result<(), exomonad_worktree::WorktreeError> {
     let git = exomonad_worktree::GitCli::new();
-    git.try_run(workspace, &["add", "--all", "--", "."])
-        .unwrap();
+    git.try_run(workspace, &["add", "--all", "--", "."])?;
     if git
-        .stdout_bytes(workspace, &["diff", "--cached", "--name-only", "-z"])
-        .unwrap()
+        .stdout_bytes(workspace, &["diff", "--cached", "--name-only", "-z"])?
         .is_empty()
     {
-        git.try_read(workspace, &["rev-parse", "--verify", "HEAD^{commit}"])
-            .unwrap();
-        return;
+        git.try_read(workspace, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        return Ok(());
     }
     git.try_run(
         workspace,
@@ -151,8 +152,8 @@ pub(super) fn commit_workspace(workspace: &std::path::Path) {
             "-m",
             "workspace package",
         ],
-    )
-    .unwrap();
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -189,7 +190,7 @@ fn workspace_commit_preserves_head_until_authored_files_change() {
 }
 
 /// Commands use the tool directory supplied by the declared runtime resource.
-pub(super) fn configure_command_path(config: &mut ActorHostConfig) {
+pub(super) fn configure_command_path(config: &mut FixtureProject) {
     let environment = crate::exomonad::pane_environment();
     super::resolve_scope_bubblewrap(&environment)
         .expect("the declared runtime command PATH includes executable bubblewrap");
@@ -203,7 +204,7 @@ pub(super) fn configure_command_path(config: &mut ActorHostConfig) {
 }
 
 /// Select the shell record explicitly for tests of the hosted command tools.
-pub(super) fn configure_shell_workspace(config: &mut ActorHostConfig) {
+pub(super) fn configure_shell_workspace(config: &mut FixtureProject) {
     configure_command_path(config);
     let authored = config.workspace.join(".exomonad");
     std::fs::create_dir_all(&authored).unwrap();
@@ -221,7 +222,7 @@ pub(super) fn configure_shell_workspace(config: &mut ActorHostConfig) {
 }
 
 /// Install a Jev-capable notebook row with a deterministic in-process backend.
-pub(super) fn configure_notebook_jev_workspace(config: &mut ActorHostConfig) {
+pub(super) fn configure_notebook_jev_workspace(config: &mut FixtureProject) {
     config.jev = Some(Arc::new(FixtureJev) as exomonad_actor::JevBackendHandle);
     let authored = config.workspace.join(".exomonad");
     std::fs::create_dir_all(&authored).unwrap();
@@ -932,7 +933,7 @@ impl TestCampaign {
 
     pub async fn start_with_config<W: Into<WorkspacePreparation>>(
         transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut FixtureProject) -> W,
     ) -> Self {
         Self::start_with_conversation(transform, configure, None).await
     }
@@ -941,7 +942,7 @@ impl TestCampaign {
     /// Reflect. The reader may return turns or a typed unavailable result.
     pub async fn start_with_conversation<W: Into<WorkspacePreparation>>(
         transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut FixtureProject) -> W,
         conversation: Option<exomonad_actor::ConversationReader>,
     ) -> Self {
         Self::start_with_model_factory(transform, configure, conversation, None).await
@@ -949,7 +950,7 @@ impl TestCampaign {
 
     pub(super) async fn start_with_model_factory<W: Into<WorkspacePreparation>>(
         transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut FixtureProject) -> W,
         conversation: Option<exomonad_actor::ConversationReader>,
         model_factory: Option<Arc<dyn exomonad_actor::CellModelFactory>>,
     ) -> Self {
@@ -966,7 +967,7 @@ impl TestCampaign {
 
     async fn start_configured<W: Into<WorkspacePreparation>>(
         transform: impl FnOnce(Arc<dyn WorkspaceAdmission>) -> Arc<dyn WorkspaceAdmission>,
-        configure: impl FnOnce(&mut ActorHostConfig) -> W,
+        configure: impl FnOnce(&mut FixtureProject) -> W,
         root: CampaignRoot,
     ) -> Self {
         tidepool_testing::eval_harness::require_extract();
@@ -977,37 +978,22 @@ impl TestCampaign {
             .commit_file("README.md", "source\n", "seed")
             .unwrap();
         let runtime = tempfile::tempdir().unwrap();
-        let mut config = ActorHostConfig {
-            run_id: "run".into(),
-            systemd_slice: None,
-            source_exclude: Vec::new(),
-            source_import: Default::default(),
-            command_resources: None,
-            exomonad_executable: std::env::current_exe().unwrap(),
-            workspace_inputs: None,
-            haskell_root: crate::haskell_sources::ensure_exomonad_haskell().unwrap(),
-            workspace: repository.path().to_path_buf(),
-            run_directory: tidepool_atomic_write::DirectoryAnchor::open_existing(runtime.path())
+        let mut project = FixtureProject::new(
+            repository.path().to_path_buf(),
+            tidepool_atomic_write::DirectoryAnchor::open_existing(runtime.path())
                 .unwrap()
                 .child("exomonad/runs/run")
                 .unwrap(),
-            root_binding_path: runtime.path().join("root-binding.json"),
-
-            embedded: None,
-            inference_auth: None,
-            tmux_session: "unused-in-resident-test".into(),
-            model: exomonad_actor::Model::for_backend(
-                exomonad_actor::Backend::OpenAIPlan,
-                "test-model",
-            ),
-            reasoning: Reasoning::OpenAIReasoning(exomonad_actor::OpenAIReasoning::OpenAILow),
-
-            pane_environment: BTreeMap::new(),
-            jev: Some(exomonad_actor::unconfigured_jev()),
-        };
-        let preparation = configure(&mut config).into();
-        finalize_fixture_workspace(&mut config, preparation)
+            "run".into(),
+            None,
+        );
+        project.jev = Some(exomonad_actor::unconfigured_jev());
+        let preparation = configure(&mut project).into();
+        finalize_fixture_workspace(&mut project, preparation)
             .expect("finalize campaign fixture before admission");
+        let config = project
+            .into_component_config()
+            .expect("derive admitted component configuration");
         let super::model_free::ModelFreeSession {
             session_root,
             host_incarnation,
@@ -1711,6 +1697,108 @@ fn scaffolded_lock_stays_editable_when_declared_source_is_read_only() {
     );
 }
 
+/// Authored inputs and explicit services selected before runtime configuration.
+/// This is not a host configuration or an actor admission capability.
+pub(super) struct FixtureProject {
+    pub run_id: String,
+    pub workspace: PathBuf,
+    pub run_directory: tidepool_atomic_write::DirectoryAnchor,
+    pub model: exomonad_actor::Model,
+    pub reasoning: Reasoning,
+    pub embedded: Option<crate::exomonad::EmbeddedLaunchConfig>,
+    pub command_resources: Option<Arc<exomonad_node::command_resources::CommandResourceClient>>,
+    pub pane_environment: BTreeMap<String, String>,
+    pub jev: Option<exomonad_actor::JevBackendHandle>,
+    pub inference_auth: Option<super::run_auth::RunAuth>,
+    workspace_inputs: Option<crate::exomonad::workspace::FrozenWorkspace>,
+}
+
+impl FixtureProject {
+    pub(super) fn new(
+        workspace: PathBuf,
+        run_directory: tidepool_atomic_write::DirectoryAnchor,
+        run_id: String,
+        embedded: Option<crate::exomonad::EmbeddedLaunchConfig>,
+    ) -> Self {
+        Self {
+            workspace,
+            run_directory,
+            run_id,
+            embedded,
+            model: exomonad_actor::Model::for_backend(
+                exomonad_actor::Backend::OpenAIPlan,
+                "test-model",
+            ),
+            reasoning: Reasoning::OpenAIReasoning(exomonad_actor::OpenAIReasoning::OpenAILow),
+            command_resources: None,
+            pane_environment: BTreeMap::new(),
+            jev: None,
+            inference_auth: None,
+            workspace_inputs: None,
+        }
+    }
+
+    /// Retain an already issued selection without capturing current disk source.
+    pub(super) fn reopen_selection(&mut self) -> Result<(), String> {
+        self.workspace_inputs = Some(
+            crate::exomonad::workspace::FrozenWorkspace::reopen(self.run_directory.path())
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(())
+    }
+
+    pub(super) fn selected_workspace(&self) -> &crate::exomonad::workspace::FrozenWorkspace {
+        self.workspace_inputs
+            .as_ref()
+            .expect("fixture selected its source")
+    }
+
+    fn bindings(&self) -> crate::exomonad::run_admission::HostRuntimeBindings {
+        crate::exomonad::run_admission::HostRuntimeBindings {
+            systemd_slice: None,
+            command_resources: self.command_resources.clone(),
+            executable: std::env::current_exe().expect("current test executable"),
+            session: "unused-test-session".into(),
+            pane_environment: self.pane_environment.clone(),
+            jev: self.jev.clone(),
+            inference_auth: self.inference_auth.clone(),
+        }
+    }
+
+    fn selection(&self) -> crate::exomonad::ExomonadAgentDefaults {
+        crate::exomonad::ExomonadAgentDefaults {
+            model: self.model.clone(),
+            reasoning: self.reasoning,
+        }
+    }
+
+    pub(super) fn into_host_config(
+        self,
+        admission: crate::exomonad::run_admission::RunSourceAdmission,
+    ) -> Result<ActorHostConfig, String> {
+        admission
+            .into_host_config(self.selection(), self.bindings())
+            .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn into_component_config(self) -> Result<ActorHostConfig, String> {
+        let bindings = self.bindings();
+        let selection = self.selection();
+        let frozen = self
+            .workspace_inputs
+            .ok_or("fixture has no captured source selection")?;
+        bindings
+            .bind(
+                frozen,
+                self.run_id,
+                self.workspace,
+                self.run_directory,
+                selection,
+            )
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// Who owns the selected test workspace. Normal callbacks author files and
 /// return `()`; explicit catalogs and retained/refusal inputs name their owner.
 #[derive(Clone, Copy, Debug)]
@@ -1736,6 +1824,8 @@ pub(super) enum FixturePreparationError {
     ReadConfig(#[source] std::io::Error),
     #[error("parse authored fixture configuration: {0}")]
     ParseConfig(#[source] toml::de::Error),
+    #[error("commit authored fixture workspace: {0}")]
+    Commit(#[source] exomonad_worktree::WorktreeError),
     #[error("freeze final fixture workspace: {0}")]
     Capture(#[source] Box<dyn std::error::Error>),
 }
@@ -1743,7 +1833,7 @@ pub(super) enum FixturePreparationError {
 /// Finalize fresh authored inputs once, after every fixture setting is selected.
 /// Supplied evidence is neither rewritten nor recaptured.
 pub(super) fn finalize_fixture_workspace(
-    config: &mut ActorHostConfig,
+    config: &mut FixtureProject,
     preparation: WorkspacePreparation,
 ) -> Result<(), FixturePreparationError> {
     if matches!(preparation, WorkspacePreparation::Supplied) {
@@ -1776,7 +1866,7 @@ pub(super) fn finalize_fixture_workspace(
             crate::exomonad::author_scripted_model_catalog(project);
         });
     }
-    commit_workspace(&config.workspace);
+    try_commit_workspace(&config.workspace).map_err(FixturePreparationError::Commit)?;
     config.workspace_inputs = Some(
         crate::exomonad::workspace::FrozenWorkspace::capture(
             &config.workspace,
@@ -1785,6 +1875,103 @@ pub(super) fn finalize_fixture_workspace(
         .map_err(FixturePreparationError::Capture)?,
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn shared_launch_admission_preserves_selection_and_refuses_lost_history() {
+    use crate::exomonad::run_admission::RunSourceAdmission;
+    let repository = exomonad_worktree::testing::TestRepo::init().unwrap();
+    repository
+        .writer()
+        .commit_file("README.md", "source\n", "seed")
+        .unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let directory = tidepool_atomic_write::DirectoryAnchor::open_existing(files.path())
+        .unwrap()
+        .child("run")
+        .unwrap();
+    let mut project = FixtureProject::new(
+        repository.path().to_owned(),
+        directory.clone(),
+        "run".into(),
+        Some(hosted_test_settings(&files, 1)),
+    );
+    finalize_fixture_workspace(&mut project, WorkspacePreparation::FreshScripted).unwrap();
+    let admission = RunSourceAdmission::admit_captured(
+        directory.clone(),
+        project.workspace.clone(),
+        project.run_id.clone(),
+    )
+    .await
+    .unwrap();
+    let selected_identity = admission.frozen().identity().to_owned();
+    let active = admission.active_source().to_owned();
+    // The launch selection is independent of the authored default and survives
+    // reopening; changing editable source cannot replace the accepted inputs.
+    project.model =
+        exomonad_actor::Model::for_backend(exomonad_actor::Backend::OpenAIPlan, "selected-model");
+    project.reasoning = Reasoning::OpenAIReasoning(exomonad_actor::OpenAIReasoning::OpenAIHigh);
+    let selection = project.selection();
+    let config = project.into_host_config(admission).unwrap();
+    assert_eq!(config.model, selection.model);
+    assert_eq!(config.reasoning, selection.reasoning);
+    assert_ne!(
+        config.model,
+        config
+            .workspace_inputs
+            .as_ref()
+            .unwrap()
+            .config()
+            .unwrap()
+            .defaults
+            .model
+    );
+    assert_eq!(
+        config.root_binding_path,
+        directory.path().join("root-binding.json")
+    );
+    std::fs::write(
+        repository.path().join(".exomonad/config.toml"),
+        "invalid edited config",
+    )
+    .unwrap();
+    let reopened = RunSourceAdmission::reopen(
+        directory.clone(),
+        repository.path().to_owned(),
+        "run".into(),
+    )
+    .unwrap();
+    assert_eq!(reopened.frozen().identity(), selected_identity);
+    assert_eq!(reopened.active_source(), active);
+    assert!(RunSourceAdmission::fresh(
+        directory.clone(),
+        repository.path().to_owned(),
+        "run".into()
+    )
+    .await
+    .is_err());
+    let actor_journal = directory.path().join("actor-lifecycle.v2.jsonl");
+    let original = std::fs::read(&actor_journal).unwrap();
+    let run_journal = crate::exomonad::exomonad_journal_path(repository.path(), "run");
+    let run_bytes = std::fs::read(&run_journal).unwrap();
+    std::fs::remove_file(&actor_journal).unwrap();
+    assert!(RunSourceAdmission::reopen(
+        directory.clone(),
+        repository.path().to_owned(),
+        "run".into()
+    )
+    .is_err());
+    assert!(
+        !actor_journal.exists(),
+        "reopen cannot manufacture missing history"
+    );
+    assert_eq!(std::fs::read(&run_journal).unwrap(), run_bytes);
+    std::fs::write(&actor_journal, original).unwrap();
+    std::fs::remove_file(&run_journal).unwrap();
+    assert!(
+        RunSourceAdmission::reopen(directory, repository.path().to_owned(), "run".into()).is_err()
+    );
+    assert!(!run_journal.exists());
 }
 
 #[test]
@@ -1798,30 +1985,12 @@ fn scripted_catalog_creation_carries_host_settings_into_frozen_inputs() {
         let files = tempfile::tempdir().unwrap();
         let settings = hosted_test_settings(&files, 1);
         let credential = settings.credential_file.clone();
-        let mut config = ActorHostConfig {
-            run_id: "catalog-fixture".into(),
-            systemd_slice: None,
-            source_exclude: Vec::new(),
-            source_import: Default::default(),
-            command_resources: None,
-            exomonad_executable: std::env::current_exe().unwrap(),
-            workspace_inputs: None,
-            haskell_root: crate::haskell_sources::ensure_exomonad_haskell().unwrap(),
-            workspace: repository.path().to_path_buf(),
-            run_directory: tidepool_atomic_write::DirectoryAnchor::open_existing(files.path())
-                .unwrap(),
-            root_binding_path: files.path().join("root-binding.json"),
-            embedded: hosted.then_some(settings),
-            inference_auth: None,
-            tmux_session: String::new(),
-            model: exomonad_actor::Model::for_backend(
-                exomonad_actor::Backend::OpenAIPlan,
-                "test-model",
-            ),
-            reasoning: Reasoning::OpenAIReasoning(exomonad_actor::OpenAIReasoning::OpenAILow),
-            pane_environment: BTreeMap::new(),
-            jev: None,
-        };
+        let mut config = FixtureProject::new(
+            repository.path().to_path_buf(),
+            tidepool_atomic_write::DirectoryAnchor::open_existing(files.path()).unwrap(),
+            "catalog-fixture".into(),
+            hosted.then_some(settings),
+        );
         crate::exomonad::write_fixture_project_config(
             &config.workspace.join(".exomonad"),
             "test-model",
@@ -1881,29 +2050,12 @@ fn prepared_scaffold_captures_the_final_catalog_once() {
     let files = tempfile::tempdir().unwrap();
     let settings = hosted_test_settings(&files, 1);
     let credential = settings.credential_file.clone();
-    let mut config = ActorHostConfig {
-        run_id: "catalog-fixture".into(),
-        systemd_slice: None,
-        source_exclude: Vec::new(),
-        source_import: Default::default(),
-        command_resources: None,
-        exomonad_executable: std::env::current_exe().unwrap(),
-        workspace_inputs: None,
-        haskell_root: crate::haskell_sources::ensure_exomonad_haskell().unwrap(),
-        workspace: repository.path().to_path_buf(),
-        run_directory: tidepool_atomic_write::DirectoryAnchor::open_existing(files.path()).unwrap(),
-        root_binding_path: files.path().join("root-binding.json"),
-        embedded: Some(settings),
-        inference_auth: None,
-        tmux_session: String::new(),
-        model: exomonad_actor::Model::for_backend(
-            exomonad_actor::Backend::OpenAIPlan,
-            "test-model",
-        ),
-        reasoning: Reasoning::OpenAIReasoning(exomonad_actor::OpenAIReasoning::OpenAILow),
-        pane_environment: BTreeMap::new(),
-        jev: None,
-    };
+    let mut config = FixtureProject::new(
+        repository.path().to_path_buf(),
+        tidepool_atomic_write::DirectoryAnchor::open_existing(files.path()).unwrap(),
+        "catalog-fixture".into(),
+        Some(settings),
+    );
     super::scaffold_admission_tests::prepared_scaffold(&mut config);
     assert!(config.workspace_inputs.is_none());
     let manifest = config.run_directory.path().join("workspace/selection.json");
@@ -1996,14 +2148,14 @@ fn prepared_scaffold_captures_the_final_catalog_once() {
 /// own `Jev/Operators.hs` fixes that library's JSON type to Tidepool's. These
 /// tests select the package this repository ships, so what they compile is
 /// what a project gets — including the pin.
-pub(super) fn pinned_jev_workspace(config: &mut ActorHostConfig) {
+pub(super) fn pinned_jev_workspace(config: &mut FixtureProject) {
     pinned_jev_workspace_with(config, |_| {});
 }
 
 /// Customize the authored configuration before its one immutable capture.
 /// Write any additional source files before calling this function.
 pub(super) fn pinned_jev_workspace_with(
-    config: &mut ActorHostConfig,
+    config: &mut FixtureProject,
     configure: impl FnOnce(&mut crate::exomonad::ExomonadConfig),
 ) {
     scaffold_workspace(&config.workspace);

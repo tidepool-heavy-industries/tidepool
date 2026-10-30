@@ -15,7 +15,7 @@ const FIRST: &str = "module RepairDraft where\nanswer = True + 1\n";
 const SECOND: &str = "module RepairDraft where\nanswer = False + 1\n";
 const FIXED: &str = "module RepairDraft where\nanswer = True\n";
 
-fn configure(config: &mut super::ActorHostConfig) {
+fn configure(config: &mut super::test_campaign::FixtureProject) {
     super::startup_persona_acceptance_tests::configure_persona(
         config,
         super::startup_persona_acceptance_tests::PersonaSpec::Companion,

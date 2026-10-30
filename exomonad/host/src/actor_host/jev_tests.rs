@@ -183,7 +183,7 @@ async fn campaign_with<B: JevBackend + 'static>(backend: Arc<B>) -> TestCampaign
     .await
 }
 
-pub(super) fn selected_shell_workspace(config: &mut ActorHostConfig) {
+pub(super) fn selected_shell_workspace(config: &mut super::test_campaign::FixtureProject) {
     super::test_campaign::scaffold_workspace(&config.workspace);
     let authored = config.workspace.join(".exomonad");
     std::fs::create_dir_all(&authored).unwrap();
@@ -911,7 +911,7 @@ noted call result
 /// an authored `Project/Tools.hs` + `AgentSpec.hs`: two source roots at once
 /// (this workspace's own `.exomonad`, and the pinned package's), so a module
 /// under either root can `import qualified Jev.Operators as J` itself.
-fn pinned_jev_agent_spec_workspace(config: &mut ActorHostConfig) {
+fn pinned_jev_agent_spec_workspace(config: &mut super::test_campaign::FixtureProject) {
     // Configure the local tool modules before capturing the workspace once.
     super::test_campaign::scaffold_workspace(&config.workspace);
     let authored = config.workspace.join(".exomonad");
@@ -1149,7 +1149,7 @@ monitorsFor path
 /// `Project/Watchdog.hs`, the worked example this test exercises verbatim) as
 /// a second source root, beside a per-test `AgentSpec.hs` and `Project/Tools.hs`
 /// that install `Watchdog.watchBy` as the after-tool slot.
-fn pinned_watchdog_workspace(config: &mut ActorHostConfig) {
+fn pinned_watchdog_workspace(config: &mut super::test_campaign::FixtureProject) {
     super::test_campaign::scaffold_workspace(&config.workspace);
     let authored = config.workspace.join(".exomonad");
     std::fs::create_dir_all(authored.join("Project")).unwrap();

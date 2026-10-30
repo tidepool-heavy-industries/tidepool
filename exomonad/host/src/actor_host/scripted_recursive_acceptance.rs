@@ -467,7 +467,7 @@ async fn command_cleanup(host: &HostedTestRuntime, actor: ActorRef) {
         .expect("the exact actor has no active commands or retained resource allocations");
 }
 
-fn prepared_default_sol_workspace(config: &mut ActorHostConfig) {
+fn prepared_default_sol_workspace(config: &mut super::test_campaign::FixtureProject) {
     super::scaffold_admission_tests::prepared_scaffold(config);
     super::test_campaign::configure_command_path(config);
     let owner = exomonad_node::command_resources::CommandResources::delegated(

@@ -38,7 +38,7 @@ impl exomonad_actor::JevBackend for StartupJevGate {
     }
 }
 
-fn configure_startup(config: &mut super::ActorHostConfig, entry: &str, memory: &str) {
+fn configure_startup(config: &mut super::test_campaign::FixtureProject, entry: &str, memory: &str) {
     let authored = config.workspace.join(".exomonad");
     std::fs::create_dir_all(authored.join("state")).unwrap();
     std::fs::write(
@@ -939,7 +939,6 @@ async fn startup_refusal(cancel: bool) {
                     .unwrap()
                     .child(run.file_name().unwrap())
                     .unwrap();
-            config.root_binding_path = run.join("root-binding.json");
             configure_startup(config, "agentSpec", "interrupted-startup-memory");
             config.jev = Some(Arc::new(StartupJevGate(entered)));
             super::test_campaign::WorkspacePreparation::Supplied

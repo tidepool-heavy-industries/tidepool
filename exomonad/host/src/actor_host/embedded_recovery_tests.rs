@@ -381,17 +381,24 @@ mod process_helpers {
             .unwrap();
         runtime.block_on(async {
             let mut config = configuration(&root);
+            // These histories author/reopen source around an already admitted
+            // journal fixture. They share configuration derivation with launch;
+            // the deliberately broken bootstrap control retains its raw input.
+            let mut project = super::super::test_campaign::FixtureProject::new(
+                config.workspace.clone(), config.run_directory.clone(), config.run_id.clone(),
+                config.embedded.clone(),
+            );
             if matches!(phase.as_str(), "persona-original" | "persona-recovered") {
                 if phase == "persona-original" {
-                    super::super::startup_persona_acceptance_tests::configure_persona(&mut config, super::super::startup_persona_acceptance_tests::PersonaSpec::Companion, |_, _| {});
+                    super::super::startup_persona_acceptance_tests::configure_persona(&mut project, super::super::startup_persona_acceptance_tests::PersonaSpec::Companion, |_, _| {});
                 } else {
-                    config.workspace_inputs = Some(crate::exomonad::workspace::FrozenWorkspace::reopen(config.run_directory.path()).unwrap());
+                    project.reopen_selection().unwrap();
                 }
-                config.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
+                project.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
             }
             if phase.starts_with("coherent-") {
                 if phase == "coherent-original" {
-                    super::super::startup_persona_acceptance_tests::configure_persona(&mut config, super::super::startup_persona_acceptance_tests::PersonaSpec::Companion, |workspace, project| {
+                    super::super::startup_persona_acceptance_tests::configure_persona(&mut project, super::super::startup_persona_acceptance_tests::PersonaSpec::Companion, |workspace, project| {
                         let authored = workspace.join(".exomonad");
                         std::fs::create_dir_all(authored.join("Project")).unwrap();
                         std::fs::create_dir_all(authored.join("Recovery")).unwrap();
@@ -410,16 +417,19 @@ mod process_helpers {
                         project.haskell.modules.extend(["Project.Work".into(), "Recovery.Initializer".into()]);
                     });
                 } else {
-                    config.workspace_inputs = Some(crate::exomonad::workspace::FrozenWorkspace::reopen(config.run_directory.path()).unwrap());
+                    project.reopen_selection().unwrap();
                 }
-                config.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
+                project.jev = Some(Arc::new(RecoveryPersonaJev { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) }));
             }
             if matches!(phase.as_str(), "persona-original" | "coherent-original") {
                 super::super::test_campaign::finalize_fixture_workspace(
-                    &mut config, super::super::test_campaign::WorkspacePreparation::FreshScripted,
+                    &mut project, super::super::test_campaign::WorkspacePreparation::FreshScripted,
                 ).unwrap();
                 crate::exomonad::source::SourceLayer::new(config.run_directory.path())
-                    .ensure_active(config.workspace_inputs.as_ref().unwrap()).unwrap();
+                    .ensure_active(project.selected_workspace()).unwrap();
+            }
+            if phase.starts_with("persona-") || phase.starts_with("coherent-") {
+                config = project.into_component_config().unwrap();
             }
             let lease = HostIncarnationLease::claim(&config.run_directory).unwrap();
             let (ready, mut incoming) = mpsc::unbounded_channel();

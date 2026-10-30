@@ -858,6 +858,17 @@ impl ActorRecoveryJournal {
         .map_err(journal_read_error)?;
         Ok(replay(rows)?.0.into_values().collect())
     }
+    /// Observe retained history without allowing its absence to mean empty history.
+    /// This opens once and never claims a writer or repairs the file.
+    pub fn read_observed_required(path: &std::path::Path) -> std::io::Result<Vec<DurableActorRecord>> {
+        let (rows, _torn) = tidepool_repr::jsonl::read_tail_required(
+            path,
+            |line| parse_row(line).map_err(|error| error.to_string()),
+            TailPolicy::Observe,
+        )
+        .map_err(journal_read_error)?;
+        Ok(replay(rows)?.0.into_values().collect())
+    }
     /// Explicit full inventory with linear copying cost. Selected hot-path
     /// queries return only their named actor facts.
     pub async fn records(&self) -> std::io::Result<Vec<DurableActorRecord>> {
@@ -2745,6 +2756,13 @@ mod tests {
         assert!(ActorRecoveryJournal::read_observed(&missing)
             .unwrap()
             .is_empty());
+        assert_eq!(
+            ActorRecoveryJournal::read_observed_required(&missing).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+        );
+        let required = ActorRecoveryJournal::read_observed_required(&path).unwrap();
+        assert_eq!(required.len(), records.len());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert!(!missing.exists());
     }
 

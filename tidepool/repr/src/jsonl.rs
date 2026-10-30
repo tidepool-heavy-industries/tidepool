@@ -164,6 +164,26 @@ pub fn read_tail<T>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
         Err(e) => return Err(JsonlReadError::Io(e)),
     };
+    read_open_tail(path, file, parse, policy)
+}
+
+/// Read an existing journal without treating absent history as an empty journal.
+/// The required open and parsing use the same file handle.
+pub fn read_tail_required<T>(
+    path: &Path,
+    parse: impl Fn(&str) -> Result<T, String>,
+    policy: TailPolicy,
+) -> Result<(Vec<T>, Option<TornTail>), JsonlReadError> {
+    let file = File::open(path).map_err(JsonlReadError::Io)?;
+    read_open_tail(path, file, parse, policy)
+}
+
+fn read_open_tail<T>(
+    path: &Path,
+    file: File,
+    parse: impl Fn(&str) -> Result<T, String>,
+    policy: TailPolicy,
+) -> Result<(Vec<T>, Option<TornTail>), JsonlReadError> {
     let mut reader = BufReader::new(file);
 
     let mut entries = Vec::new();

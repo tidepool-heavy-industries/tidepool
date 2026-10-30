@@ -50,23 +50,17 @@ pub(super) const PERSONA_MEMORIES: [(&str, &str); 3] = [
     ("curiosities", "curiosity-memory-original"),
 ];
 
-const PERSONA_PROMPTS: [(&str, &str); 6] = [
-    ("base.md", include_str!("../../../../exomonad/examples/persona/.exomonad/prompts/base.md")),
-    ("agent.md", include_str!("../../../../exomonad/examples/persona/.exomonad/prompts/agent.md")),
-    ("api-guide.md", include_str!("../../../../exomonad/examples/persona/.exomonad/prompts/api-guide.md")),
-    ("references/companion-compositions.md", include_str!("../../../../exomonad/examples/persona/.exomonad/prompts/references/companion-compositions.md")),
-    ("references/typesafe-compositions.md", include_str!("../../../../exomonad/examples/persona/.exomonad/prompts/references/typesafe-compositions.md")),
-    ("typesafe-ai-LICENSE.md", include_str!("../../../../exomonad/examples/persona/.exomonad/prompts/typesafe-ai-LICENSE.md")),
-];
-
-fn retained_location(config: &mut super::ActorHostConfig, workspace: &Path, run: &Path) {
+fn retained_location(
+    config: &mut super::test_campaign::FixtureProject,
+    workspace: &Path,
+    run: &Path,
+) {
     config.workspace = workspace.to_owned();
     config.run_directory =
         tidepool_atomic_write::DirectoryAnchor::open_existing(run.parent().unwrap())
             .unwrap()
             .child(run.file_name().unwrap())
             .unwrap();
-    config.root_binding_path = run.join("root-binding.json");
 }
 
 #[derive(Clone, Copy)]
@@ -77,124 +71,58 @@ pub(super) enum PersonaSpec {
 }
 
 impl PersonaSpec {
-    fn facade(self) -> String {
+    fn facade(self) -> Option<String> {
         let value = match self {
-            Self::Companion => {
-                return tidepool_testing::fixture_source(
-                    "exomonad/examples/persona/.exomonad/AgentSpec.hs",
-                )
-                .to_owned()
-            }
+            Self::Companion => return None,
             Self::Runtime => "runtimeSpec",
             Self::Helper => "helperSpec",
         };
-        format!(
+        Some(format!(
             "{{-# LANGUAGE FlexibleContexts, NoMonomorphismRestriction #-}}\n\
              module AgentSpec (agentSpec) where\n\
              import qualified Persona.Spec as Persona\n\
              agentSpec = Persona.{value}\n"
-        )
+        ))
     }
 }
 
 /// Author the complete fixture before its single immutable production selection.
 pub(super) fn configure_persona(
-    config: &mut super::ActorHostConfig,
+    config: &mut super::test_campaign::FixtureProject,
     spec: PersonaSpec,
     author: impl FnOnce(&Path, &mut crate::exomonad::ExomonadConfig),
 ) {
+    super::test_campaign::scaffold_workspace(&config.workspace);
+    let seed = std::env::var_os("EXOMONAD_PERSONA_SEED")
+        .expect("the Persona family declares its shipped seed package");
+    fn overlay(source: &Path, destination: &Path) {
+        std::fs::create_dir_all(destination).unwrap();
+        for entry in std::fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            let target = destination.join(entry.file_name());
+            if entry.path().is_dir() {
+                overlay(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    overlay(Path::new(&seed), &config.workspace);
     let authored = config.workspace.join(".exomonad");
-    std::fs::create_dir_all(authored.join("Persona")).unwrap();
-    std::fs::create_dir_all(authored.join("Jev")).unwrap();
-    let sources = [
-        (
-            "Persona/FileTools.hs",
-            tidepool_testing::fixture_source(
-                "exomonad/examples/persona/.exomonad/Persona/FileTools.hs",
-            ),
-        ),
-        (
-            "Persona/Patch.hs",
-            tidepool_testing::fixture_source(
-                "exomonad/examples/persona/.exomonad/Persona/Patch.hs",
-            ),
-        ),
-        (
-            "Persona/Memory.hs",
-            tidepool_testing::fixture_source(
-                "exomonad/examples/persona/.exomonad/Persona/Memory.hs",
-            ),
-        ),
-        (
-            "Persona/Web.hs",
-            tidepool_testing::fixture_source("exomonad/examples/persona/.exomonad/Persona/Web.hs"),
-        ),
-        (
-            "Persona/Spec.hs",
-            tidepool_testing::fixture_source("exomonad/examples/persona/.exomonad/Persona/Spec.hs"),
-        ),
-        (
-            "Persona/Orientation.hs",
-            tidepool_testing::fixture_source(
-                "exomonad/examples/persona/.exomonad/Persona/Orientation.hs",
-            ),
-        ),
-        (
-            "Persona/Context.hs",
-            tidepool_testing::fixture_source(
-                "exomonad/examples/persona/.exomonad/Persona/Context.hs",
-            ),
-        ),
-        (
-            "Jev/Operators.hs",
-            tidepool_testing::fixture_source(".exomonad/workspace/Jev/Operators.hs"),
-        ),
-    ];
-    for (relative, source) in sources {
-        std::fs::write(authored.join(relative), source).unwrap();
+    if let Some(facade) = spec.facade() {
+        std::fs::write(authored.join("AgentSpec.hs"), facade).unwrap();
     }
-    for (relative, source) in PERSONA_PROMPTS {
-        let destination = authored.join("prompts").join(relative);
-        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-        std::fs::write(destination, source).unwrap();
-    }
-    // Conventional discovery precedes the configured entry, including a
-    // scaffold or shared workspace's AgentSpec. Keep that winning module
-    // authoritative for the requested Persona fixture.
-    std::fs::write(authored.join("AgentSpec.hs"), spec.facade()).unwrap();
-    std::fs::write(
-        config.workspace.join("flake.nix"),
-        include_str!("../../../../exomonad/examples/workspace/flake.nix"),
-    )
-    .unwrap();
-    std::fs::write(
-        config.workspace.join("flake.lock"),
-        include_str!("../../../../exomonad/examples/workspace/flake.lock"),
-    )
-    .unwrap();
-    std::fs::write(config.workspace.join(".gitignore"), ".exomonad/state/\n").unwrap();
-    crate::exomonad::write_fixture_project_config(&authored, "test-model", |project| {
+    crate::exomonad::edit_fixture_project_config(&authored, |project| {
+        // Provider credentials and the explicit launch selection are owned by
+        // this scripted embedding. Persona's source and prompt choices survive.
+        project.defaults = crate::exomonad::ExomonadAgentDefaults {
+            model: config.model.clone(),
+            reasoning: config.reasoning,
+        };
         project.launch.embedded = config.embedded.clone();
-        project.prompts.base = Some("prompts/base.md".into());
-        project.prompts.agent = Some("prompts/agent.md".into());
-        project.prompts.api_guide = Some("prompts/api-guide.md".into());
-        project.haskell.source_roots = vec![".".into()];
-        project.haskell.modules = vec![
-            "Persona.FileTools".into(),
-            "Persona.Patch".into(),
-            "Persona.Memory".into(),
-            "Persona.Web".into(),
-            "Persona.Spec".into(),
-            "Persona.Orientation".into(),
-            "Persona.Context".into(),
-            "Jev.Operators".into(),
-        ];
-        project.haskell.modules.insert(0, "AgentSpec".into());
-        project.haskell.spec = Some("AgentSpec.agentSpec".into());
         project
-            .haskell
-            .flake_sources
-            .insert("jev-dsl".into(), vec!["core".into()]);
+            .models
+            .retain(|_, model| model.backend() == config.model.backend());
         author(&config.workspace, project);
     });
 
@@ -306,16 +234,15 @@ async fn actual_persona_arrives_refreshes_and_retires_without_judgment() {
         ] {
             assert_eq!(
                 frozen.prompts[key],
-                PERSONA_PROMPTS
-                    .iter()
-                    .find(|(path, _)| *path == relative)
-                    .unwrap()
-                    .1
+                std::fs::read_to_string(
+                    std::path::PathBuf::from(std::env::var_os("EXOMONAD_PERSONA_SEED").unwrap())
+                        .join(".exomonad/prompts").join(relative),
+                ).unwrap()
             );
         }
         let authored_prefix = format!(
             "{}\n\n{}\n\n{}",
-            PERSONA_PROMPTS[0].1, PERSONA_PROMPTS[2].1, PERSONA_PROMPTS[1].1
+            frozen.prompts["base"], frozen.prompts["api-guide"], frozen.prompts["agent"]
         );
         let provider_request = serde_json::to_value(&first.request).unwrap();
         assert!(provider_request["instructions"].as_str().unwrap().starts_with(&authored_prefix), "first provider instructions must carry the frozen authored base, guide and companion profile");
@@ -493,14 +420,11 @@ async fn persona_with_shared_workspace_keeps_effects_and_later_cells_usable() {
     let settings = hosted_test_settings(&files, 1);
     let (provider, mut requests) = hosted_script_provider();
     let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
-        super::test_campaign::scaffold_workspace(&config.workspace);
         configure_persona(config, PersonaSpec::Companion, |workspace, project| {
-            project.haskell.source_roots = vec![".".into(), "workspace".into()];
-            project
-                .haskell
-                .modules
-                .retain(|module| module != "Jev.Operators");
-            std::fs::remove_file(workspace.join(".exomonad/Jev/Operators.hs")).unwrap();
+            assert!(
+                !workspace.join(".exomonad/Jev/Operators.hs").exists(),
+                "Persona uses the scaffold's shared Jev module"
+            );
             std::fs::write(
                 workspace.join(".exomonad/AgentSpec.hs"),
                 include_str!("fixtures/persona_shared_jev_agent_spec.hs"),
@@ -958,7 +882,7 @@ async fn authored_runtime_info_reports_preparing_then_actual_publication() {
             std::fs::write(&orientation, format!("-- runtime-info reload observation\n{original_source}")).unwrap();
             let operation = after.operation("runtime-during-reload");
             after.sync_call_named("runtime-during-reload", "haskell",
-                "Right runtimeReload <- reloadSource []\nRight duringReload <- getRuntimeInfo\nRight docsDuringReload <- currentEffectDocs\ndisplay (runtimeExecutingSpec duringReload == runtimeExecutingSpec runtimeFacts && runtimeExecutingGeneration duringReload == runtimeExecutingGeneration runtimeFacts && docsDuringReload == runtimeDocs)\n");
+                "do { Right runtimeReload <- reloadSource []; Right duringReload <- getRuntimeInfo; Right docsDuringReload <- currentEffectDocs; display (runtimeExecutingSpec duringReload == runtimeExecutingSpec runtimeFacts && runtimeExecutingGeneration duringReload == runtimeExecutingGeneration runtimeFacts && docsDuringReload == runtimeDocs) }\n");
             let reloaded = host.while_operation_succeeds(&operation,
                 next_hosted_script_round(&mut requests, &mut pending, &root)).await.unwrap();
             let origin = harness::store::actor_output::ActorOutputOrigin {

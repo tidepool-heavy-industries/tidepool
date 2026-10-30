@@ -42,7 +42,7 @@ impl exomonad_actor::JevBackend for SuppliedCallGate {
     }
 }
 
-fn configure_supplied_spec(config: &mut super::ActorHostConfig) {
+fn configure_supplied_spec(config: &mut super::test_campaign::FixtureProject) {
     let authored = config.workspace.join(".exomonad");
     std::fs::create_dir_all(authored.join("Project")).unwrap();
     std::fs::write(
