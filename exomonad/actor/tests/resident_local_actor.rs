@@ -416,19 +416,16 @@ async fn resident_captured_source_retains_the_parked_job_for_a_later_cell() {
         let later = fixture
             .read(
                 "captured-job-later",
-                &format!("_ <- Cmd.await {job}\ncapturedJobValue <- pure (42 :: Int)\npure capturedJobValue"),
+                &format!("_ <- do {{ completed <- Cmd.await {job}; if Cmd.stdout completed == Right (pack \"\") then pure () else error \"retained command result changed\" }}\ncapturedJobValue <- pure (42 :: Int)\npure capturedJobValue"),
             )
             .await;
-        assert_eq!(
-            later["items"][0]["operations"][0]["effect"], "command wait",
-            "{later:?}"
-        );
-        assert_eq!(
-            later["items"][0]["operations"][0]["disposition"], "committed",
-            "{later:?}"
-        );
+        let operations = later["items"][0]["operations"].as_array().expect("retained-job await operations");
+        assert!(operations.iter().any(|operation| operation["effect"] == "awaitWatch"), "{later:?}");
+        assert!(operations.iter().any(|operation| operation["effect"] == "command job"), "{later:?}");
+        assert!(operations.iter().all(|operation| operation["disposition"] == "committed"), "{later:?}");
         assert_eq!(later["items"][1]["installedBindings"], serde_json::json!(["capturedJobValue"]));
-        assert_eq!(later["items"][2]["installedBindings"], serde_json::json!([]));
+        assert_eq!(later["items"][2]["kind"], "expression");
+        assert!(later["items"][2].get("installedBindings").is_none(), "{later:?}");
         fixture.check_value("captured-job-value", "capturedJobValue == (42 :: Int)").await;
         assert_eq!(
             fixture
@@ -1570,12 +1567,19 @@ async fn resident_await_watch_case(case: WatchCase) {
             prepared.cleanup
         );
         let (actor, task) = prepared.action.expect("spawn primary workbench");
-        let LocalResidentDeployment::PolicyInstalled(installation) = deployments
+        let deployment = deployments
             .recv()
             .await
-            .expect("primary notebook policy installation")
-        else {
-            panic!("primary notebook retired before installation");
+            .expect("primary notebook policy installation");
+        let installation = match deployment {
+            LocalResidentDeployment::PolicyInstalled(installation) => installation,
+            LocalResidentDeployment::Retired { terminal, .. } => {
+                panic!("primary notebook retired before installation: {terminal:?}")
+            }
+            other => panic!(
+                "primary notebook expected installation, received {}",
+                other.kind()
+            ),
         };
         assert_eq!(installation.actor.identity(), actor.identity());
         (actor, Some(task), installation.policy)
@@ -2045,11 +2049,11 @@ async fn resident_await_watch_case(case: WatchCase) {
         }
     }
 
-    if primary {
+    if matches!(case, WatchCase::PrimaryRoundTrip) {
         if let Some(settled) = &settled {
-            assert_eq!(
-                settled["items"][0]["installedBindings"],
-                serde_json::json!([]),
+            assert_eq!(settled["items"][0]["kind"], "expression");
+            assert!(
+                settled["items"][0].get("installedBindings").is_none(),
                 "resumed bare expressions do not publish capture names: {settled:?}"
             );
         }
