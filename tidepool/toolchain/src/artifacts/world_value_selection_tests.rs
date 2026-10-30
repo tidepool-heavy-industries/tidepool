@@ -518,8 +518,8 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         );
     }
 
-    // An explicit operand already places its TYPE in the request primary.
-    // Visible host rows instead borrow TYPE only in the demanding stage. This
+    // Stage-selected inputs borrow exact TYPE from either an explicit operand
+    // or visible World rows, independently of lowered runtime demand. This
     // owning libtest must exercise its cfg(test) admission mutations directly;
     // runtime tests link the production toolchain library. The preparation and
     // admission callbacks below execute synchronously on this thread.
