@@ -165,8 +165,16 @@ async fn parked_cell_does_not_block_another_calls_acknowledgement_or_control() {
         panic!("active cancellation must retain its terminal failure: {cancellation:?}")
     };
     assert_eq!(execution.as_str(), cancelled_execution);
+    let exomonad_actor::KernelInvocationFailure::WithCancellation { source, cause } = &retained
+    else {
+        panic!("active cancellation must retain its typed cause: {retained:?}")
+    };
+    assert_eq!(
+        *cause,
+        exomonad_actor::WorkbenchCancellationCause::ExplicitCancellation
+    );
     assert!(
-        matches!(&retained,
+        matches!(source.as_ref(),
             exomonad_actor::KernelInvocationFailure::Workbench(failure)
                 if failure.execution_failure_kind == Some(tidepool_runtime::session::PreparedFailureKind::Cancelled)
         ),
