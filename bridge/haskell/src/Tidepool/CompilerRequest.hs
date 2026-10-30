@@ -14,7 +14,7 @@ module Tidepool.CompilerRequest
   , runBoundWorldQuery, runBoundWorldCellPlan, boundWorldCellPreparation, commitPreparedWorldDependencies
   , prepareWorldCell
   , writePreparedArtifacts, YieldSiteDelivery(..)
-  , PreparedCompilation, preparedCompilationWorldInputs, preparedCompilationWarnings
+  , PreparedCompilation, preparedCompilationWorldInputs, preparedCompilationWarnings, preparedCompilationPhasePreparationWork
   , preparedCompilationBindingCount, preparedCompilationAuxiliaryRoots
   , PreparedCompilationInterfaces, newPreparedCompilationInterfaceArtifacts
   , sealPreparedActivationPreviewWitness, validatePreparedCompilationInputs
@@ -38,11 +38,11 @@ import qualified Data.Text as T
 import GHC.Tc.Types (tcg_mod)
 import GHC.Unit.Module (moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Types (unitString)
-import System.IO (hPutStrLn, stderr)
+import System.IO (hPutStrLn, stderr, withBinaryFile, IOMode(WriteMode))
 import GHC (Ghc)
 import GHC.Conc (getNumCapabilities, setNumCapabilities)
 import GHC.Driver.Session (DynFlags)
-import Tidepool.GhcPipeline (pprNativeInputBasis)
+import Tidepool.GhcPipeline (PhasePreparationWork, pprPhasePreparationWork, pprNativeInputBasis)
 import Tidepool.CheckedAdmission (matchesInspectionAdmission)
 import Tidepool.CompilerExecution
   ( CompilerExecutionGrant, CompilerExecutor, compilerExecutionGrant
@@ -103,7 +103,7 @@ import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..)
 import Tidepool.PreparedRecovery
   ( RecoveryFailure, RecoveredClosure(..), newPreparedRecoveryWithDemandAndReuse
   , preparedRecoveryClosure, requirePreparedRecoveryPublication )
-import Tidepool.Timing (readTimingEnabled, timePhase)
+import Tidepool.Timing (CompilerTiming, CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..), withCompilerTiming, measureCompilerTimingPhase, countCompilerWork, readTimingEnabled, timePhase)
 import Tidepool.Logging (LogValue(..), logTrace, readLogger)
 import Tidepool.ExtractRequest
 import Tidepool.Introspection (InspectionWork, InspectionResult, runInspectionGhc)
@@ -383,6 +383,9 @@ preparedCompilationBindingCount = length . prBinds . pprPipelineResult . compila
 
 preparedCompilationAuxiliaryRoots :: PreparedCompilation -> [String]
 preparedCompilationAuxiliaryRoots = standardAuxiliaryRoots . prBinds . pprPipelineResult . compilationResult
+
+preparedCompilationPhasePreparationWork :: PreparedCompilation -> PhasePreparationWork
+preparedCompilationPhasePreparationWork = pprPhasePreparationWork . compilationResult
 
 preparedCompilationWorldInputs :: PreparedCompilation -> Maybe WorldCellInputs
 preparedCompilationWorldInputs completion = case compilationCompletion completion of
@@ -744,7 +747,7 @@ prepareArtifactsWithProjectionIntent
 prepareArtifactsWithProjectionIntent inputs _ _ _ completion [] _ _ _ =
   withPreparationInputs completion inputs (\_ _ _ _ -> pure ([], Nothing))
 prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir completion targets@(firstTarget : _) auxiliaryRoots retainedGenerations hostBindings =
-  withPreparationInputs completion prior $ \prepared recoveryCaches executor _ -> do
+  withCompilerTiming WorldProjection $ \projectionTiming -> withPreparationInputs completion prior $ \prepared recoveryCaches executor _ -> do
     timing <- readTimingEnabled
     logger <- readLogger "tidepool.compiler.projection"
     let intent = preparedCompilationOutputIntent completion
@@ -759,7 +762,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
     preparedModule <- case matching of
       [value] -> pure value
       values -> ioError (userError ("prepared target module selection was not unique: " ++ show (length values)))
-    baseContext <- prepareCompilerProjectionContext prepared retainedGenerations (pmModule preparedModule)
+    baseContext <- measureCompilerTimingPhase projectionTiming Projection $ prepareCompilerProjectionContext prepared retainedGenerations (pmModule preparedModule)
       firstTarget auxiliaryRoots (case mapMaybe hostBindingRepresentationJsonAuthority hostBindings of
         authority : _ -> Just authority
         [] -> Nothing)
@@ -786,7 +789,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
       NativeOriginals -> do
         (originalModules,rawProductContext) <- timePhase timing "prepared_original_demand" $
           prepareCompilationOriginals completion prior (contextFor firstTarget) externalOriginalBinders
-        productContext <- admitCurrentOriginalProducts originalInterfaces outDir prepared
+        productContext <- measureCompilerTimingPhase projectionTiming ProductCertification $ admitCurrentOriginalProducts originalInterfaces outDir prepared
           (withWorldStageInputs prior rawProductContext)
         inventory <- maybe (fail "current original admission did not issue its inventory") pure
           (preparedCurrentOriginalInventory productContext)
@@ -883,7 +886,9 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
           let pendingUses = Set.toAscList (uses `Set.difference` Map.keysSet answered)
           unless (null pendingUses) $ do
             inputs <- maybe (throwIO WorldCellUnsupported) pure prior
-            received <- exchangeWorldNativeDemand inputs (nativeDependencyQuery pendingUses)
+            countCompilerWork projectionTiming NativeCallbacks 1
+            received <- measureCompilerTimingPhase projectionTiming NativeCallbackWait
+              (exchangeWorldNativeDemand inputs (nativeDependencyQuery pendingUses))
             known <- readIORef nativePackageObligations
             combined <- foldM mergePackageObligations known (map (Map.toAscList . nativeDependencyPackages) (Map.elems received))
             writeIORef nativePackageObligations combined
@@ -963,7 +968,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
       let context = withOriginals (contextFor target)
       -- The same component ledger closes ordinary dependencies and exact
       -- original-package demand before the final candidate is flattened.
-      closed <- timePhase timing "prepared_recover" (recover (projectionEntry context))
+      closed <- measureCompilerTimingPhase projectionTiming Projection $ timePhase timing "prepared_recover" (recover (projectionEntry context))
       let recovered = preparedRecoveryClosure closed
       final <- readIORef finalProjections >>= maybe
         (fail "closed recovery did not issue its final projection") pure . Map.lookup (projectionEntry context)
@@ -989,7 +994,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
       when (any (`Set.notMember` defined) roots) $
         ioError (userError ("required original-group package root has no executable definition: "
           ++ show (filter (`Set.notMember` defined) roots)))
-      bytes <- timePhase timing "prepared_encode" $ evaluate (encodeWireProgram program)
+      bytes <- measureCompilerTimingPhase projectionTiming OutputEncoding $ timePhase timing "prepared_encode" $ evaluate (encodeWireProgram program)
       let admitted = Set.fromList (map siteId (programSites program))
           yieldSites =
             [ site
@@ -1215,7 +1220,7 @@ prepareWorldCell bound = case boundAdmittedOperation bound of
   _ -> throwIO CheckedPurposeMismatch
 
 prepareWorldCellQuestion :: BoundCompilerRequest -> WorldCellPrepareRequest -> IO (Either WorldCellRefusal [PreparedCompilation])
-prepareWorldCellQuestion bound question = do
+prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ \_ -> do
   admitted <- boundWorldCellPreparation bound
   case admitted of
     Left refusal -> rejected refusal
@@ -1325,8 +1330,8 @@ prepareWorldCellQuestion bound question = do
       <> foldMap encodeWorldCellInputReference (preparedWorldStageRuntimeReferences stage)
       <> encodeListLen (fromIntegral (length (preparedWorldStageDependencyReferences stage)))
       <> foldMap encodeDependencyTerminal (preparedWorldStageDependencyReferences stage)
-    writeResult outcome observations common plans stages = BS.writeFile (worldCellPrepareOutput question) $
-      toStrictByteString (encodeListLen 9 <> text "TPCWPREP6" <> encodeBytes base
+    writeResult outcome observations common plans stages = withCompilerTiming WorldReceipt $ \receiptTiming ->
+      writeMeasuredBytes receiptTiming (worldCellPrepareOutput question) $ toStrictByteString (encodeListLen 9 <> text "TPCWPREP6" <> encodeBytes base
         <> encodeBytes planDigest <> encodeBytes admission
         <> (case outcome of
           Left refusal -> encodeListLen 2 <> text "rejected" <> encodeWord64 (refusalTag refusal)
@@ -1339,7 +1344,7 @@ prepareWorldCellQuestion bound question = do
         <> foldMap (\(path,sha) -> encodeListLen 2 <> text path <> encodeBytes sha) common
         <> encodeListLen (fromIntegral (length plans)) <> foldMap encodeTypedSegmentPlan plans
         <> encodeListLen (fromIntegral (length stages)) <> mconcat stages)
-    prepareSegment preparation prior earlierSelected stageDirectory initial = do
+    prepareSegment preparation prior earlierSelected stageDirectory initial = withCompilerTiming WorldStage $ \stageTiming -> do
       createDirectoryIfMissing True stageDirectory
       preparedBatch <- newIORef Nothing
       attempt <- newIORef (0 :: Int)
@@ -1371,8 +1376,8 @@ prepareWorldCellQuestion bound question = do
         actualTarget <- case [value | value <- pprModules prepared,pmModule value == targetOwner] of
           [value] -> pure value
           _ -> fail "world cell completion has no unique actual target"
-        captures <- either throwIO pure (resolveTypedSegmentBindings (pmIdentityResolver actualTarget) batch)
-        signaturesByItem <- forM items $ \item -> do
+        captures <- measureCompilerTimingPhase stageTiming CaptureSignatures $ either throwIO pure (resolveTypedSegmentBindings (pmIdentityResolver actualTarget) batch)
+        signaturesByItem <- measureCompilerTimingPhase stageTiming CaptureSignatures $ forM items $ \item -> do
           signatures <- forM (typedItemCaptures item) $ \capture ->
             captureCheckedSignature (prHscEnv result)
               (plannedItemEntry (typedItemPlan item) ++ ":"
@@ -1386,13 +1391,13 @@ prepareWorldCellQuestion bound question = do
         unless (Map.null (Map.intersection producedGenerations retainedGenerations))
           (throwIO WorldCellCorrupt)
         let generations = Map.union producedGenerations retainedGenerations
-        (artifacts,context) <- prepareArtifactsWithProjectionIntent (Just inputs) requireProjection
+        (artifacts,context) <- measureCompilerTimingPhase stageTiming Projection $ prepareArtifactsWithProjectionIntent (Just inputs) requireProjection
           originalInterfaces stageDirectory completion targets (standardAuxiliaryRoots binds)
           generations (typedSegmentSessionBindingRepresentations batch)
         correlated <- correlateWorldCellItems items artifacts (heldWorldCellStageItems issued) captures
           signaturesByItem
         products <- maybe (fail "world cell has no actual original inventory") pure context
-        pendingProducts <- stageWorldProducts originalInterfaces stageDirectory inputs products
+        pendingProducts <- measureCompilerTimingPhase stageTiming ProductCertification $ stageWorldProducts originalInterfaces stageDirectory inputs products
         let staged = pendingWorldNative pendingProducts
         preparedItemsWithInputs <- forM correlated $ \correlatedItem -> do
           let item = worldCellItemTyped correlatedItem
@@ -1409,25 +1414,26 @@ prepareWorldCellQuestion bound question = do
           packageTarget <- maybe (fail "World item lost its paired package projection") pure
             (paPackageTarget output)
           createDirectoryIfMissing True child
-          sidecarFiles <- writePreparedSidecars InlineYieldSites child binds Nothing (map T.pack (prWarnings result)) [output]
-          programFiles <- writePreparedArtifacts child [output]
-          (productFile,executionInputs) <- writeCertifiedSegmentItemProductsWithInputs
+          sidecarFiles <- measureCompilerTimingPhase stageTiming OutputMaterialization $ writePreparedSidecars InlineYieldSites child binds Nothing (map T.pack (prWarnings result)) [output]
+          programFiles <- measureCompilerTimingPhase stageTiming OutputMaterialization $ writePreparedArtifacts child [output]
+          (productFile,executionInputs) <- measureCompilerTimingPhase stageTiming ProductCertification $ writeCertifiedSegmentItemProductsWithInputs
             prepared staged child packageTarget
           let turnFile = "turn.cbor"
-          BS.writeFile (child </> turnFile) (encodeTurnOut turn)
+          writeMeasuredBytes stageTiming (child </> turnFile) (encodeTurnOut turn)
           valueFiles <- case worldCellItemInterface correlatedItem of
             Nothing -> pure []
             Just value -> case capturedSessionInterfaceEvidence value of
               Just (packages,requirements,_) -> do
                 let (_,interface) = capturedSessionInterface value
                 forM_ [("value.hi",interface),("value.hi.packages",packages),("value.hi.requirements",requirements)] $ \(name,bytes) ->
-                  BS.writeFile (child </> name) bytes
+                  writeMeasuredBytes stageTiming (child </> name) bytes
                 pure ["value.hi","value.hi.packages","value.hi.requirements"]
               Nothing -> fail "world value output lacks its actual package/requirement capture"
           nativeOrdinal <- stagedOriginalEntryOrdinal staged (preparedRootIdentity (typedItemRoot item))
-          files <- forM (programFiles ++ sidecarFiles ++ [turnFile,productFile] ++ valueFiles) $ \name -> do
+          files <- measureCompilerTimingPhase stageTiming OutputHash $ forM (programFiles ++ sidecarFiles ++ [turnFile,productFile] ++ valueFiles) $ \name -> do
             bytes <- BS.readFile (child </> name)
-            pure (name,SHA256.hash bytes)
+            digest <- evaluate (SHA256.hash bytes)
+            pure (name,digest)
           let description = toStrictByteString (encodeListLen 13 <> text "TPCWITEM2"
                 <> encodeBytes base <> encodeBytes planDigest <> encodeBytes admission
                 <> encodeWord64 (fromIntegral ordinal) <> encodeWord64 generation
@@ -1440,7 +1446,7 @@ prepareWorldCellQuestion bound question = do
                 <> foldMap encodeCheckedSignature itemSignatures
                 <> encodeListLen (fromIntegral (length files))
                 <> foldMap (\(name,sha) -> encodeListLen 2 <> text name <> encodeBytes sha) files)
-          BS.writeFile (child </> "world-item.cbor") description
+          writeMeasuredBytes stageTiming (child </> "world-item.cbor") description
           let observation = fmap (\value -> CellExpressionPlan (plannedItemEntry itemPlan)
                 (case typedObservationLift value of PureObservation -> ExpressionPure; EffectfulObservation -> ExpressionEffectful)
                 (showSDoc (hsc_dflags (prHscEnv result)) (ppr (typedObservationValueType value)))
@@ -1448,14 +1454,14 @@ prepareWorldCellQuestion bound question = do
           pure (PreparedWorldCellItem (fromIntegral ordinal,generation,SHA256.hash description) observation,executionInputs)
         -- Actual certification completes before exposing any private item table.
         -- Nothing here adopts a runtime value or updates an actor-current world.
-        _ <- publishStagedOriginalProducts prepared staged
+        _ <- measureCompilerTimingPhase stageTiming ProductCertification (publishStagedOriginalProducts prepared staged)
         let identity = encodeListLen 2 <> text "exec" <> text (typedSegmentPlanDigest typedPlan)
-        finishStage stageDirectory identity (map (plannedItemOrdinal . typedItemPlan) items)
+        finishStage stageTiming stageDirectory identity (map (plannedItemOrdinal . typedItemPlan) items)
           rendered (map fst preparedItemsWithInputs) [typedPlan] completion prepared pendingProducts
           (concatMap (paDependencyTerminals . worldCellItemArtifact) correlated)
           (Set.unions (map snd preparedItemsWithInputs) `Set.difference`
             Set.fromList (Map.toList producedGenerations))
-    prepareDeclaration preparation prior earlierSelected stageDirectory stage = do
+    prepareDeclaration preparation prior earlierSelected stageDirectory stage = withCompilerTiming WorldStage $ \stageTiming -> do
       let initial = heldWorldCellStagePlan stage
       (ordinal,generation,kind,sourceItem) <- case heldWorldCellStageItems stage of
         [item] -> case heldWorldCellItemSlot item of
@@ -1482,12 +1488,12 @@ prepareWorldCellQuestion bound question = do
         generations <- projectionInputGenerations completion earlierSelected
         -- The existing original writer uses its real checking root to obtain
         -- the native inventory. No executable item or target packet is emitted.
-        (artifacts,context) <- prepareArtifactsWithProjectionIntent (Just inputs) requireProjection
+        (artifacts,context) <- measureCompilerTimingPhase stageTiming Projection $ prepareArtifactsWithProjectionIntent (Just inputs) requireProjection
           interfaces stageDirectory completion [scaffoldTargetName] [] generations []
         products <- maybe (fail "world declaration has no actual original inventory") pure context
-        pendingProducts <- stageWorldProducts interfaces stageDirectory inputs products
+        pendingProducts <- measureCompilerTimingPhase stageTiming ProductCertification $ stageWorldProducts interfaces stageDirectory inputs products
         let staged = pendingWorldNative pendingProducts
-        certified <- publishStagedOriginalProducts prepared staged
+        certified <- measureCompilerTimingPhase stageTiming ProductCertification (publishStagedOriginalProducts prepared staged)
         let (unit,owner) = plannedOriginalOwner inventory
         originalProduct <- case [product | product <- certifiedOriginalProducts certified
             , let (actualUnit,actualOwner,_,_) = moduleProductInput product
@@ -1514,16 +1520,17 @@ prepareWorldCellQuestion bound question = do
               <> encodeBytes (SHA256.hash interfaceBytes) <> text (renderPlannedDeclarationInventory inventory))
             child = directory </> "item-" ++ show ordinal
         createDirectoryIfMissing True child
-        BS.writeFile (child </> "world-item.cbor") description
+        writeMeasuredBytes stageTiming (child </> "world-item.cbor") description
         let item = PreparedWorldCellItem (ordinal,generation,SHA256.hash description) Nothing
-        finishStage stageDirectory identity [fromIntegral ordinal] (plannedSource original)
+        finishStage stageTiming stageDirectory identity [fromIntegral ordinal] (plannedSource original)
           [item] [] completion prepared pendingProducts (concatMap paDependencyTerminals artifacts) publicationInputs
-    finishStage stageDirectory identity ordinals rendered preparedItems plans completion prepared pendingProducts terminals executionInputs = do
+    finishStage stageTiming stageDirectory identity ordinals rendered preparedItems plans completion prepared pendingProducts terminals executionInputs =
+      measureCompilerTimingPhase stageTiming ReceiptProduction $ do
         let staged = pendingWorldNative pendingProducts
-        validateDependencyEvidence (preparedFreshDependencies prepared)
+        measureCompilerTimingPhase stageTiming CompletionEvidence (validateDependencyEvidence (preparedFreshDependencies prepared))
         inputFacts <- maybe (fail "world cell completion lost its actual input basis") pure
           (preparedCompilationWorldInputs completion)
-        forM_ (worldCellSourceSelection inputFacts) $ \selected -> do
+        measureCompilerTimingPhase stageTiming CompletionAdmission $ forM_ (worldCellSourceSelection inputFacts) $ \selected -> do
           unchanged <- revalidateSourceSelectedOriginals selected
           unless unchanged (throwIO WorldCellUnavailable)
         let (sourcePath,sourceSha) = worldCellSourceSnapshot inputFacts
@@ -1561,7 +1568,7 @@ prepareWorldCellQuestion bound question = do
                 <> text qualifier <> text name <> encodeBool boot <> text unit <> encodeInt role)
                   (worldCellSourceImportRoles inputFacts))
             sourceReceiptName = stageName "world-source.cbor"
-        BS.writeFile (directory </> sourceReceiptName) sourceEnvelope
+        writeMeasuredBytes stageTiming (directory </> sourceReceiptName) sourceEnvelope
         let receiptRef = encodeListLen 2 <> text sourceReceiptName <> encodeBytes (SHA256.hash sourceEnvelope)
             stageReceiptFields = identity
               <> encodeListLen (fromIntegral (length ordinals)) <> foldMap (encodeWord64 . fromIntegral) ordinals
@@ -1583,3 +1590,12 @@ prepareWorldCellQuestion bound question = do
     rawWorldID [] = BS.empty
     rawWorldID (a:b:rest) = BS.cons (fromIntegral (16 * digitToInt a + digitToInt b)) (rawWorldID rest)
     rawWorldID _ = error "world identity left its admitted shape"
+
+-- Strict byte receipts were already fully consumed by writeFile. Attribute
+-- their construction here, without forcing compiler products before publication.
+writeMeasuredBytes :: CompilerTiming -> FilePath -> BS.ByteString -> IO ()
+writeMeasuredBytes workTiming path bytes =
+  measureCompilerTimingPhase workTiming OutputMaterialization $ withBinaryFile path WriteMode $ \output -> do
+    encoded <- measureCompilerTimingPhase workTiming OutputEncoding (evaluate bytes)
+    countCompilerWork workTiming EncodedBytes (fromIntegral (BS.length encoded))
+    measureCompilerTimingPhase workTiming OutputWrite (BS.hPut output encoded)

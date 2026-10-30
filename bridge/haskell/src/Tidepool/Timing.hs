@@ -8,6 +8,8 @@ module Tidepool.Timing
   ( readTimingEnabled
   , readSummaryTimingEnabled
   , withValidationTiming
+  , CompilerTiming, CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..)
+  , withCompilerTiming, measureCompilerTimingPhase, countCompilerWork
   , timePhase
   , timeDetailPhase
   , timeModuleDetailPhase
@@ -43,7 +45,8 @@ module Tidepool.Timing
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Exception (SomeException, SomeAsyncException, fromException, evaluate, try, throwIO)
 import Data.List (intercalate)
-import Data.IORef (IORef, newIORef, atomicModifyIORef')
+import Data.IORef (IORef, newIORef, readIORef, atomicModifyIORef')
+import qualified Data.Map.Strict as Map
 import Data.Word (Word32, Word64)
 import GHC.Clock (getMonotonicTime, getMonotonicTimeNSec)
 import GHC.Fingerprint.Type (Fingerprint)
@@ -236,6 +239,92 @@ readSummaryTimingEnabled = do
   summary <- (== Just "1") <$> lookupEnv "TIDEPOOL_TIMING_SUMMARY"
   detailed <- readTimingEnabled
   pure (summary || detailed)
+
+-- These closed keys bound each operation's aggregate record independently of
+-- module count. Phase totals are inclusive and may overlap (notably recovery
+-- and callback waits); they must not be summed into the enclosing wall time.
+data CompilerTimingOwner = CompileCycle | WorldProjection | WorldPreparation
+  | WorldStage | WorldCompletion | WorldReceipt | DeclarationOperation | ExactInterfaceOperation deriving (Eq, Ord, Show)
+data CompilerTimingPhase = PhasePreparation | PassiveObservation | PipelineCompletion | CompletionEvidence
+  | CompletionAdmission | Projection | CaptureSignatures | ProductCertification
+  | OutputMaterialization | OutputEncoding | OutputWrite | OutputHash | ReceiptProduction
+  | NativeCallbackWait | DeclarationSetup | DeclarationBody | ScopeRelease
+  deriving (Eq, Ord, Show)
+data CompilerWorkCount = PassiveCandidates | PassiveCanonicals
+  | CheckedPhasePreparations | MakePhasePreparations | NativeCallbacks
+  | EncodedBytes deriving (Eq, Ord, Show)
+data CompilerTiming = CompilerTimingDisabled
+  | CompilerTiming (IORef (Map.Map CompilerTimingPhase (Integer,Integer,Integer)))
+      (IORef (Map.Map CompilerWorkCount Integer))
+
+-- Optional observations cannot replace the action's result or synchronous
+-- failure. Cancellation escapes immediately, without logging or further reads.
+withCompilerTiming :: forall a. CompilerTimingOwner -> (CompilerTiming -> IO a) -> IO a
+withCompilerTiming owner action = do
+  enabled <- readSummaryTimingEnabled
+  if not enabled then action CompilerTimingDisabled else do
+    phases <- newIORef Map.empty
+    counts <- newIORef Map.empty
+    invocation <- newTimingRequestIdentity
+    pid <- getProcessID
+    start <- getMonotonicTimeNSec
+    cpu0 <- getCPUTime
+    rts0 <- readRtsStats
+    result <- try (action (CompilerTiming phases counts)) :: IO (Either SomeException a)
+    case result of
+      Left failure | Just (_ :: SomeAsyncException) <- fromException failure -> throwIO failure
+      _ -> do
+        _ <- trySynchronous $ do
+          end <- getMonotonicTimeNSec
+          cpu1 <- getCPUTime
+          rts1 <- readRtsStats
+          measuredPhases <- readIORef phases
+          measuredCounts <- readIORef counts
+          let fields =
+                [ "\"schema\":1", "\"invocation_id\":" ++ show invocation
+                , "\"worker_pid\":" ++ show pid, "\"owner\":" ++ jsonString (show owner)
+                , "\"clock_domain\":\"ghc_monotonic_ns\""
+                , "\"start_ns\":" ++ show start, "\"end_ns\":" ++ show end
+                , "\"wall_ns\":" ++ show (delta start end)
+                , "\"cpu_ns\":" ++ show ((cpu1 - cpu0) `div` 1000)
+                , "\"outcome\":" ++ jsonString (either (const "exception") (const "returned") result)
+                , "\"phases_inclusive\":true"
+                , "\"phases\":{" ++ intercalate ","
+                    [jsonString (show phase) ++ ":{\"calls\":" ++ show calls
+                      ++ ",\"wall_ns\":" ++ show wall ++ ",\"cpu_ns\":" ++ show cpu ++ "}"
+                    | (phase,(calls,wall,cpu)) <- Map.toAscList measuredPhases] ++ "}"
+                , "\"counts\":{" ++ intercalate ","
+                    [jsonString (show key) ++ ":" ++ show value
+                    | (key,value) <- Map.toAscList measuredCounts] ++ "}"
+                ] ++ validationRtsFields rts0 rts1
+              row = "tidepool-compiler-summary {" ++ intercalate "," fields ++ "}"
+          _ <- evaluate (length row)
+          hPutStrLn stderr row
+        either throwIO pure result
+
+measureCompilerTimingPhase :: forall a. CompilerTiming -> CompilerTimingPhase -> IO a -> IO a
+measureCompilerTimingPhase CompilerTimingDisabled _ action = action
+measureCompilerTimingPhase (CompilerTiming phases _) phase action = do
+  start <- getMonotonicTimeNSec
+  cpu0 <- getCPUTime
+  result <- try action :: IO (Either SomeException a)
+  case result of
+    Left failure | Just (_ :: SomeAsyncException) <- fromException failure -> throwIO failure
+    _ -> do
+      _ <- trySynchronous $ do
+        end <- getMonotonicTimeNSec
+        cpu1 <- getCPUTime
+        let add (n,w,c) (n',w',c') =
+              let calls = n+n'; wall = w+w'; cpu = c+c'
+              in calls `seq` wall `seq` cpu `seq` (calls,wall,cpu)
+        atomicModifyIORef' phases (\known ->
+          (Map.insertWith add phase (1,fromIntegral (delta start end),(cpu1-cpu0) `div` 1000) known, ()))
+      either throwIO pure result
+
+countCompilerWork :: CompilerTiming -> CompilerWorkCount -> Integer -> IO ()
+countCompilerWork CompilerTimingDisabled _ _ = pure ()
+countCompilerWork (CompilerTiming _ counts) key amount =
+  atomicModifyIORef' counts (\known -> (Map.insertWith (+) key amount known, ()))
 
 -- One bounded owner validation interval. The counts action runs after the work,
 -- so observation totals come from the same fresh map and never escape it.

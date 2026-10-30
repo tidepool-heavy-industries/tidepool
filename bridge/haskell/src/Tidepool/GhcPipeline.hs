@@ -7,6 +7,7 @@ module Tidepool.GhcPipeline
   , PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules, pprCompletedModuleInterface, preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals
   , CheckedPublicModuleResult, checkedPublicModuleIdentity, checkedPublicModuleEvidence
   , WorldModulePolicyFailure(..), WorldModulePolicy(..)
+  , PhasePreparationWork(..), pprPhasePreparationWork
   , pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprReuseContext
   , AdmittedSourceCandidate, pprNativeInputBasis, pprAcceptedCandidates, preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, revalidatePreparedCandidateInputs, PreparedSegmentProductsResult(..), TypedSegmentPreparation, CheckedEnvironmentResult(..)
   , PreparedDependencies, PreparedSourceRoute(..), preparedSourceRoute
@@ -286,7 +287,9 @@ import Tidepool.Session
   , scaffoldTargetName, scaffoldOutputBase, evalUserBinder, parseSessionModule, isReservedSessionModuleName
   )
 import Tidepool.Timing
-  ( readTimingEnabled, timeSection, timePhase, emitPhase, emitCount
+  ( CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..)
+  , withCompilerTiming, measureCompilerTimingPhase, countCompilerWork
+  , readTimingEnabled, timeSection, timePhase, emitPhase, emitCount
   , timeDetailPhase, timeTaskDetailPhase, TaskOwner(..), TaskComponent(..), ResourceTimingStart, beginResourceTiming, endResourceTiming
   , monotonicTime, elapsedMs
   , emitCompileSummary, emitModuleTiming, emitModuleInterfaceTiming
@@ -492,6 +495,17 @@ homeInterfaceConsumers summaries = drop 1 (scanr addConsumer Map.empty summaries
 
 -- | Prepared mode keeps the ordinary typed pipeline observations alongside
 -- the unflattened per-module STG handoff.
+-- Work facts are issued by the actual phase entry, independently of logging.
+-- A passive preparation is an observation that incorrectly entered a checked
+-- frontend phase; retaining this count makes the control-flow invariant testable.
+data PhasePreparationWork = PhasePreparationWork
+  { passiveCandidateObservations :: !Int
+  , passiveCanonicalObservations :: !Int
+  , checkedPhasePreparations :: !Int
+  , makePhasePreparations :: !Int
+  , passivePhasePreparations :: !Int
+  } deriving (Eq, Show)
+
 data PreparedPipelineResult = PreparedPipelineResult
   { ownedPprPipelineResult :: PipelineResult
   , ownedPprModules :: [PreparedModule]
@@ -502,6 +516,7 @@ data PreparedPipelineResult = PreparedPipelineResult
   , ownedPprNativeInputBasis :: StageNativeInputBasis
   , ownedPprCandidateAdmissions :: [AdmittedSourceCandidate]
   , ownedPprReuseContext :: ReuseContext
+  , ownedPprPhasePreparationWork :: PhasePreparationWork
   , ownedPprCanonicalOriginalInputs :: Maybe CanonicalOriginalInputs
   , ownedPprAcquiredCanonicalOriginals :: Map.Map Module AdmittedFinalizedOriginal
   }
@@ -554,6 +569,9 @@ pprOriginalBindings = basisOriginalBindings . pprNativeInputBasis
 
 pprOriginalReferences :: PreparedPipelineResult -> Map.Map SymbolIdentity WorldOriginalReference
 pprOriginalReferences = basisWorldOriginalReferences . pprNativeInputBasis
+
+pprPhasePreparationWork :: PreparedPipelineResult -> PhasePreparationWork
+pprPhasePreparationWork = ownedPprPhasePreparationWork
 
 pprReuseContext :: PreparedPipelineResult -> ReuseContext
 pprReuseContext = ownedPprReuseContext
@@ -3501,33 +3519,40 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
       traceStage "compiler-stage-started" []
       result <- runStage selection
       traceStage "compiler-stage-completed" []
-      final <- getSession
-      resolved <- liftIO requireResolved
-      (pending,recovery,WorldSourceSelection sourceSelection imports completedImports _ _,sourceImports) <- completeDependencies
-      traceStage "dependencies-completed" []
-      selectedInterfaces <- liftIO (readIORef accumulated)
-      selectedPhase <- liftIO (bindHydratedInterfacePhase (worldResolvedSelectedPhase resolved) final)
-      let selectedTypeArtifacts = nub [worldTypeEntryArtifact entry
-            | entry <- worldResolvedTypes resolved ++ worldImportEntries completedImports
-                ++ maybe [] verifiedWorldDeclarationTypeInputs verifiedDeclaration
-                ++ maybe [] (Map.elems . worldCellOperandTypes) operand]
-      selectedTypes <- either (liftIO . throwIO) pure
-        (selectHydratedInterfaceInputs selectedTypeArtifacts selectedInterfaces)
-      traceStage "selected-type-bodies-validated" []
-      original <- liftIO $ traverse (\planned -> do
-        inventory <- certifyPlannedDeclaration planned final >>= either fail pure
-        pure (planned,inventory)) (worldPlannedDeclaration purpose)
-      frozenDependencies <- liftIO (traverse freezeDependencyBasis dependencyBasis)
-      pure (CompletedWorldCompilerResult result recovery guard
-        (WorldCompilerCompletion
-          WorldCellInputs
-            { worldCellRetainedGenerations=worldResolvedGenerations resolved
-            , worldCellCompilerInputReferences=worldResolvedReferences resolved
-            , worldCellImportCompletion=sourceImports,worldCellExactImports=imports
-            , worldCellSourceSelection=sourceSelection,worldCellSourceRootAliases=roots
-            , worldCellHydratedInterfaces=selectedInterfaces,worldCellSelectedInterfaces=selectedPhase
-            , worldCellSelectedTypeInterfaces=selectedTypes,worldCellDependencyBasis=frozenDependencies }
-          pending original) Nothing)
+      reifyGhc $ \session -> withCompilerTiming WorldCompletion $ \completionTiming ->
+        reflectGhc (do
+          let measureCompletion :: CompilerTimingPhase -> Ghc a -> Ghc a
+              measureCompletion phase action = reifyGhc $ \active ->
+                measureCompilerTimingPhase completionTiming phase (reflectGhc action active)
+          final <- getSession
+          resolved <- liftIO requireResolved
+          (pending,recovery,WorldSourceSelection sourceSelection imports completedImports _ _,sourceImports) <- measureCompletion CompletionEvidence completeDependencies
+          traceStage "dependencies-completed" []
+          selectedInterfaces <- liftIO (readIORef accumulated)
+          selectedPhase <- liftIO $ measureCompilerTimingPhase completionTiming CompletionAdmission
+            (bindHydratedInterfacePhase (worldResolvedSelectedPhase resolved) final)
+          let selectedTypeArtifacts = nub [worldTypeEntryArtifact entry
+                | entry <- worldResolvedTypes resolved ++ worldImportEntries completedImports
+                    ++ maybe [] verifiedWorldDeclarationTypeInputs verifiedDeclaration
+                    ++ maybe [] (Map.elems . worldCellOperandTypes) operand]
+          selectedTypes <- either (liftIO . throwIO) pure
+            (selectHydratedInterfaceInputs selectedTypeArtifacts selectedInterfaces)
+          traceStage "selected-type-bodies-validated" []
+          original <- liftIO $ measureCompilerTimingPhase completionTiming CompletionAdmission $ traverse (\planned -> do
+            inventory <- certifyPlannedDeclaration planned final >>= either fail pure
+            pure (planned,inventory)) (worldPlannedDeclaration purpose)
+          frozenDependencies <- liftIO $ measureCompilerTimingPhase completionTiming CompletionEvidence
+            (traverse freezeDependencyBasis dependencyBasis)
+          pure (CompletedWorldCompilerResult result recovery guard
+            (WorldCompilerCompletion
+              WorldCellInputs
+                { worldCellRetainedGenerations=worldResolvedGenerations resolved
+                , worldCellCompilerInputReferences=worldResolvedReferences resolved
+                , worldCellImportCompletion=sourceImports,worldCellExactImports=imports
+                , worldCellSourceSelection=sourceSelection,worldCellSourceRootAliases=roots
+                , worldCellHydratedInterfaces=selectedInterfaces,worldCellSelectedInterfaces=selectedPhase
+                , worldCellSelectedTypeInterfaces=selectedTypes,worldCellDependencyBasis=frozenDependencies }
+              pending original) Nothing)) session
     WorldObservationSource requireActive (WorldObservationStage _ query _ _ _ _ _ _ _) -> do
       checked <- runStage CheckedEnvironment
       unless (Map.member "__tidepool_inspection_row" (crInspectionProbes checked))
@@ -6114,7 +6139,14 @@ type GutsMemo = Map.Map ModuleName GutsMemoEntry
 runCompileCycle
   :: PipelineSelection result -> CycleState
   -> RetainedContext -> Maybe String -> Bool -> Word64 -> Double -> Maybe ResourceTimingStart -> PipelineVariant -> FilePath -> Ghc result
-runCompileCycle selection cycleState retained incarnation timing requestIdentity sessionT0 setupResources variant path = withCycleHooks $ withCompilerViewDirectory $ \interfaceViews -> do
+runCompileCycle selection cycleState retained incarnation timing requestIdentity sessionT0 setupResources variant path =
+  reifyGhc $ \session -> withCompilerTiming CompileCycle $ \workTiming ->
+  reflectGhc (withCycleHooks $ withCompilerViewDirectory $ \interfaceViews -> do
+    phaseWorkRef <- liftIO (newIORef (PhasePreparationWork 0 0 0 0 0))
+    let recordPhaseWork update = atomicModifyIORef' phaseWorkRef (\work -> (update work, ()))
+        measureGhc :: CompilerTimingPhase -> Ghc a -> Ghc a
+        measureGhc phase action = reifyGhc $ \active ->
+          measureCompilerTimingPhase workTiming phase (reflectGhc action active)
     compilerViewDirectory <- liftIO (compilerInterfaceDirectory interfaceViews)
     completionRecoveryRef <- liftIO (newIORef Nothing)
     let packageFinder = cyclePackageFinder cycleState
@@ -7366,7 +7398,15 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 CheckedModuleFrontend summary -> directOrdinary summary
                 AfterLoadBarrier -> Set.empty
           pure (PhaseHomeAuthority settled selectedHomes imports)
-        beforeModule phase summary = do
+        beforeModule phase summary = measureGhc PhasePreparation $ do
+          liftIO $ recordPhaseWork $ \work -> case phase summary of
+            CheckedModuleFrontend _ -> work
+              { checkedPhasePreparations=checkedPhasePreparations work + 1
+              , passivePhasePreparations=passivePhasePreparations work +
+                  if Map.member (ms_mod_name summary) acceptedCandidates
+                      || isJust (canonicalOriginalFor summary) then 1 else 0 }
+            MakeModuleFrontend _ -> work {makePhasePreparations=makePhasePreparations work + 1}
+            AfterLoadBarrier -> work
           completed <- liftIO (readIORef finalizedModulesRef)
           let restorationPhase = phase summary
           authority <- getSession >>= liftIO . issuePhaseHomeAuthority completed restorationPhase
@@ -7958,7 +7998,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     pure (freshLoadedModule (mfSummary front) facts output
                       finalized)
               rememberFinalized loaded = liftIO (publishLoadedFinalization loaded)
-              observeCandidate modSum candidate = do
+              observeCandidate modSum candidate = measureGhc PassiveObservation $ do
+                liftIO $ recordPhaseWork $ \work -> work
+                  {passiveCandidateObservations=passiveCandidateObservations work + 1}
                 let name = ms_mod_name modSum
                 hmi <- case lookupHpt (hsc_HPT certifiedEnv) name of
                   Just value -> pure value
@@ -7968,7 +8010,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 when captureProducts $ liftIO $
                   modifyIORef' productInterfacesRef (Map.insert name (hm_iface hmi))
                 pure (HydratedObservation modSum hmi candidate)
-              observeCanonical modSum canonical = do
+              observeCanonical modSum canonical = measureGhc PassiveObservation $ do
+                liftIO $ recordPhaseWork $ \work -> work
+                  {passiveCanonicalObservations=passiveCanonicalObservations work + 1}
                 recordValidity modSum True
                 when captureProducts $ liftIO $
                   modifyIORef' productInterfacesRef (Map.insert (ms_mod_name modSum)
@@ -8130,7 +8174,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           (observations, results, preparedModules, mReachable) <- case bodyTier of
             OptimizeEveryModule -> do
               finalizedObservations <- forM (zip summaries interfaceUses) $ \(modSum, interfaceUse) -> do
-                beforeModule CheckedModuleFrontend modSum
                 let name = ms_mod_name modSum
                 case Map.lookup name acceptedCandidates of
                   Just candidate -> do
@@ -8140,6 +8183,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   Nothing | Just canonical <- canonicalOriginalFor modSum ->
                     observeCanonical modSum canonical
                   Nothing -> do
+                    -- Memo completion consumes Make's current HOME, including
+                    -- retied SOURCE knots. Only passive retained observations
+                    -- can bypass this frontend phase preparation.
+                    beforeModule CheckedModuleFrontend modSum
                     cached <- lookupValidMemo modSum
                     case cached of
                       Just entry | interfaceReady interfaceUse modSum entry -> do
@@ -8209,12 +8256,15 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               -- importer. Reference facts select STG only after this pass;
               -- unprepared owners retain their same interface/Core pair.
               finalizedObservations <- forM (zip summaries interfaceUses) $ \(modSum, interfaceUse) -> do
-                beforeModule CheckedModuleFrontend modSum
                 case Map.lookup (ms_mod_name modSum) acceptedCandidates of
                   Just candidate -> observeCandidate modSum candidate
                   Nothing | Just canonical <- canonicalOriginalFor modSum ->
                     observeCanonical modSum canonical
                   Nothing -> do
+                    -- Memo completion consumes Make's current HOME, including
+                    -- retied SOURCE knots. Only passive retained observations
+                    -- can bypass this frontend phase preparation.
+                    beforeModule CheckedModuleFrontend modSum
                     cached <- lookupValidMemo modSum
                     case cached of
                       Just entry
@@ -8459,84 +8509,87 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 ++ " reachable_names=" ++ show (map moduleNameString (Set.toList reachableMods))
             _ -> pure ()
           timePhase timing "merge_barrier" $ beforeResultPhaseEnvironment plan NativeMergeBoundary
-          -- Merge: dependency module bindings first, target module last
-          let isTargetMod output =
-                moduleNameString (moduleName (moduleOutputModule output)) == targetModName
-          (targetOutput, depOutputs, capturedType, checkedBinderPins, resultTy) <-
-            case filter isTargetMod results of
-            (targetResult:_) ->
-              return
-                ( targetResult
-                , [output | output <- results
-                    , moduleOutputModule output /= moduleOutputModule targetResult]
-                , moduleOutputCapturedType targetResult
-                , moduleOutputCheckedBinderPins targetResult
-                , moduleOutputResultType targetResult
-                )
-            []      -> liftIO $ ioError $ userError $
-              pvLabel completedVariant ++ ": target module '" ++ targetModName
-              ++ "' not found among compiled modules: "
-              ++ show (map (moduleNameString . moduleName . moduleOutputModule) results)
-          moduleFacts <- liftIO (mapM observationFacts observations)
-          hscFinal0 <- getSession
-          hscFinal <- liftIO (includeTypedSession hscFinal0)
-          setSession hscFinal
-          let allBinds  = concatMap moduleOutputBinds depOutputs
-                ++ moduleOutputBinds targetOutput
-          targetEnvironment <- liftIO (readIORef targetEnvironmentRef) >>= maybe
-            (liftIO (ioError (userError (pvLabel completedVariant ++ ": target frontend environment is absent")))) pure
-          warnings <- liftIO (nub . reverse <$> readIORef warnRef)
-          injectedBaseline <- liftIO (phaseInjectedSessionInterfaces plan)
-          injectedTyped <- liftIO (readIORef typedSessionInterfacesRef)
-          let pipelineResult = PipelineResult
-                { ownedPrBinds  = allBinds
-                , ownedPrHscEnv = (finalResultEnvironment hscFinal) {hsc_logger = loweringLogger}
-                , ownedPrInjectedSessionInterfaces = injectedBaseline
-                , ownedPrProducedSessionInterfaces = injectedTyped
-                , ownedPrCanonicalInterfaceAdmissions = selectedCanonicalInterfaces
-                , ownedPrCapturedType = capturedType
-                , ownedPrCheckedBinderPins = checkedBinderPins
-                , ownedPrResultType   = resultTy
-                , ownedPrWarnings     = warnings
-                , ownedPrTargetRdrEnv = tcg_rdr_env targetEnvironment
-                , ownedPrTargetTcGblEnv = targetEnvironment
-                }
-          capturedSources <- liftIO (captureDependencySources sourceCaptureGraph)
-          dependencies <- liftIO (dependencyEvidenceFor hscFinal capturedSources freshGraph
-            (zip (map (ms_mod_name . observationSummary) observations) moduleFacts))
-          productInterfaces <- liftIO (readIORef productInterfacesRef)
-          finalizedModules <- liftIO (readIORef finalizedModulesRef)
-          logger <- liftIO (readLogger "tidepool.compiler.finalized")
-          when (loggerEnabled logger LogTrace) $ do
-            let ownerTraces = finalizedOwnerTraces freshGraph sourceCaptureGraph observations
-                  dependencies worldSources preparedModules
-            forM_ (Map.elems finalizedModules) $ \finalized -> liftIO $ do
-              let owner = mi_module (hm_iface (finalizedHomeModInfo finalized))
-                  key = (unitString (moduleUnit owner), moduleNameString (moduleName owner))
-                  (unit, name) = key
-                  facts = Map.findWithDefault emptyFinalizedOwnerTrace key ownerTraces
-              logTrace logger "finalized.owner"
-                [ ("owner", LogText (unit ++ ":" ++ name))
-                , ("fresh_graph", LogInteger (fromIntegral (finalizedOwnerFreshGraphCount facts)))
-                , ("source_capture_graph", LogInteger (fromIntegral (finalizedOwnerSourceCaptureCount facts)))
-                , ("fresh_paths", LogText (show (finalizedOwnerFreshPaths facts)))
-                , ("selected_world_source", LogBool (finalizedOwnerSelectedWorldSource facts))
-                , ("canonical_admission", LogBool (Map.member key selectedCanonicalInterfaces))
-                , ("validated_memo", LogBool (Map.member owner validatedMemo))
-                , ("observations", LogText (show (take 2 (finalizedOwnerObservations facts))))
-                , ("native_prepared", LogBool (finalizedOwnerNativePrepared facts))
-                , ("dependency_nodes", LogInteger (fromIntegral (finalizedOwnerDependencyNodes facts)))
-                , ("dependency_paths", LogText (show (finalizedOwnerDependencyPaths facts)))
-                , ("consumed_sources", LogInteger (fromIntegral (finalizedOwnerConsumedSources facts)))
-                ]
-          let packageRoots = Map.union
-                (Map.fromList [(ms_mod_name (observationSummary observation), moduleFactPackageImports facts)
-                  | (observation, facts) <- zip observations moduleFacts])
-                (Map.fromList [(ms_mod_name (loadedSummary loaded), moduleFactPackageImports (loadedFacts loaded))
-                  | loaded <- Map.elems loadedModules])
-          forM_ (Set.toAscList (Map.keysSet finalizedModules `Set.difference` Map.keysSet packageRoots)) $
-            liftIO . throwIO . MissingFinalizedFacts
-          pure (pipelineResult, preparedModules, dependencies, productInterfaces, finalizedModules, packageRoots)
+          measureGhc PipelineCompletion $ do
+            -- Merge: dependency module bindings first, target module last
+            let isTargetMod output =
+                  moduleNameString (moduleName (moduleOutputModule output)) == targetModName
+            (targetOutput, depOutputs, capturedType, checkedBinderPins, resultTy) <-
+              case filter isTargetMod results of
+              (targetResult:_) ->
+                return
+                  ( targetResult
+                  , [output | output <- results
+                      , moduleOutputModule output /= moduleOutputModule targetResult]
+                  , moduleOutputCapturedType targetResult
+                  , moduleOutputCheckedBinderPins targetResult
+                  , moduleOutputResultType targetResult
+                  )
+              []      -> liftIO $ ioError $ userError $
+                pvLabel completedVariant ++ ": target module '" ++ targetModName
+                ++ "' not found among compiled modules: "
+                ++ show (map (moduleNameString . moduleName . moduleOutputModule) results)
+            moduleFacts <- liftIO (mapM observationFacts observations)
+            hscFinal0 <- getSession
+            hscFinal <- liftIO (includeTypedSession hscFinal0)
+            setSession hscFinal
+            let allBinds  = concatMap moduleOutputBinds depOutputs
+                  ++ moduleOutputBinds targetOutput
+            targetEnvironment <- liftIO (readIORef targetEnvironmentRef) >>= maybe
+              (liftIO (ioError (userError (pvLabel completedVariant ++ ": target frontend environment is absent")))) pure
+            warnings <- liftIO (nub . reverse <$> readIORef warnRef)
+            injectedBaseline <- liftIO (phaseInjectedSessionInterfaces plan)
+            injectedTyped <- liftIO (readIORef typedSessionInterfacesRef)
+            let pipelineResult = PipelineResult
+                  { ownedPrBinds  = allBinds
+                  , ownedPrHscEnv = (finalResultEnvironment hscFinal) {hsc_logger = loweringLogger}
+                  , ownedPrInjectedSessionInterfaces = injectedBaseline
+                  , ownedPrProducedSessionInterfaces = injectedTyped
+                  , ownedPrCanonicalInterfaceAdmissions = selectedCanonicalInterfaces
+                  , ownedPrCapturedType = capturedType
+                  , ownedPrCheckedBinderPins = checkedBinderPins
+                  , ownedPrResultType   = resultTy
+                  , ownedPrWarnings     = warnings
+                  , ownedPrTargetRdrEnv = tcg_rdr_env targetEnvironment
+                  , ownedPrTargetTcGblEnv = targetEnvironment
+                  }
+            dependencies <- liftIO $ measureCompilerTimingPhase workTiming CompletionEvidence $ do
+              captured <- captureDependencySources sourceCaptureGraph
+              evidence <- dependencyEvidenceFor hscFinal captured freshGraph
+                (zip (map (ms_mod_name . observationSummary) observations) moduleFacts)
+              pure evidence
+            productInterfaces <- liftIO (readIORef productInterfacesRef)
+            finalizedModules <- liftIO (readIORef finalizedModulesRef)
+            logger <- liftIO (readLogger "tidepool.compiler.finalized")
+            when (loggerEnabled logger LogTrace) $ do
+              let ownerTraces = finalizedOwnerTraces freshGraph sourceCaptureGraph observations
+                    dependencies worldSources preparedModules
+              forM_ (Map.elems finalizedModules) $ \finalized -> liftIO $ do
+                let owner = mi_module (hm_iface (finalizedHomeModInfo finalized))
+                    key = (unitString (moduleUnit owner), moduleNameString (moduleName owner))
+                    (unit, name) = key
+                    facts = Map.findWithDefault emptyFinalizedOwnerTrace key ownerTraces
+                logTrace logger "finalized.owner"
+                  [ ("owner", LogText (unit ++ ":" ++ name))
+                  , ("fresh_graph", LogInteger (fromIntegral (finalizedOwnerFreshGraphCount facts)))
+                  , ("source_capture_graph", LogInteger (fromIntegral (finalizedOwnerSourceCaptureCount facts)))
+                  , ("fresh_paths", LogText (show (finalizedOwnerFreshPaths facts)))
+                  , ("selected_world_source", LogBool (finalizedOwnerSelectedWorldSource facts))
+                  , ("canonical_admission", LogBool (Map.member key selectedCanonicalInterfaces))
+                  , ("validated_memo", LogBool (Map.member owner validatedMemo))
+                  , ("observations", LogText (show (take 2 (finalizedOwnerObservations facts))))
+                  , ("native_prepared", LogBool (finalizedOwnerNativePrepared facts))
+                  , ("dependency_nodes", LogInteger (fromIntegral (finalizedOwnerDependencyNodes facts)))
+                  , ("dependency_paths", LogText (show (finalizedOwnerDependencyPaths facts)))
+                  , ("consumed_sources", LogInteger (fromIntegral (finalizedOwnerConsumedSources facts)))
+                  ]
+            let packageRoots = Map.union
+                  (Map.fromList [(ms_mod_name (observationSummary observation), moduleFactPackageImports facts)
+                    | (observation, facts) <- zip observations moduleFacts])
+                  (Map.fromList [(ms_mod_name (loadedSummary loaded), moduleFactPackageImports (loadedFacts loaded))
+                    | loaded <- Map.elems loadedModules])
+            forM_ (Set.toAscList (Map.keysSet finalizedModules `Set.difference` Map.keysSet packageRoots)) $
+              liftIO . throwIO . MissingFinalizedFacts
+            pure (pipelineResult, preparedModules, dependencies, productInterfaces, finalizedModules, packageRoots)
     let compileChecked :: Bool -> Ghc (CheckedEnvironmentResult, [(ModuleName, ModuleFacts)])
         compileChecked retainPublicTarget = do
           -- Restore the full graph after any target deferral so checking sees
@@ -8683,10 +8736,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           PreparedStg -> do
             (result, modules, dependencies, productInterfaces, finalizedModules, packageRoots) <- compileExecutable
             exactCompilation <- liftIO completeActualImports
-            capturedDependencies <- liftIO (preparedDependencies completedVariant dependencies exactCompilation)
+            capturedDependencies <- liftIO $ measureCompilerTimingPhase workTiming CompletionEvidence
+              (preparedDependencies completedVariant dependencies exactCompilation)
             acquiredCanonicalOriginals <- liftIO (readIORef acquiredCanonicalOriginalsRef)
             nativeInputs <- liftIO (readIORef nativeInputBasisRef) >>= maybe
               (liftIO (fail "prepared completion has no issued native input basis")) pure
+            phaseWork <- liftIO (readIORef phaseWorkRef)
             pure PreparedPipelineResult
               { ownedPprPipelineResult = result
               , ownedPprModules = modules
@@ -8697,19 +8752,23 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               , ownedPprNativeInputBasis = nativeInputs
               , ownedPprCandidateAdmissions = []
               , ownedPprReuseContext = reuseContext
+              , ownedPprPhasePreparationWork = phaseWork
               , ownedPprCanonicalOriginalInputs = canonicalOriginalInputs
               , ownedPprAcquiredCanonicalOriginals = acquiredCanonicalOriginals
               }
           PreparedProducts _ -> do
             (result, modules, dependencies, productInterfaces, finalizedModules, packageRoots) <- compileExecutable
-            valid <- liftIO $ revalidateAcceptedCandidates (ownedPrHscEnv result) (Map.elems acceptedCandidates)
+            valid <- liftIO $ measureCompilerTimingPhase workTiming CompletionAdmission $
+              revalidateAcceptedCandidates (ownedPrHscEnv result) (Map.elems acceptedCandidates)
             when (not valid) $ liftIO $ ioError $ userError
               "accepted module candidate changed before artifact publication"
             exactCompilation <- liftIO completeActualImports
-            capturedDependencies <- liftIO (preparedDependencies completedVariant dependencies exactCompilation)
+            capturedDependencies <- liftIO $ measureCompilerTimingPhase workTiming CompletionEvidence
+              (preparedDependencies completedVariant dependencies exactCompilation)
             acquiredCanonicalOriginals <- liftIO (readIORef acquiredCanonicalOriginalsRef)
             nativeInputs <- liftIO (readIORef nativeInputBasisRef) >>= maybe
               (liftIO (fail "prepared completion has no issued native input basis")) pure
+            phaseWork <- liftIO (readIORef phaseWorkRef)
             pure PreparedPipelineResult
               { ownedPprPipelineResult = result
               , ownedPprModules = modules
@@ -8720,6 +8779,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               , ownedPprNativeInputBasis = nativeInputs
               , ownedPprCandidateAdmissions = Map.elems acceptedCandidates
               , ownedPprReuseContext = reuseContext
+              , ownedPprPhasePreparationWork = phaseWork
               , ownedPprCanonicalOriginalInputs = canonicalOriginalInputs
               , ownedPprAcquiredCanonicalOriginals = acquiredCanonicalOriginals
               }
@@ -8755,7 +8815,13 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         PrepareStg -> pure ()
         CheckOnly -> emitCheckOnlyReuseApplicability timing reuseContext
     getSession >>= liftIO . recordCompilerInterpreter interpreterState selectedExecutables
-    pure result
+    liftIO $ do
+      work <- readIORef phaseWorkRef
+      countCompilerWork workTiming PassiveCandidates (fromIntegral (passiveCandidateObservations work))
+      countCompilerWork workTiming PassiveCanonicals (fromIntegral (passiveCanonicalObservations work))
+      countCompilerWork workTiming CheckedPhasePreparations (fromIntegral (checkedPhasePreparations work))
+      countCompilerWork workTiming MakePhasePreparations (fromIntegral (makePhasePreparations work))
+    pure result) session
 
 compilePurposeLabel :: CompilePurpose -> String
 compilePurposeLabel purpose = case purpose of
@@ -10291,7 +10357,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                           commitHeldWorldDependencies pending world
                     _ -> throwIO WorldCellUnavailable
                 runOperation :: forall result. Ghc result -> IO result
-                runOperation operation = runGuarded $ do
+                runOperation operation = withCompilerTiming ExactInterfaceOperation $ \operationTiming -> runGuarded $ do
                   requestIdentity <- newTimingRequestIdentity
                   writeIORef operationIdentity requestIdentity
                   writeIORef operationPurpose "helper"
@@ -10300,13 +10366,15 @@ withResidentCompilerScopes baseIncludes useRequests = do
                   writeIORef interpreterAttempt InterpreterMutationPending
                   bracket
                     (reflectGhc getSession session)
-                    (\original -> reflectGhc (setSession original) session)
+                    (\original -> measureCompilerTimingPhase operationTiming ScopeRelease
+                      (reflectGhc (setSession original) session))
                     (\_original -> do
-                      retainedUniverse <- readIORef universe
-                      current <- readIORef active
-                      borrowed <- forkExactContextWithPackageFacts (universePackageFinder retainedUniverse)
-                        (maybe (universeBootEnvironment retainedUniverse) activeEnvironment current)
-                      result <- reflectGhc (setSession (borrowed
+                      borrowed <- measureCompilerTimingPhase operationTiming DeclarationSetup $ do
+                        retainedUniverse <- readIORef universe
+                        current <- readIORef active
+                        forkExactContextWithPackageFacts (universePackageFinder retainedUniverse)
+                          (maybe (universeBootEnvironment retainedUniverse) activeEnvironment current)
+                      result <- measureCompilerTimingPhase operationTiming DeclarationBody $ reflectGhc (setSession (borrowed
                         {hsc_hooks=hsc_hooks baseEnv,hsc_logger=hsc_logger baseEnv}) >> operation) session
                       -- Package cells are shared by the fixed boot owner. The
                       -- helper's HOME table, graph and Finder stay private.

@@ -1,7 +1,7 @@
 module SourceBootCases where
 
 import Tidepool.StageNativeInventory (NativeInventoryError(..), TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings)
-import Tidepool.GhcPipeline (pprNativeInputBasis)
+import Tidepool.GhcPipeline (PhasePreparationWork(..), pprPhasePreparationWork, pprNativeInputBasis)
 import Tidepool.RequestCompletion (finishCompletion)
 import Tidepool.CompilerRequest
   ( BoundCompilerRequest, withBoundCompilerRequest, boundRequestExactScope, withBoundExactInterfaceTransaction
@@ -345,6 +345,10 @@ sourceBootReuseAt work = do
       , "NativeScopeBase", "NativeScopeOwner", "SourceBootCapture"]
       && null (pprAcceptedCandidates cold)) $
     fail "cold SOURCE graph omitted original defining products"
+  let coldWork = pprPhasePreparationWork cold
+  unless (passiveCandidateObservations coldWork == 0 && passiveCanonicalObservations coldWork == 0
+      && checkedPhasePreparations coldWork > 0 && makePhasePreparations coldWork > 0)
+    (fail ("cold SOURCE control lost its actual frontend preparation: " ++ show coldWork))
   unless (dependencyCacheSafe (preparedFreshDependencies cold)
       && dependencySelectionComplete (preparedFreshDependencies cold)) $
     fail "cold SOURCE graph lacks final source/package evidence"
@@ -377,8 +381,13 @@ sourceBootReuseAt work = do
     (work </> "CacheEven.hs") [work]
   requireRefused "SCC containing the fresh target" partial
   withResidentPipelineSelected [work] $ \compile -> do
-    first <- compile (PreparedProducts (Just (manifest work))) Set.empty GeneralCompile
-      Nothing (work </> "CacheEntry.hs") [] Nothing
+    first <- bracket
+      ((,) <$> lookupEnv "TIDEPOOL_TIMING" <*> lookupEnv "TIDEPOOL_TIMING_SUMMARY")
+      (\(detail,summary) -> maybe (unsetEnv "TIDEPOOL_TIMING") (setEnv "TIDEPOOL_TIMING") detail
+        >> maybe (unsetEnv "TIDEPOOL_TIMING_SUMMARY") (setEnv "TIDEPOOL_TIMING_SUMMARY") summary)
+      (\_ -> unsetEnv "TIDEPOOL_TIMING" >> unsetEnv "TIDEPOOL_TIMING_SUMMARY" >>
+        compile (PreparedProducts (Just (manifest work))) Set.empty GeneralCompile
+          Nothing (work </> "CacheEntry.hs") [] Nothing)
     requireReused "first resident request" first
     second <- compile (PreparedProducts (Just (manifest work))) Set.empty GeneralCompile
       Nothing (work </> "CacheEntry.hs") [] Nothing
@@ -6860,6 +6869,11 @@ packageInputs = withScratch $ \work -> do
       fail "demanded candidate was ignored or replayed through its source/native frontend"
     certified <- compile (PreparedProducts (Just (manifest work))) Set.empty CertifyHomeProductsCompile Nothing
       (work </> "OptionalRoot.hs") [] Nothing
+    let certifiedWork = pprPhasePreparationWork certified
+    unless (passiveCandidateObservations certifiedWork == 1
+        && passivePhasePreparations certifiedWork == 0
+        && checkedPhasePreparations certifiedWork > 0)
+      (fail ("all-module preparation replayed a passive candidate hook: " ++ show certifiedWork))
     unless (map candidateModule (pprAcceptedCandidates certified) == ["OptionalAnchor"]
         && Set.fromList (preparedNames certified) == Set.fromList ["OptionalSupport", "OptionalRoot"]) $
       fail "explicit certification failed to prepare the complete fresh source cohort"
@@ -7990,14 +8004,19 @@ reuseFresh work = runPipelineSelected (PreparedProducts (Just (manifest work)))
   (work </> "CacheEntry.hs") [work]
 
 requireReused :: String -> PreparedPipelineResult -> IO ()
-requireReused label result = unless
-  (Set.fromList (map candidateModule (pprAcceptedCandidates result))
+requireReused label result = do
+  let work = pprPhasePreparationWork result
+  unless (passiveCandidateObservations work == 2 && passivePhasePreparations work == 0
+      && checkedPhasePreparations work > 0)
+    (fail (label ++ " replayed passive candidate phase preparation: " ++ show work))
+  unless
+   (Set.fromList (map candidateModule (pprAcceptedCandidates result))
       == Set.fromList ["CacheEven", "CacheOdd"]
     && all (`notElem` preparedNames result) ["CacheEven", "CacheOdd"]
     && "CacheEntry" `elem` preparedNames result
     && dependencyCacheSafe (preparedFreshDependencies result)
     && dependencySelectionComplete (preparedFreshDependencies result)) $
-  fail (label ++ " did not reuse exact SOURCE SCC: accepted="
+   fail (label ++ " did not reuse exact SOURCE SCC: accepted="
     ++ show (map candidateModule (pprAcceptedCandidates result))
     ++ " prepared=" ++ show (preparedNames result))
 

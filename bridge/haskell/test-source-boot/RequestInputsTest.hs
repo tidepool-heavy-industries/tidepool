@@ -2,9 +2,9 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
-import Tidepool.GhcPipeline (pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
+import Tidepool.GhcPipeline (PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
@@ -23,7 +23,7 @@ import qualified Crypto.Hash as Crypto
 import Numeric (readHex)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Internal as BSI
-import Data.IORef (IORef, newIORef, modifyIORef', readIORef, writeIORef)
+import Data.IORef (IORef, newIORef, modifyIORef', atomicModifyIORef', readIORef, writeIORef)
 import Data.Bits (xor)
 import Data.List (sort, sortOn, isInfixOf, isPrefixOf, isSuffixOf, nub, permutations, stripPrefix, tails)
 import Data.Maybe (isNothing, isJust)
@@ -43,7 +43,7 @@ import Foreign.C.Types (CInt(..), CUInt(..))
 import System.Posix.Types (Fd(..))
 import System.Posix.IO (fdToHandle, closeFd, createPipe)
 import System.Posix.Process (getProcessID)
-import System.Process (CreateProcess(..), StdStream(CreatePipe), callProcess, proc, waitForProcess, withCreateProcess)
+import System.Process (readProcessWithExitCode, CreateProcess(..), StdStream(CreatePipe), callProcess, proc, waitForProcess, withCreateProcess)
 import System.Exit (ExitCode(ExitSuccess))
 import GHC.Conc (ThreadStatus(..), threadStatus)
 import GHC.IO.Buffer (Buffer(..), CharBuffer, readCharBuf)
@@ -140,7 +140,7 @@ import Tidepool.ExactScope
   , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, ExactInterfaceEvidence(..), canonicalOrigin, isSourceOriginal, hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, verifiedWorldDeclarationTypeInputs, WorldInputsFailure(..), WorldInputsFailureCause(..) )
 import Tidepool.FatIface (readPackageInterface)
 import Tidepool.CompilerRequest (withBoundCompilerRequest, runBoundWorldQuery, runBoundWorldCellPlan, boundWorldCellPreparation
-  , prepareWorldCell, commitPreparedWorldDependencies
+  , prepareWorldCell, commitPreparedWorldDependencies, preparedCompilationPhasePreparationWork
   , preparedCompilationWorldInputs)
 import Tidepool.WorkerDiagnostics (sourceFailureDiagnostics)
 import Tidepool.ExtractRequest
@@ -195,7 +195,7 @@ import Tidepool.NativeOriginalCensus
   , nativeCensusCanonicalCertificate )
 import Tidepool.Test.CandidateCodec (CandidateCodecCase(..), writeCandidateCodecFixture)
 import Tidepool.Test.FixturePacket (PacketProducer(..), completedPacketOutput, newPacketDirectory, runPacketProducer, issueCodecFixturePacket)
-import Tidepool.Timing (readSummaryTimingEnabled, withValidationTiming, TaskAttempt(..), newTimingRequestIdentity)
+import Tidepool.Timing (CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..), withCompilerTiming, measureCompilerTimingPhase, countCompilerWork, readSummaryTimingEnabled, withValidationTiming, TaskAttempt(..), newTimingRequestIdentity)
 import Tidepool.CompilerExecution (compilerExecutionGrant, withCompilerExecutor, runCompilerTasksWithAttempt)
 import Tidepool.CompilerProducts (prepareCompilerProjectionContext, prepareOriginalProductsWithCacheAndReuse, retainTypeInterfaceCaptures
   , newPreparedOriginalInterfaceArtifactsWithPrior, writeCertifiedSegmentProducts, withStagedOriginalBindings, StagedProductFailure(..)
@@ -3816,11 +3816,23 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
     producer <- rawWorldHex (scopeProducerSha256 scope)
     profile <- rawWorldHex rootedProfileIdentity
     let bridgeSource = BS8.unlines
-          ["module FreshCanonicalBridge where", "import qualified CanonicalPartialConsumer"
-          ,"bridge :: Int -> Int", "bridge 7 = CanonicalPartialConsumer.usePartial 7 + field Empty + missing (0 :: Int) + authored 2"
+          ["{-# LANGUAGE TypeFamilies #-}","module FreshCanonicalBridge where"
+          ,"import qualified CanonicalPartialConsumer", "import qualified CanonicalPartial"
+          ,"semantic :: Int"
+          ,"semantic = CanonicalPartial.canonicalMethod (CanonicalPartial.familyValue :: CanonicalPartial.CanonicalFamily Int)"
+          ,"bridge :: Int -> Int", "bridge 7 = CanonicalPartialConsumer.usePartial 7 + field Empty + missing (0 :: Int) + authored 2 + semantic"
           ,"data Record = Record { field :: Int } | Empty"
           ,"class Missing a where missing :: a -> Int", "instance Missing Int"
           ,"{-# LINE 91 \"Authored.hs\" #-}","{-# NOINLINE authored #-}","authored :: Int -> Int", "authored 2 = 3"]
+    -- Ordinary GHC independently checks the fresh class/family/value importer.
+    -- The held-World path below must compile it against retained canonical Names.
+    BS.writeFile (rootA </> "FreshCanonicalBridge.hs") bridgeSource
+    createDirectoryIfMissing True (work </> "oracle")
+    (oracleExit,oracleValue,oracleErrors) <- readProcessWithExitCode "ghc"
+      ["-v0","-ignore-dot-ghci","-outputdir",work </> "oracle","-i" ++ rootA
+      ,rootA </> "FreshCanonicalBridge.hs","-e","FreshCanonicalBridge.semantic"] ""
+    unless (oracleExit == ExitSuccess && words oracleValue == ["42"])
+      (fail ("fresh canonical importer GHC oracle failed: " ++ oracleValue ++ oracleErrors))
     (packetPath,_) <- writeWorldCellAdmissionPacketWithSources handles rootB producer profile contextParcel
       (("FreshCanonicalBridge.hs",bridgeSource):sources)
     owner <- newExactInputOwner
@@ -4014,6 +4026,12 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           Left refusal -> pure (Left refusal)
           Right completed -> do
             unless (length completed == length slots) (fail "canonical World fixture lost its ordered stages")
+            let work = map preparedCompilationPhasePreparationWork completed
+            unless (sum (map passiveCanonicalObservations work) > 0
+                && all ((== 0) . passivePhasePreparations) work
+                && sum (map checkedPhasePreparations work) > 0
+                && sum (map makePhasePreparations work) > 0)
+              (fail ("passive canonical observations entered frontend preparation or fresh work vanished: " ++ show work))
             when sequential $ do
               mapM_ (createDirectoryIfMissing True . (directory </>)) ["first-facts","second-facts"]
               first <- readCertificateCodecFacts (directory </> "first-facts")
@@ -5479,6 +5497,62 @@ rawWorldHex _ = fail "world producer has an odd SHA length"
 -- libdir. The preparation test bootstraps that same profile through the
 -- resident compiler service rather than fabricating boot metadata.
 
+
+compilerTimingControl :: IO ()
+compilerTimingControl = bracket
+  ((,) <$> lookupEnv "TIDEPOOL_TIMING_SUMMARY" <*> lookupEnv "TIDEPOOL_TIMING")
+  (\(summary,detail) -> maybe (unsetEnv "TIDEPOOL_TIMING_SUMMARY") (setEnv "TIDEPOOL_TIMING_SUMMARY") summary
+    >> maybe (unsetEnv "TIDEPOOL_TIMING") (setEnv "TIDEPOOL_TIMING") detail) $ \_ -> do
+  setEnv "TIDEPOOL_TIMING_SUMMARY" "1"
+  unsetEnv "TIDEPOOL_TIMING"
+  let primary = InterfaceInputMissing ("main","CompilerTimingPrimary")
+      measured action = withCompilerTiming WorldStage $ \work -> do
+        countCompilerWork work PassiveCandidates 7
+        measureCompilerTimingPhase work Projection $
+          measureCompilerTimingPhase work NativeCallbackWait action
+      cases :: [(IO (Either String ()), Either InterfaceInputFailure (Either String ()))]
+      cases = [(pure (Right ()),Right (Right ()))
+              ,(pure (Left "controlled refusal"),Right (Left "controlled refusal"))
+              ,(throwIO primary,Left primary)]
+  forM_ cases $ \(action,expected) -> do
+    (actual,rows) <- captureDiagnostics (try (measured action))
+    unless (actual == expected && length [() | line <- lines rows
+        , "tidepool-compiler-summary " `isPrefixOf` line] == 1
+        && "\"PassiveCandidates\":7" `isInfixOf` rows
+        && "\"NativeCallbackWait\":{\"calls\":1" `isInfixOf` rows
+        && "\"phases_inclusive\":true" `isInfixOf` rows
+        && not ("tidepool-timing-detail " `isInfixOf` rows))
+      (fail "aggregate compiler timing changed the typed outcome or lost its bounded summary")
+    fired <- newIORef False
+    (faulted,_) <- captureDiagnostics $ try $
+      withDiagnosticWriteFault "tidepool-compiler-summary " fired
+        (ioError (userError "optional compiler summary write failed")) (measured action)
+    reached <- readIORef fired
+    unless (faulted == expected && reached)
+      (fail "optional compiler summary failure replaced the action outcome")
+  entered <- newIORef (0 :: Int)
+  _ <- captureDiagnostics $ withCompilerTiming WorldStage $ \work ->
+    measureCompilerTimingPhase work Projection $ do
+      atomicModifyIORef' entered (\count -> (count+1, ()))
+      pure (error "measurement forced a lazy compiler product" :: ())
+  entries <- readIORef entered
+  unless (entries == 1) (fail "compiler measurement replayed its action")
+  (_,concurrentRows) <- captureDiagnostics $ withCompilerTiming WorldStage $ \work -> do
+    completions <- forM [1..32 :: Int] $ \_ -> do
+      done <- newEmptyMVar
+      _ <- forkFinally (measureCompilerTimingPhase work PhasePreparation (pure ())) (putMVar done)
+      pure done
+    mapM_ (takeMVar >=> either throwIO pure) completions
+  unless ("\"PhasePreparation\":{\"calls\":32" `isInfixOf` concurrentRows)
+    (fail "concurrent compiler phase accumulation lost a completed action")
+  (cancelled,rows) <- captureDiagnostics
+    (try (measured (throwIO ThreadKilled)) :: IO (Either AsyncException (Either String ())))
+  unless (cancelled == Left ThreadKilled && null rows)
+    (fail "compiler measurement swallowed cancellation or performed optional cancellation work")
+  unsetEnv "TIDEPOOL_TIMING_SUMMARY"
+  (disabled,disabledRows) <- captureDiagnostics (measured (pure (Right () :: Either String ())))
+  unless (disabled == Right () && null disabledRows)
+    (fail "disabled compiler timing emitted diagnostics or changed its action")
 
 validationTimingControl :: IO ()
 validationTimingControl = do

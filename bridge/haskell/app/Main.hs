@@ -10,6 +10,7 @@ import Codec.CBOR.Encoding ( encodeBytes, encodeListLen, encodeString, encodeWor
 import Codec.CBOR.Write (toStrictByteString)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import Control.DeepSeq (force)
 import Control.Exception
   ( evaluate, try, throwIO, mask, SomeException, IOException )
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -18,7 +19,7 @@ import qualified Data.List.NonEmpty as NE
 import Data.Maybe (fromMaybe, mapMaybe, isJust, isNothing)
 import Control.Monad ( forM, forM_, when, unless, void)
 import System.Exit (ExitCode(..), exitWith)
-import System.IO (hPutStrLn, stderr, stdin, stdout, hSetBinaryMode, hSetEncoding, utf8, IOMode(ReadMode), withBinaryFile)
+import System.IO (hPutStrLn, stderr, stdin, stdout, hSetBinaryMode, hSetEncoding, utf8, IOMode(ReadMode, WriteMode), withFile, hPutStr, withBinaryFile)
 
 import GHC.Driver.Session (DynFlags)
 import qualified Data.Text as T
@@ -80,7 +81,7 @@ import Tidepool.SessionArtifacts
   ( parseValModule, emitHostBindingInterface
   )
 import Tidepool.CborEncode (encodeTurnOut, encodeCellOut, encodeBoundBinder)
-import Tidepool.Timing (readTimingEnabled, timePhase)
+import Tidepool.Timing (CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..), withCompilerTiming, measureCompilerTimingPhase, countCompilerWork, readTimingEnabled, timePhase)
 import Tidepool.TurnSource
   ( extractModuleName, generatedScaffoldModuleName, renameScaffoldModuleHeader
   , captureCompilerDefaultRecipe, literalImportRendering
@@ -279,36 +280,48 @@ runSourceCheckMode bound path = do
   either throwIO pure checked
 
 runDeclarationOperation :: BoundCompilerRequest -> FilePath -> FilePath -> IO [Diag]
-runDeclarationOperation bound manifest out = do
+runDeclarationOperation bound manifest out = withCompilerTiming DeclarationOperation $ \workTiming -> do
+  let writeRendered :: (a -> String) -> IO a -> IO ()
+      writeRendered render action = do
+        outcome <- measureCompilerTimingPhase workTiming DeclarationBody action
+        -- writeFile already consumes this complete receipt inside the bound
+        -- transaction. Force its characters here to attribute encoding only.
+        measureCompilerTimingPhase workTiming OutputMaterialization $ withFile out WriteMode $ \output -> do
+          receipt <- measureCompilerTimingPhase workTiming OutputEncoding (evaluate (force (render outcome)))
+          measureCompilerTimingPhase workTiming OutputWrite (hPutStr output receipt)
   result <- trySynchronous $ do
-    operation <- readDeclarationOperation manifest
+    operation <- measureCompilerTimingPhase workTiming DeclarationSetup (readDeclarationOperation manifest)
     withBoundExactInterfaceTransaction bound $ \operations ->
       case operation of
-        InspectInventory artifacts -> renderDeclarationInventoryOutcome
-          <$> inspectDeclarationArtifacts operations artifacts >>= writeFile out
-        ValidateJoin input -> renderDeclarationJoinOutcome
-          <$> validateDeclarationJoin operations input >>= writeFile out
+        InspectInventory artifacts -> writeRendered renderDeclarationInventoryOutcome
+          (inspectDeclarationArtifacts operations artifacts)
+        ValidateJoin input -> writeRendered renderDeclarationJoinOutcome
+          (validateDeclarationJoin operations input)
         EmitHostBindingInterface input -> do
           scope <- maybe (fail "host interface requires a bound exact scope") pure
             (boundRequestExactScope bound)
-          (binder, issuedPurpose) <- emitHostBindingInterface operations scope input
+          (binder, issuedPurpose) <- measureCompilerTimingPhase workTiming DeclarationBody
+            (emitHostBindingInterface operations scope input)
           let generation = hostInterfaceGeneration input
               owner = SessionModule ValMod (Generation generation)
           interface <- BS.readFile (sessionHiPath (hostInterfaceRoot input) owner)
           packages <- BS.readFile (sessionHiPath (hostInterfaceRoot input) owner ++ ".packages")
           requirements <- BS.readFile (sessionHiPath (hostInterfaceRoot input) owner ++ ".requirements")
-          BS.writeFile out (toStrictByteString $
-            encodeListLen 12 <> encodeString "TPHOSTBINDINGINTERFACERECEIPT" <> encodeString "2"
-            <> encodeString (T.pack (shaHex (encodeHostBindingInterface input)))
-            <> encodeString (T.pack (hostInterfaceProducer input))
-            <> encodeString (T.pack (hostInterfaceAdmission input))
-            <> encodeWord64 generation <> encodeBoundBinder binder
-            <> encodeString (T.pack (shaHex interface))
-            <> encodeString (T.pack (shaHex (toStrictByteString
-              (encodeCheckedSignature (hostInterfaceSignature input)))))
-            <> encodeString (T.pack (shaHex packages))
-            <> encodeString (T.pack (shaHex requirements))
-            <> encodeBindingInterfacePurpose issuedPurpose)
+          measureCompilerTimingPhase workTiming OutputMaterialization $ withBinaryFile out WriteMode $ \output -> do
+            receipt <- measureCompilerTimingPhase workTiming OutputEncoding $ evaluate (toStrictByteString $
+              encodeListLen 12 <> encodeString "TPHOSTBINDINGINTERFACERECEIPT" <> encodeString "2"
+              <> encodeString (T.pack (shaHex (encodeHostBindingInterface input)))
+              <> encodeString (T.pack (hostInterfaceProducer input))
+              <> encodeString (T.pack (hostInterfaceAdmission input))
+              <> encodeWord64 generation <> encodeBoundBinder binder
+              <> encodeString (T.pack (shaHex interface))
+              <> encodeString (T.pack (shaHex (toStrictByteString
+                (encodeCheckedSignature (hostInterfaceSignature input)))))
+              <> encodeString (T.pack (shaHex packages))
+              <> encodeString (T.pack (shaHex requirements))
+              <> encodeBindingInterfacePurpose issuedPurpose)
+            countCompilerWork workTiming EncodedBytes (fromIntegral (BS.length receipt))
+            measureCompilerTimingPhase workTiming OutputWrite (BS.hPut output receipt)
   either throwIO (const (pure [])) result
 
 runInspectionMode :: BoundCompilerRequest -> InspectionPayload -> IO [Diag]
