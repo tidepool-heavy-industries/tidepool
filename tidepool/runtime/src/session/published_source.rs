@@ -9,8 +9,8 @@ use tidepool_toolchain::declaration_join::ExactDeclarationContext;
 use super::admission::RuntimeAdmissionOwner;
 use super::{PersistentSession, PublicVisibilitySnapshot, SessionError, SessionTransitionReason};
 
-/// A composed original selection awaiting the same installation's settlement.
-/// Dropping this token changes neither the public compiler view nor its epoch.
+/// A source proposal bound to the exact current visibility. Dropping it changes
+/// neither the public compiler view nor its epoch.
 pub struct PendingPublishedSourceOriginals {
     owner: Arc<RuntimeAdmissionOwner>,
     owner_epoch: u64,
@@ -23,8 +23,8 @@ pub struct PendingPublishedSourceOriginals {
 static_assertions::assert_not_impl_any!(PendingPublishedSourceOriginals: Clone, Copy);
 
 impl PersistentSession {
-    /// Compose before executing an installer. Only an authenticated original
-    /// selection can enter this public namespace; conflicting owners refuse.
+    /// Compose against the current publication baseline. Only authenticated
+    /// original selections enter this namespace; conflicting owners refuse.
     pub fn stage_published_source_originals_in(
         &mut self,
         scope: ScopeId,
