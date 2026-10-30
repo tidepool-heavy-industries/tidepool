@@ -748,7 +748,9 @@
             "isolation": "delegated",
             "members": {
               "exact": [],
-              "exclude_exact": [],
+              "exclude_exact": [
+                "recovery::tests::observed_read_leaves_a_live_journal_and_its_torn_tail_untouched"
+              ],
               "exclude_modules": [
                 "resident_actor::commands::render::tests"
               ],
@@ -803,7 +805,9 @@
             "env": {},
             "isolation": "process",
             "members": {
-              "exact": [],
+              "exact": [
+                "recovery::tests::observed_read_leaves_a_live_journal_and_its_torn_tail_untouched"
+              ],
               "exclude_exact": [],
               "exclude_modules": [],
               "modules": [

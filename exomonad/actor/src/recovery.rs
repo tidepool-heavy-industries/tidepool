@@ -860,7 +860,9 @@ impl ActorRecoveryJournal {
     }
     /// Observe retained history without allowing its absence to mean empty history.
     /// This opens once and never claims a writer or repairs the file.
-    pub fn read_observed_required(path: &std::path::Path) -> std::io::Result<Vec<DurableActorRecord>> {
+    pub fn read_observed_required(
+        path: &std::path::Path,
+    ) -> std::io::Result<Vec<DurableActorRecord>> {
         let (rows, _torn) = tidepool_repr::jsonl::read_tail_required(
             path,
             |line| parse_row(line).map_err(|error| error.to_string()),
@@ -2757,7 +2759,9 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(
-            ActorRecoveryJournal::read_observed_required(&missing).unwrap_err().kind(),
+            ActorRecoveryJournal::read_observed_required(&missing)
+                .unwrap_err()
+                .kind(),
             std::io::ErrorKind::NotFound,
         );
         let required = ActorRecoveryJournal::read_observed_required(&path).unwrap();
