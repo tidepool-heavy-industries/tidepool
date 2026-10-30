@@ -1445,6 +1445,10 @@ async fn resident_await_watch_case(case: WatchCase) {
     let effects = tidepool_mcp::ensure_effects_module(&declarations).expect("actor effects");
     let mut include = effects.include_paths().to_vec();
     include.push(eval_harness::prelude_path());
+    let source_layers = primary.then(|| NotebookSourceOwner::capture(&include, Default::default()));
+    if let Some(layers) = &source_layers {
+        include = layers.snapshot.paths.clone();
+    }
     let preamble = tidepool_mcp::build_preamble(&declarations, false);
     let preamble = if direct_binding_cell {
         let preamble = insert_preamble_imports(&preamble, "Tidepool.Agent.Contract");
@@ -1529,7 +1533,7 @@ async fn resident_await_watch_case(case: WatchCase) {
                 exomonad_tool::ToolEffectKey::Actor(exomonad_actor::ActorEffectKey::Sleep),
             ]);
     }
-    let (forest, mut deployments) = ResidentForest::new(
+    let (mut forest, mut deployments) = ResidentForest::new(
         source,
         session,
         machine,
@@ -1538,6 +1542,9 @@ async fn resident_await_watch_case(case: WatchCase) {
     )
     .await
     .expect("start resident forest");
+    if let Some(layers) = source_layers {
+        forest.set_source_layers(layers);
+    }
     let (actor, task, policy): (
         _,
         _,
