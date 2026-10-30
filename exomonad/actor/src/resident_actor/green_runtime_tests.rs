@@ -158,6 +158,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new(case: u64, scenario: Scenario) -> Self {
+        if std::env::var_os("RUST_LOG").is_some() {
+            let _ = tracing_subscriber::fmt()
+                .json()
+                .with_ansi(false)
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .try_init();
+        }
         eval_harness::require_extract();
         let mut declarations = vec![tidepool_mcp::console_decl(), tidepool_mcp::askuser_decl()];
         let mut effect_keys = vec![
@@ -386,10 +393,16 @@ async fn compiled_green_parent_cancellation_releases_both_pending_native_forms()
             .map_or(true, |reply| reply.status != WorkbenchRunStatus::Committed),
         "{result:?}"
     );
-    assert!(matches!(
-        control.cancellation_outcome(control.execution_id(actor.identity()), result),
-        crate::WorkbenchCancellationOutcome::Cancelled { .. }
-    ));
+    eprintln!("parent cancellation reply: {result:?}");
+    let outcome = control.cancellation_outcome(control.execution_id(actor.identity()), result);
+    assert!(
+        matches!(
+            outcome,
+            crate::WorkbenchCancellationOutcome::Cancelled { .. }
+        ),
+        "parent cancellation outcome: {outcome:?}; control: {control:?}; host: {:?}",
+        fixture.host.state.lock()
+    );
     assert!(fixture.host.state.lock().committed.is_empty());
     assert_eq!(
         fixture.host.state.lock().closed,

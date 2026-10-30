@@ -206,6 +206,7 @@ impl std::fmt::Debug for WorkbenchExecutionControl {
                 &self.phase.load(std::sync::atomic::Ordering::Acquire),
             )
             .field("settled", &self.terminal_reply().is_some())
+            .field("cell_terminal", &*self.cell_terminal.lock())
             .finish_non_exhaustive()
     }
 }

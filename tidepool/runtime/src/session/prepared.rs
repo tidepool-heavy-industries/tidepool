@@ -754,6 +754,23 @@ enum NativeProgramCode {
     },
 }
 
+impl std::fmt::Debug for NativeProgramCode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dependency { code } => formatter
+                .debug_struct("Dependency")
+                .field("code", &code.code().id())
+                .field("member", &code.code().member())
+                .finish(),
+            Self::Invocation { _target: target } => formatter
+                .debug_struct("Invocation")
+                .field("closure", target.closure().identity())
+                .field("entry", &target.entry())
+                .finish(),
+        }
+    }
+}
+
 struct ProgramFacts {
     native_sources: NativeSourceCustody,
     code_owner: Option<NativeProgramCode>,
@@ -3022,7 +3039,24 @@ impl PreparedEngine {
                     planned.push((host_id, row));
                     continue;
                 };
-            if !constructor_replies_equivalent(owner_facts, owner_reply, facts, reply)? {
+            let equivalent =
+                constructor_replies_equivalent(owner_facts, owner_reply, facts, reply)?;
+            if !equivalent || owner_facts.json_layout() != facts.json_layout() {
+                tracing::debug!(
+                    target: "tidepool_runtime::reply_evidence",
+                    constructor = ?host_id,
+                    existing_owner = ?owner,
+                    existing_native = ?owner_facts.code_owner,
+                    existing_reply = ?owner_reply,
+                    existing_json = ?owner_facts.json_layout(),
+                    incoming_native = ?facts.code_owner,
+                    incoming_reply = ?reply,
+                    incoming_json = ?facts.json_layout(),
+                    equivalent,
+                    "canonical constructor reply compared"
+                );
+            }
+            if !equivalent {
                 return Err(match owner {
                     Some(owner) => PreparedRuntimeError::ConstructorReplyConflict {
                         constructor: host_id,
@@ -3108,12 +3142,30 @@ impl PreparedEngine {
             let mut accepted_verbs = Vec::new();
             for (host_id, row) in plan.constructor_replies.drain(..) {
                 if let Some(&(prior_group, prior_row)) = verbs.get(&host_id) {
-                    if !constructor_replies_equivalent(
+                    let equivalent = constructor_replies_equivalent(
                         &facts[prior_group],
                         facts[prior_group].constructor_replies[prior_row].1,
                         group_facts,
                         group_facts.constructor_replies[row].1,
-                    )? {
+                    )?;
+                    if !equivalent || facts[prior_group].json_layout() != group_facts.json_layout()
+                    {
+                        tracing::debug!(
+                            target: "tidepool_runtime::reply_evidence",
+                            constructor = ?host_id,
+                            existing_batch_group = prior_group,
+                            existing_native = ?facts[prior_group].code_owner,
+                            existing_reply = ?facts[prior_group].constructor_replies[prior_row].1,
+                            existing_json = ?facts[prior_group].json_layout(),
+                            incoming_batch_group = group,
+                            incoming_native = ?group_facts.code_owner,
+                            incoming_reply = ?group_facts.constructor_replies[row].1,
+                            incoming_json = ?group_facts.json_layout(),
+                            equivalent,
+                            "batch constructor reply compared"
+                        );
+                    }
+                    if !equivalent {
                         return Err(PreparedRuntimeError::DuplicateConstructorReply {
                             constructor: host_id,
                             evidence: reply_conflict_evidence(
@@ -3175,6 +3227,20 @@ impl PreparedEngine {
 
     /// Publish canonical site and constructor reply ownership together.
     fn publish_evidence(&mut self, program: ProgramId, plan: EvidencePlan) {
+        if tracing::enabled!(target: "tidepool_runtime::reply_evidence", tracing::Level::DEBUG) {
+            let facts = &self.programs[&program];
+            for (constructor, row) in &plan.constructor_replies {
+                tracing::debug!(
+                    target: "tidepool_runtime::reply_evidence",
+                    ?program,
+                    native = ?facts.code_owner,
+                    ?constructor,
+                    reply = ?facts.constructor_replies[*row].1,
+                    json_layout = ?facts.json_layout(),
+                    "canonical constructor reply published"
+                );
+            }
+        }
         let witness = |row| SiteWitness {
             owner: program,
             row,
@@ -3895,6 +3961,14 @@ impl PreparedEngine {
                 return Err(error);
             }
         };
+        tracing::debug!(
+            target: "tidepool_runtime::reply_evidence",
+            runner = ?program,
+            ?reply,
+            owner_native = ?self.programs[&reply.owner()].code_owner,
+            owner_json = ?self.programs[&reply.owner()].json_layout(),
+            "parked reply owner selected"
+        );
         // A live-payload policy names one field of THIS request Con (the
         // convention's field 1) as the value crossing the runtime boundary
         // by reference. Classify first so a rejected request cannot strand a
@@ -4199,6 +4273,15 @@ impl PreparedEngine {
         let owner = programs.get(&owner_id).ok_or(PreparedRuntimeError::Run(
             ExecutionError::UnknownProgram(owner_id),
         ))?;
+        tracing::debug!(
+            target: "tidepool_runtime::reply_evidence",
+            ?owner_id,
+            owner_native = ?owner.code_owner,
+            ?site,
+            ?wire,
+            owner_json = ?owner.json_layout(),
+            "framed structural answer owner selected"
+        );
         let mut budget = TypeWorkBudget::new(GraphLimits::default().max_work);
         let root = owner
             .types
@@ -4361,6 +4444,15 @@ impl PreparedEngine {
             ExecutionError::UnknownProgram(owner_id),
         ))?;
         let answer = machine.managed_builder(|mut builder| {
+            tracing::debug!(
+                target: "tidepool_runtime::reply_evidence",
+                ?owner_id,
+                owner_native = ?owner.code_owner,
+                ?site,
+                ?wire,
+                owner_json = ?owner.json_layout(),
+                "structural answer owner selected"
+            );
             let root = build_structural_node(response, table, site, wire, owner, &mut builder)?;
             builder
                 .finish(realm, root)
