@@ -539,7 +539,7 @@ where
     }
 
     #[inline(never)]
-    pub(super) fn independent_command_report_poll(
+    pub(super) fn independent_command_completion_poll(
         environment: ResidentEnvironment<H, O>,
         context: ActorSessionContext,
         continuation: ResidentHole,
@@ -548,7 +548,7 @@ where
         job: String,
     ) -> Effect {
         Box::pin(async move {
-            let report = environment
+            let completion = environment
                 .requests
                 .observe_watch_snapshot_command(watch, &path, &job)
                 .map_err(|error| {
@@ -558,7 +558,7 @@ where
                 })?;
             environment
                 .runner
-                .resume_value(context.clone(), continuation, report)
+                .resume_value(context.clone(), continuation, completion)
                 .await
         })
     }

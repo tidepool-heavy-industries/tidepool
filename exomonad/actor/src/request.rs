@@ -387,7 +387,7 @@ enum OwnerState {
 #[derive(Debug, Clone)]
 enum RequestSuccess {
     Typed(Arc<OwnedResultSnapshot>),
-    Command(tidepool_bridge_effects::CommandReport),
+    Command(tidepool_bridge_effects::CommandCompletion),
 }
 
 impl PartialEq for RequestSuccess {
@@ -494,10 +494,9 @@ struct RequestRecord {
     label: String,
     owner_state: OwnerState,
     kind: RequestKind,
-    /// Authored reporting intent; subscriptions temporarily own its wake.
+    /// Explicit owner reporting intent, independent of all watch subscriptions.
     notify_owner: bool,
-    /// A notice was emitted, a named subscription owns it, or a direct wait
-    /// passed its cancellation gate and captured it.
+    /// This registration has queued its terminal notice for transfer.
     settlement_notified: bool,
     registered_at_unix_ms: u64,
     reply_preview: Option<String>,
@@ -701,7 +700,7 @@ pub(crate) enum ReadinessDependency {
 struct WatchSnapshot {
     decision: readiness::Decision,
     progress: HashMap<(RequestId, u64), ProgressCapture>,
-    commands: HashMap<usize, (String, tidepool_bridge_effects::CommandReport)>,
+    commands: HashMap<usize, (String, tidepool_bridge_effects::CommandCompletion)>,
     responses: HashMap<usize, Arc<OwnedResultSnapshot>>,
     sources: HashMap<usize, std::sync::Arc<WatchSnapshot>>,
 }
@@ -718,7 +717,7 @@ struct WatchRecord {
     sources: HashMap<usize, std::sync::Arc<WatchSnapshot>>,
     state: WatchState,
     progress: HashMap<(RequestId, u64), ProgressCapture>,
-    commands: HashMap<usize, (String, tidepool_bridge_effects::CommandReport)>,
+    commands: HashMap<usize, (String, tidepool_bridge_effects::CommandCompletion)>,
     responses: HashMap<usize, Arc<OwnedResultSnapshot>>,
     /// When the owner last observed this watch (via `observe_watch`) already
     /// settled Ready or Unavailable. Lets delivery acknowledge a queued
@@ -787,7 +786,7 @@ enum RequestSettlement {
     CommandComplete {
         report: String,
         revision: Option<String>,
-        value: tidepool_bridge_effects::CommandReport,
+        value: tidepool_bridge_effects::CommandCompletion,
     },
     ReplyComplete {
         claim: RequestReplyClaim,
@@ -1864,7 +1863,7 @@ impl RequestRegistry {
         request: RequestId,
         report: String,
         revision: Option<String>,
-        value: tidepool_bridge_effects::CommandReport,
+        value: tidepool_bridge_effects::CommandCompletion,
     ) -> Vec<WatchNotification> {
         let mut state = self.state.lock();
         state
@@ -2800,7 +2799,7 @@ impl RequestRegistry {
         &self,
         watch: WatchId,
         job: &str,
-    ) -> Result<Option<tidepool_bridge_effects::CommandReport>, ReplyError> {
+    ) -> Result<Option<tidepool_bridge_effects::CommandCompletion>, ReplyError> {
         self.observe_watch_snapshot_command(watch, &[], job)
     }
 
@@ -2809,7 +2808,7 @@ impl RequestRegistry {
         watch: WatchId,
         path: &[usize],
         job: &str,
-    ) -> Result<Option<tidepool_bridge_effects::CommandReport>, ReplyError> {
+    ) -> Result<Option<tidepool_bridge_effects::CommandCompletion>, ReplyError> {
         let state = self.state.lock();
         Ok(snapshot_at(&state, watch, path)?
             .commands
@@ -2902,42 +2901,6 @@ impl RequestRegistry {
             .is_some_and(|record| record.owner == owner && record.transient)
     }
 
-    /// Claim the owner's readiness wake only after cancellation and retirement
-    /// chose this direct wait's successful resume. A cancelled waiter must leave
-    /// the original reporting policy available to the producer.
-    pub(crate) fn claim_transient_watch_wake(
-        &self,
-        owner: ActorRef,
-        watch: WatchId,
-    ) -> Result<(), ReplyError> {
-        let mut state = self.state.lock();
-        let record = state.watches.get(&watch).ok_or(ReplyError::Stale)?;
-        if record.owner != owner {
-            return Err(identity_error(record.owner, owner));
-        }
-        if !record.transient || record.state == WatchState::Pending {
-            return Err(ReplyError::Stale);
-        }
-        let requests = record
-            .dependencies
-            .iter()
-            .filter_map(|dependency| {
-                matches!(dependency.requirement, WatchRequirement::Response { .. })
-                    .then_some(dependency.request)
-            })
-            .collect::<Vec<_>>();
-        for request in requests {
-            if let Some(record) = state
-                .requests
-                .get_mut(&request)
-                .filter(|record| record.owner == owner)
-            {
-                record.settlement_notified = true;
-            }
-        }
-        Ok(())
-    }
-
     /// Drop only the invocation's subscription, including a pending one.
     /// The producing request and its cancellation/cleanup state are untouched.
     pub(crate) fn release_transient_watch(
@@ -2977,7 +2940,7 @@ impl RequestRegistry {
     }
 
     /// Arm the owner's completion notice for an existing command settlement.
-    /// An owner response watch keeps its wake instead. `None` means the record
+    /// Watches have independent notices. `None` means the record
     /// was already released and the job must rearm from its retained report.
     pub(crate) fn notify_command_owner(
         &self,
@@ -3908,7 +3871,7 @@ mod tests {
             request,
             "report".into(),
             None,
-            test_support::command_report(),
+            test_support::command_completion(),
         );
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].transition, WatchTransition::Ready);
@@ -3918,7 +3881,7 @@ mod tests {
         ));
         assert_eq!(
             registry.observe_watch_command(watch, "job").unwrap(),
-            Some(test_support::command_report())
+            Some(test_support::command_completion())
         );
     }
 
@@ -3956,7 +3919,7 @@ mod tests {
             watched,
             "job-b report".into(),
             None,
-            crate::request::test_support::command_report(),
+            crate::request::test_support::command_completion(),
         );
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].watch, watch);
@@ -3966,7 +3929,7 @@ mod tests {
             notified,
             "job-a report".into(),
             Some("abc123".into()),
-            crate::request::test_support::command_report(),
+            crate::request::test_support::command_completion(),
         );
         // Settling twice keeps the first report.
         assert!(registry
@@ -3974,7 +3937,7 @@ mod tests {
                 notified,
                 "later".into(),
                 None,
-                crate::request::test_support::command_report()
+                crate::request::test_support::command_completion()
             )
             .is_empty());
         let notices = registry.take_settlement_notifications();
@@ -4029,7 +3992,7 @@ mod tests {
                 stopped,
                 "after stop".into(),
                 None,
-                crate::request::test_support::command_report()
+                crate::request::test_support::command_completion()
             )
             .is_empty());
         let notices = registry.take_settlement_notifications();
@@ -4052,7 +4015,7 @@ mod tests {
             request,
             "finished".into(),
             None,
-            crate::request::test_support::command_report(),
+            crate::request::test_support::command_completion(),
         );
         assert_eq!(registry.take_settlement_notifications().len(), 1);
         // A later handoff can rearm from the retained job report; it cannot
@@ -4064,7 +4027,7 @@ mod tests {
             raced,
             "already finished".into(),
             None,
-            crate::request::test_support::command_report(),
+            crate::request::test_support::command_completion(),
         );
         assert!(registry.notify_command_owner(raced).is_some());
         assert!(registry.notify_command_owner(raced).is_some());
@@ -4140,7 +4103,7 @@ mod tests {
             armed,
             "report".into(),
             None,
-            crate::request::test_support::command_report(),
+            crate::request::test_support::command_completion(),
         );
         assert!(registry.hold_command(armed));
         registry.release_command_holds(&[armed]);
@@ -4365,22 +4328,21 @@ mod tests {
     fn private_read_subscription_retains_projection_after_either_public_root_forget_order() {
         use readiness::{Node, Plan};
         use tidepool_bridge_effects::{
-            CommandCleanup, CommandOutcome, CommandReport, CommandResult,
+            CommandCleanup, CommandCompletion, CommandOutcome, CommandResult,
         };
         let setup = || {
             let registry = std::sync::Arc::new(RequestRegistry::default());
             let owner = actor(1);
             let request = registry.reserve_command_settlement(owner, "read-job".into(), false);
             let source = registry.register_watch(owner, vec![request]).unwrap().0;
-            let report = CommandReport {
+            let report = CommandCompletion {
+                job: "read-job".into(),
                 command: vec!["true".into()],
                 source: None,
                 result: CommandResult {
                     outcome: CommandOutcome::CommandExited(0),
                     cleanup: CommandCleanup::CommandClean,
                 },
-                output_complete: true,
-                tail: "stable projection".into(),
             };
             registry.settle_command(request, "exit 0".into(), None, report.clone());
             let read = registry
@@ -4504,22 +4466,21 @@ mod tests {
     #[test]
     fn command_projection_racing_source_release_keeps_the_selected_report() {
         use tidepool_bridge_effects::{
-            CommandCleanup, CommandOutcome, CommandReport, CommandResult,
+            CommandCleanup, CommandCompletion, CommandOutcome, CommandResult,
         };
         for _ in 0..32 {
             let registry = std::sync::Arc::new(RequestRegistry::default());
             let owner = actor(1);
             let request = registry.reserve_command_settlement(owner, "retained-job".into(), false);
             let (watch, _) = registry.register_watch(owner, vec![request]).unwrap();
-            let report = CommandReport {
+            let report = CommandCompletion {
+                job: "retained-job".into(),
                 command: vec!["true".into()],
                 source: None,
                 result: CommandResult {
                     outcome: CommandOutcome::CommandExited(0),
                     cleanup: CommandCleanup::CommandClean,
                 },
-                output_complete: true,
-                tail: "captured before release".into(),
             };
             registry.settle_command(request, "exit 0".into(), None, report.clone());
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));

@@ -19,6 +19,21 @@ pub(super) async fn render(
             let output = jobs.output(owner, key, budget).await;
             Ok(observation(key, &status, output, budget))
         }
+        CommandRenderRequest::RenderCommandCompletion(completion, bytes) => {
+            let budget = budget(bytes)?;
+            if completion.job != key {
+                return Err(CommandError::CommandInvalid(
+                    "completion belongs to another job".into(),
+                ));
+            }
+            let output = jobs.output(owner, key, budget).await;
+            Ok(observation(
+                key,
+                &CommandStatus::CommandFinished(completion.result),
+                output,
+                budget,
+            ))
+        }
         CommandRenderRequest::RenderCommandPage(stream, offset, bytes) => {
             let budget = budget(bytes)?;
             let mut page = jobs
@@ -407,6 +422,57 @@ mod tests {
         assert_eq!(view.status, CommandStatus::CommandRunning);
         assert_eq!(view.complete, false);
     }
+    #[tokio::test]
+    async fn retained_completion_renders_after_job_release_and_refuses_crossed_identity() {
+        let jobs = crate::command_jobs::CommandJobs::default();
+        let owner = ActorRef::first(crate::ActorId(1));
+        let completion = tidepool_bridge_effects::CommandCompletion {
+            job: "released-job".into(),
+            command: vec!["false".into()],
+            source: None,
+            result: CommandResult {
+                outcome: CommandOutcome::CommandExited(7),
+                cleanup: CommandCleanup::CommandCleanupUnknown("recorded cleanup".into()),
+            },
+        };
+        let RenderedCommand::RenderedObservation(view) = render(
+            &jobs,
+            owner,
+            "released-job",
+            CommandRenderRequest::RenderCommandCompletion(completion.clone(), 1024),
+        )
+        .await
+        .unwrap() else {
+            panic!("terminal presentation survives missing output");
+        };
+        assert_eq!(
+            view.status,
+            CommandStatus::CommandFinished(completion.result.clone())
+        );
+        assert!(!view.complete);
+        assert!(view.text.contains("exit 7"), "{}", view.text);
+        assert!(matches!(
+            render(
+                &jobs,
+                owner,
+                "different-job",
+                CommandRenderRequest::RenderCommandCompletion(completion, 1024)
+            )
+            .await,
+            Err(CommandError::CommandInvalid(_))
+        ));
+        assert!(matches!(
+            render(
+                &jobs,
+                owner,
+                "released-job",
+                CommandRenderRequest::RenderCommandObservation(-1, 1024)
+            )
+            .await,
+            Err(CommandError::CommandInvalid(_))
+        ));
+    }
+
     #[tokio::test]
     async fn renderer_preserves_job_lookup_refusal_and_rejects_invalid_budget() {
         let jobs = crate::command_jobs::CommandJobs::default();

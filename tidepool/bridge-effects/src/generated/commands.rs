@@ -145,18 +145,11 @@ pub struct CommandOutput {
 #[derive(
     ToHaskell, FromHaskell, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
 )]
-#[haskell(module = "Tidepool.Effects.Core")]
-pub struct CommandObservation {
-    pub result: CommandResult,
-    pub output: Result<CommandOutput, CommandError>,
-}
-
-#[derive(
-    ToHaskell, FromHaskell, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
-)]
 pub enum CommandRenderRequest {
     #[haskell(module = "Tidepool.Effects.Core")]
     RenderCommandObservation(i64, i64),
+    #[haskell(module = "Tidepool.Effects.Core")]
+    RenderCommandCompletion(CommandCompletion, i64),
     #[haskell(module = "Tidepool.Effects.Core")]
     RenderCommandPage(CommandStream, i64, i64),
 }
@@ -215,6 +208,17 @@ pub struct CommandSource {
     pub directory: String,
     pub commit: Option<String>,
     pub dirty: bool,
+}
+
+#[derive(
+    ToHaskell, FromHaskell, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+#[haskell(module = "Tidepool.Effects.Core")]
+pub struct CommandCompletion {
+    pub job: String,
+    pub command: Vec<String>,
+    pub source: Option<CommandSource>,
+    pub result: CommandResult,
 }
 
 #[derive(

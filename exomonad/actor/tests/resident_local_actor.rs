@@ -1390,7 +1390,7 @@ async fn resident_await_watch_case(case: WatchCase) {
             Some("Cmd.observe (Cmd.Observation Cmd.UntilFinished 0) job")
         }
         WatchCase::PrimaryCommandForegroundCancellation => Some("Cmd.await job"),
-        WatchCase::PrimaryCommandRenderCancellation => Some("case job of NativeJob.Job key -> send (CommandRenderWith key (RenderCommandObservation (-1) 1024))"),
+        WatchCase::PrimaryCommandRenderCancellation => Some("do { completed <- Watch.await (Cmd.awaitFinished job); case completed of { Left issue -> error (show issue); Right terminal -> case job of { NativeJob.Job key -> send (CommandRenderWith key (RenderCommandCompletion terminal 1024)) } } }"),
         WatchCase::PrimaryCommandNotifyCancellation => {
             Some("Cmd.observeCompletion (Cmd.Observation Cmd.UntilFinished 0) job")
         }

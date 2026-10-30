@@ -851,7 +851,7 @@ fn run_history_with_mutation(
                     }) {
                         // Reintroduce metadata readiness with no typed request root.
                         record.owner_state = OwnerState::Ready(RequestSuccess::Command(
-                            test_support::command_report(),
+                            test_support::command_completion(),
                         ));
                     }
                 }

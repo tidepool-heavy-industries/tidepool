@@ -211,21 +211,11 @@ pub fn commands() -> Effect {
                     ("commandStderr", "stderr", named("CommandPage")),
                 ],
             ),
-            record(
-                "CommandObservation",
-                vec![
-                    ("observedCommandResult", "result", named("CommandResult")),
-                    (
-                        "observedCommandOutput",
-                        "output",
-                        HsType::either(named("CommandError"), named("CommandOutput")),
-                    ),
-                ],
-            ),
             sum(
                 "CommandRenderRequest",
                 vec![
                     ("RenderCommandObservation", vec![HsType::Int, HsType::Int]),
+                    ("RenderCommandCompletion", vec![named("CommandCompletion"), HsType::Int]),
                     (
                         "RenderCommandPage",
                         vec![named("CommandStream"), HsType::Int, HsType::Int],
@@ -285,6 +275,15 @@ pub fn commands() -> Effect {
                     ("sourceDirectory", "directory", HsType::Text),
                     ("sourceCommit", "commit", HsType::maybe(HsType::Text)),
                     ("sourceDirty", "dirty", HsType::Bool),
+                ],
+            ),
+            record(
+                "CommandCompletion",
+                vec![
+                    ("completionJob", "job", HsType::Text),
+                    ("completionCommand", "command", HsType::list(HsType::Text)),
+                    ("completionSource", "source", HsType::maybe(named("CommandSource"))),
+                    ("completionResult", "result", named("CommandResult")),
                 ],
             ),
             record(
@@ -395,10 +394,10 @@ pub fn commands() -> Effect {
                 HsType::either(named("CommandError"), named("CommandStatus")),
             ),
             verb(
-                "CommandWaitWith",
-                "command_wait_with",
+                "CommandCaptureReportWith",
+                "command_capture_report_with",
                 vec![("job", HsType::Text, "String")],
-                HsType::either(named("CommandError"), named("CommandObservation")),
+                HsType::either(named("CommandError"), named("CommandReport")),
             ),
             verb(
                 "CommandPresentWith",

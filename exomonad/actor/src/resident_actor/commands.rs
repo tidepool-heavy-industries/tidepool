@@ -452,15 +452,9 @@ where
                     Err(error) => Err(error),
                 }
             }),
-            CommandsReq::CommandWaitWith(id) => answer!({
-                let result = observe!(jobs.finished(owner, &id));
-                match result {
-                    Ok(result) => Ok(tidepool_bridge_effects::CommandObservation {
-                        result,
-                        output: jobs.output(owner, &id, 1024 * 1024).await,
-                    }),
-                    Err(error) => Err(error),
-                }
+            CommandsReq::CommandCaptureReportWith(id) => answer!({
+                let settlements = super::command_settlement::CommandSettlements::new(environment);
+                observe!(settlements.capture_report(&id))
             }),
             CommandsReq::CommandRenderWith(id, request) => {
                 answer!(observe!(render::render(&jobs, owner, &id, request)))
@@ -557,7 +551,7 @@ pub(super) fn waits_for_completion(request: &CommandsReq) -> bool {
         request,
         CommandsReq::CommandAwaitWith(..)
             | CommandsReq::CommandAwaitAndNotifyWith(..)
-            | CommandsReq::CommandWaitWith(..)
+            | CommandsReq::CommandCaptureReportWith(..)
             | CommandsReq::CommandRenderWith(..)
     )
 }

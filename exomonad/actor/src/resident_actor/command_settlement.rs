@@ -17,8 +17,9 @@ use crate::command_jobs::{CommandBackendRequest, CommandJobs};
 use crate::request_effect::WatchSubject;
 use crate::RequestId;
 use tidepool_bridge_effects::{
-    CommandCleanup, CommandError, CommandInput, CommandOutcome, CommandPage, CommandPosition,
-    CommandReport, CommandResult, CommandSource, CommandSourceCapture, CommandSpec, CommandStream,
+    CommandCleanup, CommandCompletion, CommandError, CommandInput, CommandOutcome, CommandPage,
+    CommandPosition, CommandReport, CommandResult, CommandSource, CommandSourceCapture,
+    CommandSpec, CommandStream,
 };
 
 /// How long a running source probe may take before the command is released
@@ -175,7 +176,7 @@ impl CommandSettlements {
         let start = CommandStart { probe, command };
         match self.arm(&job, notify_owner, Some(start)) {
             Ok(request) if !notify_owner => {
-                // Ordinary starts retain their report at the job owner, not an
+                // Ordinary starts retain their completion at the job owner, not an
                 // unused readiness hold. A later watch acquires its own hold.
                 self.requests.release_command_holds(&[request]);
             }
@@ -251,7 +252,7 @@ impl CommandSettlements {
                     None => return self.rearm(job, start, true),
                 }
             } else if !self.requests.hold_command(request) {
-                // A released record is rearmed from the retained report for
+                // A released record is rearmed from the retained completion for
                 // a later watch on that same completed job.
                 return self.rearm(job, start, false);
             }
@@ -275,8 +276,8 @@ impl CommandSettlements {
         if let Some(start) = start {
             dispatch_backend(&self.deployments, start.command);
         }
-        let report = self.jobs.report(job)?.ok_or_else(|| {
-            CommandError::CommandUnavailable("job settled without a retained report".into())
+        let report = self.jobs.completion(job)?.ok_or_else(|| {
+            CommandError::CommandUnavailable("job settled without a retained completion".into())
         })?;
         let revision = report
             .source
@@ -288,7 +289,7 @@ impl CommandSettlements {
         })?;
         let notifications =
             self.requests
-                .settle_command(request, render_report(job, &report), revision, report);
+                .settle_command(request, render_completion(&report), revision, report);
         if notify_owner {
             let settlements = self.clone();
             tokio::spawn(async move {
@@ -304,7 +305,7 @@ impl CommandSettlements {
     }
 
     /// Resolve command-job watch dependencies to their retained settlement,
-    /// rearming a released report without an owner notice of its own. The records
+    /// rearming a released completion without an owner notice of its own. The records
     /// armed here are held for the registration; a refused registration hands
     /// them to [`Self::release`].
     pub(super) fn resolve(
@@ -358,6 +359,7 @@ impl CommandSettlements {
     }
 
     async fn settle(self, job: String, request: RequestId, start: Option<CommandStart>) {
+        let command = self.jobs.command(&job).unwrap_or_default();
         let source = match start {
             Some(CommandStart { probe, command }) => {
                 let source = match probe {
@@ -382,18 +384,23 @@ impl CommandSettlements {
                 cleanup: CommandCleanup::CommandCleanupUnknown(format!("{error:?}")),
             },
         };
-        let report = self.collect(&job, source, result).await;
-        let text = render_report(&job, &report);
-        let revision = report
+        let completion = CommandCompletion {
+            job: job.clone(),
+            command,
+            source,
+            result,
+        };
+        let text = render_completion(&completion);
+        let revision = completion
             .source
             .as_ref()
             .and_then(|source| source.commit.clone());
-        if let Err(error) = self.jobs.record_report(&job, report.clone()) {
-            tracing::warn!(?error, %job, "command report not retained");
+        if let Err(error) = self.jobs.record_completion(&job, completion.clone()) {
+            tracing::warn!(?error, %job, "command completion not retained");
         }
         let notifications = self
             .requests
-            .settle_command(request, text, revision, report);
+            .settle_command(request, text, revision, completion);
         publish_request_notifications(&self.requests, &self.deployments, notifications).await;
     }
 
@@ -442,12 +449,13 @@ impl CommandSettlements {
         parse_probe(&page.text)
     }
 
-    async fn collect(
-        &self,
-        job: &str,
-        source: Option<CommandSource>,
-        result: CommandResult,
-    ) -> CommandReport {
+    /// Capture output explicitly after terminal readiness. This never changes
+    /// the completion stored in the job or a retained watch snapshot.
+    pub(super) async fn capture_report(&self, job: &str) -> Result<CommandReport, CommandError> {
+        let completion = self
+            .jobs
+            .completion(job)?
+            .ok_or(CommandError::CommandOutputPending)?;
         let stdout = self.stream(job, CommandStream::Stdout).await;
         let stderr = self.stream(job, CommandStream::Stderr).await;
         let mut tail = String::new();
@@ -461,13 +469,13 @@ impl CommandSettlements {
                 tail.push_str(&format!("{name} incomplete: {gap}\n"));
             }
         }
-        CommandReport {
-            command: self.jobs.command(job).unwrap_or_default(),
-            source,
-            result,
+        Ok(CommandReport {
+            command: completion.command,
+            source: completion.source,
+            result: completion.result,
             output_complete: stdout.complete.is_ok() && stderr.complete.is_ok(),
             tail,
-        }
+        })
     }
 
     async fn stream(&self, job: &str, stream: CommandStream) -> StreamEvidence {
@@ -609,21 +617,8 @@ fn cleanup_text(cleanup: &CommandCleanup) -> String {
 
 /// The settlement notice body for one finished job. Read by a model on the
 /// turn it wakes: every line is a fact it may act on.
-pub(super) fn render_report(job: &str, report: &CommandReport) -> String {
-    let (output, recovery) = if report.output_complete {
-        (
-            "output complete",
-            format!("Full output: read_output session_id={job}; nothing reruns."),
-        )
-    } else {
-        (
-            "output incomplete",
-            format!(
-                "Output incomplete; read_output session_id={job} has what was retained. Nothing reruns."
-            ),
-        )
-    };
-    let source = match &report.source {
+pub(super) fn render_completion(completion: &CommandCompletion) -> String {
+    let source = match &completion.source {
         Some(CommandSource {
             directory,
             commit: Some(commit),
@@ -644,17 +639,182 @@ pub(super) fn render_report(job: &str, report: &CommandReport) -> String {
         None => "source revision not recorded".into(),
     };
     format!(
-        "command: {}\n{} · {} · {output}\n{source}\n{}{recovery} The checkout was not guarded while it ran; a pass covers this source only, not a later revision.",
-        command_text(&report.command),
-        outcome_text(&report.result.outcome),
-        cleanup_text(&report.result.cleanup),
-        report.tail,
+        "command: {}\n{} · {}\n{source}\nOutput: read_output session_id={}; nothing reruns. The checkout was not guarded while it ran; a pass covers this source only, not a later revision.",
+        command_text(&completion.command),
+        outcome_text(&completion.result.outcome),
+        cleanup_text(&completion.result.cleanup),
+        completion.job,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CaptureBackend {
+        reads: std::sync::atomic::AtomicUsize,
+        allow_read: std::sync::atomic::AtomicBool,
+        cleanup: parking_lot::Mutex<CommandCleanup>,
+    }
+
+    impl crate::command_jobs::CommandBackend for CaptureBackend {
+        fn execute<'a>(
+            &'a self,
+            _: &'a str,
+            _: CommandSpec,
+            _: tokio::sync::watch::Sender<tidepool_bridge_effects::CommandStatus>,
+        ) -> futures_util::future::BoxFuture<'a, CommandResult> {
+            Box::pin(async {
+                CommandResult {
+                    outcome: CommandOutcome::CommandExited(7),
+                    cleanup: self.cleanup.lock().clone(),
+                }
+            })
+        }
+        fn cleanup<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, CommandCleanup> {
+            Box::pin(async { self.cleanup.lock().clone() })
+        }
+        fn control<'a>(
+            &'a self,
+            _: &'a str,
+            _: crate::command_jobs::CommandControl,
+        ) -> futures_util::future::BoxFuture<'a, Result<(), CommandError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn output<'a>(
+            &'a self,
+            _: &'a str,
+            _: usize,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<tidepool_bridge_effects::CommandOutput, CommandError>,
+        > {
+            Box::pin(async { Err(CommandError::CommandUnavailable("output released".into())) })
+        }
+        fn read<'a>(
+            &'a self,
+            _: &'a str,
+            _: CommandStream,
+            _: CommandPosition,
+        ) -> futures_util::future::BoxFuture<'a, Result<CommandPage, CommandError>> {
+            Box::pin(async {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !self.allow_read.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                Err(CommandError::CommandUnavailable("output released".into()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_readiness_precedes_capture_and_retains_cleanup_snapshot() {
+        use crate::request::{WatchObservation, WatchRequirement};
+        use std::sync::atomic::Ordering;
+        let mut fixture = super::super::invocation_work_tests::Fixture::start().await;
+        let owner = fixture.actor.identity();
+        let jobs = fixture.environment.commands.clone();
+        let registry = fixture.environment.requests.clone();
+        let settlements = CommandSettlements::new(&fixture.environment);
+        let backend = Arc::new(CaptureBackend {
+            reads: 0.into(),
+            allow_read: false.into(),
+            cleanup: parking_lot::Mutex::new(CommandCleanup::CommandCleanupUnknown(
+                "retained at completion".into(),
+            )),
+        });
+        let job = settlements
+            .start(
+                &fixture.kernel,
+                CommandSpec {
+                    argv: vec!["terminal-before-output".into()],
+                    directory: None,
+                    environment: Vec::new(),
+                    memory: 64 * 1024 * 1024,
+                    input: CommandInput::ClosedInput,
+                    source_capture: CommandSourceCapture::NoCapture,
+                },
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let request = settlements.arm(&job, false, None).unwrap();
+        let watch = registry
+            .register_transient_watch(
+                owner,
+                crate::request::test_readiness_groups(vec![vec![(
+                    request,
+                    WatchRequirement::Response {
+                        allow_failure: false,
+                    },
+                )]]),
+            )
+            .unwrap();
+        let Some(LocalResidentDeployment::CommandBackend(start)) = fixture.deployments.recv().await
+        else {
+            panic!("one real backend admission");
+        };
+        start.supply(Ok(backend.clone()));
+        let ready = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            registry.await_watch(owner, watch),
+        )
+        .await
+        .expect("terminal readiness must not read output")
+        .unwrap();
+        assert!(matches!(ready, WatchObservation::Ready(_)));
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+        let completion = registry
+            .observe_watch_command(watch, &job)
+            .unwrap()
+            .unwrap();
+        assert_eq!(completion.job, job);
+        assert_eq!(completion.command, vec!["terminal-before-output"]);
+        assert_eq!(completion.result.outcome, CommandOutcome::CommandExited(7));
+        assert!(matches!(
+            completion.result.cleanup,
+            CommandCleanup::CommandCleanupUnknown(_)
+        ));
+        assert!(matches!(
+            jobs.record_completion(&job, completion.clone()),
+            Err(CommandError::CommandInvalid(_))
+        ));
+
+        let mut capture = Box::pin(settlements.capture_report(&job));
+        assert!(matches!(
+            futures_util::poll!(&mut capture),
+            std::task::Poll::Pending
+        ));
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            registry.observe_watch_command(watch, &job).unwrap(),
+            Some(completion.clone())
+        );
+        drop(capture);
+        *backend.cleanup.lock() = CommandCleanup::CommandClean;
+        assert!(matches!(jobs.status(owner, &job).await.unwrap(),
+            tidepool_bridge_effects::CommandStatus::CommandFinished(result) if result.cleanup == CommandCleanup::CommandClean));
+        assert_eq!(jobs.completion(&job).unwrap(), Some(completion.clone()));
+        backend.allow_read.store(true, Ordering::SeqCst);
+        let report = settlements.capture_report(&job).await.unwrap();
+        assert!(!report.output_complete);
+        assert_eq!(report.result, completion.result);
+        assert_eq!(report.source, completion.source);
+        registry.forget_response(owner, request).unwrap();
+        assert_eq!(
+            registry.observe_watch_command(watch, &job).unwrap(),
+            Some(completion.clone())
+        );
+        fixture.finish().await;
+        assert_eq!(
+            registry.observe_watch_command(watch, &job).unwrap(),
+            Some(completion)
+        );
+    }
 
     #[test]
     fn source_probe_output_parses_directory_commit_and_dirty_state() {
@@ -743,16 +903,10 @@ mod tests {
     }
 
     #[test]
-    fn report_names_command_outcome_cleanup_output_source_and_recovery() {
-        let report = CommandReport {
-            command: vec![
-                "bash".into(),
-                "--noprofile".into(),
-                "--norc".into(),
-                "-c".into(),
-                "cargo test -p crate --lib".into(),
-                "exomonad-bash".into(),
-            ],
+    fn completion_notice_names_terminal_facts_without_claiming_output_capture() {
+        let completion = CommandCompletion {
+            job: "job-1".into(),
+            command: vec!["cargo".into(), "test".into()],
             source: Some(CommandSource {
                 directory: "/work/tree".into(),
                 commit: Some("0123abcd".into()),
@@ -762,28 +916,26 @@ mod tests {
                 outcome: CommandOutcome::CommandExited(101),
                 cleanup: CommandCleanup::CommandClean,
             },
-            output_complete: true,
-            tail: "stdout tail:\ntest result: FAILED\n".into(),
         };
-        assert_eq!(
-            render_report("job-1", &report),
-            "command: cargo test -p crate --lib\nexit 101 · process and cleanup terminal · output complete\nstarted in /work/tree at 0123abcd with uncommitted changes\nstdout tail:\ntest result: FAILED\nFull output: read_output session_id=job-1; nothing reruns. The checkout was not guarded while it ran; a pass covers this source only, not a later revision."
+        let text = render_completion(&completion);
+        assert!(
+            text.contains("exit 101 · process and cleanup terminal"),
+            "{text}"
         );
-        let incomplete = CommandReport {
-            output_complete: false,
+        assert!(
+            text.contains("started in /work/tree at 0123abcd with uncommitted changes"),
+            "{text}"
+        );
+        assert!(
+            text.contains("read_output session_id=job-1; nothing reruns"),
+            "{text}"
+        );
+        assert!(!text.contains("output complete"), "{text}");
+        let absent = CommandCompletion {
             source: None,
-            ..report
+            ..completion
         };
-        let text = render_report("job-1", &incomplete);
-        assert!(
-            text.contains("output incomplete\nsource revision not recorded\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Output incomplete; read_output session_id=job-1 has what was retained."),
-            "{text}"
-        );
-        assert!(!text.contains("Full output"), "{text}");
+        assert!(render_completion(&absent).contains("source revision not recorded"));
     }
 
     #[test]

@@ -6632,12 +6632,12 @@ where
                 watch,
                 path,
             ),
-            ResidentActorBoundary::CommandReportPoll {
+            ResidentActorBoundary::CommandCompletionPoll {
                 continuation,
                 watch,
                 path,
                 job,
-            } => Self::independent_command_report_poll(
+            } => Self::independent_command_completion_poll(
                 environment,
                 context,
                 continuation,

@@ -70,15 +70,7 @@ async fn wait_watch_event(
         observation = &mut waiting => {
             tracing::debug!(?actor, ?watch, ?observation, "owned watch received settlement");
             match retirement.claim_before_shutdown(|| control.claim_expiry()) {
-                Ok(true) => {
-                    let observation = observation.and_then(|observation| {
-                        if requests.is_transient_watch(actor, watch) {
-                            requests.claim_transient_watch_wake(actor, watch)?;
-                        }
-                        Ok(observation)
-                    });
-                    WatchWaitEvent::Resume(observation)
-                }
+                Ok(true) => WatchWaitEvent::Resume(observation),
                 Ok(false) => match control.cancellation_cause() {
                     Some(_) => WatchWaitEvent::Cancelled,
                     None => WatchWaitEvent::UnselectedWake,

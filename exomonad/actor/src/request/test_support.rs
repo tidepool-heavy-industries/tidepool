@@ -798,15 +798,14 @@ pub(crate) fn outstanding_custody() -> usize {
     fixture().lock().resident.outstanding_custody()
 }
 
-pub(crate) fn command_report() -> tidepool_bridge_effects::CommandReport {
-    tidepool_bridge_effects::CommandReport {
+pub(crate) fn command_completion() -> tidepool_bridge_effects::CommandCompletion {
+    tidepool_bridge_effects::CommandCompletion {
+        job: "job".into(),
         command: vec!["true".into()],
         source: None,
         result: tidepool_bridge_effects::CommandResult {
             outcome: tidepool_bridge_effects::CommandOutcome::CommandExited(0),
             cleanup: tidepool_bridge_effects::CommandCleanup::CommandClean,
         },
-        output_complete: true,
-        tail: String::new(),
     }
 }

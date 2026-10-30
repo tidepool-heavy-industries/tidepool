@@ -672,8 +672,8 @@ async fn dropped_direct_wait_publishes_restored_owner_notice_without_another_eve
 }
 
 #[test]
-fn direct_command_wait_cancellation_restores_notice_but_capture_consumes_it() {
-    for captured in [false, true] {
+fn direct_command_wait_observation_and_cancellation_leave_owner_notice_independent() {
+    for observe in [false, true] {
         let registry = RequestRegistry::default();
         let owner = ActorRef::first(ActorId(91));
         let request = registry.reserve_command_settlement(owner, "job".into(), true);
@@ -688,25 +688,24 @@ fn direct_command_wait_cancellation_restores_notice_but_capture_consumes_it() {
                 )]]),
             )
             .unwrap();
-        assert!(registry
-            .settle_command(
-                request,
-                "exit 0".into(),
-                Some("revision".into()),
-                crate::request::test_support::command_report()
-            )
-            .is_empty());
-        assert!(registry.take_settlement_notifications().is_empty());
-        if captured {
-            registry.claim_transient_watch_wake(owner, watch).unwrap();
+        registry.settle_command(
+            request,
+            "exit 0".into(),
+            Some("revision".into()),
+            crate::request::test_support::command_completion(),
+        );
+        if observe {
+            assert!(matches!(
+                registry.observe_watch(owner, watch).unwrap(),
+                WatchObservation::Ready(_)
+            ));
         }
         registry.release_transient_watch(owner, watch).unwrap();
         let notices = registry.take_settlement_notifications();
-        assert_eq!(notices.len(), usize::from(!captured));
-        if let Some(notice) = notices.first() {
-            assert_eq!(notice.command_job.as_deref(), Some("job"));
-            assert_eq!(notice.target_revision.as_deref(), Some("revision"));
-        }
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].command_job.as_deref(), Some("job"));
+        assert_eq!(notices[0].target_revision.as_deref(), Some("revision"));
+        assert!(registry.take_settlement_notifications().is_empty());
     }
 }
 
@@ -734,7 +733,7 @@ fn restore_command_notice(
             request,
             format!("{job}: exit 0"),
             Some("revision".into()),
-            crate::request::test_support::command_report()
+            crate::request::test_support::command_completion()
         )
         .is_empty());
     // Cancellation releases the observation without consuming its wake.

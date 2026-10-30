@@ -7415,7 +7415,7 @@ pub(crate) enum ResidentActorBoundary {
         watch: crate::WatchId,
         path: Vec<usize>,
     },
-    CommandReportPoll {
+    CommandCompletionPoll {
         continuation: ResidentHole,
         watch: crate::WatchId,
         path: Vec<usize>,
@@ -7600,7 +7600,7 @@ impl ResidentActorBoundary {
             Self::RequestUpdatePoll { .. } => "pollRequestUpdate",
             Self::WatchProgressPoll { .. } => "pollWatch progress",
             Self::WatchDecisionPoll { .. } => "observed decision",
-            Self::CommandReportPoll { .. } => "pollWatch command",
+            Self::CommandCompletionPoll { .. } => "pollWatch command",
             Self::RequestRetention { .. } => "retainRequest",
             Self::RequestCancellation(_) => "cancelRequest",
             Self::ResponseAbandonment(_) => "abandonResponse",
@@ -7788,7 +7788,7 @@ fn command_operation(request: &crate::generated::commands::CommandsReq) -> &'sta
         CommandsReq::CommandStartWith(_)
         | CommandsReq::CommandStartOwnedWith(_, _)
         | CommandsReq::CommandBackgroundWith(_) => "command start",
-        CommandsReq::CommandWaitWith(_) => "command wait",
+        CommandsReq::CommandCaptureReportWith(_) => "command report capture",
         _ => "command job",
     }
 }
@@ -14968,7 +14968,7 @@ where
                             Ok(ResidentActorBoundary::WatchDecisionPoll { continuation: hole, watch: crate::request_effect::watch_id(watch)?, path: crate::request_effect::projection_path(path)? })
                         }
                         WatchesReq::ObserveWatchCommandWith(watch, path, job) => {
-                            Ok(ResidentActorBoundary::CommandReportPoll { continuation: hole, watch: crate::request_effect::watch_id(watch)?, path: crate::request_effect::projection_path(path)?, job })
+                            Ok(ResidentActorBoundary::CommandCompletionPoll { continuation: hole, watch: crate::request_effect::watch_id(watch)?, path: crate::request_effect::projection_path(path)?, job })
                         }
                         WatchesReq::ReleaseAwaitWith(watch_id) => {
                             Ok(ResidentActorBoundary::WatchRelease(WatchForget { continuation: hole, watch: crate::request_effect::watch_id(watch_id)? }))
@@ -39679,7 +39679,8 @@ let execution = Arc::new(execution);
     async fn realm_cleanup_notifies_current_slot_owner_of_retired_frames() {
         with_test_compiler_owner(|preparation| async move {
             let (machines, mut context, source, _root) = actor_registry_fixture();
-            context.haskell_effects_alias = "'[Exomonad.Notifications, Exomonad.ActorContext]".into();
+            context.haskell_effects_alias =
+                "'[Exomonad.Notifications, Exomonad.ActorContext]".into();
             let workbench = ResidentActorWorkbench::new(
                 machines.clone(),
                 source.bind_preparation(preparation),

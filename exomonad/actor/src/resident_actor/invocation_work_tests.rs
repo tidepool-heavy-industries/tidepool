@@ -1700,7 +1700,7 @@ async fn invocation_cleanup_observation_preserves_foreign_control_refusal() {
     assert_eq!(backend.cleanup_probes.load(Ordering::SeqCst), 0);
     assert_eq!(backend.cancellations.load(Ordering::Relaxed), 0);
     backend.finish.add_permits(1);
-    jobs.wait(owner, &job, -1).await.unwrap();
+    jobs.finished(owner, &job).await.unwrap();
     fixture.finish().await;
 }
 
@@ -1765,7 +1765,7 @@ async fn invocation_cleanup_observation_timeout_retains_admitted_cancellation_fo
     assert!(work.state.lock().commands.contains(&job));
     assert_eq!(backend.cancellations.load(Ordering::Relaxed), 1);
     gate.add_permits(1);
-    jobs.wait(owner, &job, -1).await.unwrap();
+    jobs.finished(owner, &job).await.unwrap();
     fixture.cleanup(&work).await;
     assert_eq!(backend.cancellations.load(Ordering::Relaxed), 1);
     fixture.finish().await;
@@ -1793,7 +1793,7 @@ async fn dropped_invocation_cleanup_waiter_retains_admitted_cancellation_for_ret
     assert!(work.cleanup_observation().is_none());
     assert!(work.state.lock().commands.contains(&job));
     gate.add_permits(1);
-    jobs.wait(owner, &job, -1).await.unwrap();
+    jobs.finished(owner, &job).await.unwrap();
     fixture.cleanup(&work).await;
     assert_eq!(backend.cancellations.load(Ordering::Relaxed), 1);
     fixture.finish().await;
@@ -1985,7 +1985,7 @@ async fn blocked_settlement_notice_does_not_prevent_invocation_cancellation() {
         notice,
         "completed".into(),
         None,
-        crate::request::test_support::command_report(),
+        crate::request::test_support::command_completion(),
     );
     assert!(fixture.environment.requests.has_settlement_notifications());
 

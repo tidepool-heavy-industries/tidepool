@@ -10,8 +10,8 @@ use std::time::Duration;
 #[cfg(test)]
 use tidepool_bridge_effects::CommandSourceCapture;
 use tidepool_bridge_effects::{
-    CommandCleanup, CommandError, CommandInput, CommandOutcome, CommandOutput, CommandPage,
-    CommandPosition, CommandReport, CommandResult, CommandSpec, CommandStatus, CommandStream,
+    CommandCleanup, CommandCompletion, CommandError, CommandInput, CommandOutcome, CommandOutput,
+    CommandPage, CommandPosition, CommandResult, CommandSpec, CommandStatus, CommandStream,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -250,8 +250,8 @@ struct Shared {
     /// A later observation must not create another notice from a released
     /// settlement record.
     owner_notice_armed: std::sync::atomic::AtomicBool,
-    /// The completion report, recorded once when that settlement is made.
-    report: Mutex<Option<CommandReport>>,
+    /// Immutable terminal facts, recorded once before readiness publication.
+    completion: Mutex<Option<CommandCompletion>>,
     /// True once the deployment owner has supplied this job's backend.
     supplied: watch::Sender<bool>,
 }
@@ -581,7 +581,7 @@ impl CommandJobs {
             source_probe: Mutex::new(None),
             settlement: Mutex::new(None),
             owner_notice_armed: std::sync::atomic::AtomicBool::new(false),
-            report: Mutex::new(None),
+            completion: Mutex::new(None),
             supplied: watch::channel(false).0,
         });
         let cleanup_shared = shared.clone();
@@ -849,7 +849,18 @@ impl CommandJobs {
         id: &str,
     ) -> Result<CommandResult, CommandError> {
         let shared = self.shared(id)?;
-        self.wait(caller, id, -1).await?;
+        let mut phase = shared.phase.subscribe();
+        loop {
+            if matches!(
+                *phase.borrow_and_update(),
+                CommandStatus::CommandFinished(_)
+            ) {
+                break;
+            }
+            if phase.changed().await.is_err() {
+                break;
+            }
+        }
         match shared.status(caller, id).await {
             CommandStatus::CommandFinished(result) => Ok(result),
             other => Ok(unconfirmed(format!(
@@ -898,18 +909,25 @@ impl CommandJobs {
         }
     }
 
-    pub(crate) fn record_report(
+    pub(crate) fn record_completion(
         &self,
         id: &str,
-        report: CommandReport,
+        completion: CommandCompletion,
     ) -> Result<(), CommandError> {
-        *self.shared(id)?.report.lock() = Some(report);
+        let shared = self.shared(id)?;
+        let mut retained = shared.completion.lock();
+        if retained.is_some() {
+            return Err(CommandError::CommandInvalid(
+                "command completion already published".into(),
+            ));
+        }
+        *retained = Some(completion);
         Ok(())
     }
 
-    /// The completion report of a job whose settlement has been made.
-    pub(crate) fn report(&self, id: &str) -> Result<Option<CommandReport>, CommandError> {
-        Ok(self.shared(id)?.report.lock().clone())
+    /// The immutable completion, independent of later cleanup observations.
+    pub(crate) fn completion(&self, id: &str) -> Result<Option<CommandCompletion>, CommandError> {
+        Ok(self.shared(id)?.completion.lock().clone())
     }
 
     pub async fn status(&self, caller: ActorRef, id: &str) -> Result<CommandStatus, CommandError> {
@@ -957,9 +975,9 @@ impl CommandJobs {
         id: &str,
         milliseconds: i64,
     ) -> Result<CommandStatus, CommandError> {
-        if milliseconds < -1 {
+        if milliseconds < 0 {
             return Err(CommandError::CommandInvalid(
-                "wait must be -1 or nonnegative milliseconds".into(),
+                "observation duration must be nonnegative milliseconds".into(),
             ));
         }
         let shared = self.shared(id)?;
@@ -975,15 +993,11 @@ impl CommandJobs {
                 }
             }
         };
-        if milliseconds == -1 {
-            Ok(wait.await)
-        } else {
-            Ok(
-                tokio::time::timeout(Duration::from_millis(milliseconds as u64), wait)
-                    .await
-                    .unwrap_or_else(|_| shared.phase.borrow().clone()),
-            )
-        }
+        Ok(
+            tokio::time::timeout(Duration::from_millis(milliseconds as u64), wait)
+                .await
+                .unwrap_or_else(|_| shared.phase.borrow().clone()),
+        )
     }
 
     pub async fn control(
@@ -1656,7 +1670,7 @@ mod bounded_backend_tests {
             source_probe: Mutex::new(None),
             settlement: Mutex::new(None),
             owner_notice_armed: std::sync::atomic::AtomicBool::new(false),
-            report: Mutex::new(None),
+            completion: Mutex::new(None),
             supplied: watch::channel(false).0,
         }
     }

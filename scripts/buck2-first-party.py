@@ -1172,6 +1172,7 @@ def unit_families(package, target):
         pure = ["after_tool", "call_timing", "capabilities", "descriptor", "identity", "lineage", "mailbox", "model_permissions", "notification", "prompt_catalog", "role", "status_tool", "tool_contract", "typed_request", "wait", "workbench_display", "resident_actor::commands::render::tests"]
         owned = ["agent_spec", "cell_context", "cell_model", "command_jobs", "conversation", "forms", "initial_context", "initial_context_properties", "interactive_session", "jev", "kernel", "local_actor", "mount", "recovery", "request", "request_effect", "request_reply_tool", "resident_actor", "resident_interactive", "resident_tools", "resident_workbench", "runtime_observation", "start", "termination"]
         pure_cases = [
+            "resident_actor::command_settlement::tests::terminal_readiness_precedes_capture_and_retains_cleanup_snapshot",
             "recovery::tests::observed_read_leaves_a_live_journal_and_its_torn_tail_untouched",
             "resident_actor::owned_workbench::model_tests::closed_notebook_realm_cleanup_preserves_forward_and_entry_fences",
         ]
