@@ -61,39 +61,6 @@ impl PersistentSession {
             selections,
         })
     }
-
-    /// Publish only after the installer has settled and before its dispatcher
-    /// is exposed. A concurrent public write refuses this entire installation.
-    pub fn publish_source_originals(
-        &mut self,
-        pending: PendingPublishedSourceOriginals,
-    ) -> Result<(), SessionError> {
-        let scope = pending.admitted.scope;
-        if !Arc::ptr_eq(&pending.owner, self.admission_owner())
-            || pending.owner_epoch != self.admission_owner().epoch()
-        {
-            return Err(SessionTransitionReason::OwnerChanged.into());
-        }
-        let current = self
-            .public_visibility_snapshot_in(scope)
-            .ok_or(SessionTransitionReason::ScopeRevoked)?;
-        let view_digest = self
-            .compile_view_digest_in(scope)
-            .ok_or(SessionTransitionReason::ScopeRevoked)?;
-        if current != pending.admitted || view_digest != pending.view_digest {
-            return Err(SessionTransitionReason::PublicBaselineChanged.into());
-        }
-        let epoch = self.prepare_public_visibility_advance(scope)?;
-        let tip = pending.admitted.declaration_tip;
-        self.lib_mut()
-            .set_published_source_context_in(scope, tip, pending.context);
-        for selection in pending.selections {
-            self.lib_mut()
-                .retain_published_source_selection_in(scope, selection);
-        }
-        self.commit_public_visibility_advance(scope, epoch);
-        Ok(())
-    }
 }
 
 /// One source proposal and its exact prospective World request. Keeping them
@@ -432,17 +399,15 @@ impl PersistentSession {
                 .initial_facades_in(scope)
                 .map(|selected| selected.references().to_vec());
             replacement.set_visibility(
-                pending
-                    .admitted
-                    .bindings
-                    .iter()
-                    .map(|(name, id)| super::recovery::RecoveryPublicBinding {
+                pending.admitted.bindings.iter().map(|(name, id)| {
+                    super::recovery::RecoveryPublicBinding {
                         name: name.clone(),
                         owner: super::recovery::RecoveryBindingId {
                             session: lib.id.0,
                             variable: id.raw(),
                         },
-                    }),
+                    }
+                }),
                 self.recovery_source_instances(pending.admitted.source_instances.iter().cloned())?,
             );
             let mut candidate = graph.candidate();

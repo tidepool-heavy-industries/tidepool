@@ -4539,13 +4539,6 @@ where
             .stage_published_source_original_selections_in(scope, selections)?)
     }
 
-    pub fn publish_source_originals(
-        &mut self,
-        pending: super::PendingPublishedSourceOriginals,
-    ) -> Result<(), ResidentError> {
-        Ok(self.state.publish_source_originals(pending)?)
-    }
-
     fn advance_public_visibility(&mut self, scope: ScopeId) {
         self.state.advance_public_visibility(scope);
     }

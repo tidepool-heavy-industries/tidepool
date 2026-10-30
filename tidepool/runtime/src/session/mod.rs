@@ -2116,28 +2116,6 @@ impl SessionLib {
             .and_then(|state| state.exact_context.clone())
     }
 
-    pub(crate) fn set_published_source_context_in(
-        &mut self,
-        scope: ScopeId,
-        tip: Generation,
-        context: Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>,
-    ) {
-        let state = self.tips.entry(scope).or_default();
-        state.tip = tip;
-        state.exact_context = Some(recovery::ScopedCompilerContext::new(context));
-    }
-
-    pub(crate) fn retain_published_source_selection_in(
-        &mut self,
-        scope: ScopeId,
-        selection: Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>,
-    ) {
-        let sources = &mut self.tips.entry(scope).or_default().published_sources;
-        if !sources.iter().any(|old| Arc::ptr_eq(old, &selection)) {
-            sources.push(selection);
-        }
-    }
-
     pub(crate) fn published_source_selections_in(
         &self,
         scope: ScopeId,
