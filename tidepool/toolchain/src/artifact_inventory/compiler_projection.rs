@@ -10009,12 +10009,23 @@ mod tests {
         }
 
         let owner = entries[0].descriptor.owner.clone();
+        let dependency = Arc::new(ArtifactEntry::canonical(
+            crate::certified_products::fixture_module_interface(
+                [2; 32],
+                "foreign",
+                "ConflictDependency",
+                BTreeMap::new(),
+            ),
+        ));
         let conflicting = Arc::new(ArtifactEntry::canonical(
             crate::certified_products::fixture_module_interface(
                 [2; 32],
                 &owner.unit,
                 &owner.module,
-                BTreeMap::new(),
+                BTreeMap::from([(
+                    ("foreign".into(), "ConflictDependency".into()),
+                    dependency.descriptor.interface_sha256,
+                )]),
             ),
         ));
         assert_ne!(
@@ -10023,9 +10034,13 @@ mod tests {
         );
         let other_inventory = ArtifactInventory::default();
         let other = CompilerSourceSupport::new(
-            CompilerInputProjection::from_issued_entries(&[conflicting.clone()]).unwrap(),
+            CompilerInputProjection::from_issued_entries(&[
+                conflicting.clone(),
+                dependency.clone(),
+            ])
+            .unwrap(),
             other_inventory
-                .admit_shared(&other_inventory.empty_view(), vec![conflicting])
+                .admit_shared(&other_inventory.empty_view(), vec![conflicting, dependency])
                 .unwrap(),
             [],
             Default::default(),
