@@ -4,6 +4,7 @@ import importlib.util
 
 
 import contextlib
+import hashlib
 
 
 
@@ -315,20 +316,102 @@ class CompilerServicePackageTests(unittest.TestCase):
             self.assertEqual(state['status'], 'retained-unknown')
             self.assertTrue(state['roots'])
 
-    def test_failure_diagnostics_retain_exact_large_argv_and_bounded_stderr(self):
+    def test_failure_diagnostics_retain_exact_large_argv_and_complete_stderr_with_tail(self):
         with tempfile.TemporaryDirectory() as temporary:
             owner = Path(temporary)
+            outer = owner / 'package-provider.stderr'
+            outer.write_bytes(b'outer provider stream')
             command = ['/nix/bin/nix-store', '--query', *['/nix/store/' + str(index) + '-' + 'x' * 100 for index in range(200)]]
-            failure = subprocess.CalledProcessError(23, command, stderr=b'nix diagnostic' * 1000)
+            stderr = b'nix diagnostic' * 1000 + b'\xff\nfatal: final child diagnostic\n'
+            failure = subprocess.CalledProcessError(23, command, stderr=stderr)
             primary, publication = qualification._retain_package_failure(SimpleNamespace(owner_directory=owner), failure)
             evidence = owner / 'package-provider.failure.json'
             diagnostic = json.loads(evidence.read_text())
+            self.assertEqual(diagnostic['schema'], 2)
             self.assertEqual(diagnostic['argv'], command)
             self.assertEqual(diagnostic['returncode'], 23)
-            self.assertEqual(len(diagnostic['stderr']), 4096)
+            captured = diagnostic['stderr']
+            self.assertEqual(captured['capture'], 'bytes')
+            self.assertEqual(captured['bytes'], len(stderr))
+            self.assertEqual(captured['sha256'], hashlib.sha256(stderr).hexdigest())
+            self.assertEqual(captured['tail'], stderr[-4096:].decode('utf-8', errors='replace'))
+            self.assertEqual(captured['tail_bytes'], 4096)
+            artifact = Path(captured['artifact']['path'])
+            self.assertNotEqual(artifact, outer)
+            self.assertEqual(artifact.read_bytes(), stderr)
+            self.assertEqual(captured['artifact']['bytes'], len(stderr))
+            self.assertEqual(captured['artifact']['sha256'], hashlib.sha256(stderr).hexdigest())
+            self.assertEqual(outer.read_bytes(), b'outer provider stream')
+            self.assertEqual(stat.S_IMODE(artifact.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(evidence.stat().st_mode), 0o600)
+            self.assertIn('fatal: final child diagnostic', primary)
             self.assertIn('sha256=' + qualification.sha256(evidence), primary)
             self.assertFalse(publication)
             self.assertLess(len(primary), 17000)
+
+    def test_failure_diagnostics_preserve_bytes_and_text_for_exit_and_timeout(self):
+        for exception in (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            for stderr in (b'noise\xff\nfatal byte tail\n', 'noise\nfatal text tail: λ\n', b'', ''):
+                with self.subTest(exception=exception.__name__, stderr=stderr), tempfile.TemporaryDirectory() as temporary:
+                    owner = Path(temporary)
+                    command = ['/declared/child', 'argument with spaces']
+                    failure = (exception(19, command, stderr=stderr) if exception is subprocess.CalledProcessError
+                               else exception(command, 0.25, stderr=stderr))
+                    primary, publication = qualification._retain_package_failure(SimpleNamespace(owner_directory=owner), failure)
+                    diagnostic = json.loads((owner / 'package-provider.failure.json').read_text())
+                    captured = diagnostic['stderr']
+                    expected = stderr.encode('utf-8') if isinstance(stderr, str) else stderr
+                    self.assertEqual(Path(captured['artifact']['path']).read_bytes(), expected)
+                    self.assertEqual(captured['bytes'], len(expected))
+                    self.assertEqual(captured['sha256'], hashlib.sha256(expected).hexdigest())
+                    self.assertEqual(captured['tail'], expected.decode('utf-8', errors='replace'))
+                    self.assertEqual(captured['capture'], 'utf-8-text' if isinstance(stderr, str) else 'bytes')
+                    self.assertEqual(diagnostic['argv'], command)
+                    if exception is subprocess.TimeoutExpired:
+                        self.assertEqual(diagnostic['timeout_seconds'], 0.25)
+                        self.assertIn('timeout_seconds=0.25', primary)
+                    else:
+                        self.assertEqual(diagnostic['returncode'], 19)
+                        self.assertIn('status=19', primary)
+                    self.assertIn(captured['tail'], primary)
+                    self.assertFalse(publication)
+
+    def test_child_stderr_publication_failure_keeps_primary_and_report(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            owner = Path(temporary)
+            artifact = owner / 'package-provider.child.stderr'
+            artifact.write_bytes(b'earlier artifact')
+            original_replace = qualification.os.replace
+            def fail_artifact(source, target):
+                if target == artifact:
+                    raise OSError('artifact disk failure')
+                return original_replace(source, target)
+            failure = subprocess.CalledProcessError(23, ['/declared/child'], stderr=b'primary fatal tail')
+            failure.package_cleanup = ['separate cleanup failure']
+            failure.package_publication = ['separate progress publication failure']
+            with patch.object(qualification.os, 'replace', side_effect=fail_artifact):
+                primary, publication = qualification._retain_package_failure(SimpleNamespace(owner_directory=owner), failure)
+            self.assertIn('status=23', primary)
+            self.assertIn('primary fatal tail', primary)
+            self.assertNotIn('disk failure', primary)
+            self.assertEqual(publication, ['child stderr publication: OSError: artifact disk failure'])
+            diagnostic = json.loads((owner / 'package-provider.failure.json').read_text())
+            self.assertEqual(diagnostic['cleanup'], ['separate cleanup failure'])
+            self.assertEqual(diagnostic['publication'], ['separate progress publication failure', *publication])
+            self.assertNotIn('artifact', diagnostic['stderr'])
+            self.assertEqual(diagnostic['stderr']['tail'], 'primary fatal tail')
+            self.assertEqual(artifact.read_bytes(), b'earlier artifact')
+            self.assertEqual(list(owner.glob('.*')), [])
+
+    def test_report_publication_failure_keeps_primary_and_retained_child_stderr(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            owner = Path(temporary)
+            failure = subprocess.TimeoutExpired(['/declared/child'], 0.25, stderr=b'primary fatal tail')
+            with patch.object(qualification, 'write_private_json', side_effect=OSError('report disk failure')):
+                primary, publication = qualification._retain_package_failure(SimpleNamespace(owner_directory=owner), failure)
+            self.assertEqual(primary, qualification._package_failure(failure))
+            self.assertEqual(publication, ['failure report publication: OSError: report disk failure'])
+            self.assertEqual((owner / 'package-provider.child.stderr').read_bytes(), failure.stderr)
 
     def test_provider_failure_preserves_primary_cleanup_and_publication_failures(self):
         with tempfile.TemporaryDirectory() as temporary, self.declared_provider(Path(temporary)) as provider:

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -119,6 +120,30 @@ class PackageProviderLifetimeTests(unittest.TestCase):
         with self.assertRaises(ChildProcessError):
             os.waitpid(child["pid"], os.WNOHANG)
         self.assertFalse((self.root / "late-mutation").exists())
+
+    def test_noisy_failed_and_timed_out_children_retain_fatal_tail_after_reap(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout):
+                stderr = b'noisy child output\n' * 1000 + b'fatal: child tail survives\n'
+                self.program.write_text(
+                    '#!' + sys.executable + '\nimport os, time\n'
+                    'print(os.getpid(), flush=True)\n'
+                    f'os.write(2, {stderr!r})\n'
+                    + ('time.sleep(30)\n' if timeout else 'raise SystemExit(7)\n'))
+                exception = subprocess.TimeoutExpired if timeout else subprocess.CalledProcessError
+                with self.assertRaises(exception) as observed:
+                    qualification._package_subprocess([str(self.program)], stdout_only=True,
+                                                       env=self.environment, timeout=0.2 if timeout else 5)
+                error = observed.exception
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(int(error.stdout), os.WNOHANG)
+                primary, publication = qualification._retain_package_failure(
+                    SimpleNamespace(owner_directory=self.root), error)
+                diagnostic = json.loads((self.root / 'package-provider.failure.json').read_text())
+                self.assertEqual(Path(diagnostic['stderr']['artifact']['path']).read_bytes(), stderr)
+                self.assertEqual(diagnostic['stderr']['tail'], stderr[-4096:].decode())
+                self.assertIn('fatal: child tail survives', primary)
+                self.assertFalse(publication)
 
     def test_multithreaded_parent_refuses_before_spawn(self):
         ready, stop = threading.Event(), threading.Event()

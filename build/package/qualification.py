@@ -65,15 +65,22 @@ def write_json(path: Path, value: dict) -> None:
 
 def write_private_json(path: Path, value: dict) -> None:
     """Atomically publish one owner receipt readable only by its Unix owner."""
+    def write(output):
+        json.dump(value, output, indent=2, sort_keys=True)
+        output.write("\n")
+    _write_private_file(path, "w", write)
+
+
+def _write_private_file(path: Path, mode: str, write) -> None:
+    """Publish private receipt or diagnostic bytes through the same durable owner."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     output = None
     try:
         os.fchmod(fd, 0o600)
-        output = os.fdopen(fd, "w")
+        output = os.fdopen(fd, mode)
         fd = None
-        json.dump(value, output, indent=2, sort_keys=True)
-        output.write("\n")
+        write(output)
         output.flush()
         os.fsync(output.fileno())
         closing, output = output, None
@@ -682,26 +689,38 @@ def _settle_preboot_package_roots(state: dict, plan: Path) -> tuple[str, list[st
     return state["status"].replace("-", "_"), cleanup, publication
 
 
+# Keep provider frames bounded while retaining complete captured stderr separately.
+PACKAGE_FAILURE_STDERR_TAIL_BYTES = 4096
+
+
+def _package_stderr(error: subprocess.CalledProcessError | subprocess.TimeoutExpired) -> bytes:
+    stderr = error.stderr or b""
+    return stderr.encode("utf-8") if isinstance(stderr, str) else stderr
+
+
 def _package_failure(error: BaseException) -> str:
     """Bounded diagnostics retain the exact command and status of subprocess failures."""
     message = type(error).__name__ + ": " + str(error)
-    if isinstance(error, subprocess.CalledProcessError):
+    if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
         # Keep stderr independently budgeted even for closure-sized argv lists.
-        message = type(error).__name__ + "; status=" + str(error.returncode)
+        if isinstance(error, subprocess.CalledProcessError):
+            message = type(error).__name__ + "; status=" + str(error.returncode)
+        else:
+            message = type(error).__name__ + "; timeout_seconds=" + str(error.timeout)
         message += "; argv=" + repr(error.cmd)[:8192]
-        stderr = error.stderr or b""
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode("utf-8", errors="replace")
-        message += "; stderr=" + stderr[:4096]
+        stderr = _package_stderr(error)[-PACKAGE_FAILURE_STDERR_TAIL_BYTES:]
+        message += "; stderr_tail=" + stderr.decode("utf-8", errors="replace")
     return message[:16384]
 
 
 def _retain_package_failure(args, error: BaseException) -> tuple[str, list[str]]:
     primary = _package_failure(error)
     path = args.owner_directory / "package-provider.failure.json"
-    evidence = {"schema": 1, "kind": "compiler-service-provider-failure",
+    publication = []
+    evidence = {"schema": 2, "kind": "compiler-service-provider-failure",
                 "exception": type(error).__name__, "message": str(error)[:16384],
-                "stderr_log": str(args.owner_directory / "package-provider.stderr")}
+                "cleanup": list(getattr(error, "package_cleanup", [])),
+                "publication": list(getattr(error, "package_publication", []))}
     if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
         command = error.cmd
         evidence["argv"] = [str(item) for item in command] if isinstance(command, (list, tuple)) else command
@@ -709,15 +728,26 @@ def _retain_package_failure(args, error: BaseException) -> tuple[str, list[str]]
             evidence["returncode"] = error.returncode
         else:
             evidence["timeout_seconds"] = error.timeout
-        stderr = error.stderr or b""
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode("utf-8", errors="replace")
-        evidence["stderr"] = stderr[:4096]
+        stderr = _package_stderr(error)
+        tail = stderr[-PACKAGE_FAILURE_STDERR_TAIL_BYTES:]
+        captured = {"capture": "utf-8-text" if isinstance(error.stderr, str) else "bytes",
+                    "bytes": len(stderr), "sha256": hashlib.sha256(stderr).hexdigest(),
+                    "tail": tail.decode("utf-8", errors="replace"), "tail_bytes": len(tail)}
+        evidence["stderr"] = captured
+        artifact = args.owner_directory / "package-provider.child.stderr"
+        try:
+            _write_private_file(artifact, "wb", lambda output: output.write(stderr))
+            captured["artifact"] = {"path": str(artifact), "bytes": len(stderr),
+                                    "sha256": captured["sha256"]}
+        except BaseException as publication_error:
+            publication.append("child stderr publication: " + _package_failure(publication_error))
+    evidence["publication"].extend(publication)
     try:
         write_private_json(path, evidence)
-        return primary + "; diagnostics=" + str(path) + "; sha256=" + sha256(path), []
+        return primary + "; diagnostics=" + str(path) + "; sha256=" + sha256(path), publication
     except BaseException as publication_error:
-        return primary, [_package_failure(publication_error)]
+        publication.append("failure report publication: " + _package_failure(publication_error))
+        return primary, publication
 
 
 def _package_reference(path: Path) -> dict:
