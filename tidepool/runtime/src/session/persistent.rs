@@ -2761,7 +2761,7 @@ impl PersistentSession {
                 &binding_changes,
                 next_epoch,
             )?;
-            timing.advance("admit_durable_declaration");
+            timing.advance("admit_declaration");
             let bindings = &mut self.bindings;
             let machine = &mut self.machine;
             let epochs = &mut self.public_visibility_epochs;

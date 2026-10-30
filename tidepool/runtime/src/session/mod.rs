@@ -2799,7 +2799,7 @@ impl SessionLib {
         activate: impl FnOnce(&mut Self, Generation) -> T,
     ) -> Result<T, SessionError> {
         let mut timing = tidepool_toolchain::timing::InvocationTiming::start_scoped(
-            "runtime.declaration_adoption.durable",
+            "runtime.declaration_adoption.persistence",
             "validate",
         );
         let result = (|| {
