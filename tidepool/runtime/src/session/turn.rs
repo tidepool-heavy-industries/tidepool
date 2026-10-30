@@ -5403,37 +5403,48 @@ mod tests {
                             else {
                                 panic!("the checked fixture must compile a native bind");
                             };
-                            artifacts.push(
-                                compiled
-                                    .certification
-                                    .as_ref()
-                                    .unwrap()
-                                    .checked_execution()
-                                    .unwrap()
-                                    .value_interface_certificate()
-                                    .unwrap(),
-                            );
-                            let outcome = match bound.as_slice() {
-                    [binder]
-                        if kind
-                            == tidepool_toolchain::checked_cell::CheckedItemKind::Expression =>
-                    {
-                        resident.run_with_sites("expression_discard", compiled.code(), settlement)
-                    }
-                    [binder] => resident.run_bind_with_sites(
-                        &binder.name,
-                        compiled.code(),
-                        binder,
-                        reservation.value_generation().unwrap(),
-                     settlement),
-                    binders => resident.run_projected_bind_with_sites(
-                        "checkedHome",
-                        compiled.code(),
-                        binders,
-                        reservation.value_generation().unwrap(),
-                     settlement),
-                }
-                .unwrap();
+                            let value_interface = compiled
+                                .certification
+                                .as_ref()
+                                .unwrap()
+                                .checked_execution()
+                                .unwrap()
+                                .value_interface_certificate();
+                            let outcome = if kind
+                                == tidepool_toolchain::checked_cell::CheckedItemKind::Expression
+                            {
+                                assert!(bound.is_empty(), "expression has no capture binders");
+                                assert!(
+                                    value_interface.is_none(),
+                                    "expression has no value interface"
+                                );
+                                resident.run_with_sites(
+                                    "expression_discard",
+                                    compiled.code(),
+                                    settlement,
+                                )
+                            } else {
+                                artifacts.push(
+                                    value_interface.expect("checked binding value interface"),
+                                );
+                                match bound.as_slice() {
+                                    [binder] => resident.run_bind_with_sites(
+                                        &binder.name,
+                                        compiled.code(),
+                                        binder,
+                                        reservation.value_generation().unwrap(),
+                                        settlement,
+                                    ),
+                                    binders => resident.run_projected_bind_with_sites(
+                                        "checkedHome",
+                                        compiled.code(),
+                                        binders,
+                                        reservation.value_generation().unwrap(),
+                                        settlement,
+                                    ),
+                                }
+                            }
+                            .unwrap();
                             assert!(
                                 matches!(
                                     outcome,
@@ -5465,10 +5476,7 @@ mod tests {
                             cell.checked
                                 .items
                                 .iter()
-                                .filter(|item| matches!(
-                                    item.verdict.kind,
-                                    TurnKind::Bind | TurnKind::Expr
-                                ))
+                                .filter(|item| item.verdict.kind == TurnKind::Bind)
                                 .count()
                         );
                         artifacts
