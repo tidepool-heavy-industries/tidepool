@@ -343,6 +343,9 @@ fn owned_daemon_publishes_exact_measurement_identity_and_refuses_inherited_coord
         }
         assert!(!Path::new(&fields["TIDEPOOL_EXTRACT_DAEMON_SOCKET"]).exists());
         assert_eq!(root.join("cache").exists(), code != 0);
+        let observed = tidepool_extract_cmd::read_owned_compiler_service_report(&root).unwrap();
+        assert!(observed.retirement_confirmed());
+        assert_eq!(observed.is_retired_successfully(), code == 0);
     }
     let interrupted_root = dir.path().join("interrupted-owner");
     let interrupted = owned_command(&interrupted_root)
@@ -362,6 +365,11 @@ fn owned_daemon_publishes_exact_measurement_identity_and_refuses_inherited_coord
     assert_eq!(interrupted_lifecycle["action"]["status"], "exited");
     assert_eq!(interrupted_lifecycle["complete"], false);
     assert!(interrupted_root.join("cache").exists());
+    assert!(
+        !tidepool_extract_cmd::read_owned_compiler_service_report(&interrupted_root)
+            .unwrap()
+            .retirement_confirmed()
+    );
     let diagnostic = String::from_utf8_lossy(&interrupted.stderr);
     assert!(diagnostic.contains("owned compiler action"), "{diagnostic}");
     assert!(

@@ -473,8 +473,9 @@ impl OwnedCompilerServiceReport {
             && a.socket_path == b.socket_path
     }
 
-    /// Observe retirement independently of the workload's success. This never
-    /// issues the private retirement capability or authorizes a successor.
+    /// Observe retirement independently of workload success and intentional
+    /// diagnostic retention. This never issues the private retirement capability
+    /// or authorizes a successor.
     pub fn retirement_confirmed(&self) -> bool {
         let r = &self.report;
         let successful_exit = |o: &Observation, status| {
@@ -492,7 +493,10 @@ impl OwnedCompilerServiceReport {
             && r.service_terminal
                 .as_ref()
                 .is_some_and(|t| t.workers_retired && t.socket_retired && t.failures.is_empty())
-            && matches!(r.artifact_retention.status, ObservationStatus::Removed)
+            && matches!(
+                r.artifact_retention.status,
+                ObservationStatus::Removed | ObservationStatus::Retained
+            )
             && r.artifact_retention.failure.is_none()
             && r.source_settlement.failure.is_none()
             && self.acquisition_succeeded()
@@ -819,6 +823,34 @@ mod tests {
             );
             assert!(accepted.same_service_as(&failed));
         }
+        // Failed workloads retain diagnostics after the same confirmed retirement.
+        for retention in [Removed, Retained] {
+            for artifact_failure in [None, Some("artifact retention failed".to_owned())] {
+                let mut failed_action = r.clone();
+                failed_action.action.exit_code = Some(17);
+                failed_action.action.success = Some(false);
+                failed_action.artifact_retention = Observation {
+                    failure: artifact_failure.clone(),
+                    ..Observation::state(retention)
+                };
+                failed_action.publish().unwrap();
+                let observed = read_owned_compiler_service_report(owner.path()).unwrap();
+                assert_eq!(observed.retirement_confirmed(), artifact_failure.is_none());
+                assert!(!observed.is_retired_successfully());
+            }
+        }
+        let mut source_unconfirmed = r.clone();
+        source_unconfirmed.source_settlement = Observation {
+            failure: Some("source retirement unconfirmed".into()),
+            ..Observation::state(Retained)
+        };
+        source_unconfirmed.publish().unwrap();
+        assert!(read_owned_compiler_service_report(owner.path()).is_err());
+        source_unconfirmed.complete = false;
+        source_unconfirmed.publish().unwrap();
+        assert!(!read_owned_compiler_service_report(owner.path())
+            .unwrap()
+            .retirement_confirmed());
         let mut draining = r.clone();
         draining.complete = false;
         draining.daemon_reap = Observation::state(Pending);
