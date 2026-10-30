@@ -425,14 +425,14 @@ impl Blockstore for RecoveryGraph {
     fn get(&self, cid: &Cid) -> anyhow::Result<Option<Vec<u8>>> {
         self.store.ensure_ready()?;
         if let Some(bytes) = self.pending.get(cid) {
-            tidepool_toolchain::host_work::record_host_work(
-                tidepool_toolchain::host_work::HostWorkCounter::RecoveryPendingBlockHit,
+            tidepool_toolchain::timing::record_host_work(
+                tidepool_toolchain::timing::HostWorkCounter::RecoveryPendingBlockHit,
                 1,
             );
             return Ok(Some(bytes.to_vec()));
         }
-        tidepool_toolchain::host_work::record_host_work(
-            tidepool_toolchain::host_work::HostWorkCounter::RecoveryStoredBlockRead,
+        tidepool_toolchain::timing::record_host_work(
+            tidepool_toolchain::timing::HostWorkCounter::RecoveryStoredBlockRead,
             1,
         );
         self.store.get(cid)
