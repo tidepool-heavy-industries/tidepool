@@ -686,6 +686,7 @@ impl Clone for ExactDeclarationContext {
 pub(crate) struct RetainedValueSourceSurface {
     pub(crate) compiler_support: crate::artifact_inventory::CompilerSourceSupport,
     pub(crate) lexical: Vec<ExactLexicalNode>,
+    pub(crate) template_imports: Option<Arc<TemplateImportEvidence>>,
 }
 
 /// One completed cell's immutable source facts. A value selects its own exact
@@ -750,6 +751,7 @@ impl PreparedValueSourceSupport {
     pub(crate) fn retain_output(
         &self,
         value: &CertifiedValueInterface,
+        template: Option<CapturedTemplateImports<'_>>,
     ) -> Result<RetainedValueSourceSurface, CompileError> {
         let interface = value.interface();
         let owner = identity(interface.unit(), interface.module());
@@ -774,7 +776,7 @@ impl PreparedValueSourceSupport {
             .context
             .artifact_view()
             .select_roots(vec![value.artifact_id()])?;
-        self.retain_surface(&view, &BTreeSet::from([owner]))
+        self.retain_surface(&view, &BTreeSet::from([owner]), template)
     }
 
     #[tracing::instrument(
@@ -785,6 +787,7 @@ impl PreparedValueSourceSupport {
         &self,
         value: &ArtifactView,
         value_owners: &BTreeSet<ExactModuleIdentity>,
+        template: Option<CapturedTemplateImports<'_>>,
     ) -> Result<RetainedValueSourceSurface, CompileError> {
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "exact.value_source_surface",
@@ -865,18 +868,22 @@ impl PreparedValueSourceSupport {
                 }
             }
         }
-        let support = self
-            .context
-            .owner
-            .facts
-            .compiler_support
-            .source_support(&source_owners)?;
-        timing.advance("retain_value_custody");
-        let compiler_support = support.retain_custody(value)?;
+        let compiler_support = source_support.capture_value_surface(
+            &source_owners,
+            value,
+            template.as_ref().map(|captured| {
+                (
+                    captured.original,
+                    captured.evidence.graph.keys().cloned().collect(),
+                )
+            }),
+        )?;
+        let template_imports = template.map(|captured| Arc::new(captured.evidence));
         timing.advance("assemble_surface");
         let surface = RetainedValueSourceSurface {
             compiler_support,
             lexical,
+            template_imports,
         };
         timing.finish(true);
         Ok(surface)
@@ -9818,9 +9825,9 @@ pub(crate) struct TemplateImportEvidence {
 }
 
 /// Capture retains physical support until it has entered the checked value.
-pub(crate) struct CapturedTemplateImports {
+pub(crate) struct CapturedTemplateImports<'a> {
     evidence: TemplateImportEvidence,
-    compiler_support: crate::artifact_inventory::CompilerSourceSupport,
+    original: &'a crate::artifact_inventory::CompilerSourceSupport,
 }
 
 fn template_selects_owner(templates: &[String], owner: &ExactModuleIdentity) -> bool {
@@ -9883,41 +9890,13 @@ fn template_import_line(line: &str, owner: &ExactModuleIdentity) -> bool {
         })
 }
 
-impl CapturedTemplateImports {
-    #[tracing::instrument(
-        target = "exomonad_harness::timing",
-        name = "exact.template_imports.into_value_support",
-        level = "debug",
-        skip_all,
-        fields(inclusive = true)
-    )]
-    pub(crate) fn into_value_support(
-        self,
-        support: crate::artifact_inventory::CompilerSourceSupport,
-    ) -> Result<
-        (
-            crate::artifact_inventory::CompilerSourceSupport,
-            Arc<TemplateImportEvidence>,
-        ),
-        CompileError,
-    > {
-        let mut timing = crate::timing::InvocationTiming::start_scoped(
-            "exact.template_imports.into_value_support",
-            "merge_template_support",
-        );
-        let support = support.merge(&self.compiler_support)?;
-        timing.advance("assemble_value_support");
-        let result = (support, Arc::new(self.evidence));
-        timing.finish(true);
-        Ok(result)
-    }
-
+impl<'a> CapturedTemplateImports<'a> {
     #[tracing::instrument(
         target = "exomonad_harness::timing", name = "exact.template_imports.capture",
         level = "debug", skip_all, fields(inclusive = true, template_count = templates.len())
     )]
     pub(crate) fn capture(
-        execution: &Arc<OriginalExecutionEvidence>,
+        execution: &'a Arc<OriginalExecutionEvidence>,
         templates: &[String],
     ) -> Result<Option<Self>, CompileError> {
         let original = execution.context();
@@ -9999,20 +9978,13 @@ impl CapturedTemplateImports {
                 },
             );
         }
-        timing.advance("select_template_interfaces");
-        let template_interfaces = interfaces.support_for_owners(graph.keys().cloned().collect())?;
-        timing.advance("retain_template_availability");
-        let compiler_support = template_interfaces
-            .retain_template_availability(&original.owner.facts.compiler_support)?;
-        drop(template_interfaces);
-        timing.advance("assemble_template_capture");
         let retained = Self {
             evidence: TemplateImportEvidence {
                 producer: original.owner.facts.producer,
                 roots,
                 graph,
             },
-            compiler_support,
+            original: original.compiler_source_support(),
         };
         timing.advance("validate_template_graph");
         retained
@@ -17117,8 +17089,11 @@ impl ExactDeclarationContext {
         value: &ArtifactView,
         support: &[ExactLexicalNode],
     ) -> Result<RetainedValueSourceSurface, CompileError> {
-        PreparedValueSourceSupport::new(Arc::new(self.clone()), support)?
-            .retain_surface(value, &BTreeSet::new())
+        PreparedValueSourceSupport::new(Arc::new(self.clone()), support)?.retain_surface(
+            value,
+            &BTreeSet::new(),
+            None,
+        )
     }
 
     pub(crate) fn extend_program_value_interface(
@@ -23831,9 +23806,24 @@ mod tests {
         )
         .unwrap()
         .expect("an actual imported source root is selected");
-        let (support, template) = captured
-            .into_value_support(context.compiler_source_support().clone())
+        let support = context
+            .compiler_source_support()
+            .capture_value_surface(
+                &context
+                    .compiler_source_support()
+                    .projection()
+                    .snapshot_roles()
+                    .keys()
+                    .cloned()
+                    .collect(),
+                context.artifact_view(),
+                Some((
+                    captured.original,
+                    captured.evidence.graph.keys().cloned().collect(),
+                )),
+            )
             .unwrap();
+        let template = Arc::new(captured.evidence);
         let derived = context.as_ref().clone().rebuild(|facts| {
             facts.compiler_support = support;
             facts.template_imports = Some(template);
@@ -35344,7 +35334,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
             1,
             "the observer detects an explicit full metadata projection",
         );
-        let surface = prepared.retain_output(&value).unwrap();
+        let surface = prepared.retain_output(&value, None).unwrap();
         assert_eq!(
             surface.lexical,
             vec![ExactLexicalNode {
@@ -35364,7 +35354,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
             .get(&identity("fixture", "DormantSource"))
             .is_none());
         assert!(prepared
-            .retain_output(&unowned)
+            .retain_output(&unowned, None)
             .err()
             .unwrap()
             .to_string()
@@ -35372,7 +35362,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
         let wrong_requirements = certificate("ValProduced", vec![]);
         assert_eq!(wrong_requirements.artifact_id(), value.artifact_id());
         assert!(prepared
-            .retain_output(&wrong_requirements)
+            .retain_output(&wrong_requirements, None)
             .err()
             .unwrap()
             .to_string()
@@ -35387,7 +35377,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
         )
         .unwrap();
         assert!(missing
-            .retain_surface(dormant.artifact_view(), &BTreeSet::new())
+            .retain_surface(dormant.artifact_view(), &BTreeSet::new(), None)
             .err()
             .unwrap()
             .to_string()
@@ -35458,7 +35448,9 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
                         .collect(),
                 )
                 .unwrap();
-            let surface = shared.retain_surface(&selected, &BTreeSet::new()).unwrap();
+            let surface = shared
+                .retain_surface(&selected, &BTreeSet::new(), None)
+                .unwrap();
             let expected = if roots == [owner.clone()] {
                 vec![identity("fixture", "InstanceOwner"), owner.clone()]
             } else {

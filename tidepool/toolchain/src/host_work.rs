@@ -77,6 +77,8 @@ pub enum HostWorkCounter {
     CompletedBinderVisit,
     CellStageVisit,
     ValueCapture,
+    SupportClose,
+    CompletionCustodyFold,
     /// Input bytes submitted to verification, including unsupported CID refusals;
     /// this is not a count of bytes actually hashed.
     FrontierVerificationInputByte,
@@ -164,6 +166,8 @@ impl HostWorkCounter {
         Self::CompletedBinderVisit,
         Self::CellStageVisit,
         Self::ValueCapture,
+        Self::SupportClose,
+        Self::CompletionCustodyFold,
         Self::FrontierVerificationInputByte,
         Self::FrontierDecodeInputByte,
         Self::FrontierIssuedScopeLeaf,

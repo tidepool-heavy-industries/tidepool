@@ -1242,6 +1242,87 @@ fn real_cached_home_world_item_admits_its_package_roots() {
         .seal(&admission)
         .expect("the cached HOME World item reaches native END");
     crate::certified_products::assert_actual_world_original_package_refusals(&output);
+    // The value prefix advances per item; template authority stays with each
+    // frozen original output. Recapture through the production fused consumer
+    // and compare with independently closed general composition.
+    for item in output.items() {
+        use crate::artifact_inventory::CompilerSourceSupport;
+        use crate::declaration_context::{CapturedTemplateImports, PreparedValueSourceSupport};
+        use crate::host_work::{HostWorkCounter, HostWorkObservation};
+        let original = item
+            .native_products()
+            .unwrap()
+            .original_execution_evidence()
+            .unwrap();
+        let context = item.compiler_context();
+        assert!(!Arc::ptr_eq(context, original.context()));
+        let value = item
+            .native()
+            .unwrap()
+            .value_interface_certificate()
+            .unwrap();
+        assert!(
+            value.template_imports().is_some(),
+            "the real HOME template must exercise the fused arm"
+        );
+        assert!(context
+            .artifact_view()
+            .artifact_ids()
+            .contains(&value.certified_interface().artifact_id()));
+        assert!(!context
+            .compiler_source_support()
+            .acquired_native_closures()
+            .is_empty());
+        let prepared =
+            PreparedValueSourceSupport::new(context.clone(), item.source_lexical()).unwrap();
+        let templates = ["import qualified CachedPackageWorldHome as Cached".to_owned()];
+        let capture = CapturedTemplateImports::capture(&original, &templates)
+            .unwrap()
+            .unwrap();
+        let work = HostWorkObservation::new();
+        let fused = work
+            .scope(|| prepared.retain_output(value.certified_interface(), Some(capture)))
+            .unwrap();
+        assert_eq!(work.snapshot().get(HostWorkCounter::SupportClose), 1);
+        assert_eq!(fused.template_imports.as_ref(), value.template_imports());
+        let types = original
+            .context()
+            .compiler_source_support()
+            .selected_interfaces()
+            .unwrap()
+            .support_for_owners(vec![owner.clone()])
+            .unwrap();
+        let availability = original
+            .context()
+            .compiler_source_support()
+            .native_availability()
+            .for_compiler_roles(types.compiler_roles(), original.context().artifact_view())
+            .unwrap();
+        let templates = types.retain_normalized_availability(&availability).unwrap();
+        let value_surface = prepared
+            .retain_output(value.certified_interface(), None)
+            .unwrap();
+        let reference = CompilerSourceSupport::merge_with_full_custody_oracle(
+            &value_surface.compiler_support,
+            &templates,
+        )
+        .unwrap();
+        assert_eq!(
+            fused.compiler_support.artifacts().capture_graph_selection(),
+            reference.artifacts().capture_graph_selection()
+        );
+        assert_eq!(
+            fused.compiler_support.native_fact_owner().commitment(),
+            reference.native_fact_owner().commitment()
+        );
+        assert_eq!(
+            fused.compiler_support.artifacts().capture_graph_selection(),
+            value
+                .compiler_source_support()
+                .artifacts()
+                .capture_graph_selection()
+        );
+    }
     let products = output.items()[0]
         .native_products()
         .expect("cached HOME item owns native products");

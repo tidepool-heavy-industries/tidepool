@@ -1702,10 +1702,112 @@ struct SupportDraft {
 }
 
 impl SupportDraft {
+    /// Reconcile whole issued rows while preserving both closed custody sets.
+    /// No acquisition is reconstructed from the resulting namespace.
+    fn merge(self, other: Self) -> Result<Self, CompileError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "exact.compiler_support.merge",
+            "merge_compiler_inputs_with_demand",
+        );
+        let mut selected = self.selected.as_ref().clone();
+        let (artifacts, projection, _) = self.artifacts.merge_compiler_inputs_inner(
+            &self.projection,
+            &other.artifacts,
+            &other.projection,
+            CompilerNativeDemand::SourceSelections {
+                left: Some(&self.input_decisions),
+                right: Some(&other.input_decisions),
+            },
+            CompilerInputValidation::Closed,
+            Some(AdmittedCompilerRowMerge {
+                receiving: self.selected.admitted_roles(),
+                incoming: other.selected.admitted_roles(),
+                selected: &mut selected,
+            }),
+        )?;
+        timing.advance("validate_carried_associations");
+        projection.validate_requirements(
+            selected
+                .values()
+                .flat_map(|row| row.bindings().map(|(_, entry)| entry.as_ref())),
+            |owner| selected.get(owner).map(|row| row.interface().1.as_ref()),
+        )?;
+        timing.advance("combine_acquired_closures");
+        let native_closures = self.native_closures.append(&other.native_closures)?;
+        let support = CompilerSourceSupport::complete_retained(
+            ResolvedCompilerInputs {
+                artifacts,
+                projection,
+                selected,
+                input_decisions: self.input_decisions.clone(),
+            },
+            self.native_offers
+                .iter()
+                .chain(other.native_offers.iter())
+                .cloned(),
+            self.native_availability.clone(),
+            self.native_fact_owner.as_ref(),
+            native_closures,
+            &mut timing,
+        )?;
+        timing.advance("retain_normalized_availability");
+        let result = support.retain_normalized_availability(&other.native_availability);
+        timing.finish(result.is_ok());
+        result
+    }
+
+    fn with_template_availability(
+        self,
+        original: &CompilerSourceSupport,
+    ) -> Result<Self, CompileError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "exact.template_availability",
+            "qualify_original_availability",
+        );
+        let availability = original
+            .native_availability
+            .for_compiler_roles(self.selected.admitted_roles(), &original.artifacts)?;
+        timing.advance("collect_offers");
+        let mut offers = Vec::new();
+        for row in availability.rows() {
+            for offer in row.offers() {
+                if !offers
+                    .iter()
+                    .any(|prior: &IssuedNativeOffer| prior.same_issuance(offer))
+                {
+                    offers.push(offer.clone());
+                }
+            }
+        }
+        timing.advance("retain_offer_custody");
+        let retained = self
+            .artifacts
+            .retain_issued_offer_custody(offers.iter().cloned())?;
+        timing.advance("construct_support");
+        let mut draft = self;
+        draft.artifacts = retained;
+        draft.native_availability = availability;
+        draft.native_offers = offers.into();
+        timing.advance("snapshot_offer_facts");
+        draft.native_offer_facts = draft
+            .native_offers
+            .iter()
+            .map(|offer| Ok((offer.snapshot_identity()?, offer.snapshot_facts())))
+            .collect::<Result<_, CompileError>>()?;
+        // These offers came from the original's immutable fact owner. Maintain
+        // the narrowed maps against that owner so unchanged offer closures keep
+        // their recorded blocks. This baseline supplies no compiler roles or
+        // authority: close still consumes only the draft's selected facts.
+        draft.native_fact_owner = Some(Arc::clone(&original.native_fact_owner));
+        timing.finish(true);
+        Ok(draft)
+    }
+
     /// Close assembly without changing any selected acquisition. Completion
     /// custody is already retained in `artifacts`; native facts are maintained
     /// from the explicit selected owners.
     fn close(self) -> Result<CompilerSourceSupport, CompileError> {
+        crate::host_work::record_host_work(crate::host_work::HostWorkCounter::SupportClose, 1);
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "exact.compiler_support.close",
             "project_selected_rows",
@@ -1784,6 +1886,10 @@ impl SupportDraft {
     ) -> Result<(), CompileError> {
         let completions = self.native_closures.append(incoming)?;
         for completion in incoming.iter() {
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::CompletionCustodyFold,
+                1,
+            );
             self.artifacts = self.artifacts.retain_custody(completion.artifacts())?;
         }
         self.native_closures = completions;
@@ -1859,6 +1965,10 @@ impl SupportDraft {
     fn retain_completion_custody(mut self) -> Result<Self, CompileError> {
         for completion in self.native_closures.iter() {
             crate::host_work::checkpoint()?;
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::CompletionCustodyFold,
+                1,
+            );
             self.artifacts = self.artifacts.retain_custody(completion.artifacts())?;
         }
         Ok(self)
@@ -1913,12 +2023,17 @@ impl CheckedProgramExtension<'_> {
             &new_offers,
             Default::default(),
         )?;
-        let artifacts = incoming
-            .native_closures
-            .iter()
-            .try_fold(artifacts, |view, completion| {
-                view.retain_custody(completion.artifacts())
-            })?;
+        let artifacts =
+            incoming
+                .native_closures
+                .iter()
+                .try_fold(artifacts, |view, completion| {
+                    crate::host_work::record_host_work(
+                        crate::host_work::HostWorkCounter::CompletionCustodyFold,
+                        1,
+                    );
+                    view.retain_custody(completion.artifacts())
+                })?;
         if promotion {
             native_availability =
                 native_availability.for_compiler_roles(selected.admitted_roles(), &artifacts)?;
@@ -3017,6 +3132,14 @@ impl SelectedCompilerInterfaces<'_> {
         owners: Vec<ExactModuleIdentity>,
         purpose: InterfaceProjectionPurpose,
     ) -> Result<CompilerSourceSupport, CompileError> {
+        self.project_interfaces_draft(owners, purpose)?.close()
+    }
+
+    fn project_interfaces_draft(
+        &self,
+        owners: Vec<ExactModuleIdentity>,
+        purpose: InterfaceProjectionPurpose,
+    ) -> Result<SupportDraft, CompileError> {
         let mut projection = CompilerInputProjection::default();
         let mut pending = owners;
         while let Some(owner) = pending.pop() {
@@ -3069,7 +3192,7 @@ impl SelectedCompilerInterfaces<'_> {
                 }
             }
         };
-        SupportDraft {
+        Ok(SupportDraft {
             native_availability: Default::default(),
             projection,
             artifacts,
@@ -3079,8 +3202,7 @@ impl SelectedCompilerInterfaces<'_> {
             native_closures: AcquiredNativeClosures::default(),
             selected: Arc::new(SelectedCompilerRows::from_admitted(selected)),
             input_decisions: RecordedInputNativeDecisions::default(),
-        }
-        .close()
+        })
     }
 
     pub(crate) fn select_owners(
@@ -4473,8 +4595,43 @@ impl CompilerSourceSupport {
         let artifacts = native_closures
             .iter()
             .try_fold(artifacts, |view, completion| {
+                crate::host_work::record_host_work(
+                    crate::host_work::HostWorkCounter::CompletionCustodyFold,
+                    1,
+                );
                 view.retain_custody(completion.artifacts())
             })?;
+        Self::complete_retained(
+            ResolvedCompilerInputs {
+                artifacts,
+                projection,
+                selected,
+                input_decisions,
+            },
+            native_offers,
+            native_availability,
+            prior,
+            native_closures,
+            timing,
+        )
+    }
+
+    /// Both operands' exact roots and custody have already entered this view.
+    /// Caller-owned acquired closures are checked separately, never reselected.
+    fn complete_retained(
+        inputs: ResolvedCompilerInputs,
+        native_offers: impl IntoIterator<Item = IssuedNativeOffer>,
+        native_availability: crate::declaration_context::RequestNativeAvailability,
+        prior: Option<&Arc<crate::exact_context::PublicationNativeFacts>>,
+        native_closures: AcquiredNativeClosures,
+        timing: &mut crate::timing::InvocationTiming,
+    ) -> Result<SupportDraft, CompileError> {
+        let ResolvedCompilerInputs {
+            artifacts,
+            projection,
+            selected,
+            input_decisions,
+        } = inputs;
         timing.advance("retain_issued_offer_custody");
         let mut offers = Vec::new();
         let mut native_offer_facts = prior.map(|p| p.offers.clone()).unwrap_or_default();
@@ -5477,62 +5634,6 @@ impl CompilerSourceSupport {
         &self.input_decisions.facts
     }
 
-    #[tracing::instrument(
-        target = "exomonad_harness::timing",
-        name = "exact.template_availability",
-        level = "debug",
-        skip_all,
-        fields(inclusive = true)
-    )]
-    pub(crate) fn retain_template_availability(
-        &self,
-        original: &Self,
-    ) -> Result<Self, CompileError> {
-        let mut timing = crate::timing::InvocationTiming::start_scoped(
-            "exact.template_availability",
-            "qualify_original_availability",
-        );
-        let availability = original
-            .native_availability
-            .for_compiler_roles(self.compiler_roles(), &original.artifacts)?;
-        timing.advance("collect_offers");
-        let mut offers = Vec::new();
-        for row in availability.rows() {
-            for offer in row.offers() {
-                if !offers
-                    .iter()
-                    .any(|prior: &IssuedNativeOffer| prior.same_issuance(offer))
-                {
-                    offers.push(offer.clone());
-                }
-            }
-        }
-        timing.advance("retain_offer_custody");
-        let retained = self
-            .artifacts
-            .retain_issued_offer_custody(offers.iter().cloned())?;
-        timing.advance("construct_support");
-        let mut draft = self.reopen();
-        draft.artifacts = retained;
-        draft.native_availability = availability;
-        draft.native_offers = offers.into();
-        timing.advance("snapshot_offer_facts");
-        draft.native_offer_facts = draft
-            .native_offers
-            .iter()
-            .map(|offer| Ok((offer.snapshot_identity()?, offer.snapshot_facts())))
-            .collect::<Result<_, CompileError>>()?;
-        // These offers came from the original's immutable fact owner. Maintain
-        // the narrowed maps against that owner so unchanged offer closures keep
-        // their recorded blocks. This baseline supplies no compiler roles or
-        // authority: close still consumes only the draft's selected facts.
-        draft.native_fact_owner = Some(Arc::clone(&original.native_fact_owner));
-        timing.advance("close_support");
-        let result = draft.close();
-        timing.finish(result.is_ok());
-        result
-    }
-
     pub(crate) fn seed_native_group_rows(
         &self,
         bindings: &BTreeSet<NativeGroupBinding>,
@@ -6190,12 +6291,16 @@ impl CompilerSourceSupport {
         }
         // Completion custody joins the acquired artifacts before the draft
         // exists; `close` never re-folds it.
-        let artifacts = inputs
-            .acquired_native_closures()
-            .iter()
-            .try_fold(artifacts.clone(), |view, completion| {
+        let artifacts = inputs.acquired_native_closures().iter().try_fold(
+            artifacts.clone(),
+            |view, completion| {
+                crate::host_work::record_host_work(
+                    crate::host_work::HostWorkCounter::CompletionCustodyFold,
+                    1,
+                );
                 view.retain_custody(completion.artifacts())
-            })?;
+            },
+        )?;
         SupportDraft {
             projection,
             artifacts,
@@ -6805,10 +6910,37 @@ impl CompilerSourceSupport {
         self.project_acquired_rows(projection, artifacts, self.native_offers.iter().cloned())
     }
 
+    /// Capture the advancing value's surface and the original execution's
+    /// template selection together. The two issuers retain independent bindings.
+    pub(crate) fn capture_value_surface(
+        &self,
+        owners: &BTreeSet<ExactModuleIdentity>,
+        value: &ArtifactView,
+        template: Option<(&Self, Vec<ExactModuleIdentity>)>,
+    ) -> Result<Self, CompileError> {
+        let mut draft = self.source_support_draft(owners)?;
+        draft.artifacts = draft.artifacts.retain_custody(value)?;
+        if let Some((original, owners)) = template {
+            let templates = original
+                .selected_interfaces()?
+                .project_interfaces_draft(owners, InterfaceProjectionPurpose::PreserveCustody)?
+                .with_template_availability(original)?;
+            draft = draft.merge(templates)?;
+        }
+        draft.close()
+    }
+
     pub(crate) fn source_support(
         &self,
         owners: &BTreeSet<ExactModuleIdentity>,
     ) -> Result<Self, CompileError> {
+        self.source_support_draft(owners)?.close()
+    }
+
+    fn source_support_draft(
+        &self,
+        owners: &BTreeSet<ExactModuleIdentity>,
+    ) -> Result<SupportDraft, CompileError> {
         let mut projection = CompilerInputProjection::default();
         let mut selected = BTreeMap::new();
         let mut pending = owners
@@ -6879,8 +7011,7 @@ impl CompilerSourceSupport {
             selected,
             input_decisions: decisions,
         }
-        .retain_completion_custody()?
-        .close()
+        .retain_completion_custody()
     }
 
     /// Type evidence adds selected interfaces while the receiver continues to
@@ -6914,48 +7045,7 @@ impl CompilerSourceSupport {
             left_offers = self.native_offers.len(), right_offers = other.native_offers.len())
     )]
     pub(crate) fn merge(&self, other: &Self) -> Result<Self, CompileError> {
-        let mut timing = crate::timing::InvocationTiming::start_scoped(
-            "exact.compiler_support.merge",
-            "merge_compiler_inputs_with_demand",
-        );
-        let inputs = ArtifactView::merge_admitted_compiler_supports(self, other)?;
-        timing.advance("validate_carried_associations");
-        // The solver carries each whole selected row from its actual issuer.
-        // Additional custody cannot replace those acquired inputs.
-        inputs.projection.validate_requirements(
-            inputs
-                .selected
-                .values()
-                .flat_map(|row| row.bindings().map(|(_, entry)| entry.as_ref())),
-            |owner| {
-                inputs
-                    .selected
-                    .get(owner)
-                    .map(|row| row.interface().1.as_ref())
-            },
-        )?;
-        timing.advance("combine_acquired_closures");
-        let native_closures = self.native_closures.append(&other.native_closures)?;
-        let support = Self::complete_resolved(
-            inputs,
-            self.native_offers
-                .iter()
-                .chain(other.native_offers.iter())
-                .cloned(),
-            self.native_availability.clone(),
-            Some(&self.native_fact_owner),
-            native_closures,
-            &mut timing,
-        )?;
-        timing.advance("retain_normalized_availability");
-        let result = support
-            .retain_normalized_availability(other.native_availability())
-            .and_then(|support| {
-                timing.advance("close_support");
-                support.close()
-            });
-        timing.finish(result.is_ok());
-        result
+        self.reopen().merge(other.reopen())?.close()
     }
 
     /// Lifetime custody includes authored private helpers, independently of
@@ -7704,6 +7794,56 @@ impl CompilerInputProjection {
                 Ok(original)
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl CompilerSourceSupport {
+    // Reference the former closed-intermediate sequence. The same solver
+    // and qualifier stay authoritative; this oracle isolates whether moving
+    // their assembly boundary changes final facts or refusal behavior.
+    pub(crate) fn merge_with_full_custody_oracle(
+        left: &CompilerSourceSupport,
+        right: &CompilerSourceSupport,
+    ) -> Result<CompilerSourceSupport, CompileError> {
+        let inputs = ArtifactView::merge_acquired_compiler_rows(
+            left,
+            right,
+            CompilerInputValidation::Closed,
+            CompilerNativeDemand::SourceSelections {
+                left: Some(left.input_decisions()),
+                right: Some(right.input_decisions()),
+            },
+        )?;
+        inputs.projection.validate_requirements(
+            inputs
+                .selected
+                .values()
+                .flat_map(|row| row.bindings().map(|(_, entry)| entry.as_ref())),
+            |owner| {
+                inputs
+                    .selected
+                    .get(owner)
+                    .map(|row| row.interface().1.as_ref())
+            },
+        )?;
+        let mut timing =
+            crate::timing::InvocationTiming::start_scoped("test.closed_intermediate", "assemble");
+        let intermediate = CompilerSourceSupport::complete_resolved(
+            inputs,
+            left.native_offers
+                .iter()
+                .chain(right.native_offers.iter())
+                .cloned(),
+            left.native_availability.clone(),
+            Some(&left.native_fact_owner),
+            left.native_closures.append(&right.native_closures)?,
+            &mut timing,
+        )?
+        .close()?;
+        let result = intermediate.retain_normalized_availability(right.native_availability());
+        timing.finish(result.is_ok());
+        result
     }
 }
 
@@ -9787,7 +9927,11 @@ mod tests {
         let source_root = source.native_fact_owner.commitment();
 
         take_native_fact_work();
-        let retained = interfaces.retain_template_availability(&source).unwrap();
+        let retained = interfaces
+            .reopen()
+            .with_template_availability(&source)
+            .and_then(SupportDraft::close)
+            .unwrap();
         let incremental = take_native_fact_work();
         let cold = PublicationNativeFacts::maintain(
             None,
@@ -9841,7 +9985,11 @@ mod tests {
             .support_for_owners(vec![entries[0].descriptor.owner.clone()])
             .unwrap();
         assert!(subset.selected.rows.len() < source.selected.rows.len());
-        let narrowed = subset.retain_template_availability(&source).unwrap();
+        let narrowed = subset
+            .reopen()
+            .with_template_availability(&source)
+            .and_then(SupportDraft::close)
+            .unwrap();
         let cold_subset = PublicationNativeFacts::maintain(
             None,
             PublicationNativeMaps {
@@ -9914,49 +10062,165 @@ mod tests {
     }
 
     #[test]
+    fn fused_value_template_support_matches_composition_and_cold_facts() {
+        use crate::exact_context::{PublicationNativeFacts, PublicationNativeMaps};
+        use crate::host_work::{HostWorkCounter, HostWorkObservation};
+        let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+        let entries = decision_affinity_entries();
+        let issue =
+            |entries: Vec<Arc<ArtifactEntry>>,
+             validation: &mut crate::recovery_artifacts::PackageInterfaceValidation| {
+                let inventory = ArtifactInventory::default();
+                CompilerSourceSupport::from_selected_issuance(
+                    CompilerInputProjection::from_issued_entries(&entries).unwrap(),
+                    inventory
+                        .admit_shared(&inventory.empty_view(), entries)
+                        .unwrap(),
+                    validation,
+                )
+                .unwrap()
+            };
+        let source = issue(entries.clone(), &mut validation);
+        let mut distinct_entries = entries.clone();
+        let sibling = Arc::new(ArtifactEntry::canonical(
+            crate::certified_products::fixture_module_interface(
+                [2; 32],
+                "fixture",
+                "UnusedCaptureSibling",
+                BTreeMap::new(),
+            ),
+        ));
+        let sibling_id = sibling.descriptor.id;
+        let sibling_owner = Arc::downgrade(&sibling);
+        distinct_entries.push(sibling);
+        let other = issue(distinct_entries, &mut validation);
+        assert!(
+            source
+                .selected
+                .iter()
+                .any(|(owner, row)| row.interface().0 != other.selected[owner].interface().0),
+            "equal payloads must have genuinely different issued bindings"
+        );
+        let all = source
+            .projection
+            .roles
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let one = BTreeSet::from([entries[0].descriptor.owner.clone()]);
+        let empty_value = source.artifacts.inventory().empty_view();
+        let mut accepted = 0;
+        for original in [&source, &other] {
+            for owners in [&all, &one, &BTreeSet::new()] {
+                for template_owners in [
+                    all.iter().cloned().collect::<Vec<_>>(),
+                    one.iter().cloned().collect(),
+                ] {
+                    let template = original
+                        .selected_interfaces()
+                        .unwrap()
+                        .support_for_owners(template_owners.clone())
+                        .unwrap()
+                        .reopen()
+                        .with_template_availability(original)
+                        .unwrap()
+                        .close()
+                        .unwrap();
+                    let narrowed = source
+                        .source_support(owners)
+                        .unwrap()
+                        .retain_custody(&empty_value)
+                        .unwrap();
+                    let reference =
+                        CompilerSourceSupport::merge_with_full_custody_oracle(&narrowed, &template);
+                    let work = HostWorkObservation::new();
+                    let actual = work.scope(|| {
+                        source.capture_value_surface(
+                            owners,
+                            &empty_value,
+                            Some((original, template_owners)),
+                        )
+                    });
+                    assert_eq!(actual.is_ok(), reference.is_ok());
+                    let (Ok(actual), Ok(reference)) = (actual, reference) else {
+                        continue;
+                    };
+                    accepted += 1;
+                    assert_eq!(work.snapshot().get(HostWorkCounter::SupportClose), 1);
+                    assert_eq!(
+                        work.snapshot().get(HostWorkCounter::CompletionCustodyFold),
+                        0
+                    );
+                    assert_eq!(actual.projection, reference.projection);
+                    assert_eq!(
+                        actual.input_decisions.facts,
+                        reference.input_decisions.facts
+                    );
+                    assert_eq!(
+                        actual.artifacts.capture_graph_selection(),
+                        reference.artifacts.capture_graph_selection()
+                    );
+                    assert_eq!(
+                        actual.native_fact_owner.commitment(),
+                        reference.native_fact_owner.commitment()
+                    );
+                    for (owner, row) in actual.selected.iter() {
+                        assert!(row.same_selected_acquisition(&reference.selected[owner]));
+                    }
+                    let cold = PublicationNativeFacts::maintain(
+                        None,
+                        PublicationNativeMaps {
+                            roles: actual.projection.recorded_roles.clone(),
+                            offers: actual.native_offer_facts.clone(),
+                            native_availability: actual
+                                .native_availability
+                                .persistent_facts()
+                                .clone(),
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(actual.native_fact_owner.commitment(), cold.commitment());
+                    let narrowed = actual.source_support(&one).unwrap();
+                    let rejoined = narrowed.merge(&actual).unwrap();
+                    let expected_rejoined = reference
+                        .source_support(&one)
+                        .unwrap()
+                        .merge(&reference)
+                        .unwrap();
+                    assert_eq!(
+                        rejoined.native_fact_owner.commitment(),
+                        expected_rejoined.native_fact_owner.commitment()
+                    );
+                    assert_eq!(
+                        rejoined.artifacts.capture_graph_selection(),
+                        expected_rejoined.artifacts.capture_graph_selection()
+                    );
+                }
+            }
+        }
+        assert!(
+            accepted >= 6,
+            "same and distinct issuer histories must be accepted"
+        );
+        let retained = source
+            .capture_value_surface(
+                &BTreeSet::new(),
+                &empty_value,
+                Some((&other, one.into_iter().collect())),
+            )
+            .unwrap();
+        assert!(!retained.artifacts.artifact_ids().contains(&sibling_id));
+        drop(other);
+        assert!(
+            sibling_owner.upgrade().is_none(),
+            "narrowed template custody must release unrelated issuer payloads"
+        );
+        assert!(!retained.artifacts.artifact_ids().is_empty());
+    }
+
+    #[test]
     fn support_merge_closes_once_after_normalizing_final_selected_rows() {
         use crate::exact_context::take_native_fact_work;
-
-        // Reference the former closed-intermediate sequence. The same solver
-        // and qualifier stay authoritative; this oracle isolates whether moving
-        // their assembly boundary changes final facts or refusal behavior.
-        fn closed_intermediate(
-            left: &CompilerSourceSupport,
-            right: &CompilerSourceSupport,
-        ) -> Result<CompilerSourceSupport, CompileError> {
-            let inputs = ArtifactView::merge_admitted_compiler_supports(left, right)?;
-            inputs.projection.validate_requirements(
-                inputs
-                    .selected
-                    .values()
-                    .flat_map(|row| row.bindings().map(|(_, entry)| entry.as_ref())),
-                |owner| {
-                    inputs
-                        .selected
-                        .get(owner)
-                        .map(|row| row.interface().1.as_ref())
-                },
-            )?;
-            let mut timing = crate::timing::InvocationTiming::start_scoped(
-                "test.closed_intermediate",
-                "assemble",
-            );
-            let intermediate = CompilerSourceSupport::complete_resolved(
-                inputs,
-                left.native_offers
-                    .iter()
-                    .chain(right.native_offers.iter())
-                    .cloned(),
-                left.native_availability.clone(),
-                Some(&left.native_fact_owner),
-                left.native_closures.append(&right.native_closures)?,
-                &mut timing,
-            )?
-            .close()?;
-            let result = intermediate.retain_normalized_availability(right.native_availability());
-            timing.finish(result.is_ok());
-            result
-        }
 
         let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
             Default::default(),
@@ -9989,7 +10253,8 @@ mod tests {
             take_native_fact_work();
             let merged = types.merge(&source).unwrap();
             let single_work = take_native_fact_work();
-            let reference = closed_intermediate(&types, &source).unwrap();
+            let reference =
+                CompilerSourceSupport::merge_with_full_custody_oracle(&types, &source).unwrap();
             let intermediate_work = take_native_fact_work();
             assert!(single_work.materializers_started < intermediate_work.materializers_started,
                 "one final immutable assembly: single={single_work:?}, intermediate={intermediate_work:?}");
@@ -10031,7 +10296,8 @@ mod tests {
                 assert_eq!(merged.projection.recorded_roles[owner], row.recorded_row());
             }
             let unchanged = source.merge(&types).unwrap();
-            let unchanged_reference = closed_intermediate(&source, &types).unwrap();
+            let unchanged_reference =
+                CompilerSourceSupport::merge_with_full_custody_oracle(&source, &types).unwrap();
             assert_eq!(
                 unchanged.native_fact_owner.commitment(),
                 unchanged_reference.native_fact_owner.commitment()
@@ -10080,7 +10346,10 @@ mod tests {
             Default::default(),
         )
         .unwrap();
-        for refused in [source.merge(&other), closed_intermediate(&source, &other)] {
+        for refused in [
+            source.merge(&other),
+            CompilerSourceSupport::merge_with_full_custody_oracle(&source, &other),
+        ] {
             assert!(matches!(
                 refused,
                 Err(CompileError::ArtifactInventory(ArtifactInventoryError {

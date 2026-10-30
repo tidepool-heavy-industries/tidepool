@@ -9474,21 +9474,6 @@ impl ArtifactView {
         self.merge_compiler_inputs_inner(projection, other, incoming, demand, validation, None)
     }
 
-    fn merge_admitted_compiler_supports(
-        left: &CompilerSourceSupport,
-        right: &CompilerSourceSupport,
-    ) -> Result<compiler_projection::ResolvedCompilerInputs, CompileError> {
-        Self::merge_acquired_compiler_rows(
-            left,
-            right,
-            CompilerInputValidation::Closed,
-            CompilerNativeDemand::SourceSelections {
-                left: Some(left.input_decisions()),
-                right: Some(right.input_decisions()),
-            },
-        )
-    }
-
     fn merge_admitted_output_fragments(
         left: &CompilerSourceSupport,
         right: &CompilerSourceSupport,
@@ -12700,7 +12685,14 @@ mod tests {
                     .unwrap()
                     .support_for_owners(vec![native.descriptor.owner.clone()])
                     .unwrap();
-                types.retain_template_availability(&complete).unwrap()
+                types
+                    .retain_normalized_availability(
+                        &complete
+                            .native_availability()
+                            .for_compiler_roles(types.compiler_roles(), complete.artifacts())
+                            .unwrap(),
+                    )
+                    .unwrap()
             };
         let mut support = issue(&left, &mut offer_validation);
         let key = NativeGroupKey {

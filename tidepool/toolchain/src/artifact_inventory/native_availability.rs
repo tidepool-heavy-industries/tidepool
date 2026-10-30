@@ -4654,7 +4654,14 @@ mod normalized_dependency_tests {
         let types = interfaces
             .support_for_owners(vec![root_owner.clone()])
             .unwrap();
-        let retained = types.retain_template_availability(&complete).unwrap();
+        let retained = types
+            .retain_normalized_availability(
+                &complete
+                    .native_availability()
+                    .for_compiler_roles(types.compiler_roles(), complete.artifacts())
+                    .unwrap(),
+            )
+            .unwrap();
         assert_eq!(retained.compiler_roles().len(), 1);
         assert!(retained
             .compiler_roles()
@@ -5079,8 +5086,14 @@ mod normalized_dependency_tests {
         let hidden_owner = canonical.descriptor.owner.clone();
         let visible = interfaces
             .support_for_owners(vec![hidden_owner.clone()])
-            .unwrap()
-            .retain_template_availability(&retained)
+            .unwrap();
+        let visible = visible
+            .retain_normalized_availability(
+                &retained
+                    .native_availability()
+                    .for_compiler_roles(visible.compiler_roles(), retained.artifacts())
+                    .unwrap(),
+            )
             .unwrap();
         let context = ExactDeclarationContext::new(&[], &[], vec![])
             .unwrap()

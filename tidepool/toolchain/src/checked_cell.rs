@@ -2178,15 +2178,9 @@ impl CheckedValueInputs {
         let crate::declaration_context::RetainedValueSourceSurface {
             compiler_support: retained_support,
             lexical: source_lexical,
-        } = support.retain_output(&certificate)?;
-        timing.advance("admit_template_support");
-        let (compiler_support, template_imports) = match template_imports {
-            Some(captured) => {
-                let (support, evidence) = captured.into_value_support(retained_support)?;
-                (support, Some(evidence))
-            }
-            None => (retained_support, None),
-        };
+            template_imports,
+        } = support.retain_output(&certificate, template_imports)?;
+        let compiler_support = retained_support;
         timing.advance("assemble_value_artifact");
         let mut input = input;
         input.path = row.checked_value_interface().path.clone();
@@ -5293,7 +5287,7 @@ mod tests {
             .unwrap();
         let surface = crate::declaration_context::PreparedValueSourceSupport::new(context, &[])
             .unwrap()
-            .retain_output(&produced.0)
+            .retain_output(&produced.0, None)
             .unwrap();
         (surface, row, produced.0.clone())
     }
@@ -5655,7 +5649,7 @@ mod tests {
             broad_value,
             "already issued requests keep their original complete owner"
         );
-        let retained = support.retain_output(&produced.0).unwrap();
+        let retained = support.retain_output(&produced.0, None).unwrap();
         drop(broad);
         drop(full_context);
         drop(support);
@@ -7025,7 +7019,7 @@ mod tests {
                 let result = crate::declaration_context::RetainedArtifactMaterialization::capture_checked_value(
                     prepared_context.compiler_source_support(),
                     crate::declaration_context::CheckedValueRowSource::Produced(&produced.1),
-                ).map(|(product, _)| product).and_then(|row| prepared_support.retain_output(&interface).map(|surface| (surface, row, interface.clone())));
+                ).map(|(product, _)| product).and_then(|row| prepared_support.retain_output(&interface, None).map(|surface| (surface, row, interface.clone())));
                 let captured = match result {
                     Ok(captured) => captured,
                     Err(error) => {
@@ -7310,7 +7304,7 @@ mod tests {
                 original.lexical_graph(),
             )
             .unwrap()
-            .retain_output(&produced.0)
+            .retain_output(&produced.0, None)
             .unwrap();
             assert_eq!(
                 surface.compiler_support.projection().snapshot_roles()[&owner].original(),

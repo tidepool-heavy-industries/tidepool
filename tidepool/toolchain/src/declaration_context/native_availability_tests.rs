@@ -3928,12 +3928,18 @@ fn direct_native_advertisement_follows_canonical_binding_and_keeps_historical_pe
     let interfaces = complete
         .iter()
         .map(|support| {
-            support
+            let types = support
                 .selected_interfaces()
                 .unwrap()
                 .support_for_owners(vec![owner.clone()])
-                .unwrap()
-                .retain_template_availability(support)
+                .unwrap();
+            types
+                .retain_normalized_availability(
+                    &support
+                        .native_availability()
+                        .for_compiler_roles(types.compiler_roles(), support.artifacts())
+                        .unwrap(),
+                )
                 .unwrap()
         })
         .collect::<Vec<_>>();
@@ -4192,8 +4198,14 @@ fn direct_native_advertisement_uses_descendant_contribution_without_sibling_cust
         .selected_interfaces()
         .unwrap()
         .support_for_owners(owners.clone())
-        .unwrap()
-        .retain_template_availability(&issued)
+        .unwrap();
+    let types = types
+        .retain_normalized_availability(
+            &issued
+                .native_availability()
+                .for_compiler_roles(types.compiler_roles(), issued.artifacts())
+                .unwrap(),
+        )
         .unwrap();
     let context = ExactDeclarationContext::new(&[], &[], vec![])
         .unwrap()
@@ -4701,7 +4713,14 @@ fn unchanged_native_availability_merge_preserves_indirect_permissions() {
         .unwrap()
         .support_for_owners(vec![root_owner])
         .unwrap();
-    let support = selected.retain_template_availability(&complete).unwrap();
+    let support = selected
+        .retain_normalized_availability(
+            &complete
+                .native_availability()
+                .for_compiler_roles(selected.compiler_roles(), complete.artifacts())
+                .unwrap(),
+        )
+        .unwrap();
     let hidden_owner = identity(&products[0].owner().unit, &products[0].owner().module);
     assert!(!support
         .projection()
@@ -5646,12 +5665,18 @@ fn candidate_availability_preserves_interface_only_with_historical_dependency() 
             if dependency_in_roles {
                 owners.push(entries[0].descriptor.owner.clone());
             }
-            complete
+            let types = complete
                 .selected_interfaces()
                 .unwrap()
                 .support_for_owners(owners)
-                .unwrap()
-                .retain_template_availability(&complete)
+                .unwrap();
+            types
+                .retain_normalized_availability(
+                    &complete
+                        .native_availability()
+                        .for_compiler_roles(types.compiler_roles(), complete.artifacts())
+                        .unwrap(),
+                )
                 .unwrap()
         };
         if !dependency_in_roles {
@@ -9571,7 +9596,11 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
             // Only the checked availability owner transfers permission. Raw Full
             // custody independently preserves proof scopes without selecting groups.
             let support = baseline
-                .retain_template_availability(&available)
+                .retain_normalized_availability(
+                    &available.native_availability()
+                        .for_compiler_roles(baseline.compiler_roles(), available.artifacts())
+                        .unwrap(),
+                )
                 .unwrap()
                 .retain_offers(full_support.native_offers().iter().cloned())
                 .unwrap();
@@ -10766,11 +10795,6 @@ fn private_input_consumers_preserve_role_issuer_over_historical_canonical_custod
 #[test]
 #[ignore = "requires the declared rooted compiler service; toolchain_source_proof_pairing_test owns it"]
 fn retained_template_capture_uses_selected_canonical_with_historical_custody() {
-    let offer_operation = std::sync::Arc::new(
-        tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-    );
-    let mut offer_validation =
-        crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
     let fixture = compiled_publication_fixture();
     let actual_owner = fixture.original.descriptor.owner.clone();
     let captured = CapturedTemplateImports::capture(
@@ -10792,21 +10816,37 @@ fn retained_template_capture_uses_selected_canonical_with_historical_custody() {
             fixture.source.artifact_view(),
         )
         .unwrap();
+    let template_support = captured
+        .original
+        .selected_interfaces()
+        .unwrap()
+        .support_for_owners(captured.evidence.graph.keys().cloned().collect())
+        .unwrap();
+    let template_support = template_support
+        .retain_normalized_availability(
+            &captured
+                .original
+                .native_availability()
+                .for_compiler_roles(
+                    template_support.compiler_roles(),
+                    captured.original.artifacts(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
     captured
         .evidence
         .validate(
             fixture.source.toolchain_identity_sha256(),
-            captured.compiler_support.artifacts(),
+            template_support.artifacts(),
         )
         .expect("the actual template evidence validates against its narrowed TYPE custody");
-    assert!(captured
-        .compiler_support
+    assert!(template_support
         .projection()
         .roles()
         .iter()
         .all(|role| role.original().is_none()));
-    assert!(captured
-        .compiler_support
+    assert!(template_support
         .artifacts()
         .selected_native_groups()
         .is_empty());
@@ -10823,9 +10863,99 @@ fn retained_template_capture_uses_selected_canonical_with_historical_custody() {
             fixture.source.artifact_view()
         )
         .is_err());
-    let (actual_support, _) = captured
-        .into_value_support(fixture.source.compiler_source_support().clone())
+    let source_support = fixture.source.compiler_source_support();
+    use crate::artifact_inventory::CompilerSourceSupport;
+    use crate::host_work::{HostWorkCounter, HostWorkObservation};
+    let source_owners = source_support
+        .projection()
+        .snapshot_roles()
+        .keys()
+        .cloned()
+        .collect();
+    assert!(
+        !source_support.acquired_native_closures().is_empty(),
+        "the actual compiled output must carry acquired closures"
+    );
+    let merge_work = HostWorkObservation::new();
+    let merged = merge_work
+        .scope(|| source_support.merge(&template_support))
         .unwrap();
+    assert_eq!(
+        merge_work
+            .snapshot()
+            .get(HostWorkCounter::CompletionCustodyFold),
+        0
+    );
+    assert!(merged
+        .acquired_native_closures()
+        .same_held_owners(source_support.acquired_native_closures()));
+    let narrowed = source_support
+        .source_support(&source_owners)
+        .unwrap()
+        .retain_custody(source_support.artifacts())
+        .unwrap();
+    let oracle_work = HostWorkObservation::new();
+    let reference = oracle_work
+        .scope(|| {
+            CompilerSourceSupport::merge_with_full_custody_oracle(&narrowed, &template_support)
+        })
+        .unwrap();
+    assert!(
+        oracle_work
+            .snapshot()
+            .get(HostWorkCounter::CompletionCustodyFold)
+            > 0,
+        "the independent oracle restores real acquired closure custody"
+    );
+    assert_eq!(
+        merged.artifacts().capture_graph_selection(),
+        reference.artifacts().capture_graph_selection()
+    );
+    let narrowed_again = merged
+        .source_support(&BTreeSet::from([actual_owner.clone()]))
+        .unwrap();
+    let rejoined = narrowed_again.merge(source_support).unwrap();
+    let restored =
+        CompilerSourceSupport::merge_with_full_custody_oracle(&narrowed_again, source_support)
+            .unwrap();
+    assert_eq!(
+        rejoined.artifacts().capture_graph_selection(),
+        restored.artifacts().capture_graph_selection()
+    );
+    assert_eq!(
+        rejoined.native_fact_owner().commitment(),
+        restored.native_fact_owner().commitment()
+    );
+    let work = HostWorkObservation::new();
+    let actual_support = work
+        .scope(|| {
+            source_support.capture_value_surface(
+                &source_owners,
+                source_support.artifacts(),
+                Some((
+                    captured.original,
+                    captured.evidence.graph.keys().cloned().collect(),
+                )),
+            )
+        })
+        .unwrap();
+    assert_eq!(work.snapshot().get(HostWorkCounter::SupportClose), 1);
+    assert_eq!(
+        work.snapshot().get(HostWorkCounter::CompletionCustodyFold),
+        source_support.acquired_native_closures().iter().count() as u64,
+        "only the actual narrowing restores completion custody"
+    );
+    assert_eq!(
+        actual_support.native_fact_owner().commitment(),
+        reference.native_fact_owner().commitment()
+    );
+    assert_eq!(
+        actual_support.artifacts().capture_graph_selection(),
+        reference.artifacts().capture_graph_selection()
+    );
+    assert!(actual_support
+        .acquired_native_closures()
+        .same_held_owners(reference.acquired_native_closures()));
     assert_eq!(
         actual_support
             .artifacts()
@@ -10854,6 +10984,9 @@ fn retained_template_capture_uses_selected_canonical_with_historical_custody() {
         module: "TemplateOwner".into(),
     };
     for changed_canonical in [false, true] {
+        // Each history issues fresh physical groups, even where serialized
+        // records coincide. Their validation owners must remain independent.
+        let mut offer_validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
         let entries = [
             b"old canonical".to_vec(),
             if changed_canonical {
@@ -10966,13 +11099,20 @@ fn retained_template_capture_uses_selected_canonical_with_historical_custody() {
             .unwrap();
             let before = original.artifact_view().capture_graph_selection();
             let before_lexical = original.lexical_graph().to_vec();
-            let retained = original
+            let types = original
                 .compiler_source_support()
                 .selected_interfaces()
                 .unwrap()
                 .support_for_owners(vec![owner.clone()])
-                .unwrap()
-                .retain_template_availability(original.compiler_source_support())
+                .unwrap();
+            let retained = types
+                .retain_normalized_availability(
+                    &original
+                        .compiler_source_support()
+                        .native_availability()
+                        .for_compiler_roles(types.compiler_roles(), original.artifact_view())
+                        .unwrap(),
+                )
                 .unwrap();
             assert_eq!(
                 retained.projection().snapshot_roles()[&owner].interface(),
@@ -13487,19 +13627,17 @@ fn retained_template_capture_preserves_normalized_input_modes_with_broader_proof
         .evidence
         .validate(producer, source.artifact_view())
         .unwrap();
-    captured
-        .evidence
-        .validate(producer, captured.compiler_support.artifacts())
-        .expect("the actual template evidence validates against its narrowed TYPE custody");
     let interfaces = source
         .compiler_source_support()
         .selected_interfaces()
         .unwrap()
         .support_for_owners(captured.evidence.graph.keys().cloned().collect())
         .unwrap();
-    let (_, evidence) = captured
-        .into_value_support(crate::artifact_inventory::CompilerSourceSupport::empty())
+    captured
+        .evidence
+        .validate(producer, interfaces.artifacts())
         .unwrap();
+    let evidence = Arc::new(captured.evidence);
     let initial_support = source
         .compiler_source_support()
         .selected_interfaces()
@@ -13590,7 +13728,14 @@ fn retained_template_capture_preserves_normalized_input_modes_with_broader_proof
         .retain_offers(full_support.native_offers().iter().cloned())
         .unwrap();
         assert!(support.native_offers().iter().any(|offer| offer.is_full()));
-        let retained = interfaces.retain_template_availability(&support).unwrap();
+        let retained = interfaces
+            .retain_normalized_availability(
+                &support
+                    .native_availability()
+                    .for_compiler_roles(interfaces.compiler_roles(), support.artifacts())
+                    .unwrap(),
+            )
+            .unwrap();
         assert!(retained
             .projection()
             .roles()
