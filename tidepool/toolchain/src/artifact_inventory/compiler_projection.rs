@@ -1706,61 +1706,71 @@ impl SupportDraft {
     /// custody is already retained in `artifacts`; native facts are maintained
     /// from the explicit selected owners.
     fn close(self) -> Result<CompilerSourceSupport, CompileError> {
-        let SupportDraft {
-            mut projection,
-            artifacts,
-            native_fact_owner,
-            native_offers,
-            native_closures,
-            native_offer_facts,
-            native_availability,
-            mut selected,
-            mut input_decisions,
-        } = self;
-        let changed = selected.changed_owners.clone();
-        for owner in &changed {
-            match selected.rows.get(owner) {
-                Some(row) => {
-                    projection.roles.insert(owner.clone(), row.assembly_role());
-                    projection
-                        .recorded_roles
-                        .insert(owner.clone(), row.recorded_row());
-                    if let Some(fact) = row.recorded_decision() {
-                        input_decisions.facts.insert(owner.clone(), fact);
-                    } else {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "exact.compiler_support.close",
+            "project_selected_rows",
+        );
+        let result = (|| {
+            let SupportDraft {
+                mut projection,
+                artifacts,
+                native_fact_owner,
+                native_offers,
+                native_closures,
+                native_offer_facts,
+                native_availability,
+                mut selected,
+                mut input_decisions,
+            } = self;
+            let changed = selected.changed_owners.clone();
+            for owner in &changed {
+                match selected.rows.get(owner) {
+                    Some(row) => {
+                        projection.roles.insert(owner.clone(), row.assembly_role());
+                        projection
+                            .recorded_roles
+                            .insert(owner.clone(), row.recorded_row());
+                        if let Some(fact) = row.recorded_decision() {
+                            input_decisions.facts.insert(owner.clone(), fact);
+                        } else {
+                            input_decisions.facts.remove(owner);
+                        }
+                    }
+                    None => {
+                        projection.roles.remove(owner);
+                        projection.recorded_roles.remove(owner);
                         input_decisions.facts.remove(owner);
                     }
                 }
-                None => {
-                    projection.roles.remove(owner);
-                    projection.recorded_roles.remove(owner);
-                    input_decisions.facts.remove(owner);
-                }
             }
-        }
-        if !changed.is_empty() {
-            Arc::make_mut(&mut selected).changed_owners.clear();
-        }
-        let native_fact_owner = crate::exact_context::PublicationNativeFacts::maintain(
-            native_fact_owner.as_ref(),
-            crate::exact_context::PublicationNativeMaps {
-                roles: projection.recorded_roles.clone(),
-                offers: native_offer_facts.clone(),
-                native_availability: native_availability.persistent_facts().clone(),
-            },
-        )
-        .map_err(|error| failure(&error.to_string()))?;
-        Ok(CompilerSourceSupport {
-            projection,
-            artifacts,
-            native_fact_owner,
-            native_offers,
-            native_closures,
-            native_offer_facts,
-            native_availability,
-            selected,
-            input_decisions,
-        })
+            if !changed.is_empty() {
+                Arc::make_mut(&mut selected).changed_owners.clear();
+            }
+            timing.advance("maintain_native_facts");
+            let native_fact_owner = crate::exact_context::PublicationNativeFacts::maintain(
+                native_fact_owner.as_ref(),
+                crate::exact_context::PublicationNativeMaps {
+                    roles: projection.recorded_roles.clone(),
+                    offers: native_offer_facts.clone(),
+                    native_availability: native_availability.persistent_facts().clone(),
+                },
+            )
+            .map_err(|error| failure(&error.to_string()))?;
+            timing.advance("assemble_support");
+            Ok(CompilerSourceSupport {
+                projection,
+                artifacts,
+                native_fact_owner,
+                native_offers,
+                native_closures,
+                native_offer_facts,
+                native_availability,
+                selected,
+                input_decisions,
+            })
+        })();
+        timing.finish(result.is_ok());
+        result
     }
 
     /// Merge completion custody into the draft. Completion-set bookkeeping and
@@ -5435,11 +5445,13 @@ impl CompilerSourceSupport {
         draft.artifacts = retained;
         draft.native_availability = availability;
         draft.native_offers = offers.into();
+        timing.advance("snapshot_offer_facts");
         draft.native_offer_facts = draft
             .native_offers
             .iter()
             .map(|offer| Ok((offer.snapshot_identity()?, offer.snapshot_facts())))
             .collect::<Result<_, CompileError>>()?;
+        timing.advance("close_support");
         let result = draft.close();
         timing.finish(result.is_ok());
         result

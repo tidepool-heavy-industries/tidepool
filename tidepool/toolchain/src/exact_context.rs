@@ -2453,70 +2453,88 @@ impl PublicationNativeFacts {
         prior: Option<&Arc<Self>>,
         maps: PublicationNativeMaps,
     ) -> Result<Arc<Self>, SnapshotError> {
-        if let Some(prior) = prior {
-            if prior.roles.diff(&maps.roles).next().is_none()
-                && prior.offers.diff(&maps.offers).next().is_none()
-                && prior
-                    .native_availability
-                    .diff(&maps.native_availability)
-                    .next()
-                    .is_none()
-            {
-                return Ok(Arc::clone(prior));
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "exact.native_facts.maintain",
+            "compare_maps",
+        );
+        let result = (|| {
+            if let Some(prior) = prior {
+                if prior.roles.diff(&maps.roles).next().is_none()
+                    && prior.offers.diff(&maps.offers).next().is_none()
+                    && prior
+                        .native_availability
+                        .diff(&maps.native_availability)
+                        .next()
+                        .is_none()
+                {
+                    return Ok(Arc::clone(prior));
+                }
             }
-        }
-        let offer_references =
-            Self::maintain_offer_references::<SnapshotError>(prior, &maps, || Ok(()))?;
-        let empty = ReachableBlocks::default();
-        let frontier = prior.map_or(&empty, |p| &p.receipt.frontier);
-        let mut writer = Materializer::new(frontier);
-        writer.publication_native_base = prior.cloned();
-        writer.native_availability_base = prior.map(|p| p.receipt.native_availability.clone());
-        let roles = writer.materialize_map_with::<_, _, CompilerRowCodec>(
-            prior.map(|p| &p.receipt.roles),
-            &maps.roles,
-        )?;
-        let offers = writer.materialize_map_with::<_, _, NativeOfferCodec>(
-            prior.map(|p| &p.receipt.offers),
-            &maps.offers,
-        )?;
-        let native_availability = writer.materialize_map_with::<_, _, NativeAvailabilityCodec>(
-            prior.map(|p| &p.receipt.native_availability),
-            &maps.native_availability,
-        )?;
-        let root = writer.materialize_value(&PublicationNativeDescriptor {
-            version: 3,
-            roles: roles.root.clone(),
-            offers: offers.root.clone(),
-            native_availability: native_availability.root.clone(),
-        })?;
-        let staged = writer.finish()?;
-        let frontier = frontier.replace_roots(&staged, vec![root])?;
-        let metrics = staged.metrics();
-        let work = frontier.work();
-        tracing::debug!(target:"exomonad_harness::timing", changed_entries=metrics.changed_entries,serialized_bytes=metrics.serialized_bytes,offered_bytes=metrics.offered_bytes,cid_validation_bytes=metrics.cid_validation_bytes,link_visits=work.link_visits,unlink_visits=work.unlink_visits,"native fact root maintained");
-        #[cfg(test)]
-        NATIVE_FACT_WORK.with(|counter| {
-            let mut total = counter.get();
-            total.changed_entries += metrics.changed_entries;
-            total.serialized_bytes += metrics.serialized_bytes;
-            total.offered_bytes += metrics.offered_bytes;
-            total.cid_validation_bytes += metrics.cid_validation_bytes;
-            total.link_visits += work.link_visits;
-            total.unlink_visits += work.unlink_visits;
-            counter.set(total);
-        });
-        Ok(Arc::new(Self {
-            maps,
-            offer_references,
-            receipt: NativeFactReceipt {
-                root,
-                roles,
-                offers,
-                native_availability,
-                frontier,
-            },
-        }))
+            timing.advance("maintain_offer_references");
+            let offer_references =
+                Self::maintain_offer_references::<SnapshotError>(prior, &maps, || Ok(()))?;
+            timing.advance("prepare_materializer");
+            let empty = ReachableBlocks::default();
+            let frontier = prior.map_or(&empty, |p| &p.receipt.frontier);
+            let mut writer = Materializer::new(frontier);
+            writer.publication_native_base = prior.cloned();
+            writer.native_availability_base = prior.map(|p| p.receipt.native_availability.clone());
+            timing.advance("materialize_roles");
+            let roles = writer.materialize_map_with::<_, _, CompilerRowCodec>(
+                prior.map(|p| &p.receipt.roles),
+                &maps.roles,
+            )?;
+            timing.advance("materialize_offers");
+            let offers = writer.materialize_map_with::<_, _, NativeOfferCodec>(
+                prior.map(|p| &p.receipt.offers),
+                &maps.offers,
+            )?;
+            timing.advance("materialize_availability");
+            let native_availability = writer
+                .materialize_map_with::<_, _, NativeAvailabilityCodec>(
+                    prior.map(|p| &p.receipt.native_availability),
+                    &maps.native_availability,
+                )?;
+            timing.advance("materialize_root");
+            let root = writer.materialize_value(&PublicationNativeDescriptor {
+                version: 3,
+                roles: roles.root.clone(),
+                offers: offers.root.clone(),
+                native_availability: native_availability.root.clone(),
+            })?;
+            timing.advance("finish_materializer");
+            let staged = writer.finish()?;
+            timing.advance("replace_frontier_roots");
+            let frontier = frontier.replace_roots(&staged, vec![root])?;
+            timing.advance("assemble_facts");
+            let metrics = staged.metrics();
+            let work = frontier.work();
+            tracing::debug!(target:"exomonad_harness::timing", changed_entries=metrics.changed_entries,serialized_bytes=metrics.serialized_bytes,offered_bytes=metrics.offered_bytes,cid_validation_bytes=metrics.cid_validation_bytes,link_visits=work.link_visits,unlink_visits=work.unlink_visits,"native fact root maintained");
+            #[cfg(test)]
+            NATIVE_FACT_WORK.with(|counter| {
+                let mut total = counter.get();
+                total.changed_entries += metrics.changed_entries;
+                total.serialized_bytes += metrics.serialized_bytes;
+                total.offered_bytes += metrics.offered_bytes;
+                total.cid_validation_bytes += metrics.cid_validation_bytes;
+                total.link_visits += work.link_visits;
+                total.unlink_visits += work.unlink_visits;
+                counter.set(total);
+            });
+            Ok(Arc::new(Self {
+                maps,
+                offer_references,
+                receipt: NativeFactReceipt {
+                    root,
+                    roles,
+                    offers,
+                    native_availability,
+                    frontier,
+                },
+            }))
+        })();
+        timing.finish(result.is_ok());
+        result
     }
 }
 
