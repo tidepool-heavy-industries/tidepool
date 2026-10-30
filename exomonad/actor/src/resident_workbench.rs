@@ -28510,6 +28510,13 @@ let private = Arc::new(private);
                             .unwrap();
                         assert_eq!(rejected.installation_work, expected_work);
                         let rejected_scope = rejected.candidate.scope.clone();
+                        assert_ne!(rejected_scope.scope(), context.placement.lexical_scope);
+                        let rejected_candidate = Arc::downgrade(&rejected.candidate);
+                        let rejected_world = Arc::downgrade(&rejected.candidate.compiler_world);
+                        let rejected_scope_id = rejected_scope.scope();
+                        let prepared_view = workbench.access.with_machine(context.clone(), move |session, _, _| {
+                            Ok(session.compile_view_in(rejected_scope_id).unwrap())
+                        }).await.unwrap();
                         let decision = tidepool_runtime::session::PublicationDecision::new();
                         if cancelled {
                             decision.request_cancellation();
@@ -28546,7 +28553,11 @@ let private = Arc::new(private);
                             revision,
                             "cancelled or unavailable publication owner writes no public manifest"
                         );
+                        assert!(Arc::ptr_eq(&state.current_generation().unwrap(), &initial));
+                        assert!(rejected_candidate.upgrade().is_none());
+                        assert!(rejected_world.upgrade().is_none());
                         let old = before.clone();
+                        let old_visibility = before_visibility.clone();
                         workbench
                             .access
                             .with_machine(context.clone(), move |session, context, _| {
@@ -28566,11 +28577,18 @@ let private = Arc::new(private);
                                         old.reachable_values()
                                     )
                                 );
-                                assert!(session
-                                    .compile_view_in(rejected_scope.scope())
-                                    .unwrap()
-                                    .exact_declaration_context()
-                                    .is_none());
+                                assert_eq!(session.public_visibility_snapshot_in(context.placement.lexical_scope).unwrap(), old_visibility);
+                                let candidate_view = session.compile_view_in(rejected_scope.scope()).unwrap();
+                                assert!(candidate_view.is_current_for(&prepared_view));
+                                match (candidate_view.exact_declaration_context(), prepared_view.exact_declaration_context()) {
+                                    (Some(actual), Some(expected)) => assert!(actual.same_authenticated_context(expected)),
+                                    (None, None) => {},
+                                    _ => panic!("refused publication changed its held candidate context"),
+                                }
+                                drop(rejected_scope);
+                                session.value_handle_count();
+                                assert!(session.compile_view_in(rejected_scope_id).is_none(), "dropping the final candidate lease retires its prepared scope");
+                                assert_eq!(session.public_visibility_snapshot_in(context.placement.lexical_scope).unwrap(), old_visibility);
                                 Ok(())
                             })
                             .await
