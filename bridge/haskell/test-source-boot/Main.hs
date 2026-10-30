@@ -7,7 +7,7 @@ import CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptId
 import CompilerRequestTest (checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries)
 import BoundedReadTest (boundedReadChecks)
 import RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldCellAdmissionParse, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries)
-import RequestInputsTest (candidateNativeCensusTransport)
+import RequestInputsTest (candidateNativeCensusTransport, canonicalLoadFailureTransport)
 import RequestInputsTest (compilerServiceBootBoundaries, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws)
 import RequestInputsTest (bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage)
 import RequestInputsTest (worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections)
@@ -56,6 +56,7 @@ tests = testGroup "source-boot"
   , testCase "fixture issuer counting histories" fixtureIssuerCountingHistories
   , testCase "retained compilation publication" retainedCompilationPublication
   , testCase "validation timing outcomes" validationTimingControl
+  , testCase "canonical Make retains dependency failure and cancellation" canonicalLoadFailureTransport
   , testCase "compiler timing producer consumer roundtrip" compilerTimingRoundtrip
   , testCase "compiler task attempt histories" compilerTaskAttemptHistories
   , testCase "in-memory GHC import syntax correspondence" bufferedImportSyntaxBoundaries

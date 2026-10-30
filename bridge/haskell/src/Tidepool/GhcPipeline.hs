@@ -5337,24 +5337,110 @@ instance Show CanonicalFrontendFailure where
 instance Exception CanonicalFrontendFailure
 
 data CanonicalLoadFailure
-  = CanonicalLoadFrontendFailure CanonicalFrontendFailure
+  = CanonicalLoadCancellation SomeException
+  | CanonicalLoadPreparationFailure SomeException
+  | CanonicalLoadTypedFailure TypedSegmentFailure
+  | CanonicalLoadFrontendFailure CanonicalFrontendFailure
   | CanonicalLoadNativeFailure NativePreparationFailure
   | CanonicalLoadWorldInputsFailure WorldInputsFailure
   | CanonicalLoadWorldRefusal WorldCellRefusal
+  | CanonicalLoadInterfaceFailure InterfaceInputFailure
+  | CanonicalLoadInstanceFailure GeneratedInstanceRejection
+  | CanonicalLoadSourceFailure SourceError
+  | CanonicalLoadUnclassified SomeException
 
-retainCanonicalLoadFailure :: CanonicalLoadFailure -> Maybe CanonicalLoadFailure -> Maybe CanonicalLoadFailure
-retainCanonicalLoadFailure incoming previous = case (incoming,previous) of
-  (_,Nothing) -> Just incoming
-  (CanonicalLoadNativeFailure _,Just (CanonicalLoadFrontendFailure _)) -> Just incoming
-  (CanonicalLoadWorldInputsFailure _,Just (CanonicalLoadFrontendFailure _)) -> Just incoming
-  (CanonicalLoadWorldRefusal _,Just (CanonicalLoadFrontendFailure _)) -> Just incoming
-  _ -> previous
+data CanonicalLoadOrigin
+  = TypedTargetPreparation ModuleName
+  | LoadFrontend ModuleName
+  | LoadFinalization ModuleName
+  | LoadBackend ModuleName
+  | OtherLoadPhase
+  deriving (Show)
+
+data RetainedLoadFailure = RetainedLoadFailure CanonicalLoadOrigin CanonicalLoadFailure
+
+newtype LoadFailureOwner = LoadFailureOwner (IORef (Maybe RetainedLoadFailure))
+
+-- GHC Make can turn a hook exception into a Failed flag. Selection belongs to
+-- this request owner, not the order in which its caller reads several refs.
+-- Specific compiler refusals outrank a consequential frontend/source error;
+-- cancellation and the preparation callback retain their original exceptions.
+data LoadFailurePriority
+  = UnclassifiedPriority
+  | SourcePriority
+  | InstancePriority
+  | FrontendPriority
+  | SpecificPriority
+  | TypedPriority
+  | PreparationPriority
+  | CancellationPriority
+  deriving (Eq, Ord)
+
+loadFailurePriority :: CanonicalLoadFailure -> LoadFailurePriority
+loadFailurePriority failure = case failure of
+  CanonicalLoadCancellation _ -> CancellationPriority
+  CanonicalLoadPreparationFailure _ -> PreparationPriority
+  CanonicalLoadTypedFailure _ -> TypedPriority
+  CanonicalLoadFrontendFailure _ -> FrontendPriority
+  CanonicalLoadNativeFailure _ -> SpecificPriority
+  CanonicalLoadWorldInputsFailure _ -> SpecificPriority
+  CanonicalLoadWorldRefusal _ -> SpecificPriority
+  CanonicalLoadInterfaceFailure _ -> SpecificPriority
+  CanonicalLoadInstanceFailure _ -> InstancePriority
+  CanonicalLoadSourceFailure _ -> SourcePriority
+  CanonicalLoadUnclassified _ -> UnclassifiedPriority
+
+recordLoadFailure :: LoadFailureOwner -> CanonicalLoadOrigin -> CanonicalLoadFailure -> IO ()
+recordLoadFailure (LoadFailureOwner owner) origin incoming = atomicModifyIORef' owner $ \previous ->
+  let retained = case previous of
+        Just (RetainedLoadFailure _ known)
+          | loadFailurePriority known >= loadFailurePriority incoming -> previous
+        _ -> Just (RetainedLoadFailure origin incoming)
+  in (retained, ())
+
+classifyLoadFailure :: Bool -> SomeException -> Maybe CanonicalLoadFailure
+classifyLoadFailure target failure
+  | Just (_ :: SomeAsyncException) <- fromException failure = Just (CanonicalLoadCancellation failure)
+  | target, Just cause <- fromException failure = Just (CanonicalLoadTypedFailure cause)
+  | Just cause <- fromException failure = Just (CanonicalLoadFrontendFailure cause)
+  | Just cause <- fromException failure = Just (CanonicalLoadNativeFailure cause)
+  | Just cause <- fromException failure = Just (CanonicalLoadWorldInputsFailure cause)
+  | Just cause <- fromException failure = Just (CanonicalLoadWorldRefusal cause)
+  | Just cause <- fromException failure = Just (CanonicalLoadInterfaceFailure cause)
+  | target, Just cause <- fromException failure = Just (CanonicalLoadInstanceFailure cause)
+  | Just cause <- fromException failure =
+      if target then Just (CanonicalLoadSourceFailure cause) else Nothing
+  | otherwise = Just (CanonicalLoadUnclassified failure)
+
+observeLoadFailure :: LoadFailureOwner -> CanonicalLoadOrigin -> Bool -> IO a -> IO a
+observeLoadFailure owner origin target action = action `catch` \(failure :: SomeException) -> do
+  forM_ (classifyLoadFailure target failure) (recordLoadFailure owner origin)
+  throwIO failure
 
 throwCanonicalLoadFailure :: CanonicalLoadFailure -> IO a
+throwCanonicalLoadFailure (CanonicalLoadCancellation failure) = throwIO failure
+throwCanonicalLoadFailure (CanonicalLoadPreparationFailure failure) = throwIO failure
+throwCanonicalLoadFailure (CanonicalLoadTypedFailure failure) = throwIO failure
 throwCanonicalLoadFailure (CanonicalLoadFrontendFailure failure) = throwIO failure
 throwCanonicalLoadFailure (CanonicalLoadNativeFailure failure) = throwIO failure
 throwCanonicalLoadFailure (CanonicalLoadWorldInputsFailure failure) = throwIO failure
 throwCanonicalLoadFailure (CanonicalLoadWorldRefusal failure) = throwIO failure
+throwCanonicalLoadFailure (CanonicalLoadInterfaceFailure failure) = throwIO failure
+throwCanonicalLoadFailure (CanonicalLoadInstanceFailure failure) = throwIO failure
+throwCanonicalLoadFailure (CanonicalLoadSourceFailure failure) = throwIO failure
+throwCanonicalLoadFailure (CanonicalLoadUnclassified failure) = throwIO failure
+
+rethrowLoadFailure :: Bool -> LoadFailureOwner -> IO ()
+rethrowLoadFailure timing (LoadFailureOwner owner) = readIORef owner >>= mapM_ (\(RetainedLoadFailure origin failure) -> do
+  -- Optional diagnostics cannot replace the primary refusal. An already
+  -- retained cancellation does no more diagnostic IO; a new cancellation
+  -- during reporting still propagates rather than becoming a source failure.
+  when (timing && loadFailurePriority failure /= CancellationPriority) $ do
+    reported <- try (hPutStrLn stderr ("tidepool-load-failure-origin=" ++ show origin))
+    case reported of
+      Left secondary | Just (_ :: SomeAsyncException) <- fromException secondary -> throwIO secondary
+      _ -> pure ()
+  throwCanonicalLoadFailure failure)
 
 -- Imported Originals are global Ids, which exprFreeVars deliberately omits.
 freeIdsOfBinds :: [CoreBind] -> [Id]
@@ -6166,8 +6252,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     targetTypedSegmentRef <- liftIO (newIORef Nothing)
     typedSessionInterfacesRef <- liftIO (newIORef [])
     typedSessionEnvironmentRef <- liftIO (newIORef Nothing)
-    typedFailureRef <- liftIO (newIORef Nothing)
-    typedPreparationFailureRef <- liftIO (newIORef Nothing)
+    loadFailureOwner <- liftIO (LoadFailureOwner <$> newIORef Nothing)
     pushLogHookM (diagnosticCollectorHook PhysicalTargetCoordinates path warnRef errorRef)
     -- Downsweep may select the interpreter for splice dependencies and enable
     -- IgnoreInterfacePragmas. Canonical summaries restore the interface policy
@@ -6251,7 +6336,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               admitted <- if hostBindingOriginsRequired roots then originAdmissions else pure Map.empty
               prepare env admitted segment)
               `catch` \(failure :: SomeException) -> do
-                writeIORef typedPreparationFailureRef (Just failure)
+                recordLoadFailure loadFailureOwner (TypedTargetPreparation targetName)
+                  (case fromException failure :: Maybe SomeAsyncException of
+                    Just _ -> CanonicalLoadCancellation failure
+                    Nothing -> CanonicalLoadPreparationFailure failure)
                 throwIO failure
             closed <- closeTypedSegment hydrated globals segment
             writeIORef typedSessionInterfacesRef interfaces
@@ -7126,9 +7214,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               flags = (canonicalizeDFlags original)
                 { backend = backend original, ghcLink = ghcLink original }
           in forceFreshSource selected { ms_hspp_opts = flags }
-    targetLoadFailure <- liftIO (newIORef Nothing)
-    targetInstanceFailure <- liftIO (newIORef Nothing)
-    canonicalFailureRef <- liftIO (newIORef Nothing)
     frontendQuasiQuotesRef <- liftIO (newIORef Map.empty)
     pendingFinalizationsRef <- liftIO (newIORef Map.empty)
     requiredLoadedOwnersRef <- liftIO (newIORef (Set.fromList
@@ -7507,10 +7592,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   when timing $ hPutStrLn stderr $
                     "tidepool-canonical-frontend module=" ++ moduleNameString (ms_mod_name summaryC)
                 pure (FrontendTypecheck tcg, warnings)) session
-                `catch` \failure -> do
-                  when (ms_mod_name summary == targetName) $
-                    writeIORef targetInstanceFailure (Just (failure :: GeneratedInstanceRejection))
-                  throwIO failure
         canonicalLoadPhase (T_Hsc phaseEnv summary) =
           runPhase (T_Hsc (exactHomeInstancesFor summary phaseEnv) summary)
         canonicalLoadPhase (T_HscPostTc phaseEnv summary (FrontendTypecheck tcg) tcWarnings oldHash)
@@ -7590,30 +7671,14 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         targetPhase (T_HscPostTc _ summary _ _ _) = ms_mod_name summary == targetName
         targetPhase (T_HscBackend _ _ name _ _ _) = name == targetName
         targetPhase _ = False
+        loadFailureOrigin :: TPhase a -> CanonicalLoadOrigin
+        loadFailureOrigin (T_Hsc _ summary) = LoadFrontend (ms_mod_name summary)
+        loadFailureOrigin (T_HscPostTc _ summary _ _ _) = LoadFinalization (ms_mod_name summary)
+        loadFailureOrigin (T_HscBackend _ _ name _ _ _) = LoadBackend name
+        loadFailureOrigin _ = OtherLoadPhase
         captureCanonicalFailure :: TPhase a -> IO a
-        captureCanonicalFailure phase = (observedCanonicalLoad phase
-          `catch` (\failure -> do
-            when (targetPhase phase) (writeIORef typedFailureRef (Just (failure :: TypedSegmentFailure)))
-            throwIO failure))
-          `catch` (\failure -> do
-            when (targetPhase phase) (writeIORef targetLoadFailure (Just (failure :: SourceError)))
-            throwIO failure)
-          `catch` (\failure -> do
-            atomicModifyIORef' canonicalFailureRef (\known ->
-              (retainCanonicalLoadFailure (CanonicalLoadFrontendFailure failure) known,()))
-            throwIO failure)
-          `catch` (\failure -> do
-            atomicModifyIORef' canonicalFailureRef (\known ->
-              (retainCanonicalLoadFailure (CanonicalLoadNativeFailure failure) known,()))
-            throwIO failure)
-          `catch` (\failure -> do
-            atomicModifyIORef' canonicalFailureRef (\known ->
-              (retainCanonicalLoadFailure (CanonicalLoadWorldInputsFailure failure) known,()))
-            throwIO failure)
-          `catch` (\failure -> do
-            atomicModifyIORef' canonicalFailureRef (\known ->
-              (retainCanonicalLoadFailure (CanonicalLoadWorldRefusal failure) known,()))
-            throwIO failure)
+        captureCanonicalFailure phase = observeLoadFailure loadFailureOwner
+          (loadFailureOrigin phase) (targetPhase phase) (observedCanonicalLoad phase)
         observedCanonicalLoad :: TPhase a -> IO a
         observedCanonicalLoad phase@(T_Hsc _ summary)
           | ms_hsc_src summary == HsSrcFile = timeTaskDetailPhase timing
@@ -7724,16 +7789,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           unless (Map.null pending && Map.null quotes) $
             liftIO $ throwIO UnfinishedLoadedFrontend
         Failed -> do
-          preparationFailure <- liftIO (readIORef typedPreparationFailureRef)
-          forM_ preparationFailure (liftIO . throwIO)
-          typedFailure <- liftIO (readIORef typedFailureRef)
-          forM_ typedFailure (liftIO . throwIO)
-          canonicalFailure <- liftIO (readIORef canonicalFailureRef)
-          forM_ canonicalFailure (liftIO . throwCanonicalLoadFailure)
-          instanceFailure <- liftIO (readIORef targetInstanceFailure)
-          forM_ instanceFailure (liftIO . throwIO)
-          targetFailure <- liftIO (readIORef targetLoadFailure)
-          forM_ targetFailure (liftIO . throwIO)
+          liftIO (rethrowLoadFailure timing loadFailureOwner)
           diagnostics <- liftIO (nub . reverse <$> readIORef errorRef)
           liftIO $ throwIO $ if null diagnostics
             then DependencyWorkerFailure

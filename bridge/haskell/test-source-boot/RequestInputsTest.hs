@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (pprNativeInputBasis, pprAcceptedCandidates)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
@@ -2527,13 +2527,15 @@ withRetainedCountFault :: IORef Bool -> IO () -> IO a -> IO a
 withRetainedCountFault = withDiagnosticCountFault "original_inputs.retained_encoded_bytes"
 
 withDiagnosticCountFault :: String -> IORef Bool -> IO () -> IO a -> IO a
-withDiagnosticCountFault counter fired fault action = mask $ \restore -> do
+withDiagnosticCountFault counter = withDiagnosticWriteFault ("tidepool-count name=" ++ counter ++ " ")
+
+withDiagnosticWriteFault :: String -> IORef Bool -> IO () -> IO a -> IO a
+withDiagnosticWriteFault marker fired fault action = mask $ \restore -> do
   oldEncoding <- hGetEncoding stderr
   oldBuffering <- hGetBuffering stderr
   armed <- newIORef True
   suffix <- newIORef ""
-  let marker = "tidepool-count name=" ++ counter ++ " "
-      wrapped (TextEncoding name makeDecoder makeEncoder) =
+  let wrapped (TextEncoding name makeDecoder makeEncoder) =
         TextEncoding name makeDecoder $ do
           BufferCodec encode recover close getState setState <- makeEncoder
           let inspect input output = do
@@ -2564,7 +2566,7 @@ withDiagnosticCountFault counter fired fault action = mask $ \restore -> do
       install = do
         hFlush stderr
         hSetBuffering stderr NoBuffering
-        hSetEncoding stderr (wrapped utf8)
+        hSetEncoding stderr (wrapped (maybe utf8 id oldEncoding))
   install `onException` restoreSettings
   restore action `finally` restoreSettings
 
@@ -5394,6 +5396,47 @@ worldRejectionDiagnosticBoundaries = do
       && BS.length (TE.encodeUtf8 (T.pack diagnostics)) < 25 * 1024)
     (fail "bounded World diagnostics lost their first error, truncation marker or UTF-8 boundary")
   where firstLine = "first actual GHC error: could not load selected module"
+
+data UnclassifiedLoadFault = UnclassifiedLoadFault deriving (Eq, Show)
+instance Exception UnclassifiedLoadFault
+
+-- Fail a real dependency frontend after typechecking, outside the typed target
+-- preparation callback. Make's Failed flag must not replace the original cause.
+canonicalLoadFailureTransport :: IO ()
+canonicalLoadFailureTransport = withTiming $ withScratch $ \work -> do
+  forM_ ["CanonicalSource.hs", "CanonicalDependency.hs"] $ \name ->
+    copyFile ("test-source-boot/fixtures" </> name) (work </> name)
+  let compile = void $ runPipelineSessionSelected (PreparedProducts Nothing) Set.empty
+        GeneralCompile Nothing (work </> "CanonicalSource.hs") [work] Nothing
+      check :: Exception failure => failure -> (failure -> Bool) -> IO ()
+      check failure matches = do
+        fired <- newIORef False
+        outcome <- try $ withDiagnosticWriteFault
+          "tidepool-canonical-frontend module=CanonicalDependency"
+          fired (throwIO failure) compile
+        reached <- readIORef fired
+        unless (reached && either matches (const False) outcome)
+          (fail "GHC Make replaced a dependency frontend exception")
+  check (InterfaceInputMissing ("main", "ExactFailureOwner"))
+    (== InterfaceInputMissing ("main", "ExactFailureOwner"))
+  check UnclassifiedLoadFault (== UnclassifiedLoadFault)
+  check ThreadKilled (== ThreadKilled)
+  let diagnosticFailure :: Exception failure => IO () -> (failure -> Bool) -> IO ()
+      diagnosticFailure reportFailure matches = do
+        frontendFired <- newIORef False
+        diagnosticFired <- newIORef False
+        outcome <- try $ withDiagnosticWriteFault "tidepool-load-failure-origin="
+          diagnosticFired reportFailure $
+          withDiagnosticWriteFault "tidepool-canonical-frontend module=CanonicalDependency"
+            frontendFired (throwIO (InterfaceInputMissing ("main", "ExactFailureOwner"))) compile
+        frontendReached <- readIORef frontendFired
+        diagnosticReached <- readIORef diagnosticFired
+        unless (frontendReached && diagnosticReached && either matches (const False) outcome)
+          (fail "failure reporting replaced the primary refusal or swallowed cancellation")
+  diagnosticFailure (ioError (userError "secondary diagnostic write failure"))
+    (== InterfaceInputMissing ("main", "ExactFailureOwner"))
+  diagnosticFailure (throwIO ThreadKilled) (== ThreadKilled)
+  compile
 
 compilerTimingRoundtrip :: IO ()
 compilerTimingRoundtrip = withTiming $ withScratch $ \work -> do
