@@ -6415,7 +6415,11 @@ fn selection_snapshot_for_lease(
             continue;
         }
         let proof = state.selection_plans[&scope].clone();
-        pending.extend(proof.proof().scope_dependencies());
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::ScopeProofCachedAncestorVisit,
+            proof.direct_ancestors().len() as u64,
+        );
+        pending.extend(proof.direct_ancestors().iter().copied());
         snapshot.scopes.insert(scope, proof);
     }
     Arc::new(snapshot)
@@ -8963,16 +8967,15 @@ impl ArtifactView {
                 crate::exact_context::ImmutableScopeProofRef,
                 [usize; 4],
             )>(1))?;
-            for (_, target, _) in &proof.proof().dependencies {
+            for ancestor in proof.direct_ancestors() {
+                crate::host_work::checkpoint()?;
                 budget(operation.charge(1))?;
                 crate::host_work::record_host_work(
-                    crate::host_work::HostWorkCounter::InputProjectionProofEdgeVisit,
+                    crate::host_work::HostWorkCounter::ScopeProofCachedAncestorVisit,
                     1,
                 );
-                if target.selection() != scope {
-                    budget(operation.reserve::<ArtifactSelectionId>(1))?;
-                    pending.push(target.selection());
-                }
+                budget(operation.reserve::<ArtifactSelectionId>(1))?;
+                pending.push(*ancestor);
             }
             selection.scopes.insert(scope, proof.clone());
         }
@@ -10601,6 +10604,155 @@ mod tests {
             .custody_roots()
             .iter()
             .any(|node| node.artifact() == unrelated_id));
+    }
+
+    #[test]
+    fn acquired_scope_ancestry_reuses_indices_without_promoting_proof_custody() {
+        use crate::host_work::{HostWorkCounter, HostWorkObservation};
+        use tidepool_repr::execution_schema::InventoryOperation;
+
+        for width in [1, 32] {
+            let inventory = ArtifactInventory::default();
+            let required = Arc::new(entry("Required", &[]));
+            let unrelated = Arc::new(entry("Unrelated", &[]));
+            let unrelated_id = unrelated.descriptor.id;
+            let base = inventory
+                .admit_shared(&inventory.empty_view(), vec![required, unrelated])
+                .unwrap();
+            let names = (0..width).map(|i| format!("Bridge{i}")).collect::<Vec<_>>();
+            let branches = inventory
+                .admit_shared(
+                    &base,
+                    names
+                        .iter()
+                        .map(|name| Arc::new(entry(name, &["Required"])))
+                        .collect(),
+                )
+                .unwrap();
+            let seed = Arc::new(entry(
+                "Seed",
+                &names.iter().map(String::as_str).collect::<Vec<_>>(),
+            ));
+            let seed_id = seed.descriptor.id;
+            let broad = inventory.admit_shared(&branches, vec![seed]).unwrap();
+            let namespace = BTreeMap::from([(seed_id, broad.namespace()[&seed_id])]);
+            let root = InventoryNodeKey::Artifact(namespace[&seed_id]);
+
+            // Independent fixed point over raw edges, not scope_dependencies
+            // or its cached index. Repeated targets name one exact ancestor.
+            let mut expected = BTreeSet::from([root.selection()]);
+            loop {
+                let before = expected.len();
+                let ancestors = broad
+                    .selection_snapshot()
+                    .scopes
+                    .iter()
+                    .filter(|(scope, _)| expected.contains(*scope))
+                    .flat_map(|(_, proof)| {
+                        proof
+                            .proof()
+                            .dependencies
+                            .iter()
+                            .map(|(_, target, _)| target.selection())
+                    })
+                    .collect::<Vec<_>>();
+                expected.extend(ancestors);
+                if expected.len() == before {
+                    break;
+                }
+            }
+            assert_eq!(
+                expected.len(),
+                3,
+                "fixture must cross two issuer boundaries"
+            );
+            let operation = InventoryOperation::new(Default::default());
+            let observation = HostWorkObservation::new();
+            scope_proof::take_ancestry_edge_visits();
+            let (selected, packet, snapshot) = observation.scope(|| {
+                let selected = broad
+                    .select_acquired_compiler_bindings(&namespace, std::iter::empty(), &operation)
+                    .unwrap();
+                let packet = selected
+                    .selection_snapshot()
+                    .scope_proofs_for_nodes([root])
+                    .unwrap();
+                let snapshot = {
+                    let state = inventory.0.lock().unwrap();
+                    selection_snapshot_for_lease(&state, &namespace, &[root], &[], &[])
+                };
+                (selected, packet, snapshot)
+            });
+            assert_eq!(scope_proof::take_ancestry_edge_visits(), 0);
+            let counts = observation.snapshot();
+            assert_eq!(
+                counts.get(HostWorkCounter::InputProjectionProofEdgeVisit),
+                0
+            );
+            assert_eq!(
+                counts.get(HostWorkCounter::ScopeProofDependencyEdgeVisit),
+                0
+            );
+            assert_eq!(
+                counts.get(HostWorkCounter::ScopeProofCachedAncestorVisit),
+                6
+            );
+            for actual in [
+                selected
+                    .selection_snapshot()
+                    .scopes
+                    .keys()
+                    .copied()
+                    .collect::<BTreeSet<_>>(),
+                packet.iter().map(|proof| proof.selection).collect(),
+                snapshot.scopes.keys().copied().collect(),
+            ] {
+                assert_eq!(actual, expected);
+            }
+            for proof in packet {
+                assert_eq!(
+                    proof.as_ref(),
+                    broad.selection_snapshot().scopes[&proof.selection]
+                        .proof()
+                        .as_ref()
+                );
+            }
+            assert_eq!(selected.roots(), &[root]);
+            assert_eq!(selected.namespace(), namespace);
+            assert_eq!(selected.lease.payloads.len(), width + 2);
+            assert!(!selected.lease.payloads.contains_key(&unrelated_id));
+            view_read_properties::check_scoped_projection_closure(&selected).unwrap();
+
+            // A sibling retained only inside an atomic proof remains unusable.
+            let foreign = BTreeMap::from([(unrelated_id, broad.namespace()[&unrelated_id])]);
+            assert!(selected
+                .select_acquired_compiler_bindings(&foreign, std::iter::empty(), &operation,)
+                .is_err());
+            let mut missing = selected.selection_snapshot().as_ref().clone();
+            let ancestor = *expected
+                .iter()
+                .find(|scope| **scope != root.selection())
+                .unwrap();
+            missing.scopes.remove(&ancestor);
+            assert!(missing.scope_proofs_for_nodes([root]).is_err());
+
+            // An equal claimed selection ID with different proof bytes is not
+            // interchangeable with the already authenticated immutable owner.
+            let mut forged = selected.selection_snapshot().scopes[&root.selection()]
+                .proof()
+                .as_ref()
+                .clone();
+            assert!(!forged.dependencies.is_empty());
+            forged.dependencies.clear();
+            let state = inventory.0.lock().unwrap();
+            assert!(scope_proof::prepare_issued_install(
+                &state,
+                [crate::exact_context::ImmutableScopeProofRef::from_issued(
+                    Arc::new(forged)
+                ),]
+            )
+            .is_err());
+        }
     }
 
     #[test]

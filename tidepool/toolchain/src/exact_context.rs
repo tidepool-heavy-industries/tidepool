@@ -1270,10 +1270,13 @@ impl ExactSelectionSnapshot {
             let proof = self
                 .scopes
                 .get(&scope)
-                .ok_or_else(|| malformed("selected binding scope proof missing"))?
-                .proof();
-            pending.extend(proof.scope_dependencies());
-            required.insert(scope, Arc::clone(proof));
+                .ok_or_else(|| malformed("selected binding scope proof missing"))?;
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::ScopeProofCachedAncestorVisit,
+                proof.direct_ancestors().len() as u64,
+            );
+            pending.extend(proof.direct_ancestors().iter().copied());
+            required.insert(scope, Arc::clone(proof.proof()));
         }
         Ok(required.into_values().collect())
     }

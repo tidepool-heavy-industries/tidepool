@@ -45,6 +45,10 @@ fn identity(rows: &BindingRows, own: ArtifactSelectionId) -> ArtifactSelectionId
 
 impl ScopeProofV3 {
     pub fn scope_dependencies(&self) -> BTreeSet<ArtifactSelectionId> {
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::ScopeProofDependencyEdgeVisit,
+            self.dependencies.len() as u64,
+        );
         #[cfg(test)]
         SCOPE_ANCESTRY_EDGE_VISITS.with(|count| count.set(count.get() + self.dependencies.len()));
         self.dependencies

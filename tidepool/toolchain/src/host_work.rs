@@ -36,7 +36,12 @@ pub enum HostWorkCounter {
     ArtifactMetadataRowVisit,
     InputProjectionBindingVisit,
     InputProjectionProofVisit,
+    /// Raw dependency edges scanned while projecting acquired compiler proofs.
     InputProjectionProofEdgeVisit,
+    /// Raw edges examined when deriving an immutable proof ancestor index.
+    ScopeProofDependencyEdgeVisit,
+    /// Entries visited in an already issued immutable proof ancestor index.
+    ScopeProofCachedAncestorVisit,
     InputProjectionClosureNode,
     InputProjectionClosureEdge,
     DemandSemanticRoleVisit,
@@ -108,6 +113,8 @@ impl HostWorkCounter {
         Self::InputProjectionBindingVisit,
         Self::InputProjectionProofVisit,
         Self::InputProjectionProofEdgeVisit,
+        Self::ScopeProofDependencyEdgeVisit,
+        Self::ScopeProofCachedAncestorVisit,
         Self::InputProjectionClosureNode,
         Self::InputProjectionClosureEdge,
         Self::DemandSemanticRoleVisit,
