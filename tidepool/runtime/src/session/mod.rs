@@ -2798,164 +2798,181 @@ impl SessionLib {
         visible_values: &[(SessionVarId, String)],
         activate: impl FnOnce(&mut Self, Generation) -> T,
     ) -> Result<T, SessionError> {
-        let slot_matches = if staged.reserved {
-            staged.certified_authored.is_some()
-                && staged.base_generation == staged.generation
-                && self.log.is_reserved(staged.generation)
-                && staged.module == SessionModule::lib(staged.generation)
-        } else {
-            self.durable_graph.is_none()
-                && generation_lease::requested_end(self.log.generation(), 1)? == staged.generation
-                && self.next_module()? == staged.module
-        };
-        if staged.session_id != self.id || staged.root != self.root {
-            return Err(SessionTransitionReason::OwnerChanged.into());
-        }
-        if (!staged.reserved && staged.base_generation != self.log.generation())
-            || staged.base_tip != self.scope_tip(staged.scope)
-            || !match (
-                &staged.exact_context,
-                self.current_exact_context_in(staged.scope).as_ref(),
-            ) {
-                (Some(staged), Some(current)) => staged.same_authenticated_context(current),
-                (None, None) => true,
-                _ => false,
-            }
-        {
-            return Err(SessionTransitionReason::PublicBaselineChanged.into());
-        }
-        if !slot_matches {
-            return Err(SessionTransitionReason::WrongPhase.into());
-        }
-        if staged.visible_values != visible_values {
-            return Err(SessionTransitionReason::PreparedValueChanged.into());
-        }
-        if let Some(prepared) = &staged.certified_authored {
-            if prepared.generation != staged.generation {
-                return Err(DeclarationFactsFailure::AuthoredGeneration {
-                    expected: staged.generation,
-                    actual: prepared.generation,
-                }
-                .into());
-            }
-            if prepared.parent != staged.base_tip {
-                return Err(DeclarationFactsFailure::AuthoredParent {
-                    generation: staged.generation,
-                    expected: staged.base_tip,
-                    actual: prepared.parent,
-                }
-                .into());
-            }
-        }
-        if !self.source_selections_preserved(
-            staged.scope,
-            staged
-                .certified_authored
-                .as_ref()
-                .map(|prepared| prepared.projection.context()),
-        ) {
-            return Err(DeclarationFactsFailure::PublishedSourceSelectionMissing {
-                scope: staged.scope,
-            }
-            .into());
-        }
-        let staged_graph = if staged.reserved
-            && staged.persistence == DeclarationPersistence::Durable
-            && self.durable_graph.is_some()
-        {
-            let prepared = staged
-                .certified_authored
-                .as_ref()
-                .ok_or(SessionTransitionReason::WrongPhase)?;
-            Some(self.stage_private_authored_graph(&staged, prepared.projection.context())?)
-        } else {
-            None
-        };
-        // Install exactly the bytes GHC already validated — never a
-        // re-render — into the shared session root. For the single-checkout
-        // caller this rewrites the same bytes already written there at stage
-        // time; for a split cell preparation this is the FIRST time the
-        // candidate touches the shared root, moving it out of the private
-        // directory it was validated against.
-        self.write_module(&staged.rendered)?;
-        if let Some(staged_graph) = staged_graph {
-            let generation = staged.generation;
-            let evidence = staged
-                .certified_authored
-                .expect("authored evidence preflight");
-            let next_context = Some(recovery::ScopedCompilerContext::new(
-                evidence.projection.context().clone(),
-            ));
-            let prepared =
-                self.log
-                    .prepare_certified_authored_commit(generation, staged.turn, evidence)?;
-            let mut tip = self
-                .tips
-                .get(&staged.scope)
-                .cloned()
-                .ok_or(SessionTransitionReason::ScopeRevoked)?;
-            tip.tip = generation;
-            tip.exact_context = next_context;
-            let scope = staged.scope;
-            return match staged_graph.commit() {
-                recovery_store::StoreDisposition::Committed((graph, receipt)) => {
-                    self.install_committed_recovery_graph(graph, receipt.state().clone());
-                    self.log.activate_prepared_commit(prepared);
-                    *self.tips.get_mut(&scope).expect("prepared authored tip") = tip;
-                    let value = activate(self, generation);
-                    let context = receipt
-                        .installed_blocking()
-                        .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
-                    self.tips
-                        .get_mut(&scope)
-                        .expect("installed authored tip")
-                        .exact_context = context;
-                    Ok(value)
-                }
-                recovery_store::StoreDisposition::Refused(reason) => {
-                    Err(SessionError::RecoveryStoreRefused(reason))
-                }
-                recovery_store::StoreDisposition::RecoveryRequired(error) => {
-                    Err(SessionError::RecoveryStore(Box::new(error)))
-                }
+        let mut timing = tidepool_toolchain::timing::InvocationTiming::start_scoped(
+            "runtime.declaration_adoption.durable",
+            "validate",
+        );
+        let result = (|| {
+            let slot_matches = if staged.reserved {
+                staged.certified_authored.is_some()
+                    && staged.base_generation == staged.generation
+                    && self.log.is_reserved(staged.generation)
+                    && staged.module == SessionModule::lib(staged.generation)
+            } else {
+                self.durable_graph.is_none()
+                    && generation_lease::requested_end(self.log.generation(), 1)?
+                        == staged.generation
+                    && self.next_module()? == staged.module
             };
-        }
-        if staged.reserved {
-            let evidence = staged
-                .certified_authored
-                .expect("authored evidence preflight");
-            let next_context = Some(recovery::ScopedCompilerContext::new(
-                evidence.projection.context().clone(),
-            ));
-            let prepared = self.log.prepare_certified_authored_commit(
-                staged.generation,
-                staged.turn,
-                evidence,
-            )?;
-            let mut tip = self
-                .tips
-                .get(&staged.scope)
-                .cloned()
-                .ok_or(SessionTransitionReason::ScopeRevoked)?;
-            tip.tip = staged.generation;
-            tip.exact_context = next_context;
-            let store = self.held_recovery_store()?;
-            let admission = store
-                .as_ref()
-                .map(|store| store.begin_native_transition())
-                .transpose()
-                .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
-            self.log.activate_prepared_commit(prepared);
-            *self
-                .tips
-                .get_mut(&staged.scope)
-                .expect("prepared authored tip") = tip;
-            let activated = activate(self, staged.generation);
-            complete_native_transition(admission)?;
-            return Ok(activated);
-        }
-        let generation = self.push_turn_in(staged.scope, staged.turn)?;
-        Ok(activate(self, generation))
+            if staged.session_id != self.id || staged.root != self.root {
+                return Err(SessionTransitionReason::OwnerChanged.into());
+            }
+            if (!staged.reserved && staged.base_generation != self.log.generation())
+                || staged.base_tip != self.scope_tip(staged.scope)
+                || !match (
+                    &staged.exact_context,
+                    self.current_exact_context_in(staged.scope).as_ref(),
+                ) {
+                    (Some(staged), Some(current)) => staged.same_authenticated_context(current),
+                    (None, None) => true,
+                    _ => false,
+                }
+            {
+                return Err(SessionTransitionReason::PublicBaselineChanged.into());
+            }
+            if !slot_matches {
+                return Err(SessionTransitionReason::WrongPhase.into());
+            }
+            if staged.visible_values != visible_values {
+                return Err(SessionTransitionReason::PreparedValueChanged.into());
+            }
+            if let Some(prepared) = &staged.certified_authored {
+                if prepared.generation != staged.generation {
+                    return Err(DeclarationFactsFailure::AuthoredGeneration {
+                        expected: staged.generation,
+                        actual: prepared.generation,
+                    }
+                    .into());
+                }
+                if prepared.parent != staged.base_tip {
+                    return Err(DeclarationFactsFailure::AuthoredParent {
+                        generation: staged.generation,
+                        expected: staged.base_tip,
+                        actual: prepared.parent,
+                    }
+                    .into());
+                }
+            }
+            if !self.source_selections_preserved(
+                staged.scope,
+                staged
+                    .certified_authored
+                    .as_ref()
+                    .map(|prepared| prepared.projection.context()),
+            ) {
+                return Err(DeclarationFactsFailure::PublishedSourceSelectionMissing {
+                    scope: staged.scope,
+                }
+                .into());
+            }
+            timing.advance("stage_recovery_graph");
+            let staged_graph = if staged.reserved
+                && staged.persistence == DeclarationPersistence::Durable
+                && self.durable_graph.is_some()
+            {
+                let prepared = staged
+                    .certified_authored
+                    .as_ref()
+                    .ok_or(SessionTransitionReason::WrongPhase)?;
+                Some(self.stage_private_authored_graph(&staged, prepared.projection.context())?)
+            } else {
+                None
+            };
+            // Install exactly the bytes GHC already validated — never a
+            // re-render — into the shared session root. For the single-checkout
+            // caller this rewrites the same bytes already written there at stage
+            // time; for a split cell preparation this is the FIRST time the
+            // candidate touches the shared root, moving it out of the private
+            // directory it was validated against.
+            timing.advance("write_source");
+            self.write_module(&staged.rendered)?;
+            timing.advance("prepare_commit");
+            if let Some(staged_graph) = staged_graph {
+                let generation = staged.generation;
+                let evidence = staged
+                    .certified_authored
+                    .expect("authored evidence preflight");
+                let next_context = Some(recovery::ScopedCompilerContext::new(
+                    evidence.projection.context().clone(),
+                ));
+                let prepared = self.log.prepare_certified_authored_commit(
+                    generation,
+                    staged.turn,
+                    evidence,
+                )?;
+                let mut tip = self
+                    .tips
+                    .get(&staged.scope)
+                    .cloned()
+                    .ok_or(SessionTransitionReason::ScopeRevoked)?;
+                tip.tip = generation;
+                tip.exact_context = next_context;
+                let scope = staged.scope;
+                timing.advance("commit_recovery_store");
+                return match staged_graph.commit() {
+                    recovery_store::StoreDisposition::Committed((graph, receipt)) => {
+                        timing.advance("activate_committed");
+                        self.install_committed_recovery_graph(graph, receipt.state().clone());
+                        self.log.activate_prepared_commit(prepared);
+                        *self.tips.get_mut(&scope).expect("prepared authored tip") = tip;
+                        let value = activate(self, generation);
+                        timing.advance("acknowledge_installation");
+                        let context = receipt
+                            .installed_blocking()
+                            .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
+                        self.tips
+                            .get_mut(&scope)
+                            .expect("installed authored tip")
+                            .exact_context = context;
+                        Ok(value)
+                    }
+                    recovery_store::StoreDisposition::Refused(reason) => {
+                        Err(SessionError::RecoveryStoreRefused(reason))
+                    }
+                    recovery_store::StoreDisposition::RecoveryRequired(error) => {
+                        Err(SessionError::RecoveryStore(Box::new(error)))
+                    }
+                };
+            }
+            if staged.reserved {
+                let evidence = staged
+                    .certified_authored
+                    .expect("authored evidence preflight");
+                let next_context = Some(recovery::ScopedCompilerContext::new(
+                    evidence.projection.context().clone(),
+                ));
+                let prepared = self.log.prepare_certified_authored_commit(
+                    staged.generation,
+                    staged.turn,
+                    evidence,
+                )?;
+                let mut tip = self
+                    .tips
+                    .get(&staged.scope)
+                    .cloned()
+                    .ok_or(SessionTransitionReason::ScopeRevoked)?;
+                tip.tip = staged.generation;
+                tip.exact_context = next_context;
+                let store = self.held_recovery_store()?;
+                let admission = store
+                    .as_ref()
+                    .map(|store| store.begin_native_transition())
+                    .transpose()
+                    .map_err(|error| SessionError::RecoveryStore(Box::new(error)))?;
+                self.log.activate_prepared_commit(prepared);
+                *self
+                    .tips
+                    .get_mut(&staged.scope)
+                    .expect("prepared authored tip") = tip;
+                let activated = activate(self, staged.generation);
+                complete_native_transition(admission)?;
+                return Ok(activated);
+            }
+            let generation = self.push_turn_in(staged.scope, staged.turn)?;
+            Ok(activate(self, generation))
+        })();
+        timing.finish(result.is_ok());
+        result
     }
 
     fn stage_private_authored_graph(

@@ -471,46 +471,58 @@ impl RecoveryGraph {
         context: &ScopedCompilerContext,
         previous: Option<&ContextRoot>,
     ) -> Result<(Self, PreparedCompilerContext), crate::session::SessionError> {
-        self.store
-            .ensure_ready()
-            .map_err(|error| crate::session::SessionError::RecoveryStore(Box::new(error)))?;
-        if let ScopedCompilerContext::Stored(stored) = context {
-            if self.owns_context_receipt(&stored.origin, &stored.materialized) {
-                return Ok((
-                    self.clone(),
-                    PreparedCompilerContext {
-                        exact: stored.exact.clone(),
-                        materialized: stored.materialized.clone(),
-                        origin: stored.origin.clone(),
-                    },
-                ));
+        let mut timing = tidepool_toolchain::timing::InvocationTiming::start_scoped(
+            "runtime.compiler_context.stage",
+            "admit_receipt",
+        );
+        let result = (|| {
+            self.store
+                .ensure_ready()
+                .map_err(|error| crate::session::SessionError::RecoveryStore(Box::new(error)))?;
+            if let ScopedCompilerContext::Stored(stored) = context {
+                if self.owns_context_receipt(&stored.origin, &stored.materialized) {
+                    return Ok((
+                        self.clone(),
+                        PreparedCompilerContext {
+                            exact: stored.exact.clone(),
+                            materialized: stored.materialized.clone(),
+                            origin: stored.origin.clone(),
+                        },
+                    ));
+                }
             }
-        }
-        let artifacts = super::materialize_missing_context_artifacts(
-            self,
-            artifact_root,
-            context.exact(),
-            previous,
-        )?;
-        let mut candidate = self.candidate();
-        for artifact in artifacts {
-            candidate
-                .insert_artifact(artifact)
+            timing.advance("materialize_missing_artifacts");
+            let artifacts = super::materialize_missing_context_artifacts(
+                self,
+                artifact_root,
+                context.exact(),
+                previous,
+            )?;
+            timing.advance("insert_artifacts");
+            let mut candidate = self.candidate();
+            for artifact in artifacts {
+                candidate
+                    .insert_artifact(artifact)
+                    .map_err(|error| crate::session::recovery::graph_error(artifact_root, error))?;
+            }
+            timing.advance("materialize_context");
+            let materialized = candidate
+                .materialize_compiler_context(context.exact(), previous)
                 .map_err(|error| crate::session::recovery::graph_error(artifact_root, error))?;
-        }
-        let materialized = candidate
-            .materialize_compiler_context(context.exact(), previous)
-            .map_err(|error| crate::session::recovery::graph_error(artifact_root, error))?;
-        Ok((
-            candidate
-                .seal()
-                .map_err(|error| crate::session::recovery::graph_error(artifact_root, error))?,
-            PreparedCompilerContext {
-                exact: context.exact().clone(),
-                materialized,
-                origin: self.context_origin(),
-            },
-        ))
+            timing.advance("seal_candidate");
+            Ok((
+                candidate
+                    .seal()
+                    .map_err(|error| crate::session::recovery::graph_error(artifact_root, error))?,
+                PreparedCompilerContext {
+                    exact: context.exact().clone(),
+                    materialized,
+                    origin: self.context_origin(),
+                },
+            ))
+        })();
+        timing.finish(result.is_ok());
+        result
     }
 
     pub(crate) fn empty(

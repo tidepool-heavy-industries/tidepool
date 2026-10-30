@@ -5113,182 +5113,198 @@ impl PersistentSession {
         &mut self,
         admission: Arc<RuntimeCheckedItemAdmission>,
     ) -> Result<super::DeclarationPlaneCommit, SessionError> {
-        // A lease dropped off checkout revokes its scope at the next entry,
-        // before any declaration can commit against that scope's old view.
-        self.reap_admission_leases();
-        let prefix = &admission.prefix;
-        prefix.started.checkpoint()?;
-        let mut state = prefix.state.lock();
-        let scope = prefix.admission.scope;
-        let item = admission.item();
-        if !prefix.admission.belongs_to(self)
-            || !Arc::ptr_eq(state.snapshot(), admission.snapshot())
-            || state.running().is_some()
-            || state.reservation().is_none_or(|reserved| {
-                reserved.item != *item || reserved.generation != admission.generation()
-            })
-            || !state
-                .snapshot()
-                .is_current_predecessor(&prefix.admission, self, scope)?
-        {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
-        let certificate = item
-            .planned_declaration()
-            .ok_or(SessionError::StaleStagedDeclaration)?;
-        let original_source = item
-            .planned_declaration_source()
-            .ok_or(SessionError::StaleStagedDeclaration)?;
-        use tidepool_toolchain::checked_cell::CheckedPlannedCellSlot as Slot;
-        let generation = match prefix
-            .admission
-            .world_reservation()
-            .items()
-            .get(item.index())
-            .map(|item| item.slot())
-        {
-            Some(Slot::Prologue { declaration } | Slot::Declaration { declaration }) => {
-                Generation(declaration)
-            }
-            _ => return Err(SessionError::StaleStagedDeclaration),
-        };
-        let prepared = prefix.admission.prepared_declaration(item)?;
-        let module = tidepool_repr::SessionModule::lib(generation);
-        if prepared.generation != generation
-            || prepared.parent != self.lib().scope_tip(scope)
-            || !prepared.evidence.same_selected_acquisitions(certificate)
-            || certificate.product().owner().unit != "main"
-            || certificate.product().owner().module != module.module_name()
-            || !self.lib().log.is_reserved(generation)
-        {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
-        // Decode only the immutable observations owned by this exact item.
-        // Caller-editable CellCheck fields never supply adoption authority.
-        let checked = super::turn::decode_cell_out(item.cell_observations(), "", 0, "")?;
-        let observation = checked
-            .items
-            .get(item.index())
-            .ok_or(SessionError::StaleStagedDeclaration)?;
-        if observation.verdict.kind != super::TurnKind::Decl || observation.source != item.source()
-        {
-            return Err(SessionError::StaleStagedDeclaration);
-        }
-        let receipt = super::DeclarationReceipt {
-            source: super::DeclarationSource {
-                prologue: checked.prologue,
-                body: observation.source.clone(),
-            },
-            binders: observation.verdict.binders.clone(),
-            items: observation.verdict.items.clone(),
-        };
-        let external = self.lib().workbench_imports_in(scope);
-        let (external_imports, _, visible_values) =
-            self.declaration_staging_context_in(scope, &receipt, &external)?;
-        let base_tip = self.lib().scope_tip(scope);
-        let turn = super::render::DeclTurn {
-            normalized: receipt.source.clone(),
-            sources: vec![receipt.source.replay_source(&external_imports)],
-            external_imports,
-            workbench_imports: receipt.source.prologue.workbench_imports(),
-            items: receipt.items.clone(),
-            value_types: std::collections::BTreeMap::new(),
-            retracts: Vec::new(),
-            parent: (base_tip.0 > 0).then_some(base_tip),
-        };
-        let staged = super::StagedDeclaration {
-            generation,
-            reserved: true,
-            persistence: if prefix
-                .admission
-                .private_execution()
-                .is_some_and(|private| private.durable_owner.is_some())
-            {
-                super::DeclarationPersistence::Durable
-            } else {
-                super::DeclarationPersistence::Ephemeral
-            },
-            module,
-            receipt,
-            exact_context: self.lib().current_exact_context_in(scope),
-            session_id: self.lib().id,
-            root: self.lib().root.clone(),
-            scope,
-            base_generation: generation,
-            base_tip,
-            turn,
-            visible_values,
-            rendered: super::render::RenderedModule {
-                module,
-                source: original_source.to_owned(),
-                body_line: 0,
-                hoisted_lines: false,
-            },
-            certified_authored: Some(prepared.clone()),
-        };
-        let compiler_prefix = state
-            .snapshot()
-            .compiler_prefix
-            .append_declaration_with_projection(item.clone(), prepared.projection.composition())?;
-        let final_item = item.index() + 1 == prefix.program.items().len();
-        let private = prefix.admission.private_execution();
-        let mut lifecycle = private.map(|private| private.state.lock());
-        let settled_frontier = lifecycle
-            .as_ref()
-            .map(|lifecycle| {
-                PrivateExecutionAdmission::active_terminal(lifecycle, prefix.admission.digest())
-                    .cloned()
-            })
-            .transpose()?;
-        let commit = {
-            let predecessor = state.snapshot().world().clone();
-            let source = prefix.admission.world_source_reference()?.clone();
-            let original_source = prefix.admission.original_source()?;
-            original_source.validate_source_issuer()?;
-            let target = prefix.admission._retained_scope.clone();
-            self.validate_lexical_scope_lease(scope, &target)?;
-            if self
-                .lib()
-                .tips
-                .get(&scope)
-                .and_then(|tip| tip.inspection_world.as_ref())
-                .is_none_or(|association| !Arc::ptr_eq(&association.world, &predecessor))
+        let mut timing = tidepool_toolchain::timing::InvocationTiming::start_summary(
+            "runtime.declaration_adoption",
+            "validate_item",
+        );
+        let result = (|| {
+            // A lease dropped off checkout revokes its scope at the next entry,
+            // before any declaration can commit against that scope's old view.
+            self.reap_admission_leases();
+            let prefix = &admission.prefix;
+            prefix.started.checkpoint()?;
+            let mut state = prefix.state.lock();
+            let scope = prefix.admission.scope;
+            let item = admission.item();
+            if !prefix.admission.belongs_to(self)
+                || !Arc::ptr_eq(state.snapshot(), admission.snapshot())
+                || state.running().is_some()
+                || state.reservation().is_none_or(|reserved| {
+                    reserved.item != *item || reserved.generation != admission.generation()
+                })
+                || !state
+                    .snapshot()
+                    .is_current_predecessor(&prefix.admission, self, scope)?
             {
                 return Err(SessionError::StaleStagedDeclaration);
             }
-            let mut imports = self.lib().workbench_imports_in(scope);
-            imports.extend(&staged.turn.workbench_imports);
-            let import_lines = imports.source_lines();
-            let prior = state.snapshot().clone();
-            let interfaces = prior.interfaces.clone();
-            let scoped_inputs = prior.scoped_inputs.clone();
-            let owner = self.admission_owner().clone();
-            let epoch = owner.epoch();
-            // Direct stage observations are checked independently. Lifetime
-            // roots come from the accepted join's full native body closure.
-            let selected = item.world_selected_runtime_inputs();
-            prior.scoped_inputs.validate_item(self, item)?;
-            for input in selected.inputs() {
-                let entry = self
-                    .bindings()
-                    .get(input.session_var())
-                    .filter(|entry| {
-                        entry.value.identity == *input.symbol()
-                            && entry.scope.0 == input.defining_scope()
-                            && entry.module
-                                == tidepool_repr::SessionModule::val(Generation(input.generation()))
-                    })
-                    .ok_or(SessionError::StaleStagedDeclaration)?;
-                let handle = entry.value.handle;
+            let certificate = item
+                .planned_declaration()
+                .ok_or(SessionError::StaleStagedDeclaration)?;
+            let original_source = item
+                .planned_declaration_source()
+                .ok_or(SessionError::StaleStagedDeclaration)?;
+            use tidepool_toolchain::checked_cell::CheckedPlannedCellSlot as Slot;
+            let generation = match prefix
+                .admission
+                .world_reservation()
+                .items()
+                .get(item.index())
+                .map(|item| item.slot())
+            {
+                Some(Slot::Prologue { declaration } | Slot::Declaration { declaration }) => {
+                    Generation(declaration)
+                }
+                _ => return Err(SessionError::StaleStagedDeclaration),
+            };
+            let prepared = prefix.admission.prepared_declaration(item)?;
+            let module = tidepool_repr::SessionModule::lib(generation);
+            if prepared.generation != generation
+                || prepared.parent != self.lib().scope_tip(scope)
+                || !prepared.evidence.same_selected_acquisitions(certificate)
+                || certificate.product().owner().unit != "main"
+                || certificate.product().owner().module != module.module_name()
+                || !self.lib().log.is_reserved(generation)
+            {
+                return Err(SessionError::StaleStagedDeclaration);
+            }
+            // Decode only the immutable observations owned by this exact item.
+            // Caller-editable CellCheck fields never supply adoption authority.
+            timing.advance("decode_observation");
+            let checked = super::turn::decode_cell_out(item.cell_observations(), "", 0, "")?;
+            let observation = checked
+                .items
+                .get(item.index())
+                .ok_or(SessionError::StaleStagedDeclaration)?;
+            if observation.verdict.kind != super::TurnKind::Decl
+                || observation.source != item.source()
+            {
+                return Err(SessionError::StaleStagedDeclaration);
+            }
+            let receipt = super::DeclarationReceipt {
+                source: super::DeclarationSource {
+                    prologue: checked.prologue,
+                    body: observation.source.clone(),
+                },
+                binders: observation.verdict.binders.clone(),
+                items: observation.verdict.items.clone(),
+            };
+            timing.advance("stage_declaration");
+            let external = self.lib().workbench_imports_in(scope);
+            let (external_imports, _, visible_values) =
+                self.declaration_staging_context_in(scope, &receipt, &external)?;
+            let base_tip = self.lib().scope_tip(scope);
+            let turn = super::render::DeclTurn {
+                normalized: receipt.source.clone(),
+                sources: vec![receipt.source.replay_source(&external_imports)],
+                external_imports,
+                workbench_imports: receipt.source.prologue.workbench_imports(),
+                items: receipt.items.clone(),
+                value_types: std::collections::BTreeMap::new(),
+                retracts: Vec::new(),
+                parent: (base_tip.0 > 0).then_some(base_tip),
+            };
+            let staged = super::StagedDeclaration {
+                generation,
+                reserved: true,
+                persistence: if prefix
+                    .admission
+                    .private_execution()
+                    .is_some_and(|private| private.durable_owner.is_some())
+                {
+                    super::DeclarationPersistence::Durable
+                } else {
+                    super::DeclarationPersistence::Ephemeral
+                },
+                module,
+                receipt,
+                exact_context: self.lib().current_exact_context_in(scope),
+                session_id: self.lib().id,
+                root: self.lib().root.clone(),
+                scope,
+                base_generation: generation,
+                base_tip,
+                turn,
+                visible_values,
+                rendered: super::render::RenderedModule {
+                    module,
+                    source: original_source.to_owned(),
+                    body_line: 0,
+                    hoisted_lines: false,
+                },
+                certified_authored: Some(prepared.clone()),
+            };
+            timing.advance("extend_compiler_prefix");
+            let compiler_prefix = state
+                .snapshot()
+                .compiler_prefix
+                .append_declaration_with_projection(
+                    item.clone(),
+                    prepared.projection.composition(),
+                )?;
+            timing.advance("validate_predecessor");
+            let final_item = item.index() + 1 == prefix.program.items().len();
+            let private = prefix.admission.private_execution();
+            let mut lifecycle = private.map(|private| private.state.lock());
+            let settled_frontier = lifecycle
+                .as_ref()
+                .map(|lifecycle| {
+                    PrivateExecutionAdmission::active_terminal(lifecycle, prefix.admission.digest())
+                        .cloned()
+                })
+                .transpose()?;
+            let commit = {
+                let predecessor = state.snapshot().world().clone();
+                let source = prefix.admission.world_source_reference()?.clone();
+                let original_source = prefix.admission.original_source()?;
+                original_source.validate_source_issuer()?;
+                let target = prefix.admission._retained_scope.clone();
+                self.validate_lexical_scope_lease(scope, &target)?;
                 if self
-                    .prepared()
-                    .and_then(|engine| engine.prepared_handle_of(handle.raw()))
-                    != Some(handle)
+                    .lib()
+                    .tips
+                    .get(&scope)
+                    .and_then(|tip| tip.inspection_world.as_ref())
+                    .is_none_or(|association| !Arc::ptr_eq(&association.world, &predecessor))
                 {
                     return Err(SessionError::StaleStagedDeclaration);
                 }
-            }
-            self.adopt_staged_declaration_with_world_activation(
+                let mut imports = self.lib().workbench_imports_in(scope);
+                imports.extend(&staged.turn.workbench_imports);
+                let import_lines = imports.source_lines();
+                let prior = state.snapshot().clone();
+                let interfaces = prior.interfaces.clone();
+                let scoped_inputs = prior.scoped_inputs.clone();
+                let owner = self.admission_owner().clone();
+                let epoch = owner.epoch();
+                // Direct stage observations are checked independently. Lifetime
+                // roots come from the accepted join's full native body closure.
+                let selected = item.world_selected_runtime_inputs();
+                prior.scoped_inputs.validate_item(self, item)?;
+                for input in selected.inputs() {
+                    let entry = self
+                        .bindings()
+                        .get(input.session_var())
+                        .filter(|entry| {
+                            entry.value.identity == *input.symbol()
+                                && entry.scope.0 == input.defining_scope()
+                                && entry.module
+                                    == tidepool_repr::SessionModule::val(Generation(
+                                        input.generation(),
+                                    ))
+                        })
+                        .ok_or(SessionError::StaleStagedDeclaration)?;
+                    let handle = entry.value.handle;
+                    if self
+                        .prepared()
+                        .and_then(|engine| engine.prepared_handle_of(handle.raw()))
+                        != Some(handle)
+                    {
+                        return Err(SessionError::StaleStagedDeclaration);
+                    }
+                }
+                timing.advance("prepare_and_install");
+                self.adopt_staged_declaration_with_world_activation(
                 staged,
                 &prior.visibility,
                 |key, visibility, delta| {
@@ -5354,8 +5370,11 @@ impl PersistentSession {
                     })
                 },
             )?
-        };
-        Ok(commit)
+            };
+            Ok(commit)
+        })();
+        timing.finish(result.is_ok());
+        result
     }
 
     pub fn retain_lexical_scope(

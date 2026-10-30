@@ -2669,109 +2669,123 @@ impl PersistentSession {
             u64,
         ) -> Result<A, SessionError>,
     ) -> Result<DeclarationPlaneCommit, SessionError> {
-        let scope = staged.scope();
-        self.admit_source_work_in(scope)?;
-        if !self.scopes.is_live(scope) {
-            return Err(SessionError::DeadScope(scope));
-        }
-        let next_epoch = self.prepare_public_visibility_advance(scope)?;
-        let replaced_names = staged.replaced_value_names();
-        let mut evicted_values: Vec<String> = self
-            .bindings
-            .iter_current_in(&self.scopes, scope)
-            .into_iter()
-            .filter(|(name, _)| replaced_names.iter().any(|replaced| replaced == &name.0))
-            .map(|(name, _)| name.0.clone())
-            .collect();
-        evicted_values.sort();
-        let visible_values = self
-            .bindings
-            .iter_current_in(&self.scopes, scope)
-            .into_iter()
-            .map(|(_, entry)| (entry.id, entry.module.module_name()))
-            .collect::<Vec<_>>();
-        let captured_values = visible_values
-            .iter()
-            .map(|(id, _)| id.var())
-            .collect::<Vec<_>>();
-        let items = staged.items().to_vec();
-        let mut source_origin = staged
-            .certified_authored
-            .as_ref()
-            .map(|certificate| {
-                self.bindings.prepare_source_owner_origin_in(
-                    &self.scopes,
-                    scope,
-                    certificate.evidence.product().owner().clone(),
-                )
-            })
-            .transpose()
+        let mut timing = tidepool_toolchain::timing::InvocationTiming::start_scoped(
+            "runtime.declaration_adoption.install",
+            "prepare_binding_custody",
+        );
+        let result = (|| {
+            let scope = staged.scope();
+            self.admit_source_work_in(scope)?;
+            if !self.scopes.is_live(scope) {
+                return Err(SessionError::DeadScope(scope));
+            }
+            let next_epoch = self.prepare_public_visibility_advance(scope)?;
+            let replaced_names = staged.replaced_value_names();
+            let mut evicted_values: Vec<String> = self
+                .bindings
+                .iter_current_in(&self.scopes, scope)
+                .into_iter()
+                .filter(|(name, _)| replaced_names.iter().any(|replaced| replaced == &name.0))
+                .map(|(name, _)| name.0.clone())
+                .collect();
+            evicted_values.sort();
+            let visible_values = self
+                .bindings
+                .iter_current_in(&self.scopes, scope)
+                .into_iter()
+                .map(|(_, entry)| (entry.id, entry.module.module_name()))
+                .collect::<Vec<_>>();
+            let captured_values = visible_values
+                .iter()
+                .map(|(id, _)| id.var())
+                .collect::<Vec<_>>();
+            let items = staged.items().to_vec();
+            let mut source_origin = staged
+                .certified_authored
+                .as_ref()
+                .map(|certificate| {
+                    self.bindings.prepare_source_owner_origin_in(
+                        &self.scopes,
+                        scope,
+                        certificate.evidence.product().owner().clone(),
+                    )
+                })
+                .transpose()
+                .map_err(SessionError::InvalidPublicBindingPromotion)?;
+            // The accepted native body owns its complete retained-value closure,
+            // including hidden dependencies that Haskell did not directly observe.
+            let retained = staged
+                .certified_authored
+                .as_ref()
+                .map(|certificate| {
+                    let requirements = certificate
+                        .projection
+                        .receipt()
+                        .native_binding_custody_requirements()?;
+                    self.resolve_native_binding_custody(scope, &requirements)
+                })
+                .transpose()?;
+            let retained_ids = retained.as_deref().unwrap_or(&[]);
+            let binding_changes = match source_origin.as_mut() {
+                Some(origin) => self
+                    .bindings
+                    .prepare_declaration_binding_changes_with_custody_in(
+                        &self.scopes,
+                        scope,
+                        origin,
+                        &captured_values,
+                        &replaced_names,
+                        retained_ids,
+                    ),
+                None if retained_ids.is_empty() => {
+                    self.bindings.prepare_declaration_binding_changes_in(
+                        scope,
+                        &captured_values,
+                        &replaced_names,
+                    )
+                }
+                None => return Err(SessionError::StaleStagedDeclaration),
+            }
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
-        // The accepted native body owns its complete retained-value closure,
-        // including hidden dependencies that Haskell did not directly observe.
-        let retained = staged
-            .certified_authored
-            .as_ref()
-            .map(|certificate| {
-                let requirements = certificate
-                    .projection
-                    .receipt()
-                    .native_binding_custody_requirements()?;
-                self.resolve_native_binding_custody(scope, &requirements)
-            })
-            .transpose()?;
-        let retained_ids = retained.as_deref().unwrap_or(&[]);
-        let binding_changes = match source_origin.as_mut() {
-            Some(origin) => self
-                .bindings
-                .prepare_declaration_binding_changes_with_custody_in(
-                    &self.scopes,
-                    scope,
-                    origin,
-                    &captured_values,
-                    &replaced_names,
-                    retained_ids,
-                ),
-            None if retained_ids.is_empty() => self
-                .bindings
-                .prepare_declaration_binding_changes_in(scope, &captured_values, &replaced_names),
-            None => return Err(SessionError::StaleStagedDeclaration),
-        }
-        .map_err(SessionError::InvalidPublicBindingPromotion)?;
-        self.public_visibility_epochs
-            .try_reserve(1)
-            .map_err(|error| SessionError::RecoveryManifest {
-                path: self.lib().root.clone(),
-                detail: error.to_string(),
-            })?;
-        let activate = prepare(
-            self,
-            &staged,
-            source_origin.as_ref(),
-            &binding_changes,
-            next_epoch,
-        )?;
-        let bindings = &mut self.bindings;
-        let machine = &mut self.machine;
-        let epochs = &mut self.public_visibility_epochs;
-        self.lib
-            .as_mut()
-            .ok_or(SessionError::StaleStagedDeclaration)?
-            .admit_staged_declaration_in(staged, &visible_values, |lib, generation| {
-                if let Some(source_origin) = source_origin {
-                    bindings.commit_source_owner_origin(source_origin);
-                }
-                bindings.commit_declaration_binding_changes(binding_changes);
-                Self::settle_native_domain_retirements(bindings, machine.as_mut());
-                epochs.insert(scope, next_epoch);
-                activate(lib);
-                DeclarationPlaneCommit {
-                    generation,
-                    module: SessionModule::lib(generation),
-                    items,
-                    evicted_values,
-                }
-            })
+            self.public_visibility_epochs
+                .try_reserve(1)
+                .map_err(|error| SessionError::RecoveryManifest {
+                    path: self.lib().root.clone(),
+                    detail: error.to_string(),
+                })?;
+            timing.advance("prepare_world_activation");
+            let activate = prepare(
+                self,
+                &staged,
+                source_origin.as_ref(),
+                &binding_changes,
+                next_epoch,
+            )?;
+            timing.advance("admit_durable_declaration");
+            let bindings = &mut self.bindings;
+            let machine = &mut self.machine;
+            let epochs = &mut self.public_visibility_epochs;
+            self.lib
+                .as_mut()
+                .ok_or(SessionError::StaleStagedDeclaration)?
+                .admit_staged_declaration_in(staged, &visible_values, |lib, generation| {
+                    if let Some(source_origin) = source_origin {
+                        bindings.commit_source_owner_origin(source_origin);
+                    }
+                    bindings.commit_declaration_binding_changes(binding_changes);
+                    Self::settle_native_domain_retirements(bindings, machine.as_mut());
+                    epochs.insert(scope, next_epoch);
+                    activate(lib);
+                    DeclarationPlaneCommit {
+                        generation,
+                        module: SessionModule::lib(generation),
+                        items,
+                        evicted_values,
+                    }
+                })
+        })();
+        timing.finish(result.is_ok());
+        result
     }
     fn prepare_declaration_successor(
         &mut self,
