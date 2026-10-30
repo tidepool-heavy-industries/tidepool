@@ -13911,8 +13911,9 @@ fn retained_template_capture_preserves_normalized_input_modes_with_broader_proof
                 store.put_keyed(&cid, &bytes).unwrap();
             }
             let substituted = hydrate_context(&store, substituted.root()).unwrap();
+            assert_ne!(committed.root(), substituted.root());
             assert!(
-                matches!(recovered.context_for_expected_snapshot(committed.root(), &substituted), Err(CompileError::CompilerEvidence(error)) if matches!(*error, crate::certified_products::CertificationError::Mismatch("acquired compiler snapshot root differs from expected context")))
+                matches!(recovered.context_for_expected_snapshot(committed.root(), &substituted), Err(CompileError::CompilerEvidence(error)) if matches!(*error, crate::certified_products::CertificationError::ContextRootMismatch))
             );
         }
     }

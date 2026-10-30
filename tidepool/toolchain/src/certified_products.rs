@@ -2982,6 +2982,8 @@ pub enum CertificationError {
     Receipt(&'static str),
     #[error("compiler product certificate disagrees with {0}")]
     Mismatch(&'static str),
+    #[error("compiler product certificate disagrees with decoded compiler snapshot root differs from expected context")]
+    ContextRootMismatch,
     #[error("compiler product certificate disagrees with source outside compiler selection")]
     SourceOutsideCompilerSelection {
         owner: crate::declaration_join::ExactModuleIdentity,

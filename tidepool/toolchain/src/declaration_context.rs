@@ -7193,9 +7193,7 @@ impl RecoveredArtifactInventory {
     ) -> Result<ExactDeclarationContext, CompileError> {
         if decoded.root() != expected {
             return Err(CompileError::CompilerEvidence(Box::new(
-                crate::certified_products::CertificationError::Mismatch(
-                    "decoded compiler snapshot root differs from expected context",
-                ),
+                crate::certified_products::CertificationError::ContextRootMismatch,
             )));
         }
         let snapshot = decoded.snapshot();
@@ -23282,6 +23280,7 @@ mod tests {
             "durable role facts include complete proof availability"
         );
         let mut next = context.snapshot();
+        crate::exact_context::take_native_fact_work();
         crate::exact_context::edit_snapshot_native_maps(&mut next, |maps| {
             let crate::exact_context::RecordedCompilerRow::Original {
                 provenance: crate::exact_context::RecordedOriginalProvenance::Published(birth),
@@ -23299,6 +23298,8 @@ mod tests {
             };
             birth.selection = recorded_selection.clone();
         });
+        let owner_work = crate::exact_context::take_native_fact_work();
+        assert!(owner_work.changed_entries > 0);
         let store = MemoryBlockstore::new();
         let mut materializer = Materializer::new(&store);
         let base = materializer
@@ -23313,7 +23314,7 @@ mod tests {
             .unwrap();
         assert_ne!(base.root(), changed.root());
         let blocks = materializer.finish().unwrap();
-        assert!(blocks.metrics().changed_entries > 0);
+        assert_eq!(blocks.metrics().changed_entries, 0);
         for (cid, bytes) in blocks.into_blocks() {
             store.put_keyed(&cid, &bytes).unwrap();
         }

@@ -1528,7 +1528,9 @@ fn nested_publication_digest_cannot_change_recovered_source_or_native_selection(
             .collect::<Vec<_>>()
     };
     assert_eq!(selected(&restored), selected(&positive));
-    let groups = positive
+    // Executable demand belongs to the original target; the publication view
+    // carries its source projection and does not select the executable wrapper.
+    let groups = source
         .artifact_view()
         .selected_native_binding_rows()
         .1
