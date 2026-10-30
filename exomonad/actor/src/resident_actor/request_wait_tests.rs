@@ -692,7 +692,7 @@ fn direct_command_wait_observation_and_cancellation_leave_owner_notice_independe
             request,
             "exit 0".into(),
             Some("revision".into()),
-            crate::request::test_support::command_completion(),
+            crate::request::test_support::command_completion("job"),
         );
         if observe {
             assert!(matches!(
@@ -733,7 +733,7 @@ fn restore_command_notice(
             request,
             format!("{job}: exit 0"),
             Some("revision".into()),
-            crate::request::test_support::command_completion()
+            crate::request::test_support::command_completion(job)
         )
         .is_empty());
     // Cancellation releases the observation without consuming its wake.

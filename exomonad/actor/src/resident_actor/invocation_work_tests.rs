@@ -1985,7 +1985,7 @@ async fn blocked_settlement_notice_does_not_prevent_invocation_cancellation() {
         notice,
         "completed".into(),
         None,
-        crate::request::test_support::command_completion(),
+        crate::request::test_support::command_completion("retained-report"),
     );
     assert!(fixture.environment.requests.has_settlement_notifications());
 

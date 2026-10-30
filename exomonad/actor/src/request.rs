@@ -895,7 +895,7 @@ impl RequestStateTable {
             } => {
                 let record = self.requests.get_mut(&request)?;
                 let command = record.command_mut()?;
-                if command.completed {
+                if command.completed || value.job != command.job {
                     return None;
                 }
                 command.completed = true;
@@ -3867,11 +3867,23 @@ mod tests {
             registry.observe_watch(owner, watch),
             Ok(WatchObservation::Pending(_))
         ));
+        assert!(registry
+            .settle_command(
+                request,
+                "crossed".into(),
+                None,
+                test_support::command_completion("different-job")
+            )
+            .is_empty());
+        assert!(matches!(
+            registry.observe_watch(owner, watch),
+            Ok(WatchObservation::Pending(_))
+        ));
         let notices = registry.settle_command(
             request,
             "report".into(),
             None,
-            test_support::command_completion(),
+            test_support::command_completion("job"),
         );
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].transition, WatchTransition::Ready);
@@ -3881,7 +3893,7 @@ mod tests {
         ));
         assert_eq!(
             registry.observe_watch_command(watch, "job").unwrap(),
-            Some(test_support::command_completion())
+            Some(test_support::command_completion("job"))
         );
     }
 
@@ -3919,7 +3931,7 @@ mod tests {
             watched,
             "job-b report".into(),
             None,
-            crate::request::test_support::command_completion(),
+            crate::request::test_support::command_completion("job-b"),
         );
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].watch, watch);
@@ -3929,7 +3941,7 @@ mod tests {
             notified,
             "job-a report".into(),
             Some("abc123".into()),
-            crate::request::test_support::command_completion(),
+            crate::request::test_support::command_completion("job-a"),
         );
         // Settling twice keeps the first report.
         assert!(registry
@@ -3937,7 +3949,7 @@ mod tests {
                 notified,
                 "later".into(),
                 None,
-                crate::request::test_support::command_completion()
+                crate::request::test_support::command_completion("job-a")
             )
             .is_empty());
         let notices = registry.take_settlement_notifications();
@@ -3992,7 +4004,7 @@ mod tests {
                 stopped,
                 "after stop".into(),
                 None,
-                crate::request::test_support::command_completion()
+                crate::request::test_support::command_completion("job-c")
             )
             .is_empty());
         let notices = registry.take_settlement_notifications();
@@ -4015,7 +4027,7 @@ mod tests {
             request,
             "finished".into(),
             None,
-            crate::request::test_support::command_completion(),
+            crate::request::test_support::command_completion("job"),
         );
         assert_eq!(registry.take_settlement_notifications().len(), 1);
         // A later handoff can rearm from the retained job report; it cannot
@@ -4027,7 +4039,7 @@ mod tests {
             raced,
             "already finished".into(),
             None,
-            crate::request::test_support::command_completion(),
+            crate::request::test_support::command_completion("raced"),
         );
         assert!(registry.notify_command_owner(raced).is_some());
         assert!(registry.notify_command_owner(raced).is_some());
@@ -4103,7 +4115,7 @@ mod tests {
             armed,
             "report".into(),
             None,
-            crate::request::test_support::command_completion(),
+            crate::request::test_support::command_completion("job"),
         );
         assert!(registry.hold_command(armed));
         registry.release_command_holds(&[armed]);

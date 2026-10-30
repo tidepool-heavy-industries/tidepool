@@ -915,6 +915,11 @@ impl CommandJobs {
         completion: CommandCompletion,
     ) -> Result<(), CommandError> {
         let shared = self.shared(id)?;
+        if completion.job != id {
+            return Err(CommandError::CommandInvalid(
+                "completion belongs to another job".into(),
+            ));
+        }
         let mut retained = shared.completion.lock();
         if retained.is_some() {
             return Err(CommandError::CommandInvalid(
