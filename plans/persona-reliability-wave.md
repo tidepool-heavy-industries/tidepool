@@ -96,10 +96,11 @@ executes focused controls before integration.
 |---|---|---|
 | Source-backed launch | One source/journal admission with distinct fresh and retained reopen paths; one host configuration derivation from frozen workspace, explicit CLI model/reasoning, and installed resources | Genuine Persona seed reaches the provider; authored, supplied, recovery and model-free fixtures preserve their actual input/journal owners |
 | Declaration publication | Closed captured and resolved declaration bases replace independent optional context/baseline fields | Cold incarnation change conservatively recompiles; initialized reuse succeeds; family omission, durable commit and recovery checks run independently of reuse assertions |
+| Compatible source installation | Opaque source proposal and its matching compiler World remain one affine operation through compiler END and atomic commit | Competing proposals, cancellation, stale baselines and mismatched completions cannot expose a new context with an old World; initial/spawn/bootstrap and late additive consumers use the same owner |
 | Reload settlement | Affine native terminal claim before closing forward work; one exact-entry abort and proof-authenticated settlement checkout | Sibling cleanup cannot steal the claim; cancellation restores and wakes cleanup; acknowledgment follows checkout restoration; issued work settles, trailing items do not run, next call uses new generation |
 | Compiler phase ownership | Separate retained interface custody, phase-bound selection and temporary instance views | Preserve physical GHC home identity and ordinary/SOURCE/Session distinctions through successful and refused Make histories; delete caller restore/advance/rebind plumbing |
 | Compiler failure ownership | One request-local typed cause and phase owner replaces independent failure refs and final precedence reconstruction | Preserve specific failures and asynchronous cancellation through GHC Make, with original unclassified exceptions as fallback and separate cleanup evidence |
-| Public workflow acceptance | Thin integration harness uses the declared runtime bundle and public CLI/operator HTTP; typed launch/shutdown reports | Start, tool result, malformed call survival, cancellation, reload, restart and stop use real public admission and confirmed cleanup; no private fixture authority |
+| Public workflow acceptance | Thin integration harness uses the declared local runtime and public CLI/operator HTTP; typed launch/shutdown reports | First driver covers startup, background work, independent notebook progress, malformed-call survival and stop. Helper, cancellation, reload and restart require separate executed histories |
 | Async construction | Out-of-line operation-specific future factories preserve existing boxed ownership | Unchanged admission/cancellation semantics; compare construction and poll stack separately; retain the test stack allowance until a controlled default-stack pass |
 
 Keep model-free journal creation at its existing compiler owner; a shared config
@@ -112,9 +113,40 @@ context and remains distinct from selected lexical instances. A historical recei
 does not certify a changed public context. Reuse is retained, with correctness
 and reuse measured separately.
 
+Compatible additive source installation remains supported. Conflicting source
+replacement uses reload. Delete the context-only publication followed by a
+caller-owned World refresh. The publication owner carries the exact proposed
+context, current binding and lexical evidence, and source/target custody into
+compiler preparation. Only that operation's settled completion can publish its
+context, selected sources, visibility epoch and World together. Preserve existing
+durable store failure and cancellation distinctions.
+
+Bootstrap is a distinct admitted phase: native installation can advance its
+bindings before source publication. Carry immutable compiler-issued selections
+request-locally, then stage the snapshot-bound proposal at actual bootstrap
+settlement under the existing affine bootstrap seal. Do not put pending authority
+inside cloneable installed-tool metadata or recapture a stale proposal. Prepare
+fixed tool sources in the public context before activation-private execution;
+attach the request message after its input preview is available.
+
+Before repairing cold recovery, compare warm reuse, cold reuse and a forced new
+join through real continuation. Stored Core and interface availability do not
+authorize executable Original selection. Reuse existing compiler-issued offers
+and exact carrier associations if the evidence supports that path. Closed
+declarations should resume; exact unavailable live dependencies refuse without
+replaying effects or rejecting independent entries merely because they share
+an Original. A fresh Persona run need not wait for cold recovery qualification.
+
+Async cancellation controls currently need exact reply-owner evidence. Compare
+the selected static reply contract and its authenticated JSON layout against
+installed candidates before changing authority or canonicalization. Never infer
+the codec from ambient/latest metadata. Keep this parcel unjoined until its
+compiled controls pass.
+
 The public protocol harness uses the existing authored Persona seed. Real live
 qualification uses the retained Persona workspace, not a replacement fixture.
-The bundle owns the compiler and runtime resources. Remove obsolete FrozenOperator
+The local runtime owns the compiler and runtime resources; there is no separate
+descriptor or operator preparation step. Remove obsolete FrozenOperator
 launch scripts and migrate useful report checks; preserve historical cleanup debt.
 
 ## Publication and current evidence
