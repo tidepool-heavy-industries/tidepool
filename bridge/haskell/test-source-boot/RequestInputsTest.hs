@@ -4221,8 +4221,8 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
       let requestedCounters =
             [("world.cell.source_frontends.main:" ++ name,1) | name <- ["CacheEntry","CacheEven","CacheOdd"]]
             ++ [("world.cell.source_frontends.main:WorldCancellationNames",2)
-              ,("world.cell.admission_parses",19)
-              ,("world.cell.plan_retained_checks",19)
+              ,("world.cell.admission_parses",20)
+              ,("world.cell.plan_retained_checks",20)
               -- Recovery has a separate finite observation budget for this
               -- fixed staged fixture; overflow refuses incomplete evidence.
               ,("world.cell.prior_source_preparations",256)]
@@ -4307,6 +4307,15 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                 namesPrepare {worldCellPrepareRealization=reference ++ "0"}
               unless (either (== WorldCellUnavailable) (const False) foreignAdmission)
                 (fail "same logical World accepted a foreign realization's names")
+              let changedRecipe = namesPrepare {worldCellPrepareRecipe=nameRecipe
+                    {worldCellSource=worldCellSource nameRecipe ++ "\n-- changed recipe bytes\n"}}
+              (changed,changedLog) <- captureDiagnostics $
+                scopedValidateWorldCell compiler grant executor changedRecipe
+              hPutStrLn stderr changedLog
+              unless (either (== WorldCellCorrupt) (const False) changed
+                  && counterValues "world.cell.plan_retained_checks" changedLog == [1]
+                  && null (counterValues "world.cell.plan_recomputed" changedLog))
+                (fail "retained plan accepted changed recipe bytes with its original receipt and valid slots")
               (valid,reuseLog) <- captureDiagnostics $
                 scopedValidateWorldCell compiler grant executor namesPrepare
               hPutStrLn stderr reuseLog
@@ -5126,7 +5135,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
       admissionParses <- observed "world.cell.admission_parses"
       hPutStrLn stderr ("world.cell.admission_parses count=" ++ show (sum admissionParses))
       retainedChecks <- observed "world.cell.plan_retained_checks"
-      unless (length admissionParses + length retainedChecks == 19
+      unless (length admissionParses + length retainedChecks == 20
           && all (== 1) (admissionParses ++ retainedChecks)
           && not (null retainedChecks) && not (null admissionParses))
         (fail ("preparation did not select exactly one retained or cold planning path: "
