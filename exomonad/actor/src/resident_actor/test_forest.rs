@@ -55,3 +55,73 @@ impl TestForest {
         }
     }
 }
+
+/// Supply the actual captured source owner to native actor fixtures with helper roots.
+pub(super) fn captured_boot_source(
+    source: &ActorWorkbenchSource,
+    root: Arc<tempfile::TempDir>,
+) -> (
+    crate::CheckpointSourceLayer,
+    crate::ActorSourceLayerResolver,
+) {
+    let (selected, owner) =
+        crate::resident_workbench::request_tests::generation_source_fixture(source, root);
+    let layers = Arc::new(CaptureBootSource {
+        selected: selected.clone(),
+        owner,
+    });
+    (selected, layers)
+}
+
+/// Retain the existing source issuer's captured graph through boot and child
+/// admission. This adapter issues no source and delegates exact validation.
+struct CaptureBootSource {
+    selected: crate::CheckpointSourceLayer,
+    owner: crate::ActorSourceLayerResolver,
+}
+
+impl crate::ActorSourceLayers for CaptureBootSource {
+    fn inspection_services(self: Arc<Self>) -> crate::SourceInspectionServices {
+        self.owner.clone().inspection_services()
+    }
+    fn validate_source_authority(
+        &self,
+        source: &crate::CheckpointSourceLayer,
+    ) -> Result<(), String> {
+        self.owner.validate_source_authority(source)
+    }
+    fn freeze_checkpoint_layer(
+        &self,
+        _: tidepool_repr::PrincipalId,
+    ) -> Result<crate::CheckpointSourceLayer, String> {
+        Ok(self.selected.clone())
+    }
+    fn freeze_toolset_layer(
+        &self,
+        _: tidepool_repr::PrincipalId,
+    ) -> Result<crate::CheckpointSourceLayer, String> {
+        Ok(self.selected.clone())
+    }
+    fn toolset_layer_from(
+        &self,
+        source: &crate::CheckpointSourceLayer,
+    ) -> Result<crate::CheckpointSourceLayer, String> {
+        self.owner.toolset_layer_from(source)
+    }
+    fn admit_checkpoint_layer(
+        &self,
+        source: &crate::CheckpointSourceLayer,
+        _: tidepool_repr::PrincipalId,
+        _: &str,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        self.owner.admit_retained_layer(source)
+    }
+    fn stage_reload(
+        self: Arc<Self>,
+        actor: tidepool_repr::PrincipalId,
+        source: &crate::CheckpointSourceLayer,
+        preserve: &[String],
+    ) -> Result<Box<dyn crate::StagedActorSourceReload>, crate::SourceLayerReload> {
+        self.owner.clone().stage_reload(actor, source, preserve)
+    }
+}

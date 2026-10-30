@@ -244,59 +244,6 @@ fn capture_capabilities() -> crate::ActorCapabilities {
     .unwrap()
 }
 
-/// Retain the existing source issuer's captured graph through boot and child
-/// admission. This adapter issues no source and delegates exact validation.
-struct CaptureBootSource {
-    selected: crate::CheckpointSourceLayer,
-    owner: crate::ActorSourceLayerResolver,
-}
-
-impl crate::ActorSourceLayers for CaptureBootSource {
-    fn inspection_services(self: Arc<Self>) -> crate::SourceInspectionServices {
-        self.owner.clone().inspection_services()
-    }
-    fn validate_source_authority(
-        &self,
-        source: &crate::CheckpointSourceLayer,
-    ) -> Result<(), String> {
-        self.owner.validate_source_authority(source)
-    }
-    fn freeze_checkpoint_layer(
-        &self,
-        _: tidepool_repr::PrincipalId,
-    ) -> Result<crate::CheckpointSourceLayer, String> {
-        Ok(self.selected.clone())
-    }
-    fn freeze_toolset_layer(
-        &self,
-        _: tidepool_repr::PrincipalId,
-    ) -> Result<crate::CheckpointSourceLayer, String> {
-        Ok(self.selected.clone())
-    }
-    fn toolset_layer_from(
-        &self,
-        source: &crate::CheckpointSourceLayer,
-    ) -> Result<crate::CheckpointSourceLayer, String> {
-        self.owner.toolset_layer_from(source)
-    }
-    fn admit_checkpoint_layer(
-        &self,
-        source: &crate::CheckpointSourceLayer,
-        _: tidepool_repr::PrincipalId,
-        _: &str,
-    ) -> Result<Vec<std::path::PathBuf>, String> {
-        self.owner.admit_retained_layer(source)
-    }
-    fn stage_reload(
-        self: Arc<Self>,
-        actor: tidepool_repr::PrincipalId,
-        source: &crate::CheckpointSourceLayer,
-        preserve: &[String],
-    ) -> Result<Box<dyn crate::StagedActorSourceReload>, crate::SourceLayerReload> {
-        self.owner.clone().stage_reload(actor, source, preserve)
-    }
-}
-
 struct CaptureFixture {
     _root: Arc<tempfile::TempDir>,
     boot_source: crate::CheckpointSourceLayer,
@@ -358,15 +305,7 @@ impl CaptureFixture {
         });
         let source = ActorWorkbenchSource::new(preamble, include)
             .with_installed_effect_support(vec![exomonad_tool::ToolEffectKey::ContextReadWrite]);
-        let (boot_source, source_owner) =
-            crate::resident_workbench::request_tests::generation_source_fixture(
-                &source,
-                root.clone(),
-            );
-        let layers = Arc::new(CaptureBootSource {
-            selected: boot_source.clone(),
-            owner: source_owner,
-        });
+        let (boot_source, layers) = test_forest::captured_boot_source(&source, root.clone());
         let (mut forest, deployments) = ResidentForest::new(
             source,
             session,

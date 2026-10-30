@@ -150,7 +150,7 @@ impl FormHost for Host {
 }
 
 struct Fixture {
-    _directory: tempfile::TempDir,
+    _directory: Arc<tempfile::TempDir>,
     forest: ResidentForest<frunk::HNil, tidepool_mcp::CapturedOutput>,
     host: Arc<Host>,
     effect_keys: Vec<crate::ActorEffectKey>,
@@ -172,7 +172,7 @@ impl Fixture {
             tidepool_mcp::ensure_effects_module(&declarations).expect("declared effect module");
         let include = crate::resident_workbench::request_tests::fixture_include_roots(&effects);
         let preamble = tidepool_mcp::build_notebook_preamble(&declarations, false);
-        let directory = tempfile::tempdir().expect("session source directory");
+        let directory = Arc::new(tempfile::tempdir().expect("session source directory"));
         let session = tidepool_repr::SessionId(u64::from(std::process::id()) * 10_000 + case);
         let lib = SessionLib::open(session, directory.path(), ModuleEnv::standalone_default())
             .expect("session declaration environment")
@@ -183,15 +183,13 @@ impl Fixture {
             tidepool_runtime::DEFAULT_NURSERY_SIZE,
             Some(lib),
         );
-        let (forest, _deployments) = ResidentForest::new(
-            ActorWorkbenchSource::new(preamble, include),
-            session,
-            machine,
-            None,
-            crate::Incarnation::FIRST,
-        )
-        .await
-        .expect("actual run-control owner");
+        let source = ActorWorkbenchSource::new(preamble, include);
+        let (_, layers) = test_forest::captured_boot_source(&source, directory.clone());
+        let (mut forest, _deployments) =
+            ResidentForest::new(source, session, machine, None, crate::Incarnation::FIRST)
+                .await
+                .expect("actual run-control owner");
+        forest.set_source_layers(layers);
         let host = Host::new(scenario);
         Self {
             _directory: directory,

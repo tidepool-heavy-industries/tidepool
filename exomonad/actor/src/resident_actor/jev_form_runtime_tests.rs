@@ -251,7 +251,7 @@ impl JevBackend for Jev {
 }
 
 struct Fixture {
-    _directory: tempfile::TempDir,
+    _directory: Arc<tempfile::TempDir>,
     forest: ResidentForest<frunk::HNil, tidepool_mcp::CapturedOutput>,
     host: Arc<Host>,
     jev: Arc<Jev>,
@@ -303,7 +303,7 @@ impl Fixture {
         ] {
             preamble = insert_preamble_imports(&preamble, import);
         }
-        let directory = tempfile::tempdir().expect("session source directory");
+        let directory = Arc::new(tempfile::tempdir().expect("session source directory"));
         // Compile the owned workflow fixture from the native target's immutable
         // source input; shared examples have their own namespace.
         let examples = directory.path().join("Fixture");
@@ -324,15 +324,13 @@ impl Fixture {
             tidepool_runtime::DEFAULT_NURSERY_SIZE,
             Some(lib),
         );
-        let (mut forest, _) = ResidentForest::new(
-            ActorWorkbenchSource::new(preamble, include),
-            session,
-            machine,
-            None,
-            crate::Incarnation::FIRST,
-        )
-        .await
-        .expect("actual run-control owner");
+        let source = ActorWorkbenchSource::new(preamble, include);
+        let (_, layers) = test_forest::captured_boot_source(&source, directory.clone());
+        let (mut forest, _deployments) =
+            ResidentForest::new(source, session, machine, None, crate::Incarnation::FIRST)
+                .await
+                .expect("actual run-control owner");
+        forest.set_source_layers(layers);
         let host = Arc::new(Host(
             Mutex::new(HostState {
                 authored,
