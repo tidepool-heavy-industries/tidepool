@@ -396,6 +396,15 @@ source on disk has drifted from what is loaded.
 **Read the trace.** `.exomonad/logs/<run>.jsonl` is a structured trace: run, actor,
 tool call, cell, unit. By default it includes cell source and tool results in
 full. `EXOMONAD_TRACE=info` leaves content out. The directory is ignored by Git.
+Ordinary traces also include compact cell preparation/sealing timings and typed
+failure observations. `exomonad run-map RUN_ROOT --json` reports those observations
+and the adjacent `<run>-trace-health.json` coverage snapshot. Missing records,
+queue loss or an incomplete tail remain unknown coverage, not successful work.
+
+The model-facing Haskell tool accepts source text. A provider's transport may
+encode that text in a JSON `source` field; this wire representation alone does
+not mean the model generated JSON escapes. Inspect the provider's actual native
+request format before attributing escaping cost to the model.
 
 ## Lifecycle reports
 

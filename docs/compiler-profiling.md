@@ -26,6 +26,28 @@ smallest additional measurement that distinguishes competing explanations.
 
 ## Measure host preparation and compiler residence
 
+Normal run traces include compact INFO `invocation_summary` records (schema 2)
+for `cell.prepare` and `cell.seal`. They distinguish preparation before END from
+post-END sealing, retain sequential phase totals and unaccounted wall time, and
+include bounded nested phase aggregates and counters recorded by the work owner.
+Current-thread CPU is available only for synchronous work; it is not process CPU
+or async task CPU. An absent counter means unobserved, not zero. Error, early-exit
+and panic summaries retain partial work without asserting completion.
+
+Use `exomonad run-map RUN_ROOT --json` to inspect these observations with their
+recorded run, request, execution and call IDs. `--call-id ID` filters exact IDs;
+records without that ID are not inferred to belong to the call. Sequential phase
+totals and nested aggregates describe different coverage: do not sum inclusive
+parent and child durations. Fine-grained DEBUG spans remain opt-in.
+
+The adjacent `<run>-trace-health.json` reports appender queue loss and observed
+write/flush errors independently of the lossy JSONL channel. Its timestamp and
+`startup`, `interval` or `owner_dropped` snapshot identify when it was observed.
+Neither zero errors nor `owner_dropped` proves complete delivery: appender shutdown
+has a bounded wait, and abrupt process loss can leave an old snapshot. `run-map`
+also reports reader-side malformed lines, incomplete tails, filtering and limits.
+Keep both forms of coverage evidence with the report.
+
 The `exomonad_harness::timing` debug target includes nested spans for
 `cell_program.prepare`, `products.cell_program`, `products.seal`,
 `exact.program_context`, and `exact.compiler_inputs`. Retain span NEW and CLOSE

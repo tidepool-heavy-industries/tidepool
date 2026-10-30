@@ -1892,7 +1892,7 @@ async fn retain_startup_pane(
 pub fn init_run_host_tracing(
     root: &Path,
     run_id: &str,
-) -> Result<(PathBuf, tracing_appender::non_blocking::WorkerGuard), HostCommandError> {
+) -> Result<(PathBuf, HostTraceGuard), HostCommandError> {
     let coordinates = RunLaunchCoordinates::read(root, run_id).map_err(boot_refusal)?;
     init_host_tracing(&coordinates.workspace, run_id).map_err(HostCommandError::other)
 }
@@ -3062,6 +3062,148 @@ pub fn exomonad_trace_path(workspace: &Path, run_id: &str) -> PathBuf {
         .join(format!("{run_id}.jsonl"))
 }
 
+pub fn exomonad_trace_health_path(workspace: &Path, run_id: &str) -> PathBuf {
+    exomonad_state_root(workspace)
+        .join("logs")
+        .join(format!("{run_id}-trace-health.json"))
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TraceHealthSnapshotKind {
+    Startup,
+    Interval,
+    OwnerDropped,
+}
+
+#[derive(Serialize)]
+struct TraceHealthSnapshot {
+    schema: u32,
+    snapshot: TraceHealthSnapshotKind,
+    observed_at_unix_ms: u64,
+    queue_dropped_records: u64,
+    write_errors: u64,
+    flush_errors: u64,
+}
+
+struct TraceHealthPublication {
+    last_written: std::time::Instant,
+    owner_dropped: bool,
+}
+
+struct TraceHealth {
+    path: PathBuf,
+    queue: std::sync::OnceLock<tracing_appender::non_blocking::ErrorCounter>,
+    write_errors: std::sync::atomic::AtomicU64,
+    flush_errors: std::sync::atomic::AtomicU64,
+    publication: Mutex<TraceHealthPublication>,
+    warned: std::sync::atomic::AtomicBool,
+}
+
+impl TraceHealth {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            queue: std::sync::OnceLock::new(),
+            write_errors: std::sync::atomic::AtomicU64::new(0),
+            flush_errors: std::sync::atomic::AtomicU64::new(0),
+            publication: Mutex::new(TraceHealthPublication {
+                last_written: std::time::Instant::now(),
+                owner_dropped: false,
+            }),
+            warned: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn publish(&self, kind: TraceHealthSnapshotKind) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering;
+        let mut publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
+        if publication.owner_dropped
+            || (matches!(kind, TraceHealthSnapshotKind::Interval)
+                && publication.last_written.elapsed() < Duration::from_secs(1))
+        {
+            return Ok(());
+        }
+        publication.owner_dropped = matches!(kind, TraceHealthSnapshotKind::OwnerDropped);
+        publication.last_written = std::time::Instant::now();
+        let snapshot = TraceHealthSnapshot {
+            schema: 1,
+            snapshot: kind,
+            observed_at_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(std::io::Error::other)?
+                .as_millis()
+                .try_into()
+                .map_err(std::io::Error::other)?,
+            queue_dropped_records: self
+                .queue
+                .get()
+                .map_or(0, |queue| queue.dropped_lines() as u64),
+            write_errors: self.write_errors.load(Ordering::Acquire),
+            flush_errors: self.flush_errors.load(Ordering::Acquire),
+        };
+        // This sidecar bypasses the lossy trace channel. Replacement keeps readers
+        // from observing a half-written snapshot; it is diagnostic, not durable authority.
+        let bytes = serde_json::to_vec(&snapshot)?;
+        tidepool_atomic_write::write_best_effort(&self.path, &bytes)?;
+        Ok(())
+    }
+
+    fn observe(&self, kind: TraceHealthSnapshotKind) {
+        if let Err(error) = self.publish(kind) {
+            if !self.warned.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                eprintln!(
+                    "could not record trace coverage at {}: {error}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
+struct ObservedTraceWriter<W> {
+    writer: W,
+    health: std::sync::Arc<TraceHealth>,
+}
+
+impl<W: std::io::Write> std::io::Write for ObservedTraceWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let result = self.writer.write(bytes);
+        if result.is_err() {
+            self.health
+                .write_errors
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.health.observe(TraceHealthSnapshotKind::Interval);
+        }
+        result
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let result = self.writer.flush();
+        if result.is_err() {
+            self.health
+                .flush_errors
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.health.observe(TraceHealthSnapshotKind::Interval);
+        result
+    }
+}
+
+/// Owns the appender and an independent coverage observation. An owner-drop
+/// snapshot does not certify a complete flush: the appender has a bounded wait.
+pub struct HostTraceGuard {
+    worker: Option<tracing_appender::non_blocking::WorkerGuard>,
+    health: std::sync::Arc<TraceHealth>,
+}
+
+impl Drop for HostTraceGuard {
+    fn drop(&mut self) {
+        drop(self.worker.take());
+        self.health.observe(TraceHealthSnapshotKind::OwnerDropped);
+    }
+}
+
 /// The write-only actor journal for one run.
 pub fn exomonad_journal_path(workspace: &Path, run_id: &str) -> PathBuf {
     exomonad_state_root(workspace)
@@ -3139,7 +3281,7 @@ where
 pub fn init_host_tracing(
     workspace: &Path,
     run_id: &str,
-) -> Result<(PathBuf, tracing_appender::non_blocking::WorkerGuard), Box<dyn std::error::Error>> {
+) -> Result<(PathBuf, HostTraceGuard), Box<dyn std::error::Error>> {
     let path = exomonad_log_path(workspace, run_id);
     let parent = path
         .parent()
@@ -3153,7 +3295,19 @@ pub fn init_host_tracing(
         .create(true)
         .append(true)
         .open(exomonad_trace_path(workspace, run_id))?;
-    let (trace_writer, guard) = tracing_appender::non_blocking(trace_file);
+    let health = std::sync::Arc::new(TraceHealth::new(exomonad_trace_health_path(
+        workspace, run_id,
+    )));
+    let (trace_writer, worker) = tracing_appender::non_blocking(ObservedTraceWriter {
+        writer: trace_file,
+        health: health.clone(),
+    });
+    let _ = health.queue.set(trace_writer.error_counter());
+    let guard = HostTraceGuard {
+        worker: Some(worker),
+        health,
+    };
+    guard.health.publish(TraceHealthSnapshotKind::Startup)?;
     // Added after the environment's own directives so that content stays out
     // of the human log even when `RUST_LOG` asks for it.
     let detailed_filter = tidepool_codegen::debug::tracing_env_filter("info").add_directive(
@@ -3271,7 +3425,7 @@ fn runtime_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{run_map_trace_fixture, run_status_fixture};
+pub(crate) use tests::{run_map_trace_action, run_map_trace_fixture, run_status_fixture};
 
 #[cfg(test)]
 mod tests {
@@ -4487,7 +4641,7 @@ mod tests {
 
     // The real production formatter and scoped dispatcher supply run-map tests;
     // input acquisition/formatting happens outside their decoder allocation window.
-    pub(crate) fn run_map_trace_fixture(source: &str) -> String {
+    pub(crate) fn run_map_trace_action(action: impl FnOnce()) -> String {
         let detailed = CapturedWriter::default();
         let pane = CapturedWriter::default();
         let trace = CapturedWriter::default();
@@ -4497,7 +4651,12 @@ mod tests {
             trace.clone(),
             detailed_filter_without_content(),
         );
-        tracing::subscriber::with_default(subscriber, || {
+        tracing::subscriber::with_default(subscriber, action);
+        trace.text()
+    }
+
+    pub(crate) fn run_map_trace_fixture(source: &str) -> String {
+        run_map_trace_action(|| {
             let actor = tracing::info_span!("actor", actor = "3@1");
             let _actor = actor.enter();
             let cell = tracing::info_span!("cell", execution = "projection-execution");
@@ -4507,8 +4666,7 @@ mod tests {
             tracing::info!(target: "exomonad_actor::resident_actor",
                 actor = "3@1", target = "4@1", from_slot = true,
                 reason = "λ notification", "actor notification sent");
-        });
-        trace.text()
+        })
     }
 
     #[test]
@@ -4645,6 +4803,96 @@ mod tests {
             serde_json::from_str(written.lines().next().unwrap()).unwrap();
         assert_eq!(line["target"], CONTENT_TARGET);
         assert_eq!(line["spans"][0]["run_id"], "run-flush");
+    }
+
+    #[test]
+    fn trace_health_retains_queue_loss_outside_the_saturated_trace() {
+        use std::io::Write;
+        struct GatedWriter {
+            started: Option<std::sync::mpsc::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Write for GatedWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    started.send(()).unwrap();
+                    self.release.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("health.json");
+        let health = std::sync::Arc::new(TraceHealth::new(path.clone()));
+        let (started, observing) = std::sync::mpsc::channel();
+        let (release, waiting) = std::sync::mpsc::channel();
+        let (mut writer, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .buffered_lines_limit(1)
+            .finish(ObservedTraceWriter {
+                writer: GatedWriter {
+                    started: Some(started),
+                    release: waiting,
+                },
+                health: health.clone(),
+            });
+        assert!(health.queue.set(writer.error_counter()).is_ok());
+        health.publish(TraceHealthSnapshotKind::Startup).unwrap();
+        let guard = HostTraceGuard {
+            worker: Some(worker),
+            health: health.clone(),
+        };
+        writer.write_all(b"first\n").unwrap();
+        observing.recv_timeout(Duration::from_secs(10)).unwrap();
+        writer.write_all(b"queued\n").unwrap();
+        for _ in 0..10 {
+            writer.write_all(b"dropped\n").unwrap();
+        }
+        release.send(()).unwrap();
+        drop(guard);
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(snapshot["schema"], 1);
+        assert_eq!(snapshot["snapshot"], "owner_dropped");
+        assert_eq!(snapshot["queue_dropped_records"], 10);
+        assert_eq!(snapshot["write_errors"], 0);
+        assert_eq!(snapshot["flush_errors"], 0);
+        assert!(snapshot.get("complete").is_none());
+        // A late worker flush must not overwrite the terminal observation.
+        health.observe(TraceHealthSnapshotKind::Interval);
+    }
+
+    #[test]
+    fn trace_health_distinguishes_writer_failures_from_queue_loss() {
+        use std::io::Write;
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("injected write failure"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("injected flush failure"))
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("health.json");
+        let health = std::sync::Arc::new(TraceHealth::new(path.clone()));
+        let mut writer = ObservedTraceWriter {
+            writer: FailingWriter,
+            health: health.clone(),
+        };
+        assert!(writer.write_all(b"event").is_err());
+        assert!(writer.flush().is_err());
+        health
+            .publish(TraceHealthSnapshotKind::OwnerDropped)
+            .unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(snapshot["queue_dropped_records"], 0);
+        assert_eq!(snapshot["write_errors"], 1);
+        assert_eq!(snapshot["flush_errors"], 1);
     }
 
     #[test]
