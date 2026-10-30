@@ -259,3 +259,101 @@ fn proof_custody_authentication_keeps_selected_packet_checks_strict() {
     assert!(matches!(authenticate_custody(&[Arc::new(malformed)]),
         Err(CompileError::ExtractFailed(detail)) if detail.contains("noncanonical binding scope proof sources")));
 }
+
+#[test]
+fn install_rejects_conflicting_claims_within_one_transfer() {
+    let proof =
+        ScopeProofV3::issue(&rows(&[(node(1, 0), vec![])]), ArtifactSelectionId([0; 32])).unwrap();
+    let original = ImmutableScopeProofRef::from_issued(Arc::new(proof.clone()));
+    let mut changed = proof;
+    changed.nodes.clear();
+    let changed = ImmutableScopeProofRef::from_issued(Arc::new(changed));
+    let inventory = ArtifactInventory::default();
+    let state = inventory.0.lock().unwrap();
+    assert!(prepare_issued_install(&state, [original.clone(), original.clone()]).is_ok());
+    assert!(prepare_issued_install(&state, [original.clone(), changed.clone()]).is_err());
+    assert!(prepare_issued_install(&state, [changed, original]).is_err());
+}
+
+#[test]
+fn recovered_complete_snapshot_authenticates_before_retaining_immutable_owners() {
+    use super::super::tests::entry;
+    let issuing = ArtifactInventory::default();
+    let root = entry("SnapshotRoot", &[]);
+    let live = issuing.admit(&issuing.empty_view(), vec![root]).unwrap();
+    let extended = issuing
+        .admit(&live, vec![entry("ProofOnly", &["SnapshotRoot"])])
+        .unwrap();
+    let mut snapshot = live.selection_snapshot().as_ref().clone();
+    let (extra_scope, extra) = extended
+        .selection_snapshot()
+        .scopes
+        .iter()
+        .find(|(scope, _)| !snapshot.scopes.contains_key(scope))
+        .unwrap();
+    snapshot.scopes.insert(*extra_scope, extra.clone());
+    let receiving = ArtifactInventory::default();
+    let recovered = receiving
+        .recover_selection(
+            &receiving.empty_view(),
+            live.entries(),
+            &live.capture_graph_selection(),
+            &live.binding_dependencies(),
+        )
+        .unwrap();
+    let mut malformed = snapshot.clone();
+    let mut raw = extra.proof().as_ref().clone();
+    raw.nodes.clear();
+    malformed.scopes.insert(
+        *extra_scope,
+        ImmutableScopeProofRef::from_issued(Arc::new(raw)),
+    );
+    assert!(recovered
+        .recover_snapshot_scope_custody(&Arc::new(malformed))
+        .is_err());
+    assert!(!receiving
+        .0
+        .lock()
+        .unwrap()
+        .selection_plans
+        .contains_key(extra_scope));
+    let restored = recovered
+        .recover_snapshot_scope_custody(&Arc::new(snapshot))
+        .unwrap();
+    assert!(std::ptr::eq(
+        extra.direct_ancestors(),
+        receiving.0.lock().unwrap().selection_plans[extra_scope].direct_ancestors()
+    ));
+    assert!(std::ptr::eq(
+        extra.direct_ancestors(),
+        restored.selection_snapshot().scopes[extra_scope].direct_ancestors()
+    ));
+    assert_eq!(restored.artifact_ids(), live.artifact_ids());
+    drop(extended);
+    drop(live);
+    drop(issuing);
+    assert!(restored
+        .select_roots(vec![extra.proof().nodes[0].artifact()])
+        .is_err());
+}
+
+#[test]
+fn authentication_receipt_requires_exact_complete_owner_attachment() {
+    let proof = Arc::new(
+        ScopeProofV3::issue(&rows(&[(node(1, 0), vec![])]), ArtifactSelectionId([0; 32])).unwrap(),
+    );
+    let owner = ImmutableScopeProofRef::from_issued(proof.clone());
+    assert!(authenticate_custody(&[proof.clone()])
+        .unwrap()
+        .retain_owners([owner.clone()])
+        .is_ok());
+    assert!(authenticate_custody(&[proof.clone()])
+        .unwrap()
+        .retain_owners([])
+        .is_err());
+    let unrelated = ImmutableScopeProofRef::from_issued(Arc::new(proof.as_ref().clone()));
+    assert!(authenticate_custody(&[proof])
+        .unwrap()
+        .retain_owners([unrelated])
+        .is_err());
+}

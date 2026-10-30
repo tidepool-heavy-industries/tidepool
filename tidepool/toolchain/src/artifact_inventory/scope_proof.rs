@@ -135,8 +135,27 @@ pub(super) struct AuthenticatedScopeProofs(
 );
 
 impl AuthenticatedScopeProofs {
-    pub(super) fn into_proofs(self) -> impl Iterator<Item = Arc<ScopeProofV3>> {
-        self.0.into_values().map(|(proof, _)| proof)
+    /// Reattach the exact immutable owners whose raw proofs were authenticated.
+    /// A recovered wrapper alone grants no authentication authority.
+    pub(super) fn retain_owners(
+        mut self,
+        owners: impl IntoIterator<Item = ImmutableScopeProofRef>,
+    ) -> Result<Vec<ImmutableScopeProofRef>, CompileError> {
+        let mut retained = Vec::new();
+        for owner in owners {
+            let (authenticated, _) = self
+                .0
+                .remove(&owner.proof().selection)
+                .ok_or_else(|| failure("scope owner differs from authenticated custody"))?;
+            if !Arc::ptr_eq(&authenticated, owner.proof()) {
+                return Err(failure("scope owner differs from authenticated custody"));
+            }
+            retained.push(owner);
+        }
+        if !self.0.is_empty() {
+            return Err(failure("authenticated scope custody owner missing"));
+        }
+        Ok(retained)
     }
 }
 
@@ -235,26 +254,24 @@ pub(super) fn authenticate(
     Ok(authenticated)
 }
 
-pub(super) fn prepare_install(
-    state: &InventoryState,
-    proofs: impl IntoIterator<Item = Arc<ScopeProofV3>>,
-) -> Result<BTreeMap<ArtifactSelectionId, ImmutableScopeProofRef>, CompileError> {
-    prepare_issued_install(
-        state,
-        proofs.into_iter().map(ImmutableScopeProofRef::from_issued),
-    )
-}
-
-/// Transferring an issued owner shares its complete proof and its immutable
-/// direct-ancestor index. Cold raw proofs enter through the same checks above.
+/// Transfer immutable facts without reconstructing their ancestor or encoding
+/// caches. This checks identity and ancestry, not authenticity: issuance and
+/// recovery must authenticate their inputs before installing them.
 pub(super) fn prepare_issued_install(
     state: &InventoryState,
     proofs: impl IntoIterator<Item = ImmutableScopeProofRef>,
 ) -> Result<BTreeMap<ArtifactSelectionId, ImmutableScopeProofRef>, CompileError> {
-    let additions = proofs
-        .into_iter()
-        .map(|proof| (proof.proof().selection, proof))
-        .collect::<BTreeMap<_, _>>();
+    let mut additions = BTreeMap::new();
+    for proof in proofs {
+        let scope = proof.proof().selection;
+        if let Some(existing) = additions.get(&scope) {
+            if existing != &proof {
+                return Err(failure("scope identity has differing immutable proofs"));
+            }
+        } else {
+            additions.insert(scope, proof);
+        }
+    }
     for (scope, proof) in &additions {
         if state
             .selection_plans

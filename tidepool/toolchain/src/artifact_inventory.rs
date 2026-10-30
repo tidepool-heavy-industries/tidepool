@@ -3361,7 +3361,10 @@ impl CheckedValueInterfaceAppend {
                 selected,
             });
         }
-        let prepared = scope_proof::prepare_install(&state, witness)?;
+        let prepared = scope_proof::prepare_issued_install(
+            &state,
+            witness.map(ImmutableScopeProofRef::from_issued),
+        )?;
         scope_proof::install(&mut state, prepared);
         let parents = vec![Arc::clone(&self.parent.lease)];
         let selection = selection_snapshot_for_lease(&state, &namespace, &roots, &[], &parents);
@@ -5487,7 +5490,10 @@ impl ArtifactInventory {
         }
         // Validate proof retention before publishing the immutable scope. No payload
         // is retained for an unselected source row in an ancestor proof.
-        let prepared_proofs = scope_proof::prepare_install(&state, witness)?;
+        let prepared_proofs = scope_proof::prepare_issued_install(
+            &state,
+            witness.map(ImmutableScopeProofRef::from_issued),
+        )?;
         validate_existing_rows(&state, &bound)?;
         scope_proof::install(&mut state, prepared_proofs);
         let parents = vec![Arc::clone(&parent.lease)];
@@ -5664,8 +5670,12 @@ impl ArtifactInventory {
         if reachable.len() != plan.len() {
             return Err(failure("bound recovery includes unreachable bindings"));
         }
-        let prepared_proofs =
-            scope_proof::prepare_install(&state, witnesses.into_values().map(|(proof, _)| proof))?;
+        let prepared_proofs = scope_proof::prepare_issued_install(
+            &state,
+            witnesses
+                .into_values()
+                .map(|(proof, _)| ImmutableScopeProofRef::from_issued(proof)),
+        )?;
         validate_existing_rows(&state, &plan)?;
         scope_proof::install(&mut state, prepared_proofs);
         let snapshot =
@@ -6691,14 +6701,14 @@ impl ViewLease {
             .iter()
             .any(|parent| !Arc::ptr_eq(&parent.inventory.0, &lease.inventory.0))
         {
-            let proofs = scope_proof::prepare_install(
+            let proofs = scope_proof::prepare_issued_install(
                 &state,
                 lease
                     .selection
                     .scopes
                     .iter()
                     .filter(|(scope, _)| !state.selection_plans.contains_key(*scope))
-                    .map(|(_, proof)| Arc::clone(proof.proof())),
+                    .map(|(_, proof)| proof.clone()),
             )
             .expect("issued immutable scope owners");
             scope_proof::install(&mut state, proofs);
@@ -8322,7 +8332,10 @@ impl ArtifactView {
             .collect::<Vec<_>>();
         let authenticated = scope_proof::authenticate_custody(&proofs)?;
         let mut state = self.lease.inventory.0.lock().expect("inventory lock");
-        let additions = scope_proof::prepare_install(&state, authenticated.into_proofs())?;
+        let additions = scope_proof::prepare_issued_install(
+            &state,
+            authenticated.retain_owners(snapshot.scopes.values().cloned())?,
+        )?;
         scope_proof::install(&mut state, additions);
         drop(state);
         let lease = ViewLease::from_issued_draft(
@@ -9930,14 +9943,9 @@ impl ArtifactView {
             return Ok(());
         }
         let state = self.lease.inventory.0.lock().expect("inventory lock");
-        scope_proof::prepare_install(
+        scope_proof::prepare_issued_install(
             &state,
-            other
-                .lease
-                .selection
-                .scopes
-                .values()
-                .map(|proof| Arc::clone(proof.proof())),
+            other.lease.selection.scopes.values().cloned(),
         )?;
         for entry in other.lease.payloads.values() {
             state.canonicalize(Arc::clone(entry))?;
@@ -10238,7 +10246,7 @@ impl ArtifactView {
     ) -> Result<Self, CompileError> {
         let mut state = self.lease.inventory.0.lock().expect("inventory lock");
         if !Arc::ptr_eq(&self.lease.inventory.0, &other.lease.inventory.0) {
-            let proofs = scope_proof::prepare_install(
+            let proofs = scope_proof::prepare_issued_install(
                 &state,
                 other
                     .lease
@@ -10246,7 +10254,7 @@ impl ArtifactView {
                     .scopes
                     .iter()
                     .filter(|(scope, _)| !state.selection_plans.contains_key(*scope))
-                    .map(|(_, proof)| Arc::clone(proof.proof())),
+                    .map(|(_, proof)| proof.clone()),
             )?;
             scope_proof::install(&mut state, proofs);
         }
@@ -10311,13 +10319,9 @@ impl ArtifactView {
                 continue;
             }
             if !Arc::ptr_eq(&self.lease.inventory.0, &incoming.inventory.0) {
-                scope_proof::prepare_install(
+                scope_proof::prepare_issued_install(
                     &state,
-                    incoming
-                        .selection
-                        .scopes
-                        .values()
-                        .map(|proof| Arc::clone(proof.proof())),
+                    incoming.selection.scopes.values().cloned(),
                 )?;
                 for entry in incoming.payloads.values() {
                     state.canonicalize(Arc::clone(entry))?;
@@ -10910,15 +10914,96 @@ mod tests {
             missing.scopes.remove(&ancestor);
             assert!(missing.scope_proofs_for_nodes([root]).is_err());
 
+            // Cross-inventory joins must retain the immutable owner itself,
+            // including its derived index and lazy encoding cache.
+            let owners = selected.selection_snapshot().scopes.clone();
+            let receiver = ArtifactInventory::default();
+            let next = ArtifactInventory::default();
+            let observation = HostWorkObservation::new();
+            scope_proof::take_ancestry_edge_visits();
+            let transferred = observation.scope(|| {
+                // validate_issued_merge + ViewLease::from_issued_draft.
+                let joined = receiver
+                    .empty_view()
+                    .merge_fixture_selections(&selected)
+                    .unwrap();
+                let roles =
+                    CompilerInputProjection::from_issued_entries(&joined.entries()).unwrap();
+                // validate_issued_merge + retain_merged_selection.
+                let (transferred, _) = next
+                    .empty_view()
+                    .merge_fixture_compiler_inputs(
+                        &CompilerInputProjection::default(),
+                        &joined,
+                        &roles,
+                    )
+                    .unwrap();
+                transferred
+            });
+            assert_eq!(scope_proof::take_ancestry_edge_visits(), 0);
+            assert_eq!(
+                observation
+                    .snapshot()
+                    .get(HostWorkCounter::ScopeProofDependencyEdgeVisit),
+                0
+            );
+            for (scope, proof) in &owners {
+                assert!(std::ptr::eq(
+                    proof.direct_ancestors(),
+                    transferred.selection_snapshot().scopes[scope].direct_ancestors()
+                ));
+                assert!(std::ptr::eq(
+                    proof.direct_ancestors(),
+                    next.0.lock().unwrap().selection_plans[scope].direct_ancestors()
+                ));
+            }
+            drop(selected);
+            drop(broad);
+            drop(branches);
+            drop(base);
+            drop(inventory);
+            drop(receiver);
+            assert_eq!(transferred.lease.payloads.len(), width + 2);
+            assert!(!transferred.lease.payloads.contains_key(&unrelated_id));
+            assert!(transferred.select_roots(vec![unrelated_id]).is_err());
+            let third = ArtifactInventory::default();
+            let observation = HostWorkObservation::new();
+            let final_view = observation.scope(|| {
+                third
+                    .empty_view()
+                    .merge_fixture_selections(&transferred)
+                    .unwrap()
+            });
+            assert_eq!(
+                observation
+                    .snapshot()
+                    .get(HostWorkCounter::ScopeProofDependencyEdgeVisit),
+                0
+            );
+            for (scope, proof) in &owners {
+                assert!(std::ptr::eq(
+                    proof.direct_ancestors(),
+                    final_view.selection_snapshot().scopes[scope].direct_ancestors()
+                ));
+            }
+            let mut missing = final_view.selection_snapshot().as_ref().clone();
+            missing.scopes.remove(&ancestor);
+            let fresh = ArtifactInventory::default();
+            assert!(scope_proof::prepare_issued_install(
+                &fresh.0.lock().unwrap(),
+                missing.scopes.values().cloned(),
+            )
+            .is_err());
+
             // An equal claimed selection ID with different proof bytes is not
             // interchangeable with the already authenticated immutable owner.
-            let mut forged = selected.selection_snapshot().scopes[&root.selection()]
+            let mut forged = final_view.selection_snapshot().scopes[&root.selection()]
                 .proof()
                 .as_ref()
                 .clone();
             assert!(!forged.dependencies.is_empty());
             forged.dependencies.clear();
-            let state = inventory.0.lock().unwrap();
+            let state = third.0.lock().unwrap();
             assert!(scope_proof::prepare_issued_install(
                 &state,
                 [crate::exact_context::ImmutableScopeProofRef::from_issued(
@@ -10926,6 +11011,190 @@ mod tests {
                 ),]
             )
             .is_err());
+        }
+    }
+
+    #[test]
+    fn issued_transfer_refuses_conflicting_proofs_missing_ancestors_and_payloads() {
+        let inventory = ArtifactInventory::default();
+        let base = inventory
+            .admit(&inventory.empty_view(), vec![entry("TransferBase", &[])])
+            .unwrap();
+        let live = inventory
+            .admit(&base, vec![entry("TransferChild", &["TransferBase"])])
+            .unwrap();
+        let altered = |selection, payloads| {
+            ArtifactView::from_custody(Arc::new(ViewLease {
+                admission_roots: live.lease.admission_roots.clone(),
+                selection: Arc::new(selection),
+                payloads,
+                acquired_owner_counts: live.lease.acquired_owner_counts.clone(),
+                inventory: live.lease.inventory.clone(),
+                materialization_sources: live.lease.materialization_sources.clone(),
+                materialization: live.lease.materialization.clone(),
+            }))
+        };
+        let receiving = ArtifactInventory::default();
+        let accepted = receiving
+            .empty_view()
+            .merge_fixture_selections(&live)
+            .unwrap();
+        let mut snapshot = live.selection_snapshot().as_ref().clone();
+        let scope = live
+            .namespace()
+            .values()
+            .find(|binding| binding.selection != base.roots()[0].selection())
+            .unwrap()
+            .selection;
+        let mut changed = snapshot.scopes[&scope].proof().as_ref().clone();
+        changed.dependencies.clear();
+        snapshot.scopes.insert(
+            scope,
+            ImmutableScopeProofRef::from_issued(Arc::new(changed)),
+        );
+        let conflicting = altered(snapshot, live.lease.payloads.clone());
+        assert!(accepted.validate_issued_merge(&conflicting).is_err());
+        let mut snapshot = live.selection_snapshot().as_ref().clone();
+        snapshot.scopes.remove(&base.roots()[0].selection());
+        let missing = altered(snapshot, live.lease.payloads.clone());
+        assert!(ArtifactInventory::default()
+            .empty_view()
+            .validate_issued_merge(&missing)
+            .is_err());
+        let mut payloads = live.lease.payloads.clone();
+        let child = live
+            .entries()
+            .into_iter()
+            .find(|entry| entry.descriptor.owner.module == "TransferChild")
+            .unwrap();
+        let mut incompatible = child.as_ref().clone();
+        incompatible.facts = base.entries()[0].facts.clone();
+        payloads.insert(child.descriptor.id, Arc::new(incompatible));
+        let incompatible = altered(live.selection_snapshot().as_ref().clone(), payloads);
+        assert!(accepted.validate_issued_merge(&incompatible).is_err());
+    }
+
+    #[test]
+    fn issued_offer_transfer_preserves_scope_owners_and_physical_custody() {
+        use crate::host_work::{HostWorkCounter, HostWorkObservation};
+        for width in [1, 32] {
+            let inventory = ArtifactInventory::default();
+            let required = Arc::new(entry_in_unit("fixture", "TransferRequired", Vec::new()));
+            let sibling = Arc::new(entry_in_unit("fixture", "TransferSibling", Vec::new()));
+            let sibling_id = sibling.descriptor.id;
+            let base = inventory
+                .admit_shared(&inventory.empty_view(), vec![required.clone(), sibling])
+                .unwrap();
+            let branches = (0..width)
+                .map(|index| {
+                    Arc::new(entry_in_unit(
+                        "fixture",
+                        &format!("TransferBranch{index}"),
+                        vec![required.descriptor.owner.clone()],
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let branch_view = inventory.admit_shared(&base, branches.clone()).unwrap();
+            let native = Arc::new(issued_native_groups(
+                "TransferNative",
+                vec![(7, Vec::new())],
+                &branches.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+                &BTreeMap::new(),
+            ));
+            let selected = inventory
+                .admit_shared(&branch_view, vec![native.clone()])
+                .unwrap();
+            let mut entries = branches;
+            entries.push(required);
+            entries.push(native.clone());
+            let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+            let issuer = crate::declaration_context::issue_fixture_compiler_support(
+                CompilerInputProjection::from_issued_entries(&entries).unwrap(),
+                selected.clone(),
+                &mut validation,
+            )
+            .unwrap();
+            let ArtifactPayload::Original(product) = &native.payload else {
+                unreachable!()
+            };
+            let canonical = ArtifactEntry::canonical(product.module_interface().clone())
+                .descriptor
+                .id;
+            let proof = NativeOriginalRequirement::from_issued_group_custody(
+                native.descriptor.id,
+                canonical,
+                &selected,
+            )
+            .unwrap()
+            .unwrap();
+            let offer = issuer
+                .issue_native_offer(&native.descriptor.owner, Some(proof), &mut validation)
+                .unwrap();
+            let owners = offer.custody_snapshot().scopes.clone();
+            let receiver = ArtifactInventory::default();
+            let observation = HostWorkObservation::new();
+            scope_proof::take_ancestry_edge_visits();
+            let held = observation.scope(|| {
+                receiver
+                    .empty_view()
+                    .retain_issued_offer_custody([offer.clone()])
+                    .unwrap()
+            });
+            assert_eq!(scope_proof::take_ancestry_edge_visits(), 0);
+            assert_eq!(
+                observation
+                    .snapshot()
+                    .get(HostWorkCounter::ScopeProofDependencyEdgeVisit),
+                0
+            );
+            for (scope, proof) in &owners {
+                assert!(std::ptr::eq(
+                    proof.direct_ancestors(),
+                    held.selection_snapshot().scopes[scope].direct_ancestors()
+                ));
+                assert!(std::ptr::eq(
+                    proof.direct_ancestors(),
+                    receiver.0.lock().unwrap().selection_plans[scope].direct_ancestors()
+                ));
+            }
+            assert!(held.roots().is_empty());
+            assert!(held.namespace().is_empty());
+            assert!(!held.lease.payloads.contains_key(&sibling_id));
+            assert!(held.select_roots(vec![sibling_id]).is_err());
+            let physical = held.lease.payloads[&native.descriptor.id].clone();
+            assert!(Arc::ptr_eq(
+                &physical,
+                &offer.custody_lease().payloads[&native.descriptor.id]
+            ));
+            drop(offer);
+            drop(issuer);
+            drop(selected);
+            drop(branch_view);
+            drop(base);
+            drop(inventory);
+            drop(entries);
+            drop(native);
+            let third = ArtifactInventory::default();
+            let observation = HostWorkObservation::new();
+            let transferred =
+                observation.scope(|| third.empty_view().merge_fixture_selections(&held).unwrap());
+            assert_eq!(
+                observation
+                    .snapshot()
+                    .get(HostWorkCounter::ScopeProofDependencyEdgeVisit),
+                0
+            );
+            drop(held);
+            assert!(Arc::ptr_eq(
+                &physical,
+                &transferred.lease.payloads[&physical.descriptor.id]
+            ));
+            for (scope, proof) in &owners {
+                assert!(std::ptr::eq(
+                    proof.direct_ancestors(),
+                    transferred.selection_snapshot().scopes[scope].direct_ancestors()
+                ));
+            }
         }
     }
 
