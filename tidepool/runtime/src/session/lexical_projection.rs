@@ -98,35 +98,138 @@ impl InitialDeclarationFacades {
     }
 }
 
-/// Immutable selected declaration facts captured under their runtime owner.
-/// Artifact presence never constructs this lexical selection.
-#[derive(Clone, Debug)]
-pub(super) struct DeclarationProjectionBaseline {
-    pub(super) generation: Generation,
-    pub(super) owner: ExactModuleIdentity,
-    pub(super) context: Arc<ExactDeclarationContext>,
-    pub(super) surface: AdmittedDeclarationSurface,
-    pub(super) exports: Vec<DeclarationExport>,
-    pub(super) instances: InstanceInventory,
-    pub(super) families: Vec<ExportIdentity>,
+/// A captured declaration owner. Initial compiler context and declared receipts
+/// are distinct states; neither artifact availability nor a caller-supplied
+/// inventory can create their selected facts.
+#[derive(Clone)]
+pub(super) struct CapturedDeclarationBasis {
+    kind: CapturedDeclarationBasisKind,
 }
 
-impl DeclarationProjectionBaseline {
-    pub(super) fn capture(
+#[derive(Clone)]
+enum CapturedDeclarationBasisKind {
+    Initial {
+        context: Option<Arc<ExactDeclarationContext>>,
+    },
+    Declared {
+        tip: super::paired_publication::DeclarationTip,
+        context: Arc<ExactDeclarationContext>,
+    },
+}
+
+impl CapturedDeclarationBasis {
+    pub(super) fn capture_private(
         lib: &SessionLib,
-        generation: Generation,
-    ) -> Result<Option<Self>, SessionError> {
-        Ok(
-            super::paired_publication::tip(lib, generation)?.map(|tip| Self {
-                generation: tip.generation,
-                owner: tip.owner,
-                context: tip.context,
-                surface: tip.surface,
-                exports: tip.exports,
-                instances: tip.instances,
-                families: tip.families,
-            }),
-        )
+        scope: tidepool_codegen::scope::ScopeId,
+    ) -> Result<Self, SessionError> {
+        let kind = match super::paired_publication::tip(lib, lib.scope_tip(scope))? {
+            Some(tip) => CapturedDeclarationBasisKind::Declared {
+                context: tip.context.clone(),
+                tip,
+            },
+            None => CapturedDeclarationBasisKind::Initial {
+                context: lib.current_exact_context_in(scope),
+            },
+        };
+        Ok(Self { kind })
+    }
+
+    pub(super) fn capture_public(
+        lib: &SessionLib,
+        snapshot: &super::PublicVisibilitySnapshot,
+    ) -> Result<Self, SessionError> {
+        let context = lib.current_exact_context_in(snapshot.scope);
+        let kind = match super::paired_publication::tip(lib, snapshot.declaration_tip)? {
+            Some(tip) => CapturedDeclarationBasisKind::Declared {
+                tip,
+                context: context.ok_or(SessionError::StaleStagedDeclaration)?,
+            },
+            None => CapturedDeclarationBasisKind::Initial { context },
+        };
+        Ok(Self { kind })
+    }
+
+    pub(super) fn declaration(&self) -> Option<&super::paired_publication::DeclarationTip> {
+        match &self.kind {
+            CapturedDeclarationBasisKind::Initial { .. } => None,
+            CapturedDeclarationBasisKind::Declared { tip, .. } => Some(tip),
+        }
+    }
+
+    pub(super) fn context(&self) -> Option<&Arc<ExactDeclarationContext>> {
+        match &self.kind {
+            CapturedDeclarationBasisKind::Initial { context } => context.as_ref(),
+            CapturedDeclarationBasisKind::Declared { context, .. } => Some(context),
+        }
+    }
+
+    /// Resolve under the caller's existing compiler settlement owner. Complete
+    /// family evidence describes the exact context, not lexical instance choice.
+    pub(super) fn resolve(
+        &self,
+        includes: &[PathBuf],
+        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
+    ) -> Result<DeclarationBasis, SessionError> {
+        let (parent, surface, exports, instances, families) = match &self.kind {
+            CapturedDeclarationBasisKind::Initial { context } => (
+                Generation(0),
+                AdmittedDeclarationSurface::default(),
+                Vec::new(),
+                InstanceInventory::default(),
+                inspect_family_closure(context.as_ref(), includes, settlement)?,
+            ),
+            CapturedDeclarationBasisKind::Declared { tip, context } => {
+                // A live public context can have acquired interfaces since its
+                // declaration receipt. That receipt certifies only its own context.
+                let families = if context.same_authenticated_context(&tip.context) {
+                    tip.families.clone()
+                } else {
+                    inspect_family_closure(Some(context), includes, settlement)?
+                };
+                (
+                    tip.generation,
+                    tip.surface.clone(),
+                    tip.exports.clone(),
+                    tip.instances.clone(),
+                    families,
+                )
+            }
+        };
+        Ok(DeclarationBasis {
+            parent,
+            context: self.context().cloned(),
+            surface,
+            exports,
+            instances,
+            families,
+        })
+    }
+}
+
+/// Resolved facts remain paired with the context that issued them. Only capture
+/// resolution or an accepted projection can construct this basis.
+#[derive(Clone)]
+pub(super) struct DeclarationBasis {
+    parent: Generation,
+    context: Option<Arc<ExactDeclarationContext>>,
+    surface: AdmittedDeclarationSurface,
+    exports: Vec<DeclarationExport>,
+    instances: InstanceInventory,
+    families: Vec<ExportIdentity>,
+}
+
+impl DeclarationBasis {
+    pub(super) fn context(&self) -> Option<&Arc<ExactDeclarationContext>> {
+        self.context.as_ref()
+    }
+    pub(super) fn exports(&self) -> &[DeclarationExport] {
+        &self.exports
+    }
+    pub(super) fn instances(&self) -> &InstanceInventory {
+        &self.instances
+    }
+    pub(super) fn families(&self) -> &[ExportIdentity] {
+        &self.families
     }
 }
 
@@ -142,15 +245,10 @@ pub(super) struct PreparedAuthoredDeclaration {
 }
 
 impl PreparedAuthoredDeclaration {
-    pub(super) fn next_baseline(&self) -> DeclarationProjectionBaseline {
-        let owner = self.evidence.product().owner();
-        DeclarationProjectionBaseline {
-            generation: self.generation,
-            owner: ExactModuleIdentity {
-                unit: owner.unit.clone(),
-                module: owner.module.clone(),
-            },
-            context: self.projection.context().clone(),
+    pub(super) fn next_basis(&self) -> DeclarationBasis {
+        DeclarationBasis {
+            parent: self.generation,
+            context: Some(self.projection.context().clone()),
             surface: self.surface.clone(),
             exports: self.projection.receipt().exports().to_vec(),
             instances: self.projection.receipt().instances().clone(),
@@ -160,8 +258,7 @@ impl PreparedAuthoredDeclaration {
 }
 
 pub(super) fn prepare_authored_projection(
-    baseline: Option<&DeclarationProjectionBaseline>,
-    initial_context: Option<&Arc<ExactDeclarationContext>>,
+    basis: &DeclarationBasis,
     generation: Generation,
     evidence: Arc<CertifiedAuthoredDeclaration>,
     retractions: &[DeclarationRetraction],
@@ -187,34 +284,23 @@ pub(super) fn prepare_authored_projection(
         module: original.module.clone(),
     };
     let exports = super::render::select_authored_exports(
-        baseline
-            .map(|prior| prior.exports.as_slice())
-            .unwrap_or_default(),
+        &basis.exports,
         retractions,
         evidence.introduced_exports(),
     );
     let instances = super::paired_publication::merge_instances(
         root,
-        baseline
-            .map(|prior| prior.instances.clone())
-            .unwrap_or_default(),
+        basis.instances.clone(),
         evidence.instances(),
     )?;
-    let mut families = match baseline {
-        Some(prior) => prior.families.clone(),
-        None => initial_family_closure(initial_context, includes, settlement)?,
-    };
+    let mut families = basis.families.clone();
     families.extend_from_slice(evidence.family_closure());
     families.sort();
     families.dedup();
-    let surface = evidence.extend_source_surface(
-        &baseline
-            .map(|prior| prior.surface.clone())
-            .unwrap_or_default(),
-    )?;
-    let context = baseline
-        .map(|prior| &prior.context)
-        .or(initial_context)
+    let surface = evidence.extend_source_surface(&basis.surface)?;
+    let context = basis
+        .context
+        .as_ref()
         .map(|context| (**context).clone())
         .unwrap_or_else(ExactDeclarationContext::empty)
         .admit_authored_publication(std::slice::from_ref(&evidence), &surface)?;
@@ -223,9 +309,7 @@ pub(super) fn prepare_authored_projection(
     )?;
     Ok(Arc::new(PreparedAuthoredDeclaration {
         generation,
-        parent: baseline
-            .map(|prior| prior.generation)
-            .unwrap_or(Generation(0)),
+        parent: basis.parent,
         evidence,
         projection,
         surface,
@@ -234,7 +318,7 @@ pub(super) fn prepare_authored_projection(
 
 /// A source-initialized scope can retain interfaces before its first notebook
 /// declaration. Their families are compiler facts, separate from lexical selection.
-pub(super) fn initial_family_closure(
+fn inspect_family_closure(
     context: Option<&Arc<ExactDeclarationContext>>,
     includes: &[PathBuf],
     settlement: &mut dyn FnMut(crate::CompilerTransactionClose),

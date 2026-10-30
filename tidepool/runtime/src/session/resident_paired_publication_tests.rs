@@ -1,8 +1,8 @@
 //! Atomic publication histories through the actual resident World pipeline.
 
 use super::world_cell_test_support::{
-    bootstrap_world_for, execute_fixture_cell_for, plan_fixture_cell_for,
-    source_action_with_original, InputRecipe,
+    bootstrap_public_world_for, bootstrap_world_for, execute_fixture_cell_for,
+    plan_fixture_cell_for, source_action_with_original, InputRecipe,
 };
 use super::*;
 use crate::session::paired_publication::{
@@ -225,6 +225,20 @@ fn binding_id(resident: &PublicationSession, scope: ScopeId, name: &str) -> Sess
 
 #[test]
 fn first_authored_projection_and_public_join_retain_initial_source_families() {
+    initial_family_publication(FamilyPublicationStart::Cold);
+}
+
+#[test]
+fn initial_source_family_publication_reuses_bootstrapped_basis() {
+    initial_family_publication(FamilyPublicationStart::Bootstrapped);
+}
+
+enum FamilyPublicationStart {
+    Cold,
+    Bootstrapped,
+}
+
+fn initial_family_publication(start: FamilyPublicationStart) {
     use crate::session::{assemble_expression_module, ExpressionLift, TemplateSelector};
     use tidepool_toolchain::declaration_join::ExactModuleIdentity;
 
@@ -343,7 +357,15 @@ fn first_authored_projection_and_public_join_retain_initial_source_families() {
             .unwrap()
             .is_none()
     );
-    bootstrap_world_for(&mut resident, &recipe, &public_source);
+    match start {
+        FamilyPublicationStart::Cold => {
+            bootstrap_world_for(&mut resident, &recipe, &public_source);
+        }
+        FamilyPublicationStart::Bootstrapped => {
+            bootstrap_public_world_for(&mut resident, &recipe, &public_source, Some(&owner));
+        }
+    }
+    let before_execution = resident.public_visibility_snapshot_in(public).unwrap();
     let execution = begin_execution(&mut resident, &public_source, &owner);
     let original = execute_cell(
         &mut resident,
@@ -388,11 +410,8 @@ fn first_authored_projection_and_public_join_retain_initial_source_families() {
     let intent = resident.freeze_private_execution(&execution).unwrap();
     let publication =
         certify_declarations(&mut resident, &public_source, owner.clone(), intent.clone());
-    eprintln!(
-        "initial-source publication recompilation decision: {:?}",
-        publication.recompilation_reason_for_test()
-    );
-    assert!(projection_is_reused(&publication));
+    let reuse = projection_is_reused(&publication);
+    let reason = publication.recompilation_reason_for_test().cloned();
     assert!(publication
         .accepted_join_for_test()
         .family_closure()
@@ -432,6 +451,29 @@ fn first_authored_projection_and_public_join_retain_initial_source_families() {
             .unwrap(),
         PublicManifestCommit::Durable
     ));
+    // Semantic acceptance above is independent of the optimization decision.
+    match start {
+        FamilyPublicationStart::Cold => {
+            assert!(before_execution.machine_incarnation.is_none());
+            assert!(before.machine_incarnation.is_some());
+            let mut same_lifetime = before_execution;
+            same_lifetime.machine_incarnation = before.machine_incarnation;
+            assert_eq!(
+                same_lifetime, before,
+                "cold bootstrap changed only native lifetime"
+            );
+            assert!(!reuse);
+            assert_eq!(reason, Some(crate::session::paired_publication::ProjectionRecompileReason::PublicVisibilityChanged));
+        }
+        FamilyPublicationStart::Bootstrapped => {
+            assert!(before_execution.machine_incarnation.is_some());
+            assert_eq!(before_execution, before);
+            assert!(
+                reuse,
+                "unchanged initialized basis did not reuse: {reason:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1456,7 +1498,7 @@ fn paired_reused_projection_keeps_nominal_owner_and_atomic_arbitration() {
                 ..SessionRunContext::ROOT
             })
             .unwrap();
-        bootstrap_world_for(&mut resident, &recipe, &source);
+        bootstrap_public_world_for(&mut resident, &recipe, &source, durable.then_some(&owner));
         let execution = Arc::new(
             source_action_with_original(
                 &mut resident,
@@ -1651,7 +1693,7 @@ fn paired_reused_projection_restores_detached_summary_under_original_interface()
             ..SessionRunContext::ROOT
         })
         .unwrap();
-    bootstrap_world_for(&mut resident, &recipe, &source);
+    bootstrap_public_world_for(&mut resident, &recipe, &source, Some(&owner));
     let execution = begin_execution(&mut resident, &source, &owner);
     execute_cell(
         &mut resident,
@@ -1730,7 +1772,7 @@ fn paired_reused_projection_restores_detached_summary_under_original_interface()
             ..SessionRunContext::ROOT
         })
         .unwrap();
-    bootstrap_world_for(&mut reopened, &recipe, &source);
+    bootstrap_public_world_for(&mut reopened, &recipe, &source, Some(&owner));
     let continuation = begin_execution(&mut reopened, &source, &owner);
     execute_cell(
         &mut reopened,
@@ -2568,7 +2610,7 @@ fn paired_rich_projection_reuses_exact_members_and_instance_graph() {
             ..SessionRunContext::ROOT
         })
         .unwrap();
-    bootstrap_world_for(&mut resident, &recipe, &source);
+    bootstrap_public_world_for(&mut resident, &recipe, &source, Some(&owner));
     let execution = begin_execution(&mut resident, &source, &owner);
     let original = execute_cell(
         &mut resident,
@@ -2689,7 +2731,7 @@ proptest::proptest! {
         let owner = RecoveryPublicOwner::new(&tidepool_repr::ActorPath::parse("root/generated-attempts").unwrap(), 1).unwrap();
         resident.initialize_durable_public_scope(owner.clone(), public).unwrap();
         resident.set_run_context(SessionRunContext { lexical_scope: public, ..SessionRunContext::ROOT }).unwrap();
-        bootstrap_world_for(&mut resident, &recipe, &source);
+        bootstrap_public_world_for(&mut resident, &recipe, &source, Some(&owner));
         let execution = begin_execution(&mut resident, &source, &owner);
         let mut winners = BTreeMap::new();
         let mut insertion_order = Vec::new();

@@ -164,8 +164,7 @@ struct DeclarationHeadReplacement {
 struct CapturedDeclarationPublication {
     public: PublicManifestBase,
     intent: Arc<FrozenWorldExecution>,
-    current_public: Option<DeclarationTip>,
-    public_context: Option<Arc<ExactDeclarationContext>>,
+    basis: super::lexical_projection::CapturedDeclarationBasis,
     surface: AdmittedDeclarationSurface,
 }
 
@@ -180,8 +179,7 @@ pub struct DeclarationPublicationBase {
     pub(super) public: PublicManifestBase,
     reservation: JoinReservation,
     intent: Arc<FrozenWorldExecution>,
-    current_public: Option<DeclarationTip>,
-    public_context: Option<Arc<ExactDeclarationContext>>,
+    basis: super::lexical_projection::CapturedDeclarationBasis,
     surface: AdmittedDeclarationSurface,
     includes: Vec<PathBuf>,
     session_root: PathBuf,
@@ -945,7 +943,7 @@ impl PersistentSession {
         intent: Arc<FrozenWorldExecution>,
     ) -> Result<ExecutionPublication, SessionError> {
         let base = self.capture_declaration_target(owner, intent)?;
-        let declaration_conflict = base.current_public.as_ref().is_some_and(|tip| {
+        let declaration_conflict = base.basis.declaration().is_some_and(|tip| {
             tip.exports.iter().any(|export| {
                 base.intent.head_replacements.iter().any(|replacement| {
                     replacement.namespace == export.head.namespace
@@ -1001,12 +999,12 @@ impl PersistentSession {
         if public.semantic.expected_private != intent.private {
             return Err(super::SessionTransitionReason::PreparedValueChanged.into());
         }
-        let current_public = tip(self.lib(), public.semantic.expected_public.declaration_tip)?;
-        let public_context = self
-            .lib()
-            .current_exact_context_in(public.semantic.expected_public.scope);
-        let mut surface = current_public
-            .as_ref()
+        let basis = super::lexical_projection::CapturedDeclarationBasis::capture_public(
+            self.lib(),
+            &public.semantic.expected_public,
+        )?;
+        let mut surface = basis
+            .declaration()
             .map(|tip| tip.surface.clone())
             .unwrap_or_default();
         for write in intent.writes() {
@@ -1015,8 +1013,7 @@ impl PersistentSession {
         Ok(CapturedDeclarationPublication {
             public,
             intent,
-            current_public,
-            public_context,
+            basis,
             surface,
         })
     }
@@ -1028,8 +1025,7 @@ impl PersistentSession {
         let CapturedDeclarationPublication {
             mut public,
             intent,
-            current_public,
-            public_context,
+            basis,
             surface,
         } = captured;
         self.admit_source_work_in(public.semantic.expected_public.scope)?;
@@ -1043,8 +1039,7 @@ impl PersistentSession {
             },
             public,
             intent,
-            current_public,
-            public_context,
+            basis,
             surface,
             includes,
             session_root: self.lib().root.clone(),
@@ -1109,6 +1104,7 @@ impl PersistentSession {
 }
 
 struct PublicationSelection {
+    basis: super::lexical_projection::DeclarationBasis,
     exports: Vec<DeclarationExport>,
     instances: InstanceInventory,
     families: Vec<ExportIdentity>,
@@ -1128,24 +1124,10 @@ impl DeclarationPublicationBase {
         &self,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<PublicationSelection, SessionError> {
-        let mut exports = self
-            .current_public
-            .as_ref()
-            .map(|tip| tip.exports.clone())
-            .unwrap_or_default();
-        let mut instances = self
-            .current_public
-            .as_ref()
-            .map(|tip| tip.instances.clone())
-            .unwrap_or_default();
-        let mut families = match &self.current_public {
-            Some(tip) => tip.families.clone(),
-            None => super::lexical_projection::initial_family_closure(
-                self.public_context.as_ref(),
-                &self.includes,
-                settlement,
-            )?,
-        };
+        let basis = self.basis.resolve(&self.includes, settlement)?;
+        let mut exports = basis.exports().to_vec();
+        let mut instances = basis.instances().clone();
+        let mut families = basis.families().to_vec();
         for write in self.intent.writes() {
             exports.retain(|export| !write.retractions.contains(&export.head));
             for introduced in write.evidence.introduced_exports() {
@@ -1168,6 +1150,7 @@ impl DeclarationPublicationBase {
         families.sort();
         families.dedup();
         Ok(PublicationSelection {
+            basis,
             exports: canonical_exports(&exports),
             instances,
             families,
@@ -1183,7 +1166,7 @@ impl DeclarationPublicationBase {
         if self.public.semantic.expected_public != self.intent.admitted {
             return recompile(Reason::PublicVisibilityChanged);
         }
-        if !match (&self.public_context, &self.intent.admitted_context) {
+        if !match (self.basis.context(), self.intent.admitted_context.as_ref()) {
             (Some(current), Some(admitted)) => current.same_authenticated_context(admitted),
             (None, None) => true,
             _ => false,
@@ -1288,17 +1271,17 @@ impl DeclarationPublicationBase {
         let owner = authored
             .last()
             .map(|certificate| module_owner(certificate))
-            .or_else(|| self.current_public.as_ref().map(|tip| tip.owner.clone()))
+            .or_else(|| self.basis.declaration().map(|tip| tip.owner.clone()))
             .ok_or_else(|| {
                 invalid(
                     &self.public,
                     "empty declaration intent uses binding-only publication",
                 )
             })?;
-        let context = self
-            .public_context
-            .as_deref()
-            .cloned()
+        let context = selection
+            .basis
+            .context()
+            .map(|context| (**context).clone())
             .unwrap_or_else(ExactDeclarationContext::empty)
             .admit_authored_publication(&authored, &self.surface)?;
         let scratch = Arc::new(tempfile::tempdir()?);
@@ -1328,8 +1311,8 @@ impl DeclarationPublicationBase {
         let input = tidepool_toolchain::declaration_join::DeclarationJoinSpec {
             expected_public_version: self.expected_public_version.clone(),
             public_module: self
-                .current_public
-                .as_ref()
+                .basis
+                .declaration()
                 .map(|tip| anchor(&tip.owner))
                 .transpose()?,
             private_base: self
@@ -1372,7 +1355,10 @@ impl DeclarationPublicationBase {
             CertifiedPublicationJoin::Accepted(composition) => Ok(
                 CertifiedDeclarationPublication::Accepted(AcceptedDeclarationPublication {
                     base: self,
-                    receipt: PublicationEvidence::NewJoin { composition, reason },
+                    receipt: PublicationEvidence::NewJoin {
+                        composition,
+                        reason,
+                    },
                 }),
             ),
             CertifiedPublicationJoin::Rejected(receipt) => Ok(
@@ -1455,14 +1441,14 @@ impl AcceptedDeclarationPublication {
                 .iter()
                 .map(|write| write.generation)
                 .collect::<Vec<_>>();
-            if let Some(public) = &base.current_public {
+            if let Some(public) = base.basis.declaration() {
                 implementation_refs.push(public.generation);
             }
             let live_dependencies =
                 super::native_binding_dependencies(binding_custody.iter().cloned());
             let mut workbench_imports = base
-                .current_public
-                .as_ref()
+                .basis
+                .declaration()
                 .map(|tip| tip.turn.workbench_imports.clone())
                 .unwrap_or_default();
             for write in base.intent.writes() {
@@ -1510,11 +1496,11 @@ impl AcceptedDeclarationPublication {
         }
 
         let mut turn = base
-            .current_public
-            .as_ref()
+            .basis
+            .declaration()
             .map(|tip| tip.turn.clone())
             .unwrap_or_else(|| base.intent.writes()[0].turn.clone());
-        if base.current_public.is_none() {
+        if base.basis.declaration().is_none() {
             turn.items.clear();
             turn.value_types.clear();
             turn.workbench_imports = super::SourceImports::new();

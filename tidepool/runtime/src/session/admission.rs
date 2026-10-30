@@ -1916,8 +1916,7 @@ pub struct RuntimeCellAdmission {
 
 struct RuntimeCellDeclarations {
     root: PathBuf,
-    initial_context: Option<Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
-    declaration_baseline: Option<super::lexical_projection::DeclarationProjectionBaseline>,
+    basis: Option<super::lexical_projection::CapturedDeclarationBasis>,
     prepared_declarations: std::sync::OnceLock<
         Vec<(
             tidepool_toolchain::checked_cell::ExactCheckedItem,
@@ -4618,7 +4617,7 @@ impl RuntimeCellAdmission {
         cell: &Arc<tidepool_toolchain::checked_cell::ExactCheckedCell>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<(), SessionError> {
-        let mut baseline = self.declarations.declaration_baseline.clone();
+        let mut basis = None;
         let mut prepared = Vec::new();
         for index in 0..cell.item_count() {
             let item = cell.item(index)?;
@@ -4644,14 +4643,21 @@ impl RuntimeCellAdmission {
             let _join = tracing::debug_span!(target: "exomonad_harness::timing",
                 "cell_program.authenticated_declaration_join", inclusive = true,
                 item_ordinal = index, generation = generation.0,
-                baseline_export_count = baseline.as_ref().map_or(0, |prior| prior.exports.len()),
                 introduced_export_count = evidence.introduced_exports().len(),
             )
             .entered();
             let includes = item.include_paths();
+            if basis.is_none() {
+                basis = Some(
+                    self.declarations
+                        .basis
+                        .as_ref()
+                        .ok_or(SessionError::StaleStagedDeclaration)?
+                        .resolve(includes, settlement)?,
+                );
+            }
             let projection = super::lexical_projection::prepare_authored_projection(
-                baseline.as_ref(),
-                self.declarations.initial_context.as_ref(),
+                basis.as_ref().expect("resolved declaration basis"),
                 generation,
                 evidence.clone(),
                 &[],
@@ -4659,7 +4665,7 @@ impl RuntimeCellAdmission {
                 &self.declarations.root,
                 settlement,
             )?;
-            baseline = Some(projection.next_baseline());
+            basis = Some(projection.next_basis());
             prepared.push((item, projection));
         }
         self.declarations
@@ -7444,19 +7450,14 @@ impl PersistentSession {
                     | tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Declaration { .. }
             )
         });
-        let declaration_baseline = if has_declarations {
-            super::lexical_projection::DeclarationProjectionBaseline::capture(
-                self.lib(),
-                self.lib().scope_tip(scope),
-            )?
-        } else {
-            None
-        };
-        let initial_context = if has_declarations && declaration_baseline.is_none() {
-            self.lib().current_exact_context_in(scope)
-        } else {
-            None
-        };
+        let basis = has_declarations
+            .then(|| {
+                super::lexical_projection::CapturedDeclarationBasis::capture_private(
+                    self.lib(),
+                    scope,
+                )
+            })
+            .transpose()?;
         Ok(ResidentSessionWork::new(
             RuntimeCellAdmission {
                 owner: self.admission_owner().clone(),
@@ -7470,8 +7471,7 @@ impl PersistentSession {
                 initial_value_generation,
                 declarations: RuntimeCellDeclarations {
                     root: self.lib().root.clone(),
-                    initial_context,
-                    declaration_baseline,
+                    basis,
                     prepared_declarations: std::sync::OnceLock::new(),
                 },
                 compiler_basis: RuntimeWorldCellInputs {

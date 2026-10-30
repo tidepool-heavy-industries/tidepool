@@ -337,6 +337,39 @@ where
     completed.world().clone()
 }
 
+/// Establish the same native lifetime as production public bootstrap before
+/// admitting a private execution whose unchanged public view can be reused.
+/// Compiler-only tests deliberately use `bootstrap_world_for` instead.
+pub(in crate::session) fn bootstrap_public_world_for<H, O>(
+    resident: &mut ResidentSession<H, O>,
+    recipe: &InputRecipe,
+    source: &Arc<crate::session::RuntimeLexicalScopeLease>,
+    owner: Option<&crate::session::RecoveryPublicOwner>,
+) -> Arc<tidepool_toolchain::compiler_world::CompilerWorld>
+where
+    H: crate::DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
+    if let Some(owner) = owner {
+        let bootstrap = resident
+            .begin_durable_public_bootstrap(owner.clone(), source.scope())
+            .unwrap();
+        assert!(matches!(
+            resident
+                .publish_durable_public_bootstrap(bootstrap)
+                .unwrap(),
+            crate::session::PublicManifestCommit::Durable
+        ));
+    } else {
+        let store = resident.state.lib().held_recovery_store().unwrap();
+        resident
+            .state
+            .reserve_admitted_machine_incarnation(store.as_ref())
+            .unwrap();
+    }
+    bootstrap_world_for(resident, recipe, source)
+}
+
 pub(in crate::session) fn fixture_cell_recipe(
     recipe: &InputRecipe,
     source: &str,
