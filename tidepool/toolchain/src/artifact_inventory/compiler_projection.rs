@@ -4427,6 +4427,7 @@ impl CompilerSourceSupport {
             selected,
             input_decisions,
         } = inputs;
+        timing.advance("retain_completion_custody");
         let artifacts = native_closures
             .iter()
             .try_fold(artifacts, |view, completion| {
@@ -6879,6 +6880,8 @@ impl CompilerSourceSupport {
                     .map(|row| row.interface().1.as_ref())
             },
         )?;
+        timing.advance("combine_acquired_closures");
+        let native_closures = self.native_closures.append(&other.native_closures)?;
         let support = Self::complete_resolved(
             inputs,
             self.native_offers
@@ -6887,13 +6890,16 @@ impl CompilerSourceSupport {
                 .cloned(),
             self.native_availability.clone(),
             Some(&self.native_fact_owner),
-            self.native_closures.append(&other.native_closures)?,
+            native_closures,
             &mut timing,
         )?;
         timing.advance("retain_normalized_availability");
-        let support = support.retain_normalized_availability(other.native_availability())?;
-        timing.advance("close_support");
-        let result = support.close();
+        let result = support
+            .retain_normalized_availability(other.native_availability())
+            .and_then(|support| {
+                timing.advance("close_support");
+                support.close()
+            });
         timing.finish(result.is_ok());
         result
     }
