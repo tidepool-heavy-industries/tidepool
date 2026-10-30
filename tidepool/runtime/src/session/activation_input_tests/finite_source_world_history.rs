@@ -381,10 +381,18 @@ fn finite_source_original_feeds_public_world_cells_after_prior_cutoff() {
         resident.stage_published_source_originals_in(public_b, selected)
     })
     .unwrap();
-    source_action(&mut resident, |resident, _| {
-        resident.publish_source_originals(staged)
-    })
-    .unwrap();
+    let completed = crate::session::world_cell_test_support::prepare_source_world_for(
+        &mut resident.resident,
+        &recipe,
+        &source_b,
+        staged,
+    );
+    assert!(matches!(
+        resident
+            .commit_published_source_world(completed, &crate::session::PublicationDecision::new())
+            .unwrap(),
+        PublicManifestCommit::Ephemeral
+    ));
     resident.bootstrap_world_in(&recipe, &source_b);
     let first_selection = public_package_cell(
         &mut resident,

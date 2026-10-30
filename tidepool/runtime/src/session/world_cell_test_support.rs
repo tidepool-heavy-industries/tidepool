@@ -337,6 +337,44 @@ where
     completed.world().clone()
 }
 
+pub(in crate::session) fn prepare_source_world_for<H, O>(
+    resident: &mut ResidentSession<H, O>,
+    recipe: &InputRecipe,
+    source: &Arc<crate::session::RuntimeLexicalScopeLease>,
+    pending: crate::session::PendingPublishedSourceOriginals,
+) -> crate::session::CompletedPublishedSourceWorld
+where
+    H: crate::DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
+    let admitted = resident
+        .capture_published_source_world(pending, &recipe.reference, source.original_source())
+        .unwrap();
+    complete_source_world_for(recipe, source, admitted)
+}
+
+pub(in crate::session) fn complete_source_world_for(
+    recipe: &InputRecipe,
+    source: &Arc<crate::session::RuntimeLexicalScopeLease>,
+    admitted: crate::session::AdmittedPublishedSourceWorld,
+) -> crate::session::CompletedPublishedSourceWorld {
+    let settled = source
+        .with_source_compiler_transaction(
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |owner, _| {
+                crate::session::run_admitted_published_source_world(owner, admitted, || {
+                    Ok(Some(recipe.sources.clone()))
+                })
+            },
+        )
+        .unwrap();
+    assert!(settled.close().resources_retired());
+    crate::session::finish_admitted_published_source_world(settled).unwrap()
+}
+
 /// Establish the same native lifetime as production public bootstrap before
 /// admitting a private execution whose unchanged public view can be reused.
 /// Compiler-only tests deliberately use `bootstrap_world_for` instead.

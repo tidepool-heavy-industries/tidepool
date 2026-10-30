@@ -2,7 +2,7 @@
 
 use super::world_cell_test_support::{
     bootstrap_public_world_for, bootstrap_world_for, execute_fixture_cell_for,
-    plan_fixture_cell_for, source_action_with_original, InputRecipe,
+    plan_fixture_cell_for, prepare_source_world_for, source_action_with_original, InputRecipe,
 };
 use super::*;
 use crate::session::paired_publication::{
@@ -315,6 +315,119 @@ fn initial_family_source(
     (recipe, initial_source)
 }
 
+#[test]
+fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let (recipe, selection) = initial_family_source(root.path());
+    let open = |id| {
+        SessionLib::open(
+            SessionId(id),
+            root.path().join("session"),
+            ModuleEnv::standalone_default(),
+        )
+        .unwrap()
+        .with_validation_include(recipe.include.clone())
+    };
+    let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
+    let mut lib = open(1008);
+    tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
+        .unwrap();
+    let mut resident =
+        ResidentSession::unbootstrapped(frunk::HNil, QuietOutput, 1024 * 1024, Some(lib));
+    let source = resident.mint_notebook_scope_with_lease(None).unwrap();
+    let scope = source.scope();
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: scope,
+            ..SessionRunContext::ROOT
+        })
+        .unwrap();
+    let owner = RecoveryPublicOwner::new(
+        &tidepool_repr::ActorPath::parse("root/source-world").unwrap(),
+        1,
+    )
+    .unwrap();
+    assert!(matches!(
+        resident
+            .initialize_durable_public_scope(owner.clone(), scope)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    let bootstrap = resident
+        .begin_durable_public_bootstrap(owner.clone(), scope)
+        .unwrap();
+    let before = resident.public_visibility_snapshot_in(scope).unwrap();
+    let admitted = resident
+        .capture_published_source_bootstrap_world(
+            scope,
+            vec![selection.clone()],
+            Some(bootstrap),
+            &recipe.reference,
+            source.original_source(),
+        )
+        .unwrap();
+    let completed =
+        super::world_cell_test_support::complete_source_world_for(&recipe, &source, admitted);
+    let issued_world = completed.compiler_world().world().clone();
+    assert_eq!(
+        resident.public_visibility_snapshot_in(scope).unwrap(),
+        before
+    );
+    assert!(matches!(
+        resident.publish_source_bootstrap_world(completed).unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    let after = resident.public_visibility_snapshot_in(scope).unwrap();
+    assert_eq!(after.epoch, before.epoch + 1);
+    assert_eq!(after.declaration_tip, Generation(0));
+    assert_eq!(after.bindings, before.bindings);
+    assert_eq!(after.source_instances, before.source_instances);
+    assert!(Arc::ptr_eq(
+        &resident.state.lib().tips[&scope]
+            .inspection_world
+            .as_ref()
+            .unwrap()
+            .world,
+        &issued_world
+    ));
+    assert!(resident
+        .state
+        .lib()
+        .published_source_selections_in(scope)
+        .iter()
+        .any(|retained| Arc::ptr_eq(retained, &selection)));
+    let expected = resident
+        .state
+        .lib()
+        .current_exact_context_in(scope)
+        .unwrap();
+    resident
+        .state
+        .validate_durable_public_admission(&owner, scope)
+        .unwrap();
+    let retained = recovery.state();
+    drop(resident);
+    drop(source);
+    let reopened =
+        crate::session::recovery_test_fixture::RecoveryFixture::reopen(recovery.owner.clone());
+    assert_eq!(reopened.state(), retained);
+    let mut lib = open(1009);
+    tidepool_testing::with_settlement(|settlement| reopened.attach_root(&mut lib, settlement))
+        .unwrap();
+    let mut persistent = PersistentSession::new(Some(lib), 1024 * 1024);
+    let scope = persistent.recover_public_scope(&owner).unwrap();
+    assert_eq!(persistent.lib().scope_tip(scope), Generation(0));
+    assert!(persistent
+        .lib()
+        .current_exact_context_in(scope)
+        .unwrap()
+        .same_recorded_facts(&expected));
+    assert_eq!(
+        persistent.lib().published_source_selections_in(scope).len(),
+        1
+    );
+}
+
 fn initial_family_publication(start: FamilyPublicationStart) {
     assert!(ExactDeclarationContext::empty()
         .declaration_join_inputs(Arc::new(tempfile::tempdir().unwrap()))
@@ -355,7 +468,13 @@ fn initial_family_publication(start: FamilyPublicationStart) {
         .state
         .stage_published_source_originals_in(public, initial_source)
         .unwrap();
-    resident.state.publish_source_originals(pending).unwrap();
+    let completed = prepare_source_world_for(&mut resident, &recipe, &public_source, pending);
+    assert!(matches!(
+        resident
+            .commit_published_source_world(completed, &PublicationDecision::new())
+            .unwrap(),
+        PublicManifestCommit::Ephemeral
+    ));
     assert!(matches!(
         resident
             .initialize_durable_public_scope(owner.clone(), public)
@@ -557,35 +676,101 @@ fn changed_public_source_basis_inspects_families_beyond_the_historical_receipt()
         .iter()
         .all(|family| family.module != "InitialFamilySupport"));
 
-    // A concurrent source installation changes the public context after the
-    // private intent has completed, without rewriting its historical receipt.
-    let bootstrap = resident
-        .begin_durable_public_bootstrap(owner.clone(), public)
+    // Prepare two different contexts against one exact public baseline.
+    // Cancellation and rollback preserve the old World; a committed addition
+    // rejects the earlier proposal without changing the frozen private intent.
+    let old_public = resident.public_visibility_snapshot_in(public).unwrap();
+    let old_context = resident
+        .state
+        .lib()
+        .current_exact_context_in(public)
         .unwrap();
+    let old_world = resident.state.lib().tips[&public]
+        .inspection_world
+        .clone()
+        .unwrap();
+    let pending = resident
+        .stage_published_source_original_selections_in(public, Vec::new())
+        .unwrap();
+    let stale = prepare_source_world_for(&mut resident, &recipe, &source, pending);
+    for cancel in [true, false] {
+        let pending = resident
+            .stage_published_source_originals_in(public, source_selection.clone())
+            .unwrap();
+        let completed = prepare_source_world_for(&mut resident, &recipe, &source, pending);
+        let decision = PublicationDecision::new();
+        if cancel {
+            assert_eq!(
+                decision.request_cancellation(),
+                crate::session::PublicationCancellation::RequestedBeforeCommit
+            );
+        } else {
+            recovery
+                .store
+                .inject_fault(crate::session::recovery_store::StoreFault::BeforeCommit);
+        }
+        let outcome = resident
+            .commit_published_source_world(completed, &decision)
+            .unwrap();
+        if cancel {
+            assert!(matches!(outcome, PublicManifestCommit::Cancelled));
+        } else {
+            assert!(matches!(outcome, PublicManifestCommit::Refused { .. }));
+            assert_eq!(decision.phase(), PublicationPhase::Terminated);
+        }
+        assert_eq!(
+            resident.public_visibility_snapshot_in(public).unwrap(),
+            old_public
+        );
+        assert!(Arc::ptr_eq(
+            &resident
+                .state
+                .lib()
+                .current_exact_context_in(public)
+                .unwrap(),
+            &old_context
+        ));
+        assert!(Arc::ptr_eq(
+            resident.state.lib().tips[&public]
+                .inspection_world
+                .as_ref()
+                .unwrap(),
+            &old_world
+        ));
+        // The actual public owner still admits this completed private intent.
+        let reusable = certify_declarations(&mut resident, &source, owner.clone(), intent.clone());
+        drop(reusable);
+    }
     let pending = resident
         .stage_published_source_originals_in(public, source_selection)
         .unwrap();
-    resident.publish_source_originals(pending).unwrap();
+    let completed = prepare_source_world_for(&mut resident, &recipe, &source, pending);
+    let issued_world = completed.compiler_world().world().clone();
     assert!(matches!(
         resident
-            .publish_durable_public_bootstrap(bootstrap)
+            .commit_published_source_world(completed, &PublicationDecision::new())
             .unwrap(),
         PublicManifestCommit::Durable
     ));
-    let stale = source_action_with_original(
-        &mut resident,
-        source.original_source().clone(),
-        |resident, _| {
-            resident
-                .state
-                .restage_declaration_publication(owner.clone(), intent.clone())
-        },
-    );
+    let committed = resident.public_visibility_snapshot_in(public).unwrap();
     assert!(matches!(
-        stale,
-        Err(crate::session::SessionError::WorldCellPublicationBaseStale)
+        resident.commit_published_source_world(stale, &PublicationDecision::new()),
+        Err(crate::session::SessionError::TransitionRefused(
+            crate::session::SessionTransitionReason::PublicBaselineChanged
+        ))
     ));
-    bootstrap_world_for(&mut resident, &recipe, &source);
+    assert_eq!(
+        resident.public_visibility_snapshot_in(public).unwrap(),
+        committed
+    );
+    assert!(Arc::ptr_eq(
+        &resident.state.lib().tips[&public]
+            .inspection_world
+            .as_ref()
+            .unwrap()
+            .world,
+        &issued_world
+    ));
     let live = resident
         .state
         .lib()

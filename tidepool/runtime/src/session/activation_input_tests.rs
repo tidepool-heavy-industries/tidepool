@@ -680,7 +680,7 @@ impl InputFixture {
         ));
         if let Some(original) = &original {
             let public = resident.public_scope();
-            publish_protocol_original(&mut resident, public, original.selection.clone());
+            publish_protocol_original(&mut resident, recipe, public, original.selection.clone());
         }
         resident.bootstrap_world(recipe);
         let previous_context = resident.run_context();
@@ -924,6 +924,7 @@ impl InputFixture {
 
 fn publish_protocol_original(
     resident: &mut TestSession,
+    recipe: &InputRecipe,
     scope: ScopeId,
     original: Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>,
 ) {
@@ -931,10 +932,19 @@ fn publish_protocol_original(
         resident.stage_published_source_originals_in(scope, original.clone())
     })
     .expect("stage the actual protocol Original for its receiving scope");
-    source_action(resident, |resident, _| {
-        resident.publish_source_originals(staged)
-    })
-    .expect("publish the issued protocol selection before World capture");
+    let source = resident.public_source.clone();
+    let completed = crate::session::world_cell_test_support::prepare_source_world_for(
+        &mut resident.resident,
+        recipe,
+        &source,
+        staged,
+    );
+    assert!(matches!(
+        resident
+            .commit_published_source_world(completed, &crate::session::PublicationDecision::new())
+            .unwrap(),
+        PublicManifestCommit::Ephemeral | PublicManifestCommit::Durable
+    ));
     assert!(resident
         .state
         .lib()
@@ -6203,7 +6213,12 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         ..resident.public_context()
     };
     resident.set_run_context(public_context).unwrap();
-    publish_protocol_original(&mut resident, public, protocol_original.selection.clone());
+    publish_protocol_original(
+        &mut resident,
+        &recipe,
+        public,
+        protocol_original.selection.clone(),
+    );
     assert!(matches!(
         resident
             .initialize_durable_public_scope(durable.clone(), public)
