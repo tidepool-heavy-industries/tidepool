@@ -6,6 +6,8 @@ module Tidepool.PreparedJson
   , jsonAuthorityLayout, jsonValueLayoutForType
   ) where
 
+import Control.Monad (void)
+import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.List (find)
@@ -17,7 +19,7 @@ import GHC.Core.TyCo.Rep (Scaled(..), Type)
 import GHC.Core.TyCon (tyConDataCons)
 import GHC.Core.Type (splitFunTys, splitTyConApp_maybe)
 import GHC.Core.TyCon qualified
-import GHC.Driver.Env (HscEnv, hsc_HPT)
+import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_home_unit)
 import GHC.Driver.Env.Types (hsc_unit_env)
 import GHC.Types.Id (Id, idType, isDeadEndId)
 import GHC.Types.Name (isExternalName, nameModule_maybe, nameOccName)
@@ -28,15 +30,19 @@ import GHC.Unit.Finder (FindResult(..), findImportedModule)
 import GHC.Unit.Module (Module, mkModuleName, moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Env (ue_units)
 import GHC.Unit.Info (PackageName(..))
+import GHC.Unit.Home (homeUnitAsUnit)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Unit.State (lookupPackageName)
-import GHC.Unit.Types (Unit)
+import GHC.Unit.Types (Unit, unitString)
 import GHC.Types.TypeEnv (typeEnvTyCons)
 import GHC.Data.FastString (fsLit)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import Tidepool.ExecutionSchema (JsonLayout(..))
-import Tidepool.ExactScope (CanonicalInterfaceAdmission, resolveShippedHomeModule)
+import Tidepool.ExactScope
+  ( CanonicalInterfaceAdmission, ShippedHomeModuleRefusal, resolveShippedHomeModuleWithEvidence )
+import Tidepool.ExtractUtil (trySynchronous)
+import Tidepool.Logging (LogValue(..), LogField, readLogger, logTrace)
 import Language.Haskell.TH.Syntax (addDependentFile, lift, loc_filename, location, runIO)
 import System.FilePath (takeDirectory, (</>))
 
@@ -70,35 +76,94 @@ resolveJsonAuthority env = resolveJsonAuthorityWithCanonicalInterfaces env Map.e
 resolveJsonAuthorityWithCanonicalInterfaces :: HscEnv
   -> Map.Map (String,String) CanonicalInterfaceAdmission -> IO (Maybe JsonAuthority)
 resolveJsonAuthorityWithCanonicalInterfaces env admitted = do
-  valueOwner <- resolveShippedHomeModule env admitted "Tidepool.Aeson.Value" shippedValueSource
-  scientificOwner <- resolveShippedHomeModule env admitted "Tidepool.Aeson.Scientific" shippedScientificSource
-  textOwner <- installed "text" "Data.Text.Internal"
-  mapOwner <- installed "containers" "Data.Map.Internal"
-  primitiveOwner <- installed "ghc-prim" "GHC.Types"
-  integerOwner <- installed "ghc-bignum" "GHC.Num.Integer"
-  eitherOwner <- installed "ghc-internal" "GHC.Internal.Data.Either"
-  pure $ do
-    owner <- valueOwner
-    scientific <- scientificOwner
-    text <- textOwner
-    map_ <- mapOwner
-    primitive <- primitiveOwner
-    integer <- integerOwner
-    either_ <- eitherOwner
-    hmi <- lookupHpt (hsc_HPT env) (moduleName owner)
-    tyCon <- find (exact (Just (moduleUnit owner)) "Tidepool.Aeson.Value" "Value")
-      (typeEnvTyCons (md_types (hm_details hmi)))
-    layout <- jsonValueLayoutForTyCon scientific text map_ primitive integer tyCon
-    Just (JsonAuthority owner (moduleUnit text) either_ layout)
+  valueOwner <- resolveShippedHomeModuleWithEvidence env admitted "Tidepool.Aeson.Value" shippedValueSource
+  scientificOwner <- resolveShippedHomeModuleWithEvidence env admitted "Tidepool.Aeson.Scientific" shippedScientificSource
+  textOwner <- installed JsonText
+  mapOwner <- installed JsonMap
+  primitiveOwner <- installed JsonPrimitive
+  integerOwner <- installed JsonInteger
+  eitherOwner <- installed JsonEither
+  let resolved = do
+        (owner,_) <- first JsonValueSourceRefused valueOwner
+        (scientific,_) <- first JsonScientificSourceRefused scientificOwner
+        text <- textOwner
+        map_ <- mapOwner
+        primitive <- primitiveOwner
+        integer <- integerOwner
+        either_ <- eitherOwner
+        hmi <- maybe (Left (JsonValueHomeMissing owner)) Right
+          (lookupHpt (hsc_HPT env) (moduleName owner))
+        tyCon <- maybe (Left (JsonValueTypeMissing owner)) Right
+          (find (exact (Just (moduleUnit owner)) "Tidepool.Aeson.Value" "Value")
+            (typeEnvTyCons (md_types (hm_details hmi))))
+        layout <- maybe (Left (JsonValueLayoutMismatch owner)) Right
+          (jsonValueLayoutForTyCon scientific text map_ primitive integer tyCon)
+        pure (JsonAuthority owner (moduleUnit text) either_ layout)
+  -- Observation cannot grant authority or replace the resolver's result.
+  -- The shared logger bounds fields and ignores synchronous sink failures.
+  void $ trySynchronous $ do
+    logger <- readLogger "tidepool.compiler.json"
+    logTrace logger "json.authority.resolve"
+      (("home_unit",LogText (unitString (homeUnitAsUnit (hsc_home_unit env)))) : jsonResolutionFields resolved)
+  pure (either (const Nothing) Just resolved)
  where
-  installed package name = case lookupPackageName
-      (ue_units (hsc_unit_env env)) (PackageName (fsLit package)) of
-    Nothing -> pure Nothing
-    Just unit -> do
-      found <- findImportedModule env (mkModuleName name) (OtherPkg unit)
-      pure $ case found of
-        Found _ owner -> Just owner
-        _ -> Nothing
+  installed dependency =
+    let (package,name) = jsonDependencyModule dependency
+    in case lookupPackageName
+        (ue_units (hsc_unit_env env)) (PackageName (fsLit package)) of
+      Nothing -> pure (Left (JsonDependencyPackageMissing dependency))
+      Just unit -> do
+        found <- findImportedModule env (mkModuleName name) (OtherPkg unit)
+        pure $ case found of
+          Found _ owner -> Right owner
+          FoundMultiple _ -> Left (JsonDependencyModuleMissing dependency JsonModuleAmbiguous)
+          NoPackage _ -> Left (JsonDependencyModuleMissing dependency JsonModulePackageUnavailable)
+          NotFound {} -> Left (JsonDependencyModuleMissing dependency JsonModuleNotFound)
+
+data JsonDependency = JsonText | JsonMap | JsonPrimitive | JsonInteger | JsonEither
+  deriving (Show)
+
+data JsonModuleFailure = JsonModuleAmbiguous | JsonModulePackageUnavailable | JsonModuleNotFound
+  deriving (Show)
+
+data JsonAuthorityRefusal
+  = JsonValueSourceRefused ShippedHomeModuleRefusal
+  | JsonScientificSourceRefused ShippedHomeModuleRefusal
+  | JsonDependencyPackageMissing JsonDependency
+  | JsonDependencyModuleMissing JsonDependency JsonModuleFailure
+  | JsonValueHomeMissing Module
+  | JsonValueTypeMissing Module
+  | JsonValueLayoutMismatch Module
+
+jsonDependencyModule :: JsonDependency -> (String,String)
+jsonDependencyModule dependency = case dependency of
+  JsonText -> ("text","Data.Text.Internal")
+  JsonMap -> ("containers","Data.Map.Internal")
+  JsonPrimitive -> ("ghc-prim","GHC.Types")
+  JsonInteger -> ("ghc-bignum","GHC.Num.Integer")
+  JsonEither -> ("ghc-internal","GHC.Internal.Data.Either")
+
+jsonResolutionFields :: Either JsonAuthorityRefusal JsonAuthority -> [LogField]
+jsonResolutionFields result = case result of
+  Right authority -> [("outcome",LogText "resolved"),("owner",LogText (show authority))]
+  Left refusal -> ("outcome",LogText "unavailable") : case refusal of
+    JsonValueSourceRefused failure ->
+      reason "value_source_refused" [("detail",LogText (show failure))]
+    JsonScientificSourceRefused failure ->
+      reason "scientific_source_refused" [("detail",LogText (show failure))]
+    JsonDependencyPackageMissing dependency ->
+      reason "dependency_package_missing" (dependencyFields dependency)
+    JsonDependencyModuleMissing dependency failure ->
+      reason "dependency_module_missing"
+        (("lookup",LogText (show failure)) : dependencyFields dependency)
+    JsonValueHomeMissing owner -> reason "value_home_missing" (ownerFields owner)
+    JsonValueTypeMissing owner -> reason "value_type_missing" (ownerFields owner)
+    JsonValueLayoutMismatch owner -> reason "value_layout_mismatch" (ownerFields owner)
+ where
+  reason label fields = ("reason",LogText label) : fields
+  ownerFields owner = [("owner",LogText (showSDocUnsafe (ppr owner)))]
+  dependencyFields dependency = let (package,name) = jsonDependencyModule dependency
+    in [("package",LogText package),("module",LogText name)]
 
 data JsonSpec = DecodeJson DataCon DataCon DataCon
   | EncodeJson DataCon
