@@ -712,18 +712,34 @@ impl PreparedValueSourceSupport {
         context: Arc<ExactDeclarationContext>,
         support: &[ExactLexicalNode],
     ) -> Result<Self, CompileError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "exact.value_source_support.prepare",
+            "compose_lexical",
+        );
         let imports = compose_lexical_nodes(
             context
                 .source_scope()
                 .rows()
                 .iter()
                 .chain(support)
+                .inspect(|_| {
+                    crate::host_work::record_host_work(
+                        crate::host_work::HostWorkCounter::ValueSupportLexicalRow,
+                        1,
+                    )
+                })
                 .filter(|node| !node.owner.module.starts_with("Tidepool.Session.")),
         )?
         .into_iter()
         .map(|node| (node.owner, node.imports))
         .collect();
+        timing.advance("retained_implementations");
         let implementations = context.artifact_view().retained_source_implementations();
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::RetainedSourceImplementation,
+            implementations.len() as u64,
+        );
+        timing.finish(true);
         Ok(Self {
             context,
             imports,

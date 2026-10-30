@@ -95,7 +95,28 @@ pub use crate::host_work::{
 pub struct InvocationTiming {
     current: Option<InvocationInterval>,
     summary: Option<InvocationSummary>,
+    observation: Option<std::sync::Arc<HostWorkObservation>>,
+    _work_scope: Option<crate::host_work::HostWorkScope>,
     _same_thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InvocationOutcome {
+    Complete,
+    Error,
+    EarlyExit,
+    Panic,
+}
+
+impl InvocationOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Error => "error",
+            Self::EarlyExit => "early_exit",
+            Self::Panic => "panic",
+        }
+    }
 }
 
 struct InvocationSummary {
@@ -123,8 +144,9 @@ impl InvocationTiming {
 
     #[doc(hidden)]
     pub fn start_scoped(sequence: &'static str, phase: &'static str) -> Self {
-        let current = tracing::enabled!(target: "exomonad_harness::timing", tracing::Level::DEBUG)
-            .then(|| InvocationInterval::start(sequence, phase));
+        let current = (tracing::enabled!(target: "exomonad_harness::timing", tracing::Level::DEBUG)
+            || crate::host_work::has_observer())
+        .then(|| InvocationInterval::start(sequence, phase));
         let summary = current.as_ref().map(|interval| InvocationSummary {
             sequence,
             wall: interval.wall,
@@ -137,19 +159,35 @@ impl InvocationTiming {
         Self {
             current,
             summary,
+            observation: None,
+            _work_scope: None,
             _same_thread: std::marker::PhantomData,
         }
     }
 
+    /// Default coarse synchronous scope. Its counters and nested phase totals
+    /// are inclusive; nested sequences must never be added to their parent.
+    pub fn start_summary(sequence: &'static str, phase: &'static str) -> Self {
+        if !tracing::enabled!(target: "exomonad_harness::timing", tracing::Level::INFO) {
+            return Self::start_scoped(sequence, phase);
+        }
+        let observation = HostWorkObservation::new();
+        let scope = observation.enter();
+        let mut timing = Self::start_scoped(sequence, phase);
+        timing.observation = Some(observation);
+        timing._work_scope = Some(scope);
+        timing
+    }
+
     pub fn advance(&mut self, phase: &'static str) {
-        self.transition(phase, "complete");
+        self.transition(phase, InvocationOutcome::Complete);
     }
 
     pub(crate) fn retry(&mut self, phase: &'static str) {
-        self.transition(phase, "error");
+        self.transition(phase, InvocationOutcome::Error);
     }
 
-    fn transition(&mut self, phase: &'static str, outcome: &'static str) {
+    fn transition(&mut self, phase: &'static str, outcome: InvocationOutcome) {
         if let Some(interval) = self.current.take() {
             let sequence = interval.sequence;
             self.record(interval.emit(outcome));
@@ -168,7 +206,7 @@ impl InvocationTiming {
         }
     }
 
-    fn close(&mut self, outcome: &'static str) {
+    fn close(&mut self, outcome: InvocationOutcome) {
         if let Some(interval) = self.current.take() {
             self.record(interval.emit(outcome));
         }
@@ -183,8 +221,24 @@ impl InvocationTiming {
                 .thread_cpu_ns
                 .zip(observed_clock_ns(libc::CLOCK_THREAD_CPUTIME_ID))
                 .and_then(|(start, end)| end.checked_sub(start));
+            if let Some(observation) = &self.observation {
+                let (phases_json, work_json) = observation.summary_json();
+                tracing::info!(target: "exomonad_harness::timing",
+                    timing_kind = "invocation_summary", schema = 2_u64,
+                    sequence = summary.sequence, outcome = outcome.as_str(),
+                    clock_domain = "CLOCK_MONOTONIC", inclusive = true,
+                    coverage = "sequential_phase_intervals", aggregate_coverage = "inclusive_nested_intervals",
+                    start_ns = summary.monotonic_ns, end_ns, wall_ns,
+                    phase_count = summary.phase_count, phase_wall_ns = summary.phase_wall_ns,
+                    unaccounted_wall_ns = wall_ns.checked_sub(summary.phase_wall_ns),
+                    cpu_scope = "current_thread", thread_cpu_ns,
+                    phase_thread_cpu_ns = summary.phase_thread_cpu_ns,
+                    unaccounted_thread_cpu_ns = thread_cpu_ns.zip(summary.phase_thread_cpu_ns)
+                        .and_then(|(total, phases)| total.checked_sub(phases)),
+                    phases_json, work_json, "cell timing summary");
+            }
             tracing::debug!(target: "exomonad_harness::timing",
-                schema = 1, sequence = summary.sequence, outcome,
+                schema = 1, sequence = summary.sequence, outcome = outcome.as_str(),
                 clock_domain = "CLOCK_MONOTONIC", inclusive = true,
                 coverage = "sequential_phase_intervals",
                 start_ns = summary.monotonic_ns, end_ns, wall_ns,
@@ -200,16 +254,20 @@ impl InvocationTiming {
     }
 
     pub fn finish(mut self, success: bool) {
-        self.close(if success { "complete" } else { "error" });
+        self.close(if success {
+            InvocationOutcome::Complete
+        } else {
+            InvocationOutcome::Error
+        });
     }
 }
 
 impl Drop for InvocationTiming {
     fn drop(&mut self) {
         self.close(if std::thread::panicking() {
-            "panic"
+            InvocationOutcome::Panic
         } else {
-            "early_exit"
+            InvocationOutcome::EarlyExit
         });
     }
 }
@@ -225,7 +283,7 @@ impl InvocationInterval {
         }
     }
 
-    fn emit(self, outcome: &'static str) -> (u64, Option<u64>) {
+    fn emit(self, outcome: InvocationOutcome) -> (u64, Option<u64>) {
         let end_ns = observed_clock_ns(libc::CLOCK_MONOTONIC);
         let wall_ns = self
             .monotonic_ns
@@ -236,8 +294,9 @@ impl InvocationInterval {
             .thread_cpu_ns
             .zip(observed_clock_ns(libc::CLOCK_THREAD_CPUTIME_ID))
             .and_then(|(start, end)| end.checked_sub(start));
+        crate::host_work::record_phase(self.sequence, self.phase, outcome, wall_ns, thread_cpu_ns);
         tracing::debug!(target: "exomonad_harness::timing",
-            schema = 1, sequence = self.sequence, phase = self.phase, outcome,
+            schema = 1, sequence = self.sequence, phase = self.phase, outcome = outcome.as_str(),
             clock_domain = "CLOCK_MONOTONIC", inclusive = true,
             sequential_within_sequence = true,
             sequential_within_invocation = self.sequence == "compile.invocation",
@@ -803,10 +862,10 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         type Rows = Arc<Mutex<Vec<BTreeMap<String, String>>>>;
-        struct Capture(Rows);
+        struct Capture(Rows, tracing::Level);
         impl tracing::Subscriber for Capture {
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.level() <= &self.1
             }
             fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
                 tracing::span::Id::from_u64(1)
@@ -833,27 +892,30 @@ mod tests {
         }
 
         let rows = Rows::default();
-        tracing::subscriber::with_default(Capture(Arc::clone(&rows)), || {
-            let mut success = InvocationTiming::start("prepare");
-            success.advance("execute");
-            success.finish(true);
-            let refused = || -> Result<(), ()> {
-                let _interval = InvocationTiming::start("refusal");
-                Err(())?;
-                Ok(())
-            };
-            assert!(refused().is_err());
-            assert!(std::panic::catch_unwind(|| {
-                let _interval = InvocationTiming::start("unwind");
-                panic!("diagnostic unwind control");
-            })
-            .is_err());
-            let mut retry = InvocationTiming::start("first_attempt");
-            retry.retry("second_attempt");
-            retry.finish(true);
-            let scoped = InvocationTiming::start_scoped("cell_program.admit", "diagnostics");
-            scoped.finish(true);
-        });
+        tracing::subscriber::with_default(
+            Capture(Arc::clone(&rows), tracing::Level::DEBUG),
+            || {
+                let mut success = InvocationTiming::start("prepare");
+                success.advance("execute");
+                success.finish(true);
+                let refused = || -> Result<(), ()> {
+                    let _interval = InvocationTiming::start("refusal");
+                    Err(())?;
+                    Ok(())
+                };
+                assert!(refused().is_err());
+                assert!(std::panic::catch_unwind(|| {
+                    let _interval = InvocationTiming::start("unwind");
+                    panic!("diagnostic unwind control");
+                })
+                .is_err());
+                let mut retry = InvocationTiming::start("first_attempt");
+                retry.retry("second_attempt");
+                retry.finish(true);
+                let scoped = InvocationTiming::start_scoped("cell_program.admit", "diagnostics");
+                scoped.finish(true);
+            },
+        );
         let rows = rows.lock().unwrap();
         let outcomes: Vec<_> = rows
             .iter()
@@ -908,6 +970,80 @@ mod tests {
                 ("2", "\"complete\""),
                 ("1", "\"complete\"")
             ]
+        );
+        drop(rows);
+        let summaries = Rows::default();
+        tracing::subscriber::with_default(
+            Capture(Arc::clone(&summaries), tracing::Level::INFO),
+            || {
+                let mut timing = InvocationTiming::start_summary("cell.prepare", "admit");
+                for _ in 0..3 {
+                    let nested = InvocationTiming::start_scoped("products.item", "decode");
+                    record_host_work(HostWorkCounter::PreparedInputByte, 17);
+                    nested.finish(true);
+                }
+                timing.advance("publish");
+                timing.finish(true);
+                InvocationTiming::start_summary("cell.seal", "refuse").finish(false);
+                {
+                    let _early = InvocationTiming::start_summary("cell.prepare", "early");
+                }
+                assert!(std::panic::catch_unwind(|| {
+                    let _panic = InvocationTiming::start_summary("cell.seal", "unwind");
+                    panic!("summary unwind control");
+                })
+                .is_err());
+                record_host_work(HostWorkCounter::PreparedInputByte, 999);
+                InvocationTiming::start_summary("cell.prepare", "fresh").finish(true);
+            },
+        );
+        let summaries = summaries.lock().unwrap();
+        assert_eq!(
+            summaries.len(),
+            5,
+            "INFO emits summaries without fine events"
+        );
+        let outcomes: Vec<_> = summaries
+            .iter()
+            .map(|row| row["outcome"].as_str())
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                "\"complete\"",
+                "\"error\"",
+                "\"early_exit\"",
+                "\"panic\"",
+                "\"complete\""
+            ]
+        );
+        for row in summaries.iter() {
+            assert_eq!(row["schema"], "2");
+            assert_eq!(row["timing_kind"], "\"invocation_summary\"");
+            let total: u64 = row["wall_ns"].parse().unwrap();
+            let phases: u64 = row["phase_wall_ns"].parse().unwrap();
+            let unaccounted: u64 = row["unaccounted_wall_ns"].parse().unwrap();
+            assert_eq!(phases + unaccounted, total);
+        }
+        let decode_json = |row: &BTreeMap<String, String>, key: &str| -> serde_json::Value {
+            serde_json::from_str(&serde_json::from_str::<String>(&row[key]).unwrap()).unwrap()
+        };
+        let phases = decode_json(&summaries[0], "phases_json");
+        let nested = phases
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|phase| phase["sequence"] == "products.item")
+            .unwrap();
+        assert_eq!(nested["count"], 3);
+        assert_eq!(nested["complete"], 3);
+        assert_eq!(
+            decode_json(&summaries[0], "work_json")["PreparedInputByte"],
+            51
+        );
+        assert_eq!(
+            decode_json(&summaries[4], "work_json")["PreparedInputByte"],
+            0
         );
         tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
             let disabled = InvocationTiming::start_scoped("disabled", "unobserved");

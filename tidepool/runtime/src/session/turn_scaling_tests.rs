@@ -10,7 +10,7 @@ use crate::session::{
 };
 use parking_lot::Mutex as CaptureMutex;
 use sha2::Digest;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 use tidepool_codegen::{prepared_program::ImageRegistry, scope::ScopeId};
 use tidepool_repr::SessionId;
@@ -182,6 +182,10 @@ enum HostTimingMeasurement {
         node: String,
         round: String,
     },
+    InvocationSummary {
+        #[serde(flatten)]
+        summary: InvocationSummaryMeasurement,
+    },
     CompilerPhase {
         phase: String,
         elapsed_ms: u64,
@@ -190,8 +194,108 @@ enum HostTimingMeasurement {
     },
 }
 
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InvocationOutcome {
+    Complete,
+    Error,
+    EarlyExit,
+    Panic,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum CellTimingSequence {
+    #[serde(rename = "cell.prepare")]
+    Prepare,
+    #[serde(rename = "cell.seal")]
+    Seal,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct InvocationSummaryMeasurement {
+    sequence: CellTimingSequence,
+    outcome: InvocationOutcome,
+    clock_domain: String,
+    inclusive: bool,
+    start_ns: Option<u64>,
+    end_ns: Option<u64>,
+    wall_ns: u64,
+    phase_count: u64,
+    phase_wall_ns: u64,
+    unaccounted_wall_ns: Option<u64>,
+    cpu_scope: String,
+    thread_cpu_ns: Option<u64>,
+    phase_thread_cpu_ns: Option<u64>,
+    unaccounted_thread_cpu_ns: Option<u64>,
+    phases: Vec<InvocationPhaseMeasurement>,
+    work: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvocationPhaseMeasurement {
+    sequence: String,
+    phase: String,
+    count: u64,
+    wall_ns: u64,
+    thread_cpu_ns: Option<u64>,
+    complete: u64,
+    error: u64,
+    early_exit: u64,
+    panic: u64,
+}
+
+impl HostTimingFields {
+    fn invocation_summary(&mut self) -> Option<InvocationSummaryMeasurement> {
+        if self.summary.remove("schema")? != serde_json::json!(2) {
+            return None;
+        }
+        let phases: Vec<InvocationPhaseMeasurement> =
+            serde_json::from_str(self.summary.remove("phases_json")?.as_str()?).ok()?;
+        if phases.len() > 256
+            || phases.iter().any(|phase| {
+                phase.sequence.len() > MAX_HOST_TIMING_LABEL_BYTES
+                    || phase.phase.len() > MAX_HOST_TIMING_LABEL_BYTES
+                    || phase
+                        .complete
+                        .checked_add(phase.error)
+                        .and_then(|n| n.checked_add(phase.early_exit))
+                        .and_then(|n| n.checked_add(phase.panic))
+                        != Some(phase.count)
+            })
+        {
+            return None;
+        }
+        let work: BTreeMap<String, u64> =
+            serde_json::from_str(self.summary.remove("work_json")?.as_str()?).ok()?;
+        let known = tidepool_toolchain::timing::HostWorkCounter::ALL
+            .into_iter()
+            .map(|counter| format!("{counter:?}"))
+            .collect::<BTreeSet<_>>();
+        if work.len() != known.len() || work.keys().any(|name| !known.contains(name)) {
+            return None;
+        }
+        self.summary
+            .insert("phases".into(), serde_json::to_value(phases).ok()?);
+        self.summary
+            .insert("work".into(), serde_json::to_value(work).ok()?);
+        let summary: InvocationSummaryMeasurement =
+            serde_json::from_value(serde_json::Value::Object(std::mem::take(&mut self.summary)))
+                .ok()?;
+        if summary.clock_domain != "CLOCK_MONOTONIC"
+            || summary.cpu_scope != "current_thread"
+            || !summary.inclusive
+        {
+            return None;
+        }
+        Some(summary)
+    }
+}
+
 #[derive(Default)]
 struct HostTimingFields {
+    timing_kind: Option<String>,
+    summary: serde_json::Map<String, serde_json::Value>,
     stage: Option<String>,
     phase: Option<String>,
     node: Option<String>,
@@ -204,15 +308,37 @@ struct HostTimingFields {
     accepted: Option<bool>,
     success: Option<bool>,
     phase_present: bool,
+    stage_present: bool,
+    timing_kind_present: bool,
     unreadable_field: bool,
 }
 
 impl HostTimingFields {
     fn reject_type(&mut self, field: &tracing::field::Field) {
         self.phase_present |= field.name() == "phase";
+        self.stage_present |= field.name() == "stage";
+        self.timing_kind_present |= field.name() == "timing_kind";
         self.unreadable_field |= matches!(
             field.name(),
-            "stage"
+            "timing_kind"
+                | "schema"
+                | "sequence"
+                | "outcome"
+                | "clock_domain"
+                | "inclusive"
+                | "start_ns"
+                | "end_ns"
+                | "wall_ns"
+                | "phase_count"
+                | "phase_wall_ns"
+                | "unaccounted_wall_ns"
+                | "cpu_scope"
+                | "thread_cpu_ns"
+                | "phase_thread_cpu_ns"
+                | "unaccounted_thread_cpu_ns"
+                | "phases_json"
+                | "work_json"
+                | "stage"
                 | "phase"
                 | "node"
                 | "round"
@@ -230,7 +356,26 @@ impl HostTimingFields {
 impl tracing::field::Visit for HostTimingFields {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         self.phase_present |= field.name() == "phase";
+        self.stage_present |= field.name() == "stage";
+        self.timing_kind_present |= field.name() == "timing_kind";
+        if matches!(
+            field.name(),
+            "phases_json" | "work_json" | "sequence" | "outcome" | "clock_domain" | "cpu_scope"
+        ) {
+            let bound = if matches!(field.name(), "phases_json" | "work_json") {
+                256 * 1024
+            } else {
+                MAX_HOST_TIMING_LABEL_BYTES
+            };
+            if value.len() > bound {
+                self.unreadable_field = true;
+            } else {
+                self.summary.insert(field.name().into(), value.into());
+            }
+            return;
+        }
         let slot = match field.name() {
+            "timing_kind" => &mut self.timing_kind,
             "stage" => &mut self.stage,
             "phase" => &mut self.phase,
             "node" => &mut self.node,
@@ -246,6 +391,18 @@ impl tracing::field::Visit for HostTimingFields {
 
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
         match field.name() {
+            "schema"
+            | "start_ns"
+            | "end_ns"
+            | "wall_ns"
+            | "phase_count"
+            | "phase_wall_ns"
+            | "unaccounted_wall_ns"
+            | "thread_cpu_ns"
+            | "phase_thread_cpu_ns"
+            | "unaccounted_thread_cpu_ns" => {
+                self.summary.insert(field.name().into(), value.into());
+            }
             "ms" => self.ms = Some(value),
             "elapsed_ms" => self.elapsed_ms = Some(value),
             "bytes" => self.bytes = Some(value),
@@ -256,6 +413,9 @@ impl tracing::field::Visit for HostTimingFields {
 
     fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
         match field.name() {
+            "inclusive" => {
+                self.summary.insert(field.name().into(), value.into());
+            }
             "owners_known" => self.owners_known = Some(value),
             "accepted" => self.accepted = Some(value),
             "success" => self.success = Some(value),
@@ -295,6 +455,9 @@ impl CellRequestObserver {
         let mut fields = HostTimingFields::default();
         event.record(&mut fields);
         let toolchain_stage = event.metadata().target() == "exomonad_harness::timing";
+        if toolchain_stage && !fields.stage_present && !fields.timing_kind_present {
+            return true;
+        }
         if !toolchain_stage && !fields.phase_present {
             return false;
         }
@@ -308,26 +471,34 @@ impl CellRequestObserver {
             if fields.unreadable_field {
                 return None;
             }
-            Some(if toolchain_stage {
-                HostTimingMeasurement::ToolchainStage {
-                    stage: fields.stage?,
-                    elapsed_ms: fields.ms?,
-                    payload_bytes: fields.bytes?,
-                    owners: match fields.owners_known? {
-                        true => Some(fields.owners?),
-                        false => None,
-                    },
-                    node: fields.node?,
-                    round: fields.round?,
-                }
-            } else {
-                HostTimingMeasurement::CompilerPhase {
-                    phase: fields.phase?,
-                    elapsed_ms: fields.elapsed_ms?,
-                    accepted: fields.accepted,
-                    success: fields.success,
-                }
-            })
+            Some(
+                if toolchain_stage && fields.timing_kind.as_deref() == Some("invocation_summary") {
+                    HostTimingMeasurement::InvocationSummary {
+                        summary: fields.invocation_summary()?,
+                    }
+                } else if toolchain_stage && fields.stage.is_some() {
+                    HostTimingMeasurement::ToolchainStage {
+                        stage: fields.stage?,
+                        elapsed_ms: fields.ms?,
+                        payload_bytes: fields.bytes?,
+                        owners: match fields.owners_known? {
+                            true => Some(fields.owners?),
+                            false => None,
+                        },
+                        node: fields.node?,
+                        round: fields.round?,
+                    }
+                } else if !toolchain_stage {
+                    HostTimingMeasurement::CompilerPhase {
+                        phase: fields.phase?,
+                        elapsed_ms: fields.elapsed_ms?,
+                        accepted: fields.accepted,
+                        success: fields.success,
+                    }
+                } else {
+                    return None;
+                },
+            )
         })();
         if active.host_timings.len() == MAX_HOST_TIMINGS_PER_CELL || measurement.is_none() {
             active.dropped_host_timings = active.dropped_host_timings.saturating_add(1);
@@ -650,6 +821,97 @@ mod cell_request_observer_tests {
                 assert!(next.host_timings.is_empty());
             },
         );
+    }
+
+    #[test]
+    fn cell_capture_decodes_info_invocation_summaries_and_refuses_unknown_schema() {
+        let observer = CellRequestObserver::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry()
+                .with(observer.clone())
+                .with(tracing_subscriber::filter::LevelFilter::INFO),
+            || {
+                let cell = active(&observer, "summaries");
+                let timing = tidepool_toolchain::timing::InvocationTiming::start_summary(
+                    "cell.prepare",
+                    "admit",
+                );
+                tidepool_toolchain::timing::record_host_work(
+                    tidepool_toolchain::timing::HostWorkCounter::CellItemVisit,
+                    3,
+                );
+                timing.finish(true);
+                identified(1, 1);
+                tidepool_toolchain::timing::InvocationTiming::start_summary("cell.seal", "refuse")
+                    .finish(false);
+                tracing::info!(target: "exomonad_harness::timing", timing_kind = "invocation_summary", schema = 99_u64, "unknown summary");
+                tracing::info!(target: "exomonad_harness::timing", timing_kind = "invocation_summary", schema = 2_u64, sequence = "cell.prepare", outcome = "complete", phases_json = "[]", work_json = "{}", "incomplete summary");
+                let captured = cell.finish();
+                assert_eq!(captured.host_timings.len(), 2);
+                assert_eq!(captured.dropped_host_timings, 2);
+                assert_eq!(captured.host_timings[0].identified_request_count, 0);
+                assert_eq!(captured.host_timings[1].identified_request_count, 1);
+                let HostTimingMeasurement::InvocationSummary { summary } =
+                    &captured.host_timings[0].measurement
+                else {
+                    panic!("typed summary")
+                };
+                assert_eq!(summary.sequence, CellTimingSequence::Prepare);
+                assert_eq!(summary.outcome, InvocationOutcome::Complete);
+                assert_eq!(summary.work["CellItemVisit"], 3);
+                assert_eq!(summary.phases.len(), 1);
+                assert_eq!(summary.phases[0].count, 1);
+                let HostTimingMeasurement::InvocationSummary { summary } =
+                    &captured.host_timings[1].measurement
+                else {
+                    panic!("typed refusal summary")
+                };
+                assert_eq!(summary.sequence, CellTimingSequence::Seal);
+                assert_eq!(summary.outcome, InvocationOutcome::Error);
+                assert_eq!(summary.work["CellItemVisit"], 0);
+            },
+        );
+    }
+
+    #[test]
+    fn invocation_summary_decoder_preserves_missing_clocks_and_refuses_unknown_work() {
+        let work = tidepool_toolchain::timing::HostWorkCounter::ALL
+            .into_iter()
+            .map(|counter| (format!("{counter:?}"), 0_u64))
+            .collect::<BTreeMap<_, _>>();
+        let fields = || HostTimingFields {
+            summary: serde_json::json!({
+                "schema": 2, "sequence": "cell.prepare", "outcome": "early_exit",
+                "clock_domain": "CLOCK_MONOTONIC", "inclusive": true,
+                "wall_ns": 7, "phase_count": 0, "phase_wall_ns": 0,
+                "unaccounted_wall_ns": 7, "cpu_scope": "current_thread",
+                "phases_json": "[]", "work_json": serde_json::to_string(&work).unwrap(),
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            ..Default::default()
+        };
+        let summary = fields().invocation_summary().unwrap();
+        assert_eq!(summary.start_ns, None);
+        assert_eq!(summary.end_ns, None);
+        assert_eq!(summary.thread_cpu_ns, None);
+        assert_eq!(summary.phase_thread_cpu_ns, None);
+        assert_eq!(summary.unaccounted_thread_cpu_ns, None);
+        assert_eq!(summary.wall_ns, 7);
+        let mut unknown = fields();
+        let mut unknown_work = work.clone();
+        unknown_work.insert("UnissuedCounter".into(), 0);
+        unknown.summary.insert(
+            "work_json".into(),
+            serde_json::to_string(&unknown_work).unwrap().into(),
+        );
+        assert!(unknown.invocation_summary().is_none());
+        let mut malformed = fields();
+        malformed
+            .summary
+            .insert("phases_json".into(), "[{\"sequence\":\"nested\"}]".into());
+        assert!(malformed.invocation_summary().is_none());
     }
 
     #[test]

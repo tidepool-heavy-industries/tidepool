@@ -4640,6 +4640,10 @@ impl RuntimeCellAdmission {
                 }
                 _ => return Err(SessionError::StaleStagedDeclaration),
             };
+            tidepool_toolchain::timing::record_host_work(
+                tidepool_toolchain::timing::HostWorkCounter::DeclarationProjection,
+                1,
+            );
             let _join = tracing::debug_span!(target: "exomonad_harness::timing",
                 "cell_program.authenticated_declaration_join", inclusive = true,
                 item_ordinal = index, generation = generation.0,

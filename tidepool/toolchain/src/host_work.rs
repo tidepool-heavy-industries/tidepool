@@ -63,9 +63,20 @@ pub enum HostWorkCounter {
     InputFdExport,
     ColdSourceFile,
     ColdSourceByte,
+    CellItemVisit,
+    PreparedInputByte,
+    DeclarationProjection,
+    ValueSupportLexicalRow,
+    RetainedSourceImplementation,
+    CompletedPrefixVisit,
+    CompletedBinderVisit,
+    CellStageVisit,
+    ValueCapture,
+    /// Diagnostic budget: distinct phase aggregates omitted after 256 keys.
+    PhaseAggregateOverflow,
 }
 
-const HOST_WORK_COUNTERS: usize = HostWorkCounter::ColdSourceByte as usize + 1;
+const HOST_WORK_COUNTERS: usize = HostWorkCounter::PhaseAggregateOverflow as usize + 1;
 
 impl HostWorkCounter {
     pub const ALL: [Self; HOST_WORK_COUNTERS] = [
@@ -120,6 +131,16 @@ impl HostWorkCounter {
         Self::InputFdExport,
         Self::ColdSourceFile,
         Self::ColdSourceByte,
+        Self::CellItemVisit,
+        Self::PreparedInputByte,
+        Self::DeclarationProjection,
+        Self::ValueSupportLexicalRow,
+        Self::RetainedSourceImplementation,
+        Self::CompletedPrefixVisit,
+        Self::CompletedBinderVisit,
+        Self::CellStageVisit,
+        Self::ValueCapture,
+        Self::PhaseAggregateOverflow,
     ];
 }
 
@@ -135,12 +156,16 @@ thread_local! {
 #[derive(Debug)]
 pub struct HostWorkObservation {
     counts: [AtomicU64; HOST_WORK_COUNTERS],
+    phases: std::sync::Mutex<
+        std::collections::BTreeMap<(&'static str, &'static str), HostPhaseAggregate>,
+    >,
 }
 
 impl HostWorkObservation {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            phases: Default::default(),
         })
     }
 
@@ -148,18 +173,35 @@ impl HostWorkObservation {
         tracing::enabled!(target: "exomonad_harness::timing", tracing::Level::DEBUG).then(Self::new)
     }
 
-    pub fn scope<T>(self: &Arc<Self>, action: impl FnOnce() -> T) -> T {
-        struct Scope;
-        impl Drop for Scope {
-            fn drop(&mut self) {
-                HOST_WORK.with(|active| {
-                    active.borrow_mut().pop();
-                });
-            }
-        }
+    pub(crate) fn enter(self: &Arc<Self>) -> HostWorkScope {
         HOST_WORK.with(|active| active.borrow_mut().push(Arc::clone(self)));
-        let _scope = Scope;
+        HostWorkScope {
+            _same_thread: std::marker::PhantomData,
+        }
+    }
+
+    pub fn scope<T>(self: &Arc<Self>, action: impl FnOnce() -> T) -> T {
+        let _scope = self.enter();
         action()
+    }
+
+    pub(crate) fn summary_json(&self) -> (String, String) {
+        let phases: Vec<_> = self
+            .phases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let snapshot = self.snapshot();
+        let work: std::collections::BTreeMap<_, _> = HostWorkCounter::ALL
+            .into_iter()
+            .map(|counter| (format!("{counter:?}"), snapshot.get(counter)))
+            .collect();
+        (
+            serde_json::to_string(&phases).expect("primitive phase observations"),
+            serde_json::to_string(&work).expect("primitive work counters"),
+        )
     }
 
     pub fn snapshot(&self) -> HostWorkSnapshot {
@@ -167,6 +209,95 @@ impl HostWorkObservation {
             counts: std::array::from_fn(|index| self.counts[index].load(Ordering::Relaxed)),
         }
     }
+}
+
+pub(crate) struct HostWorkScope {
+    _same_thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for HostWorkScope {
+    fn drop(&mut self) {
+        HOST_WORK.with(|active| {
+            active.borrow_mut().pop();
+        });
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct HostPhaseAggregate {
+    sequence: &'static str,
+    phase: &'static str,
+    count: u64,
+    wall_ns: u64,
+    thread_cpu_ns: Option<u64>,
+    complete: u64,
+    error: u64,
+    early_exit: u64,
+    panic: u64,
+}
+
+pub(crate) fn has_observer() -> bool {
+    HOST_WORK.with(|active| !active.borrow().is_empty())
+}
+
+pub(crate) fn record_phase(
+    sequence: &'static str,
+    phase: &'static str,
+    outcome: crate::timing::InvocationOutcome,
+    wall_ns: u64,
+    thread_cpu_ns: Option<u64>,
+) {
+    HOST_WORK.with(|active| {
+        let active = active.borrow();
+        for (index, observer) in active.iter().enumerate() {
+            if active[..index]
+                .iter()
+                .any(|previous| Arc::ptr_eq(previous, observer))
+            {
+                continue;
+            }
+            let mut phases = observer.phases.lock().unwrap_or_else(|e| e.into_inner());
+            // This is an observability budget, independent of valid program size.
+            if phases.len() >= 256 && !phases.contains_key(&(sequence, phase)) {
+                observer.counts[HostWorkCounter::PhaseAggregateOverflow as usize]
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let entry = phases
+                .entry((sequence, phase))
+                .or_insert(HostPhaseAggregate {
+                    sequence,
+                    phase,
+                    count: 0,
+                    wall_ns: 0,
+                    thread_cpu_ns: Some(0),
+                    complete: 0,
+                    error: 0,
+                    early_exit: 0,
+                    panic: 0,
+                });
+            entry.count = entry.count.saturating_add(1);
+            entry.wall_ns = entry.wall_ns.saturating_add(wall_ns);
+            entry.thread_cpu_ns = entry
+                .thread_cpu_ns
+                .zip(thread_cpu_ns)
+                .and_then(|(total, value)| total.checked_add(value));
+            match outcome {
+                crate::timing::InvocationOutcome::Complete => {
+                    entry.complete = entry.complete.saturating_add(1)
+                }
+                crate::timing::InvocationOutcome::Error => {
+                    entry.error = entry.error.saturating_add(1)
+                }
+                crate::timing::InvocationOutcome::EarlyExit => {
+                    entry.early_exit = entry.early_exit.saturating_add(1)
+                }
+                crate::timing::InvocationOutcome::Panic => {
+                    entry.panic = entry.panic.saturating_add(1)
+                }
+            }
+        }
+    });
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -746,6 +746,8 @@ impl PreparedCellProgram {
             self, CellProgram, CellProgramItem, CellProgramObservations, CheckedItemKind,
             CheckedPlannedCellSlot,
         };
+        let mut timing =
+            timing::InvocationTiming::start_scoped("products.cell_program.seal", "prefix_setup");
         cancellation.checkpoint()?;
         let Self {
             checked: cell,
@@ -765,7 +767,13 @@ impl PreparedCellProgram {
             Some(cell.item(0)?.initial_prefix()?)
         };
         let mut items = Vec::with_capacity(cell.item_count());
+        timing.advance("items");
         for (index, prepared) in prepared.into_iter().enumerate() {
+            crate::host_work::record_host_work(crate::host_work::HostWorkCounter::CellItemVisit, 1);
+            let mut item_timing = timing::InvocationTiming::start_scoped(
+                "products.cell_program.seal.item",
+                "context",
+            );
             cancellation.checkpoint()?;
             let _item_span = tracing::debug_span!(target: "exomonad_harness::timing", "products.checked_item", index, inclusive = true).entered();
             let item = cell.item(index)?;
@@ -784,10 +792,12 @@ impl PreparedCellProgram {
                     native: None,
                     native_observations: None,
                 });
+                item_timing.finish(true);
                 continue;
             }
             let context = &item_context.context;
             let source_lexical = &item_context.source_lexical;
+            item_timing.advance("value_source_support");
             let value_support = crate::declaration_context::PreparedValueSourceSupport::new(
                 context.clone(),
                 source_lexical,
@@ -809,11 +819,14 @@ impl PreparedCellProgram {
                     ));
                 }
             };
+            item_timing.advance("value_selection");
+            let settled_values = completed.prepared_value_selection()?;
+            item_timing.advance("seal_prepared");
             let native = checked_cell::CheckedItemOffer {
                 item: item.clone(),
                 generation,
                 observation_name: observation,
-                settled_values: completed.prepared_value_selection()?,
+                settled_values,
             }
             .seal_prepared(
                 prepared_native.checked,
@@ -821,6 +834,7 @@ impl PreparedCellProgram {
                 &value_support,
                 &produced_outputs.for_segment(index..index + 1)?,
             )?;
+            item_timing.advance("prefix_append");
             let next = completed.append(native.clone())?;
             let observation = CellProgramObservations {
                 turn: output.turn,
@@ -833,7 +847,9 @@ impl PreparedCellProgram {
                 native_observations: Some(observation),
             });
             prefix = Some(next);
+            item_timing.finish(true);
         }
+        timing.advance("program_assembly");
         let program = Arc::new(CellProgram {
             checked: cell,
             world,
@@ -841,6 +857,7 @@ impl PreparedCellProgram {
             items,
         });
         cancellation.checkpoint()?;
+        timing.finish(true);
         Ok(program)
     }
 }
@@ -883,6 +900,8 @@ fn prepare_world_cell_program_inner(
     ),
 ) -> Result<PreparedCellProgram, CompileError> {
     use crate::checked_cell::{self, CheckedPlannedCellSlot};
+    let mut timing =
+        timing::InvocationTiming::start_scoped("products.cell_program.prepare", "produced_types");
     crate::host_work::checkpoint()?;
     let root = program.directory().path();
     let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(
@@ -892,7 +911,11 @@ fn prepare_world_cell_program_inner(
         checked_cell::CheckedValueInputs::capture_world_produced_types(&program, &mut validation)?;
     let mut continuation = crate::declaration_context::WorldProgramContinuation::begin(&program);
     let mut stages = Vec::new();
+    timing.advance("stages");
     for stage in program.stages() {
+        crate::host_work::record_host_work(crate::host_work::HostWorkCounter::CellStageVisit, 1);
+        let mut stage_timing =
+            timing::InvocationTiming::start_scoped("products.cell_program.prepare.stage", "open");
         crate::host_work::checkpoint()?;
         let first = *stage
             .ordinals()
@@ -912,6 +935,7 @@ fn prepare_world_cell_program_inner(
         // The observer sees an actual issued owner; it cannot issue or replace it.
         #[cfg(test)]
         observe(stage.index(), &pending.segment().originals);
+        stage_timing.advance("admit");
         let (next, sealed) = match pending {
             crate::declaration_context::PendingWorldStage::Original(pending) => {
                 pending.seal(&program, &stage_produced)?
@@ -924,6 +948,14 @@ fn prepare_world_cell_program_inner(
                         &mut validation,
                     )?;
                 for &index in stage.ordinals() {
+                    crate::host_work::record_host_work(
+                        crate::host_work::HostWorkCounter::CellItemVisit,
+                        1,
+                    );
+                    let mut item_timing = timing::InvocationTiming::start_scoped(
+                        "products.cell_program.prepare.item",
+                        "manifest",
+                    );
                     let segment = pending.segment();
                     crate::host_work::checkpoint()?;
                     let produced = produced_outputs.for_item(index)?;
@@ -950,8 +982,14 @@ fn prepare_world_cell_program_inner(
                         })?;
                     let directory = root.join(format!("item-{index}"));
                     let relative = PathBuf::from(format!("item-{index}"));
+                    item_timing.advance("read_prepared");
                     let bytes =
                         checked_cell::world_output_bytes(&program, &relative.join(prepared_path))?;
+                    crate::host_work::record_host_work(
+                        crate::host_work::HostWorkCounter::PreparedInputByte,
+                        bytes.len() as u64,
+                    );
+                    item_timing.advance("decode_prepared");
                     validation
                         .inventory
                         .charge(bytes.len().checked_mul(64).ok_or_else(|| {
@@ -968,6 +1006,7 @@ fn prepare_world_cell_program_inner(
                         )?;
                     let target = Arc::clone(program_artifact.prepared_shared());
                     let package_program = program_artifact.bind_package_program();
+                    item_timing.advance("decode_products");
                     let item_receipt = certified_products::decode_segment_item_with_operation(
                         checked_cell::world_output_bytes(
                             &program,
@@ -976,6 +1015,7 @@ fn prepare_world_cell_program_inner(
                         &validation.inventory,
                     )
                     .map_err(compiler_evidence_failure)?;
+                    item_timing.advance("select_products");
                     let (certified, _, packages, item_selection) = segment
                         .originals
                         .select_item(
@@ -986,6 +1026,7 @@ fn prepare_world_cell_program_inner(
                             &mut validation,
                         )
                         .map_err(compiler_evidence_failure)?;
+                    item_timing.advance("issue_entry");
                     let generated = segment.source().generated_source_owner();
                     let entry = checked_cell::CheckedTypedEntry::issue_world_item(
                         &program,
@@ -999,6 +1040,7 @@ fn prepare_world_cell_program_inner(
                         view: &prefix_artifacts,
                         groups: segment.group_baseline(),
                     };
+                    item_timing.advance("admit_native");
                     let admitted = admit_native_target_products(
                         &invocation_output::CapturedNativeOutput::from_world(&program),
                         &certified,
@@ -1015,6 +1057,7 @@ fn prepare_world_cell_program_inner(
                         Some(cursor),
                         &mut validation,
                     )?;
+                    item_timing.advance("seal_original");
                     let original = SealedOriginalEvidence::issue_exact(
                         &segment.product_admission(),
                         &admitted,
@@ -1051,17 +1094,22 @@ fn prepare_world_cell_program_inner(
                         products: Some(products.clone()),
                         source: segment.source_text().to_owned(),
                     };
+                    item_timing.advance("admit_item");
                     pending.admit_item(&program, output, &stage_produced)?;
+                    item_timing.finish(true);
                 }
                 pending.seal()?
             }
         };
         continuation = next;
         stages.push(sealed);
+        stage_timing.finish(true);
     }
+    timing.advance("admit_checked_cell");
     continuation.complete(&program)?;
     let (checked, admissions) = checked_cell::admit_world_cell(program.clone(), stages)?;
     let mut items = Vec::with_capacity(admissions.len());
+    timing.advance("capture_outputs");
     for (index, admission) in admissions.into_iter().enumerate() {
         let native = match admission.output {
             None => None,
@@ -1095,6 +1143,7 @@ fn prepare_world_cell_program_inner(
         });
     }
     let slots = program.reservation().slots().collect();
+    timing.finish(true);
     Ok(PreparedCellProgram {
         checked,
         world: program,

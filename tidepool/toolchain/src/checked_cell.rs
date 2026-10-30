@@ -2146,6 +2146,7 @@ impl CheckedValueInputs {
         support: &crate::declaration_context::PreparedValueSourceSupport,
         produced: &ProducedValueTypeInterfaces,
     ) -> Result<Arc<CheckedValueArtifact>, CompileError> {
+        crate::host_work::record_host_work(crate::host_work::HostWorkCounter::ValueCapture, 1);
         let templates = cell.template_sources();
         let template_imports = crate::declaration_context::CapturedTemplateImports::capture(
             original_execution,
@@ -3422,12 +3423,24 @@ impl ExactCompiledPrefix {
         // Requirements keep every original qualified binder, including names
         // shadowed by a later declaration or Val. Runtime leases retain those
         // owners independently of the authored lexical selection.
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "products.prepared_value_selection",
+            "completed_binders",
+        );
         let mut winners = BTreeMap::new();
         for completed in &self.completed {
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::CompletedPrefixVisit,
+                1,
+            );
             match completed {
                 CompletedCheckedItem::Declaration(_) => {}
                 CompletedCheckedItem::Native(item) => {
                     for binder in &item.bound_binders {
+                        crate::host_work::record_host_work(
+                            crate::host_work::HostWorkCounter::CompletedBinderVisit,
+                            1,
+                        );
                         let fields = row(binder, 7)?;
                         let name = string(&fields[0])?.to_owned();
                         let identity = tidepool_repr::execution_schema::SymbolIdentity {
@@ -3455,7 +3468,10 @@ impl ExactCompiledPrefix {
                 }
             }
         }
-        self.select_settled_values(winners.into_values().collect())
+        timing.advance("select_settled_values");
+        let result = self.select_settled_values(winners.into_values().collect());
+        timing.finish(result.is_ok());
+        result
     }
 
     fn select_settled_values(
@@ -3473,7 +3489,15 @@ impl ExactCompiledPrefix {
                     .map(|artifact| (item, artifact, item.bound_binders.as_slice()))
             });
         for (producer, artifact, binders) in native {
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::CompletedPrefixVisit,
+                1,
+            );
             for binder in binders {
+                crate::host_work::record_host_work(
+                    crate::host_work::HostWorkCounter::CompletedBinderVisit,
+                    1,
+                );
                 let fields = row(binder, 7)?;
                 let name = string(&fields[0])?;
                 let id = match &fields[1] {

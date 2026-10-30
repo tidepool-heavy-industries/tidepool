@@ -3143,6 +3143,10 @@ pub fn prepare_cell_program_admitted(
 pub fn finish_cell_program_admitted(
     outcome: crate::CompilerTransactionSettled<Result<PreparedRuntimeCell, CellCheckFailure>>,
 ) -> Result<(CellCheck, SettledCellProgram), CellCheckFailure> {
+    let mut timing = tidepool_toolchain::timing::InvocationTiming::start_summary(
+        "cell.seal",
+        "owner_settlement",
+    );
     let close = outcome.close().clone();
     let result: Result<_, CellCheckFailure> = (|| {
         let cancellation = outcome.host_admission_cancellation().cloned();
@@ -3181,8 +3185,10 @@ pub fn finish_cell_program_admitted(
         let cancellation = cancellation.ok_or(CompileError::CompilerPublication(
             crate::CompilerTransactionPublicationError::MissingOwner,
         ))?;
+        timing.advance("program_seal");
         prepared.seal(&cancellation)
     })();
+    timing.finish(result.is_ok());
     result.map_err(|mut failure| {
         failure.compiler_close = Some(close);
         failure
@@ -3274,58 +3280,75 @@ fn prepare_cell_program_admitted_inner(
     admission: super::CellAdmissionWork,
     settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
 ) -> Result<PreparedRuntimeCell, CellCheckFailure> {
-    admission.admit_compiler_preparation(source)?;
-    let source_origin = super::resident::CapturedSourceOrigin::capture(source)?;
-    let origin = crate::CompilerTransactionOrigin::current().ok_or(
-        CompileError::CompilerPublication(crate::CompilerTransactionPublicationError::MissingOwner),
-    )?;
-    let _setup_span =
-        tracing::debug_span!(target: "exomonad_harness::timing", "cell_program.setup").entered();
-    let reservation = admission.world_reservation();
-    {
-        let reference = admission.world_source_reference()?;
-        let revision = reference
-            .sha256()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let selection = tidepool_toolchain::compiler_world::WorldSourceSelection::new(
-            *reference.sha256(),
-            revision,
+    let mut timing = tidepool_toolchain::timing::InvocationTiming::start_summary(
+        "cell.prepare",
+        "source_admission",
+    );
+    let result = (|| {
+        admission.admit_compiler_preparation(source)?;
+        timing.advance("source_setup");
+        let source_origin = super::resident::CapturedSourceOrigin::capture(source)?;
+        let origin = crate::CompilerTransactionOrigin::current().ok_or(
+            CompileError::CompilerPublication(
+                crate::CompilerTransactionPublicationError::MissingOwner,
+            ),
         )?;
-        let command = extract_cmd()?;
-        let endpoint = bind_extract_cmd(&command)?;
-        let output = tidepool_toolchain::compiler_world::admit_world_cell_program(
-            &endpoint,
-            reservation.clone(),
-            selection.clone(),
-            selection,
-            &origin,
-        )?
-        .map_err(CompileError::WorldCellPreparationRefused)?;
-        let program = tidepool_toolchain::artifacts::prepare_world_cell_program(output.clone())?;
-        admission
-            .prepare_declaration_projections(program.checked_cell(), settlement)
-            .map_err(CellCheckFailure::from)?;
-        let mut checked = decode_cell_out(
-            program.checked_cell().observations(),
-            &reservation.plan().recipe().source,
-            admission.initial_value_generation().0,
-            "",
-        )?;
-        checked.warnings = output.compiler_observation().diagnostics().to_vec();
-        checked.authority = Some(program.checked_cell().clone());
-        checked.admission = Some(admission.facts().clone());
-        tracing::debug!(target: "exomonad_harness::timing", logical_world = ?output.logical().logical_id(), certificate = ?output.certificate_sha256(), origin = ?output.origin(), "world cell compiler output prepared");
-        return Ok(PreparedRuntimeCell {
-            origin,
-            source_origin,
-            checked,
-            program,
-            evidence: output,
-            work: admission,
-        });
-    }
+        let _setup_span =
+            tracing::debug_span!(target: "exomonad_harness::timing", "cell_program.setup")
+                .entered();
+        let reservation = admission.world_reservation();
+        {
+            let reference = admission.world_source_reference()?;
+            let revision = reference
+                .sha256()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let selection = tidepool_toolchain::compiler_world::WorldSourceSelection::new(
+                *reference.sha256(),
+                revision,
+            )?;
+            let command = extract_cmd()?;
+            let endpoint = bind_extract_cmd(&command)?;
+            timing.advance("compiler_world_admission");
+            let output = tidepool_toolchain::compiler_world::admit_world_cell_program(
+                &endpoint,
+                reservation.clone(),
+                selection.clone(),
+                selection,
+                &origin,
+            )?
+            .map_err(CompileError::WorldCellPreparationRefused)?;
+            timing.advance("products_admission");
+            let program =
+                tidepool_toolchain::artifacts::prepare_world_cell_program(output.clone())?;
+            timing.advance("declaration_projections");
+            admission
+                .prepare_declaration_projections(program.checked_cell(), settlement)
+                .map_err(CellCheckFailure::from)?;
+            timing.advance("result_decode");
+            let mut checked = decode_cell_out(
+                program.checked_cell().observations(),
+                &reservation.plan().recipe().source,
+                admission.initial_value_generation().0,
+                "",
+            )?;
+            checked.warnings = output.compiler_observation().diagnostics().to_vec();
+            checked.authority = Some(program.checked_cell().clone());
+            checked.admission = Some(admission.facts().clone());
+            tracing::debug!(target: "exomonad_harness::timing", logical_world = ?output.logical().logical_id(), certificate = ?output.certificate_sha256(), origin = ?output.origin(), "world cell compiler output prepared");
+            return Ok(PreparedRuntimeCell {
+                origin,
+                source_origin,
+                checked,
+                program,
+                evidence: output,
+                work: admission,
+            });
+        }
+    })();
+    timing.finish(result.is_ok());
+    result
 }
 
 /// The one entry point for a session-eval turn. Writes the turn text and
