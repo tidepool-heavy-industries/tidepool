@@ -238,21 +238,17 @@ enum FamilyPublicationStart {
     Bootstrapped,
 }
 
-fn initial_family_publication(start: FamilyPublicationStart) {
+fn initial_family_source(
+    root: &std::path::Path,
+) -> (
+    InputRecipe,
+    Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>,
+) {
     use crate::session::{assemble_expression_module, ExpressionLift, TemplateSelector};
     use tidepool_toolchain::declaration_join::ExactModuleIdentity;
 
-    assert!(ExactDeclarationContext::empty()
-        .declaration_join_inputs(Arc::new(tempfile::tempdir().unwrap()))
-        .unwrap()
-        .inspect_family_closure(&[], &mut |_| panic!(
-            "empty inputs cannot submit compiler work"
-        ))
-        .unwrap()
-        .is_empty());
     tidepool_testing::eval_harness::require_extract();
-    let root = tempfile::tempdir().unwrap();
-    let sources = root.path().join("sources");
+    let sources = root.join("sources");
     std::fs::create_dir(&sources).unwrap();
     std::fs::write(
         sources.join("InitialFamilySupport.hs"),
@@ -267,7 +263,7 @@ fn initial_family_publication(start: FamilyPublicationStart) {
         effects.row().to_owned(),
         includes,
     );
-    let producer_root = root.path().join("producer");
+    let producer_root = root.join("producer");
     std::fs::create_dir(&producer_root).unwrap();
     let templates = [turn::TurnTemplate {
         kind: TemplateSelector::Expr,
@@ -316,6 +312,20 @@ fn initial_family_publication(start: FamilyPublicationStart) {
             },
         )
         .unwrap();
+    (recipe, initial_source)
+}
+
+fn initial_family_publication(start: FamilyPublicationStart) {
+    assert!(ExactDeclarationContext::empty()
+        .declaration_join_inputs(Arc::new(tempfile::tempdir().unwrap()))
+        .unwrap()
+        .inspect_family_closure(&[], &mut |_| panic!(
+            "empty inputs cannot submit compiler work"
+        ))
+        .unwrap()
+        .is_empty());
+    let root = tempfile::tempdir().unwrap();
+    let (recipe, initial_source) = initial_family_source(root.path());
     let mut lib = SessionLib::open(
         SessionId(1006),
         &root.path().join("session"),
@@ -474,6 +484,168 @@ fn initial_family_publication(start: FamilyPublicationStart) {
             );
         }
     }
+}
+
+#[test]
+fn changed_public_source_basis_inspects_families_beyond_the_historical_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let (recipe, source_selection) = initial_family_source(root.path());
+    let mut lib = SessionLib::open(
+        SessionId(1007),
+        &root.path().join("session"),
+        ModuleEnv::standalone_default(),
+    )
+    .unwrap()
+    .with_validation_include(recipe.include.clone());
+    let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
+    tidepool_testing::with_settlement(|report| recovery.attach_root(&mut lib, report)).unwrap();
+    let mut resident =
+        ResidentSession::unbootstrapped(frunk::HNil, QuietOutput, 1024 * 1024, Some(lib));
+    let source = resident.mint_notebook_scope_with_lease(None).unwrap();
+    let public = source.scope();
+    let owner = RecoveryPublicOwner::new(
+        &tidepool_repr::ActorPath::parse("root/changed-family").unwrap(),
+        1,
+    )
+    .unwrap();
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: public,
+            ..SessionRunContext::ROOT
+        })
+        .unwrap();
+    resident
+        .initialize_durable_public_scope(owner.clone(), public)
+        .unwrap();
+    bootstrap_public_world_for(&mut resident, &recipe, &source, Some(&owner));
+
+    let first = begin_execution(&mut resident, &source, &owner);
+    execute_cell(
+        &mut resident,
+        &source,
+        &recipe,
+        &first,
+        "prior :: Int\nprior = 1",
+    );
+    let first = resident.freeze_private_execution(&first).unwrap();
+    let first = certify_declarations(&mut resident, &source, owner.clone(), first);
+    assert!(matches!(
+        resident
+            .attempt_public_manifest(first.stage().unwrap(), &PublicationDecision::new())
+            .map(crate::session::settled_manifest_attempt)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    bootstrap_public_world_for(&mut resident, &recipe, &source, Some(&owner));
+    let execution = begin_execution(&mut resident, &source, &owner);
+    execute_cell(
+        &mut resident,
+        &source,
+        &recipe,
+        &execution,
+        "answer :: Int\nanswer = 42",
+    );
+    let intent = resident.freeze_private_execution(&execution).unwrap();
+    let historical = crate::session::paired_publication::tip(
+        resident.state.lib(),
+        resident.state.lib().scope_tip(public),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(historical
+        .families
+        .iter()
+        .all(|family| family.module != "InitialFamilySupport"));
+
+    // A concurrent source installation changes the public context after the
+    // private intent has completed, without rewriting its historical receipt.
+    let bootstrap = resident
+        .begin_durable_public_bootstrap(owner.clone(), public)
+        .unwrap();
+    let pending = resident
+        .stage_published_source_originals_in(public, source_selection)
+        .unwrap();
+    resident.publish_source_originals(pending).unwrap();
+    assert!(matches!(
+        resident
+            .publish_durable_public_bootstrap(bootstrap)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    let live = resident
+        .state
+        .lib()
+        .current_exact_context_in(public)
+        .unwrap();
+    assert!(!live.same_authenticated_context(&historical.context));
+    let before = resident.public_visibility_snapshot_in(public).unwrap();
+    let publication = certify_declarations(&mut resident, &source, owner.clone(), intent.clone());
+    assert_eq!(
+        publication.recompilation_reason_for_test(),
+        Some(
+            &crate::session::paired_publication::ProjectionRecompileReason::PublicVisibilityChanged
+        )
+    );
+    let families = publication.accepted_join_for_test().family_closure();
+    let added = families
+        .iter()
+        .filter(|family| family.module == "InitialFamilySupport")
+        .cloned()
+        .collect::<Vec<_>>();
+    let [family] = added.as_slice() else {
+        panic!("the changed public basis must retain its newly issued family: {added:?}");
+    };
+    assert!(!publication
+        .accepted_join_for_test()
+        .instances()
+        .families
+        .contains(family));
+    let oracle = force_join(&mut resident, &source, owner.clone(), intent.clone());
+    assert_eq!(
+        canonical_join_exports(&publication),
+        canonical_join_exports(&oracle)
+    );
+    assert_eq!(
+        publication.accepted_join_for_test().instances(),
+        oracle.accepted_join_for_test().instances()
+    );
+    assert_eq!(families, oracle.accepted_join_for_test().family_closure());
+    let rejected = source_action_with_original(
+        &mut resident,
+        source.original_source().clone(),
+        |resident, report| {
+            let base = resident
+                .state
+                .restage_declaration_publication(owner.clone(), intent)
+                .unwrap();
+            crate::session::paired_publication::tests::reject_omitted_family(base, family, report)
+        },
+    );
+    assert!(matches!(
+        resident
+            .state
+            .revalidate_declaration_rejection(&rejected)
+            .unwrap(),
+        DeclarationPublicationRejection::Rejected { .. }
+    ));
+    assert_eq!(
+        resident.public_visibility_snapshot_in(public).unwrap(),
+        before
+    );
+    assert!(matches!(
+        resident
+            .attempt_public_manifest(publication.stage().unwrap(), &PublicationDecision::new())
+            .map(crate::session::settled_manifest_attempt)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    let published = crate::session::paired_publication::tip(
+        resident.state.lib(),
+        resident.state.lib().scope_tip(public),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(published.families.contains(family));
 }
 
 #[test]
