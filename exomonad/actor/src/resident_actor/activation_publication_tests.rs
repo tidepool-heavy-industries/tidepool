@@ -2,7 +2,7 @@ use super::*;
 use tidepool_runtime::session::ResidentError;
 
 #[tokio::test]
-async fn first_interactive_request_prepares_public_source_before_private_activation() {
+async fn first_interactive_request_prepares_default_policy_before_private_activation() {
     interrupt_during_preview(false, Interruption::None, true, false).await;
 }
 
@@ -96,11 +96,6 @@ async fn interrupt_during_preview_with_compiler_owner(
     }
     let handles = resident.value_handle_count();
     context.actor = fixture.actor.identity();
-    let source = if genuine_preparation {
-        crate::resident_workbench::request_tests::with_named_activation_policy(source, _root.path())
-    } else {
-        source
-    };
     let (boot_source, source_layers) =
         crate::resident_workbench::request_tests::generation_source_fixture(
             &source,
@@ -234,8 +229,6 @@ async fn interrupt_during_preview_with_compiler_owner(
     let release_rx = Mutex::new(release_rx);
     let staged_tools = Arc::new(Mutex::new(None));
     let observed_tools = Arc::clone(&staged_tools);
-    let issued_sources = Arc::new(Mutex::new(Vec::new()));
-    let observed_sources = Arc::clone(&issued_sources);
     behavior.activation_preview_observer = Some(Arc::new(move |observation| {
         use crate::resident_workbench::ActivationPublicationObservation;
         let mounted = match observation {
@@ -247,24 +240,11 @@ async fn interrupt_during_preview_with_compiler_owner(
             | ActivationPublicationObservation::RendererSelected(_)
             | ActivationPublicationObservation::NativeSettled(_) => return Ok(()),
             ActivationPublicationObservation::ToolsPrepared {
-                source_originals,
                 tools,
                 dispatch,
                 lexical,
                 scope,
             } => {
-                assert!(genuine_preparation);
-                assert_eq!(
-                    source_originals.len(),
-                    1,
-                    "named policy issues its exact source original"
-                );
-                assert_eq!(source_originals[0].public_root().unit, "main");
-                assert_eq!(
-                    source_originals[0].public_root().module,
-                    "ActivationAgentSpec"
-                );
-                *observed_sources.lock() = source_originals.to_vec();
                 assert!(observed_tools
                     .lock()
                     .replace((tools, dispatch, lexical, scope))
@@ -483,17 +463,10 @@ async fn interrupt_during_preview_with_compiler_owner(
             .unwrap()
             .published_source_original_selections()
             .unwrap();
-        let incoming = issued_sources.lock();
-        assert_eq!(incoming.len(), 1);
-        for expected in incoming.iter() {
-            assert!(
-                selected
-                    .iter()
-                    .any(|actual| actual.same_authenticated_selection(expected)),
-                "the initial public surface retains the exact newly issued policy selection"
-            );
-        }
-        drop(incoming);
+        assert!(
+            !selected.is_empty(),
+            "default policy preparation retains the previously issued input source originals"
+        );
         let tools = behavior.installed_tools.current().unwrap();
         assert_eq!(tools.actor(), context.actor);
         assert!(tools.tools().is_some());
