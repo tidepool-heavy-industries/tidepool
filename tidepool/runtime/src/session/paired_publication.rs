@@ -1774,8 +1774,11 @@ pub(in crate::session) mod tests {
     ) -> &Arc<super::super::CertifiedDeclarationProjection> {
         match &publication.receipt {
             PublicationEvidence::ReusedProjection { projection, .. } => projection,
-            PublicationEvidence::NewJoin { .. } => {
-                panic!("publication must reuse its exact projection")
+            PublicationEvidence::NewJoin { reason, .. } => {
+                panic!(
+                    "publication {:?} must reuse its exact projection: {reason:?}",
+                    publication.reserved_generation()
+                )
             }
         }
     }

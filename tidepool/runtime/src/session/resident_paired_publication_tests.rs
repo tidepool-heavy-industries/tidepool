@@ -2828,21 +2828,10 @@ fn paired_rich_projection_reuses_exact_members_and_instance_graph() {
         publication.accepted_join_for_test().family_closure(),
         oracle.accepted_join_for_test().family_closure()
     );
-    assert_eq!(
-        publication
-            .accepted_join_for_test()
-            .instances()
-            .classes
-            .len(),
-        1
-    );
-    assert_eq!(
-        publication
-            .accepted_join_for_test()
-            .instances()
-            .families
-            .len(),
-        1
+    assert_rich_instances(
+        publication.accepted_join_for_test().instances(),
+        original,
+        None,
     );
     let record = publication
         .accepted_join_for_test()
@@ -2885,8 +2874,14 @@ fn paired_rich_projection_reuses_exact_members_and_instance_graph() {
     );
     let graph = crate::session::recovery_test_fixture::graph(resident.state.lib());
     let summary = graph.node(published_generation).unwrap().unwrap();
-    assert_eq!(summary.instances.classes.len(), 1);
-    assert_eq!(summary.instances.selected_family_axioms.len(), 1);
+    assert_eq!(
+        summary.instances.classes.len(),
+        projection.receipt().instances().classes.len()
+    );
+    assert_eq!(
+        summary.instances.selected_family_axioms.len(),
+        projection.receipt().instances().families.len()
+    );
     assert_eq!(
         resident
             .state
