@@ -33,6 +33,52 @@ impl DurationSummary {
     }
 }
 
+/// These are inclusive span observations, not distinct request identities.
+/// Endpoint submissions and their transaction wrappers overlap; never add layers.
+#[derive(Debug, Default, Serialize)]
+pub struct CompileLayerTimings {
+    pub endpoint_submissions: DurationSummary,
+    pub transaction_wrappers: DurationSummary,
+    pub physical: DurationSummary,
+    pub legacy_or_unknown: DurationSummary,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompileExecutionLayer {
+    EndpointSubmission,
+    TransactionWrapper,
+    Physical,
+    Unavailable,
+    Other { raw: String, truncated: bool },
+}
+impl CompileExecutionLayer {
+    fn from_recorded(raw: Option<&str>) -> Self {
+        match raw {
+            Some("endpoint_submission") => Self::EndpointSubmission,
+            Some("transaction_wrapper") => Self::TransactionWrapper,
+            Some("physical") => Self::Physical,
+            None => Self::Unavailable,
+            Some(raw) => Self::Other {
+                raw: raw.chars().take(128).collect(),
+                truncated: raw.chars().count() > 128,
+            },
+        }
+    }
+}
+impl CompileLayerTimings {
+    fn add(&mut self, layer: &CompileExecutionLayer, ms: u64) {
+        match layer {
+            CompileExecutionLayer::EndpointSubmission => &mut self.endpoint_submissions,
+            CompileExecutionLayer::TransactionWrapper => &mut self.transaction_wrappers,
+            CompileExecutionLayer::Physical => &mut self.physical,
+            CompileExecutionLayer::Unavailable | CompileExecutionLayer::Other { .. } => {
+                &mut self.legacy_or_unknown
+            }
+        }
+        .add(ms);
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct TraceSummary {
     pub producer_health: ProducerTraceHealth,
@@ -43,7 +89,7 @@ pub struct TraceSummary {
     pub host_tools: BTreeMap<String, DurationSummary>,
     /// Named implementation phases. These overlap their parent tool spans.
     pub phases: BTreeMap<String, DurationSummary>,
-    pub compile_requests: DurationSummary,
+    pub compile_layers: CompileLayerTimings,
     pub prepared_compiles: DurationSummary,
     pub jev_calls: DurationSummary,
     pub input_units: BTreeMap<String, u64>,
@@ -381,6 +427,8 @@ impl InvocationSummary {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TimelineEvent {
+    pub compile_request: Option<String>,
+    pub compile_layer: Option<CompileExecutionLayer>,
     pub name: String,
     pub category: String,
     pub at_unix_ms: u64,
@@ -402,6 +450,7 @@ pub struct TimelineFilter {
 }
 #[derive(Debug, Serialize)]
 pub struct TimingLink {
+    pub compile_layer: Option<CompileExecutionLayer>,
     pub kind: &'static str,
     pub id: String,
     pub elapsed_ms: u64,
@@ -416,7 +465,7 @@ impl Default for TraceSummary {
             read_health: TraceReadHealth::default(),
             host_tools: BTreeMap::new(),
             phases: BTreeMap::new(),
-            compile_requests: DurationSummary::default(),
+            compile_layers: CompileLayerTimings::default(),
             prepared_compiles: DurationSummary::default(),
             jev_calls: DurationSummary::default(),
             input_units: BTreeMap::new(),
@@ -436,6 +485,7 @@ impl Default for TraceSummary {
         }
     }
 }
+/// Counts records carrying identifiers, not distinct executions or requests.
 #[derive(Debug, Default, Serialize)]
 pub struct CorrelationCounts {
     pub host_call_id: u64,
@@ -461,12 +511,20 @@ impl Default for ActorLifecycle {
 }
 
 impl TraceSummary {
-    fn link(&mut self, kind: &'static str, id: &str, elapsed_ms: u64, source: &str) {
+    fn link(
+        &mut self,
+        kind: &'static str,
+        id: &str,
+        elapsed_ms: u64,
+        source: &str,
+        compile_layer: Option<CompileExecutionLayer>,
+    ) {
         if id.is_empty() || id.len() > 128 || !id.is_ascii() {
             return;
         }
         if self.timing_links.len() < 256 {
             self.timing_links.push(TimingLink {
+                compile_layer,
                 kind,
                 id: id.into(),
                 elapsed_ms,
@@ -1221,7 +1279,18 @@ pub(super) fn read_trace(
                         let interval_start_unix_ms = (message == "close")
                             .then(|| duration_ms.and_then(|duration| time.checked_sub(duration)))
                             .flatten();
+                        let compile_close = target == "tidepool_extract_cmd::endpoint"
+                            && message == "close"
+                            && record.span["name"] == "compile_request";
                         summary.timeline.push(TimelineEvent {
+                            compile_request: compile_close
+                                .then(|| trace_id(record.span["compile_request"].as_str()))
+                                .flatten(),
+                            compile_layer: compile_close.then(|| {
+                                CompileExecutionLayer::from_recorded(
+                                    record.span["execution_layer"].as_str(),
+                                )
+                            }),
                             name: name.into(),
                             category: category.into(),
                             at_unix_ms: time,
@@ -1254,7 +1323,7 @@ pub(super) fn read_trace(
                         .find_map(|item| item["compile_request"].as_str())
                 })
             }) {
-                summary.link("phase", id, ms, &source);
+                summary.link("phase", id, ms, &source, None);
             }
         }
         match (target, message) {
@@ -1263,15 +1332,17 @@ pub(super) fn read_trace(
                     summary.host_tools.entry(tool.into()).or_default().add(ms);
                     if let Some(id) = span["call_id"].as_str() {
                         summary.timing_correlations.host_call_id += 1;
-                        summary.link("host_tool", id, ms, &source);
+                        summary.link("host_tool", id, ms, &source, None);
                     }
                 }
             }
             ("tidepool_extract_cmd::endpoint", "close") if span["name"] == "compile_request" => {
                 if let Some(ms) = elapsed_ms(fields) {
-                    summary.compile_requests.add(ms);
+                    let layer =
+                        CompileExecutionLayer::from_recorded(span["execution_layer"].as_str());
+                    summary.compile_layers.add(&layer, ms);
                     if let Some(id) = span["compile_request"].as_str() {
-                        summary.link("compile_request", id, ms, &source);
+                        summary.link("compile_request", id, ms, &source, Some(layer));
                     }
                 }
                 if span["compile_request"].as_str().is_some() {
@@ -1306,7 +1377,7 @@ pub(super) fn read_trace(
                                 .and_then(|value| value.parse().ok())
                         }),
                     ) {
-                        summary.link("jev_execution", id, ms, &source);
+                        summary.link("jev_execution", id, ms, &source, None);
                     }
                 }
             }
@@ -1709,6 +1780,115 @@ mod tests {
     }
 
     #[test]
+    fn compiler_layer_observations_do_not_add_nested_request_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        // Actual startup shape: a submission closes while the identically named
+        // wrapper remains in the span stack; both carry the same input digest.
+        let close = |id: &str, layer: Option<&str>, busy: &str| {
+            let mut row = serde_json::json!({"timestamp":"2026-10-30T08:42:46.208782Z",
+                "target":"tidepool_extract_cmd::endpoint","fields":{"message":"close","time.busy":busy,"time.idle":"0ms"},
+                "span":{"name":"compile_request","compile_request":id},
+                "spans":[{"name":"compile_request","compile_request":id,"execution_layer":"transaction_wrapper"}]});
+            if let Some(layer) = layer {
+                row["span"]["execution_layer"] = layer.into();
+            }
+            row
+        };
+        let rows = [
+            close("66578a230a083429", Some("endpoint_submission"), "21.9s"),
+            close("66578a230a083429", Some("transaction_wrapper"), "21.9s"),
+            close("544aa8bcc6cc6df7", Some("endpoint_submission"), "5.00s"),
+            close("544aa8bcc6cc6df7", Some("transaction_wrapper"), "5.02s"),
+            close("direct", Some("physical"), "7ms"),
+            close("legacy", None, "3ms"),
+            close("new-layer", Some("future-layer"), "4ms"),
+        ];
+        fs::write(
+            &path,
+            rows.iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let (summary, _) = read_trace(
+            &path,
+            Limits::default(),
+            TimeWindow::default(),
+            &mut vec![],
+            &TimelineFilter::default(),
+        );
+        assert_eq!(summary.compile_layers.endpoint_submissions.count, 2);
+        assert_eq!(summary.compile_layers.endpoint_submissions.total_ms, 26_900);
+        assert_eq!(summary.compile_layers.transaction_wrappers.count, 2);
+        assert_eq!(summary.compile_layers.transaction_wrappers.total_ms, 26_920);
+        assert_eq!(summary.compile_layers.physical.count, 1);
+        assert_eq!(summary.compile_layers.physical.total_ms, 7);
+        assert_eq!(summary.compile_layers.legacy_or_unknown.count, 2);
+        assert_eq!(summary.compile_layers.legacy_or_unknown.total_ms, 7);
+        assert_eq!(summary.timing_links[0].id, summary.timing_links[1].id);
+        assert_eq!(
+            summary.timing_links[0].compile_layer,
+            Some(CompileExecutionLayer::EndpointSubmission)
+        );
+        assert_eq!(
+            summary.timing_links[1].compile_layer,
+            Some(CompileExecutionLayer::TransactionWrapper)
+        );
+        assert_eq!(
+            summary.timeline[5].compile_layer,
+            Some(CompileExecutionLayer::Unavailable),
+            "missing own layer must not borrow its parent's layer"
+        );
+        assert_eq!(
+            summary.timeline[6].compile_layer,
+            Some(CompileExecutionLayer::Other {
+                raw: "future-layer".into(),
+                truncated: false
+            })
+        );
+        assert_eq!(
+            summary.timeline[0].compile_request.as_deref(),
+            Some("66578a230a083429")
+        );
+        let json = serde_json::to_value(&summary).unwrap();
+        assert!(
+            json.get("compile_requests").is_none(),
+            "ambiguous cross-layer total is removed"
+        );
+        let mut report = super::super::read_run(dir.path(), Limits::default()).unwrap();
+        report.trace = summary;
+        let export = report.perfetto_trace();
+        assert_eq!(
+            export["traceEvents"][0]["args"]["compile_layer"]["kind"],
+            "endpoint_submission"
+        );
+        assert!(report
+            .concise()
+            .contains("layers overlap and are not additive"));
+    }
+
+    #[test]
+    fn compiler_layer_unknown_labels_remain_bounded_and_unclassified() {
+        let raw = format!("endpoint_submission{}", "λ".repeat(200));
+        let layer = CompileExecutionLayer::from_recorded(Some(&raw));
+        let CompileExecutionLayer::Other {
+            raw: retained,
+            truncated,
+        } = &layer
+        else {
+            panic!("not an exact declared layer");
+        };
+        assert!(*truncated);
+        assert_eq!(retained.chars().count(), 128);
+        let mut summary = CompileLayerTimings::default();
+        summary.add(&layer, 0);
+        assert_eq!(summary.legacy_or_unknown.count, 1);
+        assert_eq!(summary.legacy_or_unknown.total_ms, 0);
+        assert_eq!(summary.endpoint_submissions.count, 0);
+    }
+
+    #[test]
     fn structured_trace_counts_without_classifying_output_or_error_prose() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trace.jsonl");
@@ -1753,7 +1933,7 @@ mod tests {
         );
         assert_eq!(summary.phases["compiler_response_handoff"].total_ms, 4);
         assert_eq!(summary.host_tools["haskell"].total_ms, 2000);
-        assert_eq!(summary.compile_requests.total_ms, 122);
+        assert_eq!(summary.compile_layers.legacy_or_unknown.total_ms, 122);
         assert_eq!(summary.prepared_compiles.count, 1);
         assert_eq!(summary.jev_calls.count, 1);
         assert_eq!(summary.input_units["Rejected"], 1);

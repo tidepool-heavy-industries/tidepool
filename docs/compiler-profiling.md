@@ -40,6 +40,12 @@ records without that ID are not inferred to belong to the call. Sequential phase
 totals and nested aggregates describe different coverage: do not sum inclusive
 parent and child durations. Fine-grained DEBUG spans remain opt-in.
 
+The report separates compiler endpoint-submission, transaction-wrapper and
+physical-span observations using
+the producer's recorded execution layer. Their inclusive durations overlap;
+never add these layer totals or interpret observation counts as distinct compiler
+executions. Missing or unrecognized layers remain in the legacy/unknown bucket.
+
 The adjacent `<run>-trace-health.json` reports appender queue loss and observed
 write/flush errors independently of the lossy JSONL channel. Its timestamp and
 `startup`, `interval` or `owner_dropped` snapshot identify when it was observed.

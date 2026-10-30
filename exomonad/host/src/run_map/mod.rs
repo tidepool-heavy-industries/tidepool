@@ -36,10 +36,11 @@ pub use review::{
 };
 use serde::Serialize;
 pub use trace::{
-    ActorLifecycle, CallTiming, Cancellation, CorrelationCounts, DurationSummary,
-    FailureObservation, InvocationOutcome, InvocationSummary, PhaseObservation,
-    ProducerTraceHealth, RunProvenance, TimelineEvent, TimelineFilter, TimingLink,
-    TraceProducerObservation, TraceReadEnd, TraceReadHealth, TraceSnapshot, TraceSummary,
+    ActorLifecycle, CallTiming, Cancellation, CompileExecutionLayer, CompileLayerTimings,
+    CorrelationCounts, DurationSummary, FailureObservation, InvocationOutcome, InvocationSummary,
+    PhaseObservation, ProducerTraceHealth, RunProvenance, TimelineEvent, TimelineFilter,
+    TimingLink, TraceProducerObservation, TraceReadEnd, TraceReadHealth, TraceSnapshot,
+    TraceSummary,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -487,6 +488,8 @@ impl RunMap {
             let mut args = serde_json::Map::new();
             args.insert("certainty".into(), serde_json::Value::String(event.certainty.into()));
             args.insert("source".into(), serde_json::Value::String(event.source.clone()));
+            if let Some(value) = &event.compile_request { args.insert("compile_request".into(), value.clone().into()); }
+            if let Some(value) = &event.compile_layer { args.insert("compile_layer".into(), serde_json::to_value(value).expect("scalar compile layer")); }
             if let Some(value) = &event.actor { args.insert("actor".into(), value.clone().into()); }
             if let Some(value) = &event.execution { args.insert("execution".into(), value.clone().into()); }
             if let Some(value) = &event.call_id { args.insert("call_id".into(), value.clone().into()); }
@@ -555,7 +558,28 @@ impl RunMap {
             .map(|value| value.count)
             .sum();
         let rejected = self.trace.input_units.get("Rejected").copied().unwrap_or(0);
-        output.push_str(&format!("\n  host tools={tools} compile requests={} prepared compiles={} Jev calls={} rejected units={rejected} dispatch failures classified={} unclassified={}", self.trace.compile_requests.count, self.trace.prepared_compiles.count, self.trace.jev_calls.count, self.trace.dispatch_failures.values().sum::<u64>(), self.trace.unclassified_dispatch_failures));
+        output.push_str(&format!("\n  host tools={tools} prepared compiles={} Jev calls={} rejected units={rejected} dispatch failures classified={} unclassified={}", self.trace.prepared_compiles.count, self.trace.jev_calls.count, self.trace.dispatch_failures.values().sum::<u64>(), self.trace.unclassified_dispatch_failures));
+        output.push_str("\n  compiler span observations by issuing layer (inclusive; layers overlap and are not additive):");
+        for (label, measured) in [
+            (
+                "endpoint submissions",
+                &self.trace.compile_layers.endpoint_submissions,
+            ),
+            (
+                "transaction wrappers",
+                &self.trace.compile_layers.transaction_wrappers,
+            ),
+            ("physical", &self.trace.compile_layers.physical),
+            (
+                "legacy/unknown layer",
+                &self.trace.compile_layers.legacy_or_unknown,
+            ),
+        ] {
+            output.push_str(&format!(
+                "\n    {label}: {} observations, {} ms",
+                measured.count, measured.total_ms
+            ));
+        }
         for (tool, duration) in &self.trace.host_tools {
             output.push_str(&format!(
                 "\n    {tool}: {} calls, recorded elapsed {} ms (overlapping)",

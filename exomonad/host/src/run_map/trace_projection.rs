@@ -168,10 +168,11 @@ const EVENT_FIELDS: [&str; 66] = [
     "run_id",
     "request_id",
 ];
-const SPAN_FIELDS: [&str; 8] = [
+const SPAN_FIELDS: [&str; 9] = [
     "actor",
     "call_id",
     "compile_request",
+    "execution_layer",
     "run_id",
     "request_id",
     "execution",
@@ -204,7 +205,7 @@ impl<const N: usize> Object<'_, N> {
     }
 }
 pub(super) type Fields<'a> = Object<'a, 66>;
-pub(super) type Span<'a> = Object<'a, 8>;
+pub(super) type Span<'a> = Object<'a, 9>;
 
 struct ObjectSeed<const N: usize>(&'static [&'static str; N]);
 impl<'de, const N: usize> DeserializeSeed<'de> for ObjectSeed<N> {
