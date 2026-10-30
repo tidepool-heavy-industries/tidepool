@@ -12,6 +12,13 @@ use sha2::{Digest, Sha256};
 mod restore;
 pub(crate) use restore::restore_acquired_native_closures;
 mod occurrence;
+#[cfg(test)]
+pub(crate) use occurrence::assert_actual_target_conflict_diagnostics;
+#[cfg(test)]
+pub(crate) use occurrence::conflict_observation_tests::{
+    first_ordered_difference_and_length_evidence_are_exact,
+    retained_identity_difference_is_observed_without_rendering_names,
+};
 use occurrence::CheckedNativeSlot;
 pub(crate) use occurrence::{NativeAcquiredOccurrence, NativeOccurrencePlan, NativePackageChoice};
 

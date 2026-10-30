@@ -967,6 +967,137 @@ impl ArtifactInventory {
     }
 }
 
+struct ObservedNativeOccurrence {
+    node: crate::linked_native::NativeAcquiredOccurrence,
+    origin: Arc<NativeOccurrenceOrigin>,
+}
+
+struct NativeOccurrenceConflictContext {
+    manifest_stage: [u8; 32],
+    producer: [u8; 32],
+    profile: [u8; 32],
+}
+
+fn merge_native_occurrence(
+    nodes: &mut BTreeMap<crate::linked_native::NativeOccurrenceId, ObservedNativeOccurrence>,
+    incoming: crate::linked_native::NativeAcquiredOccurrence,
+    origin: Arc<NativeOccurrenceOrigin>,
+    site: NativeOccurrenceConflictSite,
+    context: &NativeOccurrenceConflictContext,
+    operation: &tidepool_repr::execution_schema::InventoryOperation,
+) -> Result<(), CompileError> {
+    if let Some(existing) = nodes.get(&incoming.occurrence()) {
+        if !existing.node.same_linkage(&incoming) {
+            let conflict = NativeOccurrenceConflict {
+                site,
+                occurrence: incoming.occurrence(),
+                manifest_stage: context.manifest_stage,
+                producer: context.producer,
+                profile: context.profile,
+                existing: existing
+                    .node
+                    .conflict_witness(existing.origin.as_ref().clone()),
+                incoming: incoming.conflict_witness(origin.as_ref().clone()),
+                first_slot_difference: existing.node.first_slot_difference(&incoming),
+            };
+            let encoded = serde_json::to_string(&conflict.compact_evidence())
+                .expect("fixed scalar occurrence evidence serializes");
+            tracing::warn!(target: "tidepool::artifact_inventory::occurrence_conflict",
+                site = ?site, conflict_json = %encoded, "native occurrence merge refused");
+            return Err(admission_failure(
+                ArtifactInventoryFailure::NativeOccurrenceConflict {
+                    conflict: Box::new(conflict),
+                },
+            ));
+        }
+    } else {
+        operation
+            .reserve::<Arc<NativeOccurrenceOrigin>>(1)
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        nodes.insert(
+            incoming.occurrence(),
+            ObservedNativeOccurrence {
+                node: incoming,
+                origin,
+            },
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn assert_occurrence_merge_diagnostics(
+    existing: crate::linked_native::NativeAcquiredOccurrence,
+    changed: crate::linked_native::NativeAcquiredOccurrence,
+    root: NativeGroupBinding,
+    closure: [u8; 32],
+    manifest_stage: [u8; 32],
+    producer: [u8; 32],
+    profile: [u8; 32],
+    first_difference: NativeSlotDifference,
+) {
+    assert_eq!(existing.occurrence(), changed.occurrence());
+    assert_eq!(existing.code(), changed.code());
+    assert!(!existing.same_linkage(&changed));
+    let origin = Arc::new(NativeOccurrenceOrigin::HeldHome { root, closure });
+    let context = NativeOccurrenceConflictContext {
+        manifest_stage,
+        producer,
+        profile,
+    };
+    let operation = tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+    for site in [
+        NativeOccurrenceConflictSite::HeldPackageDependency,
+        NativeOccurrenceConflictSite::SelectedHomeHistory,
+        NativeOccurrenceConflictSite::PackageReceipt,
+    ] {
+        let mut nodes = BTreeMap::new();
+        merge_native_occurrence(
+            &mut nodes,
+            existing.clone(),
+            Arc::clone(&origin),
+            site,
+            &context,
+            &operation,
+        )
+        .unwrap();
+        merge_native_occurrence(
+            &mut nodes,
+            existing.clone(),
+            Arc::clone(&origin),
+            site,
+            &context,
+            &operation,
+        )
+        .unwrap();
+        let error = merge_native_occurrence(
+            &mut nodes,
+            changed.clone(),
+            Arc::clone(&origin),
+            site,
+            &context,
+            &operation,
+        )
+        .expect_err("changed exact child slot remains a refusal");
+        let CompileError::ArtifactInventory(error) = error else {
+            panic!("typed inventory failure")
+        };
+        let ArtifactInventoryFailure::NativeOccurrenceConflict { conflict } = error.failure else {
+            panic!("typed occurrence evidence")
+        };
+        assert_eq!(conflict.site, site);
+        assert_eq!(conflict.occurrence, existing.occurrence());
+        assert_eq!(conflict.existing.code, conflict.incoming.code);
+        assert_eq!(conflict.existing.origin, *origin);
+        assert_eq!(conflict.manifest_stage, manifest_stage);
+        assert_eq!(conflict.producer, producer);
+        assert_eq!(conflict.profile, profile);
+        assert_eq!(conflict.first_slot_difference, first_difference);
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[&existing.occurrence()].node.same_linkage(&existing));
+    }
+}
+
 /// Complete only this acquired target closure. Available unused HOME groups
 /// and unused captured package products do not become executable roots.
 pub(crate) fn link_native_target(
@@ -980,8 +1111,8 @@ pub(crate) fn link_native_target(
     use crate::certified_products::{SelectedNativeImport, SelectedNativeTargetImport};
     use crate::linked_native::{
         resolve_package_export, AcquiredNativeClosure, AcquiredNativeCode, LinkedNativeTarget,
-        LinkedNativeTargetImport, NativeAcquiredOccurrence, NativeCodeGrant, NativeOccurrenceId,
-        NativeOccurrencePlan, NativePackageChoice, NativePackageReceipt,
+        LinkedNativeTargetImport, NativeCodeGrant, NativeOccurrenceId, NativeOccurrencePlan,
+        NativePackageChoice, NativePackageReceipt,
     };
     use tidepool_repr::execution_schema::ValueId;
     use tidepool_repr::native_code::NativeRetainedRequirement;
@@ -1007,6 +1138,11 @@ pub(crate) fn link_native_target(
     };
     let manifest = Arc::clone(selection.native_manifest());
     let stage_id = *manifest.stage_id();
+    let conflict_context = NativeOccurrenceConflictContext {
+        manifest_stage: stage_id,
+        producer: *output.producer_sha256(),
+        profile: *output.profile_sha256(),
+    };
     let occurrences = selection.occurrences();
     let mut by_envelope = BTreeMap::new();
     for product in products {
@@ -1076,7 +1212,7 @@ pub(crate) fn link_native_target(
     let mut current = BTreeMap::new();
     let mut home_drafts = Vec::new();
     let mut prior_owners = Vec::new();
-    let mut held_nodes = BTreeMap::<NativeOccurrenceId, NativeAcquiredOccurrence>::new();
+    let mut held_nodes = BTreeMap::<NativeOccurrenceId, ObservedNativeOccurrence>::new();
     let mut artifacts = sources.acquired_artifacts().inventory().empty_view();
     for row in &home_rows {
         crate::host_work::checkpoint()?;
@@ -1185,16 +1321,26 @@ pub(crate) fn link_native_target(
                         };
                         check_product(product)?;
                         artifacts = artifacts.retain_custody(acquired.closure().artifacts())?;
+                        operation
+                            .reserve::<NativeOccurrenceOrigin>(1)
+                            .map_err(|error| {
+                                CompileError::CompilerEvidence(Box::new(error.into()))
+                            })?;
+                        let origin = Arc::new(NativeOccurrenceOrigin::HeldPackageSlot {
+                            home: row.binding(),
+                            slot: slot_number,
+                            package: acquired.occurrence(),
+                            closure: *acquired.closure().identity(),
+                        });
                         for retained in acquired.selected_occurrences() {
-                            if let Some(old) = held_nodes.get(&retained.occurrence()) {
-                                if !old.same_linkage(&retained) {
-                                    return Err(failure(
-                                        "held acquired occurrence has competing exact linkage",
-                                    ));
-                                }
-                            } else {
-                                held_nodes.insert(retained.occurrence(), retained);
-                            }
+                            merge_native_occurrence(
+                                &mut held_nodes,
+                                retained,
+                                Arc::clone(&origin),
+                                NativeOccurrenceConflictSite::HeldPackageDependency,
+                                &conflict_context,
+                                operation,
+                            )?;
                         }
                         DraftPackage::Held(acquired.clone())
                     };
@@ -1346,33 +1492,56 @@ pub(crate) fn link_native_target(
             // Equal code does not reissue its authorizing child occurrences.
             // Current source correlation is borrowed separately by this target.
             artifacts = artifacts.retain_custody(prior.closure().artifacts())?;
+            operation
+                .reserve::<NativeOccurrenceOrigin>(1)
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            let origin = Arc::new(NativeOccurrenceOrigin::HeldHome {
+                root: home_rows[index].binding(),
+                closure: *prior.closure().identity(),
+            });
             for original in prior.selected_occurrences() {
-                if let Some(previous) = nodes.get(&original.occurrence()) {
-                    if !previous.same_linkage(&original) {
-                        return Err(failure(
-                            "selected HOME history has competing exact occurrence grants",
-                        ));
-                    }
-                } else {
-                    nodes.insert(original.occurrence(), original);
-                }
+                merge_native_occurrence(
+                    &mut nodes,
+                    original,
+                    Arc::clone(&origin),
+                    NativeOccurrenceConflictSite::SelectedHomeHistory,
+                    &conflict_context,
+                    operation,
+                )?;
             }
         } else {
-            nodes.insert(linked[index].occurrence(), linked[index].clone());
+            operation
+                .reserve::<NativeOccurrenceOrigin>(1)
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            operation
+                .reserve::<Arc<NativeOccurrenceOrigin>>(1)
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            nodes.insert(
+                linked[index].occurrence(),
+                ObservedNativeOccurrence {
+                    node: linked[index].clone(),
+                    origin: Arc::new(NativeOccurrenceOrigin::CurrentHome {
+                        root: home_rows[index].binding(),
+                    }),
+                },
+            );
         }
     }
-    for (offset, _) in reached.iter().enumerate() {
+    for (offset, occurrence) in reached.iter().enumerate() {
         let node = linked[home_rows.len() + offset].clone();
-        let id = node.occurrence();
-        if let Some(prior) = nodes.get(&id) {
-            if !prior.same_linkage(&node) {
-                return Err(failure(
-                    "package receipt occurrence changed its closed code",
-                ));
-            }
-        } else {
-            nodes.insert(id, node);
-        }
+        operation
+            .reserve::<NativeOccurrenceOrigin>(1)
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        merge_native_occurrence(
+            &mut nodes,
+            node,
+            Arc::new(NativeOccurrenceOrigin::CurrentPackage {
+                occurrence: *occurrence,
+            }),
+            NativeOccurrenceConflictSite::PackageReceipt,
+            &conflict_context,
+            operation,
+        )?;
     }
     // Fresh manifest choices used only to corroborate a held HOME head are not
     // executable demand. Preserve only actual selected HOME and target roots.
@@ -1397,11 +1566,11 @@ pub(crate) fn link_native_target(
         let node = nodes
             .get(&occurrence)
             .ok_or_else(|| failure("selected exact occurrence is absent"))?;
-        pending.extend(node.children());
+        pending.extend(node.node.children());
     }
     nodes.retain(|occurrence, _| selected.contains(occurrence));
     let closure = AcquiredNativeClosure::from_occurrences(
-        nodes.into_values().collect(),
+        nodes.into_values().map(|observed| observed.node).collect(),
         artifacts,
         operation,
     )?;

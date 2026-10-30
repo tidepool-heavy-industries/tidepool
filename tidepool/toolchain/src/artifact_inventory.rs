@@ -17,7 +17,14 @@ mod package_occurrence_linkage_tests;
 mod properties;
 
 mod compiler_projection;
+mod native_occurrence_conflict;
+#[cfg(test)]
+pub(crate) use compiler_projection::assert_occurrence_merge_diagnostics;
 pub(crate) use compiler_projection::ExpectedCheckedValueClosure;
+pub use native_occurrence_conflict::{
+    NativeOccurrenceConflict, NativeOccurrenceConflictEvidence, NativeOccurrenceConflictSite,
+    NativeOccurrenceOrigin, NativeOccurrenceWitness, NativeSlotDifference, NativeSlotEvidence,
+};
 mod native_availability;
 #[cfg(test)]
 pub(crate) use compiler_projection::RecordedCompilerRole;
@@ -1727,6 +1734,10 @@ pub enum ProgramExtensionRefusal {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArtifactInventoryFailure {
+    #[error("{conflict}")]
+    NativeOccurrenceConflict {
+        conflict: Box<NativeOccurrenceConflict>,
+    },
     #[error("package code {artifact:?} refused: {reason:?}")]
     PackageCode {
         artifact: ArtifactId,
@@ -2096,6 +2107,14 @@ impl ArtifactInventoryError {
     /// Only immutable evidence from the refused admission is retained. Reading
     /// these diagnostics cannot admit either artifact or change its scope.
     pub(crate) fn retain_owner_conflict(&self, root: &std::path::Path) -> std::io::Result<()> {
+        if let ArtifactInventoryFailure::NativeOccurrenceConflict { conflict } = &self.failure {
+            let root = root.join("owner-conflict");
+            std::fs::create_dir(&root)?;
+            return std::fs::write(
+                root.join("index.json"),
+                serde_json::to_vec_pretty(conflict).map_err(std::io::Error::other)?,
+            );
+        }
         let Some(evidence) = &self.owner_conflict else {
             return Ok(());
         };

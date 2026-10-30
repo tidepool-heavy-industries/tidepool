@@ -1,6 +1,9 @@
 //! Closed executable occurrences derived from their actual acquisition owners.
 
 use super::*;
+use crate::artifact_inventory::{
+    NativeOccurrenceOrigin, NativeOccurrenceWitness, NativeSlotDifference, NativeSlotEvidence,
+};
 use crate::certified_products::{AcquiredHomeCodeGrant, SelectedNativeImport};
 use tidepool_repr::native_code::{NativeCodeComponent, NativeCodePlan, NativeCodePlanImport};
 
@@ -16,6 +19,47 @@ pub(super) enum CheckedNativeSlot {
     },
 }
 impl CheckedNativeSlot {
+    fn evidence(&self) -> NativeSlotEvidence {
+        match self {
+            Self::Code { occurrence, value } => NativeSlotEvidence::Code {
+                occurrence: *occurrence,
+                value: value.0,
+            },
+            Self::Retained {
+                binding,
+                requirement,
+            } => {
+                // Hash only the first differing symbol, without retaining or
+                // rendering authored names. Length prefixes preserve boundaries.
+                let identity = requirement.identity();
+                let mut hash = Sha256::new();
+                hash.update(b"Tidepool native slot diagnostic identity v1\0");
+                for field in [
+                    &identity.unit,
+                    &identity.module,
+                    &identity.namespace,
+                    &identity.occurrence,
+                ] {
+                    hash.update((field.len() as u64).to_le_bytes());
+                    hash.update(field.as_bytes());
+                }
+                match &identity.record_parent {
+                    None => hash.update([0]),
+                    Some(parent) => {
+                        hash.update([1]);
+                        hash.update((parent.len() as u64).to_le_bytes());
+                        hash.update(parent.as_bytes());
+                    }
+                }
+                NativeSlotEvidence::Retained {
+                    binding: *binding,
+                    generation: requirement.generation(),
+                    type_artifact: requirement.type_artifact().copied(),
+                    identity_sha256: hash.finalize().into(),
+                }
+            }
+        }
+    }
     fn selector(&self) -> NativeGrantSelector {
         match self {
             Self::Code { occurrence, .. } => NativeGrantSelector::Code(*occurrence),
@@ -77,6 +121,19 @@ impl NativeAcquiredOccurrence {
             && self.code() == other.code()
             && self.slots() == other.slots()
     }
+    pub(crate) fn conflict_witness(
+        &self,
+        origin: NativeOccurrenceOrigin,
+    ) -> NativeOccurrenceWitness {
+        NativeOccurrenceWitness {
+            origin,
+            code: *self.code().id().as_bytes(),
+            slots: self.slots().len() as u64,
+        }
+    }
+    pub(crate) fn first_slot_difference(&self, other: &Self) -> NativeSlotDifference {
+        first_slot_difference(self.slots(), other.slots())
+    }
     pub(super) fn home_grant(&self) -> Option<&AcquiredHomeCodeGrant> {
         match self {
             Self::Home(node) => Some(&node.grant),
@@ -101,6 +158,206 @@ impl NativeAcquiredOccurrence {
                 occurrence: node.grant.index(),
             },
         }
+    }
+}
+
+fn first_slot_difference(
+    existing: &[CheckedNativeSlot],
+    incoming: &[CheckedNativeSlot],
+) -> NativeSlotDifference {
+    for (index, (old, new)) in existing.iter().zip(incoming).enumerate() {
+        if old != new {
+            return NativeSlotDifference::At {
+                index: index as u64,
+                existing: old.evidence(),
+                incoming: new.evidence(),
+            };
+        }
+    }
+    let index = existing.len().min(incoming.len());
+    match (existing.get(index), incoming.get(index)) {
+        (None, Some(new)) => NativeSlotDifference::ExistingEnded {
+            index: index as u64,
+            incoming: new.evidence(),
+        },
+        (Some(old), None) => NativeSlotDifference::IncomingEnded {
+            index: index as u64,
+            existing: old.evidence(),
+        },
+        _ => NativeSlotDifference::Identical,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_actual_target_conflict_diagnostics(target: &LinkedNativeTarget) {
+    let existing = target
+        .closure()
+        .occurrences
+        .values()
+        .find(|node| {
+            matches!(node.as_ref(), NativeAcquiredOccurrence::Home(_))
+                && node.slots().iter().any(|slot| {
+                    matches!(
+                        slot,
+                        CheckedNativeSlot::Code {
+                            occurrence: NativeOccurrenceId::Package { .. },
+                            ..
+                        }
+                    )
+                })
+        })
+        .expect("the actual package-bearing fixture has a HOME code slot")
+        .as_ref()
+        .clone();
+    let NativeCodeGrant::Home { binding, .. } = existing.grant() else {
+        panic!("actual HOME grant")
+    };
+    let mut changed = existing.clone();
+    let NativeAcquiredOccurrence::Home(home) = &mut changed else {
+        unreachable!()
+    };
+    let mut slots = home.slots.to_vec();
+    let Some((index, CheckedNativeSlot::Code { occurrence, value })) =
+        slots.iter_mut().enumerate().find(|(_, slot)| {
+            matches!(
+                slot,
+                CheckedNativeSlot::Code {
+                    occurrence: NativeOccurrenceId::Package { .. },
+                    ..
+                }
+            )
+        })
+    else {
+        unreachable!()
+    };
+    let original_occurrence = *occurrence;
+    let NativeOccurrenceId::Package {
+        occurrence: package_index,
+        ..
+    } = occurrence
+    else {
+        unreachable!()
+    };
+    *package_index ^= 1;
+    let first_difference = NativeSlotDifference::At {
+        index: index as u64,
+        existing: NativeSlotEvidence::Code {
+            occurrence: original_occurrence,
+            value: value.0,
+        },
+        incoming: NativeSlotEvidence::Code {
+            occurrence: *occurrence,
+            value: value.0,
+        },
+    };
+    home.slots = slots.into();
+    let NativeOccurrenceId::Package { stage_id, .. } = original_occurrence else {
+        unreachable!()
+    };
+    let package = target
+        .closure()
+        .get(original_occurrence)
+        .expect("actual issued package child");
+    let NativeCodeGrant::Package { product, .. } = package.grant() else {
+        unreachable!()
+    };
+    // Corrupt only a copied ordered observation at the real refusal seam.
+    // No changed grant escapes this assertion or enters an acquired closure.
+    crate::artifact_inventory::assert_occurrence_merge_diagnostics(
+        existing.clone(),
+        changed,
+        binding,
+        *target.closure().identity(),
+        stage_id,
+        product.code().owner().compiler_sha256,
+        product.code().owner().profile_sha256,
+        first_difference,
+    );
+}
+
+#[cfg(test)]
+pub(crate) mod conflict_observation_tests {
+    use super::*;
+    use crate::artifact_inventory::ArtifactSelectionId;
+
+    pub(crate) fn first_ordered_difference_and_length_evidence_are_exact() {
+        let occurrence = NativeOccurrenceId::Package {
+            stage_id: [7; 32],
+            occurrence: 29,
+        };
+        let old = CheckedNativeSlot::Code {
+            occurrence,
+            value: ValueId(31),
+        };
+        let new = CheckedNativeSlot::Code {
+            occurrence,
+            value: ValueId(37),
+        };
+        assert_eq!(
+            first_slot_difference(&[old.clone(), old.clone()], &[old.clone(), new.clone()]),
+            NativeSlotDifference::At {
+                index: 1,
+                existing: old.evidence(),
+                incoming: new.evidence()
+            }
+        );
+        assert_eq!(
+            first_slot_difference(&[old.clone()], &[old.clone(), new.clone()]),
+            NativeSlotDifference::ExistingEnded {
+                index: 1,
+                incoming: new.evidence()
+            }
+        );
+        assert_eq!(
+            first_slot_difference(&[old.clone(), new.clone()], &[old.clone()]),
+            NativeSlotDifference::IncomingEnded {
+                index: 1,
+                existing: new.evidence()
+            }
+        );
+        assert_eq!(
+            first_slot_difference(&[old.clone()], &[old]),
+            NativeSlotDifference::Identical
+        );
+    }
+
+    pub(crate) fn retained_identity_difference_is_observed_without_rendering_names() {
+        let binding = ArtifactBinding {
+            artifact: ArtifactId([11; 32]),
+            selection: ArtifactSelectionId([13; 32]),
+        };
+        let slot = |name: &str| CheckedNativeSlot::Retained {
+            binding,
+            requirement: NativeRetainedRequirement::new(
+                tidepool_repr::execution_schema::SymbolIdentity {
+                    unit: "main".into(),
+                    module: "PrivateSource".into(),
+                    namespace: "value".into(),
+                    occurrence: name.into(),
+                    record_parent: None,
+                },
+                17,
+                Some([19; 32]),
+            ),
+        };
+        let old = slot("private_existing_name");
+        let new = slot("private_incoming_name");
+        let difference = first_slot_difference(&[old], &[new]);
+        let NativeSlotDifference::At {
+            index: 0,
+            existing,
+            incoming,
+        } = &difference
+        else {
+            panic!("first retained difference")
+        };
+        assert_ne!(existing, incoming);
+        let encoded = serde_json::to_string(&difference).unwrap();
+        assert!(
+            !encoded.contains("private_existing_name")
+                && !encoded.contains("private_incoming_name")
+                && !encoded.contains("PrivateSource")
+        );
     }
 }
 
