@@ -94,6 +94,11 @@ It sits below `tidepool-runtime` and must not depend on runtime/session errors.
   custody seeds (including overlap with selected roots), namespace and proof scopes
   through the final consumer. Test repeated restoration and baseline binding with
   actual linked closures, not only isolated map round trips.
+- World stage receipts and certificates carry exact original compiler TYPE
+  inputs separately from selected runtime inputs. Lowering may remove runtime
+  demand without removing the TYPE selection needed to check the original cell.
+  Authenticate both lists against their immutable World, operand or prior-stage
+  issuer; only the runtime list grants binding demand and native root custody.
 - Compiler Worlds support empty and TYPE-only contexts as well as published
   source and notebook declarations. Import lines carry syntax; published sources
   retain lexical proof through `with_published_source_originals`, while notebook

@@ -3485,22 +3485,25 @@ fn expressions_allocate_no_bindings_across_publication_and_recovery() {
         .unwrap();
     bootstrap_world_for(&mut resident, &recipe, &source);
 
-    for (cell, expected) in [
-        ("(41 :: Int)", vec![]),
-        ("pure (42 :: Int)", vec![]),
-        ("error \"must remain lazy\" :: Int", vec![]),
+    for (cell, expected, expected_writes) in [
+        ("(41 :: Int)", vec![], vec![]),
+        ("pure (42 :: Int)", vec![], vec![]),
+        ("error \"must remain lazy\" :: Int", vec![], vec![]),
         (
             "observation0 <- pure (43 :: Int)\n(observation0 + 1 :: Int)",
             vec!["observation0"],
+            vec!["observation0"],
         ),
-        ("(observation0 + 1 :: Int)", vec!["observation0"]),
+        ("(observation0 + 1 :: Int)", vec!["observation0"], vec![]),
         (
             "if observation0 + 1 == (44 :: Int) then pure () else error \"prior binding changed\"",
             vec!["observation0"],
+            vec![],
         ),
         (
             "reused <- pure (observation0 + 2 :: Int)\npure reused",
             vec!["observation0", "reused"],
+            vec!["reused"],
         ),
     ] {
         let before_residency = resident.state.residency();
@@ -3536,13 +3539,6 @@ fn expressions_allocate_no_bindings_across_publication_and_recovery() {
             .unwrap()
             .bindings;
         let intent = resident.freeze_private_execution(&execution).unwrap();
-        let expected_writes = if cell.contains("observation0 <-") {
-            vec!["observation0"]
-        } else if cell.contains("reused <-") {
-            vec!["reused"]
-        } else {
-            vec![]
-        };
         let writes = intent
             .native_write_ids()
             .iter()

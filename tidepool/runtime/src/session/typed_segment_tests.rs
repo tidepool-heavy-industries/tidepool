@@ -1492,7 +1492,7 @@ fn produced_capture_types_cross_a_declaration_barrier_without_replaying_effects(
 
 #[test]
 fn inherited_prior_stage_capture_preserves_effect_metadata_without_replay() {
-    use tidepool_toolchain::compiler_world::WorldCellRuntimeInputOrigin;
+    use tidepool_toolchain::compiler_world::WorldCellInputOrigin;
 
     let mut session = SemanticSession::new();
     let source = include_str!("fixtures/typed-segment-inherited-effect-capture.hs")
@@ -1517,8 +1517,7 @@ fn inherited_prior_stage_capture_preserves_effect_metadata_without_replay() {
                         .iter()
                         .find(|input| input.occurrence() == "inheritedEffectValue")
                         .expect("the effectful declaration retains its original produced value");
-                    let WorldCellRuntimeInputOrigin::PriorStage { producer, consumer } =
-                        captured.origin()
+                    let WorldCellInputOrigin::PriorStage { producer, consumer } = captured.origin()
                     else {
                         panic!("the same cell's value must retain prior-stage provenance");
                     };
@@ -1546,9 +1545,7 @@ fn inherited_prior_stage_capture_preserves_effect_metadata_without_replay() {
 
 #[test]
 fn transitive_prior_home_chain_preserves_historical_and_produced_captures() {
-    use tidepool_toolchain::compiler_world::{
-        DependencyTerminalOrigin, WorldCellRuntimeInputOrigin,
-    };
+    use tidepool_toolchain::compiler_world::{DependencyTerminalOrigin, WorldCellInputOrigin};
 
     let mut session = SemanticSession::new();
     session
@@ -1608,7 +1605,7 @@ fn transitive_prior_home_chain_preserves_historical_and_produced_captures() {
                     assert!(
                     selected.inputs().iter().any(|input| {
                         input.occurrence() == "chainCurrentValue"
-                            && matches!(input.origin(), WorldCellRuntimeInputOrigin::PriorStage {
+                            && matches!(input.origin(), WorldCellInputOrigin::PriorStage {
                             producer, consumer
                         } if producer < consumer && consumer == *first && consumer < last.index())
                     }),

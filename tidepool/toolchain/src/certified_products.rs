@@ -14406,6 +14406,16 @@ pub(crate) fn certify_products_with_validation(
         &inherited_seals,
         validation,
     )?;
+    #[cfg(test)]
+    finalized_module::assert_omitted_value_selection_refuses(
+        &receipt.finalization,
+        captured_payload_root,
+        producer_sha256,
+        selected_session_values.as_slice(),
+        produced_types,
+        &inherited_seals,
+        validation,
+    );
     for interface in &value_interfaces {
         let value = interface.interface();
         let key = (value.unit().to_owned(), value.module().to_owned());
@@ -39334,3 +39344,6 @@ None,
         ));
     }
 }
+
+#[cfg(test)]
+pub(crate) use finalized_module::omitted_value_selection_control_count;

@@ -19,7 +19,7 @@ pub struct SelectedSessionValueOwners(Arc<[SessionModule]>);
 
 impl SelectedSessionValueOwners {
     /// World certificate selection follows the exact imported interfaces,
-    /// including an unused operation operand. The checked owner already has
+    /// independently of runtime value demand. The checked owner already has
     /// distinct, validated Val identities; no names or broader inventory need
     /// to be parsed again. This does not select runtime values.
     pub(crate) fn from_checked_imports(

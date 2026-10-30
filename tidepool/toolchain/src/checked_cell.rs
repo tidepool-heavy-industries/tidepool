@@ -1756,15 +1756,10 @@ impl CheckedValueImportAuthority {
         let operation = program.validation().inventory.as_ref();
         let producer = program.reservation().plan().producer_sha256();
         let mut values = BTreeMap::<String, CapturedValueInterface>::new();
-        // The operation's actual operand is compiler availability even when
-        // this stage has no runtime demand for it. This does not alter the
-        // stage's selected runtime witnesses or native root custody.
-        let operand = program.reservation().plan().operand();
-        for original in stage
-            .demanded_rows()
-            .iter()
-            .chain(operand.map(|operand| operand.checked_row()))
-        {
+        // Compiler TYPE selection and native runtime demand are independent.
+        // These exact rows were authenticated against the immutable World,
+        // operand, or prior-stage producer by preparation admission.
+        for original in stage.compiler_rows() {
             crate::host_work::checkpoint()?;
             operation
                 .charge(1)
@@ -2605,12 +2600,12 @@ pub enum CellStageRetainedInput<'a> {
 /// An explicit incoming selection coupled to its actual checked value row.
 /// A prior-stage input borrows the row from its same-cell sealed producer.
 pub struct SelectedStageRuntimeInput<'a> {
-    selected: &'a crate::compiler_world::WorldCellRuntimeInput,
+    selected: &'a crate::compiler_world::WorldCellInput,
     checked_row: &'a Arc<CheckedValueArtifact>,
 }
 
 impl SelectedStageRuntimeInput<'_> {
-    pub fn origin(&self) -> crate::compiler_world::WorldCellRuntimeInputOrigin {
+    pub fn origin(&self) -> crate::compiler_world::WorldCellInputOrigin {
         self.selected.origin()
     }
     pub fn session_var(&self) -> tidepool_repr::SessionVarId {
@@ -3015,7 +3010,7 @@ impl ExactCompiledItem {
         &self,
         witness: crate::linked_native::CellStageSlotWitness<'_>,
     ) -> Result<Option<CellStageRetainedInput<'_>>, CompileError> {
-        use crate::compiler_world::WorldCellRuntimeInputOrigin;
+        use crate::compiler_world::WorldCellInputOrigin;
         use crate::linked_native::CellStageSlotOrigin;
         if !self.shares_target(witness.target().prepared()) {
             return Ok(None);
@@ -3068,9 +3063,10 @@ impl ExactCompiledItem {
             selected.symbol() == leaf.identity() && selected.generation() == leaf.generation()
         }) {
             let checked_row = match selected.origin() {
-                WorldCellRuntimeInputOrigin::BaseWorld
-                | WorldCellRuntimeInputOrigin::CellOperand => selected.checked_row(),
-                WorldCellRuntimeInputOrigin::PriorStage { producer, consumer } => self
+                WorldCellInputOrigin::BaseWorld | WorldCellInputOrigin::CellOperand => {
+                    selected.checked_row()
+                }
+                WorldCellInputOrigin::PriorStage { producer, consumer } => self
                     .settled_values
                     .rows
                     .iter()

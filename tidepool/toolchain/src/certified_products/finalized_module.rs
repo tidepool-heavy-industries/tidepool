@@ -2276,3 +2276,60 @@ mod tests {
         assert!(issue(&decoded, &[selected], &inherited).is_ok());
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    static OMITTED_VALUE_SELECTION_CONTROLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn omitted_value_selection_control_count() -> usize {
+    OMITTED_VALUE_SELECTION_CONTROLS.with(std::cell::Cell::get)
+}
+
+/// Remove only the compiler selection from a genuine successful capture.
+/// Its exact envelope and produced-output facts remain unchanged.
+#[cfg(test)]
+pub(super) fn assert_omitted_value_selection_refuses(
+    envelope: &FinalizationEnvelope,
+    root: &Path,
+    producer: [u8; 32],
+    selected: &[tidepool_repr::SessionModule],
+    produced: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
+    inherited: &BTreeMap<(String, String), [u8; 32]>,
+    validation: &mut PackageInterfaceValidation,
+) {
+    let captured_input = selected.iter().find(|owner| {
+        let module = owner.module_name();
+        envelope
+            .value_interfaces
+            .contains_key(&("main".into(), module.clone()))
+            && !produced
+                .into_iter()
+                .flat_map(|outputs| outputs.interfaces())
+                .any(|output| {
+                    output.interface().unit() == "main" && output.interface().module() == module
+                })
+    });
+    let Some(omitted) = captured_input else {
+        return;
+    };
+    let remaining = selected
+        .iter()
+        .copied()
+        .filter(|owner| owner != omitted)
+        .collect::<Vec<_>>();
+    let refusal = issue_value_interfaces(
+        envelope, root, producer, &remaining, produced, inherited, validation,
+    );
+    assert!(
+        matches!(
+            refusal,
+            Err(CertificationError::Mismatch(
+                "captured value was not selected by the request"
+            ))
+        ),
+        "omitted compiler input must refuse against the unchanged captured interface"
+    );
+    OMITTED_VALUE_SELECTION_CONTROLS.with(|count| count.set(count.get() + 1));
+}

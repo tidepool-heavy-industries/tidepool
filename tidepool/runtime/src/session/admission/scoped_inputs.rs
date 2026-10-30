@@ -8,7 +8,7 @@ use tidepool_toolchain::checked_cell::{
     CellStageRetainedInput, CheckedValueArtifact, ExactCheckedItem, ExactCompiledItem,
 };
 use tidepool_toolchain::compiler_world::SelectedDependencyTerminal;
-use tidepool_toolchain::compiler_world::{DependencyTerminalOrigin, WorldCellRuntimeInputOrigin};
+use tidepool_toolchain::compiler_world::{DependencyTerminalOrigin, WorldCellInputOrigin};
 use tidepool_toolchain::linked_native::{
     CellStageSlotWitness, HistoricalSlotWitness, LinkedNativeTarget, VerifiedRetainedSlotDemander,
 };
@@ -365,8 +365,7 @@ impl ScopedResolvedInputs {
                 match (evidence, selected.origin()) {
                     (
                         ScopedValueEvidence::Admitted { row, .. },
-                        WorldCellRuntimeInputOrigin::BaseWorld
-                        | WorldCellRuntimeInputOrigin::CellOperand,
+                        WorldCellInputOrigin::BaseWorld | WorldCellInputOrigin::CellOperand,
                     ) => {
                         let expected = selected.checked_row();
                         if !Arc::ptr_eq(expected, row) {
@@ -376,7 +375,7 @@ impl ScopedResolvedInputs {
                     }
                     (
                         ScopedValueEvidence::Produced { row, .. },
-                        WorldCellRuntimeInputOrigin::PriorStage { producer, consumer },
+                        WorldCellInputOrigin::PriorStage { producer, consumer },
                     ) => {
                         if producer >= consumer
                             || consumer > stage
@@ -1142,8 +1141,7 @@ mod tests {
         else {
             panic!("cross-stage produced value requires explicit stage selection")
         };
-        let WorldCellRuntimeInputOrigin::PriorStage { producer, consumer } = selected.origin()
-        else {
+        let WorldCellInputOrigin::PriorStage { producer, consumer } = selected.origin() else {
             panic!("earlier stage input must retain its producer/consumer origin")
         };
         assert!(

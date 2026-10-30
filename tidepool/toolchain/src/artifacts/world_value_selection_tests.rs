@@ -514,6 +514,8 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
     // runtime tests link the production toolchain library. The preparation and
     // admission callbacks below execute synchronously on this thread.
     let controls_before = crate::declaration_context::borrowed_type_admission_control_count();
+    let selection_controls_before =
+        crate::certified_products::omitted_value_selection_control_count();
     let ((prepared, checked), admission) = settle(|| {
         let visible = world.with_visible_host_bindings(
             0,
@@ -590,6 +592,11 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         .seal(&admission)
         .expect("actual visible-value declaration END");
     checked.assert_actual_base_world_row_refusals();
+    assert!(
+        crate::certified_products::omitted_value_selection_control_count()
+            > selection_controls_before,
+        "actual captured BaseWorld TYPE must reject omitted compiler selection"
+    );
     assert_eq!(program.items().len(), 1);
     assert!(program.items()[0]
         .checked_item()
@@ -599,6 +606,54 @@ fn real_world_value_selection_preserves_physical_owner_and_item_prefix() {
         crate::declaration_context::borrowed_type_admission_control_count() > controls_before,
         "the visible prior-request declaration must execute exact, omitted, and changed TYPE admission controls"
     );
+    for (body, use_operand, expected_compiler_rows) in [
+        ("(1 :: Int)", true, 0),
+        ("(input :: Int)", true, 1),
+        ("(supplied :: Int)", false, 1),
+    ] {
+        let (prepared, admission) = settle(|| {
+            let visible = world.with_visible_host_bindings(
+                0,
+                [
+                    crate::compiler_world::CompilerWorldHostBinding::from_checked_execution(
+                        "supplied",
+                        operand.symbol(),
+                        operand.session_var(),
+                        1,
+                        Arc::clone(&execution),
+                    ),
+                ],
+            )?;
+            let checked = prepare_checked(
+                &endpoint,
+                if use_operand { &world } else { visible.world() },
+                &source,
+                body,
+                use_operand.then(|| Arc::clone(&operand)),
+                &[],
+            )?;
+            assert_eq!(checked.stages().len(), 1);
+            let stage = &checked.stages()[0];
+            assert_eq!(stage.compiler_rows().len(), expected_compiler_rows);
+            assert!(stage.demanded_rows().is_empty());
+            assert!(checked.runtime_binding_demand().existing().is_empty());
+            assert!(checked.runtime_binding_demand().prior_stage().is_empty());
+            let imports = crate::checked_cell::CheckedValueImportAuthority::from_world_stage(
+                &checked, stage,
+            )?;
+            assert_eq!(imports.value_owners().len(), expected_compiler_rows);
+            prepare_world_cell_program(checked)
+        });
+        let program = prepared
+            .seal(&admission)
+            .expect("compiler-only TYPE capture seals without a runtime root");
+        assert_eq!(program.items().len(), 1);
+        assert!(program.items()[0]
+            .native()
+            .expect("expression native evidence")
+            .value_interface_certificate()
+            .is_none());
+    }
 }
 
 #[test]
@@ -2066,7 +2121,15 @@ fn prepare_checked_with_template(
         }),
         operand,
     )?;
-    assert_eq!(plan.items().len(), values.len());
+    if values.is_empty() {
+        assert!(!plan.items().is_empty());
+        assert!(plan
+            .items()
+            .iter()
+            .all(|item| item.kind() == crate::cell_plan::ParsedCellPlanKind::Expression));
+    } else {
+        assert_eq!(plan.items().len(), values.len());
+    }
     let origin = CompilerTransactionOrigin::current().expect("actual compiler transaction");
     let subject = WorldCellAdmissionSubject::for_source_transaction(
         &origin,
@@ -2076,26 +2139,33 @@ fn prepare_checked_with_template(
         1,
         [b"compiler-only physical selection control".to_vec()],
     )?;
-    let requests = values
-        .iter()
-        .map(
-            |(generation, name)| crate::cell_plan::WorldCellReservationRequest::Bind {
-                value: *generation,
-                bindings: vec![(
-                    (*name).into(),
-                    tidepool_repr::SessionVarId::from_extract(
-                        tidepool_codegen::prepared_program::session_var_id(
-                            &tidepool_repr::SessionModule::val(tidepool_repr::Generation(
-                                *generation,
-                            ))
-                            .module_name(),
-                            name,
+    let requests = if values.is_empty() {
+        plan.items()
+            .iter()
+            .map(|_| crate::cell_plan::WorldCellReservationRequest::Expression)
+            .collect()
+    } else {
+        values
+            .iter()
+            .map(
+                |(generation, name)| crate::cell_plan::WorldCellReservationRequest::Bind {
+                    value: *generation,
+                    bindings: vec![(
+                        (*name).into(),
+                        tidepool_repr::SessionVarId::from_extract(
+                            tidepool_codegen::prepared_program::session_var_id(
+                                &tidepool_repr::SessionModule::val(tidepool_repr::Generation(
+                                    *generation,
+                                ))
+                                .module_name(),
+                                name,
+                            ),
                         ),
-                    ),
-                )],
-            },
-        )
-        .collect();
+                    )],
+                },
+            )
+            .collect()
+    };
     let reservation = plan.reserve(plan.issue_admission_token(subject, requests)?)?;
     crate::compiler_world::admit_world_cell_program(
         endpoint,

@@ -7523,7 +7523,7 @@ mod module_product_tests {
                         .expect("actual final World target")
                         .target_native_inputs(),
                 );
-                use crate::compiler_world::WorldCellRuntimeInputOrigin;
+                use crate::compiler_world::WorldCellInputOrigin;
                 assert_eq!(checked.stages().len(), 3);
                 assert_eq!(checked.stages()[0].ordinals(), &[0]);
                 assert_eq!(checked.stages()[1].ordinals(), &[1]);
@@ -7551,7 +7551,7 @@ mod module_product_tests {
                         assert!(input.checked_row().is_none());
                         assert!(matches!(
                             input.origin(),
-                            WorldCellRuntimeInputOrigin::PriorStage {
+                            WorldCellInputOrigin::PriorStage {
                                 producer: 0,
                                 consumer: 1 | 2,
                             }

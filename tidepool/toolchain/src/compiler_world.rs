@@ -5892,7 +5892,9 @@ pub(crate) struct CheckedWorldCellStage {
     identity: WorldCellStageIdentity,
     ordinals: Vec<usize>,
     outputs: WorldStageOutputs,
-    selected_inputs: Vec<WorldCellRuntimeInput>,
+    compiler_inputs: Vec<WorldCellInput>,
+    compiler_rows: Vec<Arc<CheckedValueArtifact>>,
+    runtime_inputs: Vec<WorldCellInput>,
     dependencies: Arc<SealedStageDependencies>,
     demanded_rows: Vec<Arc<CheckedValueArtifact>>,
     demanded_session_bindings: Vec<tidepool_repr::SessionVarId>,
@@ -5912,6 +5914,9 @@ impl CheckedWorldCellStage {
     }
     pub(crate) fn contains_output(&self, path: &Path) -> bool {
         path.starts_with(format!("stage-{}", self.ordinals[0]))
+    }
+    pub(crate) fn compiler_rows(&self) -> &[Arc<CheckedValueArtifact>] {
+        &self.compiler_rows
     }
     pub(crate) fn demanded_rows(&self) -> &[Arc<CheckedValueArtifact>] {
         &self.demanded_rows
@@ -5948,13 +5953,13 @@ impl<'a> WorldCellRuntimeInputs<'a> {
     pub fn stage_first_ordinal(&self) -> usize {
         self.stage.ordinals[0]
     }
-    pub fn inputs(&self) -> &'a [WorldCellRuntimeInput] {
-        &self.stage.selected_inputs
+    pub fn inputs(&self) -> &'a [WorldCellInput] {
+        &self.stage.runtime_inputs
     }
 }
 
 #[derive(Clone, Debug)]
-enum WorldCellRuntimeInputSource {
+enum WorldCellInputSource {
     BaseWorld {
         binding: WorldBindingFact,
         seal: ParsedWorldRowSeal,
@@ -5979,11 +5984,11 @@ struct WorldPriorProducedInput {
 /// Input evidence linked to its actual issuing binding, operand or captured
 /// producer output. It grants no access to a live runtime value.
 #[derive(Clone, Debug)]
-pub struct WorldCellRuntimeInput {
+pub struct WorldCellInput {
     occurrence: String,
-    source: WorldCellRuntimeInputSource,
+    source: WorldCellInputSource,
 }
-impl WorldCellRuntimeInput {
+impl WorldCellInput {
     fn view(&self) -> WorldInputRefView<'_> {
         let (origin, symbol, session_var, defining_scope, generation, seal): (
             _,
@@ -5993,30 +5998,30 @@ impl WorldCellRuntimeInput {
             _,
             &[u8],
         ) = match &self.source {
-            WorldCellRuntimeInputSource::BaseWorld { binding, seal } => (
-                WorldCellRuntimeInputOrigin::BaseWorld,
+            WorldCellInputSource::BaseWorld { binding, seal } => (
+                WorldCellInputOrigin::BaseWorld,
                 &binding.symbol,
                 binding.session_var.raw(),
                 binding.defining_scope,
                 binding.row.owner().gen.0,
                 seal.encoded.as_slice(),
             ),
-            WorldCellRuntimeInputSource::CellOperand { operand, seal } => (
-                WorldCellRuntimeInputOrigin::CellOperand,
+            WorldCellInputSource::CellOperand { operand, seal } => (
+                WorldCellInputOrigin::CellOperand,
                 operand.symbol(),
                 operand.session_var().raw(),
                 operand.defining_scope(),
                 operand.generation(),
                 seal.encoded.as_slice(),
             ),
-            WorldCellRuntimeInputSource::PriorStage(prior) => {
+            WorldCellInputSource::PriorStage(prior) => {
                 let binder = &prior
                     .producer
                     .executable()
                     .expect("issued prior producer")
                     .binders()[prior.binder_index];
                 (
-                    WorldCellRuntimeInputOrigin::PriorStage {
+                    WorldCellInputOrigin::PriorStage {
                         producer: prior.producer.index,
                         consumer: prior.consumer,
                     },
@@ -6042,7 +6047,7 @@ impl WorldCellRuntimeInput {
             seal,
         }
     }
-    pub fn origin(&self) -> WorldCellRuntimeInputOrigin {
+    pub fn origin(&self) -> WorldCellInputOrigin {
         self.view().origin
     }
     pub fn occurrence(&self) -> &str {
@@ -6065,9 +6070,9 @@ impl WorldCellRuntimeInput {
     }
     pub fn checked_row(&self) -> Option<&Arc<CheckedValueArtifact>> {
         match &self.source {
-            WorldCellRuntimeInputSource::BaseWorld { binding, .. } => Some(&binding.row),
-            WorldCellRuntimeInputSource::CellOperand { operand, .. } => Some(operand.checked_row()),
-            WorldCellRuntimeInputSource::PriorStage(_) => None,
+            WorldCellInputSource::BaseWorld { binding, .. } => Some(&binding.row),
+            WorldCellInputSource::CellOperand { operand, .. } => Some(operand.checked_row()),
+            WorldCellInputSource::PriorStage(_) => None,
         }
     }
 }
@@ -6080,7 +6085,8 @@ struct DecodedWorldCellStage {
     identity: WorldCellStageIdentity,
     ordinals: Vec<usize>,
     outputs: WorldStageOutputs,
-    selected_inputs: Vec<WorldInputRef>,
+    compiler_inputs: Vec<WorldInputRef>,
+    runtime_inputs: Vec<WorldInputRef>,
     dependency_terminals: Vec<DependencyTerminalReference>,
 }
 #[cfg(test)]
@@ -6459,13 +6465,12 @@ impl CheckedWorldCellProgram {
         let mut existing = std::collections::BTreeSet::new();
         let mut prior_stage = std::collections::BTreeSet::new();
         for stage in &self.output.stages {
-            for input in &stage.selected_inputs {
+            for input in &stage.runtime_inputs {
                 match input.origin() {
-                    WorldCellRuntimeInputOrigin::BaseWorld
-                    | WorldCellRuntimeInputOrigin::CellOperand => {
+                    WorldCellInputOrigin::BaseWorld | WorldCellInputOrigin::CellOperand => {
                         existing.insert(input.session_var().raw());
                     }
-                    WorldCellRuntimeInputOrigin::PriorStage { .. } => {
+                    WorldCellInputOrigin::PriorStage { .. } => {
                         prior_stage.insert(input.session_var().raw());
                     }
                 }
@@ -6657,7 +6662,7 @@ fn world_cell_output_certificate(
         digest.update(&(bytes.len() as u64).to_le_bytes());
         digest.update(bytes);
     };
-    frame(b"TidepoolCheckedWorldCellProgram7");
+    frame(b"TidepoolCheckedWorldCellProgram8");
     frame(reservation.admission_digest());
     frame(&output.plan_receipt_sha256);
     frame(logical.logical_id());
@@ -6732,13 +6737,11 @@ fn world_cell_output_certificate(
     }
     frame(&(output.stages.len() as u64).to_le_bytes());
     for stage in &output.stages {
-        frame_world_stage_selection(
+        frame_world_stage_inputs(
             &stage.identity,
             &stage.ordinals,
-            stage
-                .selected_inputs
-                .iter()
-                .map(WorldCellRuntimeInput::view),
+            stage.compiler_inputs.iter().map(WorldCellInput::view),
+            stage.runtime_inputs.iter().map(WorldCellInput::view),
             &mut frame,
         );
         frame(&(stage.dependencies.rows.len() as u64).to_le_bytes());
@@ -6821,6 +6824,19 @@ fn frame_dependency_terminal(
     frame(&terminal.generation.to_le_bytes());
 }
 
+fn frame_world_stage_inputs<'a>(
+    identity: &WorldCellStageIdentity,
+    ordinals: &[usize],
+    compiler: impl ExactSizeIterator<Item = WorldInputRefView<'a>>,
+    runtime: impl ExactSizeIterator<Item = WorldInputRefView<'a>>,
+    frame: &mut impl FnMut(&[u8]),
+) {
+    frame(b"compiler-inputs");
+    frame_world_stage_selection(identity, ordinals, compiler, frame);
+    frame(b"runtime-inputs");
+    frame_world_stage_selection(identity, ordinals, runtime, frame);
+}
+
 fn frame_world_stage_selection<'a>(
     identity: &WorldCellStageIdentity,
     ordinals: &[usize],
@@ -6835,13 +6851,13 @@ fn frame_world_stage_selection<'a>(
     frame(&(selected.len() as u64).to_le_bytes());
     for input in selected {
         match input.origin {
-            WorldCellRuntimeInputOrigin::BaseWorld => frame(&[0]),
-            WorldCellRuntimeInputOrigin::PriorStage { producer, consumer } => {
+            WorldCellInputOrigin::BaseWorld => frame(&[0]),
+            WorldCellInputOrigin::PriorStage { producer, consumer } => {
                 frame(&[1]);
                 frame(&(producer as u64).to_le_bytes());
                 frame(&(consumer as u64).to_le_bytes());
             }
-            WorldCellRuntimeInputOrigin::CellOperand => frame(&[2]),
+            WorldCellInputOrigin::CellOperand => frame(&[2]),
         }
         frame(input.occurrence.as_bytes());
         for part in [
@@ -7147,13 +7163,13 @@ fn validate_world_native_entry_observation(
 /// The origin is part of the correlation key. A prior row may be demanded by
 /// more than one later stage, and an authored alias may shadow a base binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum WorldCellRuntimeInputOrigin {
+pub enum WorldCellInputOrigin {
     BaseWorld,
     PriorStage { producer: usize, consumer: usize },
     CellOperand,
 }
 
-impl WorldCellRuntimeInputOrigin {
+impl WorldCellInputOrigin {
     fn decode(value: &ciborium::value::Value) -> Result<Self, CompileError> {
         let ciborium::value::Value::Array(fields) = value else {
             return Err(world_response_error(CompilerResponseRejection::Malformed));
@@ -7205,7 +7221,7 @@ struct WorldInputRef {
 /// Borrowed facts used only for ordering, comparison and receipt framing.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct WorldInputRefView<'a> {
-    origin: WorldCellRuntimeInputOrigin,
+    origin: WorldCellInputOrigin,
     occurrence: &'a str,
     symbol: &'a tidepool_repr::execution_schema::SymbolIdentity,
     session_var: u64,
@@ -7228,22 +7244,22 @@ impl Ord for WorldInputRef {
 impl WorldInputRef {
     fn decode(value: &ciborium::value::Value) -> Result<Self, CompileError> {
         let fields = answer_array(value, 7)?;
-        let origin = WorldCellRuntimeInputOrigin::decode(&fields[0])?;
+        let origin = WorldCellInputOrigin::decode(&fields[0])?;
         let bytes = answer_blob(&fields[6])?;
         let source = match origin {
-            WorldCellRuntimeInputOrigin::PriorStage { producer, consumer } => {
+            WorldCellInputOrigin::PriorStage { producer, consumer } => {
                 ParsedWorldInputSource::PriorStage {
                     producer,
                     consumer,
                     interface: answer_hash(&fields[6])?,
                 }
             }
-            WorldCellRuntimeInputOrigin::BaseWorld | WorldCellRuntimeInputOrigin::CellOperand => {
+            WorldCellInputOrigin::BaseWorld | WorldCellInputOrigin::CellOperand => {
                 let seal = ParsedWorldRowSeal {
                     cid: cid::Cid::try_from(bytes).map_err(world_response_decode_error)?,
                     encoded: bytes.to_vec(),
                 };
-                if origin == WorldCellRuntimeInputOrigin::BaseWorld {
+                if origin == WorldCellInputOrigin::BaseWorld {
                     ParsedWorldInputSource::BaseWorld(seal)
                 } else {
                     ParsedWorldInputSource::CellOperand(seal)
@@ -7262,17 +7278,17 @@ impl WorldInputRef {
     fn view(&self) -> WorldInputRefView<'_> {
         let (origin, seal): (_, &[u8]) = match &self.source {
             ParsedWorldInputSource::BaseWorld(seal) => {
-                (WorldCellRuntimeInputOrigin::BaseWorld, &seal.encoded)
+                (WorldCellInputOrigin::BaseWorld, &seal.encoded)
             }
             ParsedWorldInputSource::CellOperand(seal) => {
-                (WorldCellRuntimeInputOrigin::CellOperand, &seal.encoded)
+                (WorldCellInputOrigin::CellOperand, &seal.encoded)
             }
             ParsedWorldInputSource::PriorStage {
                 producer,
                 consumer,
                 interface,
             } => (
-                WorldCellRuntimeInputOrigin::PriorStage {
+                WorldCellInputOrigin::PriorStage {
                     producer: *producer,
                     consumer: *consumer,
                 },
@@ -7469,10 +7485,29 @@ impl SelectedDependencyTerminal {
     }
 }
 
-struct LinkedWorldStageInputs {
-    selected: Vec<WorldCellRuntimeInput>,
+struct LinkedWorldInputReferences {
+    selected: Vec<WorldCellInput>,
     rows: Vec<Arc<CheckedValueArtifact>>,
     session_bindings: Vec<tidepool_repr::SessionVarId>,
+}
+
+#[derive(Clone, Copy)]
+enum WorldStageInputRole {
+    Compiler,
+    Runtime,
+}
+impl WorldStageInputRole {
+    fn inputs(self, stage: &DecodedWorldCellStage) -> &[WorldInputRef] {
+        match self {
+            Self::Compiler => &stage.compiler_inputs,
+            Self::Runtime => &stage.runtime_inputs,
+        }
+    }
+}
+
+struct LinkedWorldStageInputs {
+    compiler: LinkedWorldInputReferences,
+    runtime: LinkedWorldInputReferences,
 }
 
 fn link_world_stage_inputs(
@@ -7483,21 +7518,44 @@ fn link_world_stage_inputs(
     reservation: &crate::cell_plan::CompilerWorldCellReservation,
     operation: &tidepool_repr::execution_schema::InventoryOperation,
 ) -> Result<LinkedWorldStageInputs, CompileError> {
+    let link = |role| {
+        link_world_input_references(
+            role,
+            decoded,
+            stage_table,
+            outputs,
+            captured_files,
+            reservation,
+            operation,
+        )
+    };
+    Ok(LinkedWorldStageInputs {
+        compiler: link(WorldStageInputRole::Compiler)?,
+        runtime: link(WorldStageInputRole::Runtime)?,
+    })
+}
+
+fn link_world_input_references(
+    role: WorldStageInputRole,
+    decoded: &DecodedWorldCellStage,
+    stage_table: &[DecodedWorldCellStage],
+    outputs: &[Arc<WorldItemOutputEvidence>],
+    captured_files: &BTreeMap<PathBuf, WorldOutputFile>,
+    reservation: &crate::cell_plan::CompilerWorldCellReservation,
+    operation: &tidepool_repr::execution_schema::InventoryOperation,
+) -> Result<LinkedWorldInputReferences, CompileError> {
+    let inputs = role.inputs(decoded);
     operation
-        .reserve::<WorldCellRuntimeInput>(decoded.selected_inputs.len())
-        .and_then(|_| {
-            operation.reserve::<(String, Arc<CheckedValueArtifact>)>(decoded.selected_inputs.len())
-        })
-        .and_then(|_| {
-            operation.reserve::<tidepool_repr::SessionVarId>(decoded.selected_inputs.len())
-        })
+        .reserve::<WorldCellInput>(inputs.len())
+        .and_then(|_| operation.reserve::<(String, Arc<CheckedValueArtifact>)>(inputs.len()))
+        .and_then(|_| operation.reserve::<tidepool_repr::SessionVarId>(inputs.len()))
         .map_err(|e| CompileError::CompilerEvidence(Box::new(e.into())))?;
     let plan = reservation.plan();
     let world = plan.world();
     let mut rows = BTreeMap::<String, Arc<CheckedValueArtifact>>::new();
     let mut bindings = std::collections::BTreeSet::new();
-    let mut selected_inputs = Vec::with_capacity(decoded.selected_inputs.len());
-    for input in &decoded.selected_inputs {
+    let mut selected_inputs = Vec::with_capacity(inputs.len());
+    for input in inputs {
         crate::host_work::checkpoint()?;
         let source = match &input.source {
             ParsedWorldInputSource::BaseWorld(seal) => {
@@ -7529,7 +7587,7 @@ fn link_world_stage_inputs(
                         CompilerResponseRejection::ProvenanceMismatch,
                     ));
                 }
-                WorldCellRuntimeInputSource::BaseWorld {
+                WorldCellInputSource::BaseWorld {
                     binding: actual.clone(),
                     seal: seal.clone(),
                 }
@@ -7555,7 +7613,7 @@ fn link_world_stage_inputs(
                         CompilerResponseRejection::ProvenanceMismatch,
                     ));
                 }
-                WorldCellRuntimeInputSource::CellOperand {
+                WorldCellInputSource::CellOperand {
                     operand: Arc::clone(operand),
                     seal: seal.clone(),
                 }
@@ -7573,7 +7631,8 @@ fn link_world_stage_inputs(
                     .ok_or_else(|| {
                         world_response_error(CompilerResponseRejection::ProvenanceMismatch)
                     })?;
-                WorldCellRuntimeInputSource::PriorStage(link_world_prior_input(
+                WorldCellInputSource::PriorStage(link_world_prior_input(
+                    role,
                     input,
                     output,
                     consumer,
@@ -7583,7 +7642,7 @@ fn link_world_stage_inputs(
                 )?)
             }
         };
-        let selected = WorldCellRuntimeInput {
+        let selected = WorldCellInput {
             occurrence: input.occurrence.clone(),
             source,
         };
@@ -7608,7 +7667,7 @@ fn link_world_stage_inputs(
         }
         selected_inputs.push(selected);
     }
-    Ok(LinkedWorldStageInputs {
+    Ok(LinkedWorldInputReferences {
         selected: selected_inputs,
         rows: rows.into_values().collect(),
         session_bindings: bindings
@@ -7628,14 +7687,17 @@ fn admit_world_stage_inputs(
         identity: decoded.identity,
         ordinals: decoded.ordinals,
         outputs: decoded.outputs,
-        selected_inputs: linked.selected,
+        compiler_inputs: linked.compiler.selected,
+        compiler_rows: linked.compiler.rows,
+        runtime_inputs: linked.runtime.selected,
         dependencies,
-        demanded_rows: linked.rows,
-        demanded_session_bindings: linked.session_bindings,
+        demanded_rows: linked.runtime.rows,
+        demanded_session_bindings: linked.runtime.session_bindings,
     })
 }
 
 fn link_world_prior_input(
+    role: WorldStageInputRole,
     input: &WorldInputRef,
     producer: &Arc<WorldItemOutputEvidence>,
     consumer: &DecodedWorldCellStage,
@@ -7660,8 +7722,7 @@ fn link_world_prior_input(
         || consumer.ordinals.first() != Some(consumer_ordinal)
         || producer.stage_index >= consumer.index
         || consumer.index > enclosing.index
-        || (consumer.index < enclosing.index
-            && consumer.selected_inputs.binary_search(input).is_err())
+        || (consumer.index < enclosing.index && role.inputs(consumer).binary_search(input).is_err())
         || input.defining_scope != defining_scope
         || Some(input.generation) != producer.placement.generation()
     {
@@ -7734,7 +7795,7 @@ fn admit_world_preparation_response(
     let plan = reservation.plan();
     let base = plan.world().logical_id();
     let plan_digest = world_digest(plan.receipt());
-    if answer_text(&fields[0])? != "TPCWPREP7"
+    if answer_text(&fields[0])? != "TPCWPREP8"
         || answer_hash(&fields[1])? != *base
         || answer_hash(&fields[2])? != plan_digest
         || answer_hash(&fields[3])? != *reservation.admission_digest()
@@ -8140,7 +8201,7 @@ fn decode_world_stages(
     let mut next = 0usize;
     let mut next_segment = 0usize;
     for row in rows {
-        let fields = answer_array(row, 5)?;
+        let fields = answer_array(row, 6)?;
         let identity = WorldCellStageIdentity::decode(&fields[0])?;
         let ciborium::value::Value::Array(raw_ordinals) = &fields[1] else {
             return Err(world_response_error(CompilerResponseRejection::Malformed));
@@ -8230,26 +8291,32 @@ fn decode_world_stages(
             module_products: decode_ref(&bundle[1], "module-products.cbor")?,
             certified_products: decode_ref(&bundle[2], "certified-products.cbor")?,
         };
-        let ciborium::value::Value::Array(raw_inputs) = &fields[3] else {
-            return Err(world_response_error(CompilerResponseRejection::Malformed));
-        };
-        operation
-            .reserve::<WorldInputRef>(raw_inputs.len())
-            .map_err(|e| CompileError::CompilerEvidence(Box::new(e.into())))?;
-        let mut selected_inputs = raw_inputs
-            .iter()
-            .map(WorldInputRef::decode)
-            .collect::<Result<Vec<_>, _>>()?;
-        selected_inputs.sort_unstable();
-        if selected_inputs.windows(2).any(|pair| {
-            pair[0].view().origin == pair[1].view().origin
-                && pair[0].occurrence == pair[1].occurrence
-        }) {
-            return Err(world_response_error(
-                CompilerResponseRejection::ProvenanceMismatch,
-            ));
-        }
-        let ciborium::value::Value::Array(raw_terminals) = &fields[4] else {
+        let decode_inputs =
+            |value: &ciborium::value::Value| -> Result<Vec<WorldInputRef>, CompileError> {
+                let ciborium::value::Value::Array(raw_inputs) = value else {
+                    return Err(world_response_error(CompilerResponseRejection::Malformed));
+                };
+                operation
+                    .reserve::<WorldInputRef>(raw_inputs.len())
+                    .map_err(|e| CompileError::CompilerEvidence(Box::new(e.into())))?;
+                let mut selected_inputs = raw_inputs
+                    .iter()
+                    .map(WorldInputRef::decode)
+                    .collect::<Result<Vec<_>, _>>()?;
+                selected_inputs.sort_unstable();
+                if selected_inputs.windows(2).any(|pair| {
+                    pair[0].view().origin == pair[1].view().origin
+                        && pair[0].occurrence == pair[1].occurrence
+                }) {
+                    return Err(world_response_error(
+                        CompilerResponseRejection::ProvenanceMismatch,
+                    ));
+                }
+                Ok(selected_inputs)
+            };
+        let compiler_inputs = decode_inputs(&fields[3])?;
+        let selected_inputs = decode_inputs(&fields[4])?;
+        let ciborium::value::Value::Array(raw_terminals) = &fields[5] else {
             return Err(world_response_error(CompilerResponseRejection::Malformed));
         };
         operation
@@ -8274,7 +8341,8 @@ fn decode_world_stages(
             identity,
             ordinals,
             outputs,
-            selected_inputs,
+            compiler_inputs,
+            runtime_inputs: selected_inputs,
             dependency_terminals,
         });
     }
@@ -8645,39 +8713,50 @@ mod answer_tests {
                 &program.output.validation.inventory,
             )
         };
-        let (stage_index, input_index) = stages
-            .iter()
-            .enumerate()
-            .find_map(|(stage_index, stage)| {
-                stage
-                    .selected_inputs
-                    .iter()
-                    .position(|input| matches!(input.source, ParsedWorldInputSource::BaseWorld(_)))
-                    .map(|input_index| (stage_index, input_index))
-            })
-            .expect("actual visible binding must issue a BaseWorld input");
-        link(&stages, stage_index).expect("actual BaseWorld input links unchanged");
-        let refuse = |mutate: &dyn Fn(&mut WorldInputRef)| {
-            let mut crossed = stages.clone();
-            mutate(&mut crossed[stage_index].selected_inputs[input_index]);
-            assert_response_rejection(link(&crossed, stage_index), Rejection::ProvenanceMismatch);
-        };
-        refuse(&|input| {
-            let ParsedWorldInputSource::BaseWorld(seal) = &mut input.source else {
-                unreachable!("selected actual BaseWorld input")
+        for role in [WorldStageInputRole::Compiler, WorldStageInputRole::Runtime] {
+            let (stage_index, input_index) = stages
+                .iter()
+                .enumerate()
+                .find_map(|(stage_index, stage)| {
+                    role.inputs(stage)
+                        .iter()
+                        .position(|input| {
+                            matches!(input.source, ParsedWorldInputSource::BaseWorld(_))
+                        })
+                        .map(|input_index| (stage_index, input_index))
+                })
+                .expect("actual visible binding must issue a BaseWorld input");
+            link(&stages, stage_index).expect("actual BaseWorld input links unchanged");
+            let refuse = |mutate: &dyn Fn(&mut WorldInputRef)| {
+                let mut crossed = stages.clone();
+                let inputs = match role {
+                    WorldStageInputRole::Compiler => &mut crossed[stage_index].compiler_inputs,
+                    WorldStageInputRole::Runtime => &mut crossed[stage_index].runtime_inputs,
+                };
+                mutate(&mut inputs[input_index]);
+                assert_response_rejection(
+                    link(&crossed, stage_index),
+                    Rejection::ProvenanceMismatch,
+                );
             };
-            let wrong_row = cid::Cid::new_v1(
-                0x71,
-                cid::multihash::Multihash::<64>::wrap(0x12, &[0xa5; 32]).unwrap(),
-            );
-            assert_ne!(seal.cid, wrong_row);
-            seal.cid = wrong_row;
-            seal.encoded = wrong_row.to_bytes();
-        });
-        refuse(&|input| input.symbol.occurrence.push_str("_crossed"));
-        refuse(&|input| input.session_var = input.session_var.wrapping_add(1));
-        refuse(&|input| input.defining_scope = input.defining_scope.wrapping_add(1));
-        refuse(&|input| input.generation = input.generation.wrapping_add(1));
+            refuse(&|input| {
+                let ParsedWorldInputSource::BaseWorld(seal) = &mut input.source else {
+                    unreachable!("selected actual BaseWorld input")
+                };
+                let wrong_row = cid::Cid::new_v1(
+                    0x71,
+                    cid::multihash::Multihash::<64>::wrap(0x12, &[0xa5; 32]).unwrap(),
+                );
+                assert_ne!(seal.cid, wrong_row);
+                seal.cid = wrong_row;
+                seal.encoded = wrong_row.to_bytes();
+            });
+            refuse(&|input| input.occurrence.push_str("_forged_extra"));
+            refuse(&|input| input.symbol.occurrence.push_str("_crossed"));
+            refuse(&|input| input.session_var = input.session_var.wrapping_add(1));
+            refuse(&|input| input.defining_scope = input.defining_scope.wrapping_add(1));
+            refuse(&|input| input.generation = input.generation.wrapping_add(1));
+        }
     }
 
     #[test]
@@ -8788,7 +8867,7 @@ mod answer_tests {
         assert!(stages.len() >= 2, "requires a genuine multi-stage producer");
         let last = stages.len() - 1;
         let bundle_ref = |stage: usize, role: usize| {
-            answer_array(&answer_array(&stages[stage], 5).unwrap()[2], 3).unwrap()[role].clone()
+            answer_array(&answer_array(&stages[stage], 6).unwrap()[2], 3).unwrap()[role].clone()
         };
         let assert_refused = |mutated: Value, expected: Rejection| {
             // All correlation, reservation, manifest and item fields are the
@@ -8837,8 +8916,8 @@ mod answer_tests {
             .iter()
             .enumerate()
             .find_map(|(stage_index, stage)| {
-                let stage = answer_array(stage, 5).unwrap();
-                let Value::Array(inputs) = &stage[3] else {
+                let stage = answer_array(stage, 6).unwrap();
+                let Value::Array(inputs) = &stage[4] else {
                     unreachable!()
                 };
                 inputs.iter().enumerate().find_map(|(index, input)| {
@@ -8859,7 +8938,7 @@ mod answer_tests {
             let Value::Array(stage) = &mut stages[prior_stage] else {
                 unreachable!()
             };
-            let Value::Array(inputs) = &mut stage[3] else {
+            let Value::Array(inputs) = &mut stage[4] else {
                 unreachable!()
             };
             let Value::Array(reference) = &mut inputs[prior_input] else {
@@ -9043,7 +9122,7 @@ mod answer_tests {
         let input = WorldInputRef::decode(&packet).unwrap();
         assert_eq!(
             input.view().origin,
-            WorldCellRuntimeInputOrigin::PriorStage {
+            WorldCellInputOrigin::PriorStage {
                 producer: 0,
                 consumer: 2
             }
@@ -9075,7 +9154,8 @@ mod answer_tests {
                 module_products: file("modules"),
                 certified_products: file("certified"),
             },
-            selected_inputs: vec![],
+            compiler_inputs: vec![],
+            runtime_inputs: vec![],
             dependency_terminals: vec![],
         };
         let consumer = stage(1, 2);
@@ -9116,23 +9196,55 @@ mod answer_tests {
                 sha256: [5; 32],
             },
         )]);
-        assert!(
-            link_world_prior_input(&input, &producer, &consumer, &consumer, 900, &files).is_ok()
-        );
+        assert!(link_world_prior_input(
+            WorldStageInputRole::Runtime,
+            &input,
+            &producer,
+            &consumer,
+            &consumer,
+            900,
+            &files
+        )
+        .is_ok());
         assert_response_rejection(
-            link_world_prior_input(&input, &producer, &consumer, &consumer, 100, &files),
-            CompilerResponseRejection::ProvenanceMismatch,
-        );
-        assert_response_rejection(
-            link_world_prior_input(&input, &producer, &stage(0, 2), &consumer, 900, &files),
-            CompilerResponseRejection::ProvenanceMismatch,
-        );
-        assert_response_rejection(
-            link_world_prior_input(&input, &producer, &stage(1, 1), &consumer, 900, &files),
+            link_world_prior_input(
+                WorldStageInputRole::Runtime,
+                &input,
+                &producer,
+                &consumer,
+                &consumer,
+                100,
+                &files,
+            ),
             CompilerResponseRejection::ProvenanceMismatch,
         );
         assert_response_rejection(
             link_world_prior_input(
+                WorldStageInputRole::Runtime,
+                &input,
+                &producer,
+                &stage(0, 2),
+                &consumer,
+                900,
+                &files,
+            ),
+            CompilerResponseRejection::ProvenanceMismatch,
+        );
+        assert_response_rejection(
+            link_world_prior_input(
+                WorldStageInputRole::Runtime,
+                &input,
+                &producer,
+                &stage(1, 1),
+                &consumer,
+                900,
+                &files,
+            ),
+            CompilerResponseRejection::ProvenanceMismatch,
+        );
+        assert_response_rejection(
+            link_world_prior_input(
+                WorldStageInputRole::Runtime,
                 &input,
                 &producer,
                 &consumer,
@@ -9150,23 +9262,81 @@ mod answer_tests {
             },
         )]);
         assert_response_rejection(
-            link_world_prior_input(&input, &producer, &consumer, &consumer, 900, &wrong),
+            link_world_prior_input(
+                WorldStageInputRole::Runtime,
+                &input,
+                &producer,
+                &consumer,
+                &consumer,
+                900,
+                &wrong,
+            ),
             CompilerResponseRejection::ProvenanceMismatch,
         );
         let later = stage(3, 5);
         assert_response_rejection(
-            link_world_prior_input(&input, &producer, &consumer, &later, 900, &files),
+            link_world_prior_input(
+                WorldStageInputRole::Runtime,
+                &input,
+                &producer,
+                &consumer,
+                &later,
+                900,
+                &files,
+            ),
             CompilerResponseRejection::ProvenanceMismatch,
         );
         let mut selected_consumer = consumer.clone();
-        selected_consumer.selected_inputs.push(input.clone());
-        assert!(
-            link_world_prior_input(&input, &producer, &selected_consumer, &later, 900, &files)
-                .is_ok()
+        selected_consumer.runtime_inputs.push(input.clone());
+        assert!(link_world_prior_input(
+            WorldStageInputRole::Runtime,
+            &input,
+            &producer,
+            &selected_consumer,
+            &later,
+            900,
+            &files
+        )
+        .is_ok());
+        assert_response_rejection(
+            link_world_prior_input(
+                WorldStageInputRole::Compiler,
+                &input,
+                &producer,
+                &selected_consumer,
+                &later,
+                900,
+                &files,
+            ),
+            CompilerResponseRejection::ProvenanceMismatch,
+        );
+        let mut compiler_only_consumer = consumer.clone();
+        compiler_only_consumer.compiler_inputs.push(input.clone());
+        assert!(link_world_prior_input(
+            WorldStageInputRole::Compiler,
+            &input,
+            &producer,
+            &compiler_only_consumer,
+            &later,
+            900,
+            &files
+        )
+        .is_ok());
+        assert_response_rejection(
+            link_world_prior_input(
+                WorldStageInputRole::Runtime,
+                &input,
+                &producer,
+                &compiler_only_consumer,
+                &later,
+                900,
+                &files,
+            ),
+            CompilerResponseRejection::ProvenanceMismatch,
         );
         for changed in [0, 1, 2, 3] {
             let mut altered = selected_consumer.clone();
-            let reference = &mut altered.selected_inputs[0];
+            let reference = &mut altered.runtime_inputs[0];
             match changed {
                 0 => {
                     let ParsedWorldInputSource::PriorStage { interface, .. } =
@@ -9181,12 +9351,28 @@ mod answer_tests {
                 _ => reference.generation += 1,
             }
             assert_response_rejection(
-                link_world_prior_input(&input, &producer, &altered, &later, 900, &files),
+                link_world_prior_input(
+                    WorldStageInputRole::Runtime,
+                    &input,
+                    &producer,
+                    &altered,
+                    &later,
+                    900,
+                    &files,
+                ),
                 CompilerResponseRejection::ProvenanceMismatch,
             );
         }
         assert_response_rejection(
-            link_world_prior_input(&input, &producer, &consumer, &stage(0, 0), 900, &files),
+            link_world_prior_input(
+                WorldStageInputRole::Runtime,
+                &input,
+                &producer,
+                &consumer,
+                &stage(0, 0),
+                900,
+                &files,
+            ),
             CompilerResponseRejection::ProvenanceMismatch,
         );
         let Value::Array(fields) = &packet else {
@@ -9231,20 +9417,20 @@ mod answer_tests {
             .get_ref()
             .is_some_and(|cause| cause.is::<cid::Error>()));
         let a = (
-            WorldCellRuntimeInputOrigin::PriorStage {
+            WorldCellInputOrigin::PriorStage {
                 producer: 0,
                 consumer: 2,
             },
             "x",
         );
         let b = (
-            WorldCellRuntimeInputOrigin::PriorStage {
+            WorldCellInputOrigin::PriorStage {
                 producer: 0,
                 consumer: 4,
             },
             "x",
         );
-        let c = (WorldCellRuntimeInputOrigin::BaseWorld, "x");
+        let c = (WorldCellInputOrigin::BaseWorld, "x");
         let mut seen = std::collections::BTreeSet::from([a]);
         assert!(seen.insert(b));
         assert!(seen.insert(c));
@@ -9307,6 +9493,41 @@ mod answer_tests {
             }
             *digest.finalize().as_bytes()
         };
+        let roles_hash = |compiler: &[WorldInputRef], runtime: &[WorldInputRef]| {
+            let mut digest = blake3::Hasher::new();
+            frame_world_stage_inputs(
+                &identities[0],
+                &[0],
+                compiler.iter().map(WorldInputRef::view),
+                runtime.iter().map(WorldInputRef::view),
+                &mut |bytes| {
+                    digest.update(&(bytes.len() as u64).to_le_bytes());
+                    digest.update(bytes);
+                },
+            );
+            *digest.finalize().as_bytes()
+        };
+        let compiler_only = roles_hash(std::slice::from_ref(&base), &[]);
+        assert_ne!(
+            compiler_only,
+            roles_hash(&[], std::slice::from_ref(&base)),
+            "TYPE selection cannot substitute for runtime demand"
+        );
+        assert_ne!(
+            compiler_only,
+            roles_hash(&[], &[]),
+            "omitted compiler refs change the certificate"
+        );
+        assert_ne!(
+            compiler_only,
+            roles_hash(&[base.clone(), operand.clone()], &[]),
+            "extra compiler refs change the certificate"
+        );
+        assert_ne!(
+            compiler_only,
+            roles_hash(std::slice::from_ref(&base), std::slice::from_ref(&base)),
+            "additional runtime demand changes the certificate"
+        );
         let original = hash([vec![base.clone()], vec![operand.clone()]]);
         assert_ne!(
             original,
@@ -9383,6 +9604,7 @@ mod answer_tests {
                     world_array(refs),
                     world_array(vec![]),
                     world_array(vec![]),
+                    world_array(vec![]),
                 ])
             };
         let rows = vec![
@@ -9425,40 +9647,42 @@ mod answer_tests {
             let Value::Array(fields) = row else {
                 unreachable!()
             };
-            fields[3] = world_array(vec![base.clone()]);
+            fields[4] = world_array(vec![base.clone()]);
         }
         let repeated = decode(repeated, &manifest).unwrap();
         assert_eq!(
-            repeated[0].selected_inputs, repeated[1].selected_inputs,
+            repeated[0].runtime_inputs, repeated[1].runtime_inputs,
             "a base reference may be selected independently by distinct stages"
         );
         let mut separate = rows.clone();
         let Value::Array(fields) = &mut separate[0] else {
             unreachable!()
         };
-        fields[3] = world_array(vec![base.clone()]);
+        fields[4] = world_array(vec![base.clone()]);
         let separate = decode(separate, &manifest).unwrap();
-        assert_eq!(separate[0].selected_inputs.len(), 1);
+        assert_eq!(separate[0].runtime_inputs.len(), 1);
         assert!(
-            separate[1].selected_inputs.is_empty(),
+            separate[1].runtime_inputs.is_empty(),
             "the whole-cell union is not a later stage selection"
         );
-        for (index, mut duplicate) in [base.clone(), base.clone()].into_iter().enumerate() {
-            if index == 1 {
-                let Value::Array(fields) = &mut duplicate else {
+        for role_index in [3, 4] {
+            for (index, mut duplicate) in [base.clone(), base.clone()].into_iter().enumerate() {
+                if index == 1 {
+                    let Value::Array(fields) = &mut duplicate else {
+                        unreachable!()
+                    };
+                    fields[6] = world_blob(row_seal(9));
+                }
+                let mut changed = rows.clone();
+                let Value::Array(fields) = &mut changed[0] else {
                     unreachable!()
                 };
-                fields[6] = world_blob(row_seal(9));
+                fields[role_index] = world_array(vec![base.clone(), duplicate]);
+                assert_response_rejection(
+                    decode(changed, &manifest),
+                    CompilerResponseRejection::ProvenanceMismatch,
+                );
             }
-            let mut changed = rows.clone();
-            let Value::Array(fields) = &mut changed[0] else {
-                unreachable!()
-            };
-            fields[3] = world_array(vec![base.clone(), duplicate]);
-            assert_response_rejection(
-                decode(changed, &manifest),
-                CompilerResponseRejection::ProvenanceMismatch,
-            );
         }
         let checked = decode(rows.clone(), &manifest).unwrap();
         assert_eq!(checked[0].ordinals(), &[0]);
