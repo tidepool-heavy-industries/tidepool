@@ -5494,6 +5494,32 @@ canonicalLoadFailureTransport = withTiming $ withScratch $ \work -> do
   diagnosticFailure (ioError (userError "secondary diagnostic write failure"))
     (== InterfaceInputMissing ("main", "ExactFailureOwner"))
   diagnosticFailure (throwIO ThreadKilled) (== ThreadKilled)
+  forM_ ["tidepool-timing-detail parent=compile phase=ghc_load"
+        ,"tidepool-timing phase=ghc_load "] $ \marker -> do
+    frontendFired <- newIORef False
+    failedObservationFired <- newIORef False
+    failedLoad <- try $ withDiagnosticWriteFault marker
+      failedObservationFired (throwIO UnclassifiedLoadFault) $
+      withDiagnosticWriteFault "tidepool-canonical-frontend module=CanonicalDependency"
+        frontendFired (throwIO (InterfaceInputMissing ("main", "ExactFailureOwner"))) compile
+    frontendReached <- readIORef frontendFired
+    failedObservationReached <- readIORef failedObservationFired
+    unless (frontendReached && not failedObservationReached
+        && either (== InterfaceInputMissing ("main", "ExactFailureOwner")) (const False) failedLoad)
+      (fail "post-load observations ran before the dependency failure was transported")
+    successfulObservationFired <- newIORef False
+    withDiagnosticWriteFault marker successfulObservationFired
+      (throwIO UnclassifiedLoadFault) compile
+    successfulObservationReached <- readIORef successfulObservationFired
+    unless successfulObservationReached
+      (fail "successful load did not reach the diagnostic failure control")
+    cancelledObservationFired <- newIORef False
+    cancelledObservation <- try $ withDiagnosticWriteFault marker
+      cancelledObservationFired (throwIO ThreadKilled) compile
+    cancelledObservationReached <- readIORef cancelledObservationFired
+    unless (cancelledObservationReached
+        && either (== ThreadKilled) (const False) cancelledObservation)
+      (fail "successful-load diagnostics swallowed cancellation")
   compile
 
 compilerTimingRoundtrip :: IO ()

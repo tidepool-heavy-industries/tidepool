@@ -7737,29 +7737,36 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       loadFlag <- load' loadCache loadHowMuch
         dependencyDiagnostic (Just batchMsg)
         (scopeRetainedModuleGraph (mapMG canonicalizeLoadSummary loadGraph))
-      loadT1 <- monotonicTime
-      endResourceTiming loadResources "compile" "ghc_load"
-      -- 'ghc_load' phase (TIDEPOOL_TIMING): the 'load'' call alone, nothing
-      -- else. FLAT — see 'ghc_setup' above; the two rows partition the work,
-      -- they do not nest inside each other.
-      liftIO (emitPhase timing "ghc_load" (elapsedMs loadT0 loadT1))
-      when (timing && case preparation of CheckOnly -> True; _ -> False) $ do
-        loadedEnv <- getSession
-        forM_ (mgModSummaries' loadGraph) $ \node -> case node of
-            ModuleNode _ summary
-              | ms_hsc_src summary == HsSrcFile
-              , ms_mod_name summary /= targetName
-              , Just hmi <- lookupHpt (hsc_HPT loadedEnv) (ms_mod_name summary)
-              , let linkable = hm_linkable hmi
-              , isJust (homeMod_bytecode linkable) || isJust (homeMod_object linkable) ->
-                  liftIO $ hPutStrLn stderr $
-                    "tidepool-checked-dependency-executable module="
-                      ++ moduleNameString (ms_mod_name summary)
-                      ++ " bytecode=" ++ show (isJust (homeMod_bytecode linkable))
-                      ++ " object=" ++ show (isJust (homeMod_object linkable))
-            _ -> pure ()
       case loadFlag of
+        Failed -> do
+          liftIO (rethrowLoadFailure timing loadFailureOwner)
+          diagnostics <- liftIO (nub . reverse <$> readIORef errorRef)
+          liftIO $ throwIO $ if null diagnostics
+            then DependencyWorkerFailure
+            else DependencySourceFailure diagnostics
         Succeeded -> do
+          -- Observations cannot replace Make's outcome. Cancellation remains
+          -- effective, including while emitting successful-load diagnostics.
+          reifyGhc $ \session -> void $ trySynchronous $ flip reflectGhc session $ do
+            loadT1 <- monotonicTime
+            endResourceTiming loadResources "compile" "ghc_load"
+            -- This row measures load' alone, alongside the flat ghc_setup row.
+            liftIO (emitPhase timing "ghc_load" (elapsedMs loadT0 loadT1))
+            when (timing && case preparation of CheckOnly -> True; _ -> False) $ do
+              loadedEnv <- getSession
+              forM_ (mgModSummaries' loadGraph) $ \node -> case node of
+                  ModuleNode _ summary
+                    | ms_hsc_src summary == HsSrcFile
+                    , ms_mod_name summary /= targetName
+                    , Just hmi <- lookupHpt (hsc_HPT loadedEnv) (ms_mod_name summary)
+                    , let linkable = hm_linkable hmi
+                    , isJust (homeMod_bytecode linkable) || isJust (homeMod_object linkable) ->
+                        liftIO $ hPutStrLn stderr $
+                          "tidepool-checked-dependency-executable module="
+                            ++ moduleNameString (ms_mod_name summary)
+                            ++ " bytecode=" ++ show (isJust (homeMod_bytecode linkable))
+                            ++ " object=" ++ show (isJust (homeMod_object linkable))
+                  _ -> pure ()
           getSession >>= liftIO . validateCandidateHomeInterfaces
           current <- getSession
           completed <- liftIO (readIORef finalizedModulesRef)
@@ -7788,12 +7795,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           quotes <- liftIO (readIORef frontendQuasiQuotesRef)
           unless (Map.null pending && Map.null quotes) $
             liftIO $ throwIO UnfinishedLoadedFrontend
-        Failed -> do
-          liftIO (rethrowLoadFailure timing loadFailureOwner)
-          diagnostics <- liftIO (nub . reverse <$> readIORef errorRef)
-          liftIO $ throwIO $ if null diagnostics
-            then DependencyWorkerFailure
-            else DependencySourceFailure diagnostics
     -- Completed source products use the same ordinary-source selection as
     -- memo admission. Boot summaries share a Module with their implementation
     -- and must not replace its summary in this owner-keyed view.
