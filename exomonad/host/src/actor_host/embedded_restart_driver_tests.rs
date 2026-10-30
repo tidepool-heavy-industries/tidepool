@@ -1,4 +1,5 @@
 //! Durable restart uses the production host's journal, binding and actor owners.
+use crate::actor_host::embedded_harness::EmbeddedHarnessRuntime;
 use crate::actor_host::hosted_test_context::HostedTestRuntime;
 use crate::actor_host::test_campaign::{
     configure_command_path, hosted_script_provider, hosted_test_settings, next_hosted_script_round,

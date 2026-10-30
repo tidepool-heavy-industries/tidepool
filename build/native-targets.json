@@ -1337,7 +1337,10 @@
             "isolation": "delegated",
             "members": {
               "exact": [],
-              "exclude_exact": [],
+              "exclude_exact": [
+                "actor_host::test_campaign::shared_launch_admission_preserves_selection_and_refuses_lost_history",
+                "actor_host::test_campaign::scripted_catalog_creation_carries_host_settings_into_frozen_inputs"
+              ],
               "exclude_modules": [
                 "actor_host::agent_spec_tests::measurements",
                 "actor_host::command_jobs_tests::measurements",
@@ -1454,6 +1457,31 @@
               "TIDEPOOL_TEST_SYSTEMD_RUN"
             ],
             "service_slice": "tidepool-completion-build.slice"
+          },
+          "launch_inputs": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [
+                "actor_host::test_campaign::shared_launch_admission_preserves_selection_and_refuses_lost_history",
+                "actor_host::test_campaign::scripted_catalog_creation_carries_host_settings_into_frozen_inputs"
+              ],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": []
+            },
+            "resource_env": [
+              "EXOMONAD_EMBEDDED_ASSET_ROOT",
+              "EXOMONAD_WORKSPACE_GITLINK",
+              "EXOMONAD_WORKSPACE_GIT_BUNDLE",
+              "PATH",
+              "TIDEPOOL_TEST_BASH",
+              "TIDEPOOL_TEST_SLEEP",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
           },
           "live": {
             "compiler": "owned-rooted",
@@ -1662,6 +1690,10 @@
         "hosted": {
           "disposition": "ordinary",
           "target": "//exomonad/host:exomonad_host_hosted_tests"
+        },
+        "launch_inputs": {
+          "disposition": "ordinary",
+          "target": "//exomonad/host:exomonad_host_launch_inputs_tests"
         },
         "live": {
           "disposition": "manual_measurement",

@@ -420,7 +420,7 @@ async fn persona_with_shared_workspace_keeps_effects_and_later_cells_usable() {
     let settings = hosted_test_settings(&files, 1);
     let (provider, mut requests) = hosted_script_provider();
     let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
-        configure_persona(config, PersonaSpec::Companion, |workspace, project| {
+        configure_persona(config, PersonaSpec::Companion, |workspace, _project| {
             assert!(
                 !workspace.join(".exomonad/Jev/Operators.hs").exists(),
                 "Persona uses the scaffold's shared Jev module"
