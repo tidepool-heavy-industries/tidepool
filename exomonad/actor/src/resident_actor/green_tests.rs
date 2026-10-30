@@ -207,7 +207,7 @@ async fn parked_frontier_progress_releases_fifo_checkout_before_native_advance()
     assert!(matches!(futures_util::poll!(&mut native), Poll::Pending));
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         let mut execution = InvocationExecution::from_green(green);
-        execution.drive(native).await;
+        execution.drive(Box::pin(native)).await;
         green = execution.green.take().unwrap();
         assert_eq!(green.pending.len(), 1);
         assert_eq!(green.next().await.unwrap().thread, 1);
@@ -290,7 +290,7 @@ async fn buffered_frontier_completion_retains_exact_attachment_until_selection_o
         );
         for _ in 0..3 {
             let mut execution = InvocationExecution::from_green(green);
-            execution.drive(std::future::ready(())).await;
+            execution.drive(Box::pin(std::future::ready(()))).await;
             green = execution.green.take().unwrap();
         }
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
@@ -385,7 +385,7 @@ fn generated_fifo_histories_preserve_cancelled_and_buffered_frontier_ownership()
                     tokio::pin!(native);
                     assert!(matches!(futures_util::poll!(&mut native), Poll::Pending));
                     if drop_driver {
-                        let mut driving = Box::pin(execution.drive(&mut native));
+                        let mut driving = Box::pin(execution.drive(Box::pin(&mut native)));
                         assert!(matches!(futures_util::poll!(&mut driving), Poll::Pending));
                         drop(driving);
                     }
@@ -409,7 +409,7 @@ fn generated_fifo_histories_preserve_cancelled_and_buffered_frontier_ownership()
                     held.restore_suspended(Vec::new());
                     let checkout = tokio::time::timeout(
                         std::time::Duration::from_secs(2),
-                        execution.drive(&mut native),
+                        execution.drive(Box::pin(&mut native)),
                     )
                     .await
                     .expect("original queued survivors precede native advance")
@@ -420,7 +420,7 @@ fn generated_fifo_histories_preserve_cancelled_and_buffered_frontier_ownership()
                     assert_eq!(*observed.lock().unwrap(), expected);
                     assert_eq!(dropped.load(Ordering::SeqCst), count - expected.len());
                     for _ in 0..buffer_polls {
-                        execution.drive(std::future::ready(())).await;
+                        execution.drive(Box::pin(std::future::ready(()))).await;
                     }
                     assert_eq!(
                         dropped.load(Ordering::SeqCst),
@@ -460,10 +460,12 @@ fn large_native_operation_is_heap_owned_before_poll_and_drops_once() {
         std::future::pending::<()>().await;
         std::hint::black_box(payload)
     };
+    // This control bounds the polling adapter and checks custody on drop.
+    // Constructor stack size is measured separately from native prologues.
     let operation_size = std::mem::size_of_val(&operation);
     assert!(operation_size >= payload.len());
     let mut execution = InvocationExecution::<()>::default();
-    let driver = execution.drive(operation);
+    let driver = execution.drive(Box::pin(operation));
     let driver_size = std::mem::size_of_val(&driver);
     println!("FUTURE_SIZE large_operation {operation_size} drive {driver_size}");
     assert!(driver_size < 256);
