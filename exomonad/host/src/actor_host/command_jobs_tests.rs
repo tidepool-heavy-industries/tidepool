@@ -3560,3 +3560,46 @@ fn named_bash_soak_sample(
         "sampling":"settled milestones; host sample includes its temporary proc directory descriptor; counts are observations, not an FD cap",
     })
 }
+
+#[tokio::test]
+async fn accepted_owner_notice_cannot_be_reminted_by_late_wait_or_watch_rearm() {
+    let campaign = TestCampaign::start().await;
+    campaign.run_scenario(|campaign| Box::pin(async move {
+        committed(campaign, "retained <- Cmd.background [bash|true|]").await;
+        backend_request(campaign).await.supply(Ok(TestCommands::completed("")));
+        let offer = campaign.next_deployment("first owner notice", Duration::from_secs(30), |event| match event {
+            LocalResidentDeployment::ModelNotice(delivery)
+                if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notice) if notice.command_job.is_some()) => Ok(delivery),
+            other => Err(other),
+        }).await;
+        let actor = campaign.actor.identity();
+        let binding = open_embedded_actor_binding(
+            &tidepool_atomic_write::DirectoryAnchor::open_existing(campaign.session_root.path()).unwrap(),
+            actor, harness::model::AgentPath("/root".into()),
+        ).unwrap();
+        super::delivery::admit_model_notice(&offer, &binding).unwrap();
+        assert!(matches!(offer.outcome(), exomonad_actor::ModelNoticeOutcome::Accepted(_)));
+        // This different subscription drains through the same registry publisher;
+        // its next-offer pass retires accepted queue entries before publication.
+        committed(campaign, "prune <- watch (Just \"prune-accepted-notice\") (pure ())").await;
+        campaign.next_deployment("distinct subscription prunes accepted entry", Duration::from_secs(30), |event| match event {
+            LocalResidentDeployment::ModelNotice(delivery)
+                if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notice) if notice.label == "prune-accepted-notice") => Ok(()),
+            other => Err(other),
+        }).await;
+        // Result readiness survives release/rearm without resetting the retained
+        // CommandJobs owner's one-shot attention registration.
+        committed(campaign, "Cmd.await retained\none <- watch (Just \"late-one\") (Cmd.awaitFinished retained)\ntwo <- watch (Just \"late-two\") (Cmd.awaitFinished retained)").await;
+        for label in ["late-one", "late-two"] {
+            campaign.next_deployment("late explicit subscription", Duration::from_secs(30), |event| match event {
+                LocalResidentDeployment::ModelNotice(delivery)
+                    if matches!(delivery.notice(), exomonad_actor::ModelNotice::Watch(notice) if notice.label == label) => Ok(()),
+                other => Err(other),
+            }).await;
+        }
+        campaign.assert_no_deployment("late wait/watch reminted consumed command owner notice", |event| {
+            matches!(event, LocalResidentDeployment::ModelNotice(delivery)
+                if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notice) if notice.command_job.is_some()))
+        });
+    })).await;
+}
