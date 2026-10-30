@@ -2089,15 +2089,8 @@ fn assert_detached_continuation(
         &continuation,
         "next :: Int\nnext = answer + 1",
     );
-    execute_cell(
-        resident,
-        source,
-        recipe,
-        &continuation,
-        "if next == (43 :: Int) then pure () else error \"recovered declaration returned the wrong value\"",
-    );
     let continuation = resident.freeze_private_execution(&continuation).unwrap();
-    let publication = certify_declarations(resident, source, owner, continuation);
+    let publication = certify_declarations(resident, source, owner.clone(), continuation);
     reused_projection(&publication);
     let continuation_generation = publication.reserved_generation();
     assert!(matches!(
@@ -2111,6 +2104,17 @@ fn assert_detached_continuation(
         resident.state.lib().scope_tip(public),
         continuation_generation
     );
+    let probe = begin_execution(resident, source, &owner);
+    execute_cell(
+        resident,
+        source,
+        recipe,
+        &probe,
+        "if next == (43 :: Int) then pure () else error \"recovered declaration returned the wrong value\"",
+    );
+    let probe_scope = probe.private_scope();
+    drop(probe);
+    resident.retire_scope(probe_scope);
 }
 
 #[test]
