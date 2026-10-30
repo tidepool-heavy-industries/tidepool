@@ -26,7 +26,7 @@ use tidepool_codegen::prepared_program::{
 use tidepool_codegen::scope::{ScopeId, ScopeTree};
 use tidepool_codegen::suspension::{ContinuationId, RealmId};
 use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
-use tidepool_repr::{DataCon, DataConTable, Generation, SessionModule, SessionVarId, VarId};
+use tidepool_repr::{DataCon, DataConTable, Generation, SessionModule, SessionVarId};
 
 use tidepool_codegen::binding_table::BoundValue;
 use tidepool_repr::execution_schema::{PreparedProgram, SymbolIdentity};
@@ -7383,7 +7383,16 @@ pub(super) mod checkpoint_scope_tests {
                     );
                     let id = observation.id;
                     session.bind_in(scope, observation).unwrap();
-                    let mut alias = session.bindings.get(id).unwrap().clone();
+                    let source_entry = session.bindings.get(id).unwrap();
+                    let mut alias = tidepool_codegen::binding_table::BindingEntry {
+                        name: source_entry.name.clone(),
+                        id: source_entry.id,
+                        module: source_entry.module,
+                        value: source_entry.value.clone(),
+                        type_display: source_entry.type_display.clone(),
+                        defining_expr: None,
+                        scope: source_entry.scope,
+                    };
                     alias.id = SessionVarId::from_extract(9922);
                     alias.name = tidepool_repr::BindingName("sourceAlias".into());
                     alias.module = SessionModule::val(Generation(9922));
@@ -7418,7 +7427,16 @@ pub(super) mod checkpoint_scope_tests {
                         );
                     let sibling_id = sibling_observation.id;
                     session.bind_in(sibling, sibling_observation).unwrap();
-                    let mut alias = session.bindings.get(sibling_id).unwrap().clone();
+                    let source_entry = session.bindings.get(sibling_id).unwrap();
+                    let mut alias = tidepool_codegen::binding_table::BindingEntry {
+                        name: source_entry.name.clone(),
+                        id: source_entry.id,
+                        module: source_entry.module,
+                        value: source_entry.value.clone(),
+                        type_display: source_entry.type_display.clone(),
+                        defining_expr: None,
+                        scope: source_entry.scope,
+                    };
                     alias.id = SessionVarId::from_extract(9923);
                     alias.name = tidepool_repr::BindingName("siblingAlias".into());
                     alias.module = SessionModule::val(Generation(9923));

@@ -9516,7 +9516,16 @@ mod admission_pair_tests {
             );
             let id = entry.id;
             resident.state.bind_in(sibling.scope(), entry).unwrap();
-            let mut alias = resident.state.bindings().get(id).unwrap().clone();
+            let source_entry = resident.state.bindings().get(id).unwrap();
+            let mut alias = tidepool_codegen::binding_table::BindingEntry {
+                name: source_entry.name.clone(),
+                id: source_entry.id,
+                module: source_entry.module,
+                value: source_entry.value.clone(),
+                type_display: source_entry.type_display.clone(),
+                defining_expr: None,
+                scope: source_entry.scope,
+            };
             alias.id = tidepool_repr::SessionVarId::from_extract(19500 + ordinal);
             alias.name = tidepool_repr::BindingName("unrelatedAlias".into());
             alias.module = tidepool_repr::SessionModule::val(Generation(19500 + ordinal));

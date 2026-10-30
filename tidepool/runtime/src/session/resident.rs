@@ -11589,7 +11589,16 @@ mod custody_release_tests {
                 None,
                 |_| {},
                 |session, settlement| {
-                    let mut alias = session.state.bindings().get(original).unwrap().clone();
+                    let source_entry = session.state.bindings().get(original).unwrap();
+                    let mut alias = tidepool_codegen::binding_table::BindingEntry {
+                        name: source_entry.name.clone(),
+                        id: source_entry.id,
+                        module: source_entry.module,
+                        value: source_entry.value.clone(),
+                        type_display: source_entry.type_display.clone(),
+                        defining_expr: None,
+                        scope: source_entry.scope,
+                    };
                     alias.id = dependency;
                     alias.module = SessionModule::val(Generation(600));
                     alias.value.identity.module = alias.module.module_name();
@@ -11614,7 +11623,16 @@ mod custody_release_tests {
                 None,
                 |_| {},
                 |session, settlement| {
-                    let mut alias = session.state.bindings().get(dependency).unwrap().clone();
+                    let source_entry = session.state.bindings().get(dependency).unwrap();
+                    let mut alias = tidepool_codegen::binding_table::BindingEntry {
+                        name: source_entry.name.clone(),
+                        id: source_entry.id,
+                        module: source_entry.module,
+                        value: source_entry.value.clone(),
+                        type_display: source_entry.type_display.clone(),
+                        defining_expr: None,
+                        scope: source_entry.scope,
+                    };
                     alias.id = actual;
                     alias.module = SessionModule::val(Generation(601));
                     alias.value.identity.module = alias.module.module_name();
