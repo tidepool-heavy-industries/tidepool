@@ -264,13 +264,18 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
             entered.to_string_lossy(), completed.to_string_lossy()
         )}),
     );
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while !entered.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::select! {
+        entered = tokio::time::timeout(Duration::from_secs(60), async {
+            while !entered.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }) => {
+            entered.expect("the real await invocation reaches its authored entry effect");
         }
-    })
-    .await
-    .expect("the real await invocation reaches its authored entry effect");
+        round = provider.next() => {
+            panic!("provider continued before the command was released: {}", round.body);
+        }
+    }
     assert_eq!(std::fs::read_to_string(&entered).unwrap(), "waiting");
     assert!(!effect.exists());
     std::fs::write(&gate, "release").unwrap();
