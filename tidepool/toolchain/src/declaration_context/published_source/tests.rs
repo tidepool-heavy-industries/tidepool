@@ -1528,13 +1528,12 @@ fn nested_publication_digest_cannot_change_recovered_source_or_native_selection(
             .collect::<Vec<_>>()
     };
     assert_eq!(selected(&restored), selected(&positive));
-    // Executable demand belongs to the original target; the publication view
-    // carries its source projection and does not select the executable wrapper.
-    let groups = source
-        .artifact_view()
-        .selected_native_binding_rows()
-        .1
-        .into_iter()
+    // Executable demand belongs to the completed target, independently of the
+    // compiler source projection retained by its original execution context.
+    let target = fixture.entry.products().native_source_products().unwrap();
+    let groups = target
+        .groups()
+        .map(|row| row.binding())
         .collect::<BTreeSet<_>>();
     assert!(
         !groups.is_empty(),
