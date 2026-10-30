@@ -23,7 +23,7 @@ import Data.Text (Text)
 import Tidepool.Internal.RequestSite (RequestSite)
 import Prelude
 
-import Tidepool.Effects.Core (CommandReport)
+import Tidepool.Effects.Core (CommandCompletion)
 import Tidepool.Agent.Reply.Internal
   ( ReplyError (..), Progress (..), ProgressCursor (..), ProgressState (..)
   , PendingProgress (..), RequestId (..), Request, ResponseFailure
@@ -128,7 +128,7 @@ data Watches a where
   ObserveWatchDecisionWith :: Int -> [Int] -> Watches AwaitDecision
   ObserveWatchWith :: Int -> Watches RawWatchObservation
   AwaitWatchWith :: Int -> Watches RawWatchObservation
-  ObserveWatchCommandWith :: Int -> [Int] -> Text -> Watches (Maybe CommandReport)
+  ObserveWatchCommandWith :: Int -> [Int] -> Text -> Watches (Maybe CommandCompletion)
   ForgetWatchWith :: Int -> Watches ForgetWatchOutcome
 
 data ForgetWatchOutcome = WatchForgotten | WatchForgetPending | WatchForgetRejected ReplyError

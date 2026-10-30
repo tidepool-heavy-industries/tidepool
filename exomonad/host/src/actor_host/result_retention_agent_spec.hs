@@ -5,6 +5,7 @@
 {-# LANGUAGE TypeOperators #-}
 module AgentSpec (agentSpec) where
 
+import Tidepool.Agent.Watch (Watches)
 import Control.Monad.Freer (Eff, Member)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -29,14 +30,14 @@ data RetentionTools effects mode = RetentionTools
   , failed :: mode :- Call ReadInput Text
   } deriving (Generic)
 
-answer :: (Member Cmd.Commands effects, Member Console effects) => ReadInput -> Eff effects Text
+answer :: (Member Cmd.Commands effects, Member Watches effects, Member Console effects) => ReadInput -> Eff effects Text
 answer _ = do
   say "explicit handler output"
   job <- Cmd.run (Cmd.argv ["cat", "sources.txt"])
   _ <- Cmd.observe (Cmd.Observation Cmd.UntilFinished 8192) (Cmd.completedJob job)
   pure (either (const "") id (Cmd.stdout job))
 
-agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects, Member Console effects)
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects, Member Watches effects, Member Console effects)
   => AgentSpec (RetentionTools effects) effects
 agentSpec = defaultSpec { specTools = RetentionTools
   { notebook = haskellTools

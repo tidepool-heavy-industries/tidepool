@@ -1603,6 +1603,7 @@ import Tidepool.Aeson.FromJSON (FromJSON)
 import Tidepool.Agent.Contract
 import qualified Tidepool.Command as Cmd
 import qualified Tidepool.Command.Tools as Shell
+import Tidepool.Agent.Watch (Watches)
 
 newtype Probe = Probe { topic :: Text }
   deriving (Generic, FromJSON, JsonSchema)
@@ -1613,13 +1614,13 @@ data MyTools mode = MyTools
   }
   deriving (Generic)
 
-tools :: Member Cmd.Commands effects => MyTools (AsServerT (Eff effects))
+tools :: (Member Cmd.Commands effects, Member Watches effects) => MyTools (AsServerT (Eff effects))
 tools = MyTools
   { shell = Shell.tools
   , probe = presentWith id $ tool "Answer one fixed question about a topic." (\_ -> pure "one")
   }
 
-agentSpec :: Member Cmd.Commands effects => AgentSpec MyTools effects
+agentSpec :: (Member Cmd.Commands effects, Member Watches effects) => AgentSpec MyTools effects
 agentSpec = defaultSpec { specTools = tools }
 "#;
 

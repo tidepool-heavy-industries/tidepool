@@ -120,7 +120,9 @@ data RequestOptions = RequestOptions
   deriving (Show, Eq)
 
 defaultRequestOptions :: RequestOptions
-defaultRequestOptions = RequestOptions Nothing Nothing Nothing NotifyOwner ActorOwned
+-- | Requests are silent unless notification is explicitly selected. Awaiting
+-- observes readiness independently of registered settlement notices.
+defaultRequestOptions = RequestOptions Nothing Nothing Nothing Silent ActorOwned
 
 data RequestError
   = RequestReservationRejected ReplyError

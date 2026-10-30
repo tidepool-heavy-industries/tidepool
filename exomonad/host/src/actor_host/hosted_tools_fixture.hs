@@ -6,6 +6,7 @@
 
 module Project.Tools where
 
+import Tidepool.Agent.Watch (Watches)
 import Control.Monad.Freer (Eff, Member)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -30,7 +31,7 @@ data TestTools effects mode = TestTools
   }
   deriving (Generic)
 
-tools :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects, Member FsRead effects, Member FsWrite effects)
+tools :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects, Member Watches effects, Member FsRead effects, Member FsWrite effects)
   => TestTools effects (AsServerT (Eff effects))
 tools =
   TestTools
@@ -49,6 +50,6 @@ tools =
       readLog = presentWith presentDisplay $ tool "Read retained diagnostics." Shell.readRetained
     }
 
-agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects, Member FsRead effects, Member FsWrite effects)
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects, Member Watches effects, Member FsRead effects, Member FsWrite effects)
   => AgentSpec (TestTools effects) effects
 agentSpec = defaultSpec {specTools = tools}

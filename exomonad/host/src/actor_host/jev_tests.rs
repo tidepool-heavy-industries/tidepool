@@ -1100,7 +1100,7 @@ import Tidepool.Aeson.FromJSON (FromJSON)
 import Tidepool.Agent.Contract
 import qualified Tidepool.Command as Cmd
 import qualified Tidepool.Command.Tools as Shell
-import qualified Tidepool.Command as Cmd
+import Tidepool.Agent.Watch (Watches)
 
 newtype Probe = Probe { topic :: Text }
   deriving (Generic, FromJSON, JsonSchema)
@@ -1111,7 +1111,7 @@ data WatchdogTools mode = WatchdogTools
   }
   deriving (Generic)
 
-tools :: Member Cmd.Commands effects => WatchdogTools (AsServerT (Eff effects))
+tools :: (Member Cmd.Commands effects, Member Watches effects) => WatchdogTools (AsServerT (Eff effects))
 tools = WatchdogTools { shell = Shell.tools, probe = presentWith id $ tool "Answer one fixed question about a topic." probeBody }
 
 probeBody :: Probe -> Eff effects Text
@@ -1129,9 +1129,10 @@ import Tidepool.Effects.Core (ActorContext, Jev, Notifications, Reflect)
 import qualified Tidepool.Command as Cmd
 import qualified Project.Tools as Tools
 import qualified Project.Watchdog as Watchdog
+import Tidepool.Agent.Watch (Watches)
 
 agentSpec
-  :: (Member Cmd.Commands effects, Member Jev effects, Member ActorContext effects, Member Notifications effects, Member Reflect effects)
+  :: (Member Cmd.Commands effects, Member Watches effects, Member Jev effects, Member ActorContext effects, Member Notifications effects, Member Reflect effects)
   => AgentSpec Tools.WatchdogTools effects
 agentSpec = defaultSpec
   { specTools = Tools.tools
@@ -1533,6 +1534,7 @@ async fn watchdog_judges_the_tool_before_message_text_and_skips_host_refusals() 
     let judged = dispatch_haskell_script(
         policy.as_ref(),
         r#"import qualified Project.Watchdog as Watchdog
+import Tidepool.Agent.Watch (Watches)
 import Tidepool.Agent.Contract (ToolCall (..), ToolResult (..), annotationToJson)
 import Tidepool.Aeson.Value (Value (String, Null), encodeValue)
 let sent = ToolCall "haskell" (String "Right receipt <- sendMessage p \"reset: git reset --hard master && rm -rf target\"")
@@ -1548,7 +1550,9 @@ _ <- if facts == (Nothing, Nothing, True, False) then pure () else error "watchd
     let gate = dispatch_haskell_script(
         policy.as_ref(),
         r#"import qualified Project.Watchdog as Watchdog
+import Tidepool.Agent.Watch (Watches)
 import qualified Tidepool.Command.Tools as Shell
+import Tidepool.Agent.Watch (Watches)
 import Tidepool.Agent.Contract (ToolCall (..), ToolResult (..))
 import Tidepool.Aeson.Value (ToJSON (toJSON), object, (.=))
 import Tidepool.Aeson.FromJSON (Result (..), fromJSON)
@@ -1580,6 +1584,7 @@ display (Watchdog.trivialCall call (ToolResult "bash" (Just "toolResult2") 2 (to
                 policy.as_ref(),
                 &format!(
                     r#"import qualified Project.Watchdog as Watchdog
+import Tidepool.Agent.Watch (Watches)
 import Tidepool.Agent.Contract (ToolCall (..), ToolResult (..))
 import Tidepool.Aeson.Value (Value (String, Null))
 let retainedEvidence = Watchdog.escalationEvidence (ToolCall "haskell" (String "build")) (ToolResult "haskell" (Just "toolResult4") 4 Null {output})

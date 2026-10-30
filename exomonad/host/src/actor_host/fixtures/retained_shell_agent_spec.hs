@@ -2,6 +2,7 @@
 {-# LANGUAGE FlexibleContexts #-}
 module AgentSpec (agentSpec) where
 
+import Tidepool.Agent.Watch (Watches)
 import Control.Monad.Freer (Member)
 import GHC.Generics (Generic)
 import Tidepool.Agent.Contract
@@ -15,7 +16,7 @@ data RetainedShellTools effects mode = RetainedShellTools
   deriving (Generic)
 
 agentSpec
-  :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects)
+  :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects, Member Watches effects)
   => AgentSpec (RetainedShellTools effects) effects
 agentSpec = defaultSpec
   { specTools = RetainedShellTools

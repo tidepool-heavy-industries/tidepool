@@ -141,7 +141,7 @@ async fn ordinary_command_report_skips_unrequested_source_probe() {
     let running = tokio::spawn(async move {
         dispatch_haskell_script(
             policy.as_ref(),
-            "job <- Cmd.background [bash|printf ordinary|]\nreport <- await (Cmd.awaitFinished job)\nfmap Cmd.reportSource report",
+            "job <- Cmd.background [bash|printf ordinary|]\nreport <- await (Cmd.awaitFinished job)\nfmap Cmd.completionSource report",
         )
         .await
     });
@@ -3306,10 +3306,10 @@ async fn command_direct_wait_captures_report_and_releases_subscription() {
                         r#"
 case report of
   Right finished ->
-    if Cmd.commandOutcome (Cmd.reportResult finished) == Cmd.CommandExited 0
-      && Cmd.reportOutputComplete finished
+    if Cmd.commandOutcome (Cmd.completionResult finished) == Cmd.CommandExited 0
+      && fmap Cmd.reportOutputComplete capture == Right True
     then pure ()
-    else error "direct wait report did not retain its successful outcome and complete output"
+    else error "direct wait lost its completion or explicit output capture"
   Left issue -> error ("direct wait was unavailable: " <> T.pack (show issue))
 "#,
                     );
@@ -3400,16 +3400,23 @@ async fn watched_command_jobs_wake_once_with_a_typed_report() {
             },
         )
         .await;
-    // The owner's watch took the settlement wake over: no second notice.
+    // Explicit background reporting and the explicit watch are independent.
+    let settlement = campaign
+        .next_deployment("background settlement notice", Duration::from_secs(30), |event| match event {
+            LocalResidentDeployment::SettlementChanged { notification } => Ok(notification),
+            other => Err(other),
+        })
+        .await;
+    assert!(settlement.command_job.is_some());
     assert!(campaign
-        .observe_deployment(Duration::from_millis(500), |event| match event {
+        .observe_deployment(Duration::from_millis(100), |event| match event {
             LocalResidentDeployment::SettlementChanged { notification } => Ok(notification),
             other => Err(other),
         })
         .await
         .is_deadline());
     let source = format!(
-        "WatchReady (report, foreground) <- pollWatch checked\nif Cmd.commandOutcome (Cmd.reportResult report) == Cmd.CommandExited 101 && fmap Cmd.sourceCommit (Cmd.reportSource report) == Just (Just \"{commit}\") && Cmd.reportOutputComplete report && fmap Cmd.sourceCommit (Cmd.reportSource foreground) == Just (Just \"{commit}\") then pure () else error \"watch report lost its outcome, source, or output completeness\""
+        "WatchReady (report, foreground) <- pollWatch checked\nRight captured <- Cmd.captureReport check\nif Cmd.commandOutcome (Cmd.completionResult report) == Cmd.CommandExited 101 && fmap Cmd.sourceCommit (Cmd.completionSource report) == Just (Just \"{commit}\") && Cmd.reportOutputComplete captured && fmap Cmd.sourceCommit (Cmd.completionSource foreground) == Just (Just \"{commit}\") then pure () else error \"watch report lost its outcome, source, or output completeness\""
     );
     committed(campaign, &source).await;
     assert_eq!(commands.executions(), 2);
@@ -3438,7 +3445,7 @@ async fn a_job_finished_before_its_watch_registers_wakes_exactly_once() {
     for label in ["late-one", "late-two"] {
         committed(
             campaign,
-            &format!("w <- watch (Just \"{label}\") (Cmd.awaitFinished done)\nWatchReady r <- pollWatch w\nCmd.commandOutcome (Cmd.reportResult r)"),
+            &format!("w <- watch (Just \"{label}\") (Cmd.awaitFinished done)\nWatchReady r <- pollWatch w\nCmd.commandOutcome (Cmd.completionResult r)"),
         )
         .await;
         campaign

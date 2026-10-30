@@ -3,6 +3,7 @@
 
 module AgentSpec (agentSpec) where
 
+import Tidepool.Agent.Watch (Watches)
 import Control.Monad.Freer (Member)
 import Tidepool.Agent.Contract
 import qualified Project.Tools as Tools
@@ -15,7 +16,7 @@ import qualified Project.Watchdog as Watchdog
 -- watchdog baseline until the runtime can supply that effect.
 agentSpec ::
   ( KnownToolEffects effects, ConcurrentEffects effects
-  , Member Commands effects, Member Console effects, Member Jev effects
+  , Member Commands effects, Member Watches effects, Member Console effects, Member Jev effects
   , Member ActorContext effects, Member Notifications effects, Member Reflect effects
   , Member Replies effects, Member BoundWorktree effects
   ) =>

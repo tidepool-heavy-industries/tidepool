@@ -45,6 +45,8 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Generics (Generic)
 import Tidepool.Aeson.FromJSON (FromJSON)
+import qualified Tidepool.Agent.Watch.Internal as Watch
+import Tidepool.Agent.Watch.Internal (Watches)
 import Tidepool.Agent.Contract
 import Tidepool.Aeson.Value (ToJSON (..))
 import qualified Tidepool.Command as Cmd
@@ -234,7 +236,7 @@ data ShellTools mode = ShellTools
 
 -- | Command output is bounded and rendered by the native job owner. Optional
 -- semantic selection belongs to the installed after-tool hook.
-tools :: (Member Cmd.Commands effects) => ShellTools (AsServerT (Eff effects))
+tools :: (Member Cmd.Commands effects, Member Watches effects) => ShellTools (AsServerT (Eff effects))
 tools =
   ShellTools
     { bash =
@@ -304,7 +306,7 @@ renderOptionError issue = "nothing started or sent · " <> detail
       InvalidOutputBytes _ -> "max_output_bytes must be positive"
       InvalidOutputOffset _ -> "offset must be nonnegative"
 
-execute :: (Member Cmd.Commands effects) => Execute -> Eff effects CommandToolResult
+execute :: (Member Cmd.Commands effects, Member Watches effects) => Execute -> Eff effects CommandToolResult
 execute
   Execute
     { cmd = script,
@@ -360,7 +362,7 @@ execute
                     Cmd.CommandFinished _ -> pure shown
                     _ -> Cmd.detach retained >> pure shown
 
-writeInput :: (Member Cmd.Commands effects) => WriteInput -> Eff effects CommandToolResult
+writeInput :: (Member Cmd.Commands effects, Member Watches effects) => WriteInput -> Eff effects CommandToolResult
 writeInput WriteInput {session_id = key, chars = input, close_stdin = close, yield_time_ms = wait, max_output_bytes = limit} =
   let text = fromMaybe "" input
       eof = fromMaybe False close
@@ -396,7 +398,7 @@ writeInput WriteInput {session_id = key, chars = input, close_stdin = close, yie
                 pure $ boundedResult (outputBudget limit) (result (InputReceipt key Acknowledged (utf8Bytes text) (if eof then Confirmed else NotRequested)) (T.intercalate "\n" (filter (not . T.null) [receipt, closed])))
    in if T.null text && not eof then observe else submit
 
-cancelRetained :: (Member Cmd.Commands effects) => CancelCommand -> Eff effects CommandToolResult
+cancelRetained :: (Member Cmd.Commands effects, Member Watches effects) => CancelCommand -> Eff effects CommandToolResult
 cancelRetained CancelCommand {session_id = key, yield_time_ms = wait, max_output_bytes = limit} =
   case observation 250 wait limit of
     Left rejection -> pure (rejected OpCancelCommand (renderOptionError rejection) NoSideEffect)
@@ -446,14 +448,16 @@ readRetained ReadOutput {session_id = key, stream = selected, offset = position,
            in pure $ boundedResult budget (result (Rejected OpReadOutput (Just key) detail NoSideEffect)
                 (boundedErrorPresentation budget "Output unavailable: " detail recovery))
 
-nativeObservation :: Member Cmd.Commands effects => Cmd.Observation -> Cmd.Job -> Eff effects CommandToolResult
-nativeObservation Cmd.Observation {observationWait = wait, outputBytes = budget} (Job key) = do
-  let milliseconds = case wait of
-        Cmd.UntilFinished -> -1
-        Cmd.For duration -> case Duration.toMilliseconds duration of
-          Just value -> value
-          Nothing -> error "validated command observation duration is out of range"
-  rendered <- send (CommandRenderWith key (RenderCommandObservation milliseconds budget))
+nativeObservation :: (Member Cmd.Commands effects, Member Watches effects) => Cmd.Observation -> Cmd.Job -> Eff effects CommandToolResult
+nativeObservation Cmd.Observation {observationWait = wait, outputBytes = budget} retained@(Job key) = do
+  request <- case wait of
+    Cmd.UntilFinished -> do
+      completed <- Watch.await (Cmd.awaitFinished retained) >>= either (error . show) pure
+      pure (RenderCommandCompletion completed budget)
+    Cmd.For duration -> case Duration.toMilliseconds duration of
+      Just milliseconds -> pure (RenderCommandObservation milliseconds budget)
+      Nothing -> error "validated command observation duration is out of range"
+  rendered <- send (CommandRenderWith key request)
   pure $ case rendered of
     Left issue -> error (T.unpack (Cmd.renderCommandError issue))
     Right view -> nativeResult view

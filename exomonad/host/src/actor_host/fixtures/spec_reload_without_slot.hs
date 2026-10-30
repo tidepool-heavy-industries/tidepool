@@ -3,6 +3,7 @@
 
 module AgentSpec (agentSpec) where
 
+import Tidepool.Agent.Watch (Watches)
 import Control.Monad.Freer (Member)
 import Tidepool.Agent.Contract
 import qualified Project.Tools as Tools
@@ -13,7 +14,7 @@ import Tidepool.Effects.Core (BoundWorktree, Commands, Console, Jev, Reflect)
 -- task/event monitors explicitly where their evidence and benefit are bounded.
 agentSpec ::
   ( KnownToolEffects effects, ConcurrentEffects effects
-  , Member Commands effects, Member Console effects, Member Jev effects
+  , Member Commands effects, Member Watches effects, Member Console effects, Member Jev effects
   , Member Reflect effects
   , Member Replies effects, Member BoundWorktree effects
   ) =>

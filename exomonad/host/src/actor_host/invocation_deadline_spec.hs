@@ -7,6 +7,7 @@
 {-# LANGUAGE TypeOperators #-}
 module AgentSpec (agentSpec) where
 
+import Tidepool.Agent.Watch (Watches)
 import Control.Monad.Freer (Eff, Member)
 import Data.Text (Text)
 import GHC.Generics (Generic)
@@ -26,7 +27,7 @@ data LifetimeTools effects mode = LifetimeTools
   }
   deriving Generic
 
-agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member AgentLaunch effects, Member (SpawnAgent Models.PrimaryModelFamily) effects, Member Cmd.Commands effects)
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member AgentLaunch effects, Member (SpawnAgent Models.PrimaryModelFamily) effects, Member Cmd.Commands effects, Member Watches effects)
           => AgentSpec (LifetimeTools effects) effects
 agentSpec = defaultSpec
   { specTools = LifetimeTools
@@ -36,7 +37,7 @@ agentSpec = defaultSpec
   , afterTool = Just (afterProbe Models.primaryModel)
   }
 
-afterProbe :: (KnownFamily modelFamily, Member AgentLaunch effects, Member (SpawnAgent modelFamily) effects, Member Cmd.Commands effects)
+afterProbe :: (KnownFamily modelFamily, Member AgentLaunch effects, Member (SpawnAgent modelFamily) effects, Member Cmd.Commands effects, Member Watches effects)
            => Model modelFamily -> ToolCall -> ToolResult -> Eff effects Annotation
 afterProbe model call _
   | toolCallName call /= "lifetime_probe" = pure NoAnnotation

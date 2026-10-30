@@ -35,6 +35,8 @@ module Tidepool.Command
     background,
     tryBackground,
     awaitFinished,
+    CommandCompletion (..),
+    captureReport,
     CommandReport (..),
     CommandSource (..),
     run,
@@ -99,14 +101,14 @@ import qualified Data.Text as T
 import qualified Tidepool.Actor.Record as R
 import Tidepool.Aeson.FromJSON (FromJSON, eitherDecode)
 import Tidepool.Agent.Watch.Internal (Await (..), AwaitPlan (..), AwaitNode (..), AwaitDependency (..), Watches (..), requireObserved)
-import qualified Tidepool.Agent.Watch.Internal as Watch (Observation (..))
+import qualified Tidepool.Agent.Watch.Internal as Watch (Observation (..), await)
 import Tidepool.Command.Types
 import Tidepool.Duration (Duration, milliseconds, seconds, minutes, toMilliseconds)
 import Tidepool.Effects.Core
   ( CommandCleanup (..),
     CommandError (..),
     CommandInput (..),
-    CommandObservation (..),
+    CommandCompletion (..),
     CommandOutcome (..),
     CommandOutput (..),
     CommandPage (..),
@@ -251,8 +253,8 @@ tryDetach (Job key) = send (CommandDetachWith key)
 
 -- | Start actor-owned work and return at once. This explicitly detaches its
 -- lifetime from the invocation. When it finishes, a settlement
--- notice wakes this actor, unless a watch on 'awaitFinished' takes that wake
--- over. The notice and the report carry the commit the command started at;
+-- notice wakes this actor independently of any await or watch. The notice and
+-- report carry the commit the command started at;
 -- the checkout is not guarded while it runs. A job running when the host
 -- restarts is not recovered and sends no notice.
 background :: (Member Commands effects) => Command -> Eff effects Job
@@ -262,53 +264,56 @@ background command = tryBackground command >>= checked
 tryBackground :: (Member Commands effects) => Command -> Eff effects (Either CommandError Job)
 tryBackground (Command spec) = fmap Job <$> send (CommandBackgroundWith spec)
 
--- | Ready when the job has finished, with its outcome, cleanup, output
--- completeness, a diagnostic tail, and the source it started at. Compose it
--- with request readiness and use it with 'await', 'watch' or 'route'. A report is evidence about the commit the command
--- started at; it says nothing about a later revision.
-awaitFinished :: Job -> Await CommandReport
+-- | Ready when the job has finished, with its retained outcome, cleanup,
+-- command and source. This does not read output. Compose it with request
+-- readiness and use it with 'await', 'watch' or 'route'.
+awaitFinished :: Job -> Await CommandCompletion
 awaitFinished (Job key) =
   Await (AwaitPlan [LeafNode (AwaitCommand key)] 0) (\(Watch.Observation watchId path) _ _ -> Right . requireObserved <$> send (ObserveWatchCommandWith watchId path key))
 
+-- | Scan the retained output into a diagnostic report without waiting.
+-- Completion readiness and explicit output capture are separate operations.
+captureReport :: Member Commands effects => Job -> Eff effects (Either CommandError CommandReport)
+captureReport (Job key) = send (CommandCaptureReportWith key)
+
+awaitCompletion :: Member Watches effects => Job -> Eff effects CommandCompletion
+awaitCompletion retained = Watch.await (awaitFinished retained) >>= either (error . show) pure
+
 -- | Run once and suspend until terminal completion, preserving the continuation.
-run :: (Member Commands effects) => Command -> Eff effects RunResult
+run :: (Member Commands effects, Member Watches effects) => Command -> Eff effects RunResult
 run command = start command >>= await
 
 -- | Suspend until the retained job is terminal. The process outcome and cleanup
 -- survive an unavailable output transport; explicit observation owns presentation.
-await :: (Member Commands effects) => Job -> Eff effects RunResult
+await :: (Member Commands effects, Member Watches effects) => Job -> Eff effects RunResult
 await retained@(Job key) = do
-  observation <- send (CommandWaitWith key) >>= checked
-  pure (Finished retained (observedCommandResult observation) (observedCommandOutput observation))
+  completed <- awaitCompletion retained
+  captured <- send (CommandOutputWith key (1024 * 1024))
+  pure (Finished retained (completionResult completed) captured)
 
 -- | Wait and display newly available output, retaining the same job.
 -- A finite observation deadline returns the live status normally.
-observe :: (Member Commands effects) => Observation -> Job -> Eff effects CommandStatus
+observe :: (Member Commands effects, Member Watches effects) => Observation -> Job -> Eff effects CommandStatus
 observe Observation {observationWait = wait, outputBytes = bytes} retained@(Job key) = do
   current <- tryObserve wait retained >>= checked
   presentStatus key bytes False current
 
 -- | Observe status without presentation, retaining a refusal as data. Invalid
 -- duration scaling is refused before any wait is sent to the command service.
-tryObserve :: (Member Commands effects) => Wait -> Job -> Eff effects (Either CommandError CommandStatus)
+tryObserve :: (Member Commands effects, Member Watches effects) => Wait -> Job -> Eff effects (Either CommandError CommandStatus)
 tryObserve = observeStatus CommandAwaitWith
 
-observeStatus :: (Member Commands effects) => (Text -> Int -> Commands (Either CommandError CommandStatus)) -> Wait -> Job -> Eff effects (Either CommandError CommandStatus)
-observeStatus request wait (Job key) = case waitMilliseconds wait of
-  Left issue -> pure (Left issue)
-  Right milliseconds -> send (request key milliseconds)
-
-waitMilliseconds :: Wait -> Either CommandError Int
-waitMilliseconds UntilFinished = Right (-1)
-waitMilliseconds (For duration) = case toMilliseconds duration of
-  Nothing -> Left (CommandInvalid "observation duration exceeds the runtime millisecond range")
-  Just milliseconds -> Right milliseconds
+observeStatus :: (Member Commands effects, Member Watches effects) => (Text -> Int -> Commands (Either CommandError CommandStatus)) -> Wait -> Job -> Eff effects (Either CommandError CommandStatus)
+observeStatus _ UntilFinished retained = Right . CommandFinished . completionResult <$> awaitCompletion retained
+observeStatus request (For duration) (Job key) = case toMilliseconds duration of
+  Nothing -> pure (Left (CommandInvalid "observation duration exceeds the runtime millisecond range"))
+  Just milliseconds -> send (request key milliseconds)
 
 -- | Observe an owned job and request a completion
 -- notice if it is still running. The notice does not detach the job: await it
 -- or explicitly 'detach' before leaving its invocation. Foreign observers can
 -- use 'observe' or 'awaitFinished' with a watch.
-observeCompletion :: (Member Commands effects) => Observation -> Job -> Eff effects CommandStatus
+observeCompletion :: (Member Commands effects, Member Watches effects) => Observation -> Job -> Eff effects CommandStatus
 observeCompletion Observation {observationWait = wait, outputBytes = bytes} retained@(Job key) = do
   current <- observeStatus CommandAwaitAndNotifyWith wait retained >>= checked
   presentStatus key bytes True current
@@ -324,7 +329,7 @@ presentStatus key bytes completionNotice current = do
   let next = case current of
         CommandFinished _ -> ""
         _
-          | completionNotice -> "\nA completion notice or an existing watch will wake you; keep working. read_output can inspect retained output."
+          | completionNotice -> "\nA completion notice will wake you; keep working. read_output can inspect retained output."
           | otherwise -> "\nnext: observe the same job with write_stdin; read_output for retained output"
   send (CommandPresentWith key (CommandVisible ("session_id: " <> key <> "\n" <> heading <> next) bytes))
   pure current

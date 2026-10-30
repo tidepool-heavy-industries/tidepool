@@ -2,12 +2,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 module AgentSpec (agentSpec) where
 
+import Tidepool.Agent.Watch (Watches)
 import Control.Monad.Freer (Member)
 import Tidepool.Agent.Contract
 import qualified Tidepool.Command as Cmd
 import qualified Project.Tools as Tools
 
-agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects)
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects, Member Watches effects)
           => AgentSpec (Tools.SpecTools effects) effects
 agentSpec = defaultSpec
   { specTools = Tools.tools
