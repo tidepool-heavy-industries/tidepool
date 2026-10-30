@@ -1126,31 +1126,6 @@ def elf_interpreter(path: Path) -> str | None:
     return None
 
 
-def read_measurement(report_path: Path) -> dict:
-    """Read the exact owner-issued sidecar; schema1 is not a measurement claim."""
-    report_path = Path(report_path)
-    report = json.loads(report_path.read_bytes())
-    if type(report.get("schema")) is not int or report["schema"] != 2:
-        raise ValueError("historical cohort schema is unassessed")
-    measurement = report["measurement"]
-    reference = measurement.get("observation_report")
-    if reference is None:
-        if measurement.get("assessment", {}).get("status") == "not_applicable":
-            return measurement
-        raise ValueError("measurement has no observation reference")
-    path = report_path.parent / reference["path"]
-    data = path.read_bytes()
-    if len(data) != reference["bytes"] or hashlib.sha256(data).hexdigest() != reference["sha256"]:
-        raise ValueError("measurement observation identity mismatch")
-    observation = json.loads(data)
-    if type(observation.get("schema")) is not int or observation["schema"] != 2:
-        raise ValueError("historical observation schema is unassessed")
-    for key in ("assessment", "workload_assessment"):
-        if observation.get(key) != measurement.get(key):
-            raise ValueError(f"measurement {key} differs from its observation")
-    return observation
-
-
 # Runtime records retain exact local inputs; service epochs own their separate roots.
 LOCAL_RUNTIME = "share/exomonad/runtime-inputs.json"
 RUN_RUNTIME = "runtime-inputs.json"

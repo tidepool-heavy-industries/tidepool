@@ -128,6 +128,9 @@ enum Command {
     },
     /// Check workspace customization without launching native workers or providers.
     Check {
+        /// Write one private, owner-issued lifecycle result; refuses an existing path.
+        #[arg(long)]
+        report: Option<PathBuf>,
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Execute the candidate workspace's model-free Haskell recipe checks.
@@ -141,6 +144,9 @@ enum Command {
     /// Execute a check under the frontend-owned compiler service.
     #[command(hide = true)]
     CheckWorker {
+        /// Write one private, owner-issued lifecycle result; refuses an existing path.
+        #[arg(long)]
+        report: Option<PathBuf>,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]
@@ -150,6 +156,9 @@ enum Command {
     },
     /// Create a project-local actor run in its own tmux session.
     Init {
+        /// Write admission evidence without attaching to tmux.
+        #[arg(long, requires = "no_attach")]
+        report: Option<PathBuf>,
         /// Repository the ensemble will work in. Defaults to the current project.
         #[arg(long)]
         workspace: Option<PathBuf>,
@@ -174,11 +183,17 @@ enum Command {
     },
     /// Intentionally stop a supervised run, then close its tmux diagnostics session.
     Stop {
+        /// Write one private, owner-issued lifecycle result; refuses an existing path.
+        #[arg(long)]
+        report: Option<PathBuf>,
         #[arg(long)]
         run_id: String,
     },
     /// Restart one admitted run using its retained products and current startup environment.
     Restart {
+        /// Write one private, owner-issued lifecycle result; refuses an existing path.
+        #[arg(long)]
+        report: Option<PathBuf>,
         #[arg(long)]
         run_id: String,
     },
@@ -478,12 +493,20 @@ async fn run(command: Command) -> Result<(), HostCommandError> {
             workspace,
             recipes,
             recipe,
-        } => exomonad_host::exomonad::check_with_owned_compiler(workspace, recipes, recipe)
-            .map_err(HostCommandError::other),
+            report,
+        } => match report {
+            Some(path) => {
+                exomonad_host::exomonad::lifecycle_outcome::check(workspace, recipes, recipe, &path)
+                    .await
+            }
+            None => exomonad_host::exomonad::check_with_owned_compiler(workspace, recipes, recipe)
+                .map_err(HostCommandError::other),
+        },
         Command::CheckWorker {
             workspace,
             recipes,
             recipe,
+            report,
         } => {
             if std::env::var("RUST_LOG").is_ok_and(|filter| !filter.is_empty()) {
                 tracing_subscriber::fmt()
@@ -497,11 +520,20 @@ async fn run(command: Command) -> Result<(), HostCommandError> {
                         ))
                     })?;
             }
-            exomonad_host::exomonad::check_worker(workspace, recipes, recipe)
-                .await
-                .map_err(HostCommandError::other)
+            match report {
+                Some(path) => {
+                    exomonad_host::exomonad::lifecycle_outcome::check_worker(
+                        workspace, recipes, recipe, &path,
+                    )
+                    .await
+                }
+                None => exomonad_host::exomonad::check_worker(workspace, recipes, recipe)
+                    .await
+                    .map_err(HostCommandError::other),
+            }
         }
         Command::Init {
+            report,
             workspace,
             session,
             recreate,
@@ -512,7 +544,7 @@ async fn run(command: Command) -> Result<(), HostCommandError> {
             strict_preflight,
         } => {
             use exomonad_host::exomonad::PreflightMode;
-            exomonad_host::exomonad::init(exomonad_host::exomonad::InitOptions {
+            let options = exomonad_host::exomonad::InitOptions {
                 workspace,
                 session,
                 recreate,
@@ -526,11 +558,22 @@ async fn run(command: Command) -> Result<(), HostCommandError> {
                 } else {
                     PreflightMode::Warn
                 },
-            })
-            .await
+            };
+            match report {
+                Some(path) => {
+                    exomonad_host::exomonad::lifecycle_outcome::init(options, &path).await
+                }
+                None => exomonad_host::exomonad::init(options).await,
+            }
         }
-        Command::Stop { run_id } => exomonad_host::exomonad::stop(&run_id).await,
-        Command::Restart { run_id } => exomonad_host::exomonad::restart(&run_id).await,
+        Command::Stop { run_id, report } => match report {
+            Some(path) => exomonad_host::exomonad::lifecycle_outcome::stop(&run_id, &path).await,
+            None => exomonad_host::exomonad::stop(&run_id).await,
+        },
+        Command::Restart { run_id, report } => match report {
+            Some(path) => exomonad_host::exomonad::lifecycle_outcome::restart(&run_id, &path).await,
+            None => exomonad_host::exomonad::restart(&run_id).await,
+        },
         Command::Host { run_id, run_root } => {
             let (_log_path, _trace_guard) =
                 exomonad_host::exomonad::init_run_host_tracing(&run_root, &run_id)?;
@@ -545,7 +588,7 @@ mod tests {
     #[test]
     fn restart_selects_existing_run_without_resume_or_configuration_overrides() {
         let parsed = Cli::try_parse_from(["exomonad", "restart", "--run-id", "run"]).unwrap();
-        assert!(matches!(parsed.command, Command::Restart { run_id } if run_id == "run"));
+        assert!(matches!(parsed.command, Command::Restart { run_id, .. } if run_id == "run"));
         assert!(Cli::try_parse_from([
             "exomonad",
             "host",
@@ -801,6 +844,7 @@ mod tests {
                 workspace: Some(workspace),
                 recipes: false,
                 recipe: Some(recipe),
+                ..
             } if workspace == std::path::Path::new("/tmp/project")
                 && recipe == "Project.JevChecks.reflex"
         ));

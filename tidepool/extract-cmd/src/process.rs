@@ -32,7 +32,7 @@ unsafe extern "C" {
     clippy::disallowed_methods,
     reason = "launcher: the crate's single allowed Command::new call (tidepool/extract-cmd/src/process.rs)"
 )]
-pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     child_dies_with_parent(&mut command);
     command

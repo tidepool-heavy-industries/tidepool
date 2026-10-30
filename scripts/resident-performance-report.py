@@ -19,11 +19,10 @@ GHC_SOURCE_HELPER = Path(__file__).resolve().parents[1] / 'build/testing/ghc_sou
 sys.path.insert(0, str(GHC_SOURCE_HELPER.parent))
 from ghc_source_options import audit_source_optimization_options, verify_worker_home_actions
 
-COLD_START_GATE_PATH = Path(__file__).resolve().with_name("package-cold-start-gate.py")
-COLD_START_GATE_SPEC = importlib.util.spec_from_file_location(
-    "resident_package_cold_start_gate", COLD_START_GATE_PATH)
-COLD_START_GATE = importlib.util.module_from_spec(COLD_START_GATE_SPEC)
-COLD_START_GATE_SPEC.loader.exec_module(COLD_START_GATE)
+STORE_EVIDENCE_PATH = Path(__file__).resolve().with_name("resident_store_evidence.py")
+STORE_EVIDENCE_SPEC = importlib.util.spec_from_file_location("resident_store_evidence", STORE_EVIDENCE_PATH)
+STORE_EVIDENCE = importlib.util.module_from_spec(STORE_EVIDENCE_SPEC)
+STORE_EVIDENCE_SPEC.loader.exec_module(STORE_EVIDENCE)
 
 REUSE_SPEC = importlib.util.spec_from_file_location(
     "compiler_reuse_report", Path(__file__).resolve().with_name("compiler-reuse-report.py"))
@@ -149,45 +148,6 @@ def worker_build_evidence(manifest, problems):
         problems.append(f'worker optimized build evidence: {error}')
 
 
-def frozen_runner_evidence(manifest, runner):
-    reference = runner.get("native_qualification")
-    if not isinstance(reference, dict):
-        raise ValueError("native runner has no frozen qualification reference")
-    operator = COLD_START_GATE.FrozenOperator(Path(reference["descriptor"]))
-    if operator.provenance() != reference:
-        raise ValueError("native runner differs from the frozen qualification owner")
-    if reference["source_oid"] != manifest.get("source_oid"):
-        raise ValueError("native runner source differs from the measured manifest")
-    if reference["profile"] != "production":
-        raise ValueError("performance acceptance requires the declared native production profile")
-    selected = operator.descriptor["programs"]
-    if (runner.get("binary_path") != selected["host_elf"]
-            or runner.get("binary_sha256") != file_sha256(Path(selected["host_elf"]))
-            or runner.get("package_entrypoint") != selected["host"]):
-        raise ValueError("cold runner does not match the frozen host component")
-    return operator
-
-
-def frozen_store_schema_evidence(operator, authority):
-    if not isinstance(authority, dict) or authority.get("revision") != operator.descriptor["harness_revision"]:
-        raise ValueError("Store schema differs from the frozen Harness component")
-    for path_key, hash_key in (("metadata", "metadata_sha256"), ("process_report", "process_report_sha256")):
-        if not retained_digest(authority.get(path_key), authority.get(hash_key)):
-            raise ValueError("compiled Store schema evidence is absent or changed")
-    metadata = json.loads(Path(authority["metadata"]).read_text())
-    receipt = json.loads(Path(authority["process_report"]).read_text())
-    if metadata != {"version": authority.get("version")} or type(metadata.get("version")) is not int or not 0 < metadata["version"] <= 0xffffffff:
-        raise ValueError("compiled Store schema metadata is malformed")
-    if (receipt.get("command") != [operator.descriptor["programs"]["host"], "harness-store-schema"]
-            or receipt.get("descriptor_sha256") != operator.provenance()["descriptor_sha256"]
-            or receipt.get("source_oid") != operator.descriptor["source_oid"]
-            or receipt.get("harness_revision") != operator.descriptor["harness_revision"]
-            or receipt.get("profile") != operator.descriptor["profile"]
-            or receipt.get("stdlib_mode") != operator.descriptor["stdlib_mode"]
-            or receipt.get("exit_code") != 0 or receipt.get("process_execution_count") != 1):
-        raise ValueError("Store schema was not reported by the actual frozen host component")
-
-
 def runner_evidence(manifest, kind, problems):
     runners = manifest.get("runners", {})
     runner = runners.get(kind, {}) if isinstance(runners, dict) else {}
@@ -200,11 +160,8 @@ def runner_evidence(manifest, kind, problems):
         problems.append(f"runner {kind} has no exact argv array")
     if runner.get("exit_code") != 0:
         problems.append(f"runner {kind} is not a successful execution")
-    if kind == "cold_start" and "native_qualification" in runner:
-        try:
-            frozen_runner_evidence(manifest, runner)
-        except (COLD_START_GATE.GateError, OSError, ValueError, TypeError, AttributeError, KeyError) as error:
-            problems.append(f"cold native qualification evidence: {error}")
+    if "native_qualification" in runner:
+        problems.append("retired frozen qualification is historical, not current runtime acceptance")
     else:
         rust_build_evidence(manifest, runner, kind, problems)
     expected, executed = runner.get("expected_test_count"), runner.get("executed_test_count")
@@ -765,13 +722,8 @@ def package_cold_samples(path, manifest):
             raise ValueError(f"package cold-start {path_key} is not retained with its recorded digest")
     current = manifest.get("runners", {}).get("cold_start", {})
     if cold_report["schema"] == 3:
-        operator = frozen_runner_evidence(manifest, cold_runner)
-        frozen_store_schema_evidence(operator, cold_runner.get("harness_store_schema"))
-        if not isinstance(current, dict):
-            raise ValueError("manifest cold runner is malformed")
-        if "native_qualification" in current and current["native_qualification"] != cold_runner["native_qualification"]:
-            raise ValueError("manifest cold runner differs from the frozen qualification")
-    elif not isinstance(current, dict) or not current.get("rust_build"):
+        raise ValueError("retired frozen qualification reports are historical, not current local-runtime evidence")
+    if not isinstance(current, dict) or not current.get("rust_build"):
         raise ValueError("manifest must supply the actual cold runner Rust build packet")
     for key in ("binary_path", "binary_sha256", "package_entrypoint", "package_entrypoint_sha256"):
         if key in current and current.get(key) != cold_runner.get(key):
@@ -811,7 +763,7 @@ def package_cold_samples(path, manifest):
                 raise ValueError(f"package cold-start sample {index} has an invalid retained Store file")
         if provider.get("store_path") != store_files[0].get("path"):
             raise ValueError(f"package cold-start sample {index} Store path differs from retained files")
-        actual_provider = COLD_START_GATE.provider_store_evidence(
+        actual_provider = STORE_EVIDENCE.provider_store_evidence(
             Path(provider["store_path"]), store_schema["version"])
         for field in ("method", "store_schema_version", "provider_request_attempts",
                       "completed_model_turns", "responses_usage_events", "files"):
@@ -880,7 +832,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--actor-samples", type=Path, help="independent actor-performance rows from the eight-actor fixture")
     parser.add_argument("--durable-samples", type=Path, help="independent durable-performance rows; never count toward product acceptance")
-    parser.add_argument("--package-cold-report", type=Path, help="retained report.json from package-cold-start-gate.py")
+    parser.add_argument("--package-cold-report", type=Path, help="retained historical schema-2 cold-start report; removed frozen schema is refused")
     parser.add_argument("--require-reuse-stage", choices=REUSE_REPORT.STAGES, action="append", default=[],
                         help="require actual completed stage decisions for every retained compiler request")
     args = parser.parse_args()

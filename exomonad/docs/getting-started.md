@@ -397,6 +397,20 @@ source on disk has drifted from what is loaded.
 tool call, cell, unit. By default it includes cell source and tool results in
 full. `EXOMONAD_TRACE=info` leaves content out. The directory is ignored by Git.
 
+## Lifecycle reports
+
+`check`, `init`, `restart` and `stop` accept `--report /absolute/path.json`.
+The destination must be new; it is reserved privately before admission so an
+existing receipt cannot trigger a repeated operation. `init --report` also
+requires `--no-attach`. Human output remains available for terminal use.
+
+The schema-1 `exomonad-lifecycle` report carries the operation and its typed
+result. Startup returns the issued run, status and operator socket; stop confirms
+the ordered host, lease, compiler and tmux cleanup observations. A failed check
+can retain a completed source action separately from unconfirmed compiler cleanup.
+Keep the report and process exit status together. Missing or incomplete evidence
+is not permission to replay; use the recorded run and operator operation identities.
+
 ## Stopping and cleaning up
 
 Run startup, restart and stop take a per-run administrative lock. An overlapping operation refuses immediately; the launched host uses its separate lifetime lease.

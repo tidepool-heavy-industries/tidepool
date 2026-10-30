@@ -60,12 +60,22 @@ fn check_arguments(workspace: &Path, recipes: bool, recipe: Option<&str>) -> Vec
     args
 }
 
+pub(super) struct CheckInvocation {
+    pub(super) frontend: PathBuf,
+    pub(super) arguments: Vec<OsString>,
+    pub(super) owner: PathBuf,
+}
+
 #[allow(
     clippy::disallowed_methods,
-    reason = "replace the CLI with the compiler's existing process owner"
+    reason = "select the existing finite compiler workload owner"
 )]
-pub(super) fn exec_check(workspace: &Path, recipes: bool, recipe: Option<&str>) -> Result<()> {
-    use std::os::unix::process::CommandExt;
+pub(super) fn check_invocation(
+    workspace: &Path,
+    recipes: bool,
+    recipe: Option<&str>,
+    report: Option<&Path>,
+) -> Result<CheckInvocation> {
     let parent = super::durable_state_directory()?.child("exomonad/checks")?;
     let owner = parent.path().join(uuid::Uuid::new_v4().to_string());
     let frontend = tidepool_toolchain::toolchain::locate_extract()?.path;
@@ -82,12 +92,29 @@ pub(super) fn exec_check(workspace: &Path, recipes: bool, recipe: Option<&str>) 
     }
     args.extend(["--".into(), executable.into_os_string()]);
     args.extend(check_arguments(workspace, recipes, recipe));
+    if let Some(path) = report {
+        args.extend(["--report".into(), path.as_os_str().to_owned()]);
+    }
     eprintln!(
         "Compiler check ownership and retirement evidence: {}",
         owner.display()
     );
-    Err(std::process::Command::new(frontend)
-        .args(args)
+    Ok(CheckInvocation {
+        frontend,
+        arguments: args,
+        owner,
+    })
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "replace the CLI with the compiler's existing process owner"
+)]
+pub(super) fn exec_check(workspace: &Path, recipes: bool, recipe: Option<&str>) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let invocation = check_invocation(workspace, recipes, recipe, None)?;
+    Err(std::process::Command::new(invocation.frontend)
+        .args(invocation.arguments)
         .exec()
         .into())
 }

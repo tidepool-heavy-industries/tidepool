@@ -193,9 +193,9 @@ Full `just verify` belongs to the agreed integration boundary, not every spot
 check. Source review, formatting and `git diff --check` remain necessary and
 separate from compilation/execution.
 
-Use `qualification.read_measurement(report_path)` and the bundled reporter's
-`require_claim` for the exact selected workload, as documented by the package
-owner. `behavioral_completed`, `behavior_selection_completed`, `workload_timing`
+The frozen qualification reader and launcher are retired. Preserve their reports
+as historical evidence; current local-runtime acceptance uses owner-issued
+lifecycle and execution observations, as documented by the package owner. `behavioral_completed`, `behavior_selection_completed`, `workload_timing`
 and `qualified_frozen_timing` are different claims; exit 0 alone establishes none
 of the latter measurement claims. Retain known subtotals and unknown operands.
 

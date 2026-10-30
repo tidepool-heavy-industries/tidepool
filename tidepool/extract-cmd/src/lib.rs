@@ -41,6 +41,8 @@ pub use native_demand::{
 };
 mod package_source;
 mod process;
+/// Construct an extractor-chain child with the existing parent-death policy.
+pub use process::command as compiler_process_command;
 mod request;
 mod resources;
 mod service;

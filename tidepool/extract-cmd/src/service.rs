@@ -473,9 +473,9 @@ impl OwnedCompilerServiceReport {
             && a.socket_path == b.socket_path
     }
 
-    /// Successful action and positively observed retirement are independent of
-    /// schema-2 `complete`, which also permits a fully settled failed startup.
-    pub fn is_retired_successfully(&self) -> bool {
+    /// Observe retirement independently of the workload's success. This never
+    /// issues the private retirement capability or authorizes a successor.
+    pub fn retirement_confirmed(&self) -> bool {
         let r = &self.report;
         let successful_exit = |o: &Observation, status| {
             o.status == status
@@ -488,7 +488,6 @@ impl OwnedCompilerServiceReport {
             && self.is_finished()
             && r.endpoint.is_some()
             && r.socket_path.is_some()
-            && successful_exit(&r.action, ObservationStatus::Exited)
             && successful_exit(&r.daemon_reap, ObservationStatus::Reaped)
             && r.service_terminal
                 .as_ref()
@@ -497,6 +496,18 @@ impl OwnedCompilerServiceReport {
             && r.artifact_retention.failure.is_none()
             && r.source_settlement.failure.is_none()
             && self.acquisition_succeeded()
+    }
+
+    /// Successful action and positively observed retirement are independent of
+    /// schema-2 `complete`, which also permits a fully settled failed startup.
+    pub fn is_retired_successfully(&self) -> bool {
+        let action = &self.report.action;
+        self.retirement_confirmed()
+            && action.status == ObservationStatus::Exited
+            && action.exit_code == Some(0)
+            && action.success == Some(true)
+            && action.signal.is_none()
+            && action.failure.is_none()
     }
 }
 
@@ -771,6 +782,7 @@ mod tests {
         r.publish().unwrap();
         let accepted = read_owned_compiler_service_report(owner.path()).unwrap();
         assert!(accepted.is_retired_successfully());
+        assert!(accepted.retirement_confirmed());
         assert!(accepted.is_finished());
         assert!(!accepted.is_ready());
         for failure in ["daemon-exit", "terminal", "action"] {
@@ -800,6 +812,11 @@ mod tests {
             );
             assert!(failed.is_finished());
             assert!(!failed.is_retired_successfully(), "{failure}");
+            assert_eq!(
+                failed.retirement_confirmed(),
+                failure == "action",
+                "{failure}"
+            );
             assert!(accepted.same_service_as(&failed));
         }
         let mut draining = r.clone();

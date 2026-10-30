@@ -26,6 +26,7 @@ const INTERACTIVE_START_TIMEOUT: Duration = Duration::from_secs(420);
 mod compiler_service;
 mod inference_selection;
 mod launch_preflight;
+pub mod lifecycle_outcome;
 pub(crate) mod model_catalog;
 pub use inference_selection::AgentInferenceDefaults as ExomonadAgentDefaults;
 pub mod resources;
@@ -202,6 +203,10 @@ pub enum HostCommandError {
         pane: TmuxPaneId,
         exit_status: Option<i32>,
     },
+    #[error("{message}")]
+    CheckOwnerExit { code: i32, message: String },
+    #[error("{0}")]
+    ReportPublication(#[source] Box<lifecycle_outcome::ReportPublicationFailure>),
     #[error("{0}")]
     Other(#[from] Box<dyn std::error::Error>),
 }
@@ -210,7 +215,12 @@ impl HostCommandError {
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::BootRefusal(_) => HOST_BOOT_REFUSAL_EXIT,
+            Self::CheckOwnerExit { code, .. } => *code,
             Self::StartupSettlement(failure) => failure.primary.exit_code(),
+            Self::ReportPublication(failure) => failure
+                .primary
+                .as_ref()
+                .map_or(1, |primary| primary.exit_code()),
             Self::StartupObservationLost { .. }
             | Self::StartupObservationFailed(_)
             | Self::StartupHostExited { .. }
@@ -224,7 +234,8 @@ impl HostCommandError {
 }
 
 /// The first unconfirmed step in the existing ordered run shutdown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RunCleanupStage {
     HostStop,
     HostRelease,
@@ -247,6 +258,8 @@ impl std::fmt::Display for RunCleanupStage {
 #[error("{stage}: {source}")]
 pub struct RunCleanupFailure {
     pub stage: RunCleanupStage,
+    pub confirmed_stages: Vec<RunCleanupStage>,
+    pub compiler_owner: PathBuf,
     #[source]
     pub source: Box<dyn std::error::Error>,
 }
@@ -1211,6 +1224,16 @@ pub async fn check_recipe(
     recipes: bool,
     recipe: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    check_recipe_outcome(workspace, recipes, recipe)
+        .await
+        .map(|_| ())
+}
+
+async fn check_recipe_outcome(
+    workspace: Option<PathBuf>,
+    recipes: bool,
+    recipe: Option<String>,
+) -> Result<lifecycle_outcome::Success, Box<dyn std::error::Error>> {
     let workspace = resolve_workspace(workspace)?;
     let scratch = tempfile::tempdir()?;
     let selected = workspace::FrozenWorkspace::capture_for_check(&workspace, scratch.path())?;
@@ -1237,7 +1260,14 @@ pub async fn check_recipe(
     } else {
         println!("No actors or providers launched; edits activate at the next swarm boundary.");
     }
-    Ok(())
+    Ok(lifecycle_outcome::Success::Checked {
+        workspace,
+        source_identity: selected.identity().to_owned(),
+        recipes,
+        recipe,
+        compiler_owner: None,
+        compiler_retired: None,
+    })
 }
 
 fn resolve_workspace(workspace: Option<PathBuf>) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -1304,6 +1334,12 @@ async fn enter_workspace_budget(
 }
 
 pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
+    init_outcome(options).await.map(|_| ())
+}
+
+async fn init_outcome(
+    options: InitOptions,
+) -> Result<lifecycle_outcome::Success, HostCommandError> {
     let workspace = resolve_workspace(options.workspace)?;
     // A run starts nothing before its workspace is known to exist: no build,
     // no tmux session, no scaffolding.
@@ -1562,16 +1598,17 @@ pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
     );
     println!("agent:  model={} effort={}", agent.model, agent.reasoning);
     println!("config: {}", workspace.join(EXOMONAD_CONFIG).display());
+    let outcome = lifecycle_outcome::Success::started(&run_root, interactive);
     drop(administration);
     if options.no_attach {
         println!("attach: tmux attach -t {session_name}");
         println!("stop:   exomonad stop --run-id {run_id}");
-        Ok(())
     } else {
         tmux.attach_or_switch()
             .await
-            .map_err(HostCommandError::other)
+            .map_err(HostCommandError::other)?;
     }
+    Ok(outcome)
 }
 
 /// Complete initial source/product admission before publishing the launch coordinates.
@@ -1591,6 +1628,10 @@ async fn admit_run_launch(
 
 /// Relaunch the same admitted run. Validation happens before stopping its host.
 pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
+    restart_outcome(run_id).await.map(|_| ())
+}
+
+async fn restart_outcome(run_id: &str) -> Result<lifecycle_outcome::Success, HostCommandError> {
     uuid::Uuid::parse_str(run_id).map_err(HostCommandError::other)?;
     let run_root = durable_state_directory()?
         .path()
@@ -1701,7 +1742,7 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
             );
         }
     };
-    if let Err(error) = wait_until_interactive(
+    let interactive = match wait_until_interactive(
         &tmux,
         &host_pane,
         &run_root.join("status.json"),
@@ -1711,11 +1752,14 @@ pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
     )
     .await
     {
-        return Err(
-            settle_startup_failure(&run_root, &coordinates, &compiler_service, error).await,
-        );
-    }
-    Ok(())
+        Ok(interactive) => interactive,
+        Err(error) => {
+            return Err(
+                settle_startup_failure(&run_root, &coordinates, &compiler_service, error).await,
+            )
+        }
+    };
+    Ok(lifecycle_outcome::Success::started(&run_root, interactive))
 }
 
 async fn launch_host_window(
@@ -1808,13 +1852,17 @@ pub fn init_run_host_tracing(
 }
 
 pub async fn stop(run_id: &str) -> Result<(), HostCommandError> {
+    stop_outcome(run_id).await.map(|_| ())
+}
+
+async fn stop_outcome(run_id: &str) -> Result<lifecycle_outcome::Success, HostCommandError> {
     uuid::Uuid::parse_str(run_id).map_err(HostCommandError::other)?;
     let root = durable_state_directory()?
         .path()
         .join("exomonad/runs")
         .join(run_id);
     let coordinates = RunLaunchCoordinates::read(&root, run_id).map_err(boot_refusal)?;
-    stop_admitted_run(&root, &coordinates)
+    stop_admitted_run_outcome(&root, &coordinates)
         .await
         .map_err(HostCommandError::other)
 }
@@ -1823,10 +1871,23 @@ async fn stop_admitted_run(
     root: &Path,
     coordinates: &RunLaunchCoordinates,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    stop_admitted_run_outcome(root, coordinates)
+        .await
+        .map(|_| ())
+}
+
+async fn stop_admitted_run_outcome(
+    root: &Path,
+    coordinates: &RunLaunchCoordinates,
+) -> Result<lifecycle_outcome::Success, Box<dyn std::error::Error>> {
     let _administration = crate::actor_host::HostRunLock::administrative(root)?;
     let compiler = compiler_service::CompilerService::read(root)?;
     stop_run_resources(root, coordinates, &compiler).await?;
-    Ok(())
+    Ok(lifecycle_outcome::Success::Stopped {
+        run_id: coordinates.run_id.clone(),
+        run_root: root.into(),
+        cleanup: lifecycle_outcome::CleanupEvidence::complete(compiler.owner()),
+    })
 }
 
 async fn stop_run_resources(
@@ -1834,28 +1895,38 @@ async fn stop_run_resources(
     coordinates: &RunLaunchCoordinates,
     compiler: &compiler_service::CompilerService,
 ) -> Result<(), RunCleanupFailure> {
+    let mut confirmed_stages = Vec::new();
+    let failure = |stage, source, confirmed_stages: &Vec<RunCleanupStage>| RunCleanupFailure {
+        stage,
+        source,
+        confirmed_stages: confirmed_stages.clone(),
+        compiler_owner: compiler.owner().to_path_buf(),
+    };
     stop_host_unit(
         Path::new("systemctl"),
         &format!("exomonad-host-{}.service", coordinates.run_id),
     )
     .await
-    .map_err(|source| RunCleanupFailure {
-        stage: RunCleanupStage::HostStop,
-        source,
-    })?;
+    .map_err(|source| failure(RunCleanupStage::HostStop, source, &confirmed_stages))?;
+    confirmed_stages.push(RunCleanupStage::HostStop);
     wait_for_host_release(root)
         .await
-        .map_err(|source| RunCleanupFailure {
-            stage: RunCleanupStage::HostRelease,
+        .map_err(|source| failure(RunCleanupStage::HostRelease, source, &confirmed_stages))?;
+    confirmed_stages.push(RunCleanupStage::HostRelease);
+    compiler.stop().await.map_err(|source| {
+        failure(
+            RunCleanupStage::CompilerRetirement,
             source,
-        })?;
-    compiler.stop().await.map_err(|source| RunCleanupFailure {
-        stage: RunCleanupStage::CompilerRetirement,
-        source,
+            &confirmed_stages,
+        )
     })?;
-    let tmux_failure = |source: exomonad_node::TmuxNodeError| RunCleanupFailure {
-        stage: RunCleanupStage::TmuxRemoval,
-        source: source.into(),
+    confirmed_stages.push(RunCleanupStage::CompilerRetirement);
+    let tmux_failure = |source: exomonad_node::TmuxNodeError| {
+        failure(
+            RunCleanupStage::TmuxRemoval,
+            source.into(),
+            &confirmed_stages,
+        )
     };
     let tmux = TmuxSession::new(coordinates.session.clone()).map_err(tmux_failure)?;
     if tmux.exists().await.map_err(tmux_failure)? {
@@ -5313,6 +5384,8 @@ mod tests {
                     let cleanup = if cleanup_failed {
                         Err(RunCleanupFailure {
                             stage: RunCleanupStage::CompilerRetirement,
+                            confirmed_stages: Vec::new(),
+                            compiler_owner: PathBuf::from("/retained/compiler-owner"),
                             source: std::io::Error::new(
                                 std::io::ErrorKind::TimedOut,
                                 "selected cleanup",
@@ -5404,6 +5477,8 @@ mod tests {
             HostCommandError::BootRefusal(boot_refusal("selected primary")),
             Err(RunCleanupFailure {
                 stage: RunCleanupStage::HostRelease,
+                confirmed_stages: Vec::new(),
+                compiler_owner: PathBuf::from("/retained/compiler-owner"),
                 source: std::io::Error::new(std::io::ErrorKind::WouldBlock, "retained owner")
                     .into(),
             }),
