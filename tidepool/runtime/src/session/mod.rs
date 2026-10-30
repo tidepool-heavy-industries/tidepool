@@ -2449,9 +2449,6 @@ impl SessionLib {
             let baseline =
                 lexical_projection::CapturedDeclarationBasis::capture_private(self, scope)
                     .map_err(|_| ExactExportError::UncertifiedExports)?;
-            if baseline.declaration().is_none() {
-                return Err(ExactExportError::UncertifiedExports);
-            }
             ExactExportSurface::certified(
                 self.id,
                 self.current_module_in(scope),
@@ -2459,7 +2456,6 @@ impl SessionLib {
                 exports,
                 self.extra_include.clone(),
             )
-            .map_err(|_| ExactExportError::UnsupportedCertifiedExports)
         } else {
             Ok(ExactExportSurface::legacy(
                 self.id,

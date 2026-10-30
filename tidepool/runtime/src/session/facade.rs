@@ -62,7 +62,10 @@ impl ExactExportSurface {
         baseline: CapturedDeclarationBasis,
         mut exports: Vec<DeclarationExport>,
         includes: Vec<PathBuf>,
-    ) -> Result<Self, crate::CompileError> {
+    ) -> Result<Self, ExactExportError> {
+        if baseline.declaration().is_none() {
+            return Err(ExactExportError::UncertifiedExports);
+        }
         for export in &mut exports {
             export.children.sort();
         }
@@ -70,7 +73,8 @@ impl ExactExportSurface {
         let items = exports
             .iter()
             .map(ExportItem::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ExactExportError::UnsupportedCertifiedExports)?;
         Ok(Self {
             session,
             source,
@@ -445,6 +449,22 @@ mod tests {
             .unwrap()
             .into_outcome()
             .action
+    }
+
+    #[test]
+    fn certified_surface_refuses_an_initial_basis() {
+        let root = tempfile::tempdir().unwrap();
+        let lib = crate::session::SessionLib::open(
+            SessionId(9918),
+            root.path(),
+            crate::session::ModuleEnv::standalone_default(),
+        )
+        .unwrap();
+        let basis = CapturedDeclarationBasis::capture_private(&lib, ScopeId::ROOT).unwrap();
+        assert!(matches!(
+            ExactExportSurface::certified(SessionId(9918), None, basis, Vec::new(), Vec::new()),
+            Err(ExactExportError::UncertifiedExports)
+        ));
     }
 
     #[test]
