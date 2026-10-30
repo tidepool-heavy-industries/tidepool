@@ -278,18 +278,17 @@ pub(super) struct ReportSink {
 impl ReportSink {
     /// Reserve before admission, so an existing receipt never causes effect replay.
     pub(super) fn reserve(path: &Path) -> Result<Self, HostCommandError> {
-        use std::os::unix::fs::OpenOptionsExt;
         if !path.is_absolute() {
             return Err(HostCommandError::other(std::io::Error::other(
                 "lifecycle report path must be absolute",
             )));
         }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        file.sync_all()?;
+        if !tidepool_atomic_write::write_durable_new(path, b"").map_err(HostCommandError::other)? {
+            return Err(HostCommandError::other(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "lifecycle report already exists",
+            )));
+        }
         Ok(Self { path: path.into() })
     }
     fn publish<T: Serialize>(&self, report: &Report<T>) -> Result<(), Box<dyn std::error::Error>> {
