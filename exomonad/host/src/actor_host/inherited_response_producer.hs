@@ -10,4 +10,4 @@ Right workerAgent <- spawnSubagent (FreshCtx "Return the requested value and inc
   ((defaultSpawnOptions currentModel (A.defaultWorkbenchSpec @'[Replies, Commands, BoundWorktree]))
     { spawnLabel = Just "worker", spawnLifetime = ActorOwned })
 Right worker <- request @((Text, [Int]), Int -> Int) workerAgent ("custody" :: Text)
-  (defaultRequestOptions { requestLabel = Just "worker" })
+  (defaultRequestOptions { requestLabel = Just "worker", requestReporting = NotifyOwner })

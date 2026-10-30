@@ -2242,7 +2242,7 @@ async fn settlement_notice_carries_a_structured_reply_whole_within_budget() {
         "import qualified Tidepool.Agent.Contract as A\n\
          Right worker <- spawnSubagent (FreshCtx \"reply-whole-recipient\") SameDir (defaultSpawnOptions currentModel (A.defaultWorkbenchSpec @'[Replies]))\n\
          let requestName = \"reply-whole\" :: Text\n\
-         Right answer <- request @[Text] worker [\"reply line \" <> tshow n | n <- [10 .. 99 :: Int]] (defaultRequestOptions { requestLabel = Just requestName })",
+         Right answer <- request @[Text] worker [\"reply line \" <> tshow n | n <- [10 .. 99 :: Int]] (defaultRequestOptions { requestLabel = Just requestName, requestReporting = NotifyOwner })",
     ))
     .await;
     assert_eq!(setup["status"], "committed", "{setup:?}");
@@ -3287,7 +3287,7 @@ async fn settlement_notice_carries_a_readable_reply_preview() {
         "import qualified Tidepool.Agent.Contract as A\n\
          Right worker <- spawnSubagent (FreshCtx \"reply-preview-recipient\") SameDir (defaultSpawnOptions currentModel (A.defaultWorkbenchSpec @'[Replies]))\n\
          let requestName = \"reply-preview\" :: Text\n\
-         Right answer <- request @String worker (\"a readable reply\" :: String) (defaultRequestOptions { requestLabel = Just requestName })",
+         Right answer <- request @String worker (\"a readable reply\" :: String) (defaultRequestOptions { requestLabel = Just requestName, requestReporting = NotifyOwner })",
     ))
     .await;
     assert_eq!(setup["status"], "committed", "{setup:?}");
@@ -3353,7 +3353,7 @@ async fn settlement_notice_carries_a_readable_reply_preview_for_text() {
         "import qualified Tidepool.Agent.Contract as A\n\
          Right worker <- spawnSubagent (FreshCtx \"reply-preview-text-recipient\") SameDir (defaultSpawnOptions currentModel (A.defaultWorkbenchSpec @'[Replies]))\n\
          let requestName = \"reply-preview-text\" :: Text\n\
-         Right answer <- request @Text worker (\"a readable reply\" :: Text) (defaultRequestOptions { requestLabel = Just requestName })",
+         Right answer <- request @Text worker (\"a readable reply\" :: Text) (defaultRequestOptions { requestLabel = Just requestName, requestReporting = NotifyOwner })",
     ))
     .await;
     assert_eq!(setup["status"], "committed", "{setup:?}");
