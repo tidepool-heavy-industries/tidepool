@@ -108,7 +108,7 @@ tests = testGroup "command tools"
   [ testCase "foreground waits and returns coupled native facts and display without bulk reads" $ do
       let (view, events) = runCommands (Tools.execute (executeInput Nothing Nothing))
       check "foreground render request changed" (events == ([Started False] ++ completionEvents ++ [Rendered "job-issued" (Core.RenderCommandCompletion (completionFor "job-issued") 1024)]))
-      check "terminal facts were replaced by live status" (Tools.facts view == nativeFacts)
+      check "terminal facts were replaced by live status" (toJSON (Tools.facts view) == toJSON nativeFacts)
       check "native display changed" (Tools.presentation view == "native bounded display")
       check "frozen byte endpoints changed" $ case Tools.facts view of
         Tools.ObservedCommand {Tools.stdout_end = Just 700000, Tools.stderr_end = Just 90000, Tools.complete = False} -> True
