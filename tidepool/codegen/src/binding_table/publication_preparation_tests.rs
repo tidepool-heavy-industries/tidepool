@@ -36,9 +36,10 @@ fn declaration_hidden_custody_survives_guard_retirement_and_publication_without_
     let public = tree.mint_isolated();
     let mut table = BindingTable::new();
     let dependency = table.bind_in(private, entry("dependency", 200)).unwrap();
-    let input = table.bind_in(private, entry("hidden_input", 201)).unwrap();
-    table.save_observation(dependency, &[], 10);
-    table.save_observation(input, &[dependency.var()], 10);
+    let input = table
+        .bind_alias_in(private, entry("hidden_input", 201), dependency)
+        .unwrap()
+        .0;
     let guard = table.acquire_leases([input]);
     let before = table.scope_witness(&tree, private).unwrap();
     let owner = declaration_owner(1);
@@ -254,49 +255,6 @@ fn declaration_custody_accepts_exact_ancestor_frozen_and_promoted_support() {
     table.drain_scope(frozen);
     assert_eq!(table.drain_scope(promoted).len(), 1);
     assert!(table.get(id).is_none());
-}
-
-#[test]
-fn declaration_custody_transfer_keeps_captured_edges_after_observation_update() {
-    let mut tree = ScopeTree::new();
-    let private = tree.mint_isolated();
-    let public = tree.mint_isolated();
-    let mut table = BindingTable::new();
-    let captured = table.bind_in(private, entry("captured", 230)).unwrap();
-    let later = table.bind_in(private, entry("later", 231)).unwrap();
-    let input = table.bind_in(private, entry("input", 232)).unwrap();
-    table.save_observation(captured, &[], 10);
-    table.save_observation(later, &[], 10);
-    table.save_observation(input, &[captured.var()], 10);
-    let owner = declaration_owner(2);
-    let mut origin = table
-        .prepare_source_owner_origin_in(&tree, private, owner.clone())
-        .unwrap();
-    let changes = table
-        .prepare_declaration_binding_changes_with_custody_in(
-            &tree,
-            private,
-            &mut origin,
-            &[input.var()],
-            &[],
-            &[input],
-        )
-        .unwrap();
-    table.commit_source_owner_origin(origin);
-    table.commit_declaration_binding_changes(changes);
-    // Updating mutable observation bookkeeping must not rewrite the already
-    // captured declaration's immutable native dependency meaning.
-    table.save_observation(input, &[later.var()], 10);
-    let publication = table
-        .prepare_authored_source_publication_in(&tree, private, public, &[], &[], &[owner])
-        .unwrap();
-    table.commit_exact_binding_promotion(publication);
-    table.retire_owner(input);
-    table.drain_scope(private);
-    assert!(table.get(input).is_some());
-    assert!(table.get(captured).is_some());
-    assert!(table.get(later).is_none());
-    assert_eq!(table.drain_scope(public).len(), 2);
 }
 
 #[test]
@@ -817,7 +775,6 @@ fn prepared_declaration_projection_matches_committed_observation_and_name_histor
                 let outside = tree.mint_isolated();
                 let mut table = BindingTable::new();
                 let ancestor = table.bind_in(ScopeId::ROOT, entry("answer", 1)).unwrap();
-                table.save_observation(ancestor, &[], 100);
                 if seeded {
                     table.seed_scope(&tree, ScopeId::ROOT, target);
                 }
@@ -827,9 +784,6 @@ fn prepared_declaration_projection_matches_committed_observation_and_name_histor
                     .unwrap()
                     .0;
                 let unrelated = table.bind_in(outside, entry("unrelated", 4)).unwrap();
-                table.save_observation(local, &[], 100);
-                table.save_observation(alias, &[local.var()], 100);
-                table.save_observation(unrelated, &[], 100);
                 let ids = [ancestor, local, alias, unrelated];
                 let captures = ids
                     .iter()
@@ -969,8 +923,11 @@ fn prepared_declaration_projection_refuses_revision_exhaustion_before_commit() {
         let tree = ScopeTree::new();
         let scope = ScopeId::ROOT;
         let mut table = BindingTable::new();
-        let id = table.bind_in(scope, entry("value", 1)).unwrap();
-        table.save_observation(id, &[], 10);
+        let source = table.bind_in(scope, entry("source", 1)).unwrap();
+        let id = table
+            .bind_alias_in(scope, entry("value", 2), source)
+            .unwrap()
+            .0;
         let mut origin = table
             .prepare_source_owner_origin_in(&tree, scope, declaration_owner(0))
             .unwrap();
@@ -1022,10 +979,10 @@ fn declaration_prepare_cancel_and_commit_preserve_exact_observation_history() {
     let old = table.bind_in(root, entry("answer", 1)).unwrap();
     table.seed_scope(&tree, root, child);
     let first = table.bind_in(child, entry("first", 2)).unwrap();
-    let second = table.bind_in(child, entry("answer", 3)).unwrap();
-    table.save_observation(first, &[], 10);
-    table.save_observation(second, &[first.var()], 10);
-    table.save_observation(first, &[second.var()], 10);
+    let second = table
+        .bind_alias_in(child, entry("answer", 3), first)
+        .unwrap()
+        .0;
     let owner = CachedHomeOwner {
         unit: "unit".into(),
         module: "Home".into(),
@@ -1075,7 +1032,7 @@ fn declaration_prepare_cancel_and_commit_preserve_exact_observation_history() {
     assert!(table.resolve_in(&tree, child, "answer").is_none());
     assert_eq!(table.resolve_in(&tree, root, "answer").unwrap().id, old);
     assert!(!table.observations.contains_key(&first));
-    assert!(!table.observations.contains_key(&second));
+    assert!(table.observations.contains_key(&second));
     assert!(table.live.contains_key(&first) && table.live.contains_key(&second));
 }
 
@@ -1206,8 +1163,7 @@ proptest! {
         let mut tree = ScopeTree::new();
         let target = tree.mint_child(ScopeId::ROOT).unwrap();
         let mut table = BindingTable::new();
-        let ancestor = table.bind_in(ScopeId::ROOT, entry("ancestor", 7)).unwrap();
-        table.save_observation(ancestor, &[], 8);
+        let _ancestor = table.bind_in(ScopeId::ROOT, entry("ancestor", 7)).unwrap();
         if seeded {
             table.seed_scope(&tree, ScopeId::ROOT, target);
         }
@@ -1366,15 +1322,15 @@ fn cancelled_promotion_then_name_removal_does_not_grow_revision_index() {
 fn prepared_detached_capture_cancellation_and_install_preserve_exact_future_tip() {
     let mut tree = ScopeTree::new();
     let parent = tree.mint_isolated();
-    let foreign = tree.mint_isolated();
     let older = tree.mint_isolated();
     let child = tree.mint_isolated();
     let mut table = BindingTable::new();
     let hidden = table.bind_in(parent, entry("answer", 1)).unwrap();
-    let dependency = table.bind_in(foreign, entry("foreign", 2)).unwrap();
-    let observation = table.bind_in(parent, entry("observation", 3)).unwrap();
-    table.save_observation(dependency, &[], 10);
-    table.save_observation(observation, &[dependency.var()], 10);
+    let dependency = table.bind_in(parent, entry("dependency", 2)).unwrap();
+    let observation = table
+        .bind_alias_in(parent, entry("observation", 3), dependency)
+        .unwrap()
+        .0;
     table.seed_detached_scope(&tree, parent, older);
     assert!(table.tips[&older].retained.contains(&dependency));
     let owner = CachedHomeOwner {
@@ -1417,12 +1373,10 @@ fn prepared_detached_capture_cancellation_and_install_preserve_exact_future_tip(
         table.commit_prepared_detached_scope(capture);
     });
     assert!(table.resolve_in(&tree, child, "answer").is_none());
-    assert_eq!(
-        table.resolve_in(&tree, child, "observation").unwrap().id,
-        observation
-    );
+    assert!(table.resolve_in(&tree, child, "observation").is_none());
+    assert!(table.tips[&child].retained.contains(&observation));
     assert!(table.tips[&child].retained.contains(&hidden));
-    assert!(!table.tips[&child].retained.contains(&dependency));
+    assert!(table.tips[&child].retained.contains(&dependency));
     let selection = table.source_domain_selection_in(&tree, child).unwrap();
     assert_eq!(
         selection
@@ -1445,10 +1399,10 @@ fn prepared_detached_capture_cancellation_and_install_preserve_exact_future_tip(
         Err(BindingPromotionError::UnverifiableSourceSelection)
     ));
     table.drain_scope(older);
-    assert_eq!(table.lease_count(dependency), 0);
+    assert!(table.lease_count(dependency) > 0);
     assert!(table.drain_scope(parent).is_empty());
-    assert_eq!(table.drain_scope(child).len(), 2);
-    assert!(table.get(dependency).is_some());
+    assert_eq!(table.drain_scope(child).len(), 3);
+    assert!(table.get(dependency).is_none());
 }
 
 proptest! {
@@ -1517,37 +1471,23 @@ fn capture_counter_preflight_refuses_exhaustion_without_mutation() {
     let scope = ScopeId::ROOT;
     let mut table = BindingTable::new();
     for generation in 1..=10 {
-        table.validate_capture_capacity(1, true).unwrap();
+        table.validate_capture_capacity(1).unwrap();
         let before_revision = table.mutation_revision().unwrap();
-        let id = table
+        table
             .bind_in(scope, entry(&format!("capture{generation}"), generation))
             .unwrap();
-        table.save_observation(id, &[], 8);
-        // One value insertion and one observation insertion; after the ninth
-        // value, the oldest observation and its unleased root also retire.
-        let committed_events = if generation <= 8 { 2 } else { 4 };
-        assert_eq!(
-            table.mutation_revision().unwrap() - before_revision,
-            committed_events
-        );
+        assert_eq!(table.mutation_revision().unwrap() - before_revision, 1);
     }
-    assert!(!visible(&table, &tree, scope)
+    assert!(visible(&table, &tree, scope)
         .iter()
         .any(|(name, _)| name == "capture1"));
     assert!(visible(&table, &tree, scope)
         .iter()
         .any(|(name, _)| name == "capture10"));
     let before = visible(&table, &tree, scope);
-    table.next_observation_order = u64::MAX;
-    assert_eq!(
-        table.validate_capture_capacity(1, true),
-        Err(BindingPromotionError::ObservationOrderExhausted { order: u64::MAX })
-    );
-    assert_eq!(visible(&table, &tree, scope), before);
-    table.next_observation_order = 11;
     table.revision = u64::MAX;
     assert!(matches!(
-        table.validate_capture_capacity(1, false),
+        table.validate_capture_capacity(1),
         Err(BindingPromotionError::MutationWitnessExhausted {
             revision: u64::MAX,
             ..

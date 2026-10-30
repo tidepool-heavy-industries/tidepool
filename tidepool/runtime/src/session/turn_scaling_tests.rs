@@ -1339,8 +1339,8 @@ fn assert_checked_native_entries<H>(
             .bindings
             .iter()
             .all(
-                |requirement| requirement.generation != first_native.generation()
-                    && requirement.generation != second.native().unwrap().generation()
+                |requirement| Some(requirement.generation) != first_native.generation()
+                    && Some(requirement.generation) != second.native().unwrap().generation()
             ),
         "selected first entry must exclude later captures in the same complete original"
     );
@@ -1502,7 +1502,7 @@ fn assert_segment_shape(
                         unit.clone(),
                         binder.module,
                         binder.name,
-                        prior_native.generation(),
+                        prior_native.value_generation().unwrap(),
                     )
                 })
             })
@@ -1543,7 +1543,7 @@ fn assert_segment_shape(
                         && global.identity.namespace == "value"
                         && global.identity.occurrence == bound[0].name
                         && global.identity.record_parent.is_none()
-                        && global.generation == prior.native().unwrap().generation()
+                        && Some(global.generation) == prior.native().unwrap().generation()
                 })
                 .count();
             assert_eq!(
@@ -2123,7 +2123,9 @@ where
                     resident.admit_checked_item(prefix.clone(), item.clone())
                 })?;
             if item.kind() == CheckedItemKind::Declaration {
-                let generation = reservation.generation();
+                let generation = reservation
+                    .generation()
+                    .expect("authored declaration generation");
                 measured(
                     resident,
                     images,
@@ -2258,7 +2260,7 @@ where
                                             &bound[0].name,
                                             compiled.code(),
                                             &bound[0],
-                                            reservation.generation(),
+                                            reservation.value_generation().unwrap(),
                                             settlement,
                                         )
                                     },
@@ -2272,7 +2274,7 @@ where
                                             label,
                                             compiled.code(),
                                             &bound,
-                                            reservation.generation(),
+                                            reservation.value_generation().unwrap(),
                                             settlement,
                                         )
                                     },
@@ -2292,10 +2294,9 @@ where
                                 resident,
                                 original.clone(),
                                 |resident, settlement| {
-                                    resident.run_observation_with_sites(
+                                    resident.run_with_sites(
+                                        "expression_discard",
                                         compiled.code(),
-                                        &bound[0],
-                                        reservation.generation(),
                                         settlement,
                                     )
                                 },
@@ -2312,11 +2313,8 @@ where
                             matches!(outcome, crate::session::ResidentOutcome::Completed { .. }),
                             "guarded integer {expected} capture did not complete: {outcome:?}"
                         );
-                        assert_eq!(bound.len(), 1, "one exact native observation binder");
-                        let installed = resident
-                            .current_binding_in(execution.private_scope(), &bound[0].name)
-                            .expect("completed capture installs its original checked binder");
-                        assert_eq!(installed.0.raw(), bound[0].var_id);
+                        assert!(bound.is_empty(), "expressions have no result binder");
+                        assert!(reservation.generation().is_none());
                         expected_observation_seen = true;
                     }
                 }
@@ -2750,8 +2748,8 @@ fn growing_prefix(prefix: usize, baseline: usize) {
     growing_prefix_with_publication(prefix, baseline, false);
 }
 
-// The source action checks its integer before returning the opaque capture
-// thunk. Capture completion does not render or force that thunk in Rust.
+// The source action checks its integer before returning; expression completion
+// discards the result without introducing a binding.
 fn guarded_integer_capture_source(expression: &str, expected: i64) -> String {
     include_str!("fixtures/guarded-integer-capture.hs")
         .replace("__EXPRESSION__", expression)
@@ -3146,7 +3144,11 @@ fn generic_program_admission_preserves_delayed_capture_prefix() {
                                 && requirement.identity.module == delayed.module
                                 && requirement.identity.occurrence == delayed.name
                                 && requirement.generation
-                                    == program.items()[3].native().unwrap().generation()
+                                    == program.items()[3]
+                                        .native()
+                                        .unwrap()
+                                        .value_generation()
+                                        .unwrap()
                         }),
                         "later reader lost the exact prior compiler-issued capture"
                     );

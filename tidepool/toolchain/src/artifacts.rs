@@ -744,7 +744,6 @@ impl PreparedCellProgram {
     ) -> Result<Arc<crate::checked_cell::CellProgram>, CompileError> {
         use crate::checked_cell::{
             self, CellProgram, CellProgramItem, CellProgramObservations, CheckedItemKind,
-            CheckedPlannedCellSlot,
         };
         let mut timing =
             timing::InvocationTiming::start_scoped("products.cell_program.seal", "prefix_setup");
@@ -798,40 +797,33 @@ impl PreparedCellProgram {
             let context = &item_context.context;
             let source_lexical = &item_context.source_lexical;
             item_timing.advance("value_source_support");
-            let value_support = crate::declaration_context::PreparedValueSourceSupport::new(
-                context.clone(),
-                source_lexical,
-            )?;
             let prepared_native = prepared.native.ok_or_else(|| {
                 CompileError::ExtractFailed("program native target is missing".into())
             })?;
+            let value_support = prepared_native
+                .checked
+                .has_interface()
+                .then(|| {
+                    crate::declaration_context::PreparedValueSourceSupport::new(
+                        context.clone(),
+                        source_lexical,
+                    )
+                })
+                .transpose()?;
             let output = prepared_native.output;
-            let (generation, observation) = match &slots[index] {
-                CheckedPlannedCellSlot::Bind { value } => (*value, None),
-                CheckedPlannedCellSlot::Expression {
-                    capture,
-                    observation_name,
-                    ..
-                } => (*capture, Some(observation_name.clone())),
-                _ => {
-                    return Err(CompileError::ExtractFailed(
-                        "program native slot differs".into(),
-                    ));
-                }
-            };
+            let placement = slots[index].clone();
             item_timing.advance("value_selection");
             let settled_values = completed.prepared_value_selection()?;
             item_timing.advance("seal_prepared");
             let native = checked_cell::CheckedItemOffer {
                 item: item.clone(),
-                generation,
-                observation_name: observation,
+                placement,
                 settled_values,
             }
             .seal_prepared(
                 prepared_native.checked,
                 context,
-                &value_support,
+                value_support.as_ref(),
                 &produced_outputs.for_segment(index..index + 1)?,
             )?;
             item_timing.advance("prefix_append");
@@ -899,7 +891,7 @@ fn prepare_world_cell_program_inner(
         &mut crate::declaration_context::DecodedWorldSourceReceipt<'_>,
     ),
 ) -> Result<PreparedCellProgram, CompileError> {
-    use crate::checked_cell::{self, CheckedPlannedCellSlot};
+    use crate::checked_cell;
     let mut timing =
         timing::InvocationTiming::start_scoped("products.cell_program.prepare", "produced_types");
     crate::host_work::checkpoint()?;
@@ -1115,22 +1107,9 @@ fn prepare_world_cell_program_inner(
             None => None,
             Some(output) => {
                 let slot = program.reservation().items()[index].slot();
-                let (generation, observation) = match &slot {
-                    CheckedPlannedCellSlot::Bind { value } => (*value, None),
-                    CheckedPlannedCellSlot::Expression {
-                        capture,
-                        observation_name,
-                    } => (*capture, Some(observation_name.as_str())),
-                    _ => {
-                        return Err(CompileError::ExtractFailed(
-                            "World original owns an executable output".into(),
-                        ))
-                    }
-                };
                 let checked = checked_cell::PreparedCheckedItemOutput::capture(
                     &checked.item(index)?,
-                    generation,
-                    observation,
+                    slot,
                     &output,
                     &program,
                 )?;
@@ -7428,14 +7407,9 @@ mod module_product_tests {
                                         Request::Declaration { declaration }
                                     }
                                     Slot::Bind { value } => Request::Bind { value, bindings },
-                                    Slot::Expression {
-                                        capture,
-                                        observation_name,
-                                    } => {
-                                        assert_eq!(bindings.len(), 1);
-                                        let binding = bindings.into_iter().next().unwrap();
-                                        assert_eq!(binding.0, observation_name);
-                                        Request::Expression { capture, binding }
+                                    Slot::Expression => {
+                                        assert!(bindings.is_empty());
+                                        Request::Expression
                                     }
                                 }
                             })

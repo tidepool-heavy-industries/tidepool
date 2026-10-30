@@ -456,10 +456,7 @@ fn inherited_mixed_cell_keeps_its_reserved_value_identity_and_burns_crash_stagin
             tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { value } => {
                 Some(Generation(value))
             }
-            tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression {
-                capture,
-                ..
-            } => Some(Generation(capture)),
+
             _ => None,
         })
         .collect::<Vec<_>>();

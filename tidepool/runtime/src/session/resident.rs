@@ -1082,7 +1082,7 @@ impl HostBindingReservation<'_> {
             }
             Self::Carrier(admission) => {
                 admission.prefix().admission().lexical_scope() == scope
-                    && admission.generation() == generation
+                    && admission.generation() == Some(generation)
                     && admission
                         .prefix()
                         .admission()
@@ -1239,7 +1239,7 @@ impl HostCarrier {
         code: TurnCode<'_>,
         expected: HostBindingType,
     ) -> Result<Self, ResidentError> {
-        let generation = admission.generation();
+        let generation = admission.value_generation()?;
         if admission.prefix().admission().host_carrier() != Some((binder.name.as_str(), expected))
             || binder.module != SessionModule::val(generation).module_name()
             || !code.sites.is_empty()
@@ -1265,7 +1265,11 @@ impl HostCarrier {
             .validate_checked_table(code.table())
             .map_err(SessionError::Compile)?;
         certification
-            .validate_checked_bind(code.prepared(), generation.0, std::slice::from_ref(&binder))
+            .validate_checked_bind(
+                code.prepared(),
+                Some(generation.0),
+                std::slice::from_ref(&binder),
+            )
             .map_err(SessionError::Compile)?;
         let interface = execution
             .value_interface_certificate()
@@ -2829,7 +2833,6 @@ enum HoleObligation {
     Binding {
         binder: BoundBinder,
         generation: Generation,
-        observation: Option<Vec<tidepool_repr::VarId>>,
     },
     ProjectedBinding {
         binders: Vec<BoundBinder>,
@@ -3135,7 +3138,6 @@ enum PreparedTurnMode<'a> {
     Binding {
         binder: &'a BoundBinder,
         generation: Generation,
-        observation: Option<Vec<tidepool_repr::VarId>>,
     },
     /// The value is the tuple the extractor projected a pattern bind's
     /// binders into: bind its fields, in order, as `binders`.
@@ -3169,7 +3171,6 @@ impl CapturedCheckedValues {
 pub(crate) struct CapturedCheckedValueSet {
     payload: CapturedCheckedValuePayload,
     provenance: Arc<ProgramProvenance>,
-    observation: Option<(SessionVarId, Vec<tidepool_repr::VarId>)>,
 }
 
 /// Checked capture staging follows the item's sealed empty/value distinction.
@@ -3196,9 +3197,10 @@ impl CheckedCaptureStage {
         let payload = if execution.bound_binder_identities().next().is_none() {
             CheckedCaptureStagePayload::Empty
         } else {
+            let generation = Generation(execution.value_generation()?);
             let row = execution
                 .value_interface_certificate()
-                .filter(|row| row.owner() == SessionModule::val(Generation(execution.generation())))
+                .filter(|row| row.owner() == SessionModule::val(generation))
                 .ok_or(SessionError::StaleStagedDeclaration)?;
             let staged = session.stage_checked_value_interface(Arc::clone(&row))?;
             CheckedCaptureStagePayload::Values { row, staged }
@@ -3330,7 +3332,6 @@ impl CapturedCheckedValueSet {
                     entries,
                     stage,
                     self.provenance,
-                    self.observation,
                 )?;
                 Ok(PreparedCapturedCheckedValues {
                     payload: PreparedCapturedCheckedPayload::Values { bindings, custody },
@@ -3411,16 +3412,16 @@ fn checked_turn_plan(
         PreparedTurnMode::Value(_) => (
             certification
                 .checked_execution()
-                .map_or(0, |execution| execution.generation()),
+                .and_then(|execution| execution.generation()),
             &[][..],
         ),
         PreparedTurnMode::Binding {
             binder, generation, ..
-        } => (generation.0, std::slice::from_ref(*binder)),
+        } => (Some(generation.0), std::slice::from_ref(*binder)),
         PreparedTurnMode::Projected {
             binders,
             generation,
-        } => (generation.0, *binders),
+        } => (Some(generation.0), *binders),
     };
     certification
         .validate_checked_bind(prepared, generation, binders)
@@ -3559,14 +3560,9 @@ fn hole_seed_of(
 ) -> HoleSeed {
     let obligation = match mode {
         PreparedTurnMode::Value(observation) => HoleObligation::Plain(*observation),
-        PreparedTurnMode::Binding {
-            binder,
-            generation,
-            observation,
-        } => HoleObligation::Binding {
+        PreparedTurnMode::Binding { binder, generation } => HoleObligation::Binding {
             binder: (*binder).clone(),
             generation: *generation,
-            observation: observation.clone(),
         },
         PreparedTurnMode::Projected {
             binders,
@@ -7615,7 +7611,7 @@ where
             return Err(ResidentError::UnsupportedCheckedTurn);
         }
         let scope = admission.prefix().admission().lexical_scope();
-        let generation = admission.generation();
+        let generation = admission.value_generation()?;
         if self.run_context.lexical_scope != scope {
             return Err(ResidentError::UnsupportedCheckedTurn);
         }
@@ -8180,7 +8176,6 @@ where
                 None => PreparedBindingInstall::Turn(None),
             },
             &Arc::new(ProgramProvenance::default()),
-            &[],
             settlement,
         )?
         .into_host()
@@ -8224,7 +8219,6 @@ where
                 private_input,
             }),
             &provenance,
-            &[],
             settlement,
         )?
         .into_host()
@@ -9604,16 +9598,11 @@ where
                                 values: CapturedCheckedValueSet {
                                     payload: CapturedCheckedValuePayload::Empty,
                                     provenance: Arc::clone(&provenance),
-                                    observation: None,
                                 },
                             });
                         }
                     }
-                    PreparedTurnMode::Binding {
-                        binder,
-                        generation,
-                        observation,
-                    } => {
+                    PreparedTurnMode::Binding { binder, generation } => {
                         captured = self
                             .bind_prepared(
                                 program,
@@ -9622,18 +9611,9 @@ where
                                 &[(binder, handle)],
                                 PreparedBindingInstall::Turn(checked.root().map(Arc::as_ref)),
                                 &provenance,
-                                observation.as_deref().unwrap_or(&[]),
                                 settlement,
                             )?
                             .into_checked()?;
-                        if let Some(dependencies) = observation {
-                            if let Some(captured) = &mut captured {
-                                captured.values.observation =
-                                    Some((SessionVarId::from_extract(binder.var_id), dependencies));
-                            } else {
-                                self.finish_observation(binder, &dependencies);
-                            }
-                        }
                     }
                     PreparedTurnMode::Projected { .. } => {
                         // The eval thread splits a projected tuple
@@ -9694,7 +9674,6 @@ where
                         &bound,
                         PreparedBindingInstall::Turn(checked.root().map(Arc::as_ref)),
                         &provenance,
-                        &[],
                         settlement,
                     )?
                     .into_checked()?;
@@ -9796,7 +9775,6 @@ where
         bound: &[(&BoundBinder, PreparedHandle)],
         install: PreparedBindingInstall<'_>,
         provenance: &Arc<ProgramProvenance>,
-        observation_dependencies: &[tidepool_repr::VarId],
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<PreparedBindingCapture, ResidentError> {
         if let PreparedBindingInstall::Host(host) = &install {
@@ -9861,7 +9839,7 @@ where
                 return Ok(None);
             };
             let ticket = completion.capture_ticket()?;
-            if ticket.scope() != scope || ticket.execution().generation() != generation.0 {
+            if ticket.scope() != scope || ticket.execution().generation() != Some(generation.0) {
                 return Err(SessionError::StaleStagedDeclaration);
             }
             ticket.execution().validate_bound_binders(
@@ -9940,14 +9918,7 @@ where
                 .into_iter()
                 .map(|entry| CapturedCheckedValue {
                     binding_lease: Arc::new(
-                        self.state.lease_binding_ids(
-                            std::iter::once(entry.id).chain(
-                                observation_dependencies
-                                    .iter()
-                                    .copied()
-                                    .map(SessionVarId::from_var),
-                            ),
-                        ),
+                        self.state.lease_binding_ids(std::iter::once(entry.id)),
                     ),
                     custody: RootCustody::new(
                         entry.value.handle.raw(),
@@ -9962,7 +9933,6 @@ where
                 values: CapturedCheckedValueSet {
                     payload: CapturedCheckedValuePayload::Values { stage, values },
                     provenance: Arc::clone(provenance),
-                    observation: None,
                 },
             }));
         }
@@ -10080,57 +10050,15 @@ where
         gen: Generation,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
-        self.run_binding_with_sites(name_hint, code, binder, gen, None, settlement)
-    }
-
-    /// Capture a bare workbench result using the same suspendable
-    /// binding path. Effectful expressions can export slot-dependent closures,
-    /// so their dependencies acquire the ordinary persistent lifetime first.
-    pub fn run_observation_with_sites(
-        &mut self,
-        code: TurnCode<'_>,
-        binder: &BoundBinder,
-        gen: Generation,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<ResidentOutcome, ResidentError> {
-        self.run_binding_with_sites(
-            "actor_observation",
-            code,
-            binder,
-            gen,
-            Some(Vec::new()),
-            settlement,
-        )
-    }
-
-    fn run_binding_with_sites(
-        &mut self,
-        _name_hint: &str,
-        code: TurnCode<'_>,
-        binder: &BoundBinder,
-        gen: Generation,
-        observation: Option<Vec<tidepool_repr::VarId>>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
-    ) -> Result<ResidentOutcome, ResidentError> {
+        let _ = name_hint;
         self.run_prepared(
             code,
             PreparedTurnMode::Binding {
                 binder,
                 generation: gen,
-                observation,
             },
             settlement,
         )
-    }
-
-    fn finish_observation(&mut self, binder: &BoundBinder, dependencies: &[tidepool_repr::VarId]) {
-        let id = SessionVarId::from_extract(binder.var_id);
-        let scope = self.state.bindings().get(id).map(|entry| entry.scope);
-        self.state.save_observation(id, dependencies);
-        if let Some(scope) = scope {
-            self.advance_public_visibility(scope);
-        }
-        self.prune_binding_metadata();
     }
 
     /// Run one GHC-classified pattern bind and materialize every projected
@@ -11152,14 +11080,9 @@ where
         // external hole supplies no binder, scope or checked authority.
         let mode = match &obligation {
             HoleObligation::Plain(observation) => PreparedTurnMode::Value(*observation),
-            HoleObligation::Binding {
-                binder,
-                generation,
-                observation,
-            } => PreparedTurnMode::Binding {
+            HoleObligation::Binding { binder, generation } => PreparedTurnMode::Binding {
                 binder,
                 generation: *generation,
-                observation: observation.clone(),
             },
             HoleObligation::ProjectedBinding {
                 binders,
@@ -11652,32 +11575,64 @@ mod custody_release_tests {
     }
 
     #[test]
-    fn exact_reserved_binding_lease_survives_observation_eviction_then_releases() {
+    fn exact_reserved_binding_lease_survives_alias_shadowing_then_releases() {
         let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
         let scope = session.mint_scope(ScopeId::ROOT).unwrap();
         let source = session.adopt_initial_notebook_scope(scope).unwrap();
-        let dependency = bind_fixture(&mut session, &source, scope, 600);
-        session.state.save_observation(dependency, &[]);
-        // The future observation has no dependency edges yet. Its issuing
-        // owner carries both the reserved ID and exact already-selected roots.
+        let original = bind_fixture(&mut session, &source, scope, 599);
+        let dependency = SessionVarId::from_extract(600);
+        session
+            .with_source_compiler_transaction(
+                source.original_source().clone(),
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                crate::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |session, settlement| {
+                    let mut alias = session.state.bindings().get(original).unwrap().clone();
+                    alias.id = dependency;
+                    alias.module = SessionModule::val(Generation(600));
+                    alias.value.identity.module = alias.module.module_name();
+                    session
+                        .state
+                        .publish_alias_in(scope, alias, original, settlement)
+                        .unwrap();
+                },
+            )
+            .unwrap();
+        // Reserve the future alias before publication; its source alias is retained transitively.
         let reserved = SessionVarId::from_extract(601);
         assert!(session.state.bindings().get(reserved).is_none());
-        let lease = Arc::new(session.state.lease_binding_ids([reserved, dependency]));
+        let lease = Arc::new(session.state.lease_binding_ids([reserved]));
         let shared = Arc::clone(&lease);
-        let actual = bind_fixture(&mut session, &source, scope, 601);
-        assert_eq!(actual, reserved);
-        session.state.save_observation(actual, &[dependency.var()]);
-        for generation in 602..611 {
-            let id = bind_fixture(&mut session, &source, scope, generation);
-            session.state.save_observation(id, &[]);
-        }
+        let actual = reserved;
+        session
+            .with_source_compiler_transaction(
+                source.original_source().clone(),
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                crate::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |session, settlement| {
+                    let mut alias = session.state.bindings().get(dependency).unwrap().clone();
+                    alias.id = actual;
+                    alias.module = SessionModule::val(Generation(601));
+                    alias.value.identity.module = alias.module.module_name();
+                    session
+                        .state
+                        .publish_alias_in(scope, alias, dependency, settlement)
+                        .unwrap();
+                },
+            )
+            .unwrap();
+        bind_fixture(&mut session, &source, scope, 602);
         major_collect(&mut session);
         for id in [actual, dependency] {
             let entry = session
                 .state
                 .bindings()
                 .get(id)
-                .expect("exact leased observation");
+                .expect("exact leased alias or source");
             let handle = entry.value.handle.raw();
             assert!(session
                 .state
@@ -11694,6 +11649,7 @@ mod custody_release_tests {
         assert_eq!(session.outstanding_custody(), 0);
         assert!(session.state.bindings().get(actual).is_none());
         assert!(session.state.bindings().get(dependency).is_none());
+        assert!(session.state.bindings().get(original).is_some());
         major_collect(&mut session);
     }
 
@@ -12049,7 +12005,7 @@ mod authored_publication_tests {
                     &binder.name,
                     fixture.compiled.code(),
                     binder,
-                    fixture.reservation.generation(),
+                    fixture.reservation.value_generation().unwrap(),
                     report,
                 )
             },
@@ -12079,7 +12035,9 @@ mod authored_publication_tests {
         assert!(fixture
             .resident
             .state
-            .retained_checked_value_artifact(SessionModule::val(fixture.reservation.generation()))
+            .retained_checked_value_artifact(SessionModule::val(
+                fixture.reservation.value_generation().unwrap()
+            ))
             .is_some());
         let frozen = fixture
             .resident
@@ -12147,7 +12105,7 @@ mod authored_publication_tests {
         );
         assert_eq!(fixture.bound.len(), 2);
         let scope = fixture.execution.private_scope();
-        let module = SessionModule::val(fixture.reservation.generation());
+        let module = SessionModule::val(fixture.reservation.value_generation().unwrap());
         let mut invalid = fixture.bound.clone();
         invalid[1].var_id = invalid[0].var_id;
         let before = fixture.prefix.snapshot();
@@ -12159,7 +12117,7 @@ mod authored_publication_tests {
                     "pair",
                     fixture.compiled.code(),
                     &invalid,
-                    fixture.reservation.generation(),
+                    fixture.reservation.value_generation().unwrap(),
                     report,
                 )
             },
@@ -12198,7 +12156,7 @@ mod authored_publication_tests {
                         "pair",
                         fixture.compiled.code(),
                         malformed,
-                        fixture.reservation.generation(),
+                        fixture.reservation.value_generation().unwrap(),
                         report,
                     )
                 },
@@ -12233,7 +12191,7 @@ mod authored_publication_tests {
                     "pair",
                     fixture.compiled.code(),
                     &fixture.bound,
-                    fixture.reservation.generation(),
+                    fixture.reservation.value_generation().unwrap(),
                     report,
                 )
             },
@@ -12301,13 +12259,13 @@ mod authored_publication_tests {
             SessionId(1013),
             include_str!("fixtures/checked-produced-native-capture.hs"),
         );
-        let source_module = SessionModule::val(reservation.generation());
+        let source_module = SessionModule::val(reservation.value_generation().unwrap());
         source_action(&mut resident, &original, |resident, report| {
             resident.run_bind_with_sites(
                 &bound[0].name,
                 compiled.code(),
                 &bound[0],
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 report,
             )
         })
@@ -12401,7 +12359,7 @@ mod authored_publication_tests {
                 &bound[0].name,
                 compiled.code(),
                 &bound[0],
-                next.generation(),
+                next.value_generation().unwrap(),
                 report,
             )
         })
@@ -12409,7 +12367,7 @@ mod authored_publication_tests {
         assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 3);
         let unrelated = resident
             .state
-            .retained_checked_value_artifact(SessionModule::val(next.generation()))
+            .retained_checked_value_artifact(SessionModule::val(next.value_generation().unwrap()))
             .unwrap();
         assert!(!retained
             .0
@@ -12443,7 +12401,7 @@ mod authored_publication_tests {
                 &bound[0].name,
                 compiled.code(),
                 &bound[0],
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 report,
             )
         })
@@ -12724,7 +12682,7 @@ mod authored_publication_tests {
                     &bound[0].name,
                     compiled.code(),
                     &bound[0],
-                    next.generation(),
+                    next.value_generation().unwrap(),
                     report,
                 )
             })
@@ -12748,129 +12706,6 @@ mod authored_publication_tests {
         }
         assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 4);
         resident.freeze_private_execution(&execution).unwrap();
-    }
-
-    #[test]
-    fn checked_snapshot_retains_expired_observation_until_its_last_owner_drops() {
-        use super::super::turn::{consume_cell_program_item, TurnResult};
-        let CheckedCaptureFixture {
-            root: _root,
-            original,
-            mut resident,
-            execution,
-            checked,
-            prefix,
-            reservation,
-            bound,
-            compiled,
-        } = checked_capture_fixture_from(
-            SessionId(1012),
-            include_str!("fixtures/checked-observation-custody.hs"),
-        );
-        let scope = execution.private_scope();
-        let first_id = SessionVarId::from_extract(bound[0].var_id);
-        let first_name = bound[0].name.clone();
-        let generation = reservation.generation();
-        source_action(&mut resident, &original, |resident, report| {
-            resident.run_observation_with_sites(compiled.code(), &bound[0], generation, report)
-        })
-        .unwrap();
-        let held = prefix.snapshot();
-        let first = resident.state.bindings().get(first_id).unwrap();
-        let identity = first.value.identity.clone();
-        let handle = first.value.handle;
-        let first_leases = resident.state.bindings().lease_count(first_id);
-        assert!(first_leases > 0);
-        drop(compiled);
-        drop(reservation);
-        let mut latest_capture = None;
-        for index in 1..11 {
-            let reservation = source_action(&mut resident, &original, |resident, _| {
-                resident.admit_checked_item(prefix.clone(), checked.checked_item(index).unwrap())
-            })
-            .unwrap();
-            let TurnResult::Bind {
-                bound, compiled, ..
-            } = consume_cell_program_item(reservation.clone()).unwrap()
-            else {
-                panic!("observation history must contain actual checked bindings");
-            };
-            source_action(&mut resident, &original, |resident, report| {
-                resident.run_observation_with_sites(
-                    compiled.code(),
-                    &bound[0],
-                    reservation.generation(),
-                    report,
-                )
-            })
-            .unwrap();
-            let entry = resident
-                .state
-                .bindings()
-                .get(SessionVarId::from_extract(bound[0].var_id))
-                .unwrap();
-            latest_capture = Some((entry.value.identity.clone(), entry.module.gen.0));
-        }
-        assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 11);
-        let (latest_identity, latest_generation) = latest_capture.unwrap();
-        assert!(!held
-            .actual_retained_imports()
-            .any(|(identity, generation)| identity == &latest_identity
-                && generation == latest_generation));
-        {
-            let latest = prefix.snapshot();
-            assert!(latest
-                .actual_retained_imports()
-                .any(|(identity, generation)| identity == &latest_identity
-                    && generation == latest_generation));
-            let original_interface = held
-                .interfaces()
-                .find(|interface| interface.module() == SessionModule::val(generation))
-                .unwrap();
-            let shared_interface = latest
-                .interfaces()
-                .find(|interface| interface.module() == SessionModule::val(generation))
-                .unwrap();
-            assert!(Arc::ptr_eq(
-                original_interface.checked_artifact(),
-                shared_interface.checked_artifact()
-            ));
-        }
-        assert_eq!(
-            resident.state.bindings().lease_count(first_id),
-            first_leases
-        );
-        assert!(resident.current_binding_in(scope, &first_name).is_none());
-        let exact = resident
-            .state
-            .bindings()
-            .resolve_exact_prepared_in(resident.state.scope_tree(), scope, &identity, generation.0)
-            .expect("the scoped owner retains the exact expired observation");
-        assert_eq!(exact.id, first_id);
-        assert_eq!(exact.value.handle, handle);
-        assert!(matches!(
-            resident.state.prepared_mut().unwrap().inspect_retained(handle.raw()).unwrap(),
-            PreparedOuter::Constructor { fields, .. }
-                if matches!(fields.as_slice(), [PreparedResult::Scalar(23)])
-        ));
-        drop(prefix);
-        drop(checked);
-        resident.settle_dropped_custody();
-        assert!(resident.state.scope_tree().is_live(scope));
-        assert!(resident.state.bindings().get(first_id).is_some());
-        assert!(resident.state.bindings().lease_count(first_id) > 0);
-        drop(held);
-        resident.settle_dropped_custody();
-        assert!(resident.state.scope_tree().is_live(scope));
-        assert!(resident.state.bindings().get(first_id).is_none());
-        assert_eq!(resident.state.bindings().lease_count(first_id), 0);
-        assert!(resident.state.binding_provenance(first_id.raw()).is_none());
-        assert!(resident
-            .state
-            .prepared()
-            .unwrap()
-            .prepared_handle_of(handle.raw())
-            .is_none());
     }
 
     fn checked_capture_fixture(session: SessionId) -> CheckedCaptureFixture {
@@ -12974,7 +12809,7 @@ mod authored_publication_tests {
             compiled,
         } = checked_capture_fixture(SessionId(999));
         let public = original.scope();
-        let module = tidepool_repr::SessionModule::val(reservation.generation());
+        let module = tidepool_repr::SessionModule::val(reservation.value_generation().unwrap());
         let path = root.path().join(module.relative_hi_path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         struct RestorePermissions(PathBuf, std::fs::Permissions);
@@ -13002,7 +12837,7 @@ mod authored_publication_tests {
                 "checkedPublication",
                 compiled.code(),
                 &bound[0],
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 settlement,
             )
         });
@@ -15370,7 +15205,7 @@ mod authored_publication_tests {
             |session, _| session.admit_checked_item(prefix.clone(), item),
         )
         .unwrap();
-        let generation = item_admission.generation();
+        let generation = item_admission.value_generation().unwrap();
         let TurnResult::Bind {
             bound, compiled, ..
         } = consume_cell_program_item(item_admission.clone()).unwrap()

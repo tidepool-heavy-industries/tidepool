@@ -114,7 +114,7 @@ import Tidepool.Session
   , preparedResumeTargetName, preparedApplyEntryTargetName, preparedApplyValueTargetName
   , scaffoldTargetName, preparedScaffoldTargetName, CapturedSessionInterface, capturedSessionInterface, capturedSessionInterfaceEvidence )
 import Tidepool.TypedSegment
-  ( TypedSegment, TypedItem, TypedSegmentPlan, TypedItemPlan(..), typedItemPlan, typedItemRoot
+  ( TypedSegment, TypedItem, TypedSegmentPlan, TypedItemPlan(..), plannedItemGeneration, typedItemPlan, typedItemRoot
   , typedSegmentItems, typedSegmentPlanDigest, typedItemCaptures, typedCaptureIdentifier, typedCaptureType
   , typedItemObservation, typedObservationLift, typedObservationValueType, ObservationLift(..) )
 import Tidepool.RequestCompletion (Completion, CleanupStage(CapabilitiesRestore), withCompletionRelease
@@ -125,7 +125,7 @@ import Data.Char (digitToInt)
 import Data.List (intercalate)
 import System.Directory (createDirectoryIfMissing, canonicalizePath)
 import System.FilePath ((</>), makeRelative, isAbsolute, splitDirectories)
-import Codec.CBOR.Encoding (Encoding, encodeBytes, encodeListLen, encodeString, encodeWord64, encodeBool, encodeInt)
+import Codec.CBOR.Encoding (Encoding, encodeBytes, encodeListLen, encodeString, encodeWord64, encodeBool, encodeInt, encodeNull)
 import Codec.CBOR.Write (toStrictByteString)
 import GHC.Core (Bind(..), CoreBind)
 import GHC.Types.Id (idName)
@@ -1149,7 +1149,7 @@ worldCellItemInterface :: WorldCellItemSource -> Maybe CapturedSessionInterface
 worldCellItemInterface = resolvedTypedItemInterface . worldCellItemBindings
 
 data PreparedWorldCellItem = PreparedWorldCellItem
-  { preparedWorldCellItemManifest :: (Word64,Word64,BS.ByteString)
+  { preparedWorldCellItemManifest :: (Word64,PlannedCellSlot,BS.ByteString)
   , preparedWorldCellObservation :: Maybe CellExpressionPlan
   }
 
@@ -1330,14 +1330,19 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
       <> foldMap encodeWorldCellInputReference (preparedWorldStageRuntimeReferences stage)
       <> encodeListLen (fromIntegral (length (preparedWorldStageDependencyReferences stage)))
       <> foldMap encodeDependencyTerminal (preparedWorldStageDependencyReferences stage)
+    encodeSlotGeneration slot = case slot of
+      PlannedPrologue generation -> encodeWord64 generation
+      PlannedDeclaration generation -> encodeWord64 generation
+      PlannedBind generation -> encodeWord64 generation
+      PlannedExpression -> encodeNull
     writeResult outcome observations common plans stages = withCompilerTiming WorldReceipt $ \receiptTiming ->
-      writeMeasuredBytes receiptTiming (worldCellPrepareOutput question) $ toStrictByteString (encodeListLen 9 <> text "TPCWPREP6" <> encodeBytes base
+      writeMeasuredBytes receiptTiming (worldCellPrepareOutput question) $ toStrictByteString (encodeListLen 9 <> text "TPCWPREP7" <> encodeBytes base
         <> encodeBytes planDigest <> encodeBytes admission
         <> (case outcome of
           Left refusal -> encodeListLen 2 <> text "rejected" <> encodeWord64 (refusalTag refusal)
           Right items -> encodeListLen 2 <> text "prepared" <> encodeListLen (fromIntegral (length items))
-            <> foldMap (\(ordinal,generation,sha) -> encodeListLen 3 <> encodeWord64 ordinal
-              <> encodeWord64 generation <> encodeBytes sha)
+            <> foldMap (\(ordinal,slot,sha) -> encodeListLen 3 <> encodeWord64 ordinal
+              <> encodeSlotGeneration slot <> encodeBytes sha)
               (map preparedWorldCellItemManifest items))
         <> encodeBytes observations
         <> encodeListLen (fromIntegral (length common))
@@ -1434,9 +1439,9 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
             bytes <- BS.readFile (child </> name)
             digest <- evaluate (SHA256.hash bytes)
             pure (name,digest)
-          let description = toStrictByteString (encodeListLen 13 <> text "TPCWITEM2"
+          let description = toStrictByteString (encodeListLen 13 <> text "TPCWITEM3"
                 <> encodeBytes base <> encodeBytes planDigest <> encodeBytes admission
-                <> encodeWord64 (fromIntegral ordinal) <> encodeWord64 generation
+                <> encodeWord64 (fromIntegral ordinal) <> maybe encodeNull encodeWord64 generation
                 <> text (typedSegmentPlanDigest typedPlan) <> encodeBytes (heldWorldCellItemSourceDigest sourceItem)
                 <> text (plannedItemEntry itemPlan) <> encodeSymbol (preparedRootIdentity (typedItemRoot item))
                 <> encodeWord64 (fromIntegral nativeOrdinal)
@@ -1451,7 +1456,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
                 (case typedObservationLift value of PureObservation -> ExpressionPure; EffectfulObservation -> ExpressionEffectful)
                 (showSDoc (hsc_dflags (prHscEnv result)) (ppr (typedObservationValueType value)))
                 (nominalHeadsOfType (typedObservationValueType value))) (typedItemObservation item)
-          pure (PreparedWorldCellItem (fromIntegral ordinal,generation,SHA256.hash description) observation,executionInputs)
+          pure (PreparedWorldCellItem (fromIntegral ordinal,heldWorldCellItemSlot sourceItem,SHA256.hash description) observation,executionInputs)
         -- Actual certification completes before exposing any private item table.
         -- Nothing here adopts a runtime value or updates an actor-current world.
         _ <- measureCompilerTimingPhase stageTiming ProductCertification (publishStagedOriginalProducts prepared staged)
@@ -1521,7 +1526,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
             child = directory </> "item-" ++ show ordinal
         createDirectoryIfMissing True child
         writeMeasuredBytes stageTiming (child </> "world-item.cbor") description
-        let item = PreparedWorldCellItem (ordinal,generation,SHA256.hash description) Nothing
+        let item = PreparedWorldCellItem (ordinal,heldWorldCellItemSlot sourceItem,SHA256.hash description) Nothing
         finishStage stageTiming stageDirectory identity [fromIntegral ordinal] (plannedSource original)
           [item] [] completion prepared pendingProducts (concatMap paDependencyTerminals artifacts) publicationInputs
     finishStage stageTiming stageDirectory identity ordinals rendered preparedItems plans completion prepared pendingProducts terminals executionInputs =

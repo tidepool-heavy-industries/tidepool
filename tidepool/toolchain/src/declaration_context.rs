@@ -13880,7 +13880,14 @@ impl PendingWorldExecutableStage {
         let value = if item.binders().is_empty() {
             None
         } else {
-            Some(produced.current_interface(item.generation())?.clone())
+            Some(
+                produced
+                    .current_interface(
+                        item.generation()
+                            .ok_or_else(|| failure("value output has no reserved generation"))?,
+                    )?
+                    .clone(),
+            )
         };
         let context = self
             .segment

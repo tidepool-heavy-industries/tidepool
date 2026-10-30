@@ -201,11 +201,10 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
       let template = preparationTemplateWithHelpers ("TypedPrepared" ++ show index) helpers
       wholePlan <- analyzeOrderedCellWithFlags flags template body >>= either (fail . show) pure
       sourcePlan <- fixtureExecutableSegment name wholePlan
-      let slots = [(ordinal, fromIntegral (index * 100 + ordinal + 1), observation ordinal item)
+      let slots = [(ordinal, case sbKind (cellAnalysisVerdict item) of
+                    KExpr -> TypedSegment.ExpressionPlacement
+                    _ -> TypedSegment.ValuePlacement (fromIntegral (index * 100 + ordinal + 1)))
             | (ordinal, item) <- zip [0 ..] (cellPlanItems sourcePlan)]
-          observation ordinal item = case sbKind (cellAnalysisVerdict item) of
-            KExpr -> Just ("__typedObservation" ++ show ordinal)
-            _ -> Nothing
       source <- either fail pure (prepareTypedSegmentSource template sourcePlan (replicate 64 'c') slots)
       let path = root </> "TypedPrepared" ++ show index ++ ".hs"
           plan = preparedTypedSegmentPlan source
@@ -234,7 +233,14 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
                 || moduleUnit (pmModule modul) == RealUnit (Definite selected)) (pprModules prepared))
             (fail (name ++ ": compiler support escaped its exact external package unit"))
           let segment = preparedSegmentCaptures products
-              issued = bindersOfBinds (TypedSegment.typedSegmentRoots segment)
+          forM_ (TypedSegment.typedSegmentItems segment) $ \item ->
+            case TypedSegment.plannedItemPlacement (TypedSegment.typedItemPlan item) of
+              TypedSegment.ExpressionPlacement -> unless
+                  (null (TypedSegment.typedItemCaptures item)
+                    && TypedSegment.plannedItemGeneration (TypedSegment.typedItemPlan item) == Nothing)
+                (fail (name ++ ": expression retained a capture or generation"))
+              TypedSegment.ValuePlacement _ -> pure ()
+          let issued = bindersOfBinds (TypedSegment.typedSegmentRoots segment)
           owner <- case Set.toList (Set.fromList [owner
               | identifier <- issued, Just owner <- [nameModule_maybe (varName identifier)]]) of
             [owner] -> pure owner
@@ -317,11 +323,10 @@ typedSegmentRecordMetadataProperty = bracket temporary removeDirectoryRecursive 
             else "pure (0 :: Int)\n"
       wholePlan <- analyzeOrderedCellWithFlags flags template body >>= either (fail . show) pure
       sourcePlan <- fixtureExecutableSegment owner wholePlan
-      let slots = [(ordinal, fromIntegral (index * 10 + ordinal + 1), observation ordinal item)
+      let slots = [(ordinal, case sbKind (cellAnalysisVerdict item) of
+                    KExpr -> TypedSegment.ExpressionPlacement
+                    _ -> TypedSegment.ValuePlacement (fromIntegral (index * 10 + ordinal + 1)))
             | (ordinal, item) <- zip [0 ..] (cellPlanItems sourcePlan)]
-          observation ordinal item = case sbKind (cellAnalysisVerdict item) of
-            KExpr -> Just ("__metadataObservation" ++ show ordinal)
-            _ -> Nothing
       source <- either fail pure
         (prepareTypedSegmentSource template sourcePlan (replicate 64 'a') slots)
       let path = root </> owner ++ ".hs"
@@ -699,7 +704,7 @@ typedSegmentRewriteSemantics = bracket temporary removeDirectoryRecursive $ \roo
           template = oracleTemplate ordinary
       wholePlan <- analyzeOrderedCellWithFlags flags template source >>= either (fail . show) pure
       parsed <- fixtureExecutableSegment (differentialFixture control) wholePlan
-      let slots = [(ordinal, fromIntegral (ordinal + 1), Nothing)
+      let slots = [(ordinal, TypedSegment.ValuePlacement (fromIntegral (ordinal + 1)))
             | ordinal <- [0 .. length (cellPlanItems parsed) - 1]]
       prepared <- either fail pure
         (prepareTypedSegmentSource template parsed (replicate 64 'b') slots)

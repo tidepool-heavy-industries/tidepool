@@ -4244,6 +4244,7 @@ dependencies = [
  "tidepool-repr",
  "tidepool-test-data",
  "tracing",
+ "uuid",
  "which",
 ]
 

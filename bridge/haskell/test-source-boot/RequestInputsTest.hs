@@ -149,7 +149,7 @@ import Tidepool.ExtractRequest
   , WorldQueryRequest(..), WorldQueryQuestion(..), WorldPublicQuestion(..), WorldObservationQuery(..)
   , StructuredInspection(..), StructuredNameScope(..), StructuredNameNamespace(..), InspectionProvenance(..)
   , RequestField(..), workerArgv, workerRequestFromArgv )
-import Tidepool.TypedSegment (typedSegmentPlanItems, TypedItemPlan(..), TypedItemBody(..))
+import Tidepool.TypedSegment (typedSegmentPlanItems, TypedItemPlan(..), TypedItemPlacement(..), TypedItemBody(..))
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), CompilePurpose(..), pprPipelineResult, prHscEnv, runPipelineSessionSelected
   , scopedCompile, scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
@@ -3108,16 +3108,9 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity selectedFacts)
                   reference recipe (Just selectedOperand) (directory </> "plan.cbor"))]
                 plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
-                expressionNames <- case deserialiseFromBytes decodeTerm (BL.fromStrict plan) of
-                  Right (remaining,TList [TString "TPCELLPLAN6",_,_,_,_,_,_,_,_,_,TList rows]) | BL.null remaining ->
-                    forM rows $ \row -> case row of
-                      TList [TInt ordinal,TString name] -> pure (ordinal,T.unpack name)
-                      _ -> fail "operand native preparation lost its name"
-                  _ -> fail "operand native preparation lost its receipt"
                 let ordinal = if null imports then 1 else 2
-                expressionName <- maybe (fail "operand native preparation lost its ordinal") pure (lookup ordinal expressionNames)
                 let slots = (if null imports then [] else [(0,PlannedPrologue 161)])
-                      ++ [(fromIntegral (ordinal-1),PlannedDeclaration 162),(fromIntegral ordinal,PlannedExpression 163 expressionName)]
+                      ++ [(fromIntegral (ordinal-1),PlannedDeclaration 162),(fromIntegral ordinal,PlannedExpression)]
                     question = WorldCellPrepareRequest (worldInputsIdentity selectedFacts) reference recipe (Just selectedOperand)
                       plan (BS.replicate 32 25) 161 slots directory (directory </> "prepared.cbor")
                 when (label == "plain" && alias == "input") $ do
@@ -4269,7 +4262,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
             planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
             planBytes <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) $ \request ->
               runBoundWorldCellPlan request
-            -- Private helpers avoid authored syntax and their companions.
+            -- Expression planning needs no reserved value names or generations.
             -- Unused imports do not require a separate compiler name query.
             let nameRecipe = recipe {worldCellSource=unlines
                   ["import WorldObservationNames", "(1 :: Int)"
@@ -4283,34 +4276,27 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
             unless (counterValues "world.cell.plan_parses" planningLog == [1,1]
                 && null (counterValues "world.cell.source_frontends.main:WorldObservationNames" planningLog))
               (fail "expression planning compiled an imported module")
-            unless (namesBytes == repeatedNames) (fail "same held expression plan changed its issued names")
-            names <- case deserialiseFromBytes decodeTerm (BL.fromStrict namesBytes) of
-              Right (remaining,TList [TString "TPCELLPLAN6",_,_,_,_,_,_,_,_,TString actual,TList rows])
-                | BL.null remaining,actual == T.pack reference -> forM rows $ \row -> case row of
-                    TList [TInt ordinal,TString name] -> pure (ordinal,T.unpack name)
-                    _ -> fail "expression plan omitted its exact ordinal/name row"
-              _ -> fail "expression plan lost its held realization or required names"
-            unless (map fst names == [1,3] && lookup 1 names == Just "observation1"
-                && lookup 3 names /= Just "observation3"
-                && lookup 3 names /= Just "observation3_unit"
-                && length (nub (concatMap (\(_,name) -> [name,name ++ "_unit"]) names)) == 4)
-              (fail "expression helpers did not distinguish unused imports from authored syntax")
-            let nameSlots = [(0,PlannedPrologue 91),(1,PlannedExpression 92 (snd (head names)))
-                  ,(2,PlannedBind 93),(3,PlannedExpression 94 (snd (last names)))]
+            unless (namesBytes == repeatedNames) (fail "same held expression plan changed its parser facts")
+            case deserialiseFromBytes decodeTerm (BL.fromStrict namesBytes) of
+              Right (remaining,TList [TString "TPCELLPLAN7",_,_,_,_,_,_,_,_,TString actual])
+                | BL.null remaining,actual == T.pack reference -> pure ()
+              _ -> fail "expression plan retained names or lost its held realization"
+            let nameSlots = [(0,PlannedPrologue 91),(1,PlannedExpression)
+                  ,(2,PlannedBind 93),(3,PlannedExpression)]
                 namesPrepare = WorldCellPrepareRequest identity reference nameRecipe Nothing namesBytes
                   (BS.replicate 32 8) 17 nameSlots (work </> "expression-names") (work </> "expression-names.cbor")
             grant <- either fail pure (compilerExecutionGrant 2)
             (withCompilerExecutor (const (pure ())) grant >=> finishCompletion) $ \executor -> do
               let wrong = namesPrepare {worldCellPrepareSlots=[(ordinal,case slot of
-                    PlannedExpression generation name -> PlannedExpression generation (name ++ "wrong")
+                    PlannedExpression -> PlannedBind 92
                     _ -> slot) | (ordinal,slot) <- nameSlots]}
               invalid <- scopedValidateWorldCell compiler grant executor wrong
               unless (either (== WorldCellCorrupt) (const False) invalid)
-                (fail "receiving World accepted an expression name absent from its held plan")
+                (fail "receiving World accepted a value slot for an expression")
               foreignAdmission <- scopedValidateWorldCell compiler grant executor
                 namesPrepare {worldCellPrepareRealization=reference ++ "0"}
               unless (either (== WorldCellUnavailable) (const False) foreignAdmission)
-                (fail "same logical World accepted a foreign realization's names")
+                (fail "same logical World accepted a foreign realization's plan")
               let changedRecipe = namesPrepare {worldCellPrepareRecipe=nameRecipe
                     {worldCellSource=worldCellSource nameRecipe ++ "\n-- changed recipe bytes\n"}}
               (changed,changedLog) <- captureDiagnostics $
@@ -4324,7 +4310,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               hPutStrLn stderr reuseLog
               unless (either (const False) (const True) valid
                   && counterValues "world.cell.admission_parses" reuseLog == [1])
-                (fail "unchanged issued names failed reparsing after refused slot validation")
+                (fail "unchanged expression slots failed reparsing after refused slot validation")
               (repeated,repeatLog) <- captureDiagnostics $
                 scopedValidateWorldCell compiler grant executor namesPrepare
               hPutStrLn stderr repeatLog
@@ -4336,7 +4322,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               unless (either (== WorldCellUnavailable) (const False) wrongWorld)
                 (fail "preparation accepted a different World identity")
             -- Same empty-row expression adapter as resident_cell_check_template
-            -- and TypedSegmentCases: capture requires the local class operation.
+            -- and TypedSegmentCases: classification requires the local class operation.
             let expressionAdapter = unlines
                   ["class TidepoolCellPure value"
                   ,"instance {-# OVERLAPPABLE #-} TidepoolCellPure value"
@@ -4349,23 +4335,17 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   (T.replace "{{CELL_IMPORTS}}"
                     "import WorldObservationNames\nimport qualified GHC.TypeError as TidepoolWorkbenchTypeError\n{{CELL_IMPORTS}}" (T.pack template))
                 renderedRecipe = recipe {worldCellTemplate=T.unpack renderedTemplate
-                  ,worldCellSource="(1 :: Int)\n(2 :: Int)\n(let __tidepool_segment_probe_2 = (3 :: Int) in __tidepool_segment_probe_2)"}
+                  ,worldCellSource="(let bottom = bottom in bottom :: Int)\n(pure (let bottom = bottom in bottom :: Int) :: Eff '[] Int)\n(let __tidepool_segment_probe_2 = (3 :: Int) in __tidepool_segment_probe_2)"}
                 renderedQuestion = planRequest {worldCellPlanRecipe=renderedRecipe}
             renderedArgs <- decodeWorldArgs [WorldCellPlan renderedQuestion]
             renderedBytes <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest renderedArgs) >=> finishCompletion)
               runBoundWorldCellPlan
-            renderedNames <- case deserialiseFromBytes decodeTerm (BL.fromStrict renderedBytes) of
-              Right (remaining,TList fields) | BL.null remaining -> case last fields of
-                TList rows -> forM rows $ \row -> case row of
-                  TList [TInt ordinal,TString name] -> pure (ordinal,T.unpack name)
-                  _ -> fail "rendered expression plan lost an issued name"
-                _ -> fail "rendered expression plan lost its names table"
-              _ -> fail "rendered expression plan is malformed"
-            unless (renderedNames == [(0,"observation0"),(1,"observation1"),(2,"observation2")])
-              (fail "private expression names unexpectedly depended on unused imported exports")
+            case deserialiseFromBytes decodeTerm (BL.fromStrict renderedBytes) of
+              Right (remaining,TList fields) | BL.null remaining,length fields == 10 -> pure ()
+              _ -> fail "rendered expression plan retained a names table"
             let renderedPrepare = WorldCellPrepareRequest identity reference renderedRecipe Nothing renderedBytes
                   (BS.replicate 32 10) 17
-                  [(fromIntegral ordinal,PlannedExpression (101+fromIntegral ordinal) name) | (ordinal,name) <- renderedNames]
+                  [(ordinal,PlannedExpression) | ordinal <- [0..2]]
                   (work </> "rendered-expression-names") (work </> "rendered-expression-names.cbor")
             renderedPrepareArgs <- decodeWorldArgs [WorldCellPrepare renderedPrepare]
             (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest renderedPrepareArgs) >=> finishCompletion) $ \request -> do
@@ -4376,13 +4356,32 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               -- Helpers are sealed in the plan and introduced by the parsed
               -- lowering; the pre-lowering source carries only its plan digest.
               let probes = [probe | item <- typedSegmentPlanItems (preparedTypedSegmentPlan issued)
-                    , plannedItemOrdinal item `elem` [1,2], ObservationItem probe _ <- [plannedItemBody item]]
+                    , plannedItemOrdinal item `elem` [1,2], ObservationItem probe <- [plannedItemBody item]]
               unless (probes == ["__tidepool_segment_probe_1","__tidepool_segment_probe_2X"])
                 (fail ("generated expression helper did not use its deterministic private scope: " ++ show probes))
               -- The actual producer owns typed preparation and certification.
               -- This component control does not execute Rust runtime captures.
               completed <- prepareWorldCell request >>= either (fail . show) pure
               unless (length completed == 1) (fail "three expressions lost their single typed producer stage")
+              forM_ [0..2 :: Int] $ \ordinal -> do
+                let child = work </> "rendered-expression-names" </> "item-" ++ show ordinal
+                bytes <- BS.readFile (child </> "world-item.cbor")
+                case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
+                  Right (remaining,TList fields@(TString "TPCWITEM3":_))
+                    | BL.null remaining,length fields == 13
+                    , fields !! 5 == TNull,fields !! 11 == TList [TList [],TList []] -> pure ()
+                  _ -> fail "expression item retained a generation, binder or captured signature"
+                forM_ ["value.hi","value.hi.packages","value.hi.requirements"] $ \name -> do
+                  exists <- doesFileExist (child </> name)
+                  when exists (fail "expression emitted a value interface artifact")
+              manifest <- BS.readFile (work </> "rendered-expression-names.cbor")
+              case deserialiseFromBytes decodeTerm (BL.fromStrict manifest) of
+                Right (remaining,TList [TString "TPCWPREP7",_,_,_
+                  ,TList [TString "prepared",TList rows],_,_,_,_])
+                  | BL.null remaining,length rows == 3
+                  , and [case row of TList [TInt actual,TNull,TBytes _] -> actual == ordinal
+                                     _ -> False | (ordinal,row) <- zip [0..] rows] -> pure ()
+                _ -> fail "expression completion manifest retained a value generation"
               mapM_ (commitPreparedWorldDependencies request) completed
             slots <- scopedRunGhc compiler $ do
               environment <- getSession
@@ -4470,7 +4469,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                       , domain == worldSourceDomainSha256 (worldInputsSources facts) -> pure ()
                     _ -> fail "World native certificate lost its actual base/source-domain recipe provenance"
                   itemSha <- case deserialiseFromBytes decodeTerm (BL.fromStrict output) of
-                    Right (remaining,TList [TString "TPCWPREP6",_,_,_
+                    Right (remaining,TList [TString "TPCWPREP7",_,_,_
                       ,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes sha]]]
                       ,_,TList common,TList [_]
                       ,TList [TList [identity@(TList [TString "exec",TString _]),TList [TInt 0]
@@ -4499,7 +4498,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   unless (SHA.hash item == itemSha)
                     (fail "real world item differs from its terminal output manifest")
                   case deserialiseFromBytes decodeTerm (BL.fromStrict item) of
-                    Right (remaining,TList fields@(TString "TPCWITEM2":_)) | BL.null remaining,length fields == 13 ->
+                    Right (remaining,TList fields@(TString "TPCWITEM3":_)) | BL.null remaining,length fields == 13 ->
                       case last fields of
                         TList files -> forM_ files $ \entry -> case entry of
                           TList [TString name,TBytes sha] -> do
@@ -4632,7 +4631,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             _ -> fail "unreached predecessor effect metadata leaked into the final target"
                         bytes <- BS.readFile (worldCellPrepareOutput ownPrepare)
                         case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-                          Right (remaining,TList [TString "TPCWPREP6",_,_,_
+                          Right (remaining,TList [TString "TPCWPREP7",_,_,_
                             ,TList [TString "prepared",TList completed],_,_,TList typed,TList stages])
                               | BL.null remaining -> do
                                 let stageKind entry = case entry of
@@ -4675,7 +4674,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                           _ -> fail "ordered World omitted its terminal stage table"
                         forM_ caseSlots $ \(ordinal,slot) -> case slot of
                           PlannedBind _ -> pure ()
-                          PlannedExpression _ _ -> pure ()
+                          PlannedExpression -> pure ()
                           _ -> do
                             bytes <- BS.readFile (ownDirectory </> ("item-" ++ show ordinal) </> "world-item.cbor")
                             case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
@@ -5012,16 +5011,14 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               acrossRecipe Nothing (work </> "across-end-plan.cbor"))]
             (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
               >=> finishCompletion) runBoundWorldCellPlan
-          acrossName <- case deserialiseFromBytes decodeTerm (BL.fromStrict acrossBytes) of
-            Right (remaining,TList fields) | BL.null remaining -> case last fields of
-              TList [TList [TInt 1,TString name]] | name == "observation1" -> pure (T.unpack name)
-              _ -> fail "cross-END expression lost its deterministic private name"
-            _ -> fail "cross-END expression lost its plan receipt"
+          case deserialiseFromBytes decodeTerm (BL.fromStrict acrossBytes) of
+            Right (remaining,TList fields) | BL.null remaining,length fields == 10 -> pure ()
+            _ -> fail "cross-END expression lost its generation-free plan receipt"
           (_,acrossLog) <- captureDiagnostics $ runScope (pure ()) $ \compiler -> do
             acquireAcross compiler
             args <- decodeWorldArgs [WorldCellPrepare (WorldCellPrepareRequest identity acrossReference
               acrossRecipe Nothing acrossBytes (BS.replicate 32 44) 17
-              [(0,PlannedPrologue 143),(1,PlannedExpression 144 acrossName)]
+              [(0,PlannedPrologue 143),(1,PlannedExpression)]
               (work </> "across-end") (work </> "across-end.cbor"))]
             (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
               >=> finishCompletion) $ \request ->
@@ -5773,7 +5770,7 @@ compilerTimingRoundtrip = withTiming $ withScratch $ \work -> do
     let flags = hsc_dflags (prHscEnv (pprPipelineResult plain))
     ordered <- analyzeOrderedCellWithFlags flags template body >>= either (fail . show) pure
     source <- either fail pure (prepareTypedSegmentSource template ordered (digest (BS8.pack body))
-      [(0,1,Nothing),(1,2,Nothing),(2,3,Nothing)])
+      [(0,ValuePlacement 1),(1,ValuePlacement 2),(2,ValuePlacement 3)])
     completedBatch <- newIORef Nothing
     let path = work </> "TelemetryTyped.hs"
         plan = preparedTypedSegmentPlan source

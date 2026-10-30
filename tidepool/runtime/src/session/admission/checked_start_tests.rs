@@ -158,18 +158,13 @@ fn run_value(
     };
     if reservation.item().kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Expression {
         assert!(reservation.item().expression_lift().unwrap().is_some());
-        session.run_observation_with_sites(
-            compiled.code(),
-            &bound[0],
-            reservation.generation(),
-            report,
-        )
+        session.run_with_sites("expression_discard", compiled.code(), report)
     } else {
         session.run_bind_with_sites(
             "checkedStart",
             compiled.code(),
             &bound[0],
-            reservation.generation(),
+            reservation.value_generation().unwrap(),
             report,
         )
     }
@@ -287,7 +282,7 @@ fn cancelled_native_start_fails_reserved_and_next_cell_remains_usable() {
                     "cancelledCheckedStart",
                     compiled.code(),
                     &bound[0],
-                    admission.generation(),
+                    admission.value_generation().unwrap(),
                     report,
                 )
             })
@@ -524,7 +519,7 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
     }
     let (execution, prefix, checked, _cancellation) = fixture.prepare("43 :: Int");
     let sibling = prefix.clone();
-    let (outcome, name) = fixture
+    let outcome = fixture
         .action(|session, report| {
             session.start_checked_item(
                 prefix,
@@ -534,18 +529,15 @@ fn normal_declarations_values_and_parked_handoff_do_not_trigger_reserved_failure
                         admission.item().kind(),
                         tidepool_toolchain::checked_cell::CheckedItemKind::Expression
                     );
-                    let name = admission.observation_name().unwrap().to_owned();
-                    run_value(session, admission, report).map(|outcome| (outcome, name))
+                    assert!(admission.generation().is_none());
+                    run_value(session, admission, report)
                 },
             )
         })
         .unwrap()
         .unwrap();
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
-    assert!(fixture
-        .session
-        .current_binding_in(execution.private_scope(), &name)
-        .is_some());
+    assert!(execution.completed_values.lock().is_empty());
     assert!(matches!(sibling.state.lock().phase, CellPhase::Complete(_)));
     assert!(matches!(
         execution.state.lock().authored,

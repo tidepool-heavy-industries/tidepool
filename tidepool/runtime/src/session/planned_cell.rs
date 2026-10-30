@@ -22,26 +22,16 @@ pub enum RuntimePlannedCellItemKind {
 /// values cannot construct a reservation or authorize a compiler offer.
 #[derive(Debug)]
 pub enum RuntimePlannedCellSlot {
-    Prologue {
-        declaration: Generation,
-    },
-    Declaration {
-        declaration: Generation,
-    },
-    Bind {
-        value: Generation,
-    },
-    Expression {
-        capture: Generation,
-        observation_name: String,
-    },
+    Prologue { declaration: Generation },
+    Declaration { declaration: Generation },
+    Bind { value: Generation },
+    Expression,
 }
 
 /// One immutable row issued by the runtime reservation owner.
 ///
 /// Prologues and declarations consume original Lib identities. Binds consume
-/// native Val identities. Expressions reserve one capture Val identity,
-/// together with its owning observation name.
+/// native Val identities. Expressions reserve no value identity.
 #[derive(Debug)]
 pub struct RuntimePlannedCellItem {
     pub(super) index: usize,
@@ -57,7 +47,7 @@ impl RuntimePlannedCellItem {
             RuntimePlannedCellSlot::Prologue { .. } => RuntimePlannedCellItemKind::Prologue,
             RuntimePlannedCellSlot::Declaration { .. } => RuntimePlannedCellItemKind::Declaration,
             RuntimePlannedCellSlot::Bind { .. } => RuntimePlannedCellItemKind::Bind,
-            RuntimePlannedCellSlot::Expression { .. } => RuntimePlannedCellItemKind::Expression,
+            RuntimePlannedCellSlot::Expression => RuntimePlannedCellItemKind::Expression,
         }
     }
     pub fn slot(&self) -> &RuntimePlannedCellSlot {
@@ -73,15 +63,6 @@ impl RuntimePlannedCellItem {
     pub fn value_generation(&self) -> Option<Generation> {
         match self.slot {
             RuntimePlannedCellSlot::Bind { value } => Some(value),
-            RuntimePlannedCellSlot::Expression { capture, .. } => Some(capture),
-            _ => None,
-        }
-    }
-    pub fn observation_name(&self) -> Option<&str> {
-        match &self.slot {
-            RuntimePlannedCellSlot::Expression {
-                observation_name, ..
-            } => Some(observation_name),
             _ => None,
         }
     }

@@ -561,7 +561,7 @@ pub struct CheckedTypedSegmentPlan {
 pub struct CheckedTypedSegmentItem {
     ordinal: usize,
     entry: String,
-    generation: u64,
+    placement: CheckedPlannedCellSlot,
     body: CheckedTypedSegmentBody,
 }
 
@@ -579,7 +579,6 @@ pub enum CheckedTypedSegmentBody {
     },
     Observation {
         probe: String,
-        capture: String,
     },
 }
 
@@ -602,8 +601,14 @@ impl CheckedTypedSegmentItem {
     pub fn entry(&self) -> &str {
         &self.entry
     }
-    pub fn generation(&self) -> u64 {
-        self.generation
+    pub fn generation(&self) -> Option<u64> {
+        self.placement.generation()
+    }
+    pub fn placement(&self) -> &CheckedPlannedCellSlot {
+        &self.placement
+    }
+    pub fn value_generation(&self) -> Result<u64, CompileError> {
+        self.placement.value_generation()
     }
     pub fn body(&self) -> &CheckedTypedSegmentBody {
         &self.body
@@ -618,7 +623,7 @@ impl CheckedTypedSegmentBody {
             Self::Action { captures, .. } | Self::Let { captures, .. } => {
                 captures.iter().map(String::as_str).collect()
             }
-            Self::Observation { capture, .. } => vec![capture.as_str()],
+            Self::Observation { .. } => Vec::new(),
         }
     }
 }
@@ -627,19 +632,28 @@ impl CheckedTypedSegmentBody {
 /// Constructing this projection cannot issue an ordered checked capability.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckedPlannedCellSlot {
-    Prologue {
-        declaration: u64,
-    },
-    Declaration {
-        declaration: u64,
-    },
-    Bind {
-        value: u64,
-    },
-    Expression {
-        capture: u64,
-        observation_name: String,
-    },
+    Prologue { declaration: u64 },
+    Declaration { declaration: u64 },
+    Bind { value: u64 },
+    Expression,
+}
+
+impl CheckedPlannedCellSlot {
+    pub fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Prologue { declaration } | Self::Declaration { declaration } => {
+                Some(*declaration)
+            }
+            Self::Bind { value } => Some(*value),
+            Self::Expression => None,
+        }
+    }
+    pub fn value_generation(&self) -> Result<u64, CompileError> {
+        match self {
+            Self::Bind { value } => Ok(*value),
+            _ => Err(failure("item has no reserved value generation")),
+        }
+    }
 }
 
 pub(crate) fn decode_world_typed_segment_plans(
@@ -682,7 +696,7 @@ fn decode_typed_segment_plan_facts(
             hash.update(b":");
             hash.update(value.as_bytes());
         };
-        frame("tidepool-typed-segment-plan-v1");
+        frame("tidepool-typed-segment-plan-v2");
         frame(reservation);
         frame(root);
         let mut reserved = BTreeSet::from([root.to_owned()]);
@@ -696,7 +710,10 @@ fn decode_typed_segment_plan_facts(
             };
             let ordinal = usize::try_from(integer(&item[0])?).map_err(failure)?;
             let entry = string(&item[1])?;
-            let generation = integer(&item[2])?;
+            let generation = match &item[2] {
+                Value::Null => None,
+                value => Some(integer(value)?),
+            };
             let kind = string(&item[3])?;
             let step = string(&item[4])?;
             let probe = string(&item[5])?;
@@ -710,8 +727,8 @@ fn decode_typed_segment_plan_facts(
                 .ok_or_else(|| failure("typed segment item is outside parser plan"))?;
             if consumed.len() >= expected.len()
                 || expected[consumed.len()] != ordinal
-                || generation == 0
-                || !generations.insert(generation)
+                || generation
+                    .is_some_and(|generation| generation == 0 || !generations.insert(generation))
                 || entry.is_empty()
                 || entry.len() > 65536
                 || !reserved.insert(entry.to_owned())
@@ -727,11 +744,15 @@ fn decode_typed_segment_plan_facts(
             }
             frame(&ordinal.to_string());
             frame(entry);
-            frame(&generation.to_string());
+            frame(
+                &generation
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+            );
             frame(kind);
             let body = match (kind, parsed.kind(), slots.get(ordinal)) {
                 ("action", Kind::Bind, Some(CheckedPlannedCellSlot::Bind { value }))
-                    if *value == generation
+                    if Some(*value) == generation
                         && captures == parsed.binders()
                         && matches!(
                             parsed.binding_form(),
@@ -762,7 +783,7 @@ fn decode_typed_segment_plan_facts(
                     }
                 }
                 ("let", Kind::Bind, Some(CheckedPlannedCellSlot::Bind { value }))
-                    if *value == generation
+                    if Some(*value) == generation
                         && step.is_empty()
                         && probe.is_empty()
                         && captures == parsed.binders()
@@ -785,30 +806,22 @@ fn decode_typed_segment_plan_facts(
                         captures,
                     }
                 }
-                (
-                    "observation",
-                    Kind::Expression,
-                    Some(CheckedPlannedCellSlot::Expression {
-                        capture,
-                        observation_name,
-                    }),
-                ) if *capture == generation
-                    && marker == observation_name
-                    && step.is_empty()
-                    && captures.is_empty() =>
+                ("observation", Kind::Expression, Some(CheckedPlannedCellSlot::Expression))
+                    if generation.is_none()
+                        && marker.is_empty()
+                        && step.is_empty()
+                        && captures.is_empty() =>
                 {
-                    for name in [probe, marker] {
-                        if name.is_empty()
-                            || name.len() > 65536
-                            || !reserved.insert(name.to_owned())
-                        {
-                            return Err(failure("typed observation reserved names differ"));
-                        }
-                        frame(name);
+                    if probe.is_empty()
+                        || probe.len() > 65536
+                        || !reserved.insert(probe.to_owned())
+                        || !reserved.insert(format!("{probe}_unit"))
+                    {
+                        return Err(failure("typed observation reserved names differ"));
                     }
+                    frame(probe);
                     CheckedTypedSegmentBody::Observation {
                         probe: probe.into(),
-                        capture: marker.into(),
                     }
                 }
                 _ => {
@@ -821,7 +834,7 @@ fn decode_typed_segment_plan_facts(
             items.push(CheckedTypedSegmentItem {
                 ordinal,
                 entry: entry.into(),
-                generation,
+                placement: slots[ordinal].clone(),
                 body,
             });
         }
@@ -1896,8 +1909,10 @@ impl CheckedValueInputs {
                 continue;
             }
             let ordinal = item.ordinal();
-            let owner =
-                tidepool_repr::SessionModule::val(tidepool_repr::Generation(item.generation()));
+            let owner = tidepool_repr::SessionModule::val(tidepool_repr::Generation(
+                item.generation()
+                    .ok_or_else(|| failure("value interface has no generation"))?,
+            ));
             let relative = std::path::PathBuf::from(format!("item-{ordinal}/value.hi"));
             let captured = CapturedValueInterfaceOutput {
                 interface: world_output_bytes(program, &relative)?.to_vec(),
@@ -2692,9 +2707,8 @@ pub struct ExactCompiledItem {
     warnings: tidepool_repr::serial::MetaWarnings,
     yield_sites_digest: [u8; 32],
     value_interface: Option<Arc<CheckedValueArtifact>>,
-    generation: u64,
+    placement: CheckedPlannedCellSlot,
     bound_binders: Vec<Value>,
-    observation_name: Option<String>,
     admission: [u8; 32],
     settled_values: CheckedSettledValues,
     typed_entry: SealedTypedEntry,
@@ -3287,11 +3301,14 @@ impl ExactCompiledItem {
     ) -> bool {
         Arc::ptr_eq(&self.target, target)
     }
-    pub fn observation_name(&self) -> Option<&str> {
-        self.observation_name.as_deref()
+    pub fn generation(&self) -> Option<u64> {
+        self.placement.generation()
     }
-    pub fn generation(&self) -> u64 {
-        self.generation
+    pub fn placement(&self) -> &CheckedPlannedCellSlot {
+        &self.placement
+    }
+    pub fn value_generation(&self) -> Result<u64, CompileError> {
+        self.placement.value_generation()
     }
     pub fn validate_bound_binders(&self, bound: &[Value]) -> Result<(), CompileError> {
         if bound != self.bound_binders {
@@ -3452,7 +3469,7 @@ impl ExactCompiledPrefix {
                             SettledNativeBinding {
                                 binder: name,
                                 symbol: identity,
-                                generation: item.generation,
+                                generation: item.value_generation()?,
                                 session_var: tidepool_repr::SessionVarId::from_extract(
                                     u64::try_from(identifier).map_err(failure)?,
                                 ),
@@ -3533,7 +3550,7 @@ impl ExactCompiledPrefix {
             let (producer, expected_id, checked_row) = sealed
                 .get(&(identity.module.as_str(), name.as_str()))
                 .ok_or_else(|| failure("actual native selection has no same-cell sealed binder"))?;
-            if *generation != producer.generation || id != *expected_id {
+            if *generation != producer.value_generation()? || id != *expected_id {
                 return Err(failure(
                     "actual native selection differs from its sealed binder",
                 ));
@@ -3732,21 +3749,20 @@ impl ExactCheckedItem {
 #[derive(Clone, Debug)]
 pub(crate) struct CheckedItemOffer {
     pub(crate) item: ExactCheckedItem,
-    pub(crate) generation: u64,
-    pub(crate) observation_name: Option<String>,
+    pub(crate) placement: CheckedPlannedCellSlot,
     pub(crate) settled_values: CheckedSettledValues,
 }
 
 impl CheckedItemOffer {
     #[tracing::instrument(
         target = "exomonad_harness::timing", name = "products.checked_item.seal",
-        level = "debug", skip_all, fields(inclusive = true, generation = self.generation, has_interface = output.has_interface)
+        level = "debug", skip_all, fields(inclusive = true, has_interface = output.has_interface)
     )]
     pub(crate) fn seal_prepared(
         &self,
         output: PreparedCheckedItemOutput,
         artifact_context: &Arc<crate::declaration_context::ExactDeclarationContext>,
-        support: &crate::declaration_context::PreparedValueSourceSupport,
+        support: Option<&crate::declaration_context::PreparedValueSourceSupport>,
         produced: &ProducedValueTypeInterfaces,
     ) -> Result<Arc<ExactCompiledItem>, CompileError> {
         let mut timing = crate::timing::InvocationTiming::start_scoped(
@@ -3755,8 +3771,7 @@ impl CheckedItemOffer {
         );
         if !Arc::ptr_eq(&output.item.cell, &self.item.cell)
             || output.item.index != self.item.index
-            || output.generation != self.generation
-            || output.observation_name != self.observation_name
+            || output.placement != self.placement
         {
             return Err(failure("prepared item differs from its checked offer"));
         }
@@ -3775,11 +3790,11 @@ impl CheckedItemOffer {
         timing.advance("capture_value");
         let value_interface = if has_interface {
             Some(self.item.cell.value_inputs.capture_output(
-                self.generation,
+                self.placement.value_generation()?,
                 &self.item.cell,
                 artifact_context,
                 &original_execution,
-                support,
+                support.ok_or_else(|| failure("value output has no source support"))?,
                 produced,
             )?)
         } else {
@@ -3794,9 +3809,8 @@ impl CheckedItemOffer {
             warnings,
             yield_sites_digest: authenticated_sites,
             value_interface,
-            generation: self.generation,
+            placement: self.placement.clone(),
             bound_binders,
-            observation_name: self.observation_name.clone(),
             admission: self.item.admission_digest(),
             settled_values: self.settled_values.clone(),
             typed_entry,
@@ -3812,8 +3826,7 @@ impl CheckedItemOffer {
 #[derive(Debug)]
 pub(crate) struct PreparedCheckedItemOutput {
     item: ExactCheckedItem,
-    generation: u64,
-    observation_name: Option<String>,
+    placement: CheckedPlannedCellSlot,
     original_execution: Arc<crate::declaration_context::OriginalExecutionEvidence>,
     target: Arc<tidepool_repr::execution_schema::PreparedProgram>,
     table: tidepool_repr::DataConTable,
@@ -3826,16 +3839,18 @@ pub(crate) struct PreparedCheckedItemOutput {
 }
 
 impl PreparedCheckedItemOutput {
+    pub(crate) fn has_interface(&self) -> bool {
+        self.has_interface
+    }
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         target = "exomonad_harness::timing", name = "products.checked_item.capture",
         level = "debug", skip_all,
-        fields(inclusive = true, ordinal = item.index, generation)
+        fields(inclusive = true, ordinal = item.index)
     )]
     pub(crate) fn capture(
         item: &ExactCheckedItem,
-        generation: u64,
-        observation_name: Option<&str>,
+        placement: CheckedPlannedCellSlot,
         output: &crate::artifacts::ProgramNativeOutput,
         program: &crate::compiler_world::CheckedWorldCellProgram,
     ) -> Result<Self, CompileError> {
@@ -3883,11 +3898,7 @@ impl PreparedCheckedItemOutput {
         let turn = decode(output.turn_bytes())?;
         let turn = row(&turn, 2)?;
         timing.advance("binder_and_site_observations");
-        let expected_binders = if let Some(observation) = observation_name {
-            vec![observation.to_owned()]
-        } else {
-            item.binders().to_vec()
-        };
+        let expected_binders = item.binders().to_vec();
         let (bound_binders, authenticated_sites) = match (item.kind(), string(&turn[0])?) {
             (CheckedItemKind::Bind | CheckedItemKind::Expression, "Bind") => {
                 let fields = row(&turn[1], 5)?;
@@ -3926,7 +3937,7 @@ impl PreparedCheckedItemOutput {
                     if string(&fields[0])? != binder
                         || string(&fields[2])?
                             != tidepool_repr::SessionModule::val(tidepool_repr::Generation(
-                                generation,
+                                placement.value_generation()?,
                             ))
                             .module_name()
                     {
@@ -3962,8 +3973,7 @@ impl PreparedCheckedItemOutput {
         timing.advance("assemble_prepared_item");
         let prepared = Self {
             item: item.clone(),
-            generation,
-            observation_name: observation_name.map(str::to_owned),
+            placement,
             target: target.clone(),
             table,
             warnings,
@@ -4114,9 +4124,7 @@ fn decode_checked_items<'a>(
                             .iter()
                             .map(|capture| typed_capture_signature_key(&item.entry, capture))
                             .collect(),
-                        CheckedTypedSegmentBody::Observation { capture, .. } => {
-                            vec![typed_capture_signature_key(&item.entry, capture)]
-                        }
+                        CheckedTypedSegmentBody::Observation { .. } => Vec::new(),
                     }
                 }
                 None => Vec::new(),
@@ -7918,7 +7926,7 @@ mod tests {
             items: vec![CheckedTypedSegmentItem {
                 ordinal: 0,
                 entry: "entry".into(),
-                generation: 1,
+                placement: CheckedPlannedCellSlot::Bind { value: 1 },
                 body: CheckedTypedSegmentBody::Action {
                     step: "step".into(),
                     probe: "probe".into(),

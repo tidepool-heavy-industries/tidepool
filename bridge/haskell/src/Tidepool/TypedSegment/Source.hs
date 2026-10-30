@@ -451,7 +451,7 @@ plannedNames :: TypedItemPlan -> [String]
 plannedNames item = plannedItemEntry item : case plannedItemBody item of
   ActionItem step probe marker _ -> [step, probe, marker]
   LetItem marker _ -> [marker]
-  ObservationItem probe observation -> [probe, observation, observation ++ "_unit"]
+  ObservationItem probe -> [probe, probe ++ "_unit"]
 
 parsedNames :: Data source => source -> [String]
 parsedNames = everything (++) (mkQ [] (\name -> [occNameString (rdrNameOcc name)] :: [String]))
@@ -554,11 +554,11 @@ lowerItem operations flags item (L _ statement) continuation =
             local' <- addUnitMarker (plannedItemOrdinal item) marker local
             Right (noLocA (HsLet noAnn local' continuation))
       _ -> Left (UnprovedItemSequence (plannedItemOrdinal item))
-    ObservationItem probe observation -> case statement of
+    ObservationItem probe -> case statement of
       BodyStmt _ rhs _ _ ->
         let checkerCall = mkHsApp (lazyLambda probe
               (mkHsApp (unqualifiedVariable "__tidepoolCellExpression") (variable probe))) (mkLHsPar rhs)
-            unitContinuation = lazyLambda (observation ++ "_unit") continuation
+            unitContinuation = lazyLambda (probe ++ "_unit") continuation
         in Right (segmentBind operations checkerCall unitContinuation)
       _ -> Left (UnprovedItemSequence (plannedItemOrdinal item))
 

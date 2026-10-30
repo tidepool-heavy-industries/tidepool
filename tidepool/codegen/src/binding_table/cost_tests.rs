@@ -126,11 +126,9 @@ fn prepared_declaration_projection_cost_depends_on_delta_not_binding_inventory()
         let removed = table
             .bind_in(target, super::promotion_tests::entry("removed", 1))
             .unwrap();
-        let remaining = table
+        let _remaining = table
             .bind_in(target, super::promotion_tests::entry("remaining", 2))
             .unwrap();
-        table.save_observation(removed, &[], 10);
-        table.save_observation(remaining, &[], 10);
         let changes = table
             .prepare_declaration_binding_changes_in(target, &[removed.var()], &["removed".into()])
             .unwrap();

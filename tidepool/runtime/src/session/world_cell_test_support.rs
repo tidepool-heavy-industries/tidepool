@@ -558,7 +558,7 @@ where
                             &bound[0].name,
                             compiled.code(),
                             &bound[0],
-                            reservation.generation(),
+                            reservation.value_generation().unwrap(),
                             report,
                         )
                     } else {
@@ -566,12 +566,7 @@ where
                             item.kind(),
                             tidepool_toolchain::checked_cell::CheckedItemKind::Expression
                         );
-                        resident.run_observation_with_sites(
-                            compiled.code(),
-                            &bound[0],
-                            reservation.generation(),
-                            report,
-                        )
+                        resident.run_with_sites("expression_discard", compiled.code(), report)
                     }
                 })
                 .unwrap();

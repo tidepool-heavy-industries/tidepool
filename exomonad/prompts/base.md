@@ -227,8 +227,10 @@ its model-facing text with `presentWith`; see the API guide for `Text`, JSON and
 Send raw Haskell, not GHCi commands. `let x = value` retains a pure binding;
 `x <- action` retains an effect result. Consecutive declarations are mutually
 recursive; later items, including declaration groups, can use earlier bindings.
-Bare expressions create no public notebook name. Bind a result explicitly to
-reuse it later, and use `display value` for structured output.
+Bare pure expressions are checked but their results are not evaluated or retained.
+Bare effectful expressions run once and discard their results. Neither displays
+a result automatically. Bind a result explicitly to reuse it later, and use
+`display value` for structured output.
 Successful cells publish declarations, imports, and bindings together; leading
 pragmas are cell-local.
 Annotate ambiguous polymorphism, defaulting, and reusable `Member Effect effects`

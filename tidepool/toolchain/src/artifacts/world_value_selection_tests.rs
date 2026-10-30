@@ -1677,14 +1677,9 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
                                 Request::Declaration { declaration }
                             }
                             Slot::Bind { value } => Request::Bind { value, bindings },
-                            Slot::Expression {
-                                capture,
-                                observation_name,
-                            } => {
-                                assert_eq!(bindings.len(), 1);
-                                let binding = bindings.into_iter().next().unwrap();
-                                assert_eq!(binding.0, observation_name);
-                                Request::Expression { capture, binding }
+                            Slot::Expression => {
+                                assert!(bindings.is_empty());
+                                Request::Expression
                             }
                         }
                     })

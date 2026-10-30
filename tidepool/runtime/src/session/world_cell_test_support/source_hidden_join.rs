@@ -343,7 +343,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
                 "edited",
                 compiled.code(),
                 &edited,
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 report,
             )
         }
@@ -365,7 +365,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
                 "checked",
                 compiled.code(),
                 &bound[0],
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 report,
             )
         },
@@ -388,7 +388,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
                 "replayed",
                 compiled.code(),
                 &bound[0],
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 report,
             )
         }
@@ -409,28 +409,18 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         &expression,
         "makeResult (42 :: Int)",
     );
-    assert!(checked.checked_item(0).unwrap().signatures()[0]
-        .names()
-        .iter()
-        .any(|name| name.module() == original.product().owner().module
-            && name.occurrence() == "HiddenResult"));
+    assert!(checked.checked_item(0).unwrap().signatures().is_empty());
     let turn::TurnResult::Bind {
         bound, compiled, ..
     } = turn::consume_cell_program_item(reservation.clone()).unwrap()
     else {
-        panic!("expected checked expression capture")
+        panic!("expected checked expression")
     };
+    assert!(bound.is_empty());
     let outcome = source_action_with_original(
         &mut resident,
         source.original_source().clone(),
-        |resident, report| {
-            resident.run_observation_with_sites(
-                compiled.code(),
-                &bound[0],
-                reservation.generation(),
-                report,
-            )
-        },
+        |resident, report| resident.run_with_sites("expression_discard", compiled.code(), report),
     )
     .unwrap();
     assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
@@ -455,7 +445,9 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         &source,
         &recipe,
         &answer,
-        "answer (41 :: Int)",
+        &include_str!("../fixtures/guarded-integer-capture.hs")
+            .replace("__EXPRESSION__", "answer (41 :: Int)")
+            .replace("__EXPECTED__", "42"),
     );
     let turn::TurnResult::Bind {
         bound, compiled, ..
@@ -463,22 +455,15 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
     else {
         panic!("expected answer observation")
     };
-    let ResidentOutcome::Completed { result, .. } = source_action_with_original(
+    assert!(bound.is_empty());
+    let ResidentOutcome::Completed { .. } = source_action_with_original(
         &mut resident,
         source.original_source().clone(),
-        |resident, report| {
-            resident.run_observation_with_sites(
-                compiled.code(),
-                &bound[0],
-                reservation.generation(),
-                report,
-            )
-        },
+        |resident, report| resident.run_with_sites("expression_discard", compiled.code(), report),
     )
     .unwrap() else {
         panic!("retained original answer must execute")
     };
-    assert_eq!(result.to_json(), serde_json::json!(42));
     assert!(!original_path.exists());
     assert_eq!(context.semantic_sha256(), published_digest);
     assert!(view.is_current_for(&resident.compile_view_in(public).unwrap()));

@@ -781,14 +781,14 @@ impl InputFixture {
             .expect("receiver setup issued its exact value-interface certificate");
         assert_eq!(
             interface.owner(),
-            tidepool_repr::SessionModule::val(reservation.generation())
+            tidepool_repr::SessionModule::val(reservation.value_generation().unwrap())
         );
         let outcome = source_action(&mut resident, |resident, settlement| {
             resident.run_projected_bind_with_sites(
                 "nativeActivationReceiver",
                 receiver.code(),
                 &bound,
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 settlement,
             )
         })
@@ -1459,7 +1459,7 @@ fn request_receiver_capture_preserves_exact_authority_and_refusal_cleanup() {
             "receiverInstaller",
             compiled.code(),
             &binders,
-            reservation.generation(),
+            reservation.value_generation().unwrap(),
             settlement,
         )
     })
@@ -2188,7 +2188,7 @@ fn publish_fixture_declaration(
                 &bound[0].name,
                 compiled.code(),
                 &bound[0],
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 settlement,
             )
         })
@@ -2246,7 +2246,7 @@ fn original_value_probe(
                 "originalInputProbe",
                 compiled.code(),
                 &bound[0],
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 settlement,
             )
         })
@@ -2329,7 +2329,7 @@ fn refuse_changed_checked_sites(resident: &mut TestSession, fixture: &InputFixtu
             "changedCheckedSiteMap",
             changed,
             &bound[0],
-            reservation.generation(),
+            reservation.value_generation().unwrap(),
             settlement,
         )
     })
@@ -3156,7 +3156,7 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
                     "selectedSiteFixture",
                     compiled.code(),
                     binder,
-                    reservation.generation(),
+                    reservation.value_generation().unwrap(),
                     settlement
                 ))
             .unwrap(),
@@ -3385,7 +3385,7 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
                     "retainedSiteAlias",
                     compiled.code(),
                     binder,
-                    reservation.generation(),
+                    reservation.value_generation().unwrap(),
                     settlement,
                 ))
             .unwrap(),
@@ -5471,7 +5471,7 @@ fn display_owner_preserves_checked_segment_capture_demand_across_value_prefix() 
                         "displayPrefix",
                         producer.code(),
                         binder,
-                        reservation.generation(),
+                        reservation.value_generation().unwrap(),
                         settlement,
                     ))
                 .unwrap(),
@@ -6100,7 +6100,7 @@ fn activation_task_input_preserves_parent_action_row_across_child_facade() {
                 "originalActionResult",
                 compiled.code(),
                 binder,
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 settlement,
             )
         })
@@ -6517,7 +6517,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
                 "privateSourceResult",
                 code.code(),
                 &bound[0],
-                item.generation(),
+                item.value_generation().unwrap(),
                 settlement,
             )
         })
@@ -7339,7 +7339,7 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
             "pendingPrivate",
             compiled.code(),
             &bound[0],
-            reservation.generation(),
+            reservation.value_generation().unwrap(),
             settlement,
         )
     })
@@ -7796,7 +7796,7 @@ fn active_world_item_freeze_refusal_preserves_completion_and_publication() {
             "pendingPrivate",
             compiled.code(),
             &bound[0],
-            reservation.generation(),
+            reservation.value_generation().unwrap(),
             settlement,
         )
     })
@@ -7894,7 +7894,7 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
                     &binder.name,
                     compiled.code(),
                     binder,
-                    reservation.generation(),
+                    reservation.value_generation().unwrap(),
                     settlement,
                 )
             })
@@ -7974,14 +7974,14 @@ fn checked_binding_survives_export_and_executes_in_later_cell() {
         .unwrap();
     assert_eq!(
         interface.owner(),
-        tidepool_repr::SessionModule::val(reservation.generation())
+        tidepool_repr::SessionModule::val(reservation.value_generation().unwrap())
     );
     let outcome = source_action(&mut resident, |resident, settlement| {
         resident.run_bind_with_sites(
             "held",
             compiled.code(),
             binder,
-            reservation.generation(),
+            reservation.value_generation().unwrap(),
             settlement,
         )
     })
@@ -8720,7 +8720,7 @@ pub(in crate::session) fn run_checked_native_source_selection() {
                 &binder.name,
                 compiled.code(),
                 binder,
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 settlement,
             )
         })
@@ -8863,7 +8863,7 @@ fn prior_source_home_contracts_execute_first_demands_and_published_originals() {
                 &binder.name,
                 compiled.code(),
                 binder,
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 settlement,
             )
         })
@@ -8904,7 +8904,7 @@ fn prior_source_home_contracts_execute_first_demands_and_published_originals() {
                 &binder.name,
                 compiled.code(),
                 binder,
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 settlement,
             )
         })
@@ -8986,7 +8986,7 @@ fn frozen_world_retry_keeps_completed_effect_and_original_binding() {
                     &bound[0].name,
                     compiled.code(),
                     &bound[0],
-                    item.generation(),
+                    item.value_generation().unwrap(),
                     settlement,
                 )
             })
@@ -9043,7 +9043,7 @@ fn frozen_world_retry_keeps_completed_effect_and_original_binding() {
             &bound_b[0].name,
             compiled_b.code(),
             &bound_b[0],
-            item_b.generation(),
+            item_b.value_generation().unwrap(),
             settlement,
         )
     })
@@ -9516,7 +9516,18 @@ mod admission_pair_tests {
             );
             let id = entry.id;
             resident.state.bind_in(sibling.scope(), entry).unwrap();
-            resident.state.save_observation(id, &[]);
+            let mut alias = resident.state.bindings().get(id).unwrap().clone();
+            alias.id = tidepool_repr::SessionVarId::from_extract(19500 + ordinal);
+            alias.name = tidepool_repr::BindingName("unrelatedAlias".into());
+            alias.module = tidepool_repr::SessionModule::val(Generation(19500 + ordinal));
+            alias.value.identity.module = alias.module.module_name();
+            alias.value.identity.occurrence = alias.name.0.clone();
+            tidepool_testing::with_settlement(|settlement| {
+                resident
+                    .state
+                    .publish_alias_in(sibling.scope(), alias, id, settlement)
+            })
+            .unwrap();
             assert_eq!(
                 resident.public_visibility_snapshot_in(private).unwrap(),
                 visibility
@@ -9747,114 +9758,6 @@ mod admission_pair_tests {
             before,
             "refuse before reserving values"
         );
-    }
-
-    #[test]
-    fn captured_private_association_refuses_changed_observation_edges_before_effects() {
-        for cut in 0..3 {
-            let (mut resident, recipe, _root) = fixture();
-            let execution = begin_fixture_execution(&mut resident);
-            let private = execution.private_scope();
-            let source = resident.public_source.clone();
-            super::super::world_cell_test_support::execute_fixture_cell_for(
-                &mut resident.resident,
-                &source,
-                &recipe,
-                &execution,
-                "pure (1 :: Int)\npure (2 :: Int)\npure (3 :: Int)",
-            );
-            let ids = resident
-                .state
-                .bindings()
-                .iter_live()
-                .filter(|entry| entry.scope == private)
-                .map(|entry| entry.id)
-                .collect::<Vec<_>>();
-            assert_eq!(ids.len(), 3);
-            let preparation = source_action(&mut resident, |resident, _| {
-                resident.prepare_private_execution(execution.clone(), None)
-            })
-            .unwrap();
-            let (snapshot, operand) = preparation.into_parts();
-            assert!(operand.is_none());
-            let plan = parse_fixture_cell(
-                &mut resident,
-                snapshot.world(),
-                fixture_cell_recipe(&recipe, "answer <- pure (42 :: Int)", &SourceImports::new()),
-            );
-            let change_edge = |resident: &mut TestSession| {
-                let before = resident
-                    .state
-                    .bindings()
-                    .scope_snapshot(resident.state.scope_tree(), private)
-                    .unwrap();
-                let values = resident
-                    .state
-                    .compile_view_in(private)
-                    .unwrap()
-                    .reachable_values()
-                    .to_vec();
-                resident
-                    .state
-                    .save_observation(ids[0], &[tidepool_repr::VarId(ids[1].raw())]);
-                assert_ne!(
-                    resident
-                        .state
-                        .bindings()
-                        .scope_snapshot(resident.state.scope_tree(), private)
-                        .unwrap(),
-                    before
-                );
-                assert_eq!(
-                    resident
-                        .state
-                        .compile_view_in(private)
-                        .unwrap()
-                        .reachable_values(),
-                    values
-                );
-            };
-            if cut == 0 {
-                change_edge(&mut resident);
-            }
-            let generation = resident.state.val_gen();
-            let admission = source_action(&mut resident, |resident, _| {
-                resident.admit_world_planned_cell_with_snapshot(
-                    execution.clone(),
-                    snapshot,
-                    plan,
-                    None,
-                )
-            });
-            if cut == 0 {
-                assert!(matches!(
-                    admission,
-                    Err(SessionError::StaleStagedDeclaration)
-                ));
-                assert_eq!(resident.state.val_gen(), generation);
-                continue;
-            }
-            let admission = admission.unwrap();
-            let (checked, program) = compile_admission(&resident, admission);
-            if cut == 1 {
-                change_edge(&mut resident);
-            }
-            let prefix = resident.begin_cell_program(program);
-            if cut == 1 {
-                assert!(matches!(prefix, Err(SessionError::StaleStagedDeclaration)));
-                continue;
-            }
-            let prefix = prefix.unwrap().unwrap();
-            change_edge(&mut resident);
-            assert!(matches!(
-                source_action(&mut resident, |resident, _| {
-                    resident.admit_checked_item(prefix.clone(), checked.checked_item(0).unwrap())
-                }),
-                Err(SessionError::StaleStagedDeclaration)
-            ));
-            assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 0);
-            assert!(resident.state.resolve_in(private, "answer").is_none());
-        }
     }
 }
 

@@ -11,6 +11,7 @@ readme = "../../README.md"
 
 [dependencies]
 anyhow.workspace = true
+uuid.workspace = true
 imbl.workspace = true
 cid.workspace = true
 fvm_ipld_hamt.workspace = true

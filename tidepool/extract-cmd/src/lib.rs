@@ -67,7 +67,7 @@ use exec_check::is_readable_executable_file;
 pub use request::{
     CompileWorkload, EnsureExactInputsOutcome, ExactInputsAcquisition, ExactInputsRejection,
     ExactInputsRequest, ExtractRequest, InspectionNamespace, InspectionScope, PlannedCellSlot,
-    PlannedCellSlotRef, ProtocolError, StructuredInspection, SymbolIdentity, WorldAcquisitionMiss,
+    ProtocolError, StructuredInspection, SymbolIdentity, WorldAcquisitionMiss,
     WorldCellOperandRequest, WorldCellPlanRequest, WorldCellPrepareRequest, WorldCellRecipe,
     WorldNonRetentionReason, WorldQueryQuestion, WorldQueryRequest, WorldRealizationRef,
     WorldResidency,

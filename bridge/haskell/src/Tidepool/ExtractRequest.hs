@@ -149,7 +149,7 @@ data WorldCellPlanRequest = WorldCellPlanRequest
   } deriving (Eq, Show)
 
 data PlannedCellSlot = PlannedPrologue Word64 | PlannedDeclaration Word64
-  | PlannedBind Word64 | PlannedExpression Word64 String
+  | PlannedBind Word64 | PlannedExpression
   deriving (Eq, Show)
 
 data WorldCellPrepareRequest = WorldCellPrepareRequest
@@ -201,21 +201,17 @@ validWorldCellPrepareRequest request = validWorldIdentity (worldCellPrepareIdent
   && length slots <= 10000
   && map fst slots == take (length slots) [0..]
   && all validSlot (map snd slots)
-  && Set.size (Set.fromList (map (owner . snd) slots)) == length slots
+  && Set.size (Set.fromList owners) == length owners
   && all validWorldCellPath [worldCellPrepareDirectory request,worldCellPrepareOutput request]
   where
     slots = worldCellPrepareSlots request
-    generation slot = case slot of
-      PlannedPrologue value -> value; PlannedDeclaration value -> value
-      PlannedBind value -> value; PlannedExpression value _ -> value
-    owner slot = (case slot of
-      PlannedPrologue _ -> PlannedLibrary
-      PlannedDeclaration _ -> PlannedLibrary
-      PlannedBind _ -> PlannedValue
-      PlannedExpression _ _ -> PlannedValue, generation slot)
-    validSlot slot = generation slot > 0 && case slot of
-      PlannedExpression _ observation -> validReference observation && utf8Within 65536 observation
-      _ -> True
+    owners = concatMap (owner . snd) slots
+    owner slot = case slot of
+      PlannedPrologue value -> [(PlannedLibrary,value)]
+      PlannedDeclaration value -> [(PlannedLibrary,value)]
+      PlannedBind value -> [(PlannedValue,value)]
+      PlannedExpression -> []
+    validSlot = all ((> 0) . snd) . owner
 
 validWorldQueryRequest :: WorldQueryRequest -> Bool
 validWorldQueryRequest request = validWorldIdentity (worldQueryIdentity request)
@@ -915,7 +911,7 @@ workerRequestFlag = "--worker-request-v" ++ show workerRequestVersion
 
 -- The launcher flag and byte framing describe the same grammar version.
 workerRequestVersion :: Int
-workerRequestVersion = 29
+workerRequestVersion = 30
 
 workerRequestMagic :: BS.ByteString
 workerRequestMagic = TE.encodeUtf8 (T.pack ("TPREQ" ++ replicate (3 - length version) '0' ++ version))
@@ -1105,7 +1101,7 @@ encodeWorldCellSlot (ordinal,slot) = putU64 ordinal <> case slot of
   PlannedPrologue generation -> BS.singleton 0 <> putU64 generation
   PlannedDeclaration generation -> BS.singleton 1 <> putU64 generation
   PlannedBind generation -> BS.singleton 2 <> putU64 generation
-  PlannedExpression generation observation -> BS.singleton 3 <> putU64 generation <> textFrame observation
+  PlannedExpression -> BS.singleton 3
 
 encodeWorldQueryQuestion :: WorldQueryQuestion -> BS.ByteString
 encodeWorldQueryQuestion question = case question of
@@ -1309,7 +1305,7 @@ pField bytes = do
       if BS.length d < 32 then Left "worker request: truncated cell admission" else pure ()
       let (admission,e) = BS.splitAt 32 d
       (definingScope,afterScope) <- pWord64 e
-      (slots,f) <- pCellList 10000 17 pWorldCellSlot afterScope
+      (slots,f) <- pCellList 10000 9 pWorldCellSlot afterScope
       (directory,g) <- pCellText 65536 f
       (output,h) <- pCellText 65536 g
       let request = WorldCellPrepareRequest root reference recipe operand plan admission definingScope slots directory output
@@ -1358,15 +1354,16 @@ pWorldCellSlot :: Parser (Word64,PlannedCellSlot)
 pWorldCellSlot bytes = do
   (ordinal,a) <- pWord64 bytes
   (tag,b) <- pWord8 a
-  (generation,c) <- pWord64 b
   case tag of
-    0 -> Right ((ordinal,PlannedPrologue generation),c)
-    1 -> Right ((ordinal,PlannedDeclaration generation),c)
-    2 -> Right ((ordinal,PlannedBind generation),c)
-    3 -> do
-      (observation,d) <- pCellText 65536 c
-      Right ((ordinal,PlannedExpression generation observation),d)
+    0 -> numbered ordinal PlannedPrologue b
+    1 -> numbered ordinal PlannedDeclaration b
+    2 -> numbered ordinal PlannedBind b
+    3 -> Right ((ordinal,PlannedExpression),b)
     _ -> Left "worker request: invalid cell reservation tag"
+  where
+    numbered ordinal constructor input = do
+      (generation,rest) <- pWord64 input
+      Right ((ordinal,constructor generation),rest)
 
 mapParser :: (a -> b) -> Parser a -> Parser b
 mapParser f parser bytes = do

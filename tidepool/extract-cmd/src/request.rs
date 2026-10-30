@@ -3,8 +3,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) const WORKER_REQUEST_FLAG: &str = "--worker-request-v29";
-const MAGIC: &[u8; 8] = b"TPREQ029";
+pub(crate) const WORKER_REQUEST_FLAG: &str = "--worker-request-v30";
+const MAGIC: &[u8; 8] = b"TPREQ030";
 
 /// A probe flag deliberately outside the versioned request grammar above: it
 /// asks a worker binary to print the request flag it was built against and
@@ -408,24 +408,21 @@ impl WorldCellPlanRequest {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlannedCellSlot {
     Prologue(u64),
     Declaration(u64),
     Bind(u64),
-    Expression {
-        generation: u64,
-        observation: String,
-    },
+    Expression,
 }
 
 impl PlannedCellSlot {
-    fn generation(&self) -> u64 {
+    fn generation(&self) -> Option<u64> {
         match self {
-            Self::Prologue(generation)
-            | Self::Declaration(generation)
-            | Self::Bind(generation)
-            | Self::Expression { generation, .. } => *generation,
+            Self::Prologue(generation) | Self::Declaration(generation) | Self::Bind(generation) => {
+                Some(*generation)
+            }
+            Self::Expression => None,
         }
     }
 }
@@ -444,35 +441,6 @@ pub struct WorldCellPrepareRequest {
     pub output: PathBuf,
 }
 
-/// Borrowed reservation fields used before an operation copies observation names.
-#[derive(Clone, Copy)]
-pub enum PlannedCellSlotRef<'a> {
-    Prologue(u64),
-    Declaration(u64),
-    Bind(u64),
-    Expression {
-        generation: u64,
-        observation: &'a str,
-    },
-}
-
-impl PlannedCellSlot {
-    fn borrowed(&self) -> PlannedCellSlotRef<'_> {
-        match self {
-            Self::Prologue(generation) => PlannedCellSlotRef::Prologue(*generation),
-            Self::Declaration(generation) => PlannedCellSlotRef::Declaration(*generation),
-            Self::Bind(generation) => PlannedCellSlotRef::Bind(*generation),
-            Self::Expression {
-                generation,
-                observation,
-            } => PlannedCellSlotRef::Expression {
-                generation: *generation,
-                observation,
-            },
-        }
-    }
-}
-
 impl WorldCellPrepareRequest {
     fn valid(&self) -> bool {
         self.validate_transport().is_ok()
@@ -485,23 +453,21 @@ impl WorldCellPrepareRequest {
             &self.recipe,
             self.operand.as_ref(),
             &self.plan,
-            self.slots
-                .iter()
-                .map(|(ordinal, slot)| (*ordinal, slot.borrowed())),
+            self.slots.iter().map(|(ordinal, slot)| (*ordinal, *slot)),
             &self.directory,
             &self.output,
         )
     }
 
-    /// Bound the complete existing frame before copying caller-owned names.
+    /// Bound the complete request frame before copying caller-owned source.
     /// Only the bounded generation sets allocate; source and receipt are borrowed.
-    pub fn validate_borrowed<'a>(
+    pub fn validate_borrowed(
         world: &str,
         realization: Option<&WorldRealizationRef>,
         recipe: &WorldCellRecipe,
         operand: Option<&WorldCellOperandRequest>,
         plan: &[u8],
-        slots: impl IntoIterator<Item = (u64, PlannedCellSlotRef<'a>)>,
+        slots: impl IntoIterator<Item = (u64, PlannedCellSlot)>,
         directory: &Path,
         output: &Path,
     ) -> Result<(), ProtocolError> {
@@ -522,26 +488,19 @@ impl WorldCellPrepareRequest {
             if index >= 10000 || ordinal != index as u64 {
                 return Err(ProtocolError::InvalidWorldCell);
             }
-            let (generation, unique, extra) = match slot {
-                PlannedCellSlotRef::Prologue(generation)
-                | PlannedCellSlotRef::Declaration(generation) => {
-                    (generation, declarations.insert(generation), 0)
+            slot_bytes += 9;
+            let (generation, unique) = match slot {
+                PlannedCellSlot::Prologue(generation)
+                | PlannedCellSlot::Declaration(generation) => {
+                    (generation, declarations.insert(generation))
                 }
-                PlannedCellSlotRef::Bind(generation) => (generation, values.insert(generation), 0),
-                PlannedCellSlotRef::Expression {
-                    generation,
-                    observation,
-                } => {
-                    if !valid_reference(observation) || observation.len() > 65536 {
-                        return Err(ProtocolError::InvalidWorldCell);
-                    }
-                    (generation, values.insert(generation), 4 + observation.len())
-                }
+                PlannedCellSlot::Bind(generation) => (generation, values.insert(generation)),
+                PlannedCellSlot::Expression => continue,
             };
             if generation == 0 || !unique {
                 return Err(ProtocolError::InvalidWorldCell);
             }
-            slot_bytes += 17 + extra;
+            slot_bytes += 8;
         }
         check_world_cell_bytes(
             21 + 1
@@ -1299,7 +1258,7 @@ impl ExtractRequest {
                     let plan = decoder.cell_frame(8 << 20)?.to_vec();
                     let admission = decoder.fixed()?;
                     let defining_scope = decoder.u64()?;
-                    let count = decoder.count(17)?;
+                    let count = decoder.count(9)?;
                     if count > 10000 {
                         return Err(ProtocolError::InvalidWorldCell);
                     }
@@ -1307,15 +1266,11 @@ impl ExtractRequest {
                     for _ in 0..count {
                         let ordinal = decoder.u64()?;
                         let tag = decoder.byte()?;
-                        let generation = decoder.u64()?;
                         let slot = match tag {
-                            0 => PlannedCellSlot::Prologue(generation),
-                            1 => PlannedCellSlot::Declaration(generation),
-                            2 => PlannedCellSlot::Bind(generation),
-                            3 => PlannedCellSlot::Expression {
-                                generation,
-                                observation: decoder.cell_string(65536)?,
-                            },
+                            0 => PlannedCellSlot::Prologue(decoder.u64()?),
+                            1 => PlannedCellSlot::Declaration(decoder.u64()?),
+                            2 => PlannedCellSlot::Bind(decoder.u64()?),
+                            3 => PlannedCellSlot::Expression,
                             _ => return Err(ProtocolError::InvalidWorldCell),
                         };
                         slots.push((ordinal, slot));
@@ -2271,11 +2226,10 @@ fn encode_field(out: &mut Vec<u8>, field: &Field) {
                     PlannedCellSlot::Prologue(_) => 0,
                     PlannedCellSlot::Declaration(_) => 1,
                     PlannedCellSlot::Bind(_) => 2,
-                    PlannedCellSlot::Expression { .. } => 3,
+                    PlannedCellSlot::Expression => 3,
                 });
-                out.extend_from_slice(&slot.generation().to_le_bytes());
-                if let PlannedCellSlot::Expression { observation, .. } = slot {
-                    push_frame(out, OsStr::new(observation));
+                if let Some(generation) = slot.generation() {
+                    out.extend_from_slice(&generation.to_le_bytes());
                 }
             }
             push_frame(out, request.directory.as_os_str());
@@ -3393,7 +3347,7 @@ mod tests {
         };
         let mut request = ExtractRequest::default();
         request.world_query(query.clone());
-        let bytes = unhex("5450524551303239000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e").unwrap();
+        let bytes = unhex("5450524551303330000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e").unwrap();
         assert_eq!(request.encode(), bytes);
         let WorldQueryQuestion::PublicInfo(public) = &query.question else {
             panic!("public fixture")
@@ -3503,21 +3457,15 @@ mod tests {
             defining_scope: 19,
             slots: vec![
                 (0, PlannedCellSlot::Bind(7)),
-                (
-                    1,
-                    PlannedCellSlot::Expression {
-                        generation: 8,
-                        observation: "it".into(),
-                    },
-                ),
+                (1, PlannedCellSlot::Expression),
             ],
             directory: "operation".into(),
             output: "prepared.cbor".into(),
         };
         assert!(Arc::ptr_eq(&plan.recipe, &prepare.recipe));
         assert!(Arc::ptr_eq(&plan.recipe, &plan.clone().recipe));
-        let plan_bytes = unhex("5450524551303239000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72").unwrap();
-        let prepare_bytes = unhex("5450524551303239000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d72656365697074626262626262626262626262626262626262626262626262626262626262626213000000000000000200000000000000000000000207000000000000000100000000000000030800000000000000020000006974090000006f7065726174696f6e0d00000070726570617265642e63626f72").unwrap();
+        let plan_bytes = unhex("5450524551303330000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72").unwrap();
+        let prepare_bytes = unhex("5450524551303330000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621300000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72").unwrap();
         let mut plan_request = ExtractRequest::default();
         plan_request.world_cell_plan(plan.clone()).unwrap();
         let mut prepare_request = ExtractRequest::default();
@@ -3642,15 +3590,9 @@ mod tests {
             overlapping.validate_transport(),
             Err(ProtocolError::InvalidWorldCell)
         );
-        overlapping.slots[0].1 = PlannedCellSlot::Expression {
-            generation: 1,
-            observation: "it".into(),
-        };
+        overlapping.slots[0].1 = PlannedCellSlot::Expression;
         overlapping.slots[1].1 = PlannedCellSlot::Bind(1);
-        assert_eq!(
-            overlapping.validate_transport(),
-            Err(ProtocolError::InvalidWorldCell)
-        );
+        assert_eq!(overlapping.validate_transport(), Ok(()));
 
         let mut empty = prepare;
         empty.slots.clear();
@@ -3673,7 +3615,7 @@ mod tests {
     }
 
     #[test]
-    fn world_prepare_bounds_borrowed_names_before_owned_slot_copies() {
+    fn world_prepare_bounds_generation_free_slots_and_source_before_copying() {
         let recipe = WorldCellRecipe {
             source: "pure ()".into(),
             template: "{{CELL_BODY}}".into(),
@@ -3699,56 +3641,50 @@ mod tests {
                     &recipe,
                     None,
                     b"plan",
-                    std::iter::empty::<(u64, PlannedCellSlotRef<'_>)>(),
+                    std::iter::empty::<(u64, PlannedCellSlot)>(),
                     Path::new("operation"),
                     Path::new("prepared.cbor"),
                 ),
                 Ok(())
             );
         }
-        let oversized = "x".repeat(65537);
-        assert_eq!(
-            WorldCellPrepareRequest::validate_borrowed(
-                &world,
-                Some(&realization),
-                &recipe,
-                None,
-                b"plan",
-                [(
-                    0,
-                    PlannedCellSlotRef::Expression {
-                        generation: 1,
-                        observation: &oversized
-                    }
-                )],
-                Path::new("operation"),
-                Path::new("prepared.cbor"),
-            ),
-            Err(ProtocolError::InvalidWorldCell)
-        );
-        let within_field_limit = "x".repeat(65536);
-        let aggregate = (0..200).map(|index| {
+        for (slots, expected) in [
             (
-                index,
-                PlannedCellSlotRef::Expression {
-                    generation: index + 1,
-                    observation: within_field_limit.as_str(),
-                },
-            )
-        });
-        assert!(matches!(
-            WorldCellPrepareRequest::validate_borrowed(
-                &world,
-                Some(&realization),
-                &recipe,
-                None,
-                b"plan",
-                aggregate,
-                Path::new("operation"),
-                Path::new("prepared.cbor"),
+                vec![
+                    (0, PlannedCellSlot::Expression),
+                    (1, PlannedCellSlot::Expression),
+                ],
+                Ok(()),
             ),
-            Err(ProtocolError::RequestBudgetExceeded { .. })
-        ));
+            (
+                vec![(1, PlannedCellSlot::Expression)],
+                Err(ProtocolError::InvalidWorldCell),
+            ),
+            (
+                vec![(0, PlannedCellSlot::Bind(0))],
+                Err(ProtocolError::InvalidWorldCell),
+            ),
+            (
+                (0..10001)
+                    .map(|index| (index, PlannedCellSlot::Expression))
+                    .collect(),
+                Err(ProtocolError::InvalidWorldCell),
+            ),
+        ] {
+            assert_eq!(
+                WorldCellPrepareRequest::validate_borrowed(
+                    &world,
+                    Some(&realization),
+                    &recipe,
+                    None,
+                    b"plan",
+                    slots,
+                    Path::new("operation"),
+                    Path::new("prepared.cbor")
+                ),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -3819,7 +3755,7 @@ mod tests {
         };
         let request = make(resident.clone());
         // Independent fixed bytes also checked by the maintained Haskell codec case.
-        let bytes = unhex("5450524551303239000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37").unwrap();
+        let bytes = unhex("5450524551303330000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37").unwrap();
         assert_eq!(request.encode(), bytes);
         assert_eq!(
             ExtractRequest::decode(&bytes).unwrap().mode(),

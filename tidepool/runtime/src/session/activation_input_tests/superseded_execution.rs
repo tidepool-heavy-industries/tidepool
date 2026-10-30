@@ -142,7 +142,7 @@ fn retired_source_discards_completed_value_without_publishing() {
             "discardedValue",
             compiled.code(),
             &bound[0],
-            item.generation(),
+            item.value_generation().unwrap(),
             settlement,
         )
     })
@@ -559,7 +559,7 @@ fn retired_source_discards_failed_and_cancelled_suffixes_without_losing_prior_wr
                 "prior",
                 compiled.code(),
                 &bound[0],
-                item.generation(),
+                item.value_generation().unwrap(),
                 settlement,
             )
         })
@@ -574,7 +574,7 @@ fn retired_source_discards_failed_and_cancelled_suffixes_without_losing_prior_wr
                         "suffix",
                         compiled.code(),
                         &bound[0],
-                        item.generation(),
+                        item.value_generation().unwrap(),
                         settlement,
                     )
                 },
@@ -670,15 +670,12 @@ fn run_return_item(
         }
         TurnResult::Bind {
             bound, compiled, ..
-        } if admission.observation_name().is_some() => {
+        } if admission.item().kind()
+            == tidepool_toolchain::checked_cell::CheckedItemKind::Expression =>
+        {
             assert_eq!(bound.len(), 1);
             assert_eq!(bound[0].tier, ValueTier::RetainOpaque);
-            resident.run_observation_with_sites(
-                compiled.code(),
-                &bound[0],
-                admission.generation(),
-                settlement,
-            )
+            resident.run_with_sites("expression_discard", compiled.code(), settlement)
         }
         TurnResult::Bind {
             bound, compiled, ..
@@ -686,7 +683,7 @@ fn run_return_item(
             "retiredReturn",
             compiled.code(),
             &bound[0],
-            admission.generation(),
+            admission.value_generation().unwrap(),
             settlement,
         ),
         TurnResult::Bind {
@@ -695,7 +692,7 @@ fn run_return_item(
             "retiredReturn",
             compiled.code(),
             bound,
-            admission.generation(),
+            admission.value_generation().unwrap(),
             settlement,
         ),
         TurnResult::Decl(_) => panic!("return fixture must execute"),
@@ -1839,7 +1836,7 @@ fn stale_green_requester_cannot_capture_a_later_parked_root() {
             "later",
             compiled.code(),
             &bound[0],
-            admission.generation(),
+            admission.value_generation().unwrap(),
             settlement,
         )
     })

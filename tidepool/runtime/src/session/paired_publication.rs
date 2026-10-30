@@ -690,11 +690,7 @@ impl PersistentSession {
                         if !proof.matches(entry) {
                             return Err(super::SessionTransitionReason::PreparedValueChanged.into());
                         }
-                        if proof.proof.publication_role()
-                            == super::admission::PrivateValuePublicationRole::PublicBinding
-                        {
-                            writes.push(*id);
-                        }
+                        writes.push(*id);
                     }
                 }
                 (writes, super::BindingPublicationPolicy::ExactPromotion)

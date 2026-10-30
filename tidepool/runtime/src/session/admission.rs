@@ -542,30 +542,11 @@ pub(super) enum CertifiedPrivateValueProof {
     HostInterface(Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PrivateValuePublicationRole {
-    PublicBinding,
-    InternalExpressionCapture,
-}
-
 impl CertifiedPrivateValueProof {
-    pub(super) fn publication_role(&self) -> PrivateValuePublicationRole {
+    fn generation(&self) -> Result<u64, SessionError> {
         match self {
-            Self::Execution(proof)
-                if proof.item().kind()
-                    == tidepool_toolchain::checked_cell::CheckedItemKind::Expression =>
-            {
-                PrivateValuePublicationRole::InternalExpressionCapture
-            }
-            Self::Execution(_) | Self::HostInterface(_) => {
-                PrivateValuePublicationRole::PublicBinding
-            }
-        }
-    }
-    fn generation(&self) -> u64 {
-        match self {
-            Self::Execution(proof) => proof.generation(),
-            Self::HostInterface(proof) => proof.generation(),
+            Self::Execution(proof) => proof.value_generation().map_err(SessionError::from),
+            Self::HostInterface(proof) => Ok(proof.generation()),
         }
     }
     fn same_original(&self, other: &Self) -> bool {
@@ -1287,11 +1268,12 @@ impl PendingHostValueWrite {
         binder: &super::BoundBinder,
         proof: CertifiedPrivateValueProof,
     ) -> Result<Self, SessionError> {
+        let generation = proof.generation()?;
         let id = tidepool_repr::SessionVarId::from_extract(binder.var_id);
         let entry = session
             .resolve_in(scope, &binder.name)
             .filter(|entry| {
-                entry.id == id && entry.scope == scope && entry.module.gen.0 == proof.generation()
+                entry.id == id && entry.scope == scope && entry.module.gen.0 == generation
             })
             .ok_or(SessionError::StaleStagedDeclaration)?;
         Ok(Self {
@@ -3025,8 +3007,7 @@ impl Drop for RuntimeCheckedPrefix {
 struct CheckedItemReservation {
     snapshot: Arc<RuntimeCheckedPrefixSnapshot>,
     item: tidepool_toolchain::checked_cell::ExactCheckedItem,
-    generation: Generation,
-    observation_name: Option<String>,
+    placement: tidepool_toolchain::checked_cell::CheckedPlannedCellSlot,
     digest: [u8; 32],
 }
 
@@ -3097,11 +3078,17 @@ impl RuntimeCheckedItemAdmission {
     pub fn item(&self) -> &tidepool_toolchain::checked_cell::ExactCheckedItem {
         &self.ticket.item
     }
-    pub fn generation(&self) -> Generation {
-        self.ticket.generation
+    pub fn placement(&self) -> &tidepool_toolchain::checked_cell::CheckedPlannedCellSlot {
+        &self.ticket.placement
     }
-    pub fn observation_name(&self) -> Option<&str> {
-        self.ticket.observation_name.as_deref()
+    pub fn generation(&self) -> Option<Generation> {
+        self.placement().generation().map(Generation)
+    }
+    pub fn value_generation(&self) -> Result<Generation, SessionError> {
+        self.placement()
+            .value_generation()
+            .map(Generation)
+            .map_err(SessionError::from)
     }
     pub fn digest(&self) -> [u8; 32] {
         self.ticket.digest
@@ -3302,8 +3289,7 @@ impl RuntimeCheckedPrefix {
         } else if state.running().is_some() {
             Some(super::SessionTransitionReason::WrongPhase)
         } else if state.reservation().is_none_or(|reservation| {
-            reservation.item != *execution.item()
-                || reservation.generation.0 != execution.generation()
+            reservation.item != *execution.item() || reservation.placement != *execution.placement()
         }) {
             Some(super::SessionTransitionReason::WrongPhase)
         } else if {
@@ -4163,14 +4149,9 @@ impl CheckedTurnCompletion {
             if *admission_digest != self.prefix.admission.digest() {
                 return Err(SessionError::StaleStagedDeclaration);
             }
-            // The checked issuer reserves expression captures for observation.
-            // They own roots but introduce no authored binding publication.
-            let observation = self.running.execution.item().kind()
-                == tidepool_toolchain::checked_cell::CheckedItemKind::Expression;
             let bindings = captured
                 .values()
                 .iter()
-                .filter(|_| !observation)
                 .map(|value| DiscardedPrivateBinding {
                     id: value.id(),
                     name: value.name().to_owned(),
@@ -4929,7 +4910,7 @@ impl PersistentSession {
             || state.running().is_some()
             || state.reservation().is_none_or(|reservation| {
                 reservation.item != *execution.item()
-                    || reservation.generation.0 != execution.generation()
+                    || reservation.placement != *execution.placement()
                     || reservation.digest != admission.digest()
             })
             || prefix.program.items().len() != 1
@@ -5044,42 +5025,34 @@ impl PersistentSession {
             .get(item.index())
             .ok_or(SessionError::StaleStagedDeclaration)?
             .slot();
-        let (generation, observation_name) = match (slot, item.kind()) {
-            (
-                Slot::Prologue { declaration } | Slot::Declaration { declaration },
-                CheckedKind::Declaration,
-            ) => (Generation(declaration), None),
-            (Slot::Bind { value }, CheckedKind::Bind) => (Generation(value), None),
-            (
-                Slot::Expression {
-                    capture,
-                    observation_name,
-                },
-                CheckedKind::Expression,
-            ) => (Generation(capture), Some(observation_name)),
+        match (&slot, item.kind()) {
+            (Slot::Prologue { .. } | Slot::Declaration { .. }, CheckedKind::Declaration)
+            | (Slot::Bind { .. }, CheckedKind::Bind)
+            | (Slot::Expression, CheckedKind::Expression) => {}
             _ => return Err(SessionError::StaleStagedDeclaration),
         };
         let mut digest = blake3::Hasher::new();
-        digest.update(b"TidepoolRuntimeCheckedItem1");
+        digest.update(b"TidepoolRuntimeCheckedItem2");
         digest.update(&snapshot.digest());
         digest.update(&(item.index() as u64).to_le_bytes());
-        digest.update(&generation.0.to_le_bytes());
-        match &observation_name {
-            Some(name) => {
-                digest.update(b"observation");
-                digest.update(&(name.len() as u64).to_le_bytes());
-                digest.update(name.as_bytes());
+        match &slot {
+            Slot::Prologue { declaration } | Slot::Declaration { declaration } => {
+                digest.update(b"declaration");
+                digest.update(&declaration.to_le_bytes());
             }
-            None => {
-                digest.update(b"no-observation");
+            Slot::Bind { value } => {
+                digest.update(b"binding");
+                digest.update(&value.to_le_bytes());
+            }
+            Slot::Expression => {
+                digest.update(b"expression");
             }
         }
         let digest = *digest.finalize().as_bytes();
         let reservation = Arc::new(CheckedItemReservation {
             snapshot,
             item,
-            generation,
-            observation_name,
+            placement: slot,
             digest,
         });
         let prepared = Arc::new(RuntimeCheckedItemAdmission {
@@ -5149,7 +5122,7 @@ impl PersistentSession {
                 || !Arc::ptr_eq(state.snapshot(), admission.snapshot())
                 || state.running().is_some()
                 || state.reservation().is_none_or(|reserved| {
-                    reserved.item != *item || reserved.generation != admission.generation()
+                    reserved.item != *item || reserved.placement != *admission.placement()
                 })
                 || !state
                     .snapshot()
@@ -6389,9 +6362,6 @@ impl PersistentSession {
             let completed = execution.completed_values.lock();
             let mut bindings = completed
                 .iter()
-                .filter(|(_, value)| {
-                    value.proof.publication_role() == PrivateValuePublicationRole::PublicBinding
-                })
                 .map(|(id, value)| DiscardedPrivateBinding {
                     id: *id,
                     name: value.name.clone(),
@@ -7345,23 +7315,19 @@ impl PersistentSession {
         {
             return Err(SessionError::StaleStagedDeclaration);
         }
-        // The held compiler issues fresh expression names. Check that witness
-        // before reserving generations; runtime never scans historical names.
-        for item in plan.items() {
-            if item.kind() == Kind::Expression
-                && plan.expression_observation_name(item.index()).is_none()
-            {
-                return Err(SessionError::StaleStagedDeclaration);
-            }
-        }
         let store = self.held_admission_store()?;
         let declaration_count = plan
             .items()
             .iter()
             .filter(|item| matches!(item.kind(), Kind::Prologue | Kind::Declaration))
             .count();
-        let native_count = u64::try_from(plan.items().len() - declaration_count)
-            .map_err(|_| SessionError::StaleStagedDeclaration)?;
+        let native_count = u64::try_from(
+            plan.items()
+                .iter()
+                .filter(|item| item.kind() == Kind::Bind)
+                .count(),
+        )
+        .map_err(|_| SessionError::StaleStagedDeclaration)?;
         let last_value = super::generation_lease::requested_end(self.val_gen(), native_count)?;
         super::generation_lease::requested_end(last_value, 1)?;
         let declaration_count_u64 =
@@ -7431,34 +7397,14 @@ impl PersistentSession {
                     }
                     Request::Bind { value, bindings }
                 }
-                Kind::Expression => {
-                    let capture = next_value;
-                    next_value += 1;
-                    let observation_name = plan
-                        .expression_observation_name(item.index())
-                        .ok_or(SessionError::StaleStagedDeclaration)?
-                        .to_owned();
-                    let module =
-                        tidepool_repr::SessionModule::val(Generation(capture)).module_name();
-                    let id = tidepool_repr::SessionVarId::from_extract(
-                        tidepool_codegen::prepared_program::session_var_id(
-                            &module,
-                            &observation_name,
-                        ),
-                    );
-                    Request::Expression {
-                        capture,
-                        binding: (observation_name, id),
-                    }
-                }
+                Kind::Expression => Request::Expression,
             };
             requests.push(request);
         }
         self.validate_new_binding_ids(requests.iter().flat_map(|request| {
             let bindings = match request {
                 Request::Bind { bindings, .. } => bindings.as_slice(),
-                Request::Expression { binding, .. } => std::slice::from_ref(binding),
-                Request::Prologue { .. } | Request::Declaration { .. } => &[],
+                Request::Expression | Request::Prologue { .. } | Request::Declaration { .. } => &[],
             };
             bindings.iter().map(|(_, id)| *id)
         }))?;

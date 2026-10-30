@@ -187,7 +187,7 @@ qualification.
 
 ## Exact-scope transport
 
-Worker requests use `TPREQ029`. Field 57 acquires one world without source
+Worker requests use `TPREQ030`. Field 57 acquires one world without source
 request fields; field 58 queries public module metadata through the same
 `CompilerRequest` executor admission. Fields 59 and 60 carry the held-world
 cell plan and preparation recipes. Runtime owns reservation/adoption authority;
@@ -230,7 +230,7 @@ the actual item/native-group witnesses and published declaration runtime roots.
 Those roots include all published instance dictionaries, class defaults and
 pattern implementations; an unpublished unused helper creates no runtime value
 obligation. Earlier captures retain their original scope, seal and stage
-witness. `TPCWPREP5` reports executable typed plans, closed executable/original
+witness. `TPCWPREP7` reports executable typed plans, closed executable/original
 item proofs and an ordered stage table. Each stage owns its selected runtime
 references and names its sealed source, module and certificate outputs under
 `stage-<firstOrdinal>/`; the program-wide union is derived only for native
@@ -549,8 +549,7 @@ signatures supply the exact type authority.
 
 Parser receipts use `TPCELLPLAN3`, including the parser-owned
 action/let/recursive binding form. The parser-only `--cell-plan` operation
-supplies syntax decisions. Held-World planning also only parses the recipe and
-allocates private helpers from authored syntax; it does not compile imports or
+supplies syntax decisions. Held-World planning uses `TPCELLPLAN7` and only parses the recipe; it does not compile imports or
 retain a plan cache. Receiving admission reparses and checks the exact World,
 realization, recipe, operand seal and ordered slots before actual preparation.
 Native preparation owns source validation, checking and executable captures. Retired worker fields 31 (`--cell`), 34 (`--turn-pin`) and 45
@@ -570,10 +569,13 @@ as a replacement for the admitted authored item.
 Planned receipts seal the complete ordered segment plan and each entry's actual
 source owner and compiler-issued original group ordinal. Generalized lets retain
 their real GHC sigma types. Unresolved action-bound captures require a concrete
-same-cell use or annotation and are refused before execution. Bare observations
-retain a private lazy result thunk, with effectful observations running their
-action once. The authenticated expression item proof keeps these captures out
-of public binding publication; custody and native completion still advance.
+same-cell use or annotation and are refused before execution. Bare expressions
+are classified and checked before lowering to unit: pure values stay unforced,
+and effectful expressions run once while discarding their unforced result.
+Expression slots have no value generation, capture, interface or runtime result
+binding. Their original entry, source, sites and ordered completion remain
+authenticated. Use explicit `display` to present a value; bare pure expressions
+do not display automatically.
 Explicit authored bindings remain public regardless of their spelling.
 Per-item product projection and certification remain separate serialization work;
 they do not run another authored frontend.

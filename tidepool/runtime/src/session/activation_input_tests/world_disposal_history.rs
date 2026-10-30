@@ -168,7 +168,7 @@ fn released_compiler_world_restores_while_retained_native_custody_executes() {
             "heldNative",
             compiled.code(),
             &bound[0],
-            reservation.generation(),
+            reservation.value_generation().unwrap(),
             settlement,
         )
     })

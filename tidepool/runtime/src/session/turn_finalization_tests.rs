@@ -136,7 +136,7 @@ fn capture_refusal_retains_actual_output_without_publishing_values() {
                     &bound[0].name,
                     compiled.code(),
                     &bound[0],
-                    admission.generation(),
+                    admission.value_generation().unwrap(),
                     report,
                 )
             });

@@ -1561,7 +1561,7 @@ mod tests {
                         "mixedAnswer",
                         compiled.code(),
                         &bound[0],
-                        item.generation(),
+                        item.value_generation().unwrap(),
                         report,
                     )
                 },

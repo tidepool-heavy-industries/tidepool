@@ -172,8 +172,9 @@ while retained code, pure continuation and receipt observation keep their custod
 An already-issued checked return may discard its captures only with the exact
 parked owner selected before cutoff and sealed by actual source retirement.
 Discard releases custody without advancing the compiler prefix or authorizing
-another item. The issued Expression kind distinguishes observation captures from
-authored bindings; their names do not decide publication. Native return completion,
+another item. Expressions have no value generation or capture bindings and settle
+through the existing zero-binding completion. Explicit authored bindings publish
+regardless of their spelling. Native return completion,
 compiler completion, and failed or skipped suffixes remain separate facts.
 Actual source work carries its original prerequisites through compiler END;
 unconfirmed cleanup retains that obligation. A frontend's scoped admission hook

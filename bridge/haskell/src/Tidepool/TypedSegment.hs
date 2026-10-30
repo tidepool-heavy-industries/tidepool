@@ -4,7 +4,7 @@ module Tidepool.TypedSegment
   ( TypedSegmentPlan, typedSegmentPlan, typedSegmentPlanRoot
   , GeneratedSegmentOperations
   , typedSegmentPlanItems, typedSegmentReservationDigest, typedSegmentPlanDigest
-  , TypedItemPlan(..), TypedItemBody(..)
+  , TypedItemPlan(..), TypedItemPlacement(..), plannedItemGeneration, TypedItemBody(..)
   , TypedSegment, typedSegmentOriginalRoot, typedSegmentItems, typedSegmentRoots
   , PendingTypedSegment, pendingSegmentItems, pendingSegmentSupportRoots
   , TypedItem, typedItemPlan, typedItemRoot, typedItemInputs
@@ -42,17 +42,15 @@ import GHC.Core.Subst (mkEmptySubst, extendSubst, substExpr)
 import GHC.Types.Var.Env (mkInScopeSet, emptyVarEnv, extendVarEnv, lookupVarEnv)
 import GHC.Types.Var.Set (unionVarSet, emptyVarSet, extendVarSet, elemVarSet)
 import GHC.Core.Utils (exprType)
-import GHC.Types.Name (mkInternalName)
 import GHC.Iface.Env (allocateGlobalBinder)
 import GHC.Types.Name.Occurrence (mkVarOcc)
 import GHC.Types.SrcLoc (noSrcSpan)
-import GHC.Types.Unique.Supply (mkSplitUniqSupply, takeUniqFromSupply)
 import GHC.Types.Unique.Set (elementOfUniqSet, nonDetEltsUniqSet)
 import GHC.Types.Basic (Boxity(..))
 import GHC.Builtin.Types (zonkAnyTyCon, unitTy, unitDataCon, manyDataConTy, intDataCon)
 import GHC.Builtin.Types.Prim (intPrimTy)
 import Data.Map.Strict qualified as Map
-import GHC.Core (Expr(..), Bind(..), Alt(..), AltCon(..), CoreExpr, CoreBind, bindersOf, mkApps, mkLams, collectArgs)
+import GHC.Core (Expr(..), Bind(..), CoreExpr, CoreBind, bindersOf, mkApps, mkLams, collectArgs)
 import GHC.Core.Type
   ( Type, splitTyConApp_maybe, splitFunTy_maybe, getTyVar_maybe, tyConsOfType, tyCoVarsOfType, mkVisFunTyMany, mkTyVarTy )
 import GHC.Core.TyCo.Rep (Scaled(..))
@@ -68,7 +66,7 @@ import GHC.Driver.Env.Types (hsc_unit_env)
 import GHC.Tc.Types (TcGblEnv, tcg_mod, tcg_type_env, tcg_binds, tcg_rn_decls, tcg_ev_binds)
 import GHC.Tc.Utils.TcType (tcSplitSigmaTy)
 import GHC.Types.Avail (AvailInfo(..), availNames)
-import GHC.Types.Id (Id, idName, idType, isLocalId, mkExportedVanillaId, mkLocalId, setIdType, setIdExported, setIdNotExported, isClassOpId_maybe)
+import GHC.Types.Id (Id, idName, idType, isLocalId, mkExportedVanillaId, setIdType, setIdExported, setIdNotExported, isClassOpId_maybe)
 import GHC.Core.Class (className)
 import GHC.Core.InstEnv (instanceDFunId)
 import GHC.Core.ConLike (ConLike(..))
@@ -290,10 +288,10 @@ captureTypedSegment plan environment checked = do
       _ -> throwIO (UnprovedItemPayload ordinal)
     descriptors <- forM captures $ \identifier -> do
       checkClosedType ordinal (idType identifier)
-      let origin = case plannedItemBody itemPlan of
-            LetItem{} -> AuthoredLet
-            ActionItem{} -> ActionOccurrence
-            ObservationItem{} -> BareObservation
+      origin <- case plannedItemBody itemPlan of
+            LetItem{} -> pure AuthoredLet
+            ActionItem{} -> pure ActionOccurrence
+            ObservationItem{} -> throwIO (UnprovedCaptureBinding ordinal)
       pure (TypedCapture identifier origin (Map.lookup (idName identifier) fixities))
     checkItemCore environment ordinal known core
     when (any ((== plannedItemEntry itemPlan) . occurrence) known) $
@@ -400,8 +398,9 @@ auxiliaryRoots operations environment checked = do
 closeTypedSegment :: HscEnv -> [(Id,Id)] -> PendingTypedSegment -> IO PendingTypedSegment
 closeTypedSegment environment globals pending = do
   let segment = pendingSegmentValue pending
-  let expected = [(typedCaptureIdentifier capture, plannedItemGeneration (typedItemPlan item))
-        | item <- typedSegmentItems segment, capture <- typedItemCaptures item]
+  let expected = [(typedCaptureIdentifier capture, generation)
+        | item <- typedSegmentItems segment, Just generation <- [plannedItemGeneration (typedItemPlan item)]
+        , capture <- typedItemCaptures item]
   unless (length globals == length expected && length (nub (map fst globals)) == length globals) $
     throwIO UnprovedSegmentGlobals
   forM_ expected $ \(original, generation) -> do
@@ -615,12 +614,12 @@ retainChain operations checker predecessor (item : items) expression = do
       rest <- retainChain operations checker (Just marker) items (unLoc success)
       pure (RetainedItem item captures predecessor
         (RetainedAction marker pattern argument failure match) : rest)
-    ObservationItem probeName observationName -> do
+    ObservationItem probeName -> do
       (rhs, continuation) <- bindApplication operations expression
       (patterns, body) <- lambdaRhs continuation
       unitMarker <- unique (UnprovedItemSequence ordinal) (UnprovedItemSequence ordinal)
         [identifier | pattern <- patterns, Just identifier <- [lazyTypedVariable pattern]
-          , occurrence identifier == observationName ++ "_unit"]
+          , occurrence identifier == probeName ++ "_unit"]
       unless (length patterns == 1 && eqType (idType unitMarker) unitTy) $
         throwIO (UnprovedItemSequence ordinal)
       (function, argument) <- application rhs
@@ -711,29 +710,14 @@ lowerItem operations row item environment checked = do
           pure (EffectfulObservation, payload)
         _ -> pure (PureObservation, occurrenceType)
       liftIO (checkClosedType ordinal resultType)
-      unitParameter <- newSysLocalDs (Scaled manyDataConTy unitTy)
-      caseBinder <- newSysLocalDs (Scaled manyDataConTy unitTy)
       observed <- newSysLocalDs (Scaled manyDataConTy resultType)
-      let thunk expression = Lam unitParameter (Case (Var unitParameter) caseBinder resultType
-            [Alt (DataAlt unitDataCon) [] expression])
-      capture <- liftIO $ freshCapture checked ordinal (plannedItemBody (retainedPlan item))
-        (exprType (thunk (Var observed)))
-      let keep expression = Let (NonRec capture (thunk expression))
-            (pureCore operations row (Var capture))
-          retained = case liftKind of
-            PureObservation -> keep value
-            EffectfulObservation -> bindCore operations row resultType (exprType (thunk (Var observed)))
-              value (Lam observed (keep (Var observed)))
-      pure (retained, [capture], Just (TypedObservation probe liftKind resultType))
+      let unit = mkCoreTup []
+          discarded = case liftKind of
+            PureObservation -> pureCore operations row unit
+            EffectfulObservation -> bindCore operations row resultType unitTy
+              value (Lam observed (pureCore operations row unit))
+      pure (discarded, [], Just (TypedObservation probe liftKind resultType))
   maybe (throwIO (ItemDesugaringFailed ordinal)) pure lowered
-
-freshCapture :: TcGblEnv -> Int -> TypedItemBody -> Type -> IO Id
-freshCapture _checked ordinal body ty = case body of
-  ObservationItem _ name -> do
-    supply <- mkSplitUniqSupply 'o'
-    let (uniqueId, _) = takeUniqFromSupply supply
-    pure (mkLocalId (mkInternalName uniqueId (mkVarOcc name) noSrcSpan) manyDataConTy ty)
-  _ -> throwIO (UnprovedCaptureBinding ordinal)
 
 replaceFailurePayload :: SegmentOperations -> Type -> Type -> Int -> CoreExpr -> IO CoreExpr
 replaceFailurePayload operations row payload ordinal expression = case collectArgs expression of

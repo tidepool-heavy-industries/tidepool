@@ -235,7 +235,6 @@ pub(super) struct PreparedCheckedBindings {
     stage: super::resident::CheckedCaptureStage,
     epoch: u64,
     provenance: Arc<super::resident::ProgramProvenance>,
-    observation: Option<(SessionVarId, Vec<VarId>)>,
 }
 
 static_assertions::assert_not_impl_any!(PreparedCheckedBindings: Clone, Copy);
@@ -1239,13 +1238,6 @@ impl PersistentSession {
         };
         self.release_source_instance_roots(released);
         true
-    }
-
-    /// Keep eight automatic observations per scope. Explicit persistent code
-    /// and fork tips retain their dependencies under the normal binding rules.
-    pub fn save_observation(&mut self, id: SessionVarId, dependencies: &[VarId]) {
-        let expired = self.bindings.save_observation(id, dependencies, 8);
-        self.release_binding_roots(expired);
     }
 
     pub(super) fn release_binding_roots(&mut self, entries: Vec<BindingEntry>) -> usize {
@@ -5087,7 +5079,6 @@ impl PersistentSession {
         entries: Vec<BindingEntry>,
         stage: super::resident::CheckedCaptureStage,
         provenance: Arc<super::resident::ProgramProvenance>,
-        observation: Option<(SessionVarId, Vec<VarId>)>,
     ) -> Result<PreparedCheckedBindings, SessionError> {
         let scope = ticket.scope();
         self.admit_source_work_in(scope)?;
@@ -5101,6 +5092,7 @@ impl PersistentSession {
                 engine.prepared_handle_of(entry.value.handle.raw()) == Some(entry.value.handle)
             })
         });
+        let generation = Generation(ticket.execution().value_generation()?);
         if !self.scopes.is_live(scope)
             || !handles_match
             || entries.len() != expected.len()
@@ -5108,8 +5100,7 @@ impl PersistentSession {
                 entry.name.0 != name
                     || entry.id.raw() != id
                     || entry.scope != scope
-                    || entry.module
-                        != SessionModule::val(Generation(ticket.execution().generation()))
+                    || entry.module != SessionModule::val(generation)
                     || entry.value.identity.unit != "main"
                     || entry.value.identity.module != entry.module.module_name()
                     || entry.value.identity.occurrence != name
@@ -5129,24 +5120,12 @@ impl PersistentSession {
             self.bindings.validate_bind_in(scope, entry)?;
         }
         self.bindings
-            .validate_capture_capacity(entries.len(), observation.is_some())
+            .validate_capture_capacity(entries.len())
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
-        // Observation collection can retire old host stubs. Each retained stub
-        // can advance this separate compiler-input witness at most once.
-        let possible_retirements = if observation.is_some() {
-            self.stub_generations.len()
-        } else {
-            0
-        };
-        if self.compiler_input_revision == 0
-            || self
-                .compiler_input_revision
-                .checked_add(possible_retirements as u64)
-                .is_none()
-        {
+        if self.compiler_input_revision == 0 {
             return Err(SessionError::CompilerInputWitnessExhausted {
                 revision: self.compiler_input_revision,
-                possible_retirements,
+                possible_retirements: 0,
             });
         }
         let epoch = self.prepare_public_visibility_advance(scope)?;
@@ -5156,7 +5135,6 @@ impl PersistentSession {
             stage,
             epoch,
             provenance,
-            observation,
         })
     }
 
@@ -5169,7 +5147,6 @@ impl PersistentSession {
             stage,
             epoch,
             provenance,
-            observation,
         } = prepared;
         for entry in entries {
             let record = BindRecord::of(&entry);
@@ -5182,9 +5159,6 @@ impl PersistentSession {
         }
         stage.commit(self);
         self.commit_public_visibility_advance(scope, epoch);
-        if let Some((id, dependencies)) = observation {
-            self.save_observation(id, &dependencies);
-        }
     }
 
     fn validate_binding_set_in(
@@ -7409,7 +7383,16 @@ pub(super) mod checkpoint_scope_tests {
                     );
                     let id = observation.id;
                     session.bind_in(scope, observation).unwrap();
-                    session.save_observation(id, &[]);
+                    let mut alias = session.bindings.get(id).unwrap().clone();
+                    alias.id = SessionVarId::from_extract(9922);
+                    alias.name = tidepool_repr::BindingName("sourceAlias".into());
+                    alias.module = SessionModule::val(Generation(9922));
+                    alias.value.identity.module = alias.module.module_name();
+                    alias.value.identity.occurrence = alias.name.0.clone();
+                    tidepool_testing::with_settlement(|settlement| {
+                        session.publish_alias_in(scope, alias, id, settlement)
+                    })
+                    .unwrap();
                     let resolved = session
                         .resolve_closed_turn_in(
                             scope,
@@ -7435,7 +7418,16 @@ pub(super) mod checkpoint_scope_tests {
                         );
                     let sibling_id = sibling_observation.id;
                     session.bind_in(sibling, sibling_observation).unwrap();
-                    session.save_observation(sibling_id, &[]);
+                    let mut alias = session.bindings.get(sibling_id).unwrap().clone();
+                    alias.id = SessionVarId::from_extract(9923);
+                    alias.name = tidepool_repr::BindingName("siblingAlias".into());
+                    alias.module = SessionModule::val(Generation(9923));
+                    alias.value.identity.module = alias.module.module_name();
+                    alias.value.identity.occurrence = alias.name.0.clone();
+                    tidepool_testing::with_settlement(|settlement| {
+                        session.publish_alias_in(sibling, alias, sibling_id, settlement)
+                    })
+                    .unwrap();
                     assert_ne!(
                         session
                             .bindings()

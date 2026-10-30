@@ -716,7 +716,7 @@ fn public_package_binding(
             name,
             compiled.code(),
             binder,
-            reservation.generation(),
+            reservation.value_generation().unwrap(),
             settlement,
         )
     })
@@ -766,7 +766,7 @@ fn public_package_function(
             name,
             compiled.code(),
             binder,
-            reservation.generation(),
+            reservation.value_generation().unwrap(),
             settlement,
         )
     })
@@ -804,57 +804,11 @@ fn public_package_expression(resident: &mut TestSession, recipe: &InputRecipe) {
 fn public_package_expression_pair(resident: &mut TestSession, recipe: &InputRecipe) {
     use tidepool_toolchain::checked_cell::CheckedExpressionLift;
 
-    let captures = public_package_expression_cell(
-        resident,
-        recipe,
+    public_package_expression_cell(
+        resident, recipe,
         "if PackageProbe.packageLater 37 == 23 then (42 :: Int) else 0\npure (P.fst packageSecond + 1)",
         &[CheckedExpressionLift::Pure, CheckedExpressionLift::Effectful],
     );
-    let public = resident.public_context().lexical_scope;
-    let before_forcing = resident
-        .public_visibility_snapshot_in(public)
-        .unwrap()
-        .bindings;
-    let before_roles = resident
-        .state
-        .lib()
-        .current_exact_context_in(public)
-        .unwrap()
-        .compiler_input_roles();
-    for ((name, identity), (result_name, expected)) in captures.into_iter().zip([
-        ("packagePureExpressionResult", 42),
-        ("packageEffectfulExpressionResult", 44),
-    ]) {
-        let selection = public_package_cell(
-            resident,
-            recipe,
-            result_name,
-            &format!("{name} ()"),
-            expected,
-        );
-        assert!(
-            selection.imports().iter().any(|import| matches!(import,
-            LinkedNativeTargetImport::RetainedCapture(requirement)
-                if requirement.requirement().identity() == &identity)),
-            "each result must apply its actual retained expression capture"
-        );
-        let after = resident.public_visibility_snapshot_in(public).unwrap();
-        assert!(
-            before_forcing
-                .iter()
-                .all(|previous| after.bindings.contains(previous)),
-            "forcing either capture must preserve every earlier public label and identity"
-        );
-        assert_eq!(
-            resident
-                .state
-                .lib()
-                .current_exact_context_in(public)
-                .unwrap()
-                .compiler_input_roles(),
-            before_roles
-        );
-    }
 }
 
 fn public_package_expression_cell(
@@ -862,7 +816,7 @@ fn public_package_expression_cell(
     recipe: &InputRecipe,
     source: &str,
     expected_lifts: &[tidepool_toolchain::checked_cell::CheckedExpressionLift],
-) -> Vec<(String, tidepool_repr::execution_schema::SymbolIdentity)> {
+) {
     let public = resident.public_context();
     let before_bindings = resident
         .public_visibility_snapshot_in(public.lexical_scope)
@@ -884,7 +838,7 @@ fn public_package_expression_cell(
         .unwrap();
     let cell = check_fixture_cell(resident, recipe, source, execution.clone(), 0);
     assert_eq!(cell.checked.items.len(), expected_lifts.len());
-    let mut captures = Vec::<(String, tidepool_repr::execution_schema::SymbolIdentity)>::new();
+    let before_generation = resident.val_gen();
     for (index, expected_lift) in expected_lifts.iter().enumerate() {
         assert_eq!(cell.prefix.snapshot().compiler_prefix().next_item(), index);
         let (bound, compiled, reservation) = cell.compile_binding(resident, index);
@@ -897,38 +851,20 @@ fn public_package_expression_cell(
             reservation.item().binders().is_empty(),
             "this successful item has zero authored names"
         );
-        let [binder] = bound.as_slice() else {
-            panic!("the owner issues one actual observation per expression")
-        };
-        assert_eq!(reservation.observation_name(), Some(binder.name.as_str()));
-        assert!(before_bindings.iter().all(|(name, _)| name != &binder.name));
-        assert!(captures.iter().all(|(name, _)| name != &binder.name));
+        assert!(bound.is_empty());
+        assert!(reservation.generation().is_none());
         assert_eq!(
             reservation.item().expression_lift().unwrap(),
             Some(*expected_lift)
         );
         let completed = source_action(resident, |resident, settlement| {
-            resident.run_observation_with_sites(
-                compiled.code(),
-                binder,
-                reservation.generation(),
-                settlement,
-            )
+            resident.run_with_sites("expression_discard", compiled.code(), settlement)
         })
         .unwrap();
         assert!(
             matches!(completed, ResidentOutcome::Completed { .. }),
-            "the zero-name item captures its value before publication"
+            "the expression completes without a value publication"
         );
-        let identity = resident
-            .state
-            .bindings()
-            .get(tidepool_repr::SessionVarId::from_extract(binder.var_id))
-            .expect("expression completion owns its actual BindingEntry")
-            .value
-            .identity
-            .clone();
-        captures.push((binder.name.clone(), identity));
         assert_eq!(
             cell.prefix.snapshot().compiler_prefix().next_item(),
             index + 1
@@ -952,17 +888,8 @@ fn public_package_expression_cell(
             "earlier public binding identity changed"
         );
     }
-    for (name, identity) in &captures {
-        let id = published
-            .bindings
-            .iter()
-            .find_map(|(label, id)| (label == name).then_some(*id))
-            .expect("the same publication exposes each issued observation");
-        assert_eq!(
-            &resident.state.bindings().get(id).unwrap().value.identity,
-            identity
-        );
-    }
+    assert_eq!(published.bindings, before_bindings);
+    assert_eq!(resident.val_gen(), before_generation);
     assert_eq!(
         resident
             .state
@@ -977,7 +904,6 @@ fn public_package_expression_cell(
     drop(cell);
     drop(execution);
     resident.retire_scope(private);
-    captures
 }
 
 fn prepare_package_source(

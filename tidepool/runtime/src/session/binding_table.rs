@@ -12,7 +12,7 @@
 //! [`super::persistent::PersistentSession`] is the only place in this crate
 //! that ever inserts into or evicts from `live` (`bind`, `bind_in`,
 //! `bind_alias_in`, and the loop in `bind_replacing_decls_in` insert; every
-//! eviction path -- `save_observation`, `collect_observations`,
+//! eviction path -- `collect_observations`,
 //! `release_leases`, `drain_scope` -- is funneled through
 //! `release_binding_roots`, including the one call site outside this file,
 //! `resident.rs`'s `settle_dropped_custody`, which reaches it only through

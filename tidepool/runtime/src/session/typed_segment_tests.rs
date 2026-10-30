@@ -524,12 +524,7 @@ fn execute_semantic_cell(
                 let outcome =
                     source_action_with_original(resident, original.clone(), |resident, report| {
                         if item.kind() != CheckedItemKind::Bind {
-                            resident.run_observation_with_sites(
-                                compiled.code(),
-                                &bound[0],
-                                reservation.generation(),
-                                report,
-                            )
+                            resident.run_with_sites("expression_discard", compiled.code(), report)
                         } else if bound.is_empty() {
                             resident.run_with_sites(label, compiled.code(), report)
                         } else if bound.len() == 1 {
@@ -537,7 +532,7 @@ fn execute_semantic_cell(
                                 &bound[0].name,
                                 compiled.code(),
                                 &bound[0],
-                                reservation.generation(),
+                                reservation.value_generation().unwrap(),
                                 report,
                             )
                         } else {
@@ -545,7 +540,7 @@ fn execute_semantic_cell(
                                 label,
                                 compiled.code(),
                                 &bound,
-                                reservation.generation(),
+                                reservation.value_generation().unwrap(),
                                 report,
                             )
                         }
@@ -878,89 +873,47 @@ fn retained_action_closure_demand_does_not_repeat_completed_effect() {
 }
 
 #[test]
-fn bare_observation_retains_lazy_thunk_before_later_demand() {
+fn bare_expression_discards_lazy_bottom_without_binding_or_generation() {
     let mut session = SemanticSession::new();
     let before = session.resident.binding_names_in(session.public);
+    let generation = session.resident.val_gen();
     session
         .execute(
             "bare_bottom",
-            "error \"retained observation bottom\" :: Int",
+            "error \"discarded expression bottom\" :: Int",
             0,
         )
         .unwrap();
     assert!(session.observed().is_empty());
-    let after = session.resident.binding_names_in(session.public);
-    let added = after
-        .iter()
-        .filter(|name| !before.contains(name))
-        .collect::<Vec<_>>();
-    let [observation] = added.as_slice() else {
-        panic!("one actual observation binder must be published: {added:?}");
-    };
-    let snapshot = session
-        .resident
-        .public_visibility_snapshot_in(session.public)
+    assert_eq!(session.resident.binding_names_in(session.public), before);
+    assert_eq!(session.resident.val_gen(), generation);
+    session
+        .execute("bare_recovery", "segmentRecord (23 :: Int)", 0)
         .unwrap();
-    let source = format!(
-        "demandedObservation <- pure ({observation} ()); segmentRecord demandedObservation"
-    );
-    let error = session
-        .execute("demand_observation", &source, 0)
-        .unwrap_err();
-    assert!(
-        is_raised_exception(&error),
-        "later observation demand preserves the actual exception: {error:?}"
-    );
-    assert!(session.observed().is_empty());
-    assert_eq!(
-        session
-            .resident
-            .public_visibility_snapshot_in(session.public)
-            .unwrap(),
-        snapshot
-    );
+    assert_eq!(session.observed(), [23]);
+    assert_eq!(session.resident.val_gen(), generation);
 }
 
 #[test]
-fn effectful_observation_runs_once_and_retains_its_lazy_result() {
+fn effectful_expression_runs_once_and_discards_lazy_result() {
     let mut session = SemanticSession::new();
     let before = session.resident.binding_names_in(session.public);
+    let generation = session.resident.val_gen();
     session
         .execute(
-            "effectful_observation",
-            "segmentRecord 1 >> pure (error \"effectful observation bottom\" :: Int)",
+            "effectful_discard",
+            "segmentRecord 1 >> pure (error \"discarded effectful bottom\" :: Int)",
             0,
         )
         .unwrap();
     assert_eq!(session.observed(), [1]);
-    let after = session.resident.binding_names_in(session.public);
-    let added = after
-        .iter()
-        .filter(|name| !before.contains(name))
-        .collect::<Vec<_>>();
-    let [observation] = added.as_slice() else {
-        panic!("one actual observation binder must be published: {added:?}");
-    };
-    let snapshot = session
-        .resident
-        .public_visibility_snapshot_in(session.public)
+    assert_eq!(session.resident.binding_names_in(session.public), before);
+    assert_eq!(session.resident.val_gen(), generation);
+    session
+        .execute("effectful_followup", "segmentRecord (23 :: Int)", 0)
         .unwrap();
-    let source = format!("demandedEffectfulObservation <- pure ({observation} ()); segmentRecord demandedEffectfulObservation");
-    let error = session
-        .execute("demand_effectful_observation", &source, 0)
-        .unwrap_err();
-    assert!(
-        is_raised_exception(&error),
-        "later demand must preserve the language failure: {error:?}"
-    );
-    assert_eq!(session.observed(), [1]);
-    assert_eq!(
-        session
-            .resident
-            .public_visibility_snapshot_in(session.public)
-            .unwrap(),
-        snapshot
-    );
+    assert_eq!(session.observed(), [1, 23]);
+    assert_eq!(session.resident.val_gen(), generation);
 }
 
 #[test]
@@ -1518,7 +1471,7 @@ fn produced_capture_types_cross_a_declaration_barrier_without_replaying_effects(
                 assert!(
                     later.required_native_imports().all(|(symbol, generation)| {
                         symbol.occurrence != "unrelatedBeforeOriginal"
-                            || generation != unrelated.generation()
+                            || Some(generation) != unrelated.generation()
                     }),
                     "the new Original consumer must not demand the unrelated staged value"
                 );
@@ -1768,18 +1721,13 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
             original.clone(),
             |resident, report| {
                 if matches!(scenario, Scenario::CompleteObservation) {
-                    return resident.run_observation_with_sites(
-                        compiled.code(),
-                        &bound[0],
-                        reservation.generation(),
-                        report,
-                    );
+                    return resident.run_with_sites("expression_discard", compiled.code(), report);
                 }
                 resident.run_bind_with_sites(
                     "parkedValue",
                     compiled.code(),
                     &bound[0],
-                    reservation.generation(),
+                    reservation.value_generation().unwrap(),
                     report,
                 )
             },
@@ -1890,7 +1838,7 @@ fn checked_resume_uses_the_parked_owner_and_refuses_revocation_before_effects() 
                 assert!(session
                     .resident
                     .retained_checked_value_artifact(tidepool_repr::SessionModule::val(
-                        reservation.generation()
+                        reservation.value_generation().unwrap()
                     ))
                     .is_none());
                 assert!(session
@@ -2487,12 +2435,12 @@ fn compiler_issued_binding_survives_capture_and_releases_interface_and_root() {
     // Cell capsules queue lease release outside checkout. Use the lifecycle
     // owner's checkpoint before testing the remaining captured scope's release.
     assert_eq!(session.resident.outstanding_custody(), 0);
-    // The consumer's final unit observation is also a checked native binding.
+    // The expression consumer adds no binding to the inherited value.
     let published = session
         .resident
         .public_visibility_snapshot_in(consumer)
         .unwrap();
-    assert_eq!(published.bindings.len(), 2);
+    assert_eq!(published.bindings.len(), 1);
     assert!(published.bindings.iter().any(|(_, id)| *id == original.0));
     // Native installs also own package/CAF roots. Retirement must release the
     // binding root from this immediate ledger, rather than return to a cold
@@ -2509,9 +2457,9 @@ fn compiler_issued_binding_survives_capture_and_releases_interface_and_root() {
     );
 
     let retired = session.resident.retire_scope(consumer);
-    assert_eq!(retired.bindings_retired, 2);
-    assert_eq!(retired.roots_released, 2);
-    assert_eq!(roots(&session.resident), before_retirement - 2);
+    assert_eq!(retired.bindings_retired, 1);
+    assert_eq!(retired.roots_released, 1);
+    assert_eq!(roots(&session.resident), before_retirement - 1);
     assert!(session
         .resident
         .retained_checked_value_artifact(original.1)

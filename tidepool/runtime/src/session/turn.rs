@@ -1683,9 +1683,7 @@ impl TurnPurpose {
         execution: Arc<ExactCompiledItem>,
         admission: &Arc<super::RuntimeCheckedItemAdmission>,
     ) -> Result<Self, CompileError> {
-        if execution.item() != admission.item()
-            || execution.generation() != admission.generation().0
-        {
+        if execution.item() != admission.item() || execution.placement() != admission.placement() {
             return Err(CompileError::ExtractFailed(
                 "prepared item differs from its original reservation".into(),
             ));
@@ -1830,7 +1828,7 @@ impl TurnCertification {
     pub(crate) fn validate_checked_bind(
         &self,
         target: &PreparedProgram,
-        generation: u64,
+        generation: Option<u64>,
         bound: &[BoundBinder],
     ) -> Result<(), CompileError> {
         let execution = match &self.purpose {
@@ -3385,8 +3383,7 @@ pub fn consume_cell_program_item(
     let execution = item.native().ok_or_else(|| {
         CompileError::ExtractFailed("complete cell item has no native products".into())
     })?;
-    if item.checked_item() != admission.item() || execution.generation() != admission.generation().0
-    {
+    if item.checked_item() != admission.item() || execution.placement() != admission.placement() {
         return Err(CompileError::ExtractFailed(
             "prepared item differs from its original reservation".into(),
         )
@@ -5440,23 +5437,19 @@ mod tests {
                         if kind
                             == tidepool_toolchain::checked_cell::CheckedItemKind::Expression =>
                     {
-                        resident.run_observation_with_sites(
-                            compiled.code(),
-                            binder,
-                            reservation.generation(),
-                         settlement)
+                        resident.run_with_sites("expression_discard", compiled.code(), settlement)
                     }
                     [binder] => resident.run_bind_with_sites(
                         &binder.name,
                         compiled.code(),
                         binder,
-                        reservation.generation(),
+                        reservation.value_generation().unwrap(),
                      settlement),
                     binders => resident.run_projected_bind_with_sites(
                         "checkedHome",
                         compiled.code(),
                         binders,
-                        reservation.generation(),
+                        reservation.value_generation().unwrap(),
                      settlement),
                 }
                 .unwrap();
@@ -5765,7 +5758,7 @@ mod tests {
     }
 
     #[test]
-    fn checked_expression_history_retains_one_original_capture_per_item() {
+    fn checked_expression_history_discards_without_value_artifacts() {
         use tidepool_toolchain::checked_cell::CheckedExpressionLift;
         let mut fixture = CheckedHomeFixture::new();
         fixture.publish_execution(&["home", "homeNumber"]);
@@ -5776,7 +5769,7 @@ mod tests {
             .unwrap();
         assert_eq!(cell.checked.items.len(), 4);
         assert_eq!(cell.program.items().len(), 4);
-        assert_eq!(fixture.resident.val_gen().0, initial + 3);
+        assert_eq!(fixture.resident.val_gen().0, initial + 1);
         let reservation = cell.admission.world_reservation();
         assert_eq!(reservation.admission_digest(), &cell.admission.digest());
         let output = cell.program.world_program();
@@ -5795,45 +5788,29 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(cell.admission.reserved_generations(), reserved.as_slice());
-        let observations = reservation
-            .items()
-            .iter()
-            .filter_map(|item| match item.slot() {
-                tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression {
-                    observation_name,
-                    ..
-                } => Some(observation_name),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(observations.len(), 2);
-        for (index, (reserved, compiled)) in reservation
-            .items()
-            .iter()
-            .zip(cell.program.items())
-            .enumerate()
-        {
-            let generation = initial + index as u64;
-            let (actual_generation, observation) = match reserved.slot() {
-                tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { value } => {
-                    (value, None)
-                }
-                tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression {
-                    capture,
-                    observation_name,
-                } => (capture, Some(observation_name)),
-                _ => panic!("history contains only captured values"),
-            };
-            assert_eq!(actual_generation, generation);
+        let mut next_generation = initial;
+        for (reserved, compiled) in reservation.items().iter().zip(cell.program.items()) {
             let native = compiled
                 .native()
-                .expect("every history item has its original native target");
-            assert_eq!(native.generation(), generation);
-            assert_eq!(
-                native.value_interface_certificate().unwrap().owner(),
-                tidepool_repr::SessionModule::val(tidepool_repr::Generation(generation))
-            );
-            assert_eq!(native.observation_name(), observation.as_deref());
+                .expect("every item retains its original native target");
+            match reserved.slot() {
+                tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Bind { value } => {
+                    assert_eq!(value, next_generation);
+                    next_generation += 1;
+                    assert_eq!(native.generation(), Some(value));
+                    assert_eq!(
+                        native.value_interface_certificate().unwrap().owner(),
+                        tidepool_repr::SessionModule::val(tidepool_repr::Generation(value))
+                    );
+                }
+                tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression => {
+                    assert!(reserved.bindings().is_empty());
+                    assert_eq!(native.generation(), None);
+                    assert!(native.value_interface_certificate().is_none());
+                    assert_eq!(native.bound_binder_identities().count(), 0);
+                }
+                _ => panic!("history contains bindings and expressions"),
+            }
             let products = compiled.native_products().unwrap();
             assert!(products
                 .certified_groups
@@ -5864,40 +5841,11 @@ mod tests {
             .resident
             .public_visibility_snapshot_in(public)
             .unwrap();
-        for name in [
-            "historyStart",
-            "historyEnd",
-            &observations[0],
-            &observations[1],
-        ] {
-            assert!(
-                visible.bindings.iter().all(|(binding, _)| binding != name),
-                "private history binding {name} became visible before cell publication"
-            );
+        for name in ["historyStart", "historyEnd"] {
+            assert!(visible.bindings.iter().all(|(binding, _)| binding != name));
         }
-        fixture.publish_execution(&[
-            "historyStart",
-            "historyEnd",
-            &observations[0],
-            &observations[1],
-        ]);
+        fixture.publish_execution(&["historyStart", "historyEnd"]);
         fixture.assert_number("historyEnd", 39);
-        fixture.begin_next_execution();
-        let followup = fixture.check(&format!(
-            "let historyStart = (99 :: Int)\nlet originalPure = {} ()\nlet originalEffectful = {} ()\nlet originalEffectfulAgain = {} ()",
-            observations[0], observations[1], observations[1],
-        ), &[]).unwrap();
-        fixture.execute(followup);
-        fixture.publish_execution(&[
-            "historyStart",
-            "originalPure",
-            "originalEffectful",
-            "originalEffectfulAgain",
-        ]);
-        fixture.assert_number("historyStart", 99);
-        fixture.assert_number("originalPure", 37);
-        fixture.assert_number("originalEffectful", 38);
-        fixture.assert_number("originalEffectfulAgain", 38);
     }
 
     #[test]
@@ -6378,7 +6326,7 @@ mod tests {
                     &binder.name,
                     compiled.code(),
                     binder,
-                    reserved.generation(),
+                    reserved.value_generation().unwrap(),
                     settlement,
                 )
             },
@@ -7784,7 +7732,7 @@ mod tests {
                             &bound[0].name,
                             compiled.code(),
                             &bound[0],
-                            reservation.generation(),
+                            reservation.value_generation().unwrap(),
                             settlement,
                         )
                     },
@@ -7795,12 +7743,7 @@ mod tests {
                     &mut resident,
                     original_source.clone(),
                     |resident, settlement| {
-                        resident.run_observation_with_sites(
-                            compiled.code(),
-                            &bound[0],
-                            reservation.generation(),
-                            settlement,
-                        )
+                        resident.run_with_sites("expression_discard", compiled.code(), settlement)
                     },
                 )
                 .unwrap();

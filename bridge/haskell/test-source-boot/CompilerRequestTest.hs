@@ -224,11 +224,13 @@ worldRequestSlotBoundaries = do
         [WorldCellPrepare cellPrepare {worldCellPrepareSlots=slots}])
   forM_ [[(0,PlannedDeclaration 1),(1,PlannedBind 1)]
     ,[(0,PlannedBind 1),(1,PlannedDeclaration 1)]
-    ,[(0,PlannedExpression 1 "observation"),(1,PlannedPrologue 1)]] $ \slots ->
+    ,[(0,PlannedExpression),(1,PlannedPrologue 1)]
+    ,[(0,PlannedBind 1),(1,PlannedExpression)]
+    ,[(0,PlannedExpression),(1,PlannedExpression)]] $ \slots ->
       case decodeSlots slots of
         Right (Just _) -> pure ()
         other -> fail ("held request conflated Lib1 and Val1 reservations: " ++ show other)
-  forM_ [[(0,PlannedBind 1),(1,PlannedExpression 1 "observation")]
+  forM_ [[(0,PlannedBind 1),(1,PlannedBind 1)]
     ,[(0,PlannedPrologue 1),(1,PlannedDeclaration 1)]] $ \slots ->
       case decodeSlots slots of
         Left _ -> pure ()

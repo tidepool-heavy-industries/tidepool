@@ -88,7 +88,7 @@ import Numeric (showHex)
 import Tidepool.TypePolicy (rootTyConOfType, stabilizeEffectRows)
 import Tidepool.TypedSegment.Types
   ( PendingTypedSegment, pendingSegmentItems, typedItemPlan, typedItemCaptures
-  , TypedItemPlan(..), typedCaptureIdentifier, typedCaptureType
+  , TypedItemPlan(..), TypedItemPlacement(..), TypedSegmentFailure(UnprovedCaptureBinding), typedCaptureIdentifier, typedCaptureType
   , typedCaptureFixity )
 
 -- The captured GHC types and their authority are resolved once, before native
@@ -231,23 +231,26 @@ prepareTypedSegmentSessionBindings initial admitted segment stagingRoot = do
   let items = pendingSegmentItems segment
       captures = concatMap typedItemCaptures items
       persisted capture = stabilizeEffectRows (typedCaptureType capture)
-      itemModule item = SessionModule ValMod (Generation (plannedItemGeneration (typedItemPlan item)))
-      modules = [itemModule item | item <- items, not (null (typedItemCaptures item))]
-      outputs = concatMap (sessionBindingPaths stagingRoot) modules
+      itemModule item = case plannedItemPlacement (typedItemPlan item) of
+        ValuePlacement generation -> pure (SessionModule ValMod (Generation generation))
+        ExpressionPlacement -> throwIO (UnprovedCaptureBinding (plannedItemOrdinal (typedItemPlan item)))
+  modules <- mapM itemModule [item | item <- items, not (null (typedItemCaptures item))]
+  let outputs = concatMap (sessionBindingPaths stagingRoot) modules
   unless (length modules == length (nub modules))
     (fail "typed segment repeats a session generation")
   forM_ outputs refuseExisting
   authorities <- resolveHostBindingAuthorities (map persisted captures) initial admitted
-  forM_ items $ \item -> forM_ (typedItemCaptures item) $ \capture ->
+  forM_ items $ \item -> forM_ (typedItemCaptures item) $ \capture -> do
+    owner <- itemModule item
     observeHostBindingDecision
-      (sessionModuleString (itemModule item) ++ ":"
+      (sessionModuleString owner ++ ":"
         ++ occNameString (nameOccName (idName (typedCaptureIdentifier capture))))
       authorities (persisted capture)
   let representation capture = hostBindingRepresentationForType authorities (persisted capture)
   (do
     forM_ items $ \item -> unless (null (typedItemCaptures item)) $ do
+      owner <- itemModule item
       let selected = typedItemCaptures item
-          owner = itemModule item
           occurrence = nameOccName . idName . typedCaptureIdentifier
           fixities = [(occurrence capture, fixity) | capture <- selected
             , Just fixity <- [typedCaptureFixity capture]]
@@ -263,8 +266,8 @@ prepareTypedSegmentSessionBindings initial admitted segment stagingRoot = do
     hydrateItem persisted representation itemModule (env, completed) item = do
       let selected = typedItemCaptures item
           ordinal = plannedItemOrdinal (typedItemPlan item)
-          owner = itemModule item
       if null selected then pure (env, UncapturedTypedItem ordinal : completed) else do
+        owner <- itemModule item
         (hydrated, globals, captured) <- injectSessionIfaceWithBindings stagingRoot owner env
         let expectedOwner = fst (capturedSessionInterface captured)
             occurrences = map (nameOccName . idName) globals

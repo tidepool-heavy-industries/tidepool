@@ -2238,7 +2238,9 @@ impl crate::checked_cell::CellProgram {
             || authored.product().owner().unit != "main"
             || authored.product().owner().module
                 != tidepool_repr::SessionModule::lib(tidepool_repr::Generation(
-                    observed.generation(),
+                    observed
+                        .generation()
+                        .ok_or_else(|| source_failure("declaration has no generation"))?,
                 ))
                 .module_name()
         {
@@ -2397,7 +2399,7 @@ impl crate::checked_cell::CellProgram {
                 || fact.symbol.occurrence != binder.name()
                 || fact.symbol.namespace != "value"
                 || fact.symbol.record_parent.is_some()
-                || fact.row.owner().gen.0 != observed.generation()
+                || Some(fact.row.owner().gen.0) != observed.generation()
                 || row
                     .as_ref()
                     .is_none_or(|row| !row.same_world_type_row(&fact.row))
@@ -6021,7 +6023,11 @@ impl WorldCellRuntimeInput {
                     &prior.symbol,
                     binder.varid(),
                     prior.defining_scope,
-                    prior.producer.generation,
+                    prior
+                        .producer
+                        .placement
+                        .value_generation()
+                        .expect("issued prior binder producer"),
                     prior.interface.sha256(),
                 )
             }
@@ -6157,7 +6163,7 @@ pub(crate) struct WorldItemProof {
 struct WorldItemOutputEvidence {
     index: usize,
     ordinal: u64,
-    generation: u64,
+    placement: crate::checked_cell::CheckedPlannedCellSlot,
     stage_index: usize,
     kind: WorldItemProofKind,
 }
@@ -6176,8 +6182,8 @@ impl WorldItemProof {
     pub(crate) fn ordinal(&self) -> u64 {
         self.output.ordinal
     }
-    pub(crate) fn generation(&self) -> u64 {
-        self.output.generation
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.output.placement.generation()
     }
     pub(crate) fn stage(&self) -> &Arc<CheckedWorldCellStage> {
         &self.stage
@@ -6263,7 +6269,7 @@ impl CheckedWorldCellItem {
     pub fn ordinal(&self) -> usize {
         self.proof.index()
     }
-    pub fn generation(&self) -> u64 {
+    pub fn generation(&self) -> Option<u64> {
         self.proof.generation()
     }
     pub(crate) fn proof(&self) -> &WorldItemProof {
@@ -6589,7 +6595,7 @@ impl CheckedWorldCellProgram {
         {
             if proof.index() != ordinal
                 || proof.ordinal() != ordinal as u64
-                || proof.generation() != world_cell_generation(&slot)
+                || proof.generation() != slot.generation()
             {
                 return Err(source_failure(
                     "world cell item proof differs from its reservation",
@@ -6651,7 +6657,7 @@ fn world_cell_output_certificate(
         digest.update(&(bytes.len() as u64).to_le_bytes());
         digest.update(bytes);
     };
-    frame(b"TidepoolCheckedWorldCellProgram6");
+    frame(b"TidepoolCheckedWorldCellProgram7");
     frame(reservation.admission_digest());
     frame(&output.plan_receipt_sha256);
     frame(logical.logical_id());
@@ -6663,7 +6669,11 @@ fn world_cell_output_certificate(
     }
     for item in items {
         frame(&(item.ordinal() as u64).to_le_bytes());
-        frame(&item.generation().to_le_bytes());
+        if let Some(generation) = item.generation() {
+            frame(&generation.to_le_bytes());
+        } else {
+            frame(&[]);
+        }
         let Some(item) = item.executable() else {
             frame(&item.proof.stage.identity.identity_bytes());
             let (WorldItemProofKind::Declaration(original)
@@ -7051,25 +7061,17 @@ fn world_cell_slots(
                     S::Prologue { declaration } => P::Prologue(declaration),
                     S::Declaration { declaration } => P::Declaration(declaration),
                     S::Bind { value } => P::Bind(value),
-                    S::Expression {
-                        capture,
-                        observation_name,
-                    } => P::Expression {
-                        generation: capture,
-                        observation: observation_name,
-                    },
+                    S::Expression => P::Expression,
                 },
             )
         })
         .collect()
 }
 
-fn world_cell_generation(slot: &crate::checked_cell::CheckedPlannedCellSlot) -> u64 {
-    use crate::checked_cell::CheckedPlannedCellSlot as S;
-    match slot {
-        S::Prologue { declaration } | S::Declaration { declaration } => *declaration,
-        S::Bind { value } => *value,
-        S::Expression { capture, .. } => *capture,
+fn world_cell_generation(value: &ciborium::value::Value) -> Result<Option<u64>, CompileError> {
+    match value {
+        ciborium::value::Value::Null => Ok(None),
+        value => answer_u64(value).map(Some),
     }
 }
 
@@ -7661,7 +7663,7 @@ fn link_world_prior_input(
         || (consumer.index < enclosing.index
             && consumer.selected_inputs.binary_search(input).is_err())
         || input.defining_scope != defining_scope
-        || input.generation != producer.generation
+        || Some(input.generation) != producer.placement.generation()
     {
         return Err(world_response_error(
             CompilerResponseRejection::ProvenanceMismatch,
@@ -7674,8 +7676,10 @@ fn link_world_prior_input(
         .ok_or_else(|| world_response_error(CompilerResponseRejection::ProvenanceMismatch))?;
     let binder = &executable.binders()[binder_index];
     if binder.module()
-        != tidepool_repr::SessionModule::val(tidepool_repr::Generation(producer.generation))
-            .module_name()
+        != tidepool_repr::SessionModule::val(tidepool_repr::Generation(
+            producer.placement.value_generation()?,
+        ))
+        .module_name()
         || input.session_var != binder.varid()
         || input.symbol.unit != "main"
         || input.symbol.module != binder.module()
@@ -7730,7 +7734,7 @@ fn admit_world_preparation_response(
     let plan = reservation.plan();
     let base = plan.world().logical_id();
     let plan_digest = world_digest(plan.receipt());
-    if answer_text(&fields[0])? != "TPCWPREP6"
+    if answer_text(&fields[0])? != "TPCWPREP7"
         || answer_hash(&fields[1])? != *base
         || answer_hash(&fields[2])? != plan_digest
         || answer_hash(&fields[3])? != *reservation.admission_digest()
@@ -7811,7 +7815,7 @@ fn admit_world_preparation_response(
         crate::host_work::checkpoint()?;
         let completed = answer_array(completed, 3)?;
         if answer_u64(&completed[0])? != index as u64
-            || answer_u64(&completed[1])? != world_cell_generation(&slot)
+            || world_cell_generation(&completed[1])? != slot.generation()
         {
             return Err(world_response_error(
                 CompilerResponseRejection::ProvenanceMismatch,
@@ -7849,7 +7853,7 @@ fn admit_world_preparation_response(
             || answer_hash(&observed[2])? != plan_digest
             || answer_hash(&observed[3])? != *reservation.admission_digest()
             || answer_u64(&observed[4])? != index as u64
-            || answer_u64(&observed[5])? != world_cell_generation(&slot)
+            || world_cell_generation(&observed[5])? != slot.generation()
             || answer_hash(&observed[source_index])?
                 != world_digest(plan.items()[index].source().as_bytes())
         {
@@ -7897,7 +7901,7 @@ fn admit_world_preparation_response(
             })?;
             let segment = &segments[segment_index];
             let typed_item = &segment.items()[item_index];
-            if answer_text(&observed[0])? != "TPCWITEM2"
+            if answer_text(&observed[0])? != "TPCWITEM3"
                 || answer_text(&observed[6])? != segment.digest()
                 || answer_text(&observed[8])? != typed_item.entry()
             {
@@ -7992,7 +7996,7 @@ fn admit_world_preparation_response(
         output_evidence.push(Arc::new(WorldItemOutputEvidence {
             index,
             ordinal: index as u64,
-            generation: world_cell_generation(&slot),
+            placement: slot,
             stage_index: stage.index,
             kind,
         }));
@@ -9093,7 +9097,7 @@ mod answer_tests {
         let producer = Arc::new(WorldItemOutputEvidence {
             index: 0,
             ordinal: 0,
-            generation: 7,
+            placement: crate::checked_cell::CheckedPlannedCellSlot::Bind { value: 7 },
             stage_index: 0,
             kind: WorldItemProofKind::Executable(WorldExecutableItemProof {
                 entry: "entry".into(),

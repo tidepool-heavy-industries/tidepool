@@ -20,9 +20,9 @@
 //! Haskell extract (`Translate.stableVarId`) and stored here verbatim (see
 //! [`SessionVarId`]).
 //!
-//! Automatic observations have a bounded recent-name window. Expired roots
-//! remain live while newer observations or frozen tips reference them. Explicit
-//! persistent captures acquire the ordinary scope lifetime for their dependencies.
+//! Aliases retain their source while current, referenced by another alias, or
+//! leased by a frozen tip. Explicit persistent captures acquire the ordinary
+//! scope lifetime for their dependencies.
 //!
 //! ## Scope frames and immutable tips
 //!
@@ -143,7 +143,6 @@ pub enum BindingPromotionError {
     UnverifiableSourceSelection,
     StaleOrForeignDeclarationPreparation,
     LeaseCountExhausted,
-    ObservationOrderExhausted { order: u64 },
     MutationWitnessExhausted { revision: u64, advances: usize },
 }
 
@@ -833,7 +832,7 @@ pub struct BindingEntry {
 /// `current` maps a name to its newest binding's id (shadowing: latest-wins);
 /// `live` retains EVERY still-rooted binding, including shadowed older ones, so
 /// fragments compiled against an old gen keep resolving. Scope retirement and
-/// automatic-observation collection return unreferenced entries to the session
+/// alias collection return unreferenced entries to the session
 /// owner, which releases their root registrations.
 ///
 /// `current` is keyed by [`ScopeId`] FIRST: one shadowing frame per scope, so
@@ -872,7 +871,6 @@ pub struct BindingTable {
     observations: HashMap<SessionVarId, ObservationBinding>,
     observation_owners: HashMap<ScopeId, usize>,
     dependency_revision: u64,
-    next_observation_order: u64,
     scope_local_aliases: HashSet<SessionVarId>,
     /// Exact private owners and their dependency closure retained by a
     /// public scope after promotion. The original ids, interfaces and roots
@@ -1234,14 +1232,13 @@ mod promotion_tests {
             .resolve_exact_prepared_in(&tree, sibling, &first_identity, 4)
             .is_none());
 
-        assert!(table.save_observation(first_id, &[], 0).is_empty());
         assert!(table.lease_count(first_id) >= 1);
         assert!(table
             .resolve_exact_prepared_in(&tree, descendant, &first_identity, 4)
             .is_some());
         assert!(table.drain_scope(descendant).is_empty());
         assert!(table.drain_scope(captured).is_empty());
-        assert_eq!(table.collect_observations().len(), 1);
+        assert!(table.collect_observations().is_empty());
     }
 
     #[test]
@@ -1321,8 +1318,6 @@ mod promotion_tests {
 struct ObservationBinding {
     owner: ScopeId,
     dependencies: Vec<SessionVarId>,
-    recent: Option<u64>,
-    retain_while_current: bool,
 }
 
 impl Default for BindingTable {
@@ -1346,7 +1341,6 @@ impl Default for BindingTable {
             observations: HashMap::new(),
             observation_owners: HashMap::new(),
             dependency_revision: 1,
-            next_observation_order: 0,
             scope_local_aliases: HashSet::new(),
             promoted: HashMap::new(),
             source_instances: HashMap::new(),
@@ -1696,14 +1690,11 @@ impl BindingTable {
         self.validate_source_domain_selection_in(tree, scope)?;
         // A fresh HOST bind may be immediately rolled back in this checkout.
         // This local budget is not a reservation for arbitrary future disposal.
-        self.validate_capture_capacity(
-            if self.live.contains_key(&entry.id) {
-                0
-            } else {
-                2
-            },
-            false,
-        )?;
+        self.validate_capture_capacity(if self.live.contains_key(&entry.id) {
+            0
+        } else {
+            2
+        })?;
         let selection = self
             .source_selection
             .get(&scope)
@@ -2167,113 +2158,18 @@ impl BindingTable {
         Some(observation)
     }
 
-    /// Check counters before an exclusive capture inserts values and optionally
-    /// saves one automatic observation. Collection can remove each existing
-    /// observation and its live binding once; reserve that bounded worst case.
+    /// Check the mutation witness before an exclusive capture inserts values.
     pub fn validate_capture_capacity(
         &self,
         insertions: usize,
-        observation: bool,
     ) -> Result<(), BindingPromotionError> {
-        if observation && self.next_observation_order.checked_add(1).is_none() {
-            return Err(BindingPromotionError::ObservationOrderExhausted {
-                order: self.next_observation_order,
-            });
-        }
-        let advances = if observation {
-            self.observations
-                .len()
-                .checked_add(1)
-                .and_then(|count| count.checked_mul(2))
-                .and_then(|count| count.checked_add(1))
-                .and_then(|count| count.checked_add(insertions))
-        } else {
-            Some(insertions)
-        };
-        let advances = advances.ok_or(BindingPromotionError::MutationWitnessExhausted {
-            revision: self.revision,
-            advances: usize::MAX,
-        })?;
+        let advances = insertions;
         self.revision_after(advances)
             .ok_or(BindingPromotionError::MutationWitnessExhausted {
                 revision: self.revision,
                 advances,
             })?;
         Ok(())
-    }
-
-    /// Mark a compiler-issued binding as an automatic observation. Only the
-    /// newest `limit` names in its scope remain discoverable. Values referenced
-    /// by newer observations or frozen fork tips remain rooted until unused.
-    #[allow(
-        clippy::expect_used,
-        reason = "monotonic observation identities must never wrap; exhaustion is an explicit process-lifetime invariant failure"
-    )]
-    pub fn save_observation(
-        &mut self,
-        id: SessionVarId,
-        dependencies: &[VarId],
-        limit: usize,
-    ) -> Vec<BindingEntry> {
-        let Some(entry) = self.live.get(&id) else {
-            return Vec::new();
-        };
-        let scope = entry.scope;
-        let dependencies = dependencies
-            .iter()
-            .copied()
-            .map(SessionVarId::from_var)
-            .filter(|id| self.observations.contains_key(id))
-            .collect();
-        // Cells reserve compilation generations before execution. A result can
-        // therefore complete after pages compiled with newer generations; only
-        // save order expresses which observations are recent.
-        let order = self.next_observation_order;
-        self.next_observation_order = order.checked_add(1).expect("observation order exhausted");
-        self.insert_observation(
-            id,
-            ObservationBinding {
-                owner: scope,
-                dependencies,
-                recent: Some(order),
-                retain_while_current: false,
-            },
-        );
-        let mut recent: Vec<_> = self
-            .observations
-            .iter()
-            .filter_map(|(id, observation)| {
-                let order = observation.recent?;
-                self.live
-                    .get(id)
-                    .filter(|entry| entry.scope == scope)
-                    .map(|_| (order, *id))
-            })
-            .collect();
-        recent.sort_by_key(|(order, _)| *order);
-        let expired = recent.len().saturating_sub(limit);
-        for (_, id) in recent.into_iter().take(expired) {
-            #[allow(
-                clippy::expect_used,
-                reason = "recent contains existing observation IDs"
-            )]
-            let observation = self
-                .observations
-                .get_mut(&id)
-                .expect("existing observation");
-            observation.recent = None;
-            if let Some(entry) = self.live.get(&id) {
-                let scope = entry.scope;
-                let name = entry.name.clone();
-                if let Some(frame) = self.current.get_mut(&entry.scope) {
-                    if frame.get(&entry.name) == Some(&id) {
-                        frame.remove(&entry.name);
-                    }
-                }
-                self.refresh_capturable_name(scope, &name);
-            }
-        }
-        self.collect_observations()
     }
 
     /// Explicit persistent code captures its referenced observations under the
@@ -2291,8 +2187,7 @@ impl BindingTable {
         }
     }
 
-    /// Collect expired automatic roots only after accounting for compiled
-    /// observation dependencies and immutable fork views.
+    /// Collect alias roots after accounting for dependent aliases and immutable fork views.
     pub fn collect_observations(&mut self) -> Vec<BindingEntry> {
         let stale = self
             .observations
@@ -2306,16 +2201,14 @@ impl BindingTable {
         let mut pending: Vec<_> = self
             .observations
             .iter()
-            .filter(|(id, observation)| {
-                observation.recent.is_some()
-                    || self.leases.get(id).copied().unwrap_or(0) > 0
-                    || (observation.retain_while_current
-                        && self.live.get(id).is_some_and(|entry| {
-                            self.current
-                                .get(&entry.scope)
-                                .and_then(|frame| frame.get(&entry.name))
-                                == Some(id)
-                        }))
+            .filter(|(id, _)| {
+                self.leases.get(id).copied().unwrap_or(0) > 0
+                    || self.live.get(id).is_some_and(|entry| {
+                        self.current
+                            .get(&entry.scope)
+                            .and_then(|frame| frame.get(&entry.name))
+                            == Some(id)
+                    })
             })
             .map(|(id, _)| *id)
             .collect();
@@ -3929,8 +3822,6 @@ impl BindingTable {
             ObservationBinding {
                 owner: scope,
                 dependencies: vec![source],
-                recent: None,
-                retain_while_current: true,
             },
         );
         Some((id, self.collect_observations()))

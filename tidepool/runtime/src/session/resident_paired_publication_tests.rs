@@ -3446,7 +3446,7 @@ proptest::proptest! {
 }
 
 #[test]
-fn expression_captures_remain_private_across_publication_and_recovery() {
+fn expressions_allocate_no_bindings_across_publication_and_recovery() {
     tidepool_testing::eval_harness::require_extract();
     let root = tempfile::tempdir().unwrap();
     let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
@@ -3518,32 +3518,18 @@ fn expression_captures_remain_private_across_publication_and_recovery() {
             execute_fixture_cell_for(&mut resident, &source, &recipe, &execution, cell);
         let private = execution.private_scope();
         let private_lease = Arc::downgrade(&execution.retained_lexical_scope());
-        let private_captures = execution
+        let actual_names = execution
             .completed_values
             .lock()
-            .iter()
-            .filter(|(_, value)| {
-                value.proof.publication_role()
-                == crate::session::admission::PrivateValuePublicationRole::InternalExpressionCapture
-            })
-            .map(|(id, _)| {
-                (
-                    *id,
-                    resident.state.bindings().get(*id).unwrap().value.handle,
-                )
-            })
+            .values()
+            .map(|value| value.name().to_owned())
             .collect::<Vec<_>>();
         assert!(
-            !private_captures.is_empty(),
-            "history must complete a real expression capture"
+            actual_names
+                .iter()
+                .all(|name| expected.contains(&name.as_str())),
+            "expressions cannot install private captures"
         );
-        {
-            let mut machine = resident.state.lease_machine();
-            let (engine, _) = machine.parts();
-            for (_, handle) in &private_captures {
-                assert!(engine.handle_slot(handle.raw()).is_some());
-            }
-        }
         let completed_residency = resident.state.residency();
         let private_ids = resident
             .public_visibility_snapshot_in(private)
@@ -3624,19 +3610,6 @@ fn expression_captures_remain_private_across_publication_and_recovery() {
             private_lease.upgrade().is_none(),
             "terminal cleanup retained the private scope lease"
         );
-        // Installed program roots have their own lifetime. Verify each issued
-        // capture's exact root cell instead of equating the global ledger with
-        // its pre-bootstrap population.
-        {
-            let mut machine = resident.state.lease_machine();
-            let (engine, _) = machine.parts();
-            for (id, handle) in &private_captures {
-                assert!(
-                    engine.handle_slot(handle.raw()).is_none(),
-                    "capture {id:?} still owns a root cell"
-                );
-            }
-        }
         eprintln!("expression residency: before={before_residency:?}; completed={completed_residency:?}; cleaned={:?}", resident.state.residency());
         assert!(resident.compile_view_in(private).is_none());
         for (name, id) in private_ids {

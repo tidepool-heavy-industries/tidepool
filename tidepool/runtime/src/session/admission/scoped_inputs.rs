@@ -630,7 +630,7 @@ impl PersistentSession {
             .iter()
             .filter_map(|slot| match slot {
                 Slot::Bind { value } => Some(*value),
-                Slot::Expression { capture, .. } => Some(*capture),
+                Slot::Expression => None,
                 _ => None,
             })
             .collect::<std::collections::BTreeSet<_>>();
@@ -991,7 +991,7 @@ mod tests {
                     };
                     let leaf = NativeRetainedRequirement::new(
                         identity,
-                        producer.generation(),
+                        producer.value_generation().unwrap(),
                         Some(row.certified_interface().artifact_id().0),
                     );
                     for owner in target.acquired() {
@@ -1031,7 +1031,7 @@ mod tests {
                     &bound[0].name,
                     compiled.code(),
                     &bound[0],
-                    reservation.generation(),
+                    reservation.value_generation().unwrap(),
                     report,
                 )
             })

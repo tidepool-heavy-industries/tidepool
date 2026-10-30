@@ -126,7 +126,7 @@ demandScopeChecks = do
               if name == "ScopeControl" then do
                 let makePlan checker = either (fail . show) pure
                       (typedSegmentPlan (replicate 64 '0') checker
-                        [TypedItemPlan 0 "item" 1 (LetItem "marker" [])])
+                        [TypedItemPlan 0 "item" (ValuePlacement 1) (LetItem "marker" [])])
                 plan <- makePlan root
                 typed <- either (fail . show) pure
                   (prepareSegmentDemand plan (moduleDemandCapturedImports parsed))

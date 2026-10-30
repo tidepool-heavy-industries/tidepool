@@ -22,7 +22,7 @@ import Tidepool.Binders
   , LocatedPragma(..), LocatedImport, locatedImportSpan, locatedImportSource, PragmaKind(..), DeclarationSource(..)
   , StmtBinders(..), turnKindWireName )
 import Tidepool.CheckedCell (encodeCheckedTypeWitness, encodeRequestTypeSignatures, encodeCellExpressionPlan)
-import Tidepool.TypedSegment (TypedSegmentPlan, typedSegmentPlanDigest, typedSegmentReservationDigest
+import Tidepool.TypedSegment (TypedSegmentPlan, typedSegmentPlanDigest, typedSegmentReservationDigest, plannedItemGeneration
   , typedSegmentPlanRoot, typedSegmentPlanItems, TypedItemPlan(..), TypedItemBody(..))
 import Tidepool.EffectSchema (NominalHead(..), SiteType(..), YieldSite(..))
 
@@ -308,10 +308,10 @@ encodeTypedSegmentPlan plan =
   where
     text = encodeString . T.pack
     encodeItem item = encodeListLen 8 <> encodeWord64 (fromIntegral (plannedItemOrdinal item))
-      <> text (plannedItemEntry item) <> encodeWord64 (plannedItemGeneration item)
+      <> text (plannedItemEntry item) <> maybe encodeNull encodeWord64 (plannedItemGeneration item)
       <> case plannedItemBody item of
         ActionItem step probe marker captures ->
           text "action" <> text step <> text probe <> text marker <> names captures
         LetItem marker captures -> text "let" <> text "" <> text "" <> text marker <> names captures
-        ObservationItem probe observation -> text "observation" <> text "" <> text probe <> text observation <> names []
+        ObservationItem probe -> text "observation" <> text "" <> text probe <> text "" <> names []
     names values = encodeListLen (fromIntegral (length values)) <> foldMap text values

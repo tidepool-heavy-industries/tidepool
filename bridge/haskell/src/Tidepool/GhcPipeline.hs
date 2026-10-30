@@ -319,7 +319,7 @@ import Tidepool.ExecutionSchema (SymbolIdentity(..))
 import Tidepool.Identity (stableVarId, nameSymbolIdentity)
 import Tidepool.TurnSource (generatedScaffoldModuleName)
 import Tidepool.ExecutionEncode (encodeSymbol)
-import Tidepool.TypedSegment.Types (TypedItemPlan(..), typedSegmentPlanItems)
+import Tidepool.TypedSegment.Types (TypedItemPlan(..), TypedItemPlacement(..), plannedItemGeneration, typedSegmentPlanItems)
 import Tidepool.RetainedUnfoldings
   ( RetainedContext, retainedContext, ModuleUnfoldingPolicy
   , extendRetainedContext, withNativeDeclarationBoundary, moduleUnfoldingPolicyFor
@@ -3003,9 +3003,9 @@ frameWorldQuery body
       <> BS.pack [fromIntegral (BS.length body `div` (256 ^ power)) | power <- [0..3 :: Int]] <> body
 
 
--- Parser facts and deterministic private helper names are recomputed at admission.
+-- Parser facts are recomputed at admission.
 -- The receipt correlates the exact recipe, World realization and runtime slots.
-data HeldWorldCellPlan = HeldWorldCellPlan CellSourcePlan [(Int,String)]
+newtype HeldWorldCellPlan = HeldWorldCellPlan CellSourcePlan
 
 data WorldCellPlanning result where
   IssueWorldCellPlan :: WorldCellPlanRequest -> WorldCellPlanning BS.ByteString
@@ -3018,22 +3018,9 @@ parseWorldCellPlan flags facts recipe = do
   analyzeOrderedCellWithImports inherited flags (worldCellTemplate recipe) (worldCellSource recipe)
     >>= either (throwIO . SourceRejection . renderCellSplitError) pure
 
-allocateWorldExpressionNames :: WorldCellRecipe -> CellSourcePlan -> [(Int,String)]
-allocateWorldExpressionNames recipe plan = snd (foldl' allocate (Set.empty,[]) expressions)
-  where
-    expressions = [ordinal | (ordinal,item) <- zip [0..] (cellPlanItems plan)
-      , sbKind (cellAnalysisVerdict item) == KExpr]
-    syntax = worldCellTemplate recipe ++ worldCellSource recipe
-    allocate (unavailable,issued) ordinal =
-      let candidates = iterate (++ "_") ("observation" ++ show ordinal)
-          available name = all (\candidate -> Set.notMember candidate unavailable
-            && not (candidate `isInfixOf` syntax)) [name,name ++ "_unit"]
-          name = head (filter available candidates)
-      in (Set.insert (name ++ "_unit") (Set.insert name unavailable),issued ++ [(ordinal,name)])
-
 encodeHeldWorldCellPlan :: WorldInputFacts -> IssuedWorldRealization -> WorldCellRecipe
   -> Maybe WorldCellOperandRequest -> HeldWorldCellPlan -> BS.ByteString
-encodeHeldWorldCellPlan facts realization recipe operand (HeldWorldCellPlan plan names) =
+encodeHeldWorldCellPlan facts realization recipe operand (HeldWorldCellPlan plan) =
   let text = WorldEncoding.encodeString . Text.pack
       digest = SHA256.hash . TextEncoding.encodeUtf8 . Text.pack
       templates = worldCellTurnTemplates recipe
@@ -3042,7 +3029,7 @@ encodeHeldWorldCellPlan facts realization recipe operand (HeldWorldCellPlan plan
         Just LetBinding -> "let"
         Just RecursiveBinding -> "recursive"
         Nothing -> "none"
-  in toStrictByteString (WorldEncoding.encodeListLen 11 <> text "TPCELLPLAN6"
+  in toStrictByteString (WorldEncoding.encodeListLen 10 <> text "TPCELLPLAN7"
     <> WorldEncoding.encodeBytes (worldInputsIdentityBytes facts)
     <> WorldEncoding.encodeBytes (worldInputsProducer facts)
     <> WorldEncoding.encodeBytes (digest (worldCellSource recipe))
@@ -3053,9 +3040,7 @@ encodeHeldWorldCellPlan facts realization recipe operand (HeldWorldCellPlan plan
     <> WorldEncoding.encodeListLen (fromIntegral (length (cellPlanItems plan)))
     <> foldMap (text . bindingForm) (cellPlanItems plan)
     <> maybe WorldEncoding.encodeNull (\(WorldCellOperandRequest _ sha) -> WorldEncoding.encodeBytes sha) operand
-    <> text (worldRealizationText realization)
-    <> WorldEncoding.encodeListLen (fromIntegral (length names))
-    <> foldMap (\(ordinal,name) -> WorldEncoding.encodeListLen 2 <> WorldEncoding.encodeInt ordinal <> text name) names)
+    <> text (worldRealizationText realization))
 
 data WorldCellRefusal = WorldCellUnsupported | WorldCellUnavailable | WorldCellCorrupt
   deriving (Eq, Show)
@@ -3063,13 +3048,13 @@ instance Exception WorldCellRefusal
 
 validateHeldWorldCell :: WorldInputFacts -> IssuedWorldRealization -> WorldCellPrepareRequest
   -> HeldWorldCellPlan -> Either WorldCellRefusal HeldWorldCellPlan
-validateHeldWorldCell facts realization question selected@(HeldWorldCellPlan plan names) =
+validateHeldWorldCell facts realization question selected@(HeldWorldCellPlan plan) =
   let slots = worldCellPrepareSlots question
       matches (ordinal,slot) (index,item) = ordinal == fromIntegral index && case (sbKind (cellAnalysisVerdict item),slot) of
         (KDecl,PlannedPrologue _) -> index == 0 && cellAnalysisPrologueOnly item
         (KDecl,PlannedDeclaration _) -> not (cellAnalysisPrologueOnly item)
         (KBind,PlannedBind _) -> True
-        (KExpr,PlannedExpression _ name) -> lookup index names == Just name
+        (KExpr,PlannedExpression) -> True
         _ -> False
       actual = zip [0..] (cellPlanItems plan)
   in if encodeHeldWorldCellPlan facts realization (worldCellPrepareRecipe question)
@@ -3095,7 +3080,7 @@ runHeldWorldCellPlanning baseEnv timing (HeldCompilerWorld facts realization _ _
       IssueWorldCellPlan {} -> "world.cell.plan_parses"
       CheckWorldCellPlan {} -> "world.cell.admission_parses") 1)
     plan <- liftIO (parseWorldCellPlan (hsc_dflags baseEnv) facts recipe)
-    let selected = HeldWorldCellPlan plan (allocateWorldExpressionNames recipe plan)
+    let selected = HeldWorldCellPlan plan
     liftIO (requireCompilerExecutorOpen executor)
     case operation of
       IssueWorldCellPlan _ -> do
@@ -3610,10 +3595,10 @@ renderHeldWorldCellStage flags question plan items offset = do
       pure (WorldRenderedOriginal original purpose path)
     _ -> do
       checking <- either fail pure (replaceTemplateModuleHeader "module CellCheck where" (worldCellTemplate recipe))
-      let valueSlots = [(fromIntegral ordinal,generation,observation) | (ordinal,slot) <- slots
-            , (generation,observation) <- case slot of
-                PlannedBind value -> [(value,Nothing)]
-                PlannedExpression value name -> [(value,Just name)]
+      let valueSlots = [(fromIntegral ordinal,placement) | (ordinal,slot) <- slots
+            , placement <- case slot of
+                PlannedBind value -> [ValuePlacement value]
+                PlannedExpression -> [ExpressionPlacement]
                 _ -> []]
       unless (length valueSlots == length slots) (throwIO WorldCellCorrupt)
       initial <- either fail pure (prepareTypedSegmentSource checking plan reservation valueSlots)
@@ -3649,16 +3634,16 @@ worldPurposeMatchesStage question offset plan purpose = case (typedPurposePlan p
       && all ((/= KDecl) . sbKind . cellAnalysisVerdict) (cellPlanItems plan)
   (Nothing,Just original) -> case (slots,cellPlanItems plan) of
     ([(_,slot)],[item]) -> sbKind (cellAnalysisVerdict item) == KDecl
-      && plannedModule original == sessionModuleString (SessionModule LibMod (Generation (slotGeneration slot)))
+      && maybe False (\generation -> plannedModule original == sessionModuleString (SessionModule LibMod (Generation generation))) (slotGeneration slot)
       && map cellAnalysisSourceItems (cellPlanItems (plannedCheckPlan original)) == map cellAnalysisSourceItems (cellPlanItems plan)
     _ -> False
   _ -> False
   where
     slots = take (length (cellPlanItems plan)) (drop offset (worldCellPrepareSlots question))
-    slotGeneration (PlannedPrologue value) = value
-    slotGeneration (PlannedDeclaration value) = value
-    slotGeneration (PlannedBind value) = value
-    slotGeneration (PlannedExpression value _) = value
+    slotGeneration (PlannedPrologue value) = Just value
+    slotGeneration (PlannedDeclaration value) = Just value
+    slotGeneration (PlannedBind value) = Just value
+    slotGeneration PlannedExpression = Nothing
 
 worldCellPrefixOriginalSummaries :: WorldCellPrefix -> [ModSummary]
 worldCellPrefixOriginalSummaries (WorldCellPrefix _ _ graph _ _ _ _ _) =
@@ -3934,13 +3919,14 @@ advanceWorldCellPrefix executor facts question offset current result completion 
   let environment = prHscEnv (pprPipelineResult result)
       captures = prProducedSessionInterfaces (pprPipelineResult result)
   slotByModule <- foldM (\known (ordinal,slot) -> do
-    let owner = case slot of
-          PlannedPrologue value -> SessionModule LibMod (Generation value)
-          PlannedDeclaration value -> SessionModule LibMod (Generation value)
-          PlannedBind value -> SessionModule ValMod (Generation value)
-          PlannedExpression value _ -> SessionModule ValMod (Generation value)
-    when (Map.member owner known) (throwIO WorldCellCorrupt)
-    pure (Map.insert owner ordinal known)) Map.empty (worldCellPrepareSlots question)
+    let owners = case slot of
+          PlannedPrologue value -> [SessionModule LibMod (Generation value)]
+          PlannedDeclaration value -> [SessionModule LibMod (Generation value)]
+          PlannedBind value -> [SessionModule ValMod (Generation value)]
+          PlannedExpression -> []
+    foldM (\selected owner -> do
+      when (Map.member owner selected) (throwIO WorldCellCorrupt)
+      pure (Map.insert owner ordinal selected)) known owners) Map.empty (worldCellPrepareSlots question)
   additions <- fmap concat $ forM captures $ \capture -> do
     let (owner,body) = capturedSessionInterfaceBody capture
         (_,selected) = capturedSessionCompilerProduct capture
@@ -9579,7 +9565,7 @@ heldWorldCellQuestion :: HeldWorldCellAdmission -> WorldCellPrepareRequest
 heldWorldCellQuestion (HeldWorldCellAdmission _ _ question _ _ _ _ _) = question
 
 heldWorldCellPlan :: HeldWorldCellAdmission -> CellSourcePlan
-heldWorldCellPlan (HeldWorldCellAdmission _ _ _ (HeldWorldCellPlan plan _) _ _ _ _) = plan
+heldWorldCellPlan (HeldWorldCellAdmission _ _ _ (HeldWorldCellPlan plan) _ _ _ _) = plan
 
 heldWorldCellSlots :: HeldWorldCellAdmission -> [(Word64,PlannedCellSlot)]
 heldWorldCellSlots = worldCellPrepareSlots . heldWorldCellQuestion
@@ -10236,7 +10222,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                               pure (Right (HeldWorldCellAdmission phase
                                 (HeldWorldQueryBinding (worldInputsIdentity facts) issued) question plan grant executor prefix operand))
                     _ -> pure (Left WorldCellUnavailable)
-                prepareWorldCellStage (HeldWorldCellAdmission issuingPhase expected question (HeldWorldCellPlan plan _) _ executor prefixRef _) = runGuarded $ do
+                prepareWorldCellStage (HeldWorldCellAdmission issuingPhase expected question (HeldWorldCellPlan plan) _ executor prefixRef _) = runGuarded $ do
                   unless (issuingPhase == phase) (throwIO CheckedPurposeMismatch)
                   requireCompilerExecutorOpen executor
                   held <- readIORef heldWorld

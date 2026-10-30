@@ -163,18 +163,27 @@ pub struct CompilerWorldCellPlan {
     operand: Option<Arc<crate::compiler_world::CompilerWorldCellOperand>>,
     producer_sha256: [u8; 32],
     items: Vec<ParsedCellPlanItem>,
-    expression_names: WorldExpressionNames,
     receipt: Arc<[u8]>,
     observations: Arc<[u8]>,
     digest: [u8; 32],
-    allocation: Arc<()>,
+    allocation: Arc<WorldCellAllocation>,
     issued: AdmissionIssueGate,
 }
 
-/// Names observed fresh by the held compiler's actual lexical TYPE scope.
-/// This immutable projection reserves no generation or runtime value.
+/// Fresh identity for one admitted parser allocation. Clones retain this owner;
+/// independently admitted equal receipts must not share execution digests.
 #[derive(Debug)]
-struct WorldExpressionNames(std::collections::BTreeMap<usize, String>);
+struct WorldCellAllocation {
+    identity: uuid::Uuid,
+}
+
+impl WorldCellAllocation {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            identity: uuid::Uuid::new_v4(),
+        })
+    }
+}
 
 /// One-shot issuance for a live parser plan. A plan validates its requested
 /// slots first, then claims this gate exactly once, so one plan authorises one
@@ -213,11 +222,6 @@ impl CompilerWorldCellPlan {
     pub fn items(&self) -> &[ParsedCellPlanItem] {
         &self.items
     }
-    /// Read the compiler-issued name; allocation and checked-value authority
-    /// remain with this plan's one-shot runtime reservation.
-    pub fn expression_observation_name(&self, ordinal: usize) -> Option<&str> {
-        self.expression_names.0.get(&ordinal).map(String::as_str)
-    }
     pub fn receipt(&self) -> &[u8] {
         &self.receipt
     }
@@ -244,7 +248,7 @@ pub struct CompilerWorldCellReservation {
 }
 
 /// Untrusted placement requested by the runtime for one parsed item. Each
-/// variant carries its own generation and value reservations.
+/// generation-bearing variant carries its own value reservations.
 #[derive(Clone, Debug)]
 pub enum WorldCellReservationRequest {
     Prologue {
@@ -257,10 +261,7 @@ pub enum WorldCellReservationRequest {
         value: u64,
         bindings: Vec<(String, tidepool_repr::SessionVarId)>,
     },
-    Expression {
-        capture: u64,
-        binding: (String, tidepool_repr::SessionVarId),
-    },
+    Expression,
 }
 
 /// One item admitted against the actual parser plan. Its slot and binders are
@@ -275,18 +276,15 @@ impl ReservedWorldItem {
     pub fn bindings(&self) -> &[(String, tidepool_repr::SessionVarId)] {
         self.0.bindings()
     }
-    pub(crate) fn request_slot(&self) -> tidepool_extract_cmd::PlannedCellSlotRef<'_> {
-        use tidepool_extract_cmd::PlannedCellSlotRef as Slot;
+    pub(crate) fn request_slot(&self) -> tidepool_extract_cmd::PlannedCellSlot {
+        use tidepool_extract_cmd::PlannedCellSlot as Slot;
         match &self.0 {
             WorldCellReservationRequest::Prologue { declaration } => Slot::Prologue(*declaration),
             WorldCellReservationRequest::Declaration { declaration } => {
                 Slot::Declaration(*declaration)
             }
             WorldCellReservationRequest::Bind { value, .. } => Slot::Bind(*value),
-            WorldCellReservationRequest::Expression { capture, binding } => Slot::Expression {
-                generation: *capture,
-                observation: &binding.0,
-            },
+            WorldCellReservationRequest::Expression => Slot::Expression,
         }
     }
 }
@@ -302,17 +300,13 @@ impl WorldCellReservationRequest {
                 declaration: *declaration,
             },
             Self::Bind { value, .. } => Slot::Bind { value: *value },
-            Self::Expression { capture, binding } => Slot::Expression {
-                capture: *capture,
-                observation_name: binding.0.clone(),
-            },
+            Self::Expression => Slot::Expression,
         }
     }
     fn bindings(&self) -> &[(String, tidepool_repr::SessionVarId)] {
         match self {
-            Self::Prologue { .. } | Self::Declaration { .. } => &[],
+            Self::Prologue { .. } | Self::Declaration { .. } | Self::Expression => &[],
             Self::Bind { bindings, .. } => bindings,
-            Self::Expression { binding, .. } => std::slice::from_ref(binding),
         }
     }
 }
@@ -382,7 +376,7 @@ impl WorldCellAdmissionSubject {
 #[derive(Debug)]
 pub struct WorldCellAdmissionToken {
     defining_scope: u64,
-    allocation: Arc<()>,
+    allocation: Arc<WorldCellAllocation>,
     admission_digest: [u8; 32],
     items: Arc<[ReservedWorldItem]>,
 }
@@ -393,18 +387,18 @@ fn claim_and_issue_world_cell_admission(
     world_logical_id: &[u8; 32],
     producer_sha256: &[u8; 32],
     plan_digest: &[u8; 32],
-    allocation: &Arc<()>,
+    allocation: &Arc<WorldCellAllocation>,
     items: &[ParsedCellPlanItem],
-    expression_names: &WorldExpressionNames,
     subject: WorldCellAdmissionSubject,
     requests: Vec<WorldCellReservationRequest>,
 ) -> Result<WorldCellAdmissionToken, CompileError> {
-    let reserved = admit_world_cell_reservations(items, expression_names, requests)?;
+    let reserved = admit_world_cell_reservations(items, requests)?;
     let admission_digest = world_cell_admission_digest(
         world_logical_id,
         producer_sha256,
         plan_digest,
         &subject,
+        allocation,
         &reserved,
     );
     if admission_digest == [0; 32] {
@@ -420,7 +414,7 @@ fn claim_and_issue_world_cell_admission(
 }
 
 fn consume_world_cell_admission(
-    allocation: &Arc<()>,
+    allocation: &Arc<WorldCellAllocation>,
     token: WorldCellAdmissionToken,
 ) -> Result<(Arc<[ReservedWorldItem]>, [u8; 32]), CompileError> {
     if !Arc::ptr_eq(allocation, &token.allocation) {
@@ -446,7 +440,6 @@ impl CompilerWorldCellPlan {
             self.digest(),
             &self.allocation,
             &self.items,
-            &self.expression_names,
             subject,
             requests,
         )
@@ -472,6 +465,7 @@ fn world_cell_admission_digest(
     producer_sha256: &[u8; 32],
     plan_digest: &[u8; 32],
     subject: &WorldCellAdmissionSubject,
+    allocation: &WorldCellAllocation,
     reserved: &[ReservedWorldItem],
 ) -> [u8; 32] {
     use crate::checked_cell::CheckedPlannedCellSlot as Slot;
@@ -480,7 +474,8 @@ fn world_cell_admission_digest(
         digest.update(&(bytes.len() as u64).to_le_bytes());
         digest.update(bytes);
     };
-    frame(b"TidepoolRuntimeWorldCellAdmission1");
+    frame(b"TidepoolRuntimeWorldCellAdmission2");
+    frame(allocation.identity.as_bytes());
     frame(&subject.owner_identity);
     frame(&subject.owner_epoch.to_le_bytes());
     frame(&subject.session.to_le_bytes());
@@ -495,7 +490,10 @@ fn world_cell_admission_digest(
             Slot::Prologue { declaration } => (0, *declaration),
             Slot::Declaration { declaration } => (1, *declaration),
             Slot::Bind { value } => (2, *value),
-            Slot::Expression { capture, .. } => (3, *capture),
+            Slot::Expression => {
+                frame(&[3]);
+                continue;
+            }
         };
         frame(&[kind]);
         frame(&generation.to_le_bytes());
@@ -513,16 +511,14 @@ fn world_cell_admission_digest(
 
 fn admit_world_cell_reservations(
     items: &[ParsedCellPlanItem],
-    expression_names: &WorldExpressionNames,
     requests: Vec<WorldCellReservationRequest>,
 ) -> Result<Vec<ReservedWorldItem>, CompileError> {
-    validate_world_cell_reservations(items, expression_names, &requests)?;
+    validate_world_cell_reservations(items, &requests)?;
     Ok(requests.into_iter().map(ReservedWorldItem).collect())
 }
 
 fn validate_world_cell_reservations(
     items: &[ParsedCellPlanItem],
-    expression_names: &WorldExpressionNames,
     reserved: &[WorldCellReservationRequest],
 ) -> Result<(), CompileError> {
     use crate::checked_cell::CheckedPlannedCellSlot as Slot;
@@ -545,24 +541,17 @@ fn validate_world_cell_reservations(
             (ParsedCellPlanKind::Bind, Slot::Bind { value }) => {
                 (*value, item.binders().iter().map(String::as_str).collect())
             }
-            (
-                ParsedCellPlanKind::Expression,
-                Slot::Expression {
-                    capture,
-                    observation_name,
-                },
-            ) if expression_names.0.get(&item.index()) == Some(observation_name) => {
-                (*capture, vec![observation_name.as_str()])
-            }
+            (ParsedCellPlanKind::Expression, Slot::Expression) => continue,
             _ => return Err(failure("world cell slot differs from parsed item kind")),
         };
         let module = match &slot {
             Slot::Prologue { .. } | Slot::Declaration { .. } => {
                 tidepool_repr::SessionModule::lib(tidepool_repr::Generation(generation))
             }
-            Slot::Bind { .. } | Slot::Expression { .. } => {
+            Slot::Bind { .. } => {
                 tidepool_repr::SessionModule::val(tidepool_repr::Generation(generation))
             }
+            Slot::Expression => unreachable!("expression has no generation"),
         };
         if generation == 0
             || !generations.insert(module)
@@ -629,7 +618,6 @@ pub(crate) fn admit_world_plan(
         operand,
         producer_sha256: producer,
         items: facts.items,
-        expression_names: facts.expression_names,
         observations: facts.observations,
         receipt: receipt.into(),
         digest: facts.digest,
@@ -640,11 +628,10 @@ pub(crate) fn admit_world_plan(
 
 struct WorldParserFacts {
     items: Vec<ParsedCellPlanItem>,
-    expression_names: WorldExpressionNames,
     realization: tidepool_extract_cmd::WorldRealizationRef,
     observations: Arc<[u8]>,
     digest: [u8; 32],
-    allocation: Arc<()>,
+    allocation: Arc<WorldCellAllocation>,
 }
 
 fn admit_world_parser_receipt(
@@ -655,14 +642,14 @@ fn admit_world_parser_receipt(
     receipt: &[u8],
 ) -> Result<WorldParserFacts, CompileError> {
     let value = decode(&receipt)?;
-    let fields = crate::checked_cell::row(&value, 11)?;
+    let fields = crate::checked_cell::row(&value, 10)?;
     let hash = |value: &Value| -> Result<[u8; 32], CompileError> {
         match value {
             Value::Bytes(bytes) => bytes.as_slice().try_into().map_err(failure),
             _ => Err(failure("world parser hash")),
         }
     };
-    if text(&fields[0])? != "TPCELLPLAN6"
+    if text(&fields[0])? != "TPCELLPLAN7"
         || hash(&fields[1])? != *expected_world
         || hash(&fields[2])? != producer
         || hash(&fields[3])? != <[u8; 32]>::from(Sha256::digest(recipe.source.as_bytes()))
@@ -695,59 +682,16 @@ fn admit_world_parser_receipt(
     let items = admit_parser_items(observations, &fields[7])?;
     let realization = tidepool_extract_cmd::WorldRealizationRef::parse(text(&fields[9])?)
         .map_err(|_| failure("world parser realization"))?;
-    let expression_names = admit_world_expression_names(&items, &fields[10])?;
     let mut digest = Sha256::new();
     digest.update(b"TidepoolWorldCellPlan1\0");
     digest.update(&receipt);
     Ok(WorldParserFacts {
         items,
-        expression_names,
         realization,
         observations: observations.clone().into(),
         digest: digest.finalize().into(),
-        allocation: Arc::new(()),
+        allocation: WorldCellAllocation::new(),
     })
-}
-
-fn admit_world_expression_names(
-    items: &[ParsedCellPlanItem],
-    value: &Value,
-) -> Result<WorldExpressionNames, CompileError> {
-    let mut expression_names = std::collections::BTreeMap::new();
-    let mut names = std::collections::BTreeSet::new();
-    let mut last_ordinal = None;
-    for value in list(value, items.len())? {
-        let row = crate::checked_cell::row(value, 2)?;
-        let ordinal = number(&row[0])?;
-        let name = text(&row[1])?;
-        if last_ordinal.is_some_and(|previous| ordinal <= previous)
-            || items
-                .get(ordinal)
-                .is_none_or(|item| item.kind() != ParsedCellPlanKind::Expression)
-            || !name.starts_with("observation")
-            || name.len() > 65536
-            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            || names.contains(name)
-            || names.contains(&format!("{name}_unit"))
-        {
-            return Err(failure("world parser expression name differs"));
-        }
-        names.insert(format!("{name}_unit"));
-        names.insert(name.to_owned());
-        expression_names.insert(ordinal, name.to_owned());
-        last_ordinal = Some(ordinal);
-    }
-    if expression_names.len()
-        != items
-            .iter()
-            .filter(|item| item.kind() == ParsedCellPlanKind::Expression)
-            .count()
-    {
-        return Err(failure(
-            "world parser expression names do not cover its items",
-        ));
-    }
-    Ok(WorldExpressionNames(expression_names))
 }
 
 pub(crate) fn parse(
@@ -1127,13 +1071,11 @@ mod tests {
             source_ordinals: Vec::new(),
         };
         let binding = || ("x".into(), tidepool_repr::SessionVarId::from_extract(91));
-        let names = WorldExpressionNames(Default::default());
         assert!(admit_world_cell_reservations(
             &[
                 item(ParsedCellPlanKind::Declaration, ""),
                 item(ParsedCellPlanKind::Bind, "x")
             ],
-            &names,
             vec![
                 Request::Declaration { declaration: 1 },
                 Request::Bind {
@@ -1148,7 +1090,6 @@ mod tests {
                 item(ParsedCellPlanKind::Prologue, ""),
                 item(ParsedCellPlanKind::Declaration, "")
             ],
-            &names,
             vec![
                 Request::Prologue { declaration: 1 },
                 Request::Declaration { declaration: 1 }
@@ -1160,7 +1101,6 @@ mod tests {
                 item(ParsedCellPlanKind::Bind, "x"),
                 item(ParsedCellPlanKind::Bind, "x")
             ],
-            &names,
             vec![
                 Request::Bind {
                     value: 1,
@@ -1173,7 +1113,7 @@ mod tests {
             ],
         )
         .is_err());
-        assert!(admit_world_cell_reservations(&[], &names, Vec::new()).is_ok());
+        assert!(admit_world_cell_reservations(&[], Vec::new()).is_ok());
     }
 
     /// The world identity and parser facts `admit_world_plan` would retain
@@ -1198,7 +1138,7 @@ mod tests {
         let hash = |bytes: &[u8]| Value::Bytes(Sha256::digest(bytes).to_vec());
         let fields = legacy.as_array().unwrap();
         let receipt = Value::Array(vec![
-            Value::Text("TPCELLPLAN6".into()),
+            Value::Text("TPCELLPLAN7".into()),
             Value::Bytes(world.to_vec()),
             Value::Bytes(producer.to_vec()),
             hash(recipe.source.as_bytes()),
@@ -1216,7 +1156,6 @@ mod tests {
             fields[7].clone(),
             Value::Null,
             Value::Text(format!("{}.1", "00".repeat(32))),
-            Value::Array(Vec::new()),
         ]);
         (recipe, world, producer, receipt)
     }
@@ -1253,77 +1192,6 @@ mod tests {
     }
 
     #[test]
-    fn world_expression_names_cover_exact_items_and_bind_reserved_slots() {
-        let (recipe, world, producer, receipt) = world_plan_fixture();
-        let facts = admit_world_parser_receipt(&world, &recipe, producer, None, &encoded(&receipt))
-            .unwrap();
-        let mut item = facts.items.into_iter().next().unwrap();
-        item.kind = ParsedCellPlanKind::Expression;
-        item.binding_form = None;
-        item.binders.clear();
-        let row = |ordinal: usize, name: &str| {
-            Value::Array(vec![(ordinal as u64).into(), Value::Text(name.into())])
-        };
-        let rows = |values| Value::Array(values);
-        let names = admit_world_expression_names(
-            std::slice::from_ref(&item),
-            &rows(vec![row(0, "observation0")]),
-        )
-        .unwrap();
-        let request = |name: &str| WorldCellReservationRequest::Expression {
-            capture: 7,
-            binding: (name.into(), tidepool_repr::SessionVarId::from_extract(91)),
-        };
-        assert!(admit_world_cell_reservations(
-            std::slice::from_ref(&item),
-            &names,
-            vec![request("observation0")]
-        )
-        .is_ok());
-        assert!(admit_world_cell_reservations(
-            std::slice::from_ref(&item),
-            &names,
-            vec![request("observation1")]
-        )
-        .is_err());
-        for invalid in [
-            rows(vec![]),
-            rows(vec![row(1, "observation0")]),
-            rows(vec![row(0, "observation0"), row(0, "observation1")]),
-            rows(vec![row(0, "another")]),
-        ] {
-            assert!(admit_world_expression_names(std::slice::from_ref(&item), &invalid).is_err());
-        }
-        let mut second =
-            admit_world_parser_receipt(&world, &recipe, producer, None, &encoded(&receipt))
-                .unwrap()
-                .items
-                .into_iter()
-                .next()
-                .unwrap();
-        second.kind = ParsedCellPlanKind::Expression;
-        second.binding_form = None;
-        second.binders.clear();
-        second.index = 1;
-        let items = [item, second];
-        for (first, next) in [
-            ("observation0", "observation0"),
-            ("observation0", "observation0_unit"),
-            ("observation0_unit", "observation0"),
-        ] {
-            assert!(
-                admit_world_expression_names(&items, &rows(vec![row(0, first), row(1, next)]))
-                    .is_err()
-            );
-        }
-        assert!(admit_world_expression_names(
-            &items,
-            &rows(vec![row(0, "observation0"), row(1, "observation1")])
-        )
-        .is_ok());
-    }
-
-    #[test]
     fn world_parser_receipt_binds_world_canonical_producer_and_authored_recipe() {
         let (recipe, world, producer, receipt) = world_plan_fixture();
         let (_, _, legacy) = fixture();
@@ -1344,19 +1212,10 @@ mod tests {
                 bindings: Vec::new(),
             },
         ] {
-            assert!(admit_world_cell_reservations(
-                &admitted.items,
-                &admitted.expression_names,
-                vec![bad]
-            )
-            .is_err());
+            assert!(admit_world_cell_reservations(&admitted.items, vec![bad]).is_err());
         }
-        let reserved = admit_world_cell_reservations(
-            &admitted.items,
-            &admitted.expression_names,
-            vec![request(7, "owned")],
-        )
-        .unwrap();
+        let reserved =
+            admit_world_cell_reservations(&admitted.items, vec![request(7, "owned")]).unwrap();
         let subject = |owner| {
             WorldCellAdmissionSubject::new(
                 owner,
@@ -1372,6 +1231,7 @@ mod tests {
             &producer,
             &admitted.digest,
             &subject([7; 16]),
+            &admitted.allocation,
             &reserved,
         );
         assert_ne!(digest, [0; 32]);
@@ -1382,6 +1242,7 @@ mod tests {
                 &producer,
                 &admitted.digest,
                 &subject([8; 16]),
+                &admitted.allocation,
                 &reserved
             )
         );
@@ -1397,7 +1258,6 @@ mod tests {
                 digest,
                 allocation,
                 &admitted.items,
-                &admitted.expression_names,
                 subject([7; 16]),
                 vec![request(7, "owned")],
             )
@@ -1468,6 +1328,83 @@ mod tests {
     }
 
     #[test]
+    fn equal_expression_admissions_have_fresh_allocation_identity() {
+        let item = || ParsedCellPlanItem {
+            index: 0,
+            kind: ParsedCellPlanKind::Expression,
+            binding_form: None,
+            binders: Vec::new(),
+            source: "pure ()".into(),
+            span: ParsedCellPlanSpan {
+                start_line: 1,
+                start_column: 1,
+                end_line: 1,
+                end_column: 8,
+            },
+            source_ordinals: vec![0],
+        };
+        let first = WorldCellAllocation::new();
+        let same = first.clone();
+        let other = WorldCellAllocation::new();
+        let subject =
+            || WorldCellAdmissionSubject::new([7; 16], 3, 4, 5, Vec::<Vec<u8>>::new()).unwrap();
+        let issue = |allocation: &Arc<WorldCellAllocation>, gate: &AdmissionIssueGate, requests| {
+            claim_and_issue_world_cell_admission(
+                gate,
+                &[9; 32],
+                &[8; 32],
+                &[6; 32],
+                allocation,
+                &[item()],
+                subject(),
+                requests,
+            )
+        };
+        let gate = AdmissionIssueGate::default();
+        assert!(issue(
+            &first,
+            &gate,
+            vec![WorldCellReservationRequest::Bind {
+                value: 1,
+                bindings: vec![]
+            }]
+        )
+        .is_err());
+        let token = issue(&first, &gate, vec![WorldCellReservationRequest::Expression]).unwrap();
+        assert!(issue(&first, &gate, vec![WorldCellReservationRequest::Expression]).is_err());
+        let digest = token.admission_digest;
+        let (items, same_digest) = consume_world_cell_admission(&same, token).unwrap();
+        assert_eq!(digest, same_digest);
+        assert_eq!(
+            items[0].slot(),
+            crate::checked_cell::CheckedPlannedCellSlot::Expression
+        );
+        assert!(items[0].bindings().is_empty());
+        let other_token = issue(
+            &other,
+            &AdmissionIssueGate::default(),
+            vec![WorldCellReservationRequest::Expression],
+        )
+        .unwrap();
+        assert_ne!(digest, other_token.admission_digest);
+        assert!(consume_world_cell_admission(&first, other_token).is_err());
+        let reserved =
+            admit_world_cell_reservations(&[item()], vec![WorldCellReservationRequest::Expression])
+                .unwrap();
+        assert_eq!(
+            world_cell_admission_digest(
+                &[9; 32],
+                &[8; 32],
+                &[6; 32],
+                &subject(),
+                &first,
+                &reserved
+            ),
+            world_cell_admission_digest(&[9; 32], &[8; 32], &[6; 32], &subject(), &same, &reserved)
+        );
+    }
+
+    #[test]
     fn live_plan_issues_its_admission_token_once() {
         let (recipe, world, producer, receipt) = world_plan_fixture();
         let admitted =
@@ -1481,7 +1418,6 @@ mod tests {
                 &admitted.digest,
                 &admitted.allocation,
                 &admitted.items,
-                &admitted.expression_names,
                 WorldCellAdmissionSubject::new([7; 16], 3, 4, 5, Vec::<Vec<u8>>::new()).unwrap(),
                 vec![WorldCellReservationRequest::Bind {
                     value: generation,

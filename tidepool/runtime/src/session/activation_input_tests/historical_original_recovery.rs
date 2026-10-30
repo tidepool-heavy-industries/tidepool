@@ -538,25 +538,20 @@ fn execute_historical_cell(
                             &binder.name,
                             compiled.code(),
                             binder,
-                            reservation.generation(),
+                            reservation.value_generation().unwrap(),
                             settlement,
                         ),
                         _ => resident.run_projected_bind_with_sites(
                             "historical-original",
                             compiled.code(),
                             &bound,
-                            reservation.generation(),
+                            reservation.value_generation().unwrap(),
                             settlement,
                         ),
                     }
                 } else {
                     assert_eq!(bound.len(), 1);
-                    resident.run_observation_with_sites(
-                        compiled.code(),
-                        &bound[0],
-                        reservation.generation(),
-                        settlement,
-                    )
+                    resident.run_with_sites("expression_discard", compiled.code(), settlement)
                 }
             })
             .unwrap();

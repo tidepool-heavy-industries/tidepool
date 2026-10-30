@@ -102,7 +102,7 @@ import Data.Word (Word64)
 import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.TypedSegment.Types
   ( TypedSegmentPlan, typedSegmentPlan, typedSegmentPlanDigest, GeneratedSegmentOperations(..)
-  , TypedItemPlan(..), TypedItemBody(..) )
+  , TypedItemPlan(..), TypedItemPlacement(..), TypedItemBody(..) )
 import Tidepool.CheckedCell
   ( renderCheckedTypeWitness, renderRequestTypeSignatures
   , CellExpressionPlan(..), ExpressionLiftPlan(..) )
@@ -986,7 +986,7 @@ data PreparedTypedSegmentSource = PreparedTypedSegmentSource
   }
 
 prepareTypedSegmentSource :: String -> CellSourcePlan -> String
-  -> [(Int, Word64, Maybe String)] -> Either String PreparedTypedSegmentSource
+  -> [(Int, TypedItemPlacement)] -> Either String PreparedTypedSegmentSource
 -- Private helpers avoid authored syntax, including capture companions.
 prepareTypedSegmentSource template sourcePlan reservation slots = do
   let items = cellPlanItems sourcePlan
@@ -1007,17 +1007,17 @@ prepareTypedSegmentSource template sourcePlan reservation slots = do
   planned <- sequence
     [ let names = sbBinders (cellAnalysisVerdict item)
           entry = reserve "item" ordinal
-       in case (sbKind (cellAnalysisVerdict item), cellAnalysisBindingForm item, observation) of
-        (KBind, Just LetBinding, Nothing) -> Right (TypedItemPlan ordinal entry generation
+       in case (sbKind (cellAnalysisVerdict item), cellAnalysisBindingForm item, placement) of
+        (KBind, Just LetBinding, ValuePlacement generation) -> Right (TypedItemPlan ordinal entry (ValuePlacement generation)
           (LetItem (reserve "let" ordinal) names))
-        (KBind, Just ActionBinding, Nothing) -> Right (TypedItemPlan ordinal entry generation
+        (KBind, Just ActionBinding, ValuePlacement generation) -> Right (TypedItemPlan ordinal entry (ValuePlacement generation)
           (ActionItem (reserve "step" ordinal) (reserve "probe" ordinal) (reserve "match" ordinal) names))
-        (KBind, Just RecursiveBinding, Nothing) -> Right (TypedItemPlan ordinal entry generation
+        (KBind, Just RecursiveBinding, ValuePlacement generation) -> Right (TypedItemPlan ordinal entry (ValuePlacement generation)
           (ActionItem (reserve "step" ordinal) (reserve "probe" ordinal) (reserve "match" ordinal) names))
-        (KExpr, Nothing, Just name) | not (null name), not (name `isInfixOf` occupied) ->
-          Right (TypedItemPlan ordinal entry generation (ObservationItem (reserve "probe" ordinal) name))
+        (KExpr, Nothing, ExpressionPlacement) ->
+          Right (TypedItemPlan ordinal entry ExpressionPlacement (ObservationItem (reserve "probe" ordinal)))
         _ -> Left "typed segment reservation differs from its parser statement form"
-    | (item, (ordinal, generation, observation)) <- zip items slots ]
+    | (item, (ordinal, placement)) <- zip items slots ]
   plan <- either (Left . show) Right (typedSegmentPlan reservation root planned)
   -- The compiler support import selects its pinned package rather than home source.
   protected <- replaceOnce "{{CELL_PRAGMAS}}"
@@ -1028,7 +1028,7 @@ prepareTypedSegmentSource template sourcePlan reservation slots = do
   renamedRoot <- replaceImportRendering "__tidepool_cell_check ::" (literalImportRendering (root ++ " ::")) rendered
     >>= replaceImportRendering "__tidepool_cell_check =" (literalImportRendering (root ++ " ="))
   let sealed = appendImportRendering renamedRoot (literalImportRendering
-        ("\n-- tidepool-typed-segment-plan-v1 " ++ typedSegmentPlanDigest plan ++ "\n"))
+        ("\n-- tidepool-typed-segment-plan-v2 " ++ typedSegmentPlanDigest plan ++ "\n"))
   pure (PreparedTypedSegmentSource plan (importRenderingSource sealed) protected generatedLineOffset
     (GeneratedSegmentOperations qualifier) sealed)
 

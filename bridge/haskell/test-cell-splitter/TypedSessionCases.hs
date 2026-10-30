@@ -72,7 +72,7 @@ import Tidepool.TypedSegment
   ( PendingTypedSegment
   , typedSegmentItems, pendingSegmentItems, typedItemCaptures, typedCaptureIdentifier
   , typedCaptureType, typedCaptureFixity, typedItemInputs, typedInputCapture
-  , typedItemPlan, TypedItemPlan(..) )
+  , typedItemPlan, TypedItemPlan(..), TypedItemPlacement(..) )
 
 data SessionBoundaryFailure = HydrationCompletionRefused | PublicationCompletionRefused
   deriving (Eq, Show)
@@ -181,7 +181,7 @@ acquirePrefixFixture = do
             , "__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"
             ]
           expectedCaptures = [(0, ["first"]), (1, []), (2, []), (3, ["delayed"]), (4, []), (5, ["later"])]
-          reservations = [(ordinal, fromIntegral (ordinal + 1), Nothing) | ordinal <- [0 .. 5]]
+          reservations = [(ordinal, ValuePlacement (fromIntegral (ordinal + 1))) | ordinal <- [0 .. 5]]
       sourcePlan <- analyzeOrderedCellWithFlags flags template body >>= either (fail . show) pure
       source <- either fail pure (prepareTypedSegmentSource template sourcePlan (replicate 64 'd') reservations)
       writeFile target (preparedTypedSegmentSource source)
@@ -266,7 +266,7 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
     _ -> fail "Session component control changed the resident local-fixity boundary"
   sourcePlan <- analyzeCellWithFlags flags template body >>= either (fail . show) pure
   source <- either fail pure (prepareTypedSegmentSource template sourcePlan (replicate 64 'a')
-    [(0, 701, Nothing), (1, 702, Nothing)])
+    [(0, ValuePlacement 701), (1, ValuePlacement 702)])
   let plan = preparedTypedSegmentPlan source
   writeFile target (preparedTypedSegmentSource source)
   purpose <- typedSegmentFixturePurpose flags source target "TypedSessionCaptures"
