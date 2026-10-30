@@ -749,7 +749,8 @@
             "members": {
               "exact": [],
               "exclude_exact": [
-                "recovery::tests::observed_read_leaves_a_live_journal_and_its_torn_tail_untouched"
+                "recovery::tests::observed_read_leaves_a_live_journal_and_its_torn_tail_untouched",
+                "resident_actor::owned_workbench::model_tests::closed_notebook_realm_cleanup_preserves_forward_and_entry_fences"
               ],
               "exclude_modules": [
                 "resident_actor::commands::render::tests"
@@ -806,7 +807,8 @@
             "isolation": "process",
             "members": {
               "exact": [
-                "recovery::tests::observed_read_leaves_a_live_journal_and_its_torn_tail_untouched"
+                "recovery::tests::observed_read_leaves_a_live_journal_and_its_torn_tail_untouched",
+                "resident_actor::owned_workbench::model_tests::closed_notebook_realm_cleanup_preserves_forward_and_entry_fences"
               ],
               "exclude_exact": [],
               "exclude_modules": [],

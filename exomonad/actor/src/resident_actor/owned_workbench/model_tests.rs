@@ -173,6 +173,74 @@ fn execution_with_id(
 }
 
 #[tokio::test]
+async fn closed_notebook_realm_cleanup_preserves_forward_and_entry_fences() {
+    crate::resident_workbench::with_test_compiler_owner(|preparation| async move {
+        let source = crate::ActorWorkbenchSource::new("", Vec::new()).bind_preparation(preparation);
+        let mut owned = execution(source, Arc::new(ModelOwner::default()));
+        let context = owned.state.effects.context.clone();
+        let workbench = owned.workbench.as_ref().unwrap();
+        let runner = workbench.boundary_runner();
+        let machines = runner.machines_for_test().clone();
+        let registration = owned.cleanup.registration();
+        let realm = RealmId::fresh();
+        owned.state.effects.invocation_work.close();
+
+        for after_cleanup in [false, true] {
+            let refused = registration
+                .scope(runner.public_visibility_snapshot(context.clone()))
+                .await;
+            assert!(matches!(
+                refused,
+                Err(crate::ResidentActorWorkbenchError::ExecutionOwnerClosed(
+                    crate::resident_workbench::ExecutionOwnerKind::Notebook
+                ))
+            ));
+            if !after_cleanup {
+                registration
+                    .scope(runner.close_realm_wait(context.clone(), realm, Duration::from_secs(1)))
+                    .await
+                    .expect("owned realm cleanup remains admitted after forward work closes");
+            }
+        }
+        owned.cleanup.disarm_if_native_confirmed();
+
+        let id = context.placement.session;
+        let original = machines.checkout_run(id).unwrap().detach();
+        let original_entry = original.entry_identity().clone();
+        machines.insert_idle(
+            id,
+            Box::new(ResidentSession::unbootstrapped(
+                frunk::HNil,
+                tidepool_mcp::CapturedOutput::new(),
+                tidepool_runtime::DEFAULT_NURSERY_SIZE,
+                None,
+            )),
+        );
+        assert!(matches!(
+            original.restore_suspended(Vec::new()),
+            tidepool_runtime::session::registry::CheckoutSettlement::Stale(entry)
+                if entry.same_entry(&original_entry)
+        ));
+        let replacement = machines.checkout_run(id).unwrap().detach();
+        let replacement_entry = replacement.entry_identity().clone();
+        replacement.restore_suspended(Vec::new());
+        assert!(!replacement_entry.same_entry(&original_entry));
+        assert!(matches!(
+            registration.scope(runner.close_realm(context, realm)).await,
+            Err(crate::ResidentActorWorkbenchError::ActorProtocol(_))
+        ));
+        let replacement = machines.checkout_run(id).unwrap().detach();
+        assert!(replacement.entry_identity().same_entry(&replacement_entry));
+        replacement.restore_suspended(Vec::new());
+        assert_eq!(
+            machines.kind(id),
+            Some(tidepool_runtime::session::SlotKind::Idle)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn blocking_source_check_keeps_exact_execution_owner_on_error_and_unwind() {
     crate::resident_workbench::with_test_compiler_owner(
         blocking_source_check_keeps_exact_execution_owner_on_error_and_unwind_with_preparation,

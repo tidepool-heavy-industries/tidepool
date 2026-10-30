@@ -1171,7 +1171,10 @@ def unit_families(package, target):
     if package == "exomonad-actor":
         pure = ["after_tool", "call_timing", "capabilities", "descriptor", "identity", "lineage", "mailbox", "model_permissions", "notification", "prompt_catalog", "role", "status_tool", "tool_contract", "typed_request", "wait", "workbench_display", "resident_actor::commands::render::tests"]
         owned = ["agent_spec", "cell_context", "cell_model", "command_jobs", "conversation", "forms", "initial_context", "initial_context_properties", "interactive_session", "jev", "kernel", "local_actor", "mount", "recovery", "request", "request_effect", "request_reply_tool", "resident_actor", "resident_interactive", "resident_tools", "resident_workbench", "runtime_observation", "start", "termination"]
-        pure_cases = ["recovery::tests::observed_read_leaves_a_live_journal_and_its_torn_tail_untouched"]
+        pure_cases = [
+            "recovery::tests::observed_read_leaves_a_live_journal_and_its_torn_tail_untouched",
+            "resident_actor::owned_workbench::model_tests::closed_notebook_realm_cleanup_preserves_forward_and_entry_fences",
+        ]
         return {
             "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure, "exact": pure_cases}),
             "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": owned, "exclude_exact": pure_cases, "exclude_modules": ["resident_actor::commands::render::tests"]}, delegated=True),
