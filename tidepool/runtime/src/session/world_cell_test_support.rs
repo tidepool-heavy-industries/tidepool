@@ -550,10 +550,10 @@ where
             else {
                 panic!("checked value must compile a binding");
             };
-            assert_eq!(bound.len(), 1);
             let outcome =
                 source_action_with_original(resident, original.clone(), |resident, report| {
                     if item.kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Bind {
+                        assert_eq!(bound.len(), 1);
                         resident.run_bind_with_sites(
                             &bound[0].name,
                             compiled.code(),
@@ -565,6 +565,10 @@ where
                         assert_eq!(
                             item.kind(),
                             tidepool_toolchain::checked_cell::CheckedItemKind::Expression
+                        );
+                        assert!(
+                            bound.is_empty(),
+                            "expression completion has no result binding"
                         );
                         resident.run_with_sites("expression_discard", compiled.code(), report)
                     }
