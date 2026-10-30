@@ -3,10 +3,18 @@
 module Tidepool.PreparedJson
   ( JsonAuthority, JsonSpec(..), JsonError(..)
   , classifyJson, resolveJsonAuthority, resolveJsonAuthorityWithCanonicalInterfaces
+  , JsonSourceOrigins, JsonSourceOriginFailure(..), captureCompletedJsonSourceOrigins
+  , resolveJsonAuthorityWithCompletedSources
   , jsonAuthorityLayout, jsonValueLayoutForType
   ) where
 
-import Control.Monad (void)
+import Control.Monad (void, forM_, unless)
+import Control.Exception (Exception, throwIO)
+import Control.Concurrent.MVar (MVar)
+import GHC.Types.Name.Cache (NameCache(nsUniqChar,nsNames), OrigNameCache)
+import qualified Crypto.Hash.SHA256 as SHA256
+import Numeric (showHex)
+import System.Directory (getTemporaryDirectory)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -19,7 +27,7 @@ import GHC.Core.TyCo.Rep (Scaled(..), Type)
 import GHC.Core.TyCon (tyConDataCons)
 import GHC.Core.Type (splitFunTys, splitTyConApp_maybe)
 import GHC.Core.TyCon qualified
-import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_home_unit)
+import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_home_unit, hsc_NC)
 import GHC.Driver.Env.Types (hsc_unit_env)
 import GHC.Types.Id (Id, idType, isDeadEndId)
 import GHC.Types.Name (isExternalName, nameModule_maybe, nameOccName)
@@ -33,6 +41,9 @@ import GHC.Unit.Info (PackageName(..))
 import GHC.Unit.Home (homeUnitAsUnit)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
 import GHC.Unit.Module.ModDetails (md_types)
+import GHC.Unit.Module.ModIface (mi_module, mi_hsc_src, set_mi_extra_decls)
+import GHC.Types.SourceFile (HscSource(HsSrcFile))
+import Tidepool.ExactHydration (ExactIfaceArtifact(..), serializeOriginalInterface)
 import GHC.Unit.State (lookupPackageName)
 import GHC.Unit.Types (Unit, unitString)
 import GHC.Types.TypeEnv (typeEnvTyCons)
@@ -40,8 +51,13 @@ import GHC.Data.FastString (fsLit)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import Tidepool.ExecutionSchema (JsonLayout(..))
 import Tidepool.ExactScope
-  ( CanonicalInterfaceAdmission, ShippedHomeModuleRefusal, resolveShippedHomeModuleWithEvidence )
+  ( CanonicalInterfaceAdmission(..), CanonicalInterfaceProof, CanonicalOrigin(..)
+  , canonicalInterfaceInput, canonicalOrigin, canonicalRequirements
+  , admittedInterfaceSourceSha256
+  , captureCanonicalMetadata, capturedCanonicalMetadataProof
+  , ShippedHomeModuleRefusal, resolveShippedHomeModuleWithEvidence )
 import Tidepool.ExtractUtil (trySynchronous)
+import Tidepool.FinalizedModuleArtifacts (localFinalizedInterface)
 import Tidepool.Logging (LogValue(..), LogField, readLogger, logTrace)
 import Language.Haskell.TH.Syntax (addDependentFile, lift, loc_filename, location, runIO)
 import System.FilePath (takeDirectory, (</>))
@@ -59,6 +75,90 @@ shippedScientificSource = BS.pack $(do
   let source = takeDirectory here </> ".." </> ".." </> "lib" </> "Tidepool" </> "Aeson" </> "Scientific.hs"
   addDependentFile source
   lift . BS.unpack =<< runIO (BS.readFile source))
+
+-- Only completed source admissions are retained, never an earlier phase's
+-- DataCons or permission to execute its source/native bodies.
+data JsonSourceOrigins = JsonSourceOrigins !(Char,MVar OrigNameCache)
+  !CanonicalInterfaceProof !CanonicalInterfaceProof
+
+data JsonSourceOriginFailure
+  = JsonSourceIssuerMismatch
+  | JsonSourceOwnerMismatch (String,String)
+  | JsonSourceHomeMissing (String,String)
+  | JsonSourceInterfaceMismatch (String,String) String String
+  | JsonScientificRequirementMismatch String (Maybe String)
+  | JsonSelectedOriginConflict (String,String)
+  deriving (Eq,Show)
+instance Exception JsonSourceOriginFailure
+
+captureCompletedJsonSourceOrigins :: HscEnv
+  -> Map.Map (String,String) CanonicalInterfaceProof -> IO (Maybe JsonSourceOrigins)
+captureCompletedJsonSourceOrigins environment completed = do
+  let unit = unitString (homeUnitAsUnit (hsc_home_unit environment))
+  case (Map.lookup (unit,"Tidepool.Aeson.Value") completed,
+        Map.lookup (unit,"Tidepool.Aeson.Scientific") completed) of
+    (Just value,Just scientific) -> do
+      valueMetadata <- captureCanonicalMetadata Nothing value
+      scientificMetadata <- captureCanonicalMetadata Nothing scientific
+      let origins = JsonSourceOrigins (jsonNameCache environment)
+            (capturedCanonicalMetadataProof valueMetadata) (capturedCanonicalMetadataProof scientificMetadata)
+      _ <- checkedJsonSourceOrigins environment origins
+      pure (Just origins)
+    _ -> pure Nothing
+
+jsonNameCache :: HscEnv -> (Char,MVar OrigNameCache)
+jsonNameCache environment = (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment))
+
+checkedJsonSourceOrigins :: HscEnv -> JsonSourceOrigins
+  -> IO (Map.Map (String,String) CanonicalInterfaceAdmission)
+checkedJsonSourceOrigins environment (JsonSourceOrigins issuer value scientific) = do
+  unless (issuer == jsonNameCache environment) (throwIO JsonSourceIssuerMismatch)
+  let artifact proof = let (selected,_,_) = canonicalInterfaceInput proof in selected
+      owner selected = (exactUnit selected,exactModule selected)
+      valueArtifact = artifact value
+      scientificArtifact = artifact scientific
+      required = Map.lookup (owner scientificArtifact) (canonicalRequirements value)
+  unless (required == Just (exactSha256 scientificArtifact))
+    (throwIO (JsonScientificRequirementMismatch (exactSha256 scientificArtifact) required))
+  directory <- getTemporaryDirectory
+  forM_ [("Tidepool.Aeson.Value",value),("Tidepool.Aeson.Scientific",scientific)] $ \(name,proof) -> do
+    let selected = artifact proof
+        key = owner selected
+    unless (key == (unitString (homeUnitAsUnit (hsc_home_unit environment)),name)
+        && case canonicalOrigin proof of SourceOriginal _ -> True; _ -> False)
+      (throwIO (JsonSourceOwnerMismatch key))
+    home <- maybe (throwIO (JsonSourceHomeMissing key)) pure
+      (lookupHpt (hsc_HPT environment) (mkModuleName name))
+    unless ((unitString (moduleUnit (mi_module (hm_iface home))),moduleNameString (moduleName (mi_module (hm_iface home)))) == key
+        && mi_hsc_src (hm_iface home) == HsSrcFile)
+      (throwIO (JsonSourceOwnerMismatch key))
+    bytes <- serializeOriginalInterface environment directory (set_mi_extra_decls Nothing (hm_iface home))
+    let actual = concatMap (\byte -> let hex = showHex byte "" in if length hex == 1 then '0':hex else hex) (BS.unpack (SHA256.hash bytes))
+    unless (actual == exactSha256 selected)
+      (throwIO (JsonSourceInterfaceMismatch key (exactSha256 selected) actual))
+  pure (Map.fromList [(owner (artifact proof),ModuleInterfaceAdmission proof) | proof <- [value,scientific]])
+
+resolveJsonAuthorityWithCompletedSources :: HscEnv
+  -> Map.Map (String,String) CanonicalInterfaceAdmission -> Maybe JsonSourceOrigins
+  -> IO (Maybe JsonAuthority)
+resolveJsonAuthorityWithCompletedSources environment selected Nothing =
+  resolveJsonAuthorityWithCanonicalInterfaces environment selected
+resolveJsonAuthorityWithCompletedSources environment selected (Just origins) = do
+  completed <- checkedJsonSourceOrigins environment origins
+  forM_ (Map.toAscList completed) $ \(owner,proof) ->
+    forM_ (Map.lookup owner selected) $ \existing ->
+      unless (sourceFacts existing == sourceFacts proof)
+        (throwIO (JsonSelectedOriginConflict owner))
+  -- This proof view is private to intrinsic authentication. It cannot widen
+  -- the caller's SOURCE selection or native product inventory.
+  resolveJsonAuthorityWithCanonicalInterfaces environment (Map.union selected completed)
+  where
+    sourceFacts admission =
+      let (artifact,_,packages) = case admission of
+            ModuleInterfaceAdmission proof -> canonicalInterfaceInput proof
+            LocalInterfaceAdmission proof -> localFinalizedInterface proof
+      in (exactUnit artifact,exactModule artifact,exactSha256 artifact,
+          exactRequirements artifact,packages,admittedInterfaceSourceSha256 admission)
 
 data JsonAuthority = JsonAuthority Module Unit Module (JsonLayout DataCon) deriving stock (Eq)
 instance Show JsonAuthority where

@@ -4,7 +4,7 @@
 
 module Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedModuleCompletion, PreparedModuleCompletionInputs(..), PreparedModuleObserver(..)
-  , PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules, pprCompletedModuleInterface, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals
+  , PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules, pprCompletedModuleInterface, preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals
   , CheckedPublicModuleResult, checkedPublicModuleIdentity, checkedPublicModuleEvidence
   , WorldModulePolicyFailure(..), WorldModulePolicy(..)
   , pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprReuseContext
@@ -297,6 +297,7 @@ import Tidepool.Timing
   , WorldRetentionEvent(..), emitWorldRetention
   , readMemoTraceEnabled, MemoSelectionState(..), MemoSelectionTrace(..), MemoExecutableTrace(..)
   , emitMemoCycleGraph, emitMemoMissTrace )
+import Tidepool.PreparedJson (JsonSourceOrigins)
 import Tidepool.PreparedStg (PreparedModule, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
   , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
@@ -446,6 +447,7 @@ data PreparedModuleCompletionInputs = PreparedModuleCompletionInputs
   , completionReuseContext :: ReuseContext
   , completionCanonicalInterfaces :: Map.Map (String,String) CanonicalInterfaceAdmission
   , completionAcquiredCanonicalOriginals :: Map.Map Module AdmittedFinalizedOriginal
+  , completionJsonSourceOrigins :: Maybe JsonSourceOrigins
   }
 
 data PreparedModuleObserver = PreparedModuleObserver
@@ -527,6 +529,11 @@ pprCompletedModuleInterface prepared name = forM (Map.lookup name (pprFinalizedM
   home <- maybe (throwIO (InterfaceHydratedHomeMissing key)) pure (lookupHpt (hsc_HPT environment) name)
   retainCompletedModuleInterface environment original home
 
+preparedJsonSourceOrigins :: PreparedPipelineResult -> Maybe JsonSourceOrigins
+preparedJsonSourceOrigins prepared = case ownedPprDependencies prepared of
+  WorldScoped _ _ _ (Just (WorldPrivateCompletion _ _ _ _ origins)) _ -> origins
+  _ -> Nothing
+
 pprCanonicalOriginalInputs :: PreparedPipelineResult -> Maybe CanonicalOriginalInputs
 pprCanonicalOriginalInputs = ownedPprCanonicalOriginalInputs
 
@@ -603,7 +610,7 @@ worldSourceOriginalPackages (WorldSourceOriginal _ proof) = localFinalizedPackag
 acquireWorldSourceOriginal :: PreparedPipelineResult -> Module -> LocalFinalizedAdmission
   -> IO (Maybe WorldSourceOriginal)
 acquireWorldSourceOriginal prepared owner proof = case ownedPprDependencies prepared of
-  WorldScoped _ _ domain (Just (WorldPrivateCompletion _ (WorldCompletedDependencies policy versions _) _ _)) _ -> do
+  WorldScoped _ _ domain (Just (WorldPrivateCompletion _ (WorldCompletedDependencies policy versions _) _ _ _)) _ -> do
     let WorldDependencyPolicy _ _ _ selectedDomain = policy
         (artifact,_,_) = localFinalizedInterface proof
         environment = prHscEnv (pprPipelineResult prepared)
@@ -2193,7 +2200,7 @@ data PendingWorldDependencies = PendingWorldDependencies CompilerExecutor String
 -- Immutable private versions remain paired with the actual pending completion
 -- that issued them. Borrowing is not publication or a second attempt owner.
 data WorldPrivateCompletion = WorldPrivateCompletion !PendingWorldDependencies !WorldCompletedDependencies
-  !FinalizedSourceDependencies !(Map.Map Name FinalizedSourceDependencies)
+  !FinalizedSourceDependencies !(Map.Map Name FinalizedSourceDependencies) !(Maybe JsonSourceOrigins)
 
 emptyWorldPreparedModules :: WorldPreparedModules
 emptyWorldPreparedModules = WorldPreparedModules emptyHomePackageTable Map.empty Nothing Nothing
@@ -2225,7 +2232,7 @@ beginHeldWorldDependencyAttempt universe
       | otherwise -> throwIO WorldCellCorrupt
   (versions,canonicalRecovery) <- case private of
     Nothing -> pure committed
-    Just (WorldPrivateCompletion _ (WorldCompletedDependencies issued selected recovery) _ _)
+    Just (WorldPrivateCompletion _ (WorldCompletedDependencies issued selected recovery) _ _ _)
       | issued == policy -> pure (mergeWorldModuleVersions selected (fst committed),
           mergeWorldCanonicalRecovery recovery (snd committed))
       | otherwise -> throwIO WorldCellCorrupt
@@ -2297,24 +2304,28 @@ stageHeldWorldDependencies executor
 -- executor and held World; publication remains independently one-shot.
 borrowHeldWorldDependencies :: CompilerExecutor -> WorldInputFacts -> String
   -> Maybe WorldPrivateCompletion -> PendingWorldDependencies -> FinalizedSourceDependencies
-  -> Map.Map Name FinalizedSourceDependencies -> IO WorldPrivateCompletion
+  -> Map.Map Name FinalizedSourceDependencies -> Maybe JsonSourceOrigins -> IO WorldPrivateCompletion
 borrowHeldWorldDependencies executor facts reference previous
-    completion@(PendingWorldDependencies issued identity realization policy _ _ pending) sources outputs = do
+    completion@(PendingWorldDependencies issued identity realization policy _ _ pending) sources outputs jsonOrigins = do
   unless (sameCompilerExecutor executor issued && identity == worldInputsIdentity facts
       && worldRealizationText realization == reference) (throwIO WorldCellCorrupt)
   requireCompilerExecutorOpen executor
   WorldDependencyAdditions additions recovery <- readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
   (retained,oldRecovery) <- case previous of
     Nothing -> pure (Map.empty,emptyWorldCanonicalRecovery)
-    Just (WorldPrivateCompletion _ (WorldCompletedDependencies old selected known) _ _)
+    Just (WorldPrivateCompletion _ (WorldCompletedDependencies old selected known) _ _ _)
       | old == policy -> pure (selected,known)
       | otherwise -> throwIO WorldCellCorrupt
   let priorOutputs = case previous of
         Nothing -> Map.empty
-        Just (WorldPrivateCompletion _ _ _ known) -> known
+        Just (WorldPrivateCompletion _ _ _ known _) -> known
   pure (WorldPrivateCompletion completion (WorldCompletedDependencies policy
     (mergeWorldModuleVersions additions retained) (mergeWorldCanonicalRecovery recovery oldRecovery))
-    sources (Map.union outputs priorOutputs))
+    sources (Map.union outputs priorOutputs) (case jsonOrigins of
+      Just origins -> Just origins
+      Nothing -> case previous of
+        Just (WorldPrivateCompletion _ _ _ _ origins) -> origins
+        Nothing -> Nothing))
 
 -- Only actual demanded canonical versions retain body acceleration. The
 -- pending owner is still private; END commits these additions with source rows.
@@ -3428,8 +3439,8 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
               WorldCellNameSource {} -> []
         , pvWorldOriginalBindings=Map.empty
         , pvWorldCompletedDependencies=case (privateDependencies,dependencies) of
-            (Just (WorldPrivateCompletion previous _ sources outputs),WorldDependencyAttempt _ _ policy _ versions canonicalRecovery _ _ _ _) ->
-              Just (WorldPrivateCompletion previous (WorldCompletedDependencies policy versions canonicalRecovery) sources outputs)
+            (Just (WorldPrivateCompletion previous _ sources outputs jsonOrigins),WorldDependencyAttempt _ _ policy _ versions canonicalRecovery _ _ _ _) ->
+              Just (WorldPrivateCompletion previous (WorldCompletedDependencies policy versions canonicalRecovery) sources outputs jsonOrigins)
             _ -> Nothing
         , pvDependencyBasis=dependencyBasis
         , pvWorldOperand=operand
@@ -3939,8 +3950,8 @@ retainWorldCellOriginal prepared completion previousHomes graph planned = do
 
 advanceWorldCellPrefix :: CompilerExecutor -> WorldInputFacts -> WorldCellPrepareRequest -> Int -> CellSourcePlan
   -> PreparedPipelineResult -> WorldCompilerCompletion -> FinalizedSourceDependencies
-  -> Map.Map Name FinalizedSourceDependencies -> WorldCellPrefix -> IO WorldCellPrefix
-advanceWorldCellPrefix executor facts question offset current result completion sources outputs
+  -> Map.Map Name FinalizedSourceDependencies -> Maybe JsonSourceOrigins -> WorldCellPrefix -> IO WorldCellPrefix
+advanceWorldCellPrefix executor facts question offset current result completion sources outputs jsonOrigins
     (WorldCellPrefix cursor homes graph dependencies inventories scope inherited _) = do
   let environment = prHscEnv (pprPipelineResult result)
       captures = prProducedSessionInterfaces (pprPipelineResult result)
@@ -3979,7 +3990,7 @@ advanceWorldCellPrefix executor facts question offset current result completion 
       pure (retained,extended,inventories ++ [inventory])
   nextScope <- updateSegmentDemandScope environment [(alias,Just (WorldPriorBinding value)) | (alias,value) <- additions] scope
   nextDependencies <- borrowHeldWorldDependencies executor facts (worldCellPrepareRealization question)
-    dependencies (worldCompilerCompletionDependencies completion) sources outputs
+    dependencies (worldCompilerCompletionDependencies completion) sources outputs jsonOrigins
   pure (WorldCellPrefix (cursor+1) nextHomes nextGraph (Just nextDependencies) nextInventories nextScope inherited WorldStagePending)
 
 worldPreparedResult :: PipelineSelection result -> result -> Maybe PreparedPipelineResult
@@ -6771,7 +6782,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               else pure Nothing
             let previous = case pvWorldCompletedDependencies completedVariant of
                   Nothing -> Map.empty
-                  Just (WorldPrivateCompletion _ _ _ outputs) -> outputs
+                  Just (WorldPrivateCompletion _ _ _ outputs _) -> outputs
                 inherited = concat
                   [finalizedSourceUses selected | identifier <- identifiers
                     , Just selected <- [Map.lookup (idName identifier) previous]]
@@ -8103,8 +8114,11 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     siblings <- liftIO (readIORef preparedSiblingsRef)
                     recovery <- liftIO (readIORef completionRecoveryRef)
                     acquiredCanonical <- liftIO (readIORef acquiredCanonicalOriginalsRef)
-                    let inputs = PreparedModuleCompletionInputs recovery sourceOwners siblings nativeInputs reuseContext selectedCanonicalInterfaces
-                          acquiredCanonical
+                    let jsonOrigins = case pvWorldCompletedDependencies completedVariant of
+                          Just (WorldPrivateCompletion _ _ _ _ origins) -> origins
+                          Nothing -> Nothing
+                        inputs = PreparedModuleCompletionInputs recovery sourceOwners siblings nativeInputs reuseContext selectedCanonicalInterfaces
+                          acquiredCanonical jsonOrigins
                     liftIO (factory (env {hsc_logger = loweringLogger}) interfaces
                       targetOwner (pvExactScope completedVariant) inputs)
               lowerTasks preparedNormallyReusable observer tasks = liftIO $ timePhase timing "prepared_graph" $ do
@@ -9738,7 +9752,7 @@ requireWorldProductPredecessor prepared previous = requireWorldProductInputs pre
 requireWorldProductInputs :: PreparedPipelineResult -> Maybe WorldCompilerCompletion -> IO ()
 requireWorldProductInputs prepared previous = case (ownedPprDependencies prepared,previous) of
   (WorldScoped _ _ _ Nothing _,Nothing) -> pure ()
-  (WorldScoped _ _ _ (Just (WorldPrivateCompletion actual _ _ _)) _,Just (WorldCompilerCompletion _ expected _))
+  (WorldScoped _ _ _ (Just (WorldPrivateCompletion actual _ _ _ _)) _,Just (WorldCompilerCompletion _ expected _))
     | samePendingWorldDependencies actual expected -> pure ()
   _ -> throwIO WorldCellCorrupt
 
@@ -9760,7 +9774,7 @@ worldCompilerCompletionPlannedDeclaration (WorldCompilerCompletion _ _ original)
 -- seals it. The completed predecessor below retains metadata, never this handle.
 data CompiledWorldStage = CompiledWorldStage PreparedPipelineResult WorldCompilerCompletion WorldInputFacts
   !WorldNativeCoordinates CompilerRecoveryCaches (IO ())
-  (FinalizedSourceDependencies -> Map.Map Name FinalizedSourceDependencies -> IO ())
+  (FinalizedSourceDependencies -> Map.Map Name FinalizedSourceDependencies -> Maybe JsonSourceOrigins -> IO ())
 
 data WorldNativeCoordinates = WorldNativeCoordinates !BS.ByteString !BS.ByteString !BS.ByteString !Word64
 
@@ -9798,13 +9812,13 @@ compiledWorldStageCompletion :: CompiledWorldStage -> WorldCompilerCompletion
 compiledWorldStageCompletion (CompiledWorldStage _ completion _ _ _ _ _) = completion
 
 finishCompiledWorldStage :: CompiledWorldStage -> [OriginalVersion] -> FinalizedSourceDependencies
-  -> Map.Map Name FinalizedSourceDependencies -> IO WorldCompilerCompletion
-finishCompiledWorldStage (CompiledWorldStage prepared completion _ _ recovery guard finish) versions sources outputs = do
+  -> Map.Map Name FinalizedSourceDependencies -> Maybe JsonSourceOrigins -> IO WorldCompilerCompletion
+finishCompiledWorldStage (CompiledWorldStage prepared completion _ _ recovery guard finish) versions sources outputs jsonOrigins = do
   guard
   let target = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
   evictCompilerRecovery recovery (== target)
   sealWorldCanonicalRecovery (worldCompilerCompletionDependencies completion) versions
-  finish sources outputs
+  finish sources outputs jsonOrigins
   pure completion
 
 data CompletedCompilerResult result
@@ -10303,7 +10317,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                                 pure (CompletedWorldCompilerResult value recovery fence owner (Just compiled))
                               _ -> throwIO WorldCellCorrupt
                     _ -> throwIO WorldCellUnavailable
-                completeWorldCellStage (HeldWorldCellAdmission issuingPhase expected question _ _ executor prefixRef _) prepared completion sources outputs = runGuarded $ do
+                completeWorldCellStage (HeldWorldCellAdmission issuingPhase expected question _ _ executor prefixRef _) prepared completion sources outputs jsonOrigins = runGuarded $ do
                   unless (issuingPhase == phase) (throwIO CheckedPurposeMismatch)
                   requireCompilerExecutorOpen executor
                   held <- readIORef heldWorld
@@ -10316,7 +10330,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                               | samePendingWorldDependencies pending (worldCompilerCompletionDependencies completion) -> pure selected
                             _ -> throwIO CheckedPurposeMismatch
                           advanced <- advanceWorldCellPrefix executor facts question (heldWorldCellStageOffset stage)
-                            (heldWorldCellStagePlan stage) prepared completion sources outputs prefix
+                            (heldWorldCellStagePlan stage) prepared completion sources outputs jsonOrigins prefix
                           writeIORef prefixRef advanced
                     _ -> throwIO WorldCellUnavailable
                 commitWorldDependencies (HeldWorldCellAdmission issuingPhase expected question _ _ executor _ _)

@@ -5,7 +5,8 @@ import Tidepool.PreparedStg.Internal (PreparedModule(..))
 import Tidepool.Test.Runner (TestTree, runTests, testCase, testGroup)
 
 import Control.Exception (SomeException, bracket, evaluate, fromException, throwIO, try)
-import Control.Monad (unless)
+import Control.Monad (unless, forM_)
+import Control.Monad.IO.Class (liftIO)
 import Data.ByteString qualified as BS
 import Data.Foldable (toList)
 import Data.IntMap.Strict qualified as IntMap
@@ -15,11 +16,11 @@ import Data.String (fromString)
 import Data.Set qualified as Set
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
-import GHC (moduleNameString, mkModuleName, ModSummary(ms_location), ms_mod_name)
-import GHC.Driver.Env (HscEnv(..), hsc_mod_graph, hscUpdateHPT)
+import GHC (runGhc, getSession, setSession, moduleNameString, mkModuleName, ModSummary(ms_location), ms_mod_name)
+import GHC.Driver.Env (HscEnv(..), hsc_HPT, hsc_mod_graph, hscUpdateHPT)
 import GHC.Unit.Module.Graph (ModuleGraphNode(..), mgModSummaries')
 import GHC.Unit.Module.ModGuts (CgGuts(..))
-import GHC.Unit.Home.ModInfo (HomeModInfo(..), addToHpt)
+import GHC.Unit.Home.ModInfo (HomeModInfo(..), addToHpt, lookupHpt, delFromHpt)
 import GHC.Unit.Env (UnitEnv(..))
 import GHC.Unit.External (ExternalUnitCache(..), ExternalPackageState(..))
 import GHC.Unit.Module.ModDetails (ModDetails(..))
@@ -66,7 +67,10 @@ import Tidepool.PreparedStg
   , resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent )
 import Tidepool.ConstructorIdentity (issuedDataCon)
 import Tidepool.FinalizedModule (FinalizedModule, finalizedHomeModInfo, finalizedTidyGuts)
-import Tidepool.ExactHydration (forkExactContext)
+import Tidepool.ExactHydration (forkExactContext, ExactIfaceArtifact(..))
+import Tidepool.ExactScope (readExactScope, scopeCanonicalInterfaces, CanonicalInterfaceAdmission(..), canonicalInterfaceInput, canonicalProofInterfaceBody)
+import Tidepool.HomeProducts.Internal (withCompilerInterfaceViews, materializeCapturedInterfaceView, registerBackedInterface)
+import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), captureCompilerFixture, writeGenuineMetadataScope)
 import Tidepool.FatIface.Internal (issueOwnerInterfaceContext)
 import GHC.Unit.Module.ModIface (mi_iface_hash, mi_final_exts, mi_module)
 import Tidepool.FatIface
@@ -90,7 +94,7 @@ import ModuleProductRoundtripTest
 import TypeEvidenceChecks
   ( runTypeEvidenceChecks, runTypeIdentityParityChecks, runNestedTypeSiteIdentityCheck )
 import SiteComponentHistoryChecks (verifySiteComponentHistories)
-import Tidepool.PreparedJson (JsonAuthority, resolveJsonAuthority)
+import Tidepool.PreparedJson (JsonAuthority, resolveJsonAuthority, JsonSourceOriginFailure(..), captureCompletedJsonSourceOrigins, resolveJsonAuthorityWithCompletedSources)
 import Tidepool.HostBindingAuthority
   ( HostBindingAuthority(..), resolveHostBindingAuthorities
   , hostBindingRepresentationForType, hostBindingRepresentationAuthority
@@ -277,6 +281,93 @@ verifyJsonDependencyAuthority dir = do
     outcome -> ioError (userError
       ("JSON authority admitted a home-shadowed Either dependency: "
         ++ either show (const "projected") outcome))
+
+-- Real compiler captures and the existing Rust metadata issuer supply both
+-- versions. Crossed HPT rows below are deliberate substitutions of genuine
+-- products, not claims that GHC issued those mixed environments.
+verifyCompletedJsonOrigins :: FilePath -> IO ()
+verifyCompletedJsonOrigins dir = do
+  effects <- getEnv "TIDEPOOL_TEST_EFFECTS_DIR"
+  libdir <- getEnv "TIDEPOOL_GHC_LIBDIR"
+  let fixture = "test-prepared-stg/JsonAuthorityContract.hs"
+      includes = ["test-prepared-stg","lib",effects]
+      names = ["Tidepool.Aeson.Value","Tidepool.Aeson.Scientific"]
+      capture label prepared selectedIncludes = do
+        let directory = dir </> label
+        createDirectory directory
+        source <- makeAbsolute fixture
+        roots <- mapM makeAbsolute selectedIncludes
+        capture <- captureCompilerFixture (FixtureCompilerInput directory source roots) prepared
+        path <- writeGenuineMetadataScope directory names capture
+        scope <- readExactScope path >>= either fail pure
+        let proofs = Map.mapMaybe (\case ModuleInterfaceAdmission proof -> Just proof; _ -> Nothing)
+              (scopeCanonicalInterfaces scope)
+        forM_ names $ \name -> assert (Map.member ("main",name) proofs)
+          ("completed JSON fixture omitted its actual source admission: " ++ name)
+        pure proofs
+      requireFailure label expected operation = do
+        outcome <- try operation
+        case outcome of
+          Left failure | expected failure -> pure ()
+          Left failure -> fail (label ++ ": another JSON source refusal: " ++ show failure)
+          Right _ -> fail (label ++ ": admitted a substituted JSON source owner")
+  withResidentPipelineSelected [] $ \compile -> do
+    trusted <- compile (PreparedProducts Nothing) Set.empty GeneralCompile Nothing fixture includes Nothing
+    let environment = prHscEnv (pprPipelineResult trusted)
+    proofs <- capture "trusted-origins" trusted includes
+    origins <- captureCompletedJsonSourceOrigins environment proofs >>= maybe
+      (fail "completed source issuer omitted the JSON pair") pure
+    incomplete <- captureCompletedJsonSourceOrigins environment (Map.delete ("main","Tidepool.Aeson.Scientific") proofs)
+    assert (case incomplete of Nothing -> True; _ -> False) "partial JSON source pair granted authority"
+    forked <- forkExactContext environment
+    runGhc (Just libdir) $ do
+      setSession forked
+      withCompilerInterfaceViews $ \views -> liftIO $ do
+        forM_ names $ \name -> do
+          proof <- maybe (fail "JSON origin missing") pure (Map.lookup ("main",name) proofs)
+          let (artifact,_,_) = canonicalInterfaceInput proof
+          body <- canonicalProofInterfaceBody proof artifact
+          home <- maybe (fail "JSON origin lost its selected HMI") pure
+            (lookupHpt (hsc_HPT forked) (mkModuleName name))
+          view <- materializeCapturedInterfaceView views (hm_iface home) body
+          registerBackedInterface forked (mi_module (hm_iface home)) (exactSha256 artifact) view
+        missing <- resolveJsonAuthority forked
+        assert (missing == Nothing) "virtual JSON control unexpectedly retained a physical source proof"
+        carried <- resolveJsonAuthorityWithCompletedSources forked Map.empty (Just origins)
+        assert (carried /= Nothing) "completed JSON origins were lost at the virtual interface view"
+        let absent = hscUpdateHPT (\table -> delFromHpt table (mkModuleName "Tidepool.Aeson.Scientific")) forked
+        requireFailure "missing selected Scientific" (== JsonSourceHomeMissing ("main","Tidepool.Aeson.Scientific"))
+          (resolveJsonAuthorityWithCompletedSources absent Map.empty (Just origins))
+    source <- readUtf8Source "lib/Tidepool/Aeson/Scientific.hs"
+    let shadowRoot = dir </> "version-shadow"
+        shadowDirectory = shadowRoot </> "Tidepool" </> "Aeson"
+        shadow = Text.replace "  ( Scientific(..)" "  ( Scientific(..), completedJsonVersionControl" source
+          <> "\ncompletedJsonVersionControl :: Bool\ncompletedJsonVersionControl = True\n"
+    assert (shadow /= source) "Scientific version control did not change source"
+    createDirectoryIfMissing True shadowDirectory
+    writeUtf8Source (shadowDirectory </> "Scientific.hs") shadow
+    changed <- compile (PreparedProducts Nothing) Set.empty GeneralCompile Nothing fixture (shadowRoot:includes) Nothing
+    let current = prHscEnv (pprPipelineResult changed)
+    scientific <- maybe (fail "changed Scientific lacks its actual completed HMI") pure
+      (lookupHpt (hsc_HPT current) (mkModuleName "Tidepool.Aeson.Scientific"))
+    let crossed = hscUpdateHPT (\table -> addToHpt table (mkModuleName "Tidepool.Aeson.Scientific") scientific) environment
+    requireFailure "changed selected Scientific" (\case
+      JsonSourceInterfaceMismatch ("main","Tidepool.Aeson.Scientific") expected actual -> expected /= actual
+      _ -> False) (resolveJsonAuthorityWithCompletedSources crossed Map.empty (Just origins))
+    changedProofs <- capture "changed-origins" changed (shadowRoot:includes)
+    requireFailure "competing selected Scientific origin" (== JsonSelectedOriginConflict ("main","Tidepool.Aeson.Scientific"))
+      (resolveJsonAuthorityWithCompletedSources environment
+        (Map.map ModuleInterfaceAdmission (Map.restrictKeys changedProofs (Set.singleton ("main","Tidepool.Aeson.Scientific"))))
+        (Just origins))
+    let mixed = Map.union (Map.restrictKeys changedProofs (Set.singleton ("main","Tidepool.Aeson.Scientific"))) proofs
+    requireFailure "crossed Scientific requirement" (\case JsonScientificRequirementMismatch _ _ -> True; _ -> False)
+      (captureCompletedJsonSourceOrigins environment mixed)
+    changedOrigins <- captureCompletedJsonSourceOrigins current changedProofs >>= maybe (fail "changed source pair absent") pure
+    refusedShadow <- resolveJsonAuthorityWithCompletedSources current Map.empty (Just changedOrigins)
+    assert (refusedShadow == Nothing) "carried metadata admitted a non-shipped Scientific source"
+    foreignEnvironment <- runGhc (Just libdir) getSession
+    requireFailure "foreign compiler issuer" (== JsonSourceIssuerMismatch)
+      (resolveJsonAuthorityWithCompletedSources foreignEnvironment Map.empty (Just origins))
 
 verifyJsonLayoutDemand :: JsonAuthority -> PreparedPipelineResult -> IO ()
 verifyJsonLayoutDemand authority result = do
@@ -887,6 +978,8 @@ tests = testGroup "prepared-stg-pipeline"
       withCaseScratch "prepared-site-dependencies" verifySiteDependencyHistories
   , testCase "site private components preserve completed units across growth and authority replacement" $
       withCaseScratch "site-component-history" verifySiteComponentHistories
+  , testCase "completed JSON origins survive virtual interfaces and refuse substitutions" $
+      withCaseScratch "json-completed-origins" verifyCompletedJsonOrigins
   , testCase "JSON authority refuses dependency shadows" $
       withCaseScratch "json-authority" verifyJsonDependencyAuthority
   , testCase "original prepared pipeline and compiler authority" fullMain
