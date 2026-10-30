@@ -849,4 +849,26 @@ mod tests {
                 && recipe == "Project.JevChecks.reflex"
         ));
     }
+    #[test]
+    fn lifecycle_report_flags_are_public_and_init_requires_detachment() {
+        assert!(
+            Cli::try_parse_from(["exomonad", "init", "--report", "/private/init.json"]).is_err()
+        );
+        assert!(
+            matches!(Cli::try_parse_from(["exomonad", "init", "--no-attach", "--report", "/private/init.json"]).unwrap().command,
+            Command::Init { report: Some(path), no_attach: true, .. } if path == std::path::Path::new("/private/init.json"))
+        );
+        assert!(
+            matches!(Cli::try_parse_from(["exomonad", "check", "--report", "/private/check.json"]).unwrap().command,
+            Command::Check { report: Some(path), .. } if path == std::path::Path::new("/private/check.json"))
+        );
+        assert!(
+            matches!(Cli::try_parse_from(["exomonad", "stop", "--run-id", "exact-run", "--report", "/private/stop.json"]).unwrap().command,
+            Command::Stop { run_id, report: Some(path) } if run_id == "exact-run" && path == std::path::Path::new("/private/stop.json"))
+        );
+        assert!(
+            matches!(Cli::try_parse_from(["exomonad", "restart", "--run-id", "exact-run", "--report", "/private/restart.json"]).unwrap().command,
+            Command::Restart { run_id, report: Some(path) } if run_id == "exact-run" && path == std::path::Path::new("/private/restart.json"))
+        );
+    }
 }
