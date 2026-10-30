@@ -48,12 +48,14 @@ mod green_notebook;
 #[cfg(test)]
 mod green_runtime_tests;
 mod green_tool;
+mod independent_effects;
 mod initial_context;
 mod inspection_wait;
 mod invocation_effects;
 pub(crate) mod invocation_work;
 #[cfg(test)]
 mod jev_form_runtime_tests;
+mod native_operations;
 mod owned_workbench;
 #[cfg(test)]
 mod root_preparation_tests;
@@ -6345,20 +6347,15 @@ where
                 let operation: futures_util::future::BoxFuture<
                     'static,
                     commands::CommandResolution,
-                > = Box::pin(async move {
-                    let answer = workbench
-                        .validate_agent_spec(context.clone(), metadata, effects, allowed)
-                        .await;
-                    let disposition = if answer.is_ok() {
-                        WorkbenchOperationDisposition::Read
-                    } else {
-                        WorkbenchOperationDisposition::Rejected
-                    };
-                    commands::CommandResolution::settled(
-                        disposition,
-                        runner.resume_value(context, continuation, answer).await,
-                    )
-                });
+                > = independent_effects::validate_spec(
+                    runner,
+                    workbench,
+                    context,
+                    continuation,
+                    metadata,
+                    effects,
+                    allowed,
+                );
                 return Box::pin(std::future::ready(Ok(operation)));
             }
             ResidentActorBoundary::RuntimeInfo {
@@ -6374,13 +6371,13 @@ where
                         } else {
                             WorkbenchOperationDisposition::Rejected
                         };
-                        Box::pin(async move {
-                            commands::CommandResolution::settled(
-                                disposition,
-                                runner.resume_value(context, continuation, answer).await,
-                            )
-                        })
-                            as futures_util::future::BoxFuture<'static, commands::CommandResolution>
+                        independent_effects::resume_observation(
+                            runner,
+                            context,
+                            continuation,
+                            disposition,
+                            answer,
+                        )
                     }};
                 }
                 let operation = match request {
@@ -6440,29 +6437,15 @@ where
                         )
                     })
                     .and_then(|record| record.displays.lock().reserve_rich_slot());
-                Box::pin(async move {
-                    let slot = slot?;
-                    let host = environment.form_host.as_ref().ok_or_else(|| {
-                        ResidentActorWorkbenchError::ActorProtocol(
-                            "rich display has no host".into(),
-                        )
-                    })?;
-                    let publish = || host.display(&publication, slot, &view);
-                    let result = match interaction_control.as_ref() {
-                        Some(control) => control.admit_interaction(publish).ok_or_else(|| {
-                            ResidentActorWorkbenchError::ActorProtocol(
-                                "rich display cancelled before publication".into(),
-                            )
-                        })?,
-                        None => publish(),
-                    };
-                    result.map_err(|cause| {
-                        ResidentActorWorkbenchError::ActorProtocol(format!(
-                            "rich display: {cause:?}"
-                        ))
-                    })?;
-                    environment.runner.resume_unit(context, continuation).await
-                })
+                independent_effects::rich_view(
+                    environment,
+                    context,
+                    continuation,
+                    slot,
+                    view,
+                    publication,
+                    interaction_control,
+                )
             }
             ResidentActorBoundary::Command {
                 continuation,
@@ -6479,88 +6462,46 @@ where
                 target,
                 definition,
             } => {
-                return Box::pin(async move {
-                    let authorized = kernel.authorize_control(target).await;
-                    let installed = self.installed_tools.clone();
-                    let installation_context = self.context(context.actor);
-                    let allowed = descriptor.capabilities().effect_keys().to_vec();
-                    let operation: futures_util::future::BoxFuture<
-                        'static,
-                        Result<ResidentOutcome, ResidentActorWorkbenchError>,
-                    > = Box::pin(async move {
-                        let authorized =
-                            authorized.map_err(ResidentActorWorkbenchError::Directory)?;
-                        let result = if !authorized {
-                            Err(crate::SpecReplacementError::Unauthorized)
-                        } else if target == context.actor {
-                            install_explicit_replacement(
-                                environment.clone(),
-                                installation_context,
-                                installed,
-                                allowed,
-                                definition,
-                            )
-                            .await
-                        } else if let Some(actor) = kernel
-                            .resolve(target)
-                            .await
-                            .map_err(|error| ResidentActorWorkbenchError::Directory(error))?
-                            .filter(|actor| actor.terminal().get().is_none())
-                        {
-                            actor.replace_spec(definition).await
-                        } else {
-                            Err(crate::SpecReplacementError::Unavailable)
-                        };
-                        environment
-                            .runner
-                            .resume_spec_replacement(context, continuation, result)
-                            .await
-                    });
-                    Ok(commands::CommandResolution::ordinary(operation))
-                });
+                return self.admit_spec_replacement(
+                    environment,
+                    context,
+                    kernel,
+                    descriptor,
+                    continuation,
+                    target,
+                    definition,
+                );
             }
 
             ResidentActorBoundary::DisplayAllowanceGranted {
                 continuation,
                 allowance,
-            } => Box::pin(async move {
-                environment
-                    .runner
-                    .resume_value(context.clone(), continuation, allowance)
-                    .await
-            }),
+            } => independent_effects::display_allowance(
+                environment,
+                context,
+                continuation,
+                allowance,
+            ),
             ResidentActorBoundary::DisplayPublished {
                 continuation,
                 identity,
-            } => Box::pin(async move {
-                environment
-                    .runner
-                    .resume_value(context.clone(), continuation, identity)
-                    .await
-            }),
-            ResidentActorBoundary::DisplayExpanded { continuation, keys } => Box::pin(async move {
-                environment
-                    .runner
-                    .resume_value(context.clone(), continuation, keys)
-                    .await
-            }),
-            ResidentActorBoundary::Console { continuation, text } => Box::pin(async move {
-                tracing::debug!(actor = ?context.actor, output = %crate::workbench_display::bounded_output(&text, 8192), "actor console");
-                environment
-                    .runner
-                    .resume_unit(context.clone(), continuation)
-                    .await
-            }),
-            ResidentActorBoundary::ActorLocalContext(continuation) => Box::pin(async move {
-                environment
-                    .runner
-                    .resume_value(
-                        context.clone(),
-                        continuation,
-                        (actor_address(context.actor), input_origin),
-                    )
-                    .await
-            }),
+            } => {
+                independent_effects::display_published(environment, context, continuation, identity)
+            }
+            ResidentActorBoundary::DisplayExpanded { continuation, keys } => {
+                independent_effects::display_expanded(environment, context, continuation, keys)
+            }
+            ResidentActorBoundary::Console { continuation, text } => {
+                independent_effects::console(environment, context, continuation, text)
+            }
+            ResidentActorBoundary::ActorLocalContext(continuation) => {
+                independent_effects::actor_local_context(
+                    environment,
+                    context,
+                    continuation,
+                    input_origin,
+                )
+            }
             ResidentActorBoundary::AttachSource {
                 continuation,
                 owner,
@@ -6568,398 +6509,166 @@ where
             } => {
                 source.execution.snapshot = effect_owner.issued_snapshot().cloned();
                 source.execution.scope = effect_owner.callback_scope();
-                return Box::pin(async move {
-                    let result = self.attach_source(&kernel, &context, owner, source).await;
-                    let operation: futures_util::future::BoxFuture<
-                        'static,
-                        Result<ResidentOutcome, ResidentActorWorkbenchError>,
-                    > = Box::pin(async move {
-                        environment
-                            .runner
-                            .resume_value(context, continuation, result)
-                            .await
-                    });
-                    Ok(commands::CommandResolution::ordinary(operation))
-                });
+                return self.admit_source_attachment(
+                    environment,
+                    context,
+                    kernel,
+                    continuation,
+                    owner,
+                    source,
+                );
             }
-            ResidentActorBoundary::ActorContext(continuation) => Box::pin(async move {
-                environment
-                    .runner
-                    .resume_actor_context(
-                        context.clone(),
-                        continuation,
-                        descriptor,
-                        bound_worktree,
-                        observation,
-                    )
-                    .await
-            }),
-            ResidentActorBoundary::AgentInspect(inspection) => Box::pin(async move {
-                let permitted = kernel
-                    .authorize_observe(inspection.target)
-                    .await
-                    .map_err(ResidentActorWorkbenchError::Directory)?;
-                let records = environment.actors.lock().clone();
-                let observation = records.get(&inspection.target).and_then(|record| {
-                    permitted.then(|| crate::resident_workbench::AgentRosterProjection {
-                        received: environment.requests.received_counts(inspection.target),
-                        requests: environment.requests.work_for_target(inspection.target),
-                        actor: inspection.target,
-                        descriptor: record.descriptor.clone(),
-                        bound_worktree: record.bound_worktree.clone(),
-                        terminal: record.lifecycle.retained_terminal().get(),
-                        runtime: record.runtime_observation.snapshot(),
-                    })
-                });
-                environment
-                    .runner
-                    .resume_agent_observation(context.clone(), inspection.continuation, observation)
-                    .await
-            }),
+            ResidentActorBoundary::ActorContext(continuation) => {
+                independent_effects::actor_context(
+                    environment,
+                    context,
+                    continuation,
+                    descriptor,
+                    bound_worktree,
+                    observation,
+                )
+            }
+            ResidentActorBoundary::AgentInspect(inspection) => {
+                independent_effects::agent_inspect(environment, kernel, context, inspection)
+            }
             ResidentActorBoundary::Introspection {
                 continuation,
                 query,
                 kind,
-            } => Box::pin(async move {
-                environment
-                    .runner
-                    .application_workbench()
-                    .resume_structured_introspection(context.clone(), continuation, query, kind)
-                    .await
-            }),
+            } => {
+                independent_effects::introspection(environment, context, continuation, query, kind)
+            }
             ResidentActorBoundary::CompilerQuery {
                 continuation,
                 query,
-            } => Box::pin(async move {
-                environment
-                    .runner
-                    .application_workbench()
-                    .resume_compiler_query(context.clone(), continuation, query)
-                    .await
-            }),
+            } => independent_effects::compiler_query(environment, context, continuation, query),
             ResidentActorBoundary::WorldScopeBindings {
                 continuation,
                 expected,
-            } => Box::pin(async move {
-                environment
-                    .runner
-                    .application_workbench()
-                    .resume_world_scope_bindings(context.clone(), continuation, expected)
-                    .await
-            }),
+            } => independent_effects::world_scope_bindings(
+                environment,
+                context,
+                continuation,
+                expected,
+            ),
             ResidentActorBoundary::InspectResult {
                 continuation,
                 reference,
-            } => Box::pin(async move {
-                let outcome = match environment.result_reader.clone() {
-                    Some(reader) => reader(context.actor, reference).await,
-                    None => Err(tidepool_bridge_effects::RfResultError::ResultUnbound),
-                };
-                environment
-                    .runner
-                    .resume_value(context, continuation, outcome)
-                    .await
-            }),
+            } => independent_effects::inspect_result(environment, context, continuation, reference),
             ResidentActorBoundary::ReflectConversation {
                 continuation,
                 count,
-            } => Box::pin(async move {
-                // The reader is called with the executing actor and nothing
-                // else, so a caller cannot reach another conversation.
-                let outcome = match environment.conversation_reader.clone() {
-                    Some(reader) => {
-                        reader(context.actor, crate::conversation::requested(count)).await
-                    }
-                    None => Err(crate::ConversationUnavailable::Unbound),
-                };
-                environment
-                    .runner
-                    .resume_value(
-                        context.clone(),
-                        continuation,
-                        crate::conversation::reflection(outcome),
-                    )
-                    .await
-            }),
-            ResidentActorBoundary::AgentList(continuation) => Box::pin(async move {
-                let records = environment.actors.lock().clone();
-                let observable =
-                    observable_actors(&kernel, context.actor, records.keys().copied().collect())
-                        .await
-                        .map_err(ResidentActorWorkbenchError::Directory)?;
-                let mut roster = records
-                    .iter()
-                    .filter(|(actor, _)| observable.contains(*actor))
-                    .map(
-                        |(actor, record)| crate::resident_workbench::AgentRosterProjection {
-                            received: environment.requests.received_counts(*actor),
-                            requests: environment.requests.work_for_target(*actor),
-                            actor: *actor,
-                            descriptor: record.descriptor.clone(),
-                            bound_worktree: record.bound_worktree.clone(),
-                            terminal: record.lifecycle.retained_terminal().get(),
-                            runtime: record.runtime_observation.snapshot(),
-                        },
-                    )
-                    .collect::<Vec<_>>();
-                roster.sort_by_key(|entry| (entry.actor.id, entry.actor.incarnation));
-                environment
-                    .runner
-                    .resume_agent_roster(context.clone(), continuation, roster)
-                    .await
-            }),
+            } => {
+                independent_effects::reflect_conversation(environment, context, continuation, count)
+            }
+            ResidentActorBoundary::AgentList(continuation) => {
+                independent_effects::agent_list(environment, kernel, context, continuation)
+            }
             ResidentActorBoundary::AgentShareObservation {
                 continuation,
                 recipient,
                 scope,
-            } => Box::pin(async move {
-                let outcome = match kernel.share_observation(recipient, scope).await.map_err(ResidentActorWorkbenchError::Directory)? {
-                    crate::local_actor::run_control::ObservationShareOutcome::RecipientUnavailable => ObservationShareResult::RecipientUnavailable,
-                    crate::local_actor::run_control::ObservationShareOutcome::ScopeUnavailable => ObservationShareResult::ScopeUnavailable,
-                    crate::local_actor::run_control::ObservationShareOutcome::Unauthorized => ObservationShareResult::Unauthorized,
-                    crate::local_actor::run_control::ObservationShareOutcome::Shared => ObservationShareResult::Shared,
-                };
-                environment
-                    .runner
-                    .resume_value(context.clone(), continuation, outcome)
-                    .await
-            }),
-            ResidentActorBoundary::ResponsePoll(poll) => Box::pin(async move {
-                let observation = environment
-                    .requests
-                    .observe_response(context.actor, poll.request)
-                    .map(|observation| {
-                        starting_observation(&environment, poll.request, observation)
-                    });
-                let (observation, snapshot) = match observation {
-                    Ok(crate::ResponseObservation::Ready) => match environment
-                        .requests
-                        .observe_response_result(context.actor, poll.request)
-                    {
-                        Ok(snapshot) => (Ok(crate::ResponseObservation::Ready), Some(snapshot)),
-                        Err(error) => (Err(error), None),
-                    },
-                    observation => (observation, None),
-                };
-                environment
-                    .runner
-                    .resume_response_observation(
-                        context.clone(),
-                        poll.continuation,
-                        observation,
-                        snapshot,
-                    )
-                    .await
-            }),
+            } => independent_effects::agent_share_observation(
+                environment,
+                kernel,
+                context,
+                continuation,
+                recipient,
+                scope,
+            ),
+            ResidentActorBoundary::ResponsePoll(poll) => {
+                independent_effects::response_poll(environment, context, poll)
+            }
             ResidentActorBoundary::WatchResponsePoll {
                 continuation,
                 watch,
                 path,
                 node,
-            } => Box::pin(async move {
-                let observation = environment
-                    .requests
-                    .observe_watch_snapshot_response(watch, &path, node);
-                environment
-                    .runner
-                    .resume_watch_response(context.clone(), continuation, observation)
-                    .await
-            }),
-            ResidentActorBoundary::ProgressPoll(poll) => Box::pin(async move {
-                let observation = environment
-                    .requests
-                    .observe_progress(context.actor, poll.request);
-                environment
-                    .runner
-                    .resume_progress_observation(context.clone(), poll.continuation, observation)
-                    .await
-            }),
+            } => independent_effects::watch_response_poll(
+                environment,
+                context,
+                continuation,
+                watch,
+                path,
+                node,
+            ),
+            ResidentActorBoundary::ProgressPoll(poll) => {
+                independent_effects::progress_poll(environment, context, poll)
+            }
             ResidentActorBoundary::RequestUpdate {
                 continuation,
                 request,
                 message,
-            } => Box::pin(async move {
-                let outcome = environment
-                    .requests
-                    .update_request(context.actor, request, message)
-                    .map(|(update, delivery)| {
-                        if let Err(error) = environment
-                            .deployments
-                            .try_send(LocalResidentDeployment::RequestUpdate { delivery })
-                        {
-                            // A full channel and a closed one both mean the
-                            // deployment owner cannot observe this update
-                            // right now; treat them alike rather than
-                            // silently keeping the update queued unseen.
-                            if let LocalResidentDeployment::RequestUpdate { delivery } =
-                                error.into_inner()
-                            {
-                                if let Some(presentation) = delivery.begin() {
-                                    presentation
-                                        .not_presented("deployment owner unavailable".into());
-                                }
-                            }
-                        }
-                        update.sequence as i64
-                    });
-                environment
-                    .runner
-                    .resume_request_update(context.clone(), continuation, outcome)
-                    .await
-            }),
+            } => independent_effects::request_update(
+                environment,
+                context,
+                continuation,
+                request,
+                message,
+            ),
             ResidentActorBoundary::RequestUpdatePoll {
                 continuation,
                 update,
-            } => Box::pin(async move {
-                let outcome = environment.requests.observe_update(context.actor, update);
-                environment
-                    .runner
-                    .resume_request_update(context.clone(), continuation, outcome)
-                    .await
-            }),
-            ResidentActorBoundary::ReplyPoll(poll) => Box::pin(async move {
-                let observation = environment
-                    .requests
-                    .observe_reply(context.actor, poll.request);
-                environment
-                    .runner
-                    .resume_reply_observation(context.clone(), poll.continuation, observation)
-                    .await
-            }),
-            ResidentActorBoundary::RouteList(continuation) => Box::pin(async move {
-                let routes = environment
-                    .requests
-                    .list_routes(context.actor)
-                    .into_iter()
-                    .map(|id| {
-                        i64::try_from(id.0).map_err(|_| {
-                            ResidentActorWorkbenchError::ActorProtocol(
-                                "runtime route identity exceeds Haskell Int".into(),
-                            )
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                environment
-                    .runner
-                    .resume_value(context.clone(), continuation, routes)
-                    .await
-            }),
-            ResidentActorBoundary::RoutePoll(poll) => Box::pin(async move {
-                let state = environment
-                    .requests
-                    .observe_route(context.actor, poll.watch);
-                environment
-                    .runner
-                    .resume_route_state(context.clone(), poll.continuation, state)
-                    .await
-            }),
-            ResidentActorBoundary::WatchPoll(poll) => Box::pin(async move {
-                let observation = environment
-                    .requests
-                    .observe_watch(context.actor, poll.watch)
-                    .map(|observation| {
-                        watch_pending_observation(&environment, poll.watch, observation)
-                    });
-                environment
-                    .runner
-                    .resume_watch_observation(context.clone(), poll.continuation, observation)
-                    .await
-            }),
+            } => {
+                independent_effects::request_update_poll(environment, context, continuation, update)
+            }
+            ResidentActorBoundary::ReplyPoll(poll) => {
+                independent_effects::reply_poll(environment, context, poll)
+            }
+            ResidentActorBoundary::RouteList(continuation) => {
+                independent_effects::route_list(environment, context, continuation)
+            }
+            ResidentActorBoundary::RoutePoll(poll) => {
+                independent_effects::route_poll(environment, context, poll)
+            }
+            ResidentActorBoundary::WatchPoll(poll) => {
+                independent_effects::watch_poll(environment, context, poll)
+            }
             ResidentActorBoundary::WatchProgressPoll {
                 continuation,
                 watch,
                 path,
                 request,
                 after,
-            } => Box::pin(async move {
-                let observation = environment.requests.observe_watch_snapshot_progress(
-                    context.actor,
-                    watch,
-                    &path,
-                    request,
-                    after,
-                );
-                environment
-                    .runner
-                    .resume_progress_observation(context.clone(), continuation, observation)
-                    .await
-            }),
+            } => independent_effects::watch_progress_poll(
+                environment,
+                context,
+                continuation,
+                watch,
+                path,
+                request,
+                after,
+            ),
             ResidentActorBoundary::WatchDecisionPoll {
                 continuation,
                 watch,
                 path,
-            } => Box::pin(async move {
-                let decision = environment
-                    .requests
-                    .observe_watch_snapshot_decision(watch, &path)
-                    .map_err(|error| {
-                        ResidentActorWorkbenchError::ActorProtocol(format!(
-                            "retained watch decision unavailable: {error:?}"
-                        ))
-                    })?;
-                environment
-                    .runner
-                    .resume_value(context.clone(), continuation, decision)
-                    .await
-            }),
+            } => independent_effects::watch_decision_poll(
+                environment,
+                context,
+                continuation,
+                watch,
+                path,
+            ),
             ResidentActorBoundary::CommandReportPoll {
                 continuation,
                 watch,
                 path,
                 job,
-            } => Box::pin(async move {
-                let report = environment
-                    .requests
-                    .observe_watch_snapshot_command(watch, &path, &job)
-                    .map_err(|error| {
-                        ResidentActorWorkbenchError::ActorProtocol(format!(
-                            "watch command snapshot unavailable: {error:?}"
-                        ))
-                    })?;
-                environment
-                    .runner
-                    .resume_value(context.clone(), continuation, report)
-                    .await
-            }),
-            ResidentActorBoundary::WatchRelease(release) => Box::pin(async move {
-                let released = environment
-                    .requests
-                    .release_transient_watch(context.actor, release.watch);
-                if released.is_ok() || matches!(&released, Err(crate::ReplyError::Stale)) {
-                    if let Some(work) = ephemeral_work {
-                        work.release_transient_watch_membership(release.watch);
-                    }
-                }
-                let outcome = match released {
-                    Ok(notifications) => {
-                        publish_request_notifications(
-                            &environment.requests,
-                            &environment.deployments,
-                            notifications,
-                        )
-                        .await;
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                };
-                environment
-                    .runner
-                    .resume_value(
-                        context.clone(),
-                        release.continuation,
-                        crate::request_effect::ReplyResult(outcome),
-                    )
-                    .await
-            }),
-            ResidentActorBoundary::WatchForget(forget) => Box::pin(async move {
-                let outcome = environment
-                    .requests
-                    .forget_watch(context.actor, forget.watch);
-                environment
-                    .runner
-                    .resume_watch_forget(context.clone(), forget.continuation, outcome)
-                    .await
-            }),
+            } => independent_effects::command_report_poll(
+                environment,
+                context,
+                continuation,
+                watch,
+                path,
+                job,
+            ),
+            ResidentActorBoundary::WatchRelease(release) => {
+                independent_effects::watch_release(environment, context, ephemeral_work, release)
+            }
+            ResidentActorBoundary::WatchForget(forget) => {
+                independent_effects::watch_forget(environment, context, forget)
+            }
             other => return Box::pin(std::future::ready(Err(other))),
         };
         Box::pin(std::future::ready(Ok(
@@ -10222,9 +9931,11 @@ where
                                         .fragment
                                         .take()
                                         .expect("publication retains its original fragment"),
-                                    operation: Box::pin(async move {
-                                        runner.resume_tool_presentation(context, continuation).await
-                                    }),
+                                    operation: native_operations::resume_tool_presentation(
+                                        runner,
+                                        context,
+                                        continuation,
+                                    ),
                                 });
                             return Ok(FragmentAdvance::ParkNative);
                         }
@@ -10291,10 +10002,7 @@ where
                                                 .fragment
                                                 .take()
                                                 .expect("scope retains parent fragment"),
-                                            operation: Box::pin(async move {
-                                                runner.resume_value(context, continuation,
-                                            (Err::<(), _>(tidepool_bridge_effects::ScopeFailure::ScopeRejected(detail)), Ok::<(), tidepool_bridge_effects::CleanupError>(()))).await
-                                            }),
+                                            operation: native_operations::resume_scope_rejection(runner, context, continuation, detail),
                                         },
                                     );
                                         return Ok(FragmentAdvance::ParkNative);
@@ -10994,99 +10702,15 @@ where
                         ResidentActorWorkbenchError::ActorProtocol(error.to_string()),
                     )
                 })?;
-                let output = match query.view() {
-                    crate::status_tool::StatusView::Operation => {
-                        let after = query.after().cloned();
-                        match query.into_operation() {
-                            Some(operation) => {
-                                let reader = self
-                                    .environment
-                                    .operation_reader
-                                    .as_ref()
-                                    .ok_or_else(|| {
-                                        workbench_failure(
-                                            &[],
-                                            0,
-                                            1,
-                                            ResidentActorWorkbenchError::ActorProtocol(
-                                                "operation observation owner is unavailable".into(),
-                                            ),
-                                        )
-                                    })?;
-                                reader(context.actor, operation)
-                                    .await
-                                    .map_err(|error| {
-                                        workbench_failure(
-                                            &[],
-                                            0,
-                                            1,
-                                            ResidentActorWorkbenchError::ActorProtocol(
-                                                error.to_string(),
-                                            ),
-                                        )
-                                    })?
-                                    .to_string()
-                            }
-                            None => self.operation_references_text(after.as_ref()),
-                        }
-                    }
-                    crate::status_tool::StatusView::Changed => {
-                        self.status_text(kernel, context.actor, StatusView::Concise, true)
-                            .await
-                    }
-                    crate::status_tool::StatusView::Summary => {
-                        self.status_text(kernel, context.actor, StatusView::Concise, false)
-                            .await
-                    }
-                    crate::status_tool::StatusView::Revisions => {
-                        source_effect::refresh_source_observation(
-                            self.environment.source_inspection.clone(),
-                            self.installed_tools.clone(),
-                            self.runtime_observation.clone(),
-                            effects.issued_snapshot.clone(),
-                        )
-                        .await;
-                        self.revisions_status_text(kernel, context.actor).await
-                    }
-                    crate::status_tool::StatusView::Detailed => {
-                        self.status_text(kernel, context.actor, StatusView::Expanded, false)
-                            .await
-                    }
-                    crate::status_tool::StatusView::Lineage => {
-                        self.status_text(kernel, context.actor, StatusView::Lineage, false)
-                            .await
-                    }
-                    crate::status_tool::StatusView::Trace => {
-                        self.status_text(kernel, context.actor, StatusView::Trace, false)
-                            .await
-                    }
-                    crate::status_tool::StatusView::Watches => {
-                        self.status_text(kernel, context.actor, StatusView::Watches, false)
-                            .await
-                    }
-                    crate::status_tool::StatusView::Recovery => workbench
-                        .status_discovery(
-                            context.clone(),
-                            crate::status_tool::StatusDiscovery::Recovery,
-                        )
-                        .await
-                        .map_err(|error| workbench_failure(&[], 0, 1, error))?,
-                    crate::status_tool::StatusView::Bindings => workbench
-                        .status_discovery(
-                            context.clone(),
-                            crate::status_tool::StatusDiscovery::Bindings,
-                        )
-                        .await
-                        .map_err(|error| workbench_failure(&[], 0, 1, error))?,
-                    crate::status_tool::StatusView::Live => {
-                        let bindings = workbench
-                            .live_bindings(context.clone())
-                            .await
-                            .map_err(|error| workbench_failure(&[], 0, 1, error))?;
-                        self.live_status_text(kernel, context.actor, &bindings)
-                            .await
-                    }
-                };
+                let output = self
+                    .workbench_status(
+                        kernel,
+                        context,
+                        workbench,
+                        effects.issued_snapshot.as_ref(),
+                        query,
+                    )
+                    .await?;
                 return Ok(WorkbenchRunAdvance::Complete(KernelStep::Continue(
                     workbench_response(
                         WorkbenchRunStatus::Committed,
@@ -11115,9 +10739,12 @@ where
             }
             if !cursor.preparation_done {
                 if let Some(cell_source) = request.cell_source() {
-                    let prepared = workbench
-                        .prepare_cell(context.clone(), cell_source.to_owned())
-                        .await;
+                    let prepared = native_operations::prepare_cell(
+                        workbench,
+                        context.clone(),
+                        cell_source.to_owned(),
+                    )
+                    .await;
                     if let Some(step) = install_cell_preparation(request, cursor, prepared)? {
                         return Ok(WorkbenchRunAdvance::Complete(step));
                     }
@@ -11657,7 +11284,7 @@ where
                     } => {
                         let publication_boundary = effects.publication.boundary().cloned();
                         let invocation_work = effects.invocation_work.clone();
-                        self.stage_request_reply(
+                        self.stage_workbench_reply(
                             kernel,
                             context,
                             claim,

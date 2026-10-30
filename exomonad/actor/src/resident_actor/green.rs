@@ -129,7 +129,7 @@ impl<A: Send + 'static> InvocationExecution<A> {
     }
     #[cfg(test)]
     pub(super) async fn test_drive<T>(&mut self, operation: impl Future<Output = T>) -> T {
-        self.drive(operation).await
+        self.drive(Box::pin(operation)).await
     }
     pub(super) fn has_green(&self) -> bool {
         self.green.is_some()
@@ -220,11 +220,10 @@ impl<A: Send + 'static> InvocationExecution<A> {
     // them. Dropping this await never detaches or transfers frontier ownership.
     // Native adapters retain only the boxed operation while polling frontiers;
     // its concrete future stays in one allocation through completion or drop.
-    fn drive<'a, T>(
-        &'a mut self,
-        operation: impl Future<Output = T> + 'a,
-    ) -> impl Future<Output = T> + 'a {
-        let mut operation = Box::pin(operation);
+    fn drive<'a, T, F>(&'a mut self, mut operation: Pin<Box<F>>) -> impl Future<Output = T> + 'a
+    where
+        F: Future<Output = T> + ?Sized + 'a,
+    {
         async move {
             poll_fn(|cx| {
                 if let Some(green) = &mut self.green {
@@ -260,7 +259,8 @@ where
         arguments: serde_json::Value,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(self.environment.runner.resume_tool_invocation(
+            .drive(native_operations::resume_tool_invocation(
+                self.environment,
                 self.context.clone(),
                 hole,
                 name,
@@ -290,7 +290,8 @@ where
         realm: RealmId,
     ) -> Result<ResidentActorBoundary, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(self.environment.boundary_runner().capture_boundary(
+            .drive(native_operations::capture_boundary(
+                self.environment,
                 self.context.clone(),
                 outcome,
                 realm,
@@ -302,11 +303,11 @@ where
         hole: ResidentHole,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(
-                self.environment
-                    .runner
-                    .resume_unit(self.context.clone(), hole),
-            )
+            .drive(native_operations::resume_unit(
+                self.environment,
+                self.context.clone(),
+                hole,
+            ))
             .await
     }
     pub(super) async fn resume_reply_rejection(
@@ -315,7 +316,8 @@ where
         error: crate::ReplyError,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(self.environment.runner.resume_reply_rejection(
+            .drive(native_operations::resume_reply_rejection(
+                self.environment,
                 self.context.clone(),
                 hole,
                 error,
@@ -331,7 +333,14 @@ where
         work: Option<&InvocationWork>,
     ) -> commands::CommandResolution {
         self.invocation
-            .drive(behavior.resolve_command(kernel, &self.context, hole, request, work))
+            .drive(native_operations::resolve_command(
+                behavior,
+                kernel,
+                &self.context,
+                hole,
+                request,
+                work,
+            ))
             .await
     }
     pub(super) async fn prepare_command_presentation(
@@ -341,8 +350,8 @@ where
     ) -> Result<command_presentation::PreparedCommandPresentation, ResidentActorWorkbenchError>
     {
         self.invocation
-            .drive(command_presentation::prepare(
-                &self.environment.commands,
+            .drive(native_operations::prepare_command_presentation(
+                self.environment,
                 &self.context,
                 request,
                 permitted,
@@ -355,11 +364,12 @@ where
         value: T,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(
-                self.environment
-                    .runner
-                    .resume_value(self.context.clone(), hole, value),
-            )
+            .drive(native_operations::resume_value(
+                self.environment,
+                self.context.clone(),
+                hole,
+                value,
+            ))
             .await
     }
     pub(super) async fn run_scope_callback(
@@ -370,7 +380,8 @@ where
         work: Arc<InvocationWork>,
     ) -> Result<ResidentOutcome, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(self.environment.runner.run_owned_scope_callback(
+            .drive(native_operations::run_scope_callback(
+                self.environment,
                 self.context.clone(),
                 callback,
                 realm,
@@ -385,10 +396,10 @@ where
         request: owned_workbench::WorkbenchFragmentRequest,
     ) -> Result<owned_workbench::WorkbenchFragmentAdvance, ResidentActorWorkbenchError> {
         self.invocation
-            .drive(owned_workbench::advance_fragment(
-                workbench,
-                &self.environment.boundary_runner(),
+            .drive(native_operations::advance_fragment(
+                self.environment,
                 self.context.clone(),
+                workbench,
                 request,
             ))
             .await
@@ -403,7 +414,7 @@ where
     ) -> Result<(ResidentActorBoundary, Option<WorkbenchDisplayOutput>), ResidentActorWorkbenchError>
     {
         self.invocation
-            .drive(prepare_actor_display_boundary(
+            .drive(native_operations::prepare_display(
                 self.environment,
                 &self.context,
                 execution,
@@ -423,7 +434,8 @@ where
         boundary: ResidentActorBoundary,
     ) -> commands::CommandResolution {
         self.invocation
-            .drive(behavior.resolve_effect_resolution(
+            .drive(native_operations::resolve_effect(
+                behavior,
                 kernel,
                 &self.context,
                 owner,
