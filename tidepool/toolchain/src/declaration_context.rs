@@ -13203,12 +13203,19 @@ impl WorldProgramContinuation {
         validation: &mut PackageInterfaceValidation,
         #[cfg(test)] observe: &mut dyn FnMut(&mut DecodedWorldSourceReceipt<'_>),
     ) -> Result<PendingWorldStage, CompileError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "products.world_stage.open",
+            "source_receipt_decode",
+        );
         self.ensure_program(program)?;
         #[allow(unused_mut)]
         let mut decoded = decode_world_source_receipt(program, self.next_stage)?;
         #[cfg(test)]
         observe(&mut decoded);
-        self.open_decoded(decoded, produced, validation)
+        timing.advance("issue_segment_originals");
+        let result = self.open_decoded(decoded, produced, validation);
+        timing.finish(result.is_ok());
+        result
     }
 
     fn open_decoded(
@@ -14828,9 +14835,14 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         validation: &mut PackageInterfaceValidation,
         continuation: WorldProgramContinuation,
     ) -> Result<WorldProgramSegment, CompileError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "products.world_segment.issue",
+            "prepare_stage_inputs",
+        );
         let program = self.program;
         let prepared =
             continuation.prepare_stage_inputs(program, &self.binding.stage, validation)?;
+        timing.advance("products_decode");
         let outputs = self.binding.stage.outputs();
         let stage_root = program.directory().path().join(
             outputs
@@ -14848,6 +14860,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
             validation.inventory.clone(),
         )
         .map_err(compiler_evidence_failure)?;
+        timing.advance("receipt_decode");
         let receipt = crate::certified_products::decode_world_segment_originals_with_operation(
             crate::checked_cell::world_output_bytes(
                 program,
@@ -14868,6 +14881,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         })
         .map_err(compiler_evidence_failure)?;
 
+        timing.advance("package_interfaces");
         let package_interfaces =
             crate::certified_products::PackageInterfaceCustody::from_native_output(
                 &crate::artifacts::invocation_output::CapturedNativeOutput::from_world(program),
@@ -14875,6 +14889,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
                 validation,
             )
             .map_err(compiler_evidence_failure)?;
+        timing.advance("package_products");
         validation
             .inventory
             .reserve::<Arc<crate::certified_products::CertifiedPackageCodeProduct>>(
@@ -14901,9 +14916,11 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
                 .map_err(compiler_evidence_failure)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        timing.advance("stage_inputs");
         let operation = program.validation().inventory.as_ref();
         let inputs =
             continuation.stage_inputs(&prepared, &self, &receipt, &raw, produced, validation)?;
+        timing.advance("source_facts");
         let selected_values = crate::artifacts::SelectedSessionValueOwners::from_checked_imports(
             &inputs.checked_values,
             operation,
@@ -14946,6 +14963,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
             &target_source,
             operation,
         );
+        timing.advance("issue");
         let originals = crate::certified_products::CertifiedSegmentOriginals::issue(
             program.reservation().plan().world(),
             inputs.stage_primary.inputs().compiler_source_support(),
@@ -14974,7 +14992,8 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         .map_err(compiler_evidence_failure)?;
         #[cfg(test)]
         stage_type_anchor_tests::assert_completed_current_stage_ceiling(&inputs, &originals);
-        Ok(WorldProgramSegment {
+        timing.advance("assemble_segment");
+        let segment = WorldProgramSegment {
             package_products: package_products.into(),
             originals,
             inputs,
@@ -14984,7 +15003,9 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
             source_text: target_source,
             aliases: self.aliases,
             continuation,
-        })
+        };
+        timing.finish(true);
+        Ok(segment)
     }
 }
 
