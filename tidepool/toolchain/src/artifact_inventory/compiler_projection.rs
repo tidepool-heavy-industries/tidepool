@@ -4005,6 +4005,10 @@ impl CompilerSourceSupport {
         groups: &crate::declaration_context::DemandCertifiedGroups,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<SupportDraft, CompileError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "products.demanded_support.project",
+            "selected_roles",
+        );
         if !Arc::ptr_eq(self, demand.source_support()) || !groups.belongs_to_source(self) {
             return Err(failure(
                 "demanded semantic inputs have another acquired source owner",
@@ -4061,6 +4065,7 @@ impl CompilerSourceSupport {
                 }
             }
         }
+        timing.advance("availability");
         let mut offers = BTreeMap::new();
         for row in availability.rows() {
             crate::host_work::checkpoint()?;
@@ -4120,6 +4125,7 @@ impl CompilerSourceSupport {
         }
         // Executable bindings are derived from certified rows during
         // certification, so this loop and `groups()` describe one authority.
+        timing.advance("selected_groups");
         if groups.groups().len() != groups.bound_rows().len() {
             return Err(failure(
                 "demanded certified groups lost their executable bindings",
@@ -4148,17 +4154,20 @@ impl CompilerSourceSupport {
                 ));
             }
         }
+        timing.advance("native_facts");
         let (facts, _) = self
             .native_fact_owner()
             .project(keys, operation)
             .map_err(|error| failure(&format!("demanded native fact projection: {error}")))?;
+        timing.advance("acquired_bindings");
         let artifacts = self.artifacts.select_acquired_compiler_bindings(
             &namespace,
             groups.bound_rows().map(|(binding, _)| binding),
             operation,
         )?;
         charge(operation.reserve::<IssuedNativeOffer>(offers.len()))?;
-        Ok(SupportDraft {
+        timing.advance("assemble");
+        let draft = SupportDraft {
             projection: demand.projection().clone(),
             artifacts,
             native_offers: offers.into_values().collect::<Vec<_>>().into(),
@@ -4176,7 +4185,9 @@ impl CompilerSourceSupport {
             selected: Arc::new(SelectedCompilerRows::from_admitted(
                 selected.into_iter().collect(),
             )),
-        })
+        };
+        timing.finish(true);
+        Ok(draft)
     }
 
     pub(crate) fn project_demanded_inputs(
@@ -4216,6 +4227,10 @@ impl CompilerSourceSupport {
         produced: &crate::checked_cell::ProducedValueTypeInterfaces,
         operation: &Arc<tidepool_repr::execution_schema::InventoryOperation>,
     ) -> Result<Arc<Self>, CompileError> {
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "products.world_stage.project_support",
+            "check_basis",
+        );
         if !Arc::ptr_eq(stage.operation(), operation)
             || !original_bindings.belongs_to_world_stage(stage, operation)
             || !original_bindings.belongs_to(
@@ -4228,6 +4243,7 @@ impl CompilerSourceSupport {
                 "World prefix projection cannot issue native group demand",
             ));
         }
+        timing.advance("project_demanded_inputs");
         let mut projected = self.project_demanded_inputs_draft(
             demand,
             availability,
@@ -4235,10 +4251,15 @@ impl CompilerSourceSupport {
             prefix_groups,
             operation,
         )?;
+        timing.advance("initial_inputs");
         projected.artifacts = projected
             .artifacts
-            .with_world_stage_initial_inputs(stage, original_bindings)?
+            .with_world_stage_initial_inputs(stage, original_bindings)?;
+        timing.advance("original_metadata");
+        projected.artifacts = projected
+            .artifacts
             .retain_original_binding_metadata(original_bindings, operation)?;
+        timing.advance("type_anchors");
         // A fresh native body can reuse an already selected TYPE interface.
         // Retain only matching returned owners as issuance candidates; the
         // physical issuer still checks the finalized artifact identity and
@@ -4351,9 +4372,12 @@ impl CompilerSourceSupport {
                 .collect::<Vec<_>>();
             projected.artifacts = projected.artifacts.append_type_interfaces(&additions)?;
         }
-        Ok(Arc::new(
-            projected.retain_runtime_custody(&self.artifacts)?.close()?,
-        ))
+        timing.advance("runtime_custody");
+        let projected = projected.retain_runtime_custody(&self.artifacts)?;
+        timing.advance("close_support");
+        let result = projected.close().map(Arc::new);
+        timing.finish(result.is_ok());
+        result
     }
 
     #[tracing::instrument(
