@@ -121,7 +121,8 @@ fn execution_with_id(
                 work: invocation_work.clone(),
                 control: Some(control.clone()),
             }),
-            Box::new(move || {
+            Arc::new(move || {
+                let runner = runner.clone();
                 runtime.spawn(async move {
                     runner
                         .settle_actor_notebooks(
@@ -1177,6 +1178,7 @@ impl NotebookLifecycleFixture {
             .application_workbench()
             .with_compilation_authority(authority);
         let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
+        let settled_tx = Arc::new(parking_lot::Mutex::new(Some(settled_tx)));
         let driver = runner.clone();
         let actor = public.actor;
         let runtime = tokio::runtime::Handle::current();
@@ -1192,7 +1194,9 @@ impl NotebookLifecycleFixture {
                         control: None,
                     },
                 ),
-                Box::new(move || {
+                Arc::new(move || {
+                    let driver = driver.clone();
+                    let settled_tx = settled_tx.clone();
                     runtime.spawn(async move {
                         let failures = driver
                             .settle_actor_notebooks(
@@ -1200,7 +1204,9 @@ impl NotebookLifecycleFixture {
                                 tokio::time::Instant::now() + Duration::from_secs(10),
                             )
                             .await;
-                        let _ = settled_tx.send(failures);
+                        if let Some(tx) = settled_tx.lock().take() {
+                            let _ = tx.send(failures);
+                        }
                     });
                 }),
             )
@@ -1319,6 +1325,7 @@ async fn abandoned_notebook_cleanup_fences_only_uncertain_actor() {
         let abandoned = work.clone();
         let runtime = tokio::runtime::Handle::current();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_tx = Arc::new(parking_lot::Mutex::new(Some(done_tx)));
         let guard = workbench
             .notebook_cleanup_owner(
                 &context,
@@ -1331,10 +1338,16 @@ async fn abandoned_notebook_cleanup_fences_only_uncertain_actor() {
                         control: None,
                     },
                 ),
-                Box::new(move || {
+                Arc::new(move || {
+                    let abandoned = abandoned.clone();
+                    let environment = environment.clone();
+                    let kernel = kernel.clone();
+                    let done_tx = done_tx.clone();
                     runtime.spawn(async move {
                         abandoned.cleanup_abandoned(&environment, &kernel).await;
-                        let _ = done_tx.send(());
+                        if let Some(tx) = done_tx.lock().take() {
+                            let _ = tx.send(());
+                        }
                     });
                 }),
             )

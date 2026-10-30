@@ -5067,17 +5067,36 @@ struct NotebookNativeSettlement {
     cleanup: Option<tidepool_runtime::session::PrivateExecutionCleanup>,
     ready: bool,
     acknowledged: bool,
+    wake_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Drop for NotebookNativeSettlement {
     fn drop(&mut self) {
-        if !self.acknowledged {
+        let restored = if !self.acknowledged {
             let mut state = self.owner.state.lock();
             if matches!(*state, NotebookNativeState::CheckedOut) {
                 *state = match self.cleanup.take() {
                     Some(cleanup) => NotebookNativeState::Retained(cleanup),
                     None => NotebookNativeState::Unissued,
                 };
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        // A closing sweep can have observed CheckedOut while this claim was
+        // waiting. Restore custody before waking its existing cleanup driver.
+        if restored
+            && self
+                .owner
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire)
+            && self.owner.loss.lock().is_none()
+        {
+            if let Some(wake) = &self.wake_cleanup {
+                wake();
             }
         }
     }
@@ -5093,6 +5112,40 @@ impl NotebookNativeSettlement {
 }
 
 impl NotebookNativeCleanup {
+    fn claim_settlement(
+        self: &Arc<Self>,
+        admission: &Arc<tidepool_runtime::session::PrivateExecutionAdmission>,
+        wake_cleanup: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<NotebookNativeSettlement, ResidentActorWorkbenchError> {
+        if let Some(loss) = *self.loss.lock() {
+            return Err(match loss {
+                NotebookNativeLoss::Retired => NotebookNativeCustodyUnavailable::Retired,
+                NotebookNativeLoss::Stale => NotebookNativeCustodyUnavailable::Stale,
+            }
+            .into());
+        }
+        let cleanup = {
+            let mut state = self.state.lock();
+            let retained = state.retained_cleanup()?;
+            if !Arc::ptr_eq(retained.admission(), admission) {
+                return Err(ResidentActorWorkbenchError::ActorProtocol(
+                    "generation settlement differs from its original private admission".into(),
+                ));
+            }
+            match std::mem::replace(&mut *state, NotebookNativeState::CheckedOut) {
+                NotebookNativeState::Retained(cleanup) => cleanup,
+                _ => unreachable!("retained native payload selected under exclusion"),
+            }
+        };
+        Ok(NotebookNativeSettlement {
+            owner: self.clone(),
+            cleanup: Some(cleanup),
+            ready: false,
+            acknowledged: false,
+            wake_cleanup: Some(wake_cleanup),
+        })
+    }
+
     fn reserve_activation_birth(
         self: &Arc<Self>,
     ) -> Result<ActivationPrivateBirth, ResidentActorWorkbenchError> {
@@ -5203,6 +5256,7 @@ impl NotebookNativeCleanup {
             cleanup: Some(cleanup),
             ready: false,
             acknowledged: false,
+            wake_cleanup: None,
         };
         session
             .abort_notebook_private_continuations(
@@ -5242,6 +5296,7 @@ impl NotebookNativeCleanup {
             cleanup,
             ready: false,
             acknowledged: false,
+            wake_cleanup: None,
         };
         match &mut settlement.cleanup {
             Some(cleanup) => {
@@ -5881,7 +5936,7 @@ impl Drop for HostInputRetirement {
 /// and external work in InvocationWork when a task or completion is lost.
 pub(crate) struct NotebookExecutionGuard {
     registration: NotebookExecutionRegistration,
-    abandon: Option<Box<dyn FnOnce() + Send>>,
+    abandon: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -5890,6 +5945,18 @@ pub(crate) struct NotebookExecutionRegistration {
     work: Arc<crate::resident_actor::invocation_work::InvocationWork>,
     resources: Arc<crate::resident_actor::ExecutionResourceOwners>,
     compiler_owner: CompilerOwnerScope,
+    wake_cleanup: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// The original native terminal payload reserved before forward work closes.
+/// It stays affine across dependency waits and exact-entry checkout restoration.
+pub(crate) struct SupersededNotebookSettlement {
+    native: NotebookNativeSettlement,
+    registration: NotebookExecutionRegistration,
+    context: crate::ActorSessionContext,
+    execution: Arc<ExecutionPrivateScope>,
+    supersession: Arc<crate::local_actor::run_control::CommittedGenerationSupersession>,
+    _control: Arc<crate::WorkbenchExecutionControl>,
 }
 
 impl NotebookExecutionGuard {
@@ -5914,6 +5981,40 @@ impl Drop for NotebookExecutionGuard {
 }
 
 impl NotebookExecutionRegistration {
+    pub(crate) fn claim_superseded_settlement(
+        &self,
+        context: crate::ActorSessionContext,
+        execution: Arc<ExecutionPrivateScope>,
+        supersession: Arc<crate::local_actor::run_control::CommittedGenerationSupersession>,
+        control: Arc<crate::WorkbenchExecutionControl>,
+    ) -> Result<SupersededNotebookSettlement, ResidentActorWorkbenchError> {
+        let mut public_context = context.clone();
+        public_context.placement.lexical_scope = execution.public_scope;
+        if self.native.actor != context.actor
+            || self.native.session != context.placement.session
+            || !self.resources.authorizes_cleanup_context(&context)
+            || context.placement.lexical_scope != execution.private_scope
+            || !execution.owner.matches_context(&public_context)
+            || !supersession.matches(context.actor, &control)
+            || !Arc::ptr_eq(&self.native.decision, &execution.decision)
+            || !Arc::ptr_eq(&execution.decision, &control.publication_decision())
+        {
+            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                "generation settlement differs from its original notebook owner".into(),
+            ));
+        }
+        Ok(SupersededNotebookSettlement {
+            native: self
+                .native
+                .claim_settlement(&execution.admission, self.wake_cleanup.clone())?,
+            registration: self.clone(),
+            context,
+            execution,
+            supersession,
+            _control: control,
+        })
+    }
+
     pub(crate) async fn scope<F: std::future::Future>(&self, operation: F) -> F::Output {
         self.compiler_owner
             .scope(NOTEBOOK_EXECUTION_OWNER.scope(self.clone(), operation))
@@ -8644,6 +8745,10 @@ pub enum NotebookNativeCustodyUnavailable {
     CheckedOut,
     #[error("notebook private cleanup has been confirmed")]
     Confirmed,
+    #[error("notebook private cleanup's original machine was retired")]
+    Retired,
+    #[error("notebook private cleanup's original machine was replaced")]
+    Stale,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -9361,6 +9466,32 @@ where
             + Send
             + 'static,
     ) -> Result<T, ResidentActorWorkbenchError> {
+        self.with_host_machine_in_entry_settling(
+            actor,
+            session_id,
+            admission,
+            expected,
+            None,
+            move |session, source, _| operation(session, source),
+        )
+        .await
+    }
+
+    async fn with_host_machine_in_entry_settling<T: Send + 'static>(
+        &self,
+        actor: impl Into<String>,
+        session_id: tidepool_repr::SessionId,
+        admission: impl Into<MachineCheckoutAdmission>,
+        expected: Option<tidepool_runtime::session::registry::SessionEntryIdentity>,
+        claimed: Option<NotebookNativeSettlement>,
+        operation: impl FnOnce(
+                &mut ResidentSession<H, O>,
+                &ActorWorkbenchSource,
+                &mut Option<NotebookNativeSettlement>,
+            ) -> Result<T, ResidentActorWorkbenchError>
+            + Send
+            + 'static,
+    ) -> Result<T, ResidentActorWorkbenchError> {
         let actor = actor.into();
         let request = tidepool_runtime::session::registry::CheckoutRequest::Run;
         let admission_started = std::time::Instant::now();
@@ -9391,6 +9522,9 @@ where
                 tidepool_runtime::session::registry::CheckoutError::Unknown(_)
                     | tidepool_runtime::session::registry::CheckoutError::Retired { .. }
             ) {
+                if let Some(claimed) = &claimed {
+                    *claimed.owner.loss.lock() = Some(NotebookNativeLoss::Retired);
+                }
                 self.machines
                     .finish_child_session_teardown(session_id, None);
             }
@@ -9401,6 +9535,9 @@ where
             .as_ref()
             .is_some_and(|expected| !expected.same_entry(&checkout_entry))
         {
+            if let Some(claimed) = &claimed {
+                *claimed.owner.loss.lock() = Some(NotebookNativeLoss::Stale);
+            }
             // The borrowed owner restores its own entry without running old
             // notebook work in a replacement machine.
             return Err(ResidentActorWorkbenchError::ActorProtocol(
@@ -9433,6 +9570,7 @@ where
             // started, settlement is independent of the async waiter's lifetime.
             let mut operation_outcome = None;
             let mut notebook_settlements = Vec::new();
+            let mut claimed = claimed;
             let settlement = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let session = checkout.machine();
                 if let Some(registry) = image_registry {
@@ -9444,7 +9582,7 @@ where
                         .map(|_| ())
                         .map_err(ResidentActorWorkbenchError::RetiredBeforeAdmission)
                 });
-                operation_outcome = Some(admission.and_then(|()| operation(session, &source)));
+                operation_outcome = Some(admission.and_then(|()| operation(session, &source, &mut claimed)));
                 #[cfg(test)]
                 request_tests::post_operation_inspection_probe();
                 if session.compilation_failed() {
@@ -9465,8 +9603,11 @@ where
                     };
                 }
 
-                notebook_settlements = child_cleanup.notebook_cleanup_for(&checkout_entry)
-                    .into_iter().filter_map(|owner| owner.settle_in_checkout(session)).collect();
+                if let Some(claimed) = claimed.take() {
+                    notebook_settlements.push(claimed);
+                }
+                notebook_settlements.extend(child_cleanup.notebook_cleanup_for(&checkout_entry)
+                    .into_iter().filter_map(|owner| owner.settle_in_checkout(session)));
                 if session.compilation_failed() {
                     return Settlement::Retire {
                         reason: "machine became unavailable during notebook cleanup".into(),
@@ -9653,7 +9794,7 @@ where
         work: Arc<crate::resident_actor::invocation_work::InvocationWork>,
         resources: Arc<crate::resident_actor::ExecutionResourceOwners>,
         compiler_owner: CompilerOwnerScope,
-        abandon: Box<dyn FnOnce() + Send>,
+        abandon: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<NotebookExecutionGuard, ResidentActorWorkbenchError> {
         let entry = self
             .access
@@ -9677,6 +9818,7 @@ where
                 work,
                 resources,
                 compiler_owner,
+                wake_cleanup: abandon.clone(),
             },
             abandon: Some(abandon),
         })
@@ -13558,33 +13700,59 @@ where
     /// replacement. This never enters the old source's publication/Freeze path.
     pub(crate) async fn settle_superseded_private_execution(
         &self,
-        context: crate::ActorSessionContext,
-        execution: Arc<ExecutionPrivateScope>,
-        supersession: Arc<crate::local_actor::run_control::CommittedGenerationSupersession>,
-        control: Arc<crate::WorkbenchExecutionControl>,
+        claimed: SupersededNotebookSettlement,
     ) -> Result<tidepool_runtime::session::SupersededPrivateExecution, ResidentActorWorkbenchError>
     {
-        let mut public_context = context.clone();
-        public_context.placement.lexical_scope = execution.public_scope;
-        if context.placement.lexical_scope != execution.private_scope
-            || !execution.owner.matches_context(&public_context)
-            || !supersession.matches(context.actor, &control)
-            || !Arc::ptr_eq(&execution.decision, &control.publication_decision())
-        {
-            return Err(ResidentActorWorkbenchError::ActorProtocol(
-                "generation supersession requires its original actor and private execution".into(),
-            ));
+        let SupersededNotebookSettlement {
+            native,
+            registration,
+            context,
+            execution,
+            supersession,
+            _control,
+        } = claimed;
+        let owner = native.owner.clone();
+        let settled = self
+            .access
+            .with_host_machine_in_entry_settling(
+                context.actor.to_string(),
+                context.placement.session,
+                None::<Duration>,
+                Some(registration.native.entry.clone()),
+                Some(native),
+                move |session, _, claimed| {
+                    let claimed = claimed
+                        .as_mut()
+                        .expect("exact native settlement retained by checkout");
+                    session
+                        .abort_notebook_private_continuations(
+                            claimed.cleanup.as_ref().expect("original native payload"),
+                        )
+                        .map_err(ResidentActorWorkbenchError::Resident)?;
+                    let result = session
+                        .settle_superseded_private_execution(
+                            &execution.admission,
+                            supersession.retirement(),
+                        )
+                        .map_err(|error| {
+                            ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
+                        })?;
+                    claimed.ready = true;
+                    Ok(result)
+                },
+            )
+            .await?;
+        let loss = *owner.loss.lock();
+        match loss {
+            Some(NotebookNativeLoss::Retired) => {
+                Err(NotebookNativeCustodyUnavailable::Retired.into())
+            }
+            Some(NotebookNativeLoss::Stale) => Err(NotebookNativeCustodyUnavailable::Stale.into()),
+            None if owner.is_confirmed() => Ok(settled),
+            None => Err(ResidentActorWorkbenchError::ActorProtocol(
+                "generation settlement checkout was not restored".into(),
+            )),
         }
-        let admission = execution.admission.clone();
-        self.access
-            .with_machine(context, move |session, _, _| {
-                session
-                    .settle_superseded_private_execution(&admission, supersession.retirement())
-                    .map_err(|error| {
-                        ResidentActorWorkbenchError::Resident(ResidentError::Session(error))
-                    })
-            })
-            .await
     }
 
     /// Publish a fixed native execution. Every retry captures only the latest
@@ -21916,6 +22084,388 @@ pub(crate) mod request_tests {
             assert!(source.with_open_source_admission(|| ()).is_err());
         })
         .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the dedicated rooted compiler-world service execution group"]
+    async fn claimed_native_settlement_excludes_sweeps_and_reawakens_cleanup_on_abandonment() {
+        with_test_compiler_owner(|client| async move {
+            for polled in [false, true] {
+                let fixture = RootedWorldInputTest::new(client.clone(), 81).await;
+                let (frontend, context, guard) = fixture.private().await;
+                let execution = frontend
+                    .private_execution
+                    .as_ref()
+                    .unwrap()
+                    .admission
+                    .clone();
+                let native = guard.native.clone();
+                let runner = workbench_runner_for_test(&frontend);
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+                let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let wake = {
+                    let runner = runner.clone();
+                    let native = native.clone();
+                    let wake_count = wake_count.clone();
+                    Arc::new(move || {
+                        assert!(
+                            native.state.try_lock().is_some(),
+                            "wake runs outside the leaf lock"
+                        );
+                        wake_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let runner = runner.clone();
+                        let native = native.clone();
+                        let done_tx = done_tx.clone();
+                        tokio::spawn(async move {
+                            let result = runner.settle_notebook_native(native).await;
+                            if let Some(tx) = done_tx.lock().take() {
+                                let _ = tx.send(result);
+                            }
+                        });
+                    }) as Arc<dyn Fn() + Send + Sync>
+                };
+                let claim = native.claim_settlement(&execution, wake.clone()).unwrap();
+                assert!(matches!(
+                    native.claim_settlement(&execution, wake),
+                    Err(
+                        ResidentActorWorkbenchError::NotebookNativeCustodyUnavailable(
+                            NotebookNativeCustodyUnavailable::CheckedOut
+                        )
+                    )
+                ));
+                native.request_close();
+                frontend
+                    .access
+                    .with_host_machine(
+                        "sibling-before-dispatch",
+                        context.placement.session,
+                        None,
+                        |_, _| Ok(()),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    *native.state.lock(),
+                    NotebookNativeState::CheckedOut
+                ));
+                assert!(!native.is_confirmed());
+                assert!(
+                    runner.settle_notebook_native(native.clone()).await.is_err(),
+                    "an earlier cleanup wake cannot acknowledge a claimed payload"
+                );
+                let waiting = async move {
+                    let _claim = claim;
+                    std::future::pending::<()>().await;
+                };
+                if polled {
+                    let task = tokio::spawn(waiting);
+                    tokio::task::yield_now().await;
+                    task.abort();
+                    assert!(task.await.unwrap_err().is_cancelled());
+                } else {
+                    drop(waiting);
+                }
+                tokio::time::timeout(Duration::from_secs(10), done_rx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert!(native.is_confirmed());
+                assert_eq!(wake_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+                assert!(frontend
+                    .access
+                    .machines
+                    .peek(context.placement.session, |session| session
+                        .parked_holes()
+                        .is_empty())
+                    .unwrap());
+                drop(guard);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the dedicated rooted compiler-world service execution group"]
+    async fn claimed_native_settlement_refuses_foreign_admission_and_retains_entry_loss() {
+        with_test_compiler_owner(|client| async move {
+            let fixture = RootedWorldInputTest::new(client.clone(), 82).await;
+            let (frontend, context, guard) = fixture.private().await;
+            let other = RootedWorldInputTest::new(client, 83).await;
+            let (foreign, _, _foreign_guard) = other.private().await;
+            let native = guard.native.clone();
+            let admission = frontend
+                .private_execution
+                .as_ref()
+                .unwrap()
+                .admission
+                .clone();
+            let foreign_admission = foreign
+                .private_execution
+                .as_ref()
+                .unwrap()
+                .admission
+                .clone();
+            let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let wake = {
+                let wake_count = wake_count.clone();
+                Arc::new(move || {
+                    wake_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }) as Arc<dyn Fn() + Send + Sync>
+            };
+            assert!(native
+                .claim_settlement(&foreign_admission, wake.clone())
+                .is_err());
+            assert!(matches!(
+                *native.state.lock(),
+                NotebookNativeState::Retained(_)
+            ));
+            let claim = native.claim_settlement(&admission, wake.clone()).unwrap();
+            native.request_close();
+            let original = frontend
+                .access
+                .machines
+                .checkout_run(context.placement.session)
+                .unwrap()
+                .detach();
+            let (successor, _, _, _root) = host_mount_fixture_with_effects(|_| {}, &[], "'[]");
+            frontend
+                .access
+                .machines
+                .insert_idle(context.placement.session, Box::new(successor));
+            original.restore_suspended(Vec::new());
+            let result: Result<(), ResidentActorWorkbenchError> = frontend
+                .access
+                .with_host_machine_in_entry_settling(
+                    "claimed-replaced-entry",
+                    context.placement.session,
+                    None::<Duration>,
+                    Some(native.entry.clone()),
+                    Some(claim),
+                    |_, _, _| panic!("old cleanup must not enter the successor machine"),
+                )
+                .await;
+            assert!(result.is_err());
+            assert!(matches!(
+                *native.loss.lock(),
+                Some(NotebookNativeLoss::Stale)
+            ));
+            assert!(matches!(
+                *native.state.lock(),
+                NotebookNativeState::Retained(_)
+            ));
+            assert_eq!(
+                wake_count.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "machine loss retains uncertainty rather than scheduling a normal retry"
+            );
+            assert!(matches!(
+                native.claim_settlement(&admission, wake),
+                Err(
+                    ResidentActorWorkbenchError::NotebookNativeCustodyUnavailable(
+                        NotebookNativeCustodyUnavailable::Stale
+                    )
+                )
+            ));
+            assert!(!native.is_confirmed());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the dedicated rooted compiler-world service execution group"]
+    async fn claimed_native_settlement_authenticates_retirement_and_acknowledges_restoration() {
+        with_test_compiler_owner(|client| async move {
+            let fixture = RootedWorldInputTest::new(client.clone(), 84).await;
+            let (frontend, context, guard) = fixture.private().await;
+            let other = RootedWorldInputTest::new(client, 85).await;
+            let (foreign, _, _foreign_guard) = other.private().await;
+            let admission = frontend
+                .private_execution
+                .as_ref()
+                .unwrap()
+                .admission
+                .clone();
+            let foreign_admission = foreign
+                .private_execution
+                .as_ref()
+                .unwrap()
+                .admission
+                .clone();
+            let public_scope = fixture.public.placement.lexical_scope;
+            let before = frontend
+                .access
+                .with_host_machine(
+                    "supersession-public-before",
+                    context.placement.session,
+                    None,
+                    move |session, _| Ok(session.public_visibility_snapshot_in(public_scope)),
+                )
+                .await
+                .unwrap();
+            let retire = |admission: &Arc<tidepool_runtime::session::PrivateExecutionAdmission>| {
+                admission
+                    .original_source()
+                    .unwrap()
+                    .source_admission()
+                    .fence()
+                    .unwrap()
+                    .retire(
+                        tidepool_runtime::session::NotebookGenerationId::INITIAL
+                            .next()
+                            .unwrap(),
+                    )
+                    .unwrap_or_else(|(_, error)| panic!("{error:?}"))
+            };
+            let foreign_proof = retire(&foreign_admission);
+            let proof = retire(&admission);
+            let native = guard.native.clone();
+            let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let wake = {
+                let wake_count = wake_count.clone();
+                Arc::new(move || {
+                    wake_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }) as Arc<dyn Fn() + Send + Sync>
+            };
+            for (proof, succeeds) in [(foreign_proof, false), (proof, true)] {
+                let claim = native.claim_settlement(&admission, wake.clone()).unwrap();
+                native.request_close();
+                frontend
+                    .access
+                    .with_host_machine(
+                        "sibling-before-proof-settlement",
+                        context.placement.session,
+                        None,
+                        |_, _| Ok(()),
+                    )
+                    .await
+                    .unwrap();
+                let admission = admission.clone();
+                let inspecting = native.clone();
+                let result = frontend
+                    .access
+                    .with_host_machine_in_entry_settling(
+                        "claimed-proof-settlement",
+                        context.placement.session,
+                        None::<Duration>,
+                        Some(native.entry.clone()),
+                        Some(claim),
+                        move |session, _, claimed| {
+                            let claimed = claimed.as_mut().unwrap();
+                            session.abort_notebook_private_continuations(
+                                claimed.cleanup.as_ref().unwrap(),
+                            )?;
+                            let result = session
+                                .settle_superseded_private_execution(&admission, &proof)
+                                .map_err(ResidentError::Session)?;
+                            claimed.ready = true;
+                            assert!(
+                                !inspecting.is_confirmed(),
+                                "runtime completion is not checkout restoration"
+                            );
+                            Ok(result)
+                        },
+                    )
+                    .await;
+                assert_eq!(result.is_ok(), succeeds, "{result:?}");
+                assert_eq!(native.is_confirmed(), succeeds);
+                if !succeeds {
+                    assert!(matches!(
+                        *native.state.lock(),
+                        NotebookNativeState::Retained(_)
+                    ));
+                    assert_eq!(wake_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+                }
+            }
+            assert_eq!(
+                wake_count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "confirmed restoration does not re-enqueue cleanup"
+            );
+            frontend
+                .access
+                .with_host_machine(
+                    "supersession-public-after",
+                    context.placement.session,
+                    None,
+                    move |session, _| {
+                        assert_eq!(session.public_visibility_snapshot_in(public_scope), before);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the dedicated rooted compiler-world service execution group"]
+    async fn claimed_native_settlement_survives_waiter_loss_and_retains_machine_fault() {
+        with_test_compiler_owner(|client| async move {
+            for fault in [false, true] {
+                let fixture = RootedWorldInputTest::new(client.clone(), 86).await;
+                let (frontend, context, guard) = fixture.private().await;
+                let admission = frontend.private_execution.as_ref().unwrap().admission.clone();
+                let native = guard.native.clone();
+                let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let wake = {
+                    let wakes = wakes.clone();
+                    Arc::new(move || { wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst); })
+                        as Arc<dyn Fn() + Send + Sync>
+                };
+                let claim = native.claim_settlement(&admission, wake).unwrap();
+                native.request_close();
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                let access = frontend.access.sharing();
+                let expected = native.entry.clone();
+                let blocking_entered = entered.clone();
+                let blocking_release = release.clone();
+                let waiter = tokio::spawn(async move {
+                    access.with_host_machine_in_entry_settling(
+                        "claimed-native-waiter", context.placement.session, None::<Duration>,
+                        Some(expected), Some(claim), move |session, _, claimed| {
+                            let claimed = claimed.as_mut().unwrap();
+                            let progress = session.close_notebook_private_execution(claimed.cleanup.as_mut().unwrap())?;
+                            assert_eq!(progress, tidepool_runtime::session::PrivateExecutionCleanupProgress::Ready);
+                            claimed.ready = true;
+                            blocking_entered.notify_one();
+                            let (lock, changed) = &*blocking_release;
+                            let (released, timeout) = changed.wait_timeout_while(
+                                lock.lock().unwrap(), Duration::from_secs(10), |released| !*released).unwrap();
+                            assert!(*released && !timeout.timed_out());
+                            if fault {
+                                PANIC_POST_OPERATION_INSPECTION.with(|pending| pending.set(true));
+                            }
+                            Ok(())
+                        }).await
+                });
+                entered.notified().await;
+                assert!(!native.is_confirmed());
+                if !fault {
+                    waiter.abort();
+                }
+                {
+                    let (lock, changed) = &*release;
+                    *lock.lock().unwrap() = true;
+                    changed.notify_one();
+                }
+                if fault {
+                    assert!(matches!(waiter.await.unwrap(), Err(ResidentActorWorkbenchError::Join(join)) if join.is_panic()));
+                    assert!(matches!(*native.loss.lock(), Some(NotebookNativeLoss::Retired)));
+                    assert!(matches!(*native.state.lock(), NotebookNativeState::Retained(_)));
+                    assert!(!native.is_confirmed());
+                } else {
+                    assert!(waiter.await.unwrap_err().is_cancelled());
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while !native.is_confirmed() { tokio::task::yield_now().await; }
+                    }).await.unwrap();
+                }
+                assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 0);
+            }
+        }).await;
     }
 
     enum WorldInputPlanBoundary {

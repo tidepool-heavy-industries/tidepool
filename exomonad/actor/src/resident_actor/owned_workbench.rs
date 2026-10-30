@@ -1032,7 +1032,7 @@ where
                     return terminal_task(Err(Self::tool_invocation_failure(
                         context.actor,
                         ResidentActorWorkbenchError::SourceAdmission(error),
-                    )))
+                    )));
                 }
             }
         };
@@ -1081,7 +1081,10 @@ where
                     control: control.clone(),
                 })
                 .with_source_dependency(context.source_dependency()),
-            Box::new(move || {
+            Arc::new(move || {
+                let abandoned_work = abandoned_work.clone();
+                let abandoned_environment = abandoned_environment.clone();
+                let abandoned_kernel = abandoned_kernel.clone();
                 runtime.spawn(async move {
                     abandoned_work
                         .cleanup_abandoned(&abandoned_environment, &abandoned_kernel)
@@ -1091,7 +1094,7 @@ where
         ) {
             Ok(cleanup) => cleanup,
             Err(error) => {
-                return terminal_task(Err(Self::tool_invocation_failure(context.actor, error)))
+                return terminal_task(Err(Self::tool_invocation_failure(context.actor, error)));
             }
         };
         let owned = OwnedExecution {
@@ -2292,6 +2295,43 @@ where
                 .map(|checked| checked.items.as_slice()),
         );
         if owned.private.is_some() && owned.state.effects.supersession.is_some() {
+            let claimed = match owned.cleanup.registration().claim_superseded_settlement(
+                owned.state.effects.context.clone(),
+                owned
+                    .private
+                    .as_ref()
+                    .expect("original private scope")
+                    .clone(),
+                owned
+                    .state
+                    .effects
+                    .supersession
+                    .as_ref()
+                    .expect("actual retirement receipt")
+                    .clone(),
+                owned
+                    .state
+                    .effects
+                    .control
+                    .as_ref()
+                    .expect("original control")
+                    .clone(),
+            ) {
+                Ok(claimed) => claimed,
+                Err(error) => {
+                    let failure = private_publication_rejection(
+                        owned
+                            .state
+                            .effects
+                            .control
+                            .as_ref()
+                            .expect("original control"),
+                        result,
+                        error,
+                    );
+                    return Self::settle_owned_execution(behavior, kernel, owned, Err(failure));
+                }
+            };
             owned.state.effects.invocation_work.close();
             return Ok(WorkbenchAdvance::Park(
                 Self::settle_superseded_execution_task(
@@ -2299,6 +2339,7 @@ where
                     behavior.environment.clone(),
                     kernel.clone(),
                     result,
+                    claimed,
                 ),
             ));
         }
@@ -2379,55 +2420,22 @@ where
         environment: ResidentEnvironment<H, O>,
         kernel: KernelContext,
         result: Result<KernelStep<WorkbenchResponse>, WorkbenchExecutionFailure>,
+        claimed: crate::resident_workbench::SupersededNotebookSettlement,
     ) -> OwnedWorkbenchTask<Self> {
         let runner = environment.runner.clone();
         Self::owned_step_task(
             owned,
             move |owned| {
-                let private = owned
-                    .private
-                    .as_ref()
-                    .expect("original private scope")
-                    .clone();
-                let context = owned.state.effects.context.clone();
-                let control = owned
-                    .state
-                    .effects
-                    .control
-                    .as_ref()
-                    .expect("original control")
-                    .clone();
-                let supersession = owned
-                    .state
-                    .effects
-                    .supersession
-                    .as_ref()
-                    .expect("actual retirement receipt")
-                    .clone();
                 Box::pin(async move {
-                    // No remaining frontier may resume in the retired generation.
-                    // Await the exact hole owner's acknowledgement before asking
-                    // runtime to settle its private checked execution.
+                    // The claimed checkout aborts remaining native frames before
+                    // runtime settles the original private checked execution.
                     if let Some(running) = owned.state.cursor.running.as_mut() {
                         running.execution.cancel_parent();
                     }
-                    owned
-                        .workbench
-                        .as_ref()
-                        .expect("native cleanup owner")
-                        .abort_notebook_continuations(context.clone(), owned.cleanup.registration())
-                        .await?;
                     if let Some(dependencies) = owned.state.cursor.dependencies.as_mut() {
                         dependencies.retire_input_for_publication().await?;
                     }
-                    runner
-                        .settle_superseded_private_execution(
-                            context,
-                            private,
-                            supersession,
-                            control,
-                        )
-                        .await
+                    runner.settle_superseded_private_execution(claimed).await
                 })
             },
             move |behavior, _kernel, owned, settled| {
@@ -2729,7 +2737,9 @@ fn mark_generation_reset(
         Err(failure) => {
             failure.publication = Some(match writes {
                 Some(writes) => WorkbenchPublicationOutcome::Rejected {
-                    detail: format!("reload committed; the original generation was retired; private writes {writes:?} were discarded after the continuation failed"),
+                    detail: format!(
+                        "reload committed; the original generation was retired; private writes {writes:?} were discarded after the continuation failed"
+                    ),
                 },
                 None => WorkbenchPublicationOutcome::NotPublished {
                     reason: WorkbenchNotPublishedReason::GenerationReset,
@@ -2741,8 +2751,11 @@ fn mark_generation_reset(
     if writes.is_some() || response.next_index < response.total {
         response.status = WorkbenchRunStatus::Rejected;
         response.publication = Some(WorkbenchPublicationOutcome::Rejected {
-            detail: format!("reload committed; the original generation was retired; private writes {:?} were discarded and {} trailing input units were not run",
-                writes, response.total.saturating_sub(response.next_index)),
+            detail: format!(
+                "reload committed; the original generation was retired; private writes {:?} were discarded and {} trailing input units were not run",
+                writes,
+                response.total.saturating_sub(response.next_index)
+            ),
         });
     } else {
         response.publication = Some(WorkbenchPublicationOutcome::NotPublished {
