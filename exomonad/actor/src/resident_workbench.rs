@@ -35775,6 +35775,7 @@ let execution = Arc::new(execution);
         let completed_world =
             tidepool_runtime::session::finish_admitted_published_source_world(settled_world)
                 .unwrap();
+        let issued_world = completed_world.compiler_world().world().clone();
         fixture_setup(&mut session, &fixture_source, |session| {
             assert!(matches!(
                 session
@@ -35800,7 +35801,7 @@ let execution = Arc::new(execution);
             .set_run_context(private_context.run_context())
             .unwrap();
         let world = execution.compiler_world().unwrap().clone();
-        assert!(Arc::ptr_eq(&world, completed_world.world()));
+        assert!(Arc::ptr_eq(&world, &issued_world));
         assert!(Arc::ptr_eq(
             &execution.original_source().unwrap(),
             fixture_source.original_source(),
