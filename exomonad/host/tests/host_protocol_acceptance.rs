@@ -25,6 +25,19 @@ fn text(value: &Value) -> String {
         .join("\n")
 }
 
+fn completion_notices(request: &Value, job: &str) -> usize {
+    request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["type"] == "message"
+                && item.to_string().contains(job)
+                && item.to_string().contains("public-command-complete")
+        })
+        .count()
+}
+
 async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value) {
     let operator = operator_client::Operator::from_started(started).await;
     let operation = operator
@@ -82,13 +95,33 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
     );
     let round = provider.next().await;
     let launch = round.output("public-launch");
+    assert_eq!(launch["status"], "committed", "{launch}");
+    assert_eq!(launch["publication"]["status"], "published", "{launch}");
+    let items = launch["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "one named operation result: {launch}");
+    assert_eq!(items[0]["status"], "committed", "{launch}");
+    assert_eq!(items[0]["presentation"]["status"], "published", "{launch}");
+    let effects = items[0]["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|operation| {
+            assert_eq!(operation["disposition"], "committed", "{launch}");
+            operation["effect"].as_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(effects, ["command start", "command job"], "{launch}");
     let rendered = text(&launch);
     let job = rendered
         .lines()
-        .find_map(|line| line.strip_prefix("session_id: "))
+        .next()
+        .and_then(|line| line.strip_prefix("session_id: "))
         .expect("real native presentation carries its job identifier")
         .to_owned();
-    assert!(rendered.contains("terminal: no"), "{launch}");
+    assert!(!job.is_empty(), "the retained job identifier is nonempty");
+    // Named background bash presents a handoff, not a native status observation.
+    // The filesystem gate and independent notebook progress prove it remains live.
+    assert_eq!(completion_notices(&round.body, &job), 0, "{}", round.body);
     tokio::time::timeout(Duration::from_secs(30), async {
         while !workspace.path.join("command-started").exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -118,6 +151,7 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
         !effect.exists(),
         "independent notebook progress precedes command release"
     );
+    assert_eq!(completion_notices(&round.body, &job), 0, "{}", round.body);
     assert_eq!(
         round.output("public-launch"),
         launch,
@@ -150,21 +184,13 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
     );
     assert_eq!(round.output("public-launch"), launch);
     assert!(!effect.exists());
+    assert_eq!(completion_notices(&round.body, &job), 0, "{}", round.body);
     round.finish();
     std::fs::write(&gate, "release").unwrap();
     let round = provider.next().await;
-    let messages = round.body["input"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| {
-            item["type"] == "message"
-                && item.to_string().contains(&job)
-                && item.to_string().contains("public-command-complete")
-        })
-        .count();
     assert_eq!(
-        messages, 1,
+        completion_notices(&round.body, &job),
+        1,
         "completion is one separate notice: {}",
         round.body
     );
@@ -175,6 +201,8 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
         json!({"session_id":job,"stream":"Stdout","offset":0,"max_output_bytes":4096}),
     );
     let round = provider.next().await;
+    assert_eq!(round.output("public-launch"), launch);
+    assert_eq!(completion_notices(&round.body, &job), 1, "{}", round.body);
     let page = text(&round.output("public-read"));
     let expected = "public-command-complete\n";
     assert_eq!(page, format!("session_id: {job}\nstdout · bytes 0..{} of {} · EOF\n{expected}\nDecoded payload: {} bytes shown · 0 omitted", expected.len(), expected.len(), expected.len()), "the exact job retains its own complete stdout");
