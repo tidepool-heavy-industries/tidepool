@@ -512,15 +512,29 @@ pub struct CompanionOperation {
     pub name: &'static str,
     pub arguments: Vec<HsType>,
     pub result: HsType,
-    pub effectful: bool,
+    pub effects: &'static [&'static str],
     pub contract: &'static [&'static str],
     pub source: &'static str,
     pub examples: &'static [&'static str],
 }
 impl CompanionOperation {
     pub fn signature(&self) -> String {
-        let ty = if self.effectful {
-            crate::hs::render_member_signature(&self.arguments, "Commands", &self.result)
+        let ty = if !self.effects.is_empty() {
+            let constraints = self
+                .effects
+                .iter()
+                .map(|effect| format!("Member {effect} effs"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let arguments = self
+                .arguments
+                .iter()
+                .map(|argument| format!("{} -> ", argument.render_app_arg()))
+                .collect::<String>();
+            format!(
+                "forall effs. ({constraints}) => {arguments}Eff effs {}",
+                self.result.render_app_arg()
+            )
         } else {
             self.arguments
                 .iter()
@@ -540,12 +554,12 @@ pub fn companion_operations() -> Vec<CompanionOperation> {
     let result = named("Cmd.RunResult");
     let output = HsType::either(named("Cmd.OutputIssue"), HsType::Text);
     let mut operations = Vec::new();
-    let mut add = |name, arguments, result, effectful, contract| {
+    let mut add = |name, arguments, result, effects: &'static [&'static str], contract| {
         operations.push(CompanionOperation {
             name,
             arguments,
             result,
-            effectful,
+            effects,
             contract,
             source: "bridge/haskell/lib/Tidepool/Command.hs",
             examples: &[],
@@ -555,28 +569,28 @@ pub fn companion_operations() -> Vec<CompanionOperation> {
         "argv",
         vec![HsType::list(HsType::Text)],
         command.clone(),
-        false,
+        &[],
         &["Describe a command with exact argv; execution is explicit."],
     );
     add(
         "bashCommand",
         vec![HsType::Text],
         command.clone(),
-        false,
+        &[],
         &["Describe a bash script; execution is explicit."],
     );
     add(
         "withMemory",
         vec![named("Cmd.Memory"), command.clone()],
         command.clone(),
-        false,
+        &[],
         &["Set positive weighted admission memory using Cmd.MiB or Cmd.GiB."],
     );
     add(
         "inDirectory",
         vec![HsType::Text, command.clone()],
         command.clone(),
-        false,
+        &[],
         &["Set the command working directory."],
     );
     add(
@@ -586,91 +600,91 @@ pub fn companion_operations() -> Vec<CompanionOperation> {
             command.clone(),
         ],
         command.clone(),
-        false,
+        &[],
         &["Add environment overrides."],
     );
     add(
         "run",
         vec![command.clone()],
         result.clone(),
-        true,
+        &["Commands", "Watches"],
         &["Start and await completion; retain the result for output and terminal evidence."],
     );
     add(
         "start",
         vec![command],
         job.clone(),
-        true,
+        &["Commands"],
         &["Start once and retain the Job for later observation or cancellation."],
     );
     add(
         "await",
         vec![job.clone()],
         result.clone(),
-        true,
+        &["Commands", "Watches"],
         &["Await an existing job without starting another execution."],
     );
     add(
         "job",
         vec![result.clone()],
         job.clone(),
-        false,
+        &[],
         &["Recover the retained job from a completed result."],
     );
     add(
         "stdout",
         vec![result.clone()],
         output.clone(),
-        false,
+        &[],
         &["Inspect captured stdout; Left preserves output gaps or incomplete capture."],
     );
     add(
         "failure",
         vec![result],
         HsType::maybe(HsType::Text),
-        false,
+        &[],
         &["Inspect terminal failure separately from output decoding."],
     );
     add(
         "readStdout",
         vec![job.clone()],
         output,
-        true,
+        &["Commands"],
         &["Read retained stdout, preserving partial-output issues."],
     );
     add(
         "observe",
         vec![named("Cmd.Observation"), job.clone()],
         named("Cmd.CommandStatus"),
-        true,
+        &["Commands", "Watches"],
         &["Observe with a finite wait and output budget; observation does not set job lifetime."],
     );
     add(
         "output",
         vec![job.clone()],
         named("Cmd.OutputPage"),
-        true,
+        &["Commands"],
         &["Open retained output with paging continuation."],
     );
     add(
         "pageText",
         vec![named("Cmd.OutputPage")],
         HsType::Text,
-        false,
+        &[],
         &["Inspect text on one output page."],
     );
     add(
         "next",
         vec![named("Cmd.OutputPage")],
         named("Cmd.OutputPage"),
-        true,
+        &["Commands"],
         &["Read the next output page."],
     );
     add(
         "cancel",
         vec![job],
         HsType::Unit,
-        true,
+        &["Commands"],
         &["Request cancellation; inspect subsequent status for terminal and cleanup evidence."],
     );
     for operation in &mut operations {
