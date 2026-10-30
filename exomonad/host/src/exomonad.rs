@@ -3097,6 +3097,7 @@ struct TraceHealth {
     write_errors: std::sync::atomic::AtomicU64,
     flush_errors: std::sync::atomic::AtomicU64,
     publication: Mutex<TraceHealthPublication>,
+    owner_drop_requested: std::sync::atomic::AtomicBool,
     warned: std::sync::atomic::AtomicBool,
 }
 
@@ -3111,6 +3112,7 @@ impl TraceHealth {
                 last_written: std::time::Instant::now(),
                 owner_dropped: false,
             }),
+            owner_drop_requested: std::sync::atomic::AtomicBool::new(false),
             warned: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -3159,6 +3161,19 @@ impl TraceHealth {
             }
         }
     }
+
+    fn observe_worker(&self) {
+        self.observe(
+            if self
+                .owner_drop_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                TraceHealthSnapshotKind::OwnerDropped
+            } else {
+                TraceHealthSnapshotKind::Interval
+            },
+        );
+    }
 }
 
 struct ObservedTraceWriter<W> {
@@ -3173,7 +3188,7 @@ impl<W: std::io::Write> std::io::Write for ObservedTraceWriter<W> {
             self.health
                 .write_errors
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            self.health.observe(TraceHealthSnapshotKind::Interval);
+            self.health.observe_worker();
         }
         result
     }
@@ -3185,7 +3200,7 @@ impl<W: std::io::Write> std::io::Write for ObservedTraceWriter<W> {
                 .flush_errors
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
-        self.health.observe(TraceHealthSnapshotKind::Interval);
+        self.health.observe_worker();
         result
     }
 }
@@ -3199,8 +3214,12 @@ pub struct HostTraceGuard {
 
 impl Drop for HostTraceGuard {
     fn drop(&mut self) {
+        // Only the appender worker publishes the final observation. Never wait
+        // on its health mutex or filesystem after the bounded shutdown wait.
+        self.health
+            .owner_drop_requested
+            .store(true, std::sync::atomic::Ordering::Release);
         drop(self.worker.take());
-        self.health.observe(TraceHealthSnapshotKind::OwnerDropped);
     }
 }
 
@@ -4893,6 +4912,35 @@ mod tests {
         assert_eq!(snapshot["queue_dropped_records"], 0);
         assert_eq!(snapshot["write_errors"], 1);
         assert_eq!(snapshot["flush_errors"], 1);
+    }
+
+    #[test]
+    fn trace_health_guard_drop_does_not_wait_for_the_observer_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let health = std::sync::Arc::new(TraceHealth::new(directory.path().join("health.json")));
+        let (_writer, worker) = tracing_appender::non_blocking(ObservedTraceWriter {
+            writer: std::io::sink(),
+            health: health.clone(),
+        });
+        let guard = HostTraceGuard {
+            worker: Some(worker),
+            health: health.clone(),
+        };
+        let publication = health.publication.lock().unwrap();
+        let (done, observed) = std::sync::mpsc::channel();
+        let dropping = std::thread::spawn(move || {
+            drop(guard);
+            done.send(()).unwrap();
+        });
+        // Force the worker's final publication to wait while its owner's bounded
+        // shutdown completes. Release before asserting, including on failure.
+        let result = observed.recv_timeout(Duration::from_secs(3));
+        drop(publication);
+        dropping.join().unwrap();
+        assert!(
+            result.is_ok(),
+            "trace health extended the worker shutdown wait"
+        );
     }
 
     #[test]
