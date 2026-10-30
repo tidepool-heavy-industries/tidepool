@@ -3302,11 +3302,7 @@ fn prepare_cell_program_admitted_inner(
             selection,
             &origin,
         )?
-        .map_err(|refusal| {
-            CompileError::ExtractFailed(format!(
-                "compiler world cell preparation refused: {refusal:?}"
-            ))
-        })?;
+        .map_err(CompileError::WorldCellPreparationRefused)?;
         let program = tidepool_toolchain::artifacts::prepare_world_cell_program(output.clone())?;
         admission
             .prepare_declaration_projections(program.checked_cell(), settlement)

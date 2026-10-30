@@ -441,6 +441,7 @@ pub fn classify_compile(err: &CompileError) -> FailureEnvelope {
         // malformed extractor artifact or impossible internal request shape.
         CompileError::SessionValueSelection(_)
         | CompileError::ExtractFailed(_)
+        | CompileError::WorldCellPreparationRefused(_)
         | CompileError::LexicalGraph(_)
         | CompileError::IncompleteOriginalExecution(_)
         | CompileError::SourceAdmission(_)
@@ -583,6 +584,7 @@ fn compile_failure_cause(err: &CompileError) -> CompileFailureCause {
         }
         CompileError::SessionValueSelection(_)
         | CompileError::ExtractFailed(_)
+        | CompileError::WorldCellPreparationRefused(_)
         | CompileError::SourceAdmission(_)
         | CompileError::ExactImportWitness(_) => CompileFailureCause::ExtractorContract,
         CompileError::IncompleteOriginalExecution(error) => {

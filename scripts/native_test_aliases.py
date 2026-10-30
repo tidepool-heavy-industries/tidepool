@@ -112,7 +112,7 @@ ALIASES = {'//bridge/testing:tidepool_testing_unit_tests_binary': {'testing_fixt
                                                 'actor_world_cell_input_test': ['resident_workbench::request_tests::private_world_cell_json_operand_survives_plan_end_and_preparation',
                                                                                 'resident_workbench::request_tests::private_world_cell_operand_refuses_crossed_and_retired_owners'],
                                                 'actor_world_declaration_publication_test': ['resident_workbench::request_tests::world_declaration_publication_retains_operand_after_failed_later_cell'],
-                                                'actor_world_durable_generation_history_test': ['resident_workbench::request_tests::quoted_source_original_survives_coherent_generation_replacement'],
+                                                'actor_world_durable_generation_history_test': ['resident_workbench::request_tests::compiled_quoted_tools_preserve_durable_replacement_and_refuse_fresh_imports'],
                                                 'actor_world_lifetime_test': ['resident_workbench::request_tests::abandoned_private_world_birth_reaps_scope_after_lost_delivery'],
                                                 'actor_world_status_test': ['resident_workbench::request_tests::binding_status_rejects_actual_world_answer_after_publication'],
                                                 'actor_world_value_type_history_test': ['resident_workbench::request_tests::world_checked_nominal_values_retain_type_closure_through_private_promotion',

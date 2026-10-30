@@ -1948,7 +1948,7 @@ tidepool_rust_test_cases(
         "TIDEPOOL_WORKSPACE_TEST_GIT": "$(location toolchains//:exomonad_runtime_tools)/bin/git",
     },
     haskell_worker = True,
-    exact_tests = ['resident_workbench::request_tests::quoted_source_original_survives_coherent_generation_replacement'],
+    exact_tests = ['resident_workbench::request_tests::compiled_quoted_tools_preserve_durable_replacement_and_refuse_fresh_imports'],
     expected_count = 1,
     jobs = 1,
     timeout = 600,

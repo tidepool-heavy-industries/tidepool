@@ -26652,34 +26652,33 @@ let private = Arc::new(private);
     }
 
     #[tokio::test]
-    async fn quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay(
-    ) {
+    async fn compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports() {
         with_test_compiler_owner(|preparation_client|
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(preparation_client.clone(), None, None),
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(preparation_client.clone(), None, None),
         ).await
     }
 
     #[tokio::test]
     #[ignore = "requires the dedicated rooted compiler-world service execution group"]
-    async fn quoted_source_original_survives_coherent_generation_replacement() {
+    async fn compiled_quoted_tools_preserve_durable_replacement_and_refuse_fresh_imports() {
         with_test_compiler_owner(
-            quoted_source_original_survives_coherent_generation_replacement_with_preparation_client,
+            compiled_quoted_tools_preserve_durable_replacement_and_refuse_fresh_imports_with_preparation_client,
         )
         .await
     }
 
-    async fn quoted_source_original_survives_coherent_generation_replacement_with_preparation_client(
+    async fn compiled_quoted_tools_preserve_durable_replacement_and_refuse_fresh_imports_with_preparation_client(
         preparation_client: crate::CompilerPreparationClient,
     ) {
         with_test_compiler_owner(|_|
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(preparation_client.clone(), Some(crate::ActorPersistencePolicy::Durable), None),
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(preparation_client.clone(), Some(crate::ActorPersistencePolicy::Durable), None),
         ).await;
     }
 
     #[tokio::test]
-    async fn quoted_source_original_survives_ephemeral_generation_replacement() {
+    async fn compiled_quoted_tools_preserve_ephemeral_replacement_and_refuse_fresh_imports() {
         with_test_compiler_owner(|preparation_client|
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(preparation_client.clone(), Some(crate::ActorPersistencePolicy::Ephemeral), None),
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(preparation_client.clone(), Some(crate::ActorPersistencePolicy::Ephemeral), None),
         ).await
     }
 
@@ -26732,7 +26731,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn actual_unstarted_retirement_settlement_rejects_crossed_receipts_and_partial_reopen() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::UnstartedSourceSettlements),
             ).await;
@@ -26743,7 +26742,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted publication protocol execution group"]
     async fn actual_publication_transport_return_controls_source_restoration() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::PublicationTransportProtocol),
             ).await;
@@ -26756,7 +26755,7 @@ let private = Arc::new(private);
         with_test_compiler_owner(|client| async move {
             for persistence in [crate::ActorPersistencePolicy::Ephemeral, crate::ActorPersistencePolicy::Durable] {
                 eprintln!("initial publication control: preparing {persistence:?}");
-                quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+                compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                     client.clone(), Some(persistence),
                     Some(PublicationFailureControl::BootstrapCancelledBody),
                 ).await;
@@ -26787,7 +26786,7 @@ let private = Arc::new(private);
         observed.insert("quoted_fixture", output_size(|(client, persistence, control): (
             crate::CompilerPreparationClient, Option<crate::ActorPersistencePolicy>,
             Option<PublicationFailureControl>,
-        )| quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(client, persistence, control)));
+        )| compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(client, persistence, control)));
         assert_eq!(observed["quoted_fixture"], std::mem::size_of::<usize>());
         observed.insert(
             "prepare_initial_generation",
@@ -26882,7 +26881,7 @@ let private = Arc::new(private);
             PublicationFailureControl::ReplacementCheckoutRetired,
         ] {
             with_test_compiler_owner(|client| async move {
-                quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+                compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                     client, Some(crate::ActorPersistencePolicy::Ephemeral), Some(control),
                 ).await;
             }).await;
@@ -26893,7 +26892,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn actual_retirement_reservation_refuses_foreign_target_before_cutoff() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::ReservationTargetClosed,
@@ -26906,7 +26905,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn actual_retirement_owner_loss_after_reservation_retains_frozen_candidate() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::KillAfterReserve,
@@ -26919,7 +26918,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn actual_retirement_owner_loss_retains_candidate_before_publisher_disposal_panic() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::KillAfterReserveDisposalPanic,
@@ -26932,7 +26931,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn actual_retirement_owner_loss_before_send_keeps_original_open() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::BeforeSend,
@@ -26945,7 +26944,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn actual_retirement_queued_owner_loss_keeps_original_open() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::QueuedBeforeReceive,
@@ -26958,7 +26957,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn actual_retirement_handler_panic_retains_frozen_candidate() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::PanicAfterReserve,
@@ -26971,7 +26970,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn actual_retirement_waiter_loss_retains_frozen_candidate() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::LostWaiterAfterReserve,
@@ -26984,7 +26983,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn actual_retirement_owner_loss_after_capture_retains_guarded_membership() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::AfterCapture,
@@ -26997,7 +26996,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation publication execution group"]
     async fn actual_retirement_publication_body_refusal_retains_same_guard() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::PublicationBodyRefusal,
@@ -27010,7 +27009,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn captured_a_publication_refusal_survives_lost_body_delivery() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::WorkerCapturedSourceRefusalDeliveryLost,
@@ -27023,7 +27022,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn actual_retirement_linked_publication_worker_settles_cancelled_body() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::WorkerLiveRefusal,
@@ -27036,7 +27035,7 @@ let private = Arc::new(private);
     #[ignore = "requires the dedicated rooted generation retirement execution group"]
     async fn actual_retirement_native_recovery_consumes_same_linked_publication_result() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client, Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::RetirementNativeOwnerLoss(
                     crate::local_actor::run_control::GenerationRetirementNativeControl::WorkerNativeLossAfterBody,
@@ -27413,7 +27412,7 @@ let private = Arc::new(private);
     #[tokio::test]
     async fn prepared_candidate_world_retains_captured_source_after_later_draft() {
         with_test_compiler_owner(|client| async move {
-            quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                 client,
                 Some(crate::ActorPersistencePolicy::Ephemeral),
                 Some(PublicationFailureControl::ReplacementFrozenSource),
@@ -27428,7 +27427,7 @@ let private = Arc::new(private);
             PublicationFailureControl::ReplacementOwnerLoss,
         ] {
             with_test_compiler_owner(|client| async move {
-                quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+                compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
                     client, Some(crate::ActorPersistencePolicy::Ephemeral), Some(control),
                 ).await;
             }).await;
@@ -27510,7 +27509,7 @@ let private = Arc::new(private);
         assert!(target.runtime_lease().admit_source().is_err());
     }
 
-    fn quoted_toolset_reuses_completed_original_with_fresh_installations_and_refuses_source_replay_with_compiler_owner(
+    fn compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
         preparation_client: crate::CompilerPreparationClient,
         generation_replacement: Option<crate::ActorPersistencePolicy>,
         publication_failure: Option<PublicationFailureControl>,
@@ -27641,6 +27640,24 @@ let private = Arc::new(private);
             .toolset_layer_from(&crate::CheckpointSourceLayer::default())
             .is_err());
         (captured, layers)
+    }
+
+    fn assert_fresh_quoted_source_import_refused(error: ResidentActorWorkbenchError) {
+        let ResidentActorWorkbenchError::CellCheck(failure) = error else {
+            panic!("fresh quoted source must reach compiler policy: {error:?}");
+        };
+        assert!(matches!(
+            failure.compiler_close,
+            Some(tidepool_runtime::CompilerTransactionClose::Clean)
+        ));
+        assert!(matches!(
+            failure.cause,
+            tidepool_runtime::session::CellCheckCause::Compiler(
+                CompileError::WorldCellPreparationRefused(
+                    tidepool_toolchain::compiler_world::WorldQueryRejection::Unsupported
+                )
+            )
+        ));
     }
 
     async fn run_quoted_generation_fixture(
@@ -28900,8 +28917,56 @@ let private = Arc::new(private);
                         .with_compilation_authority(authority)
                         .with_private_execution(execution);
 
+                    let (before_import, before_import_visibility, before_import_world) = workbench
+                        .access
+                        .with_compiler_world(
+                            replacement.context.clone(),
+                            None,
+                            |session, context, world| {
+                                let scope = context.placement.lexical_scope;
+                                Ok((
+                                    session.compile_view_in(scope).unwrap(),
+                                    session.public_visibility_snapshot_in(scope).unwrap(),
+                                    world,
+                                ))
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    assert_fresh_quoted_source_import_refused(private.execute_cell_for_test(
+                        private_context.clone(),
+                        "import qualified QuotedAgentSpec as Replacement\nlet replacementSpec = Replacement.agentSpec @'[]",
+                    ).await.err().expect("fresh quoted import must refuse"));
+                    assert_eq!(
+                        std::fs::read_to_string(quotation_input.with_extension("executions"))
+                            .unwrap(),
+                        completed_executions,
+                        "refused fresh import cannot replay the quoter"
+                    );
+                    workbench
+                        .access
+                        .with_compiler_world(
+                            replacement.context.clone(),
+                            None,
+                            move |session, context, world| {
+                                let scope = context.placement.lexical_scope;
+                                assert!(session
+                                    .compile_view_in(scope)
+                                    .unwrap()
+                                    .is_current_for(&before_import));
+                                assert_eq!(
+                                    session.public_visibility_snapshot_in(scope).unwrap(),
+                                    before_import_visibility
+                                );
+                                assert!(Arc::ptr_eq(&world, &before_import_world));
+                                Ok(())
+                            },
+                        )
+                        .await
+                        .unwrap();
                     private.execute_cell_for_test(private_context.clone(),
-                "import qualified QuotedAgentSpec as Replacement\nlet replacementSpec = Replacement.agentSpec @'[]").await.unwrap();
+                        "replacementHistory :: Int\nreplacementHistory = 41\nlet replacementValue = replacementHistory")
+                        .await.unwrap();
                     private
                         .publish_completed_cell_with_commit_for_test(
                             private_context,
@@ -28949,7 +29014,7 @@ let private = Arc::new(private);
                     assert_eq!(
                 std::fs::read_to_string(quotation_input.with_extension("executions")).unwrap(),
                 completed_executions,
-                "first replacement import must consume the issued original without quotation replay"
+                "refused import and valid replacement work leave the compiled quotation unchanged"
             );
                     if replacement.durable.is_some() {
                         let recovered_view = {
@@ -29283,11 +29348,10 @@ let private = Arc::new(private);
                 })
                 .await
                 .unwrap();
-            for cell in [
-            "import qualified QuotedAgentSpec as Frozen\nlet frozenSpec = Frozen.agentSpec @'[]",
-            "preparedOriginalHistory :: Int\npreparedOriginalHistory = 41",
-            "import qualified QuotedAgentSpec as Frozen\nlet repeatedSpec = Frozen.agentSpec @'[]",
-        ] {
+            for ordinary_cell in [
+                "preparedOriginalHistory :: Int\npreparedOriginalHistory = 41\nlet preparedOriginalWinner = preparedOriginalHistory",
+                "let repeatedOriginalWinner = preparedOriginalHistory",
+            ] {
             let (execution, _execution_cleanup) = workbench_runner_for_test(&workbench)
                     .begin_activation_private_execution(
                         context.clone(),
@@ -29311,8 +29375,31 @@ let execution = Arc::new(execution);
                 .with_compilation_authority(authority)
                 .with_private_execution(execution);
 
+            let (before_import, before_import_visibility, before_import_world) = workbench
+                .access
+                .with_compiler_world(context.clone(), None, |session, context, world| {
+                    let scope = context.placement.lexical_scope;
+                    Ok((session.compile_view_in(scope).unwrap(),
+                        session.public_visibility_snapshot_in(scope).unwrap(), world))
+                })
+                .await
+                .unwrap();
+            assert_fresh_quoted_source_import_refused(private.execute_cell_for_test(
+                private_context.clone(),
+                "import qualified QuotedAgentSpec as Frozen\nlet frozenSpec = Frozen.agentSpec @'[]",
+            ).await.err().expect("fresh quoted import must refuse"));
+            assert_eq!(std::fs::read_to_string(quotation_input.with_extension("executions")).unwrap(),
+                completed_executions, "refused fresh import cannot replay the quoter");
+            workbench.access.with_compiler_world(context.clone(), None,
+                move |session, context, world| {
+                    let scope = context.placement.lexical_scope;
+                    assert!(session.compile_view_in(scope).unwrap().is_current_for(&before_import));
+                    assert_eq!(session.public_visibility_snapshot_in(scope).unwrap(), before_import_visibility);
+                    assert!(Arc::ptr_eq(&world, &before_import_world));
+                    Ok(())
+                }).await.unwrap();
             private
-                .execute_cell_for_test(private_context.clone(), cell)
+                .execute_cell_for_test(private_context.clone(), ordinary_cell)
                 .await
                 .unwrap();
             private
@@ -29340,7 +29427,7 @@ let execution = Arc::new(execution);
             assert_eq!(
                 std::fs::read_to_string(quotation_input.with_extension("executions")).unwrap(),
                 completed_executions,
-                "published imports and later declarations retain quotation41"
+                "refused imports and later ordinary declarations retain the compiled quotation"
             );
         }
             let (before_reinstall, before_visibility, bootstrap) = workbench
@@ -29353,7 +29440,7 @@ let execution = Arc::new(execution);
                         let visibility = session.public_visibility_snapshot_in(scope).unwrap();
                         assert!(
                             !visibility.bindings.is_empty(),
-                            "published quoted-source cells establish binding winners"
+                            "valid ordinary work after refused imports establishes binding winners"
                         );
                         let bootstrap = session
                             .begin_durable_public_bootstrap(owner, scope)

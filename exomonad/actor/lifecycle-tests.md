@@ -10,6 +10,13 @@ Shared prepared-code identity is distinct from the separately issued dispatch
 custody and installation lease. These checks do not replace runtime site-origin
 or mutable-state isolation histories.
 
+Already compiled quoted tools retain their issued implementation across fresh
+installations and generation replacement. A fresh notebook import of a physical
+module that executes compile-time quotation is unsupported. These histories
+require a clean compiler refusal, no quotation replay, unchanged selected public
+state and World, and successful subsequent ordinary work. Available Original
+custody does not exempt a fresh source import from compiler policy.
+
 | Existing control | Contract it exercises |
 | --- | --- |
 | Foreign target before cutoff | Actual reservation refuses a foreign target fence while A remains unchanged. |

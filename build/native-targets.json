@@ -713,7 +713,7 @@
         "//exomonad/actor:actor_world_durable_generation_history_test": {
           "family": "owned",
           "tests": [
-            "resident_workbench::request_tests::quoted_source_original_survives_coherent_generation_replacement"
+            "resident_workbench::request_tests::compiled_quoted_tools_preserve_durable_replacement_and_refuse_fresh_imports"
           ]
         },
         "//exomonad/actor:actor_world_lifetime_test": {

@@ -154,6 +154,8 @@ pub enum CompileError {
     /// variant therefore denotes an extractor/runtime contract mismatch.
     #[error("extractor contract failure: {0}")]
     ExtractFailed(String),
+    #[error("compiler world cell preparation refused: {0:?}")]
+    WorldCellPreparationRefused(crate::compiler_world::WorldQueryRejection),
     #[error("incomplete original compiler execution: {0}")]
     IncompleteOriginalExecution(
         #[source] Box<crate::declaration_context::IncompleteOriginalExecution>,
