@@ -238,14 +238,11 @@ impl CommandSettlements {
         if !armed {
             if notify_owner {
                 match self.requests.notify_command_owner(request) {
-                    Some(notifications) => {
-                        let settlements = self.clone();
-                        tokio::spawn(async move {
-                            drop(publish_request_notifications(
-                                &settlements.requests,
-                                &settlements.deployments,
-                            ));
-                        });
+                    Some(_) => {
+                        drop(publish_request_notifications(
+                            &self.requests,
+                            &self.deployments,
+                        ));
                     }
                     None => return self.rearm(job, start, true),
                 }
@@ -285,17 +282,13 @@ impl CommandSettlements {
         let request = self.jobs.replace_settlement(job, |owner| {
             requests.reserve_command_settlement(owner, job.to_owned(), notify_owner)
         })?;
-        let notifications =
-            self.requests
-                .settle_command(request, render_completion(&report), revision, report);
+        self.requests
+            .settle_command(request, render_completion(&report), revision, report);
         if notify_owner {
-            let settlements = self.clone();
-            tokio::spawn(async move {
-                drop(publish_request_notifications(
-                    &settlements.requests,
-                    &settlements.deployments,
-                ));
-            });
+            drop(publish_request_notifications(
+                &self.requests,
+                &self.deployments,
+            ));
         }
         Ok(request)
     }

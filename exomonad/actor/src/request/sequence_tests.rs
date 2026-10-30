@@ -376,7 +376,7 @@ struct Coverage {
     shared_target_work: usize,
     retirement_fanout: usize,
     multi_dependency_watches: usize,
-    owner_acknowledgements: usize,
+    owner_terminal_observations: usize,
     foreign_terminal_observations: usize,
     accepted_replies: usize,
     completed_acknowledgements: usize,
@@ -751,7 +751,8 @@ fn run_history_with_mutation(
                     watch.filter(|watch| !watch.forgotten && watch.result != WatchResult::Pending)
                 {
                     if as_owner {
-                        coverage.owner_acknowledgements += usize::from(!watch.observed_by_owner);
+                        coverage.owner_terminal_observations +=
+                            usize::from(!watch.observed_by_owner);
                         watch.observed_by_owner = true;
                     } else {
                         coverage.foreign_terminal_observations += 1;
@@ -1025,8 +1026,8 @@ fn run_history_with_mutation(
         );
         coverage.watch_transitions += expected_notices.len();
 
-        // Named watches owned by the response owner take over the wake. Foreign
-        // subscriptions cannot suppress that owner's settlement notification.
+        // Each opted-in request notice is independent of every named or
+        // transient observer. Observation never consumes an attention subscription.
         let mut expected_settlements = Vec::new();
         for (key, request) in requests.iter_mut().enumerate() {
             if request.released || request.notice_claimed {
@@ -1039,11 +1040,7 @@ fn run_history_with_mutation(
             };
             if let Some(transition) = transition {
                 request.notice_claimed = true;
-                if !watches.iter().any(|watch| {
-                    !watch.forgotten && watch.owner == owner && watch.dependencies.contains(&key)
-                }) {
-                    expected_settlements.push((ids[key], transition));
-                }
+                expected_settlements.push((ids[key], transition));
             }
         }
         let settlements = registry.take_settlement_notifications();
@@ -1283,7 +1280,7 @@ fn generated_request_lifecycle_matches_observable_model() {
     }
     // These lower bounds come from the explicit cohort, never a random seed.
     assert!(cohort.shared_target_work > 0 && cohort.retirement_fanout > 0);
-    assert!(cohort.multi_dependency_watches > 0 && cohort.owner_acknowledgements > 0);
+    assert!(cohort.multi_dependency_watches > 0 && cohort.owner_terminal_observations > 0);
     assert!(cohort.foreign_terminal_observations > 0 && cohort.accepted_replies > 0);
     assert!(cohort.completed_acknowledgements > 0 && cohort.acknowledgement_retries > 0);
     assert!(cohort.released_responses > 0 && cohort.terminal_owner_with_active_target > 0);

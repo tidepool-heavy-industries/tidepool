@@ -31,15 +31,13 @@ impl Drop for TransientWatchLease {
         if !self.armed {
             return;
         }
-        if let Ok(notifications) = self
+        if self
             .requests
             .release_transient_watch(self.actor, self.watch)
+            .is_ok()
         {
-            if let Some(deployments) = self.deployments.clone() {
-                let requests = Arc::clone(&self.requests);
-                tokio::spawn(async move {
-                    drop(publish_request_notifications(&requests, &deployments));
-                });
+            if let Some(deployments) = &self.deployments {
+                drop(publish_request_notifications(&self.requests, deployments));
             }
         }
     }

@@ -27,7 +27,8 @@ Attention subscriptions are independent of result observation. An ordinary wait
 neither registers nor consumes a model notice. A background command or named
 watch registers its own notice; success, cancellation or later failure of an
 awaiting invocation does not suppress it. Distinct subscriptions can report the
-same completion. Each registry-issued event has one process-local transfer offer;
+same completion. Forgetting terminal result metadata does not retract an event
+already issued for a subscription. Each registry-issued event has one process-local transfer offer;
 clones share its acceptance state. Channel handoff is only Offered. Durable inbox
 acceptance is separate from native presentation and model incorporation. Lost or
 uncertain admission remains retained uncertainty, without automatic reissuance.

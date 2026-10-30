@@ -3784,7 +3784,7 @@ mod tests {
     }
 
     #[test]
-    fn settlement_reporting_is_terminal_exact_and_suppressible() {
+    fn settlement_reporting_is_terminal_exact_and_policy_scoped() {
         let registry = RequestRegistry::default();
         let owner = actor(1);
         let ready_target = actor(2);
@@ -6101,9 +6101,10 @@ mod tests {
         assert!(ready_notices
             .iter()
             .any(|notice| notice.watch == child_watch));
-        // The owner's own response watch suppresses its ordinary settlement
-        // notice, but the child's independent watch cannot change that choice.
-        assert!(registry.take_settlement_notifications().is_empty());
+        // Neither owner's nor foreign observer consumes the opted-in notice.
+        let owner_notices = registry.take_settlement_notifications();
+        assert_eq!(owner_notices.len(), 1);
+        assert_eq!(owner_notices[0].request, request);
 
         assert_eq!(
             registry.observe_response(child, request),
@@ -6387,11 +6388,10 @@ mod tests {
         );
     }
 
-    /// A transition computed before cleanup can still be in a publisher's
-    /// hand after it. The publisher's guard is this lookup, so a forgotten
-    /// watch has no notice left to deliver while a live one still does.
+    /// Releasing selected result metadata does not retract an already-issued
+    /// independent attention event or create a new delivery authority.
     #[test]
-    fn a_forgotten_watch_has_no_notice_left_to_publish() {
+    fn forgotten_watch_preserves_its_already_issued_notice() {
         let registry = RequestRegistry::default();
         let owner = actor(1);
         let target = actor(2);
@@ -6418,9 +6418,17 @@ mod tests {
         let targets = [target].into_iter().collect();
         let outcome = registry.cleanup_campaign_metadata(owner, &targets);
         assert_eq!(outcome.forgotten_watches, vec![watch]);
+        assert!(!registry.retains_watch(owner, watch));
+        let delivery = registry
+            .next_model_notice_delivery()
+            .expect("issued notice survives metadata release");
         assert!(
-            !registry.retains_watch(owner, watch),
-            "a notice for a forgotten watch must not be delivered"
+            matches!(delivery.notice(), crate::ModelNotice::Watch(notice)
+            if notifications.iter().any(|original| original == notice))
+        );
+        assert!(
+            registry.next_model_notice_delivery().is_none(),
+            "observations cannot remint the offer"
         );
     }
 
