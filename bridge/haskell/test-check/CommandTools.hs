@@ -20,8 +20,8 @@ import qualified Tidepool.Command.Tools as Tools
 import qualified Tidepool.Duration as Duration
 import qualified Tidepool.Effects.Core as Core
 import Tidepool.Effects.Core (Commands (..))
-import Tidepool.Agent.Watch.Internal (Watches (..), AwaitPlan (..), AwaitNode (..), AwaitDependency (..), AwaitDecision (..), RawWatchObservation (..), ForgetWatchOutcome (..))
-import Tidepool.Agent.Reply.Internal (defaultRequestOptions, RequestOptions (..), SettlementReporting (..))
+import Tidepool.Agent.Watch.Internal (Watches (..), AwaitPlan (..), AwaitNode (..), AwaitDependency (..), AwaitDecision (..), RawWatchObservation (..), ForgetWatchOutcome (..), AwaitError (..))
+import Tidepool.Agent.Reply.Internal (defaultRequestOptions, RequestOptions (..), SettlementReporting (..), ReplyError (..))
 import Tidepool.Test.Runner
 
 data Event
@@ -33,7 +33,7 @@ data Event
   | AwaitForgotten
   | Captured Text Int
   | ReportCaptured Text
-  | Presented Text
+  | Presented Text (Maybe Cmd.CommandCompletion)
   | NotificationRequested Text Int
   | Rendered Text Core.CommandRenderRequest
   | Detached Text
@@ -55,7 +55,7 @@ runCommands action =
         pure $ if key == "cancel-job" then Left (Cmd.CommandUnavailable "await failed")
           else Right Cmd.CommandRunning
       CommandAwaitAndNotifyWith key milliseconds -> record (NotificationRequested key milliseconds) >> pure (Right Cmd.CommandRunning)
-      CommandPresentWith key _ -> record (Presented key)
+      CommandPresentWith key view -> record (Presented key (case view of { Core.CommandCompleted completed _ -> Just completed; _ -> Nothing }))
       CommandOutputWith key budget -> record (Captured key budget) >> pure (Left (Cmd.CommandUnavailable "output failed"))
       CommandCaptureReportWith key -> record (ReportCaptured key) >> pure (Left Cmd.CommandOutputPending)
       CommandRenderWith key view -> do
@@ -75,7 +75,9 @@ runCommands action =
         record event = State.modify (event :)
     handleWatches :: Watches a -> Eff '[State.State [Event]] a
     handleWatches request = case request of
-      RegisterAwaitWith (AwaitPlan [LeafNode (AwaitCommand key)] 0) -> record (AwaitRegistered key) >> pure (Right 1)
+      RegisterAwaitWith (AwaitPlan [LeafNode (AwaitCommand key)] 0) -> do
+        record (AwaitRegistered key)
+        pure (if key == "unavailable-job" then Left ReplyResultUnavailable else Right 1)
       AwaitWatchWith 1 -> record WatchAwaited >> pure (RawWatchReady (AwaitDecision [(0, Nothing)] []))
       ObserveWatchCommandWith 1 [] key -> record (CompletionObserved key) >> pure (Just (completionFor key))
       ForgetWatchWith 1 -> record AwaitForgotten >> pure WatchForgotten
@@ -213,7 +215,7 @@ observationTests =
       mapM_ (\duration ->
         let (status, events) = observe (Cmd.For duration)
         in check "overflowed observation was sent or lost its refusal"
-          (status == Left (Cmd.CommandInvalid "observation duration exceeds the runtime millisecond range") && events == [Started False]))
+          (status == Left (Cmd.ObservationCommandError (Cmd.CommandInvalid "observation duration exceeds the runtime millisecond range")) && events == [Started False]))
         [ Duration.seconds (fromIntegral (maxBound :: Int))
         , Duration.minutes (fromIntegral (maxBound :: Int))
         ]
@@ -242,14 +244,28 @@ completionTests =
               retained <- Cmd.start (Cmd.bashCommand "true")
               operation (Cmd.Observation Cmd.UntilFinished 0) retained
          in check "UntilFinished used another wait or requested an implicit notice"
-              (answer == finishedStatus && events == [Started False] ++ completionEvents ++ [Presented "job-issued"]))
+              (answer == finishedStatus && events == [Started False] ++ completionEvents ++ [Presented "job-issued" (Just (completionFor "job-issued"))]))
         [Cmd.observe, Cmd.observeCompletion]
   , testCase "finite completion observation explicitly requests notification" $
       let (answer, events) = runCommands $ do
             retained <- Cmd.start (Cmd.bashCommand "true")
             Cmd.observeCompletion (Cmd.Observation (Cmd.For (Cmd.milliseconds 0)) 0) retained
        in check "finite completion notice was suppressed"
-            (answer == Cmd.CommandRunning && events == [Started False, NotificationRequested "job-issued" 0, Presented "job-issued"])
+            (answer == Cmd.CommandRunning && events == [Started False, NotificationRequested "job-issued" 0, Presented "job-issued" Nothing])
+  , testCase "finite tryObserve preserves command refusal as data" $
+      let (answer, events) = runCommands $ do
+            retained <- Cmd.lookupJob "cancel-job"
+            Cmd.tryObserve (Cmd.For (Cmd.milliseconds 0)) retained
+       in check "typed command refusal was thrown or collapsed"
+            (answer == Left (Cmd.ObservationCommandError (Cmd.CommandUnavailable "await failed"))
+              && events == [Awaited "cancel-job" 0])
+  , testCase "UntilFinished tryObserve preserves shared readiness refusal as data" $
+      let (answer, events) = runCommands $ do
+            retained <- Cmd.lookupJob "unavailable-job"
+            Cmd.tryObserve Cmd.UntilFinished retained
+       in check "typed readiness refusal was thrown or collapsed"
+            (answer == Left (Cmd.ObservationAwaitError (AwaitRejected ReplyResultUnavailable))
+              && events == [AwaitRegistered "unavailable-job"])
   , testCase "requests default to silent and preserve explicit notification choice" $
       check "request notification default changed"
         (requestReporting defaultRequestOptions == Silent

@@ -42,6 +42,7 @@ module Tidepool.Command
     run,
     await,
     Observation (..),
+    ObservationError (..),
     Wait (..),
     Duration,
     milliseconds,
@@ -100,7 +101,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Tidepool.Actor.Record as R
 import Tidepool.Aeson.FromJSON (FromJSON, eitherDecode)
-import Tidepool.Agent.Watch.Internal (Await (..), AwaitPlan (..), AwaitNode (..), AwaitDependency (..), Watches (..), requireObserved)
+import Tidepool.Agent.Watch.Internal (Await (..), AwaitError, AwaitPlan (..), AwaitNode (..), AwaitDependency (..), Watches (..), requireObserved)
 import qualified Tidepool.Agent.Watch.Internal as Watch (Observation (..), await)
 import Tidepool.Command.Types
 import Tidepool.Duration (Duration, milliseconds, seconds, minutes, toMilliseconds)
@@ -146,6 +147,26 @@ data Wait = For Duration | UntilFinished
 -- A zero output budget is valid when metadata has consumed the allowance.
 data Observation = Observation {observationWait :: Wait, outputBytes :: Int}
   deriving (Eq, Show)
+
+-- | Command-service refusals and shared readiness failures remain distinct.
+data ObservationError
+  = ObservationCommandError CommandError
+  | ObservationAwaitError AwaitError
+  deriving (Eq, Show)
+
+data ObservedCommand
+  = CompletedObservation CommandCompletion
+  | TimedObservation CommandStatus
+
+observationStatus :: ObservedCommand -> CommandStatus
+observationStatus (CompletedObservation completed) = CommandFinished (completionResult completed)
+observationStatus (TimedObservation current) = current
+
+checkedObservation :: Either ObservationError a -> Eff effects a
+checkedObservation = either (error . message) pure
+  where
+    message (ObservationCommandError issue) = T.unpack (renderCommandError issue)
+    message (ObservationAwaitError issue) = show issue
 
 data OutputIssue
   = StillRunning Job
@@ -294,44 +315,46 @@ await retained@(Job key) = do
 -- | Wait and display newly available output, retaining the same job.
 -- A finite observation deadline returns the live status normally.
 observe :: (Member Commands effects, Member Watches effects) => Observation -> Job -> Eff effects CommandStatus
-observe Observation {observationWait = wait, outputBytes = bytes} retained@(Job key) = do
-  current <- tryObserve wait retained >>= checked
-  presentStatus key bytes False current
+observe = presentObservation False CommandAwaitWith
 
--- | Observe status without presentation, retaining a refusal as data. Invalid
--- duration scaling is refused before any wait is sent to the command service.
-tryObserve :: (Member Commands effects, Member Watches effects) => Wait -> Job -> Eff effects (Either CommandError CommandStatus)
-tryObserve = observeStatus CommandAwaitWith
+-- | Observe status without presentation. Command-service and shared readiness
+-- refusals remain typed values. Invalid duration scaling is refused before any
+-- wait is sent to the command service.
+tryObserve :: (Member Commands effects, Member Watches effects) => Wait -> Job -> Eff effects (Either ObservationError CommandStatus)
+tryObserve wait retained = fmap observationStatus <$> observeResult CommandAwaitWith wait retained
 
-observeStatus :: (Member Commands effects, Member Watches effects) => (Text -> Int -> Commands (Either CommandError CommandStatus)) -> Wait -> Job -> Eff effects (Either CommandError CommandStatus)
-observeStatus _ UntilFinished retained = Right . CommandFinished . completionResult <$> awaitCompletion retained
-observeStatus request (For duration) (Job key) = case toMilliseconds duration of
-  Nothing -> pure (Left (CommandInvalid "observation duration exceeds the runtime millisecond range"))
-  Just milliseconds -> send (request key milliseconds)
+observeResult :: (Member Commands effects, Member Watches effects) => (Text -> Int -> Commands (Either CommandError CommandStatus)) -> Wait -> Job -> Eff effects (Either ObservationError ObservedCommand)
+observeResult _ UntilFinished retained = fmap CompletedObservation . either (Left . ObservationAwaitError) Right <$> Watch.await (awaitFinished retained)
+observeResult request (For duration) (Job key) = case toMilliseconds duration of
+  Nothing -> pure (Left (ObservationCommandError (CommandInvalid "observation duration exceeds the runtime millisecond range")))
+  Just milliseconds -> fmap TimedObservation . either (Left . ObservationCommandError) Right <$> send (request key milliseconds)
 
--- | Observe an owned job and request a completion
--- notice if it is still running. The notice does not detach the job: await it
--- or explicitly 'detach' before leaving its invocation. Foreign observers can
--- use 'observe' or 'awaitFinished' with a watch.
+-- | Observe an owned job and request a completion notice if it is still
+-- running after a finite observation. UntilFinished uses shared readiness.
+-- The notice does not detach the job: await it or explicitly 'detach' before
+-- leaving its invocation. Foreign observers can use 'observe' or a watch.
 observeCompletion :: (Member Commands effects, Member Watches effects) => Observation -> Job -> Eff effects CommandStatus
-observeCompletion Observation {observationWait = wait, outputBytes = bytes} retained@(Job key) = do
-  current <- observeStatus CommandAwaitAndNotifyWith wait retained >>= checked
-  presentStatus key bytes True current
+observeCompletion = presentObservation True CommandAwaitAndNotifyWith
 
-presentStatus :: (Member Commands effects) => Text -> Int -> Bool -> CommandStatus -> Eff effects CommandStatus
-presentStatus key bytes completionNotice current = do
-  let heading = case current of
+presentObservation :: (Member Commands effects, Member Watches effects) => Bool -> (Text -> Int -> Commands (Either CommandError CommandStatus)) -> Observation -> Job -> Eff effects CommandStatus
+presentObservation completionNotice request Observation {observationWait = wait, outputBytes = bytes} retained@(Job key) = do
+  observed <- observeResult request wait retained >>= checkedObservation
+  let current = observationStatus observed
+      heading = case current of
         CommandFinished result -> resultHeading result
         CommandQueued -> "terminal: no · queued (process not started)"
         CommandStarting -> "terminal: no · starting"
         CommandRunning -> "terminal: no · running"
         CommandStopping -> "terminal: no · stopping; cancellation not yet confirmed"
-  let next = case current of
+      next = case current of
         CommandFinished _ -> ""
         _
           | completionNotice -> "\nA completion notice will wake you; keep working. read_output can inspect retained output."
           | otherwise -> "\nnext: observe the same job with write_stdin; read_output for retained output"
-  send (CommandPresentWith key (CommandVisible ("session_id: " <> key <> "\n" <> heading <> next) bytes))
+      presentation = case observed of
+        CompletedObservation completed -> CommandCompleted completed bytes
+        TimedObservation _ -> CommandVisible ("session_id: " <> key <> "\n" <> heading <> next) bytes
+  send (CommandPresentWith key presentation)
   pure current
 
 -- | Suppress routine command output within this computation, without changing
