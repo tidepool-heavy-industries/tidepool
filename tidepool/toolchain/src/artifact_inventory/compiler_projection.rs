@@ -5451,6 +5451,11 @@ impl CompilerSourceSupport {
             .iter()
             .map(|offer| Ok((offer.snapshot_identity()?, offer.snapshot_facts())))
             .collect::<Result<_, CompileError>>()?;
+        // These offers came from the original's immutable fact owner. Maintain
+        // the narrowed maps against that owner so unchanged offer closures keep
+        // their recorded blocks. This baseline supplies no compiler roles or
+        // authority: close still consumes only the draft's selected facts.
+        draft.native_fact_owner = Some(Arc::clone(&original.native_fact_owner));
         timing.advance("close_support");
         let result = draft.close();
         timing.finish(result.is_ok());
@@ -9687,6 +9692,126 @@ mod tests {
             repeated.acquired_native_closures(),
             rebuilt.acquired_native_closures()
         );
+    }
+
+    #[test]
+    fn template_availability_reuses_original_fact_blocks_without_rebinding_types() {
+        use crate::exact_context::{
+            take_native_fact_work, PublicationNativeFacts, PublicationNativeMaps,
+        };
+
+        let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
+            Default::default(),
+        ));
+        let mut validation =
+            crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(operation);
+        let entries = decision_affinity_entries();
+        let inventory = ArtifactInventory::default();
+        let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
+        let source = CompilerSourceSupport::from_selected_issuance(
+            projection,
+            inventory
+                .admit_shared(&inventory.empty_view(), entries.clone())
+                .unwrap(),
+            &mut validation,
+        )
+        .unwrap();
+        assert!(!source.native_offers.is_empty());
+        let owners = source.projection.roles.keys().cloned().collect::<Vec<_>>();
+        let interfaces = source
+            .selected_interfaces()
+            .unwrap()
+            .support_for_owners(owners.clone())
+            .unwrap();
+        let before = interfaces.artifacts.capture_graph_selection();
+        let source_root = source.native_fact_owner.commitment();
+
+        take_native_fact_work();
+        let retained = interfaces.retain_template_availability(&source).unwrap();
+        let incremental = take_native_fact_work();
+        let cold = PublicationNativeFacts::maintain(
+            None,
+            PublicationNativeMaps {
+                roles: retained.projection.recorded_roles.clone(),
+                offers: retained.native_offer_facts.clone(),
+                native_availability: retained.native_availability.persistent_facts().clone(),
+            },
+        )
+        .unwrap();
+        let cold_work = take_native_fact_work();
+        assert_eq!(retained.native_fact_owner.commitment(), cold.commitment());
+        assert_eq!(retained.native_fact_owner.roles, cold.roles);
+        assert_eq!(retained.native_fact_owner.offers, cold.offers);
+        assert_eq!(
+            retained.native_fact_owner.native_availability,
+            cold.native_availability
+        );
+        assert!(incremental.serialized_bytes < cold_work.serialized_bytes,
+            "carried original blocks must avoid cold offer serialization: incremental={incremental:?}, cold={cold_work:?}");
+        assert!(incremental.changed_entries < cold_work.changed_entries,
+            "unchanged offer graphs are not map edits: incremental={incremental:?}, cold={cold_work:?}");
+        assert_eq!(retained.projection, interfaces.projection);
+        assert_eq!(
+            retained.artifacts.capture_graph_selection().namespace,
+            before.namespace
+        );
+        assert!(retained.artifacts.selected_native_groups().is_empty());
+        assert!(retained
+            .selected
+            .iter()
+            .all(|(_, row)| row.original().is_none()));
+        for owner in &owners {
+            assert_eq!(
+                retained.selected[owner].interface().0,
+                interfaces.selected[owner].interface().0
+            );
+        }
+        assert!(retained.native_offers.iter().all(|offer| source
+            .native_offers
+            .iter()
+            .any(|original| original.same_issuance(offer))));
+        assert_eq!(source.native_fact_owner.commitment(), source_root);
+        assert_eq!(interfaces.artifacts.capture_graph_selection(), before);
+
+        // Equal payloads from a separately issued graph cannot borrow these
+        // selected TYPE bindings through the fact-maintenance baseline.
+        let mut foreign_entries = entries;
+        foreign_entries.push(Arc::new(ArtifactEntry::canonical(
+            crate::certified_products::fixture_module_interface(
+                [2; 32],
+                "foreign",
+                "SeparateIssuer",
+                BTreeMap::new(),
+            ),
+        )));
+        let foreign_inventory = ArtifactInventory::default();
+        let foreign_projection =
+            CompilerInputProjection::from_issued_entries(&foreign_entries).unwrap();
+        let foreign = CompilerSourceSupport::from_selected_issuance(
+            foreign_projection,
+            foreign_inventory
+                .admit_shared(&foreign_inventory.empty_view(), foreign_entries)
+                .unwrap(),
+            &mut validation,
+        )
+        .unwrap();
+        let foreign_interfaces = foreign
+            .selected_interfaces()
+            .unwrap()
+            .support_for_owners(owners.clone())
+            .unwrap();
+        assert!(owners
+            .iter()
+            .any(|owner| retained.selected[owner].interface().0
+                != foreign_interfaces.selected[owner].interface().0));
+        assert!(matches!(
+            retained.with_type_interfaces(&[&foreign_interfaces], [2; 32]),
+            Err(CompileError::ArtifactInventory(ArtifactInventoryError {
+                failure: ArtifactInventoryFailure::BindingAmbiguity { .. },
+                ..
+            }))
+        ));
+        assert_eq!(retained.native_fact_owner.commitment(), cold.commitment());
     }
 
     #[test]
