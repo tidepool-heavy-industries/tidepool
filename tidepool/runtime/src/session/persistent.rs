@@ -433,6 +433,11 @@ pub(super) struct CompileViewKey {
 }
 
 impl CompileViewKey {
+    pub(super) fn with_public_epoch(mut self, epoch: u64) -> Self {
+        self.public_epoch = epoch;
+        self
+    }
+
     pub(super) fn generation(&self) -> Generation {
         self.tip
     }
@@ -463,12 +468,10 @@ impl CompileViewKey {
 
 impl super::PreparedNotebookGeneration {
     fn prospective_compiler_key(&self) -> Result<CompileViewKey, SessionError> {
-        let mut key = self
-            .compiler_key
+        self.compiler_key
             .clone()
-            .ok_or(SessionError::WrongPublicManifestTicket)?;
-        key.public_epoch = self.epoch;
-        Ok(key)
+            .map(|key| key.with_public_epoch(self.epoch))
+            .ok_or(SessionError::WrongPublicManifestTicket)
     }
 
     fn validate_compiler_world(

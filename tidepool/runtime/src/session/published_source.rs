@@ -273,10 +273,11 @@ impl PersistentSession {
     ) -> Result<AdmittedPublishedSourceWorld, SessionError> {
         self.validate_source_proposal(&pending)?;
         let scope = pending.admitted.scope;
-        let mut key = self
+        let epoch = self.prepare_public_visibility_advance(scope)?;
+        let key = self
             .compile_view_key_in(scope)
-            .ok_or(SessionError::StaleStagedDeclaration)?;
-        key.public_epoch = self.prepare_public_visibility_advance(scope)?;
+            .ok_or(SessionError::StaleStagedDeclaration)?
+            .with_public_epoch(epoch);
         let admitted = self.capture_compiler_world_with_context(
             scope,
             source,
@@ -389,10 +390,10 @@ impl PersistentSession {
             }
         };
         let epoch = self.prepare_public_visibility_advance(scope)?;
-        let mut expected_key = self
+        let expected_key = self
             .compile_view_key_in(scope)
-            .ok_or(SessionError::StaleStagedDeclaration)?;
-        expected_key.public_epoch = epoch;
+            .ok_or(SessionError::StaleStagedDeclaration)?
+            .with_public_epoch(epoch);
         let base = &world.association.base;
         if base.scope != scope
             || base.key != expected_key
@@ -458,6 +459,28 @@ impl PersistentSession {
         } else {
             None
         };
+        // All allocation for the new native selection precedes visibility.
+        let mut tip = self.lib().tips.get(&scope).cloned().unwrap_or_default();
+        tip.tip = pending.admitted.declaration_tip;
+        tip.exact_context = Some(context);
+        tip.inspection_world = Some(world.association.clone());
+        for selection in pending.selections {
+            if !tip
+                .published_sources
+                .iter()
+                .any(|old| Arc::ptr_eq(old, &selection))
+            {
+                tip.published_sources.push(selection);
+            }
+        }
+        let path = self.lib().root.clone();
+        self.lib_mut()
+            .tips
+            .try_reserve(1)
+            .map_err(|error| SessionError::RecoveryManifest {
+                path,
+                detail: error.to_string(),
+            })?;
         world
             .cancellation
             .checkpoint()
@@ -512,20 +535,7 @@ impl PersistentSession {
             },
             None => None,
         };
-        self.lib_mut().set_published_source_context_in(
-            scope,
-            pending.admitted.declaration_tip,
-            pending.context,
-        );
-        for selection in pending.selections {
-            self.lib_mut()
-                .retain_published_source_selection_in(scope, selection);
-        }
-        self.lib_mut()
-            .tips
-            .get_mut(&scope)
-            .expect("source context installed")
-            .inspection_world = Some(world.association.clone());
+        self.lib_mut().tips.insert(scope, tip);
         self.commit_public_visibility_advance(scope, epoch);
         let result = if let Some(receipt) = receipt {
             match receipt.installed_blocking() {
