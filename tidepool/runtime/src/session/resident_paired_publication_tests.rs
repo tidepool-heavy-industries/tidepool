@@ -663,7 +663,7 @@ fn initial_family_publication(start: FamilyPublicationStart) {
     let root = surface.context_root.as_ref().unwrap();
     let expected = graph.context(root).unwrap();
     // Reopen through a new store owner, with no resident graph/decoded receipts.
-    let cold_store = super::recovery_store::RunRecoveryStore::open(recovery.store.path()).unwrap();
+    let cold_store = crate::session::RunRecoveryStore::open(recovery.store.path()).unwrap();
     let actual = tidepool_toolchain::exact_context::hydrate_context(&cold_store, root).unwrap();
     assert_eq!(actual.root(), expected.root());
     assert_eq!(
