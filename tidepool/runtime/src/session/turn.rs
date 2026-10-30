@@ -5274,7 +5274,7 @@ mod tests {
                 .unwrap();
             // Each fresh runtime owns its admission and completed native prefix.
             // The resulting immutable certificate is reused by every probe here.
-            let cell = Self::check_in(&mut resident, &execution, &effects,
+            let cell = Self::check_in(&mut resident, &execution, &recipe,
                 "let (home, homeNumber) = (CheckedHomeValue.homeValue, CheckedHomeValue.homeNumber)",
                 &["qualified CheckedHomeValue"]).unwrap();
             let home = Self::execute_in(&mut resident, cell)
@@ -5299,37 +5299,18 @@ mod tests {
         fn admit_in(
             resident: &mut crate::session::ResidentSession<frunk::HNil, CheckedHomeOutput>,
             execution: &Arc<crate::session::PrivateExecutionAdmission>,
-            effects: &tidepool_testing::effect_surface::TestEffectSurface,
+            recipe: &crate::session::world_cell_test_support::InputRecipe,
             source: &str,
             imports: &[&str],
         ) -> Result<crate::session::CellAdmissionWork, CompileError> {
-            use crate::session::{
-                resident_cell_check_template, resident_workbench_templates, SourceImports,
-            };
-            let view = resident.compile_view_for_execution(execution).unwrap();
-            let imports = view.turn_imports(&SourceImports::from_specs(imports.iter().copied()));
-            let template =
-                resident_cell_check_template(effects.preamble(), effects.row(), &imports);
-            let templates =
-                resident_workbench_templates(effects.preamble(), effects.row(), &imports);
-            let specification = CellRecipe::new(
-                source.to_string(),
-                template.clone(),
-                templates
-                    .iter()
-                    .map(|template| {
-                        (
-                            template.kind.wire_name().to_string(),
-                            template.source.clone(),
-                        )
-                    })
-                    .collect(),
-                view.injected_module_names(),
-            )
-            .unwrap();
+            let specification = crate::session::world_cell_test_support::fixture_cell_recipe(
+                recipe,
+                source,
+                &crate::session::SourceImports::from_specs(imports.iter().copied()),
+            );
             crate::session::world_cell_test_support::plan_fixture_specification_for(
                 resident,
-                crate::session::world_cell_test_support::world_recipe(&specification),
+                specification,
                 execution.clone(),
             )
             .map_err(|error| match error {
@@ -5348,11 +5329,11 @@ mod tests {
         fn check_in(
             resident: &mut crate::session::ResidentSession<frunk::HNil, CheckedHomeOutput>,
             execution: &Arc<crate::session::PrivateExecutionAdmission>,
-            effects: &tidepool_testing::effect_surface::TestEffectSurface,
+            recipe: &crate::session::world_cell_test_support::InputRecipe,
             source: &str,
             imports: &[&str],
         ) -> Result<CheckedHomeCell, CompileError> {
-            let admission = Self::admit_in(resident, execution, effects, source, imports)?;
+            let admission = Self::admit_in(resident, execution, recipe, source, imports)?;
             let (checked, program) = tidepool_testing::with_settlement(|settlement| {
                 compile_cell_program_admitted(admission.clone(), settlement)
             })
@@ -5375,7 +5356,7 @@ mod tests {
             Self::check_in(
                 &mut self.resident,
                 &self.execution,
-                &self.effects,
+                &self.recipe,
                 source,
                 imports,
             )
@@ -6201,7 +6182,7 @@ mod tests {
         let admission = CheckedHomeFixture::admit_in(
             &mut fixture.resident,
             &fixture.execution,
-            &fixture.effects,
+            &fixture.recipe,
             "let first = (41 :: Int)\nlet second = (42 :: Int)",
             &[],
         )
@@ -6484,7 +6465,7 @@ mod tests {
             let admission = CheckedHomeFixture::admit_in(
                 &mut fixture.resident,
                 &fixture.execution,
-                &fixture.effects,
+                &fixture.recipe,
                 "let capturedNumber = missingPreparedCellName",
                 &[],
             )
@@ -6578,7 +6559,7 @@ mod tests {
         let admission = CheckedHomeFixture::admit_in(
             &mut fixture.resident,
             &fixture.execution,
-            &fixture.effects,
+            &fixture.recipe,
             "let capturedNumber = (42 :: Int)",
             &[],
         )
@@ -6788,7 +6769,7 @@ mod tests {
         let admission = CheckedHomeFixture::admit_in(
             &mut fixture.resident,
             &fixture.execution,
-            &fixture.effects,
+            &fixture.recipe,
             "let capturedNumber = (42 :: Int)",
             &[],
         )
@@ -6853,7 +6834,7 @@ mod tests {
         let admission = CheckedHomeFixture::admit_in(
             &mut fixture.resident,
             &fixture.execution,
-            &fixture.effects,
+            &fixture.recipe,
             "let capturedNumber = (42 :: Int)",
             &[],
         )
@@ -6918,7 +6899,7 @@ mod tests {
         let admission = CheckedHomeFixture::admit_in(
             &mut fixture.resident,
             &fixture.execution,
-            &fixture.effects,
+            &fixture.recipe,
             "declaredNumber = (42 :: Int)\nlet capturedNumber = declaredNumber",
             &[],
         )
