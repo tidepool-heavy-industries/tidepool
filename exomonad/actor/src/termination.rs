@@ -174,12 +174,43 @@ impl CompilerWorkClose {
 /// Cloning this handle retains evidence without granting stop or settlement authority.
 #[derive(Clone, Debug)]
 pub(crate) struct CompilerWorkObservation {
-    close: Arc<Mutex<CompilerWorkClose>>,
+    state: Arc<Mutex<CompilerWorkState>>,
+}
+
+/// Registrations share source custody until the native owner confirms retirement
+/// without unwinding. Physical close alone does not discharge source uncertainty.
+#[derive(Debug)]
+enum CompilerWorkState {
+    Retained {
+        close: CompilerWorkClose,
+        source: OnceLock<ExecutionSourceOrigin>,
+    },
+    /// Immutable close evidence with no remaining registration source authority.
+    Released(tidepool_runtime::CompilerTransactionClose),
+}
+
+impl CompilerWorkState {
+    fn observation(&self) -> CompilerWorkClose {
+        match self {
+            Self::Retained { close, .. } => close.clone(),
+            Self::Released(close) => CompilerWorkClose::Settled(close.clone()),
+        }
+    }
+
+    fn retain_close(&mut self, close: CompilerWorkClose) {
+        let Self::Retained {
+            close: observed, ..
+        } = self
+        else {
+            unreachable!("the affine compiler ticket already released its source")
+        };
+        *observed = close;
+    }
 }
 
 impl CompilerWorkObservation {
     pub(crate) fn observation(&self) -> CompilerWorkClose {
-        self.close.lock().clone()
+        self.state.lock().observation()
     }
 }
 
@@ -202,7 +233,10 @@ impl CompilerWorkControl {
 
     fn cancel_pending(&self) {
         self.cancellation.cancel_host_admission();
-        if matches!(*self.observation.close.lock(), CompilerWorkClose::Pending) {
+        if matches!(
+            self.observation.state.lock().observation(),
+            CompilerWorkClose::Pending
+        ) {
             self.cancellation.cancel();
         }
     }
@@ -219,7 +253,6 @@ enum CompilerWorkAccess {
 pub(crate) struct CompilerWorkRegistration {
     access: CompilerWorkAccess,
     purpose: CompilerWorkPurpose,
-    source: Arc<OnceLock<ExecutionSourceOrigin>>,
 }
 
 /// Issuer-derived provenance for existing execution and compiler memberships.
@@ -337,24 +370,24 @@ enum CompilerWorkPurpose {
 }
 
 impl CompilerWorkRegistration {
-    pub(crate) fn source_origin(&self) -> Option<&ExecutionSourceOrigin> {
-        self.source.get()
-    }
-
     pub(crate) fn generation_observation(
         &self,
         dependency: &crate::resident_workbench::generation_admission::GenerationDependency,
         registration: usize,
     ) -> Option<GenerationCompilerObservation> {
-        let origin = self.source_origin();
+        let observer = self.observer();
+        let state = observer.state.lock();
+        let CompilerWorkState::Retained { close, source } = &*state else {
+            return None;
+        };
+        let origin = source.get();
         if origin.is_some_and(|origin| !origin.is_unclassified() && !origin.depends_on(dependency))
         {
             return None;
         }
-        let close = self.observation();
-        (!close.is_confirmed()).then(|| GenerationCompilerObservation {
+        Some(GenerationCompilerObservation {
             registration,
-            close,
+            close: close.clone(),
             source: if origin.is_none_or(|origin| origin.is_unclassified()) {
                 GenerationCompilerSource::Unclassified
             } else {
@@ -381,7 +414,6 @@ impl CompilerWorkRegistration {
         Self {
             access: CompilerWorkAccess::Observed(self.observer()),
             purpose: self.purpose,
-            source: self.source.clone(),
         }
     }
 
@@ -403,7 +435,6 @@ pub(crate) struct CompilerWorkTicket {
     source_claim: Option<crate::resident_workbench::generation_admission::SourceClaim>,
     lazy_source_claims:
         Arc<Mutex<Vec<crate::resident_workbench::generation_admission::SourceClaim>>>,
-    source: Arc<OnceLock<ExecutionSourceOrigin>>,
     // Source claims and close publication settle before the final work lease.
     residency: Option<tidepool_runtime::session::ResidentSessionResidency>,
 }
@@ -498,7 +529,15 @@ impl CompilerWorkTicket {
         &self,
         source: Arc<tidepool_runtime::session::RuntimeOriginalSource>,
     ) -> Result<(), ExecutionSourceBindingError> {
-        ExecutionSourceOrigin::bind_original(&self.source, source)
+        // Binding and settlement belong to this affine ticket; consuming the
+        // ticket to close it prevents any subsequent source binding.
+        source.clone().with_open_source_admission(|| {
+            let state = self.control.observation.state.lock();
+            let CompilerWorkState::Retained { source: slot, .. } = &*state else {
+                unreachable!("source binding borrows the unsettled affine compiler ticket")
+            };
+            ExecutionSourceOrigin::Original(source).bind_admitted(slot)
+        })?
     }
 
     fn admit(
@@ -508,15 +547,16 @@ impl CompilerWorkTicket {
     ) -> Result<Self, crate::ResidentActorWorkbenchError> {
         let control = CompilerWorkControl {
             observation: CompilerWorkObservation {
-                close: Arc::new(Mutex::new(CompilerWorkClose::Pending)),
+                state: Arc::new(Mutex::new(CompilerWorkState::Retained {
+                    close: CompilerWorkClose::Pending,
+                    source: source.map_or_else(OnceLock::new, OnceLock::from),
+                })),
             },
             cancellation: tidepool_runtime::CompilerTransactionCancellation::new(),
         };
-        let source = Arc::new(source.map_or_else(OnceLock::new, OnceLock::from));
         let registration = CompilerWorkRegistration {
             access: CompilerWorkAccess::Controlled(control.clone()),
             purpose: CompilerWorkPurpose::Active,
-            source: source.clone(),
         };
         let ticket = Self {
             control,
@@ -524,7 +564,6 @@ impl CompilerWorkTicket {
             owner,
             source_claim: None,
             lazy_source_claims: Arc::new(Mutex::new(Vec::new())),
-            source,
             residency: None,
         };
         if ticket.owner.register_receipt(registration, admission) {
@@ -746,8 +785,29 @@ impl CompilerWorkTicket {
                 claim.retain_unconfirmed();
             }
         }
-        *self.control.observation.close.lock() = CompilerWorkClose::Settled(close);
+        let confirmed = close.resources_retired() && !std::thread::panicking();
+        let source = {
+            let mut state = self.control.observation.state.lock();
+            if confirmed {
+                Some(std::mem::replace(
+                    &mut *state,
+                    CompilerWorkState::Released(close),
+                ))
+            } else {
+                state.retain_close(CompilerWorkClose::Settled(close));
+                None
+            }
+        };
         self.settled = true;
+        if confirmed {
+            let claims = std::mem::take(&mut *self.lazy_source_claims.lock());
+            drop(claims);
+            drop(self.source_claim.take());
+        }
+        // Source destruction can release lexical scopes and reenter cleanup.
+        // Publish settlement and release every owner lock before that drop,
+        // then wake observers after the registration has released its custody.
+        drop(source);
         self.owner.close_settled();
     }
 }
@@ -798,7 +858,11 @@ impl Drop for CompilerWorkTicket {
             if let Some(claim) = self.source_claim.take() {
                 claim.retain_unconfirmed();
             }
-            *self.control.observation.close.lock() = CompilerWorkClose::Abandoned;
+            self.control
+                .observation
+                .state
+                .lock()
+                .retain_close(CompilerWorkClose::Abandoned);
             self.owner.close_settled();
         }
     }
@@ -1949,6 +2013,192 @@ mod tests {
                 },
             ),
         )
+    }
+
+    #[test]
+    fn compiler_ticket_releases_only_confirmed_source_with_live_observers() {
+        use crate::resident_workbench::generation_admission::{BootstrapWorld, SourceDependency};
+        use tidepool_runtime::session::{ModuleEnv, ResidentSession, SessionLib};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Finish {
+            Confirmed,
+            Unknown,
+            Abandoned,
+            Panic,
+        }
+
+        for finish in [
+            Finish::Confirmed,
+            Finish::Unknown,
+            Finish::Abandoned,
+            Finish::Panic,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let lib = SessionLib::open(
+                tidepool_repr::SessionId(8112),
+                root.path(),
+                ModuleEnv::standalone_default(),
+            )
+            .unwrap();
+            let mut session = ResidentSession::unbootstrapped(
+                frunk::HNil,
+                tidepool_mcp::CapturedOutput::new(),
+                1024,
+                Some(lib),
+            );
+            let lexical = session.mint_notebook_scope_with_lease(None).unwrap();
+            let scope_id = lexical.scope();
+            let weak_scope = Arc::downgrade(&lexical);
+            let world = BootstrapWorld::new(None);
+            world.adopt_scope(lexical.clone()).unwrap();
+            let dependency = SourceDependency::World(world);
+            let producer = RetainedActorExit::new();
+            let observer = RetainedActorExit::new();
+            let services = crate::capabilities::WorkbenchServices::new();
+            let owner = services
+                .with_compiler_owner(
+                    crate::resident_workbench::CompilerCloseOwner::ActorLifecycle(observer.clone())
+                        .shared_preparation(producer.clone()),
+                )
+                .with_source_dependency(&dependency);
+            let ticket = owner.admit_work().unwrap();
+            let control = ticket.control();
+            let observation = control.observation();
+            let retained_registration = observer.state.cleanup.lock().compilers[0].clone();
+            drop(owner);
+            drop(dependency);
+            drop(lexical);
+            assert!(weak_scope.upgrade().is_some());
+            assert!(session.compile_view_in(scope_id).is_some());
+
+            let expected = match finish {
+                Finish::Confirmed => {
+                    ticket.run(|_| ());
+                    CompilerWorkClose::Settled(
+                        tidepool_runtime::CompilerTransactionClose::NotStarted,
+                    )
+                }
+                Finish::Unknown => {
+                    ticket.run(|close| close(uncertain_close()));
+                    CompilerWorkClose::Settled(uncertain_close())
+                }
+                Finish::Abandoned => {
+                    drop(ticket);
+                    CompilerWorkClose::Abandoned
+                }
+                Finish::Panic => {
+                    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ticket.run(|_| panic!("compiler source action unwind"));
+                    }));
+                    assert!(unwind.is_err());
+                    assert!(!matches!(
+                        observation.observation(),
+                        CompilerWorkClose::Pending
+                    ));
+                    observation.observation()
+                }
+            };
+            assert_eq!(observation.observation(), expected);
+            assert_eq!(retained_registration.observation(), expected);
+            assert_eq!(
+                producer.compiler_close_observations(),
+                vec![expected.clone()]
+            );
+            assert_eq!(observer.compiler_close_observations(), vec![expected]);
+            let confirmed = matches!(finish, Finish::Confirmed);
+            assert_eq!(weak_scope.upgrade().is_none(), confirmed, "{finish:?}");
+            session.value_handle_count();
+            assert_eq!(
+                session.compile_view_in(scope_id).is_none(),
+                confirmed,
+                "{finish:?}"
+            );
+            // Keep both registrations, control and read-only evidence live across
+            // the scope-retirement oracle, including an explicit observed clone.
+            assert_eq!(
+                control.observation().observation(),
+                observation.observation()
+            );
+            assert_eq!(
+                retained_registration.observer().observation(),
+                observation.observation()
+            );
+        }
+    }
+
+    #[test]
+    fn compiler_partial_admission_refusal_releases_not_started_source() {
+        use crate::resident_workbench::generation_admission::{BootstrapWorld, SourceDependency};
+
+        let mut session = tidepool_runtime::session::PersistentSession::new(None, 1024);
+        let lexical = session.mint_notebook_scope_with_lease(None).unwrap();
+        let weak_scope = Arc::downgrade(&lexical);
+        let world = BootstrapWorld::new(None);
+        world.adopt_scope(lexical.clone()).unwrap();
+        let dependency = SourceDependency::World(world);
+        let producer = RetainedActorExit::new();
+        let observer = RetainedActorExit::new();
+        observer.close_terminal_cleanup_admission();
+        let services = crate::capabilities::WorkbenchServices::new();
+        let owner = services
+            .with_compiler_owner(
+                crate::resident_workbench::CompilerCloseOwner::ActorLifecycle(observer.clone())
+                    .shared_preparation(producer.clone()),
+            )
+            .with_source_dependency(&dependency);
+        assert!(matches!(
+            owner.admit_work(),
+            Err(crate::ResidentActorWorkbenchError::CompilerCleanupAdmissionClosed)
+        ));
+        drop(owner);
+        drop(dependency);
+        drop(lexical);
+        assert!(weak_scope.upgrade().is_none());
+        assert_eq!(
+            producer.compiler_close_observations(),
+            vec![CompilerWorkClose::Settled(
+                tidepool_runtime::CompilerTransactionClose::NotStarted
+            )]
+        );
+        assert!(observer.compiler_close_observations().is_empty());
+    }
+
+    #[test]
+    fn compiler_original_binding_preserves_identity_until_confirmed_close() {
+        let mut session = tidepool_runtime::session::PersistentSession::new(None, 1024);
+        let selected = session.mint_notebook_scope_with_lease(None).unwrap();
+        let foreign = session.mint_notebook_scope_with_lease(None).unwrap();
+        let original = selected.original_source().clone();
+        let weak_original = Arc::downgrade(&original);
+        let owner = RetainedActorExit::new();
+        let services = crate::capabilities::WorkbenchServices::new();
+        let ticket = admitted_compiler(&services, &owner);
+        let observation = ticket.control().observation();
+        ticket.bind_original_source(original.clone()).unwrap();
+        ticket.bind_original_source(original.clone()).unwrap();
+        assert!(matches!(
+            ticket.bind_original_source(foreign.original_source().clone()),
+            Err(ExecutionSourceBindingError::DifferentSource)
+        ));
+        assert!(matches!(
+            &*observation.state.lock(),
+            CompilerWorkState::Retained { source, .. }
+                if matches!(source.get(), Some(ExecutionSourceOrigin::Original(retained)) if Arc::ptr_eq(retained, &original))
+        ));
+        drop(original);
+        drop(selected);
+        assert!(weak_original.upgrade().is_some());
+        ticket.run(|_| ());
+        assert!(weak_original.upgrade().is_none());
+        assert_eq!(
+            observation.observation(),
+            CompilerWorkClose::Settled(tidepool_runtime::CompilerTransactionClose::NotStarted)
+        );
+        assert_eq!(
+            owner.compiler_close_observations(),
+            vec![observation.observation()]
+        );
     }
 
     #[tokio::test]

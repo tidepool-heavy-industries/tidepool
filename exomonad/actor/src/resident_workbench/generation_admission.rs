@@ -996,6 +996,51 @@ mod tests {
         dependency
     }
 
+    #[test]
+    fn compiler_panic_preserves_generation_blocker_after_confirmed_physical_close() {
+        use crate::termination::{CompilerWorkClose, GenerationCompilerSource};
+
+        for unwind in [false, true] {
+            let mut history = History::new();
+            let selected = generation(&mut history, NotebookGenerationId::INITIAL, None);
+            let unrelated = generation(&mut history, NotebookGenerationId::INITIAL, None);
+            let source = SourceDependency::Generation(selected.clone());
+            let retained = crate::RetainedActorExit::new();
+            let services = crate::capabilities::WorkbenchServices::new();
+            let owner = services
+                .with_compiler_owner(super::super::CompilerCloseOwner::ActorLifecycle(
+                    retained.clone(),
+                ))
+                .with_source_dependency(&source);
+            let ticket = owner.admit_work().unwrap();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ticket.run(|_| {
+                    if unwind {
+                        panic!("generation compiler owner unwind");
+                    }
+                });
+            }));
+            assert_eq!(outcome.is_err(), unwind);
+            let close =
+                CompilerWorkClose::Settled(tidepool_runtime::CompilerTransactionClose::NotStarted);
+            assert_eq!(retained.compiler_close_observations(), vec![close.clone()]);
+            let blockers = retained.generation_compiler_observations(&selected);
+            if unwind {
+                assert_eq!(blockers.len(), 1);
+                assert_eq!(blockers[0].registration, 0);
+                assert_eq!(blockers[0].close, close);
+                assert_eq!(blockers[0].source, GenerationCompilerSource::Dependent);
+                assert!(source.with_open_admission(|| ()).is_err());
+            } else {
+                assert!(blockers.is_empty());
+                assert!(source.with_open_admission(|| ()).is_ok());
+            }
+            assert!(retained
+                .generation_compiler_observations(&unrelated)
+                .is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn resident_inventory_preserves_exact_coordinator_compiler_and_sibling_activity() {
         let mut history = History::new();
