@@ -153,7 +153,7 @@ impl CheckedExecution {
         text: &str,
         extra_imports: &str,
     ) -> (
-        BoundBinder,
+        Vec<BoundBinder>,
         CompiledTurn,
         Arc<tidepool_runtime::session::RuntimeCheckedItemAdmission>,
     ) {
@@ -172,7 +172,7 @@ impl CheckedExecution {
         admission: tidepool_runtime::session::CellAdmissionWork,
         label: &str,
     ) -> (
-        BoundBinder,
+        Vec<BoundBinder>,
         CompiledTurn,
         Arc<tidepool_runtime::session::RuntimeCheckedItemAdmission>,
     ) {
@@ -201,10 +201,9 @@ impl CheckedExecution {
             bound, compiled, ..
         } = consume_cell_program_item(reservation.clone()).unwrap()
         else {
-            panic!("checked fixture produces its issued binding");
+            panic!("checked fixture produces its issued native item");
         };
-        assert_eq!(bound.len(), 1);
-        (bound.into_iter().next().unwrap(), compiled, reservation)
+        (bound, compiled, reservation)
     }
 
     fn host_carrier(
@@ -296,7 +295,8 @@ impl CheckedExecution {
             )
         })
         .unwrap();
-        let (binder, compiled, reservation) = self.consume(session, admission, name);
+        let (bound, compiled, reservation) = self.consume(session, admission, name);
+        let [binder]: [BoundBinder; 1] = bound.try_into().expect("host carrier owns one binder");
         assert!(
             HostCarrier::from_compiled(&binder, compiled.code(), expected).is_err(),
             "checked authority cannot become a reusable generic embedding carrier"
@@ -328,20 +328,19 @@ impl CheckedExecution {
         binder
     }
 
-    fn observe(
+    fn run_discarded_expression(
         &self,
         session: &mut ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>,
         text: &str,
         imports: &str,
     ) -> ResidentOutcome {
-        let (binder, compiled, reservation) = self.compile(session, text, imports);
+        let (bound, compiled, reservation) = self.compile(session, text, imports);
+        assert!(
+            bound.is_empty(),
+            "expression must not capture a value binder"
+        );
         let outcome = source_action(session, &self.source, |session, report| {
-            session.run_observation_with_sites(
-                compiled.code(),
-                &binder,
-                reservation.generation(),
-                report,
-            )
+            session.run_with_sites("checked_expression_discard", compiled.code(), report)
         })
         .unwrap();
         assert_eq!(
@@ -1161,7 +1160,8 @@ fn resident_turn_carries_worker_certified_import_owners() {
         "source <- pure (1 :: Int)",
         "certified <- pure (source + 1)",
     ] {
-        let (binder, compiled, reservation) = checked.compile(&mut notebook.session, text, "");
+        let (bound, compiled, reservation) = checked.compile(&mut notebook.session, text, "");
+        let [binder]: [BoundBinder; 1] = bound.try_into().expect("checked bind owns one binder");
         let certification = compiled.certification().expect("checked turn is certified");
         assert_eq!(
             certification.target_owners.len(),
@@ -1178,7 +1178,7 @@ fn resident_turn_carries_worker_certified_import_owners() {
                 &binder.name,
                 compiled.code(),
                 &binder,
-                reservation.generation(),
+                reservation.value_generation().unwrap(),
                 report,
             )
         })
@@ -1287,14 +1287,14 @@ fn host_carrier_mounts_json_and_text_payloads_from_one_compile_each() {
             .any(|(name, id)| name == &binder.name
                 && *id == tidepool_repr::SessionVarId::from_extract(binder.var_id)));
     }
-    let outcome = checked.observe(
+    let outcome = checked.run_discarded_expression(
         &mut notebook.session,
         "case (carriedA, carriedB, carriedText) of \
          { (Aeson.Object a, Aeson.Object b, TidepoolHostTextInternal.Text _ _ _) -> \
          if Map.lookup \"tag\" a == Just (Aeson.String \"A\") \
             && Map.lookup \"tag\" b == Just (Aeson.String \"B\") \
             && carriedText == TidepoolHostText.pack \"hello-carrier-text\" \
-         then () else error \"carrier payload mismatch\"; \
+         then pure () else error \"carrier payload mismatch\"; \
          _ -> error \"carrier constructor mismatch\" }",
         imports,
     );
@@ -1753,8 +1753,9 @@ impl CheckedIncarnation {
         )
     }
 
-    fn observe(&mut self, source: &str) -> ResidentOutcome {
-        self.checked.observe(&mut self.inner.session, source, "")
+    fn run_discarded_expression(&mut self, source: &str) -> ResidentOutcome {
+        self.checked
+            .run_discarded_expression(&mut self.inner.session, source, "")
     }
 }
 
@@ -1772,14 +1773,14 @@ fn different_incarnations_sharing_one_root_do_not_cross_read_same_named_generati
     );
     assert_eq!(first_binder.name, second_binder.name);
     for _ in 0..2 {
-        let outcome = second.observe(
+        let outcome = second.run_discarded_expression(
             "case carried of { Aeson.Object o -> \
          if Map.lookup \"who\" o == Just (Aeson.String \"second\") \
-         then () else error \"cross-incarnation payload mismatch\"; \
+         then pure () else error \"cross-incarnation payload mismatch\"; \
          _ -> error \"cross-incarnation constructor mismatch\" }",
         );
         assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
-        let outcome = first.observe("case carried of { Aeson.Object o -> if Map.lookup \"who\" o == Just (Aeson.String \"first\") then () else error \"first incarnation payload mismatch\"; _ -> error \"first constructor mismatch\" }");
+        let outcome = first.run_discarded_expression("case carried of { Aeson.Object o -> if Map.lookup \"who\" o == Just (Aeson.String \"first\") then pure () else error \"first incarnation payload mismatch\"; _ -> error \"first constructor mismatch\" }");
         assert!(matches!(outcome, ResidentOutcome::Completed { .. }));
     }
 }
@@ -1803,13 +1804,13 @@ fn fifty_accumulated_session_bindings_read_back_correctly_across_repeat_compiles
     let read_back_expr = format!(
         "if [ v | Aeson.Object o <- [{}], Just v <- [Map.lookup \"tag\" o] ] \
          == map toJSON ([0..{}] :: [Int]) \
-         then () else error \"accumulated carrier payload order mismatch\"",
+         then pure () else error \"accumulated carrier payload order mismatch\"",
         names.join(", "),
         COUNT - 1
     );
 
     for attempt in 0..2 {
-        let outcome = incarnation.observe(&read_back_expr);
+        let outcome = incarnation.run_discarded_expression(&read_back_expr);
         assert!(
             matches!(outcome, ResidentOutcome::Completed { .. }),
             "attempt {attempt}: all 50 ordered payload assertions must complete: {outcome:?}"
@@ -1877,19 +1878,18 @@ fn closing_one_realm_notifies_exact_retirement_and_preserves_sibling() {
                     LivePayloadPolicy::HASKELL_EFFECT_VALUE,
                 )
                 .unwrap();
-            let (binder, compiled, reservation) = checked.compile(
+            let (bound, compiled, reservation) = checked.compile(
                 &mut notebook.session,
                 "say \"pause\" >> pure (42 :: Int)",
                 "",
             );
+            assert!(
+                bound.is_empty(),
+                "expression must not capture a value binder"
+            );
             let outcome =
                 source_action(&mut notebook.session, &checked.source, |session, report| {
-                    session.run_observation_with_sites(
-                        compiled.code(),
-                        &binder,
-                        reservation.generation(),
-                        report,
-                    )
+                    session.run_with_sites("checked_suspended_expression", compiled.code(), report)
                 })
                 .unwrap();
             let ResidentOutcome::Suspended { hole, .. } = outcome else {

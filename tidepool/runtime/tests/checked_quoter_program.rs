@@ -136,12 +136,13 @@ fn fresh_checked_program_retains_reexported_quoter_across_slots_cold_and_warm(
         }
         let immutable_program = program.program().clone();
         let first = &immutable_program.items()[0];
-        let observation = first
-            .native()
-            .unwrap()
-            .observation_name()
-            .expect("expression owns its issued observation capture")
-            .to_owned();
+        let expression = first.native().unwrap();
+        assert!(matches!(
+            expression.placement(),
+            tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression
+        ));
+        assert_eq!(expression.generation(), None);
+        assert!(expression.value_interface_certificate().is_none());
         let settled = session
             .with_source_compiler_transaction(
                 source_owner.original_source().clone(),
@@ -162,9 +163,12 @@ fn fresh_checked_program_retains_reexported_quoter_across_slots_cold_and_warm(
         let reservation = settled.into_outcome().action.unwrap();
         let prefix = reservation.prefix().clone();
         assert_eq!(reservation.item().index(), 0);
-        assert_eq!(reservation.observation_name(), Some(observation.as_str()));
-        // Authored expressions execute through their compiler-issued singleton
-        // capture; the sealed execution receipt is a Bind observation.
+        assert!(matches!(
+            reservation.placement(),
+            tidepool_toolchain::checked_cell::CheckedPlannedCellSlot::Expression
+        ));
+        assert_eq!(reservation.generation(), None);
+        // An authored expression has one native item and no result binding.
         let TurnResult::Bind {
             compiled: _compiled_first,
             binders,
@@ -172,16 +176,10 @@ fn fresh_checked_program_retains_reexported_quoter_across_slots_cold_and_warm(
             ..
         } = consume_cell_program_item(reservation).unwrap()
         else {
-            panic!("the authored expression must retain its issued Bind observation");
+            panic!("the authored expression must retain its issued native item");
         };
-        assert_eq!(binders, vec![observation.clone()]);
-        assert_eq!(
-            bound
-                .iter()
-                .map(|binder| binder.name.as_str())
-                .collect::<Vec<_>>(),
-            vec![observation.as_str()]
-        );
+        assert!(binders.is_empty());
+        assert!(bound.is_empty());
         // Quotation expands during compilation. Only its own native item
         // supplies the facade original retained for durable recovery.
         let quoted_item = &immutable_program.items()[1];
