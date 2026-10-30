@@ -1336,29 +1336,46 @@ async fn enter_workspace_budget(
     Ok(())
 }
 
-pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
-    init_outcome(options).await.map(|_| ())
+struct PreparedInit {
+    options: InitOptions,
+    workspace: PathBuf,
+    configuration: ExomonadConfig,
 }
 
-async fn init_outcome(
-    options: InitOptions,
-) -> Result<lifecycle_outcome::Success, HostCommandError> {
-    let workspace = resolve_workspace(options.workspace)?;
-    // A run starts nothing before its workspace is known to exist: no build,
-    // no tmux session, no scaffolding.
+async fn prepare_init(mut options: InitOptions) -> Result<PreparedInit, HostCommandError> {
+    let workspace = resolve_workspace(options.workspace.take())?;
     let configuration = read_project_config(&workspace)
         .map_err(HostCommandError::other)?
         .0;
-    let selected_backend = configuration.launch.backend;
-    if selected_backend == ExomonadBackend::Codex {
+    if configuration.launch.backend == ExomonadBackend::Codex {
         return Err(runtime_error(
             "the Codex backend is retired; historical runs cannot be resumed",
         )
         .into());
     }
+    enter_workspace_budget(&configuration.launch.systemd_slice).await?;
+    Ok(PreparedInit {
+        options,
+        workspace,
+        configuration,
+    })
+}
+
+pub async fn init(options: InitOptions) -> Result<(), HostCommandError> {
+    init_outcome(prepare_init(options).await?).await.map(|_| ())
+}
+
+async fn init_outcome(
+    prepared: PreparedInit,
+) -> Result<lifecycle_outcome::Success, HostCommandError> {
+    let PreparedInit {
+        options,
+        workspace,
+        configuration,
+    } = prepared;
+    let selected_backend = configuration.launch.backend;
     let (state_boundary, state_relative) = durable_state_scope()?;
     let slice = configuration.launch.systemd_slice;
-    enter_workspace_budget(&slice).await?;
     if options.preflight != PreflightMode::Skip {
         let observation = launch_preflight::LaunchObservation::observe(&workspace);
         let lines = launch_preflight::assess(&observation, options.preflight);
@@ -1629,23 +1646,50 @@ async fn admit_run_launch(
     coordinates.publish(root)
 }
 
-/// Relaunch the same admitted run. Validation happens before stopping its host.
-pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
-    restart_outcome(run_id).await.map(|_| ())
+struct PreparedRestart {
+    run_root: PathBuf,
+    coordinates: RunLaunchCoordinates,
+    configuration: ExomonadConfig,
 }
 
-async fn restart_outcome(run_id: &str) -> Result<lifecycle_outcome::Success, HostCommandError> {
+async fn prepare_restart(run_id: &str) -> Result<PreparedRestart, HostCommandError> {
     uuid::Uuid::parse_str(run_id).map_err(HostCommandError::other)?;
-    let run_root = durable_state_directory()?
+    let (state_boundary, state_relative) = durable_state_scope()?;
+    let run_root = state_boundary
         .path()
+        .join(state_relative)
         .join("exomonad/runs")
         .join(run_id);
     let coordinates = RunLaunchCoordinates::read(&run_root, run_id).map_err(boot_refusal)?;
     let frozen = workspace::FrozenWorkspace::reopen(&run_root).map_err(boot_refusal)?;
+    let configuration = frozen.config().map_err(boot_refusal)?;
+    enter_workspace_budget(&configuration.launch.systemd_slice).await?;
+    Ok(PreparedRestart {
+        run_root,
+        coordinates,
+        configuration,
+    })
+}
+
+/// Relaunch the same admitted run. Validation happens before stopping its host.
+pub async fn restart(run_id: &str) -> Result<(), HostCommandError> {
+    restart_outcome(prepare_restart(run_id).await?)
+        .await
+        .map(|_| ())
+}
+
+async fn restart_outcome(
+    prepared: PreparedRestart,
+) -> Result<lifecycle_outcome::Success, HostCommandError> {
+    let PreparedRestart {
+        run_root,
+        coordinates,
+        configuration,
+    } = prepared;
+    let run_id = coordinates.run_id.as_str();
     source::SourceLayer::new(&run_root)
         .reopen_active()
         .map_err(boot_refusal)?;
-    let configuration = frozen.config().map_err(boot_refusal)?;
     let inputs = runtime_inputs::RunRuntimeInputs::reopen(&run_root)
         .await
         .map_err(boot_refusal)?;
@@ -1654,7 +1698,6 @@ async fn restart_outcome(run_id: &str) -> Result<lifecycle_outcome::Success, Hos
     let authority = inputs.compiler_authority().map_err(boot_refusal)?;
     let selected_environment = inputs.environment();
     let slice = &configuration.launch.systemd_slice;
-    enter_workspace_budget(slice).await?;
     let _administration = crate::actor_host::HostRunLock::administrative(&run_root)
         .map_err(HostCommandError::other)?;
     crate::actor_host::HostIncarnationLease::last_issued(&run_root).map_err(boot_refusal)?;

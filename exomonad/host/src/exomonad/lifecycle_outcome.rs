@@ -332,13 +332,43 @@ impl ReportSink {
     }
 }
 
-pub async fn init(options: super::InitOptions, report: &Path) -> Result<(), HostCommandError> {
+// Budget entry may replace the process image. Only the admitted process may
+// reserve a report; all launch effects still require that exclusive reservation.
+async fn report_prepared<P, F>(
+    operation: Operation,
+    report: &Path,
+    preparation: impl std::future::Future<Output = Result<P, HostCommandError>>,
+    launch: impl FnOnce(P) -> F,
+) -> Result<(), HostCommandError>
+where
+    F: std::future::Future<Output = Result<Success, HostCommandError>>,
+{
+    let prepared = preparation.await;
     let sink = ReportSink::reserve(report)?;
-    sink.finish(Operation::Init, super::init_outcome(options).await)
+    let result = match prepared {
+        Ok(prepared) => launch(prepared).await,
+        Err(error) => Err(error),
+    };
+    sink.finish(operation, result)
+}
+
+pub async fn init(options: super::InitOptions, report: &Path) -> Result<(), HostCommandError> {
+    report_prepared(
+        Operation::Init,
+        report,
+        super::prepare_init(options),
+        super::init_outcome,
+    )
+    .await
 }
 pub async fn restart(run_id: &str, report: &Path) -> Result<(), HostCommandError> {
-    let sink = ReportSink::reserve(report)?;
-    sink.finish(Operation::Restart, super::restart_outcome(run_id).await)
+    report_prepared(
+        Operation::Restart,
+        report,
+        super::prepare_restart(run_id),
+        super::restart_outcome,
+    )
+    .await
 }
 pub async fn stop(run_id: &str, report: &Path) -> Result<(), HostCommandError> {
     let sink = ReportSink::reserve(report)?;
@@ -617,6 +647,80 @@ mod tests {
         );
         assert!(stop("not-a-run-id", &path).await.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), retained);
+    }
+
+    #[tokio::test]
+    async fn launch_report_reservation_follows_preparation_and_precedes_effects() {
+        for operation in [Operation::Init, Operation::Restart] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("launch.json");
+            let launched = std::cell::Cell::new(false);
+            let result = report_prepared(
+                operation,
+                &path,
+                async {
+                    assert!(!path.exists(), "budget reentry must see no reserved report");
+                    Ok(())
+                },
+                |()| async {
+                    assert_eq!(std::fs::read(&path).unwrap(), b"");
+                    launched.set(true);
+                    Err(HostCommandError::other(std::io::Error::other(
+                        "launch refused",
+                    )))
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(launched.get());
+            let retained = std::fs::read(&path).unwrap();
+            let report: Report<Success> = serde_json::from_slice(&retained).unwrap();
+            assert_eq!(report.operation, operation);
+            assert!(matches!(report.result, ResultObservation::Failed { .. }));
+            launched.set(false);
+            assert!(
+                report_prepared(operation, &path, async { Ok(()) }, |()| async {
+                    launched.set(true);
+                    Err(HostCommandError::other(std::io::Error::other(
+                        "must not launch",
+                    )))
+                })
+                .await
+                .is_err()
+            );
+            assert!(
+                !launched.get(),
+                "duplicate report must refuse before launch or stop"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), retained);
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_preparation_failure_is_reported_without_launching() {
+        let directory = tempfile::tempdir().unwrap();
+        let init_report = directory.path().join("init.json");
+        let options = super::super::InitOptions {
+            workspace: Some(directory.path().join("missing-workspace")),
+            session: None,
+            recreate: false,
+            no_attach: true,
+            model: None,
+            reasoning: None,
+            preflight: super::super::PreflightMode::Skip,
+        };
+        assert!(init(options, &init_report).await.is_err());
+        let restart_report = directory.path().join("restart.json");
+        assert!(restart("not-a-run-id", &restart_report).await.is_err());
+        for (path, operation) in [
+            (init_report, Operation::Init),
+            (restart_report, Operation::Restart),
+        ] {
+            let bytes = std::fs::read(&path).unwrap();
+            let report: Report<Success> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(report.operation, operation);
+            assert!(matches!(report.result, ResultObservation::Failed { .. }));
+        }
     }
 
     #[test]
