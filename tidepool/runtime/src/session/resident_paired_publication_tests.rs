@@ -607,6 +607,15 @@ fn initial_family_publication(start: FamilyPublicationStart) {
 
 #[test]
 fn changed_public_source_basis_inspects_families_beyond_the_historical_receipt() {
+    changed_public_source_family_history(false);
+}
+
+#[test]
+fn new_private_execution_preserves_families_added_after_the_public_receipt() {
+    changed_public_source_family_history(true);
+}
+
+fn changed_public_source_family_history(fresh_private: bool) {
     let root = tempfile::tempdir().unwrap();
     let (recipe, source_selection) = initial_family_source(root.path());
     let mut lib = SessionLib::open(
@@ -665,6 +674,8 @@ fn changed_public_source_basis_inspects_families_beyond_the_historical_receipt()
         "answer :: Int\nanswer = 42",
     );
     let intent = resident.freeze_private_execution(&execution).unwrap();
+    let captured_private_scope = intent.private_scope();
+    let captured_private = resident.compile_view_in(captured_private_scope).unwrap();
     let historical = crate::session::paired_publication::tip(
         resident.state.lib(),
         resident.state.lib().scope_tip(public),
@@ -777,14 +788,49 @@ fn changed_public_source_basis_inspects_families_beyond_the_historical_receipt()
         .current_exact_context_in(public)
         .unwrap();
     assert!(!live.same_authenticated_context(&historical.context));
+    let unchanged_private = resident.compile_view_in(captured_private_scope).unwrap();
+    assert!(unchanged_private.is_current_for(&captured_private));
+    assert!(unchanged_private
+        .exact_declaration_context()
+        .unwrap()
+        .same_authenticated_context(captured_private.exact_declaration_context().unwrap()));
+    let intent =
+        if fresh_private {
+            let fresh = begin_execution(&mut resident, &source, &owner);
+            let original = execute_cell(
+                &mut resident,
+                &source,
+                &recipe,
+                &fresh,
+                "later :: Int\nlater = 7",
+            );
+            let authored = resident
+                .state
+                .lib()
+                .log
+                .certified_authored_arc_at(original)
+                .unwrap();
+            assert!(authored
+                .family_closure()
+                .iter()
+                .all(|family| family.module != "InitialFamilySupport"));
+            let private = crate::session::paired_publication::tip(resident.state.lib(), original)
+                .unwrap()
+                .unwrap();
+            assert!(private.families.iter().any(|family| family.module == "InitialFamilySupport"),
+            "a fresh private receipt must retain the live source family's exact compiler evidence");
+            resident.freeze_private_execution(&fresh).unwrap()
+        } else {
+            intent
+        };
     let before = resident.public_visibility_snapshot_in(public).unwrap();
     let publication = certify_declarations(&mut resident, &source, owner.clone(), intent.clone());
-    assert_eq!(
-        publication.recompilation_reason_for_test(),
-        Some(
-            &crate::session::paired_publication::ProjectionRecompileReason::PublicVisibilityChanged
-        )
-    );
+    if !fresh_private {
+        assert_eq!(
+            publication.recompilation_reason_for_test(),
+            Some(&crate::session::paired_publication::ProjectionRecompileReason::PublicVisibilityChanged)
+        );
+    }
     let families = publication.accepted_join_for_test().family_closure();
     let added = families
         .iter()
@@ -845,6 +891,9 @@ fn changed_public_source_basis_inspects_families_beyond_the_historical_receipt()
     .unwrap()
     .unwrap();
     assert!(published.families.contains(family));
+    resident.retire_scope(captured_private_scope);
+    assert!(resident.compile_view_in(captured_private_scope).is_none());
+    assert!(captured_private.exact_declaration_context().is_some());
 }
 
 #[test]
