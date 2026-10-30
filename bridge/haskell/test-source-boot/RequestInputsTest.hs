@@ -1766,22 +1766,7 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
       exports <- interfaceExports hydrated (worldTypeEntryInterface entry)
       pure (key,exports)
   forM_ (take 1 exported) $ \(key@(unit,name),exports) -> do
-    selected <- worldFixtureHamtRows blockPairs primary
-    interfaces <- fmap concat $ forM selected $ \(owner,reference) -> do
-      actualUnit <- worldFixtureField "unit" owner
-      actualModule <- worldFixtureField "module" owner
-      if (actualUnit,actualModule) /= (text unit,text name) then pure [] else do
-        fact <- worldFixtureLink reference >>= worldFixtureBlock blockPairs
-        case fact of
-          TList [TString "TPCWPRIMARY2",TList (_:interface:_),_] -> do
-            artifact <- worldFixtureField "artifact" interface
-            case artifact of
-              TList values -> pure [BS.pack [fromIntegral value | TInt value <- values]]
-              _ -> fail "actual selected primary omitted its interface artifact identity"
-          _ -> fail "lexical control needs an actual selected primary variant"
-    interface <- case interfaces of
-      [value] | BS.length value == 32 -> pure value
-      _ -> fail "lexical control needs one actual selected interface artifact"
+    interface <- worldFixturePrimaryInterface blockPairs primary key
     let surface values = encode (TList [TString "TPCWLEX2",TList [],TList
           [text unit,text name,TBytes interface,TBytes (encodeDeclarationExports values)],TNull])
         changedExports = case exports of
@@ -2020,6 +2005,26 @@ worldFixtureLink _ = fail "world fixture needs an actual tagged CID"
 worldFixtureField :: String -> Term -> IO Term
 worldFixtureField name (TMap fields) = maybe (fail ("world fixture omitted field " ++ name)) pure (lookup (TString (T.pack name)) fields)
 worldFixtureField _ _ = fail "world fixture needs its descriptor map"
+
+worldFixturePrimaryInterface :: [(BS.ByteString,BS.ByteString)] -> BS.ByteString
+  -> (String,String) -> IO BS.ByteString
+worldFixturePrimaryInterface pairs primary (unit,name) = do
+  selected <- worldFixtureHamtRows pairs primary
+  interfaces <- fmap concat $ forM selected $ \(owner,reference) -> do
+    actualUnit <- worldFixtureField "unit" owner
+    actualModule <- worldFixtureField "module" owner
+    if (actualUnit,actualModule) /= (TString (T.pack unit),TString (T.pack name)) then pure [] else do
+      fact <- worldFixtureLink reference >>= worldFixtureBlock pairs
+      case fact of
+        TList [TString "TPCWPRIMARY2",TList (_:interface:_),_] -> do
+          artifact <- worldFixtureField "artifact" interface
+          case artifact of
+            TList values -> pure [BS.pack [fromIntegral value | TInt value <- values]]
+            _ -> fail "actual selected primary omitted its interface artifact identity"
+        _ -> fail "lexical control needs an actual selected primary variant"
+  case interfaces of
+    [value] | BS.length value == 32 -> pure value
+    _ -> fail "lexical control needs one actual selected interface artifact"
 
 worldFixtureHamtRows :: [(BS.ByteString,BS.ByteString)] -> BS.ByteString -> IO [(Term,Term)]
 worldFixtureHamtRows pairs root = worldFixtureBlock pairs root >>= \term -> case term of
@@ -3659,11 +3664,14 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
           facadeHome <- maybe (fail "source-demand control lost its actual facade HMI") pure
             (lookupHpt (hsc_HPT availabilityEnvironment) (mkModuleName facadeName))
           facadeExports <- interfaceExports availabilityEnvironment (hm_iface facadeHome)
-          facadeProof <- maybe (fail "source-demand control lost its exact facade proof") pure
-            (Map.lookup ("main",facadeName) (scopeModuleInterfaceProofs availabilityScope))
-          let (facadeArtifact,_,_) = canonicalInterfaceInput facadeProof
-          facadeSha <- rawWorldHex (exactSha256 facadeArtifact)
-          let surface = TList [TString "main",TString (T.pack facadeName),TBytes facadeSha
+          facadeInterface <- worldFixtureTerm availabilityParcel >>= \term -> case term of
+            TList [_,TBytes primary,_,_,TList blocks,_] -> do
+              pairs <- forM blocks $ \block -> case block of
+                TList [TBytes cid,TBytes body] -> pure (cid,body)
+                _ -> fail "source-demand control lost a genuine Context block"
+              worldFixturePrimaryInterface pairs primary ("main",facadeName)
+            _ -> fail "source-demand control lost its genuine Context parcel"
+          let surface = TList [TString "main",TString (T.pack facadeName),TBytes facadeInterface
                 ,TBytes (encodeDeclarationExports facadeExports)]
           availableContext <- lexicalWithSurface surface ["import FreshParent"] availabilityParcel
           let availablePremise selected = do
