@@ -36577,6 +36577,16 @@ let execution = Arc::new(execution);
         let mut captured = None;
         for input in inputs {
             let before_manifest = recovery.public_owner(&durable_owner).unwrap();
+            let before_bootstrap = workbench
+                .access
+                .with_machine(context.clone(), |session, context, _| {
+                    Ok(session
+                        .public_visibility_snapshot_in(context.placement.lexical_scope)
+                        .unwrap())
+                })
+                .await
+                .unwrap();
+            let bootstrap_compiler_calls = tidepool_extract_cmd::extract_spawn_count();
             let bootstrap = workbench_runner_for_test(&workbench)
                 .begin_public_bootstrap(context.clone(), owner.clone())
                 .await
@@ -36595,6 +36605,29 @@ let execution = Arc::new(execution);
                     .unwrap(),
                 tidepool_runtime::session::PublicManifestCommit::Durable
             ));
+            let after_bootstrap = workbench
+                .access
+                .with_machine(context.clone(), |session, context, _| {
+                    Ok(session
+                        .public_visibility_snapshot_in(context.placement.lexical_scope)
+                        .unwrap())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                after_bootstrap, before_bootstrap,
+                "an unchanged request bootstrap preserves every public fact and epoch"
+            );
+            assert_eq!(
+                recovery.public_owner(&durable_owner).unwrap(),
+                before_manifest,
+                "an unchanged request bootstrap preserves the durable owner"
+            );
+            assert_eq!(
+                tidepool_extract_cmd::extract_spawn_count(),
+                bootstrap_compiler_calls,
+                "an unchanged request bootstrap performs no compiler submission"
+            );
             let (execution, _execution_cleanup) = runner
                 .begin_activation_private_execution(
                     context.clone(),
