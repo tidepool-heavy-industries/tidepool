@@ -456,6 +456,7 @@
     "exomonad/host/tests/exomonad_action_surface/reusable_helper_rows.hs",
     "exomonad/host/tests/exomonad_action_surface/skill_promised_names.hs",
     "exomonad/host/tests/exomonad_action_surface/spawn_context_workspace_choices.hs",
+    "exomonad/host/tests/support/host_protocol/await_then_fail.hs",
     "tidepool/runtime/src/session/fixtures/activation-input-function.hs",
     "tidepool/runtime/src/session/fixtures/activation-input-receiver.hs",
     "tidepool/runtime/src/session/fixtures/activation-input-twenty-renderers.hs"
