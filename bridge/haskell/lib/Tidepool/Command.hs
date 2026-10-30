@@ -292,7 +292,7 @@ awaitFinished :: Job -> Await CommandCompletion
 awaitFinished (Job key) =
   Await (AwaitPlan [LeafNode (AwaitCommand key)] 0) (\(Watch.Observation watchId path) _ _ -> Right . requireObserved <$> send (ObserveWatchCommandWith watchId path key))
 
--- | Scan the retained output into a diagnostic report without waiting.
+-- | Scan retained output without waiting for command completion.
 -- Completion readiness and explicit output capture are separate operations.
 captureReport :: Member Commands effects => Job -> Eff effects (Either CommandError CommandReport)
 captureReport (Job key) = send (CommandCaptureReportWith key)

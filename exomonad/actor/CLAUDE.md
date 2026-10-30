@@ -161,6 +161,13 @@ Only operations own mailbox activation, updates, reply claims and result admissi
 queueing requires their admitted destination. Shared watches and owner observation
 remain in the same registry and can retain either kind after its source releases.
 
+Command readiness retains immutable job, source, outcome and cleanup facts before
+optional output capture. Later physical cleanup observations cannot rewrite that
+completion. Authored unbounded command waits compose the shared `Await`; terminal
+presentation consumes its retained value rather than requiring a live job lookup.
+Report capture is explicit and may lose access to output after resource release
+without changing a retained completion or previously captured report.
+
 Status and retained-output inspection contracts are summarized in
 [inspection-contract.md](inspection-contract.md).
 Wait and cancellation boundaries are summarized in
