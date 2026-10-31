@@ -195,11 +195,25 @@ fn replay(count: usize, explicit_dependency: bool, tail: &[Operation]) {
                 .map(|ordinal| ("AdmissionAuthored".into(), Some(*ordinal))),
         )
         .collect::<BTreeSet<_>>();
-    let closure = selection
-        .selected_authored_original_closure(&partial, "fixture", "AdmissionAuthored")
+    let closure = fixed
+        .captured_stage()
+        .output()
+        .selected_authored_original_closure("fixture", "AdmissionAuthored")
         .unwrap();
     assert_eq!(closure.products(), &[authored.clone()]);
-    let mut current = closure.native_closure.clone();
+    assert_eq!(groups(&closure.native_closure), expected_groups);
+    assert_eq!(explicit_roots(&closure.native_closure), expected_roots);
+    // A partial target and a physically completed output are different owners.
+    // Exercise complete readmission on the partial graph through the inventory.
+    let mut current = inventory
+        .admit_certified_with_demand(
+            &partial,
+            vec![entries[0].clone()],
+            NativeArtifactDemand::AllGroups,
+            &selection,
+        )
+        .and_then(|view| view.select_admission_roots(vec![authored_id]))
+        .unwrap();
     assert_eq!(groups(&current), expected_groups);
     assert_eq!(explicit_roots(&current), expected_roots);
     assert_eq!(partial.capture_graph_selection(), partial_graph);
@@ -249,10 +263,22 @@ fn replay(count: usize, explicit_dependency: bool, tail: &[Operation]) {
     for operation in tail {
         match operation {
             Operation::Complete => {
-                current = selection
-                    .selected_authored_original_closure(&current, "fixture", "AdmissionAuthored")
-                    .unwrap()
-                    .native_closure;
+                // Recovery owns its authenticated acquisitions. No surviving
+                // physical producer supplies authority to this readmission.
+                let authored = current
+                    .entries()
+                    .into_iter()
+                    .find(|entry| entry.descriptor.id == authored_id)
+                    .unwrap();
+                current = current
+                    .inventory()
+                    .admit_shared_with_demand(
+                        &current,
+                        vec![authored],
+                        NativeArtifactDemand::AllGroups,
+                    )
+                    .and_then(|view| view.select_admission_roots(vec![authored_id]))
+                    .unwrap();
             }
             Operation::Recover => {
                 let (owner, restored) = recover(&current);
