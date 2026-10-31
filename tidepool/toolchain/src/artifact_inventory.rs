@@ -13566,6 +13566,7 @@ mod tests {
                     .unwrap()
             };
             let mut supports = Vec::new();
+            let mut closures = Vec::new();
             for view in [capture(values), capture(next_values)] {
                 // The compiler receives Root. Its retained body dependency stays
                 // with the exact historical proof rather than a Values source role.
@@ -13599,6 +13600,7 @@ mod tests {
                 let closure = output.output().selected_original_closure()
                     .unwrap();
                 supports.push(completed.certify_original_closure(&closure).unwrap());
+                closures.push(closure);
             }
             let left = &supports[0];
             let right = &supports[1];
@@ -13683,12 +13685,10 @@ mod tests {
                 )
                 .unwrap();
             let (inputs, selection) = if explicit {
-                let closure = selection
-                    .selected_original_closure(inputs.artifacts())
-                    .unwrap();
+                let closure = &closures[0];
                 let selected = inputs
                     .compiler_source_support()
-                    .certify_original_closure(&closure)
+                    .certify_original_closure(closure)
                     .unwrap();
                 let context =
                     crate::declaration_context::ExactDeclarationContext::new(&[], &[], Vec::new())
@@ -13798,6 +13798,7 @@ mod tests {
                 &mut operation,
             )
             .unwrap();
+            let current = issued.source_selection();
             let unselected = CompilerSourceSupport::close_complete_output(issued.compiler_inputs())
                 .unwrap()
                 .close_request(None, &ProtectedScaffoldRequirements::default())
@@ -13817,7 +13818,7 @@ mod tests {
             assert_eq!(expected.len(), 1);
             assert_eq!(expected[0].binding.artifact(), key.artifact);
             assert_eq!(expected[0].original_ordinal, key.original_ordinal);
-            let output = issued;
+            let output = &issued;
             let selected = CompilerSourceSupport::close_complete_output(output.compiler_inputs())
                 .unwrap()
                 .certify_original_closure(&closure)
@@ -18848,13 +18849,10 @@ mod tests {
                         &validation.inventory,
                     )
                     .unwrap();
-                receipt
-                    .selected_authored_original_closure(
-                        &parent,
-                        &native.descriptor.owner.unit,
-                        &native.descriptor.owner.module,
-                    )
-                    .unwrap();
+                owning.admit_certified_with_demand(
+                    &parent, vec![Arc::new(native.clone())],
+                    NativeArtifactDemand::AllGroups, &receipt,
+                ).unwrap().select_admission_roots(vec![native.descriptor.id]).unwrap();
                 let state = owning.0.lock().unwrap();
                 let after_nodes = state.live_nodes();
                 let warm_plans = state.selection_plans.len();

@@ -2096,6 +2096,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
             Vec::new(),
             validation,
         )?;
+        let selected = physical.source_selection();
         let observed = AuthenticatedTargetImports::issue(target, accepted, &validation.inventory)
             .map_err(compiler_evidence_failure)?;
         let demanded = view.inventory().select_native_target(
@@ -8533,6 +8534,7 @@ fn request_subset_and_empty_availability_cannot_borrow_custody_during_target_adm
             &mut validation,
         )
         .unwrap();
+        let selection = physical.source_selection();
         assert_eq!(
             [7, 9001].map(|ordinal| {
                 selection.permits_native_group(entry.descriptor.id, native.owner(), ordinal)
@@ -9034,6 +9036,7 @@ fn recovered_native_offer_preserves_full_partial_and_empty_issuance_modes() {
                     &mut validation,
                 )
                 .unwrap();
+                let selection = physical.source_selection();
                 let ArtifactPayload::Original(native) = &entry.payload else {
                     unreachable!()
                 };

@@ -997,16 +997,8 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
         .products()
         .original_execution_context()
         .unwrap();
-    let projection = complete.compiler_input_projection().clone();
-    let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
-        &projection,
-        &complete.artifact_view().metadata_snapshot(),
-        &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-    )
-    .unwrap();
-    let originals = selection
-        .selected_original_closure(complete.artifact_view())
-        .unwrap();
+    let originals = fixture.entry.products().planned_original_output().unwrap()
+        .selected_original_closure().unwrap();
     let original_graph = originals.native_closure().capture_graph_selection();
     let role =
         published.compiler_input_projection().snapshot_roles()[&root.descriptor.owner].clone();
@@ -1175,9 +1167,13 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                     &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
                 )
                 .unwrap();
-            let fresh_originals = fresh_selection
-                .selected_original_closure(&fresh_view)
-                .unwrap();
+            let fresh_stage = crate::declaration_context::CapturedCompilerStage::issue(
+                fresh_selection, types.artifacts(),
+                fresh_view.entries().into_iter().filter(|entry| {
+                    matches!(entry.payload, ArtifactPayload::Original(_))
+                }).collect(), &mut offer_validation,
+            ).unwrap();
+            let fresh_originals = fresh_stage.output().selected_original_closure().unwrap();
             let baseline = published
                 .as_ref()
                 .clone()

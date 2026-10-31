@@ -5253,6 +5253,7 @@ mod normalized_dependency_tests {
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
         )
         .unwrap();
+        let selection = completed.source_selection().clone();
         assert!(completed
             .compiler_inputs()
             .native_availability()

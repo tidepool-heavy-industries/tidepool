@@ -878,16 +878,16 @@ fn assert_private_future_dependency(
             "observing an already owned package does not add item package state"
         );
         assert!(Arc::ptr_eq(certified.captured_stage(), stage));
-        assert_item_prefix_keeps_closed_indexes(
-            &certified,
-            &crate::declaration_join::ExactModuleIdentity {
-                unit: "main".into(),
-                module: tidepool_repr::SessionModule::val(tidepool_repr::Generation(
-                    51 + index as u64,
-                ))
-                .module_name(),
-            },
-        )?;
+        let expected_prefix = (51..=51 + index as u64)
+            .map(|generation| Ok((
+                crate::declaration_join::ExactModuleIdentity {
+                    unit: "main".into(),
+                    module: tidepool_repr::SessionModule::val(tidepool_repr::Generation(generation)).module_name(),
+                },
+                physical.current_interface(generation)?.artifact_id(),
+            )))
+            .collect::<Result<Vec<_>, CompileError>>()?;
+        assert_item_prefix_keeps_closed_indexes(&certified, &expected_prefix)?;
         let entry = crate::checked_cell::CheckedTypedEntry::issue_world_item(
             checked,
             index,
@@ -2429,7 +2429,9 @@ fn assert_physical_selection(
             &mut validation,
         )
         .map_err(compiler_evidence_failure)?;
-    assert_item_prefix_keeps_closed_indexes(&certified, &produced_owners[0])?;
+    assert_item_prefix_keeps_closed_indexes(&certified, &[(
+        produced_owners[0].clone(), physical.current_interface(51)?.artifact_id(),
+    )])?;
     let receipt = certified_products::decode_segment_item_with_operation(
         crate::checked_cell::world_output_bytes(
             checked,
@@ -2527,7 +2529,10 @@ fn assert_physical_selection(
             &mut validation,
         )
         .map_err(compiler_evidence_failure)?;
-    assert_item_prefix_keeps_closed_indexes(&second, &produced_owners[1])?;
+    assert_item_prefix_keeps_closed_indexes(&second, &[
+        (produced_owners[0].clone(), physical.current_interface(51)?.artifact_id()),
+        (produced_owners[1].clone(), later),
+    ])?;
     let owner = crate::declaration_join::ExactModuleIdentity {
         unit: "main".into(),
         module: tidepool_repr::SessionModule::val(tidepool_repr::Generation(52)).module_name(),
@@ -2551,27 +2556,19 @@ fn assert_physical_selection(
 
 fn assert_item_prefix_keeps_closed_indexes(
     item: &certified_products::CapturedProducts,
-    added_owner: &crate::declaration_join::ExactModuleIdentity,
+    expected_prefix: &[(crate::declaration_join::ExactModuleIdentity, crate::artifact_inventory::ArtifactId)],
 ) -> Result<(), CompileError> {
-    let expected = item.compiler_inputs().compiler_source_support();
-    assert!(expected.compiler_roles().get(added_owner).is_some());
-    let closed = crate::artifact_inventory::CompilerSourceSupport::from_certified_output_fragment(
-        item.source_selection(),
-        item.compiler_inputs().issued_artifacts(),
-    )?;
-    assert!(
-        closed.same_selected_acquisitions(expected),
-        "closing an actual item prefix preserves its exact acquired rows"
-    );
-    assert_eq!(
-        closed.projection().snapshot_roles(),
-        expected.projection().snapshot_roles(),
-    );
-    assert_eq!(closed.recorded_rows(), expected.recorded_rows());
-    assert!(closed
-        .projection()
-        .snapshot_roles()
-        .contains_key(added_owner));
-    assert!(closed.recorded_rows().contains_key(added_owner));
+    let support = item.compiler_inputs().compiler_source_support();
+    let roles = support.projection().snapshot_roles();
+    for (owner, interface) in expected_prefix {
+        let role = roles.get(owner).expect("the completed item retains its produced TYPE prefix");
+        assert_eq!(role.interface(), *interface);
+        assert_eq!(role.original(), None, "produced value TYPE does not grant an Original role");
+        let recorded = support.recorded_rows().get(owner).expect("the exact TYPE prefix is durable");
+        assert_eq!(recorded.interface(), *interface);
+        assert_eq!(recorded.original(), None);
+        assert!(recorded.native_choices().is_none());
+        assert!(recorded.publication().is_none());
+    }
     Ok(())
 }

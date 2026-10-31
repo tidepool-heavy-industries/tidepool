@@ -915,7 +915,10 @@ mod tests {
                 &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
             )
             .unwrap();
-        let originals = selection.selected_original_closure(&compiled).unwrap();
+        let stage = crate::declaration_context::CapturedCompilerStage::issue(
+            selection, &compiled, compiled_originals.clone(), &mut offer_validation,
+        ).unwrap();
+        let originals = stage.output().selected_original_closure().unwrap();
         let original_graph = originals.native_closure().capture_graph_selection();
         let available = compiled_originals
             .iter()
@@ -1053,8 +1056,11 @@ mod tests {
                 &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
             )
             .map_err(|error| contract(error.to_string()))?;
-        selection
-            .selected_original_closure(&view)
+        let stage = crate::declaration_context::CapturedCompilerStage::issue(
+            selection, &view, entries,
+            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+        )?;
+        stage.output().selected_original_closure()
             .map_err(|error| contract(error.to_string()))
     }
 

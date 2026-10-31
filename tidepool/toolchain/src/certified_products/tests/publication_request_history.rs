@@ -444,6 +444,7 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
                         selection, request.compiler_inputs().artifacts(), vec![output.clone()],
                         &mut PackageInterfaceValidation::default(),
                     ).unwrap();
+                    let selection = completed.source_selection();
                     let actual_role = &completed.compiler_inputs().role_projection().snapshot_roles()[&output.descriptor.owner];
                     prop_assert_eq!(actual_role, &expected_output_role,
                         "completed output role: step={} ordinal={} owner={:?} origin={:?} input_role={:?}",

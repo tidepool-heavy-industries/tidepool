@@ -4928,7 +4928,7 @@ fn duplicate_source_binder(
 
 impl crate::declaration_context::IssuedOriginalOutput {
     #[cfg(test)]
-    fn selected_original_closure(&self) -> CertResult<SelectedOriginalClosure> {
+    pub(crate) fn selected_original_closure(&self) -> CertResult<SelectedOriginalClosure> {
         self.selected_original_closure_inner(None, None)
     }
 
@@ -20131,6 +20131,7 @@ pub(crate) mod tests {
             )),
         )
         .unwrap();
+        let fresh_selection = issued.source_selection();
         let row = issued
             .compiler_inputs()
             .native_availability()
@@ -20301,8 +20302,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(carried
-            .produced_authored_original_publication(issued.physical_cohort(), &produced_owner,)
-            .is_err());
+            .produced_source_receipt(&produced_owner, carried_request.compiler_inputs().artifacts())
+            .unwrap().is_none());
         assert!(output.output().produced_authored_original_publication( &produced_owner,)
             .is_err());
 
@@ -20487,6 +20488,7 @@ pub(crate) mod tests {
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
         )
         .unwrap();
+        let selected = output.source_selection();
         let issued = output.compiler_inputs().native_availability();
         assert_eq!(
             selected
@@ -20636,6 +20638,7 @@ pub(crate) mod tests {
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
         )
         .unwrap();
+        let selected = output.source_selection();
         let issued = output.compiler_inputs().native_availability();
         assert!(Arc::ptr_eq(
             issued
@@ -20989,6 +20992,7 @@ pub(crate) mod tests {
                 &mut PackageInterfaceValidation::with_inventory(Arc::clone(&operation)),
             )
             .unwrap();
+            let selection = stage.source_selection().clone();
             let mut carried = selection;
             let mut continuation = stage.compiler_inputs().as_ref().clone();
             let owner = native.descriptor.owner.clone();
@@ -26391,6 +26395,7 @@ pub(crate) mod tests {
             &mut physical_validation,
         )
         .unwrap();
+        let physical = completed.source_selection();
         assert!(physical.modules.contains_key(&future_owner));
         assert!(completed
             .issued_artifacts()
@@ -27280,6 +27285,7 @@ pub(crate) mod tests {
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
         )
         .unwrap();
+        let current = finished.source_selection();
         let g_current = current.current_product(g_key, &g_entry).unwrap().unwrap();
         let g_candidates = g_current.own_group_candidates().unwrap();
         assert_eq!(g_candidates.bindings().len(), 1);
